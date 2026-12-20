@@ -773,6 +773,7 @@ fn wizard_create_body(
         fork_from: match &data.fork_seed {
             Some(crate::session::ForkSeed::Structured {
                 parent_acp_session_id,
+                ..
             }) => Some(parent_acp_session_id.clone()),
             Some(crate::session::ForkSeed::Terminal { parent, .. }) => {
                 Some(parent.session_id.clone())

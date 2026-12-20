@@ -521,6 +521,7 @@
         "trashed_at": "string"
       },
       "first_launch_names_agent": "boolean",
+      "fork_parent_session_id": "string",
       "fork_pending": "string",
       "group_path": "string",
       "hidden_at": "string",

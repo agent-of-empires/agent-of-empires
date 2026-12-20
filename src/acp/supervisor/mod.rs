@@ -587,6 +587,8 @@ pub struct SpawnRequest {
     pub stored_acp_session_id: Option<String>,
     /// Parent ACP session id to `session/fork` from.
     pub fork_from: Option<String>,
+    /// AoE session holding the `fork_from` conversation, whose subagent children the fork copies.
+    pub fork_parent_session_id: Option<String>,
     pub sandbox_continuation: SandboxContinuation,
     pub sandbox_info: Option<SandboxInfo>,
     /// `Instance.workspace_info`; a sandboxed workspace container mounts its main repos too.

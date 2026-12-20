@@ -142,6 +142,7 @@ fn fork_from_selection_keeps_a_custom_structured_parent_structured_under_a_termi
         dialog.fork_seed().cloned(),
         Some(crate::session::ForkSeed::Structured {
             parent_acp_session_id: "acp-parent-custom".into(),
+            parent_session_id: None,
         })
     );
     assert!(

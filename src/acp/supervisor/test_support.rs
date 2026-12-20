@@ -673,6 +673,7 @@ pub fn spawn_request(session_id: &str) -> SpawnRequest {
         model_config: Default::default(),
         stored_acp_session_id: None,
         fork_from: None,
+        fork_parent_session_id: None,
         sandbox_continuation: super::SandboxContinuation::Persisted,
         seed_history_replay: false,
         prior_conversation: false,

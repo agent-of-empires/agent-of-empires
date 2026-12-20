@@ -21,7 +21,11 @@ pub enum ForkSeed {
     },
     /// Structured fork: send ACP `session/fork` against
     /// `parent_acp_session_id`; the adapter mints the child id.
-    Structured { parent_acp_session_id: String },
+    /// `parent_session_id` is the AoE row holding that conversation, when known.
+    Structured {
+        parent_acp_session_id: String,
+        parent_session_id: Option<String>,
+    },
 }
 
 /// Why a fork was refused, for a user-facing message.

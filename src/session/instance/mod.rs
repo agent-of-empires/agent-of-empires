@@ -1248,6 +1248,11 @@ pub struct Instance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork_pending: Option<String>,
 
+    /// AoE session that owns `fork_pending`'s conversation, so the fork's launch
+    /// can copy that session's subagent children. Cleared with `fork_pending`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork_parent_session_id: Option<String>,
+
     /// Set by a structured view agent switch. The next terminal handoff then
     /// runs the new agent's tool with a fresh conversation, and refuses when
     /// the agent has no terminal tool.

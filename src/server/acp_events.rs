@@ -2405,6 +2405,7 @@ pub(super) fn apply_acp_session_change(
             );
             inst.acp_session_id = Some(new_id.clone());
             if assignment_scoped && inst.fork_pending.take().is_some() {
+                inst.fork_parent_session_id = None;
                 inst.import_pending = None;
             }
             if !assignment_scoped
@@ -2424,6 +2425,7 @@ pub(super) fn apply_acp_session_change(
             // A failed structured fork fails its spawn and keeps the marker; a reset
             // that still finds one pending drops it with the conversation it seeded.
             if inst.fork_pending.take().is_some() {
+                inst.fork_parent_session_id = None;
                 inst.import_pending = None;
             }
         }
@@ -2439,6 +2441,7 @@ pub(super) fn apply_acp_session_change(
             // stored id now and force a fresh session/new.
             inst.acp_session_id = None;
             inst.fork_pending = None;
+            inst.fork_parent_session_id = None;
             inst.import_pending = None;
         }
     }

@@ -1178,12 +1178,14 @@ pub fn plan_instance(
             )?,
             crate::session::ForkSeed::Structured {
                 parent_acp_session_id,
+                parent_session_id,
             } => {
                 // Structured fork: force the structured view, seed the parent for the ACP
                 // session/fork handshake, and replay history into the (empty) event store on first
                 // connect.
                 instance.view = crate::session::View::Structured;
                 instance.fork_pending = Some(parent_acp_session_id);
+                instance.fork_parent_session_id = parent_session_id;
                 instance.import_pending = Some(true);
             }
         }
@@ -2905,6 +2907,7 @@ mod tests {
             scratch: false,
             fork_seed: Some(ForkSeed::Structured {
                 parent_acp_session_id: "parent-acp-id".into(),
+                parent_session_id: None,
             }),
             generated_name: false,
             no_submodules: false,

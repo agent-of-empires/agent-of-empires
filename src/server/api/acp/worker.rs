@@ -1311,6 +1311,7 @@ pub async fn switch_acp_agent(
         model_config: Default::default(),
         stored_acp_session_id: None,
         fork_from: None,
+        fork_parent_session_id: None,
         seed_history_replay: false,
         prior_conversation: false,
         sandbox_continuation: crate::acp::supervisor::SandboxContinuation::Fresh,

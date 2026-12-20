@@ -295,6 +295,7 @@ pub(crate) fn instance() -> Value {
         "acp_session_id": "acp",
         "import_pending": true,
         "fork_pending": "parent",
+        "fork_parent_session_id": "parent-row",
         "terminal_rebind_pending": true,
         "capture_started_at": {"secs_since_epoch": 5_000_000_000_u64, "nanos_since_epoch": 0},
         "pi_session_path": "/pi",

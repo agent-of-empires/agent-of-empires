@@ -399,6 +399,7 @@ impl Instance {
             agent_provider,
             import_pending,
             fork_pending,
+            fork_parent_session_id,
             agent_name,
         );
         restore_group!(command);

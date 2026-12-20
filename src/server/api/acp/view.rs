@@ -1476,6 +1476,7 @@ fn commit_terminal_in(
         row.acp_session_id = None;
         row.import_pending = None;
         row.fork_pending = None;
+        row.fork_parent_session_id = None;
         row.acp_load_session_capable = None;
         row.status = Status::Stopped;
         row.release_lifecycle_reservation_if_owned(LifecycleOperation::Launch, key.generation);

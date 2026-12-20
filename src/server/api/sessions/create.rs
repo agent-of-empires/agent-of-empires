@@ -81,6 +81,7 @@ pub(super) fn resolve_create_fork_seed(
     if structured {
         return Ok(crate::session::ForkSeed::Structured {
             parent_acp_session_id: parent_id.to_string(),
+            parent_session_id: None,
         });
     }
     let (index, parent) = elect_fork_parent(parent_id, parents)?;
@@ -360,7 +361,7 @@ pub(super) async fn resolve_canonical_fork_seed(
             "The source session has no valid conversation id to fork",
         )
     })?;
-    resolve_create_fork_seed(
+    let mut seed = resolve_create_fork_seed(
         parent_id,
         source.is_structured(),
         std::slice::from_ref(source),
@@ -371,7 +372,14 @@ pub(super) async fn resolve_canonical_fork_seed(
             "fork_unsupported",
             denied.user_message(&source.title, &source.id, &source.effective_profile()),
         )
-    })
+    })?;
+    if let crate::session::ForkSeed::Structured {
+        parent_session_id, ..
+    } = &mut seed
+    {
+        *parent_session_id = Some(source.id.clone());
+    }
+    Ok(seed)
 }
 
 /// The ACP registry key a create request resolves to: an explicit `agent_name`
@@ -2317,13 +2325,20 @@ pub(crate) async fn create_session_with(
                 }
             };
             match resolve_create_fork_seed(parent_id, structured, &parents) {
-                Ok(seed) => {
+                Ok(mut seed) => {
                     let inherited = |row: &crate::session::Instance| {
                         (row.mcp_toggles.clone(), row.workspace_info.clone())
                     };
                     (fork_toggles, fork_workspace) = if structured {
                         let rows = state.instances.read().await;
-                        fork_parent(parent_id, true, &rows).map(inherited)
+                        let parent = fork_parent(parent_id, true, &rows);
+                        if let crate::session::ForkSeed::Structured {
+                            parent_session_id, ..
+                        } = &mut seed
+                        {
+                            *parent_session_id = parent.map(|row| row.id.clone());
+                        }
+                        parent.map(inherited)
                     } else {
                         fork_parent(parent_id, false, &parents).map(inherited)
                     }
