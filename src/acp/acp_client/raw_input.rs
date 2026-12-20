@@ -1,6 +1,7 @@
 //! Events synthesized from a tool call's raw input: wakeups, monitors, and
 //! background agent launches.
 
+use crate::acp::aoe_meta::{Handled, Primitive};
 use crate::acp::state::{Event, WorkflowLaunch};
 use tracing::{debug, info, warn};
 
@@ -113,7 +114,10 @@ pub(super) fn background_command_launched_from_value(v: &serde_json::Value) -> O
 /// The background task such a `Bash` launch, or a `Workflow` run, started, so
 /// the session stays busy until the task ends (reported through the session
 /// transcript, see `crate::acp::task_transcript`).
-pub(super) fn background_task_started_from_value(v: &serde_json::Value) -> Option<Event> {
+pub(super) fn background_task_started_from_value(
+    v: &serde_json::Value,
+    handled: Handled,
+) -> Option<Event> {
     let cc = v.get("_meta")?.get("claudeCode")?;
     let tr = cc.get("toolResponse")?;
     let tool_call_id = v
@@ -126,15 +130,21 @@ pub(super) fn background_task_started_from_value(v: &serde_json::Value) -> Optio
             .filter(|s| !s.is_empty())
     };
     match cc.get("toolName").and_then(|t| t.as_str())? {
-        "Bash" => Some(Event::BackgroundTaskStarted {
-            task_id: tr.get("backgroundTaskId")?.as_str()?.to_string(),
-            tool_call_id,
-            description: Some(String::new()),
-            workflow: None,
-            started_at: Some(crate::time::Timestamp::now()),
-        }),
+        "Bash" if !handled.contains(Primitive::BackgroundTask) => {
+            Some(Event::BackgroundTaskStarted {
+                task_id: tr.get("backgroundTaskId")?.as_str()?.to_string(),
+                tool_call_id,
+                description: Some(String::new()),
+                workflow: None,
+                started_at: Some(crate::time::Timestamp::now()),
+            })
+        }
         // The task tailer needs the tool call id to recognise the run's end.
-        "Workflow" if str_field("status") == Some("async_launched") && tool_call_id.is_some() => {
+        "Workflow"
+            if !handled.contains(Primitive::WorkflowRun)
+                && str_field("status") == Some("async_launched")
+                && tool_call_id.is_some() =>
+        {
             let name = str_field("workflowName").unwrap_or("Workflow").to_string();
             Some(Event::BackgroundTaskStarted {
                 task_id: str_field("taskId")?.to_string(),
@@ -336,7 +346,10 @@ mod tests {
                 "_meta": {"claudeCode": {"toolName": "Workflow", "toolResponse": response}},
             })
         };
-        match background_task_started_from_value(&update(Some("toolu_1"), launched.clone())) {
+        match background_task_started_from_value(
+            &update(Some("toolu_1"), launched.clone()),
+            Handled::default(),
+        ) {
             Some(Event::BackgroundTaskStarted {
                 task_id,
                 tool_call_id,
@@ -373,7 +386,11 @@ mod tests {
             ("not launched", Some("toolu_1"), without("status")),
         ] {
             assert!(
-                background_task_started_from_value(&update(tool_call_id, response)).is_none(),
+                background_task_started_from_value(
+                    &update(tool_call_id, response),
+                    Handled::default()
+                )
+                .is_none(),
                 "{label}"
             );
         }

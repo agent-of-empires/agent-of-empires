@@ -7,7 +7,7 @@ use crate::acp::aoe_meta::ordering::{Arrival, ArrivalOrder};
 use crate::acp::aoe_meta::{self, Envelope, Handled};
 use crate::acp::state::{Event, IntegrationLostReason};
 use agent_client_protocol::v1::schema::SessionUpdate;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// A frame waiting in, or released by, the ordering gate.
@@ -57,7 +57,7 @@ pub(super) enum Ingested {
 pub(super) struct AoeIngress {
     pub(super) leases: Arc<LeaseTable>,
     proxied: AtomicBool,
-    handled: Mutex<Handled>,
+    handled: AtomicU8,
     lost: AtomicBool,
     /// A `session/load` is replaying stored history, which holds no lease.
     loading_history: AtomicBool,
@@ -72,7 +72,7 @@ impl AoeIngress {
     /// Returns the events finishing the tasks and runs the last one left open.
     pub(super) fn begin_connection(&self, proxied: bool, handled: Handled) -> Vec<Event> {
         self.proxied.store(proxied, Ordering::Relaxed);
-        *self.handled.lock().expect("aoe handled mutex poisoned") = handled;
+        self.handled.store(handled.to_bits(), Ordering::Relaxed);
         self.lost.store(false, Ordering::Relaxed);
         let finished = finish_events(self.leases.clear());
         *self.order.lock().expect("aoe ordering mutex poisoned") = ArrivalOrder::default();
@@ -86,7 +86,7 @@ impl AoeIngress {
 
     /// The primitives this connection's proxy owns; empty when unproxied.
     pub(super) fn handled(&self) -> Handled {
-        *self.handled.lock().expect("aoe handled mutex poisoned")
+        Handled::from_bits(self.handled.load(Ordering::Relaxed))
     }
 
     pub(super) fn set_loading_history(&self, loading: bool) {
@@ -157,16 +157,20 @@ impl AoeIngress {
             }
             Err(_) => None,
         };
-        if let Some(unclaimed) = envelope.as_ref().filter(|_| proxied).and_then(|e| {
-            e.primitives()
-                .into_iter()
-                .find(|p| !self.handled().contains(*p))
-        }) {
+        let handled = self.handled();
+        if let Some(unclaimed) = envelope
+            .as_ref()
+            .filter(|_| proxied)
+            .and_then(|e| e.primitives().into_iter().find(|p| !handled.contains(*p)))
+        {
             if is_adapter_frame {
                 self.count_adapter_frame();
             }
             return self.lose(IntegrationLostReason::ContractViolation {
-                detail: format!("_meta.aoe carries {unclaimed:?}, which the hello does not handle"),
+                detail: format!(
+                    "_meta.aoe carries {}, which the hello does not handle",
+                    unclaimed.as_str()
+                ),
             });
         }
         let arrival = Arrival {

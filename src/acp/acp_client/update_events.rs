@@ -699,9 +699,7 @@ pub(super) fn map_update_to_events(
                             if !handled.contains(Primitive::Monitor) {
                                 events.extend(background_command_launched_from_value(&payload));
                             }
-                            if !handled.contains(Primitive::BackgroundTask) {
-                                events.extend(background_task_started_from_value(&payload));
-                            }
+                            events.extend(background_task_started_from_value(&payload, handled));
                         }
                         events.push(Event::RawAgentUpdate { payload });
                     }
@@ -906,6 +904,7 @@ mod tests {
                 "_meta": {"claudeCode": {"toolName": tool, "toolResponse": response}}})
         };
         let bash = json!({"backgroundTaskId": "b1"});
+        let workflow = json!({"status": "async_launched", "taskId": "w1", "runId": "r1"});
         let stop = json!({"message": "Successfully stopped task: b1", "task_id": "b1"});
         // (primitive, update, event the fallback makes, count unclaimed and claimed)
         let cases: Vec<(Primitive, serde_json::Value, Pick, [usize; 2])> = vec![
@@ -943,6 +942,20 @@ mod tests {
                 Primitive::BackgroundTask,
                 private("Bash", bash),
                 |e| matches!(e, Event::BackgroundTaskStarted { .. }),
+                [1, 0],
+            ),
+            (
+                Primitive::WorkflowRun,
+                private("Workflow", workflow),
+                |e| {
+                    matches!(
+                        e,
+                        Event::BackgroundTaskStarted {
+                            workflow: Some(_),
+                            ..
+                        }
+                    )
+                },
                 [1, 0],
             ),
             (

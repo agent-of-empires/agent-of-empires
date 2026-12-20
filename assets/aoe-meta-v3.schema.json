@@ -62,7 +62,8 @@
         "ephemeral",
         "wakeup",
         "monitor",
-        "background_task"
+        "background_task",
+        "workflow_run"
       ]
     },
     "Envelope": {

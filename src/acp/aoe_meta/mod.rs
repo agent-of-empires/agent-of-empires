@@ -54,6 +54,25 @@ pub enum Primitive {
     Wakeup,
     Monitor,
     BackgroundTask,
+    // Keep last: `Handled` holds one bit per variant.
+    WorkflowRun,
+}
+
+const _: () = assert!((Primitive::WorkflowRun as u32) < u8::BITS);
+
+impl Primitive {
+    /// The wire name, as in `handles`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ParentToolCall => "parent_tool_call",
+            Self::MemoryRecall => "memory_recall",
+            Self::Ephemeral => "ephemeral",
+            Self::Wakeup => "wakeup",
+            Self::Monitor => "monitor",
+            Self::BackgroundTask => "background_task",
+            Self::WorkflowRun => "workflow_run",
+        }
+    }
 }
 
 /// The primitives a connection's proxy claimed, as a cheap copy for the mapper.
@@ -63,6 +82,14 @@ pub struct Handled(u8);
 impl Handled {
     pub fn contains(self, primitive: Primitive) -> bool {
         self.0 & (1 << primitive as u8) != 0
+    }
+
+    pub(crate) fn to_bits(self) -> u8 {
+        self.0
+    }
+
+    pub(crate) fn from_bits(bits: u8) -> Self {
+        Self(bits)
     }
 }
 
@@ -82,6 +109,8 @@ pub enum HelloError {
     UnsupportedProtocol(u32),
     #[error("unsupported primitive_schema_version {0} (core speaks {PRIMITIVE_SCHEMA_VERSION})")]
     UnsupportedSchema(u32),
+    #[error("proxy hello handles monitor without background_task, which ends it")]
+    MonitorWithoutBackgroundTask,
 }
 
 impl ProxyHello {
@@ -105,6 +134,11 @@ impl ProxyHello {
         }
         if self.primitive_schema_version != PRIMITIVE_SCHEMA_VERSION {
             return Err(HelloError::UnsupportedSchema(self.primitive_schema_version));
+        }
+        if self.handles.contains(&Primitive::Monitor)
+            && !self.handles.contains(&Primitive::BackgroundTask)
+        {
+            return Err(HelloError::MonitorWithoutBackgroundTask);
         }
         Ok(())
     }
@@ -370,7 +404,7 @@ impl Envelope {
             tool_presentation: _,
             option_preview: _,
             background_task,
-            workflow_run: _,
+            workflow_run,
             wakeup,
             monitor,
         } = self;
@@ -381,6 +415,7 @@ impl Envelope {
             (wakeup.is_some(), Primitive::Wakeup),
             (monitor.is_some(), Primitive::Monitor),
             (background_task.is_some(), Primitive::BackgroundTask),
+            (workflow_run.is_some(), Primitive::WorkflowRun),
         ]
         .into_iter()
         .filter_map(|(present, primitive)| present.then_some(primitive))
@@ -550,6 +585,11 @@ mod tests {
                 "handles required",
                 json!({"aoe": {"proxy": {"plugin_id": "p", "protocol_version": 2, "primitive_schema_version": 3}}}),
                 Err("handles"),
+            ),
+            (
+                "monitor without background_task",
+                json!({"aoe": {"proxy": {"plugin_id": "p", "protocol_version": 2, "primitive_schema_version": 3, "handles": ["monitor"]}}}),
+                Err("without background_task"),
             ),
             (
                 "unknown primitive",
