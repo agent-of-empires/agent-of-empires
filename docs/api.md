@@ -437,7 +437,7 @@ Opening `/sessions/{id}/acp/ws` requires `protocol=<runtime protocol version>`; 
 
 Raw events leave out `PromptHandoffFailed` (a stored prompt whose handoff to the worker failed) unless the client asks for it, because older clients of the same protocol version can't decode it. Add `handoffs=1` to `GET /api/sessions/{id}/acp/replay` for raw frames, or to `/sessions/{id}/acp/ws`, where it also works with `frames=0`. The event names the prompt's `row_id` and, in `failure`, the `outcome` (`refused` or `unknown`), the `reason` and the `attempt`: the `seq` of the `UserPromptSent` that failed. A later `UserPromptSent` with the same id is a new attempt, so ignore a failure whose `attempt` is not the prompt's latest `seq`. Transcript rows need no opt-in: they carry the same data as `prompt_seq` and `handoff_failure`.
 
-The option changes which events are sent, not the cursors. A failure keeps its own `seq`, so it is valid as `since`. Without the option, `seq` can skip values, and `next_cursor` and `highest_seq` still count the events left out: page by `next_cursor`, not by the last frame. Adding the option later sends only failures after `since`.
+The option changes which events are sent, not the cursors. A failure keeps its own `seq`, so it is valid as `since`. Without the option, `seq` can skip values, and `next_cursor` and `highest_seq` still count the events left out: page by `next_cursor`, not by the last frame. Adding the option later sends only failures after `since`, or after `base_seq` when the socket starts there. The rows a reconnect brings start there too, so a client that still shows an earlier prompt labels it from the event, by `row_id` and `attempt`.
 
 ## Plugin terminal views
 
