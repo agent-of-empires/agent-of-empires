@@ -619,6 +619,32 @@ function migrateQueue(sessionId: string, pending: QueuedPrompt[], skipped: Set<s
   });
 }
 
+/** Ids of the pending queue rows the transcript shows as sent: the reply to their enqueue is late or lost. */
+function pendingIdsShownSent(state: AcpState): string[] {
+  const pending = state.queuedPrompts.filter((q) => q.pending);
+  if (!pending.length) return [];
+  const sent = new Set(
+    state.activity.flatMap((r) => (r.kind === "user_prompt" ? [r.id, ...(r.mergedPromptIds ?? [])] : [])),
+  );
+  return pending.filter((q) => sent.has(q.id)).map((q) => q.id);
+}
+
+/**
+ * Asks the Daemon about `ids` again, after any enqueue still in flight. The transcript alone can't retire a row: a
+ * prompt whose worker was lost is shown there too, and is queued again under the same id.
+ */
+function recheckPendingRows(sessionId: string, ids: ReadonlySet<string>, skipped: Set<string>): void {
+  void postQueuedInOrder(sessionId, async (entry) => {
+    for (const row of cacheGet(sessionId)?.queuedPrompts ?? []) {
+      if (!row.pending || !ids.has(row.id)) continue;
+      const result = await postQueuedRow(sessionId, entry, row);
+      if (result === "deferred") skipped.add(row.id);
+      else if (result !== "post_failed")
+        dispatchQueueAction(sessionId, { kind: "clear_error", message: QUEUE_POST_FAILED });
+    }
+  });
+}
+
 function enqueueServer(
   sessionId: string,
   id: string,
@@ -1135,6 +1161,15 @@ export function useAcpSession(
       clearTimeout(retry);
     };
   }, [sessionId, status, state.turnActive, queuedPromptsRef, polledQueuedCount, queueClearState, queueRefresh]);
+  const shownSentKey = useMemo(() => JSON.stringify(pendingIdsShownSent(state)), [state]);
+  // Runs after the effect above, so the first replay of stored rows comes first. A turn change or a reconnect asks again.
+  useEffect(() => {
+    // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler -- reconciles rows with the Daemon; no user event starts it
+    if (!sessionId || status !== "open") return;
+    const ids = new Set(JSON.parse(shownSentKey) as string[]);
+    const migration = queueMigrationRef.current.get(sessionId);
+    if (migration && ids.size) recheckPendingRows(sessionId, ids, migration.skipped);
+  }, [sessionId, status, state.turnActive, shownSentKey]);
 
   // Queue mutations are optimistic; a failed server call puts the row back or lists the queue again.
   const removeQueuedPrompt = useCallback(
