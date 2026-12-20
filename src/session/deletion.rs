@@ -1360,10 +1360,10 @@ fn relocated_checkouts(instance: &Instance) -> impl Iterator<Item = PathBuf> + '
 }
 
 /// Compares canonical paths. On Linux, `canonicalize` keeps the typed upper/lower case even where
-/// the mount ignores it.
+/// the mount ignores it, so the filesystem decides. The depth check only saves reads.
 fn same_directory(left: &Path, right: &Path) -> bool {
     left == right
-        || left.to_string_lossy().to_lowercase() == right.to_string_lossy().to_lowercase()
+        || left.components().count() == right.components().count()
             && left
                 .metadata()
                 .and_then(|left| Ok((left, right.metadata()?)))
@@ -2763,15 +2763,31 @@ mod tests {
     /// An interrupted attach leaves the row on the old path, with both checkouts in the workspace.
     #[test]
     fn unfinished_attach_keeps_the_checkouts_in_its_workspace() {
-        let sample: Instance =
-            serde_json::from_value(crate::session::persisted_instance_sample()).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("workspace");
+        let mut pending = crate::session::persisted_instance_sample()["pending_attach_move"].take();
+        pending["to"] = serde_json::json!(workspace.join("primary"));
         let mut row = Instance::new("attaching", "/work/primary");
-        row.pending_attach_move = sample.pending_attach_move;
+        row.pending_attach_move = serde_json::from_value(pending).unwrap();
 
         let in_use = PathsInUse::by(&[row]);
 
-        assert!(in_use.covers(Path::new("/workspace/primary")));
-        assert!(in_use.covers_checkout(Path::new("/workspace/added")));
+        assert!(in_use.covers(&workspace.join("primary")));
+        assert!(in_use.covers_checkout(&workspace.join("added")));
+    }
+
+    /// Two spellings of one directory, as on a case-insensitive mount. A symlink stands in for it.
+    #[cfg(unix)]
+    #[test]
+    fn same_directory_goes_by_the_filesystem_not_the_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [one, other, alias] = ["one", "other", "alias"].map(|name| tmp.path().join(name));
+        std::fs::create_dir(&one).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        std::os::unix::fs::symlink(&one, &alias).unwrap();
+
+        assert!(same_directory(&one, &alias));
+        assert!(!same_directory(&one, &other));
     }
 
     #[test]

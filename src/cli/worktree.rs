@@ -360,7 +360,7 @@ async fn cleanup_orphaned(profile: &str, force: bool) -> Result<()> {
 
     if response != "y" && response != "yes" {
         println!("Cleanup cancelled");
-        return Ok(());
+        return checked;
     }
 
     let mut removed_count = 0;
