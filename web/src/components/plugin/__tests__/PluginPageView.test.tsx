@@ -451,19 +451,36 @@ describe("PluginPageView", () => {
     await send({ aoeBridge: 1, id: 0, method: "signInFailed" });
     expect(screen.queryByTestId("plugin-page-frame")).toBeNull();
     expect(screen.getByText("This page could not sign in")).toBeTruthy();
+    h.mint.mockResolvedValue(`${board.url}?ticket=t2`);
     fireEvent.click(screen.getByText("Retry"));
-    expect(await screen.findByTestId("plugin-page-frame")).toBeTruthy();
-    expect(h.mint).toHaveBeenCalledTimes(2);
+    const retried = await screen.findByTestId("plugin-page-frame");
+    expect(retried.getAttribute("src")).toMatch(new RegExp(`^${board.url}\\?ticket=t2#[0-9a-f]{32}$`));
   });
 
-  it("waits for a new ticket when its plugin goes and comes back", async () => {
-    const { rerender } = await openFrame();
-    h.pages = [];
-    rerender(<Host />);
-    h.mint.mockReturnValue(new Promise(() => {}));
-    h.pages = [board];
-    rerender(<Host />);
-    expect(screen.queryByTestId("plugin-page-frame")).toBeNull();
+  it("starts over with a new ticket when its plugin goes and comes back", async () => {
+    vi.useFakeTimers();
+    try {
+      h.mint.mockResolvedValue(board.url);
+      const { rerender } = view();
+      await act(async () => {});
+      const comeBack = async () => {
+        h.pages = [];
+        rerender(<Host />);
+        h.pages = [board];
+        rerender(<Host />);
+        expect(screen.queryByTestId("plugin-page-frame")).toBeNull();
+        await act(async () => {});
+        return screen.getByTestId("plugin-page-frame");
+      };
+      act(() => vi.advanceTimersByTime(15_000));
+      expect(screen.getByText("This page did not load")).toBeTruthy();
+      const afterStall = await comeBack();
+      fireEvent.load(afterStall);
+      expect(afterStall.classList).not.toContain("invisible");
+      expect((await comeBack()).classList).toContain("invisible");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("keeps the frame and its ticket when a poll replaces the page object", async () => {

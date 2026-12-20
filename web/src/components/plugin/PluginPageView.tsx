@@ -357,8 +357,10 @@ export function PluginPageView({
     });
     return () => {
       cancelled = true;
-      // The ticket may work only once, so a plugin that comes back must not reuse it.
+      // The ticket may work only once, so a plugin that comes back starts over.
       setMinted(null);
+      setLoadedAttempt(null);
+      setStalledAttempt(null);
     };
   }, [pageUrl, attempt]);
 
