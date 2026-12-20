@@ -544,14 +544,18 @@ describe("PluginPageView", () => {
 
   it("opens the page anew when an update adds or drops its link permission", async () => {
     const granted = { ...board, capabilities: [...board.capabilities, "browser_open"] };
+    h.sessions.mockResolvedValue({ sessions: [{ id: "s" }] });
+    h.renderSessionMenu.mockReturnValue(<div data-testid="host-menu" />);
     for (const [before, after] of [
       [board, granted],
       [granted, board],
     ]) {
       h.pages = [before];
       h.mint.mockClear();
-      const { frame, port, rerender, unmount } = await readyFrame();
+      const { frame, port, request, rerender, unmount } = await readyFrame();
       expect(h.mint).toHaveBeenCalledTimes(1);
+      await request({ aoeBridge: 1, id: "m", method: "session.contextMenu", params: { id: "s", x: 0, y: 0 } });
+      await screen.findByTestId("host-menu");
       h.pages = [after];
       rerender(<Host />);
       const next = (await screen.findByTestId("plugin-page-frame")) as HTMLIFrameElement;
@@ -559,6 +563,7 @@ describe("PluginPageView", () => {
       expect(next).not.toBe(frame);
       expect(next.src).not.toBe(frame.src);
       expect(next.getAttribute("sandbox")!.includes("allow-popups")).toBe(after === granted);
+      expect(screen.queryByTestId("host-menu")).toBeNull();
       expect(port.close).toHaveBeenCalled();
       unmount();
     }

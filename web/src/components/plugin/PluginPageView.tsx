@@ -367,6 +367,8 @@ export function PluginPageView({
     loads.current = 0;
     closePort(port);
     setTabs(null);
+    menuResolve.current?.(null);
+    setMenuRequest(null);
   }, []);
 
   const revisionRef = useRef(revision);
@@ -379,8 +381,6 @@ export function PluginPageView({
       const src = pageUrl && (await mintPluginPageTicket(pageUrl));
       if (!src) throw new BridgeRefusal("failed", "The page could not be opened again.");
       if (port.current !== channel) return;
-      menuResolve.current?.(null);
-      setMenuRequest(null);
       nonce.current = newNonce();
       setMinted({ url: pageUrl, attempt, src, nonce: nonce.current, revision, webLinks });
     };
