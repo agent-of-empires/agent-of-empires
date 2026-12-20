@@ -155,7 +155,7 @@ An Agent not built in, defined only through settings. Detect-as maps it onto a b
 Agent Client Protocol. The JSON-RPC protocol AoE speaks to an Agent in Structured view. AoE is the client, the ACP adapter is the server.
 
 **ACP adapter**:
-The ACP-speaking program for an Agent: native, a bundled shim, or one a plugin supplies through its `acp` declaration.
+The ACP-speaking program for an Agent: native, a bundled shim, or one a plugin supplies through its `acp` declaration. The Web dashboard calls it the **connector**.
 _Avoid_: ACP server, agent (for the adapter process)
 
 **Proxy**:
