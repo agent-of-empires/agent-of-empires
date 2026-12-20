@@ -7,7 +7,7 @@ use ratatui::layout::Rect;
 
 use super::preview::PreviewCache;
 use super::{live_send::LiveCaptureWorker, HomeView, ViewMode};
-use crate::session::{Instance, PanePresence, Status};
+use crate::session::{Instance, Item, PanePresence, Status};
 
 /// Long enough that crossing the list shows nothing on the way.
 const DELAY: Duration = Duration::from_millis(150);
@@ -20,7 +20,7 @@ pub(super) struct HoverPreview {
     /// When `shown` becomes `over`.
     due: Option<Instant>,
     pub(super) shown: Option<String>,
-    worker: Option<LiveCaptureWorker>,
+    pub(super) worker: Option<LiveCaptureWorker>,
     target: Option<String>,
     pub(super) cache: PreviewCache,
 }
@@ -53,6 +53,12 @@ impl HomeView {
 
     /// Show the row the pointer has settled on. Returns whether to redraw.
     pub(in crate::tui) fn tick_hover_preview(&mut self, now: Instant) -> bool {
+        // Scrolling or a rebuilt list puts another row under a resting pointer.
+        let active = self.hover_preview.shown.is_some() || self.hover_preview.due.is_some();
+        if active && self.mouse_pos.is_some() {
+            let row = self.hovered_session();
+            self.hover_preview_moved(true, row, now);
+        }
         if self.hover_preview.due.is_none_or(|due| now < due) {
             return false;
         }
@@ -65,6 +71,9 @@ impl HomeView {
         if next == self.hover_preview.shown {
             return false;
         }
+        if next.is_none() {
+            return self.drop_hover_preview();
+        }
         self.hover_preview.shown = next;
         true
     }
@@ -76,10 +85,22 @@ impl HomeView {
     }
 
     fn drop_hover_preview(&mut self) -> bool {
+        self.stop_hover_capture();
+        self.hover_preview.shown.take().is_some()
+    }
+
+    pub(super) fn stop_hover_capture(&mut self) {
         self.hover_preview.worker = None;
         self.hover_preview.target = None;
         self.hover_preview.cache = PreviewCache::default();
-        self.hover_preview.shown.take().is_some()
+    }
+
+    /// The Session row under the pointer.
+    pub(super) fn hovered_session(&self) -> Option<String> {
+        match self.flat_items.get(self.hovered_index()?) {
+            Some(Item::Session { id, .. }) => Some(id.clone()),
+            _ => None,
+        }
     }
 
     fn hover_preview_allowed(&self, id: &str) -> bool {

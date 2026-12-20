@@ -63,6 +63,61 @@ fn the_pointer_must_rest_and_a_key_or_leaving_brings_the_selected_back() {
 
 #[test]
 #[serial]
+fn a_resting_pointer_follows_the_row_that_moves_under_it() {
+    let mut env = create_test_env_with_sessions(3);
+    let view = &mut env.view;
+    let ids = ids(view);
+    view.select_session_by_id(&ids[0]);
+    render_home_to_string(view, 120, 30);
+    let at = |view: &HomeView, id: &str| {
+        let is_row = |item: &Item| matches!(item, Item::Session { id: row, .. } if row == id);
+        view.flat_items.iter().position(is_row).unwrap()
+    };
+    let (one, two) = (at(view, &ids[1]), at(view, &ids[2]));
+    let list = view.list_inner_area;
+    let row = (list.y..list.bottom())
+        .find(|&row| view.resolve_row_to_index(list.x + 2, row) == Some(one))
+        .expect("the row is on screen");
+
+    view.handle_hover(list.x + 2, row);
+    let rested = Instant::now() + Duration::from_millis(150);
+    assert!(view.tick_hover_preview(rested));
+    assert_eq!(view.hover_preview.shown, Some(ids[1].clone()));
+
+    view.flat_items.swap(one, two);
+    assert!(!view.tick_hover_preview(rested), "the new row waits too");
+    assert!(view.tick_hover_preview(rested + Duration::from_millis(150)));
+    assert_eq!(view.hover_preview.shown, Some(ids[2].clone()));
+}
+
+#[test]
+#[serial]
+fn the_capture_stops_when_the_pointer_rests_on_a_row_without_a_pane() {
+    let mut env = create_test_env_with_sessions(3);
+    let view = &mut env.view;
+    let ids = ids(view);
+    view.select_session_by_id(&ids[0]);
+    view.mutate_instance(&ids[1], |inst| inst.status = Status::Idle);
+    view.mutate_instance(&ids[2], |inst| inst.status = Status::Stopped);
+    for (place, next) in [
+        ("group", None),
+        ("selected row", Some(ids[0].clone())),
+        ("stopped row", Some(ids[2].clone())),
+    ] {
+        assert!(rest_on(view, &ids[1]), "{place}");
+        render_home_to_string(view, 120, 30);
+        assert!(view.hover_preview.worker.is_some(), "{place}");
+
+        let now = Instant::now();
+        view.hover_preview_moved(true, next, now);
+        assert!(view.tick_hover_preview(now + Duration::from_millis(150)));
+        render_home_to_string(view, 120, 30);
+        assert!(view.hover_preview.worker.is_none(), "{place}");
+    }
+}
+
+#[test]
+#[serial]
 fn a_hover_preview_paints_the_row_and_touches_nothing_else() {
     let mut env = create_test_env_with_sessions(2);
     let view = &mut env.view;

@@ -7171,10 +7171,7 @@ impl HomeView {
         let prev_idx = self.hovered_index();
         self.mouse_pos = new_pos;
         let new_idx = self.hovered_index();
-        let hovered = new_idx.and_then(|idx| match self.flat_items.get(idx) {
-            Some(Item::Session { id, .. }) => Some(id.clone()),
-            _ => None,
-        });
+        let hovered = self.hovered_session();
         let preview_changed =
             self.hover_preview_moved(over_sidebar, hovered, std::time::Instant::now());
 

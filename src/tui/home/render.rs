@@ -3613,6 +3613,7 @@ impl HomeView {
         let pane = match body {
             HoverBody::Pane(pane) => pane,
             HoverBody::Note(heading, body) => {
+                self.stop_hover_capture();
                 render_placeholder(
                     frame,
                     inner,
