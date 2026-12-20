@@ -75,6 +75,7 @@ test("a removed plan and /clear drop the PlanStrip and the sidebar PlanProgressM
   // #5532: /clear is a driven reset the adapter never sees, so only AoE's own clear drops that plan.
   const { serve, sessionId } = await startAcpSession(spawnServe, {
     title: "story-plan-cleared",
+    tool: "claude",
     fakeAcpScript: script(
       endTurn(planItems("plan", "Write a fix", "Add tests"), chunk("Planned.")),
       endTurn({ sessionUpdate: "plan_removed", planId: "plan" }, chunk("Checklist done.")),

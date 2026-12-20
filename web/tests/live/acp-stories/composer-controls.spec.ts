@@ -69,6 +69,7 @@ const STOP_CASES = [
 test("Stop cancels the turn whatever the agent is doing", async ({ page, spawnServe }) => {
   const { serve, sessionId } = await startAcpSession(spawnServe, {
     title: "story-stop",
+    tool: "claude",
     fakeAcpScript: script(...STOP_CASES.map((c) => endTurn(...c.updates))),
   });
   await openStructuredView(page, serve, sessionId);
