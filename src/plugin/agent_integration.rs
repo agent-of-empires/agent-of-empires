@@ -2635,18 +2635,25 @@ deny = [{ kind = "literal", value = "n" }]
 "#,
         )
         .unwrap();
-        let registry = std::sync::Arc::new(super::super::PluginRegistry::from_test_plugins(vec![
-            super::super::LoadedPlugin {
-                manifest,
-                enabled: true,
-                trust: aoe_plugin_api::TrustLevel::Community,
-                validation: super::super::registry::ValidationState::Local,
-                source: None,
-                dir: None,
-                manifest_hash: String::new(),
-                granted: true,
-            },
-        ]));
+        let _registry = super::super::install_test_registry(vec![super::super::LoadedPlugin {
+            manifest,
+            enabled: true,
+            trust: aoe_plugin_api::TrustLevel::Community,
+            validation: super::super::registry::ValidationState::Local,
+            source: None,
+            dir: None,
+            manifest_hash: String::new(),
+            granted: true,
+        }]);
+        let registry = super::super::registry();
+        assert_eq!(
+            crate::agents::resume_command("example-helper", "abc-1").as_deref(),
+            Some("/resume abc-1")
+        );
+        assert_eq!(
+            crate::agents::resume_command("example-helper", "a b; rm"),
+            None
+        );
         let agent = declared_agent(registry.clone(), "example-helper", std::iter::empty()).unwrap();
         let mut instance = Instance::new("generic-capture", "/tmp");
         instance.tool = "example-helper".into();
@@ -2661,11 +2668,6 @@ deny = [{ kind = "literal", value = "n" }]
                 assert_eq!(definition.oneshot_model_flag(), Some("--model"));
                 assert_eq!(definition.session_name_flag, Some("--label"));
                 assert_eq!(definition.oneshot_cheap_model(), Some("tiny"));
-                assert_eq!(
-                    definition.resume_command_for("abc-1").as_deref(),
-                    Some("/resume abc-1")
-                );
-                assert_eq!(definition.resume_command_for("a b; rm"), None);
                 let capture = definition.session_support.unwrap().capture.unwrap();
                 assert_eq!(capture.backend, crate::agents::SessionCaptureBackend::Omp);
                 assert_eq!(
