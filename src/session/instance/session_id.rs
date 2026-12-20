@@ -233,8 +233,8 @@ impl Instance {
                 }
                 None => stored,
             };
-            // A plugin's absence report for the last launch's minted id. The pin is spent either way.
-            let reported_unwritten = self.unwritten_pin.take().is_some_and(|pin| {
+            // A plugin's absence report for the last launch's minted id; commit clears it.
+            let reported_unwritten = self.unwritten_pin.as_ref().is_some_and(|pin| {
                 pin.session_id == stored
                     && crate::plugin::agent_integration::active_launch(self)
                         == Some(pin.launch_id.as_str())

@@ -4305,7 +4305,7 @@ preassign = true
             (Some("stored-id".into()), true)
         );
 
-        // An absence report starts the id fresh only for the launch it names, and is spent either way.
+        // An absence report starts the id fresh only for the launch it names.
         for (pin, fresh) in [
             (Some(("stored-id", "last")), true),
             (Some(("stored-id", "earlier")), false),
@@ -4328,7 +4328,6 @@ preassign = true
                 (Some("stored-id".into()), !fresh),
                 "{pin:?}"
             );
-            assert!(inst.unwritten_pin.is_none(), "{pin:?}");
         }
     }
 
