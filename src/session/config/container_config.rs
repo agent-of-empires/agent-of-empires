@@ -369,7 +369,7 @@ fn launch_config_mounts(
         Ok(declared_rows) => declared_rows,
         Err(reason) => {
             tracing::warn!(target: "plugin.agents", tool = %entry.tool,
-                "ignoring a takeover's sandbox_mounts: {reason}");
+                reason = %reason, "ignoring a takeover's sandbox_mounts");
             return rows.into();
         }
     };
@@ -824,24 +824,33 @@ fn rewrite_home_paths(
                     .eq_ignore_ascii_case(name)
             })
         });
-        let oversized = std::fs::symlink_metadata(sandbox_dir.join(rel))
-            .is_ok_and(|metadata| metadata.len() > STORE_FILE_READ_MAX);
-        if names_credential || oversized {
-            tracing::warn!(target: "session.profile", "Not rewriting home paths in {file}");
+        if names_credential {
+            tracing::warn!(target: "session.profile", file = %file, "Not rewriting home paths in the credential file");
             continue;
         }
-        let content = match crate::session::read_file_no_follow(sandbox_dir, rel) {
-            Ok(Some(content)) if content.len() as u64 <= STORE_FILE_READ_MAX => content,
-            Ok(_) => continue,
+        let content = match crate::session::read_file_no_follow_capped(
+            sandbox_dir,
+            rel,
+            STORE_FILE_READ_MAX,
+        ) {
+            Ok(Some(bytes)) if bytes.len() as u64 > STORE_FILE_READ_MAX => {
+                tracing::warn!(target: "session.profile", file = %file, "Not rewriting home paths in an oversized file");
+                continue;
+            }
+            Ok(Some(bytes)) => match String::from_utf8(bytes) {
+                Ok(content) => content,
+                Err(_) => continue,
+            },
+            Ok(None) => continue,
             Err(e) => {
-                tracing::warn!(target: "session.profile", "Failed to read {file}: {e:#}");
+                tracing::warn!(target: "session.profile", file = %file, error = %e, "Failed to read file");
                 continue;
             }
         };
         let mut value: serde_json::Value = match serde_json::from_str(&content) {
             Ok(value) => value,
             Err(e) => {
-                tracing::warn!(target: "session.profile", "Failed to parse {file}: {e}");
+                tracing::warn!(target: "session.profile", file = %file, error = %e, "Failed to parse file");
                 continue;
             }
         };
@@ -850,7 +859,7 @@ fn rewrite_home_paths(
                 .map_err(anyhow::Error::from)
                 .and_then(|bytes| crate::session::replace_file_no_follow(sandbox_dir, rel, &bytes));
             if let Err(e) = written {
-                tracing::warn!(target: "session.profile", "Failed to write {file}: {e:#}");
+                tracing::warn!(target: "session.profile", file = %file, error = %e, "Failed to write file");
             }
         }
     }
@@ -951,11 +960,8 @@ fn read_keychain_credential(service: &str) -> Result<Option<String>> {
     }
 
     if output.stdout.len() as u64 > STORE_FILE_READ_MAX {
-        tracing::warn!(target: "session.profile",
-            "Keychain entry for service '{}' is larger than {} bytes",
-            service,
-            STORE_FILE_READ_MAX
-        );
+        tracing::warn!(target: "session.profile", service = %service,
+            max = STORE_FILE_READ_MAX, "Keychain entry is larger than the cap");
         return Ok(None);
     }
     let content = String::from_utf8_lossy(&output.stdout);
@@ -1010,16 +1016,35 @@ fn shared_credential_path(sandbox_dir: &Path, name: &str) -> Option<PathBuf> {
 /// planted there is not followed; the host file is the user's own.
 fn read_credential_file(dir: &Path, name: &str, follow: SymlinkPolicy) -> Result<Option<String>> {
     let path = dir.join(name);
-    let metadata = match follow {
-        SymlinkPolicy::Follow => std::fs::metadata(&path),
-        SymlinkPolicy::Never => std::fs::symlink_metadata(&path),
+    let content = match follow {
+        SymlinkPolicy::Follow => {
+            let oversized =
+                std::fs::metadata(&path).is_ok_and(|metadata| metadata.len() > STORE_FILE_READ_MAX);
+            if oversized {
+                tracing::warn!(target: "session.profile", path = %path.display(),
+                    max = STORE_FILE_READ_MAX, "Ignoring file larger than the cap");
+                return Ok(None);
+            }
+            follow.read(&path)?
+        }
+        SymlinkPolicy::Never => {
+            let bytes = crate::session::read_file_no_follow_capped(
+                dir,
+                Path::new(name),
+                STORE_FILE_READ_MAX,
+            )?;
+            if bytes
+                .as_ref()
+                .is_some_and(|bytes| bytes.len() as u64 > STORE_FILE_READ_MAX)
+            {
+                tracing::warn!(target: "session.profile", path = %path.display(),
+                    max = STORE_FILE_READ_MAX, "Ignoring file larger than the cap");
+                return Ok(None);
+            }
+            bytes.and_then(|bytes| String::from_utf8(bytes).ok())
+        }
     };
-    if metadata.is_ok_and(|metadata| metadata.len() > STORE_FILE_READ_MAX) {
-        tracing::warn!(target: "session.profile",
-            "Ignoring {}: larger than {STORE_FILE_READ_MAX} bytes", path.display());
-        return Ok(None);
-    }
-    if let Some(content) = follow.read(&path)? {
+    if let Some(content) = content {
         return Ok(Some(content).filter(|content| !content.trim().is_empty()));
     }
     match std::fs::symlink_metadata(&path) {
@@ -1079,7 +1104,7 @@ impl CredentialFold {
 ///
 /// Candidates are the store's private copy (left by the v027 move or by a
 /// login before the file was shared), the host file and the macOS Keychain,
-/// the freshest by `expiresAt` winning among those `fold` admits; see
+/// the freshest by declared expiry winning among those `fold` admits; see
 /// [`CredentialFold`]. Only the winner's
 /// credential replaces the file's, so what the agent keeps beside it
 /// survives. The file is written in place: a rename would leave every running

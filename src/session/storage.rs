@@ -389,6 +389,14 @@ pub fn read_file_no_follow_bytes(root: &Path, rel: &Path) -> Result<Option<Vec<u
     read_file_no_follow_impl(root, rel, || {})
 }
 
+/// [`read_file_no_follow_bytes`] reading at most `max + 1` bytes from the open
+/// descriptor, so a file grown after any earlier size check cannot exhaust
+/// memory. A result longer than `max` means the file is over it.
+#[cfg(unix)]
+pub fn read_file_no_follow_capped(root: &Path, rel: &Path, max: u64) -> Result<Option<Vec<u8>>> {
+    open_no_follow(root, rel, max, || {}).map(|entry| entry.map(|entry| entry.bytes))
+}
+
 /// Delete `root`/`rel` when it is a regular file whose bytes satisfy `matches`.
 ///
 /// The unlink runs through the parent-directory descriptor the no-follow walk
@@ -406,7 +414,7 @@ pub fn remove_file_no_follow_if(
     use nix::sys::stat::fstatat;
     use nix::unistd::{unlinkat, UnlinkatFlags};
 
-    let Some(entry) = open_no_follow(root, rel, || {})? else {
+    let Some(entry) = open_no_follow(root, rel, u64::MAX, || {})? else {
         return Ok(false);
     };
     if !matches(&entry.bytes) {
@@ -438,7 +446,7 @@ fn read_file_no_follow_impl(
     rel: &Path,
     after_inspect: impl FnOnce(),
 ) -> Result<Option<Vec<u8>>> {
-    open_no_follow(root, rel, after_inspect).map(|entry| entry.map(|entry| entry.bytes))
+    open_no_follow(root, rel, u64::MAX, after_inspect).map(|entry| entry.map(|entry| entry.bytes))
 }
 
 /// A regular file read through the no-follow walk, with the descriptor of the
@@ -456,6 +464,7 @@ struct AnchoredEntry {
 fn open_no_follow(
     root: &Path,
     rel: &Path,
+    max: u64,
     after_inspect: impl FnOnce(),
 ) -> Result<Option<AnchoredEntry>> {
     use nix::fcntl::{open, openat, OFlag};
@@ -480,7 +489,7 @@ fn open_no_follow(
     // `O_PATH` pins the entry without invoking a FIFO or device open, so a swap after
     // this point cannot redirect the read.
     #[cfg(target_os = "linux")]
-    let (before, mut file) = {
+    let (before, file) = {
         let pinned = openat(
             &dir,
             file_name,
@@ -533,7 +542,11 @@ fn open_no_follow(
         return Ok(None);
     }
     let mut bytes = Vec::new();
-    if file.read_to_end(&mut bytes).is_err() {
+    if file
+        .take(max.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
         return Ok(None);
     }
     Ok(Some(AnchoredEntry {
@@ -560,6 +573,21 @@ pub fn read_file_no_follow_bytes(root: &Path, rel: &Path) -> Result<Option<Vec<u
         .is_ok_and(|metadata| metadata.is_file())
         .then(|| fs::read(&path).ok())
         .flatten())
+}
+
+#[cfg(not(unix))]
+pub fn read_file_no_follow_capped(root: &Path, rel: &Path, max: u64) -> Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    split_no_follow_rel(rel, "read_file_no_follow")?;
+    let path = root.join(rel);
+    if !fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_file()) {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    Ok(fs::File::open(&path)
+        .and_then(|file| file.take(max.saturating_add(1)).read_to_end(&mut bytes))
+        .is_ok()
+        .then_some(bytes))
 }
 
 #[cfg(not(unix))]
@@ -5221,6 +5249,16 @@ mod tests {
             read_file_no_follow(&root, Path::new("../outside/host-secret")).is_err(),
             "a path that leaves the anchor is rejected"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_file_no_follow_capped_stops_one_byte_past_the_cap() {
+        let tmp = tempdir().unwrap();
+        fs::write(tmp.path().join("big"), [b'x'; 64]).unwrap();
+        let read = |max| read_file_no_follow_capped(tmp.path(), Path::new("big"), max);
+        assert_eq!(read(63).unwrap().unwrap().len(), 64, "over the cap");
+        assert_eq!(read(64).unwrap().unwrap().len(), 64, "at the cap");
     }
 
     #[cfg(target_os = "linux")]
