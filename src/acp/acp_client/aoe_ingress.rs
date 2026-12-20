@@ -92,8 +92,9 @@ impl AoeIngress {
     }
 
     /// Whether the hello claims `primitive`, so core skips its own agent-specific reading.
+    /// A lost integration claims nothing, so core's reading returns.
     pub(super) fn handles(&self, primitive: Primitive) -> bool {
-        self.handled().contains(primitive)
+        !self.lost.load(Ordering::Relaxed) && self.handled().contains(primitive)
     }
 
     pub(super) fn set_loading_history(&self, loading: bool) {
@@ -496,6 +497,15 @@ mod tests {
         }
         let aoe = json!({"v":4,"key":"over","after_adapter_sequence":u64::MAX});
         assert_eq!(ids(i.ingest(frame("over", aoe), true, 0, 0)), ["over"]);
+    }
+
+    #[test]
+    fn a_lost_integration_handles_nothing() {
+        let i = ingress(true);
+        i.begin_connection(true, Handled::from_iter([Primitive::RateLimit]));
+        assert!(i.handles(Primitive::RateLimit));
+        i.ingest(frame("bad", json!({"v": 4})), true, 0, 0);
+        assert!(!i.handles(Primitive::RateLimit));
     }
 
     #[test]
