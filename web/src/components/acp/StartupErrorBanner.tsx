@@ -140,7 +140,7 @@ function specificRemediation(
     return (
       <>
         <strong>{hint.title}</strong> {hint.body}
-        {hint.docs_url && /^https?:\/\//.test(hint.docs_url) && (
+        {hint.docs_url && /^https:\/\//.test(hint.docs_url) && (
           <>
             {" "}
             See{" "}
