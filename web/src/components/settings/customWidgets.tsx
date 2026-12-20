@@ -41,10 +41,12 @@ async function saveTheme(save: CustomWidgetProps["save"], name: string) {
   if (await didSave(save(name))) dispatchThemePickerChanged();
 }
 
-/** Theme picker. Until a theme is picked, the painted one shows as checked. */
+/** What the Daemon and the terminal app use while no theme is picked. */
+const DEFAULT_THEME = "zinc";
+
+/** Theme picker. Until a theme is picked, the default one shows as checked. */
 export function ThemeNameWidget({ value, save, row }: Pick<CustomWidgetProps, "value" | "save" | "row">) {
   const [themes, setThemes] = useState<ThemeChoice[]>([]);
-  const painted = useCurrentTheme()?.name;
   useEffect(() => {
     // Each visit reads the palettes again, so one changed since the last visit (a plugin update) shows.
     forgetThemeSwatches();
@@ -55,7 +57,7 @@ export function ThemeNameWidget({ value, save, row }: Pick<CustomWidgetProps, "v
   return (
     <ThemeSwatchGrid
       themes={themes}
-      value={typeof value === "string" && value ? value : (painted ?? "")}
+      value={typeof value === "string" && value ? value : DEFAULT_THEME}
       labelledBy={row.labelId}
       describedBy={row.describedBy}
       onChange={(name) => void saveTheme(save, name)}
@@ -65,7 +67,7 @@ export function ThemeNameWidget({ value, save, row }: Pick<CustomWidgetProps, "v
 
 /** The web's own theme, empty while it shares the terminal app's. Turning it on starts from the painted theme. */
 export function WebThemeWidget({ descriptor, value, save, row }: CustomWidgetProps) {
-  const painted = useCurrentTheme()?.name ?? "zinc";
+  const painted = useCurrentTheme()?.name;
   const on = typeof value === "string" && value !== "";
   const gridLabel = useId();
   return (
@@ -75,7 +77,8 @@ export function WebThemeWidget({ descriptor, value, save, row }: CustomWidgetPro
           label={descriptor.label}
           row={row}
           checked={on}
-          onChange={(next) => void saveTheme(save, next ? painted : "")}
+          disabled={!on && !painted}
+          onChange={(next) => void saveTheme(save, next && painted ? painted : "")}
         />
       </div>
       {on && (
