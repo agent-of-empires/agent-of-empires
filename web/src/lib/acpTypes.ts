@@ -1220,6 +1220,10 @@ export function transcriptRowToActivity(row: TranscriptRow, sessionId: string): 
   };
 }
 
+/** A page and the live updates can cross, so a prompt sent again under its id keeps its later attempt. */
+const laterAttempt = (held: ActivityRow, row: ActivityRow) =>
+  (held.promptSeq ?? 0) > (row.promptSeq ?? 0) ? held : row;
+
 /** Update a row already present; a sparse `tool_start` folded on a later replay page must not clobber a richer one. */
 function mergeServerRow(prev: ActivityRow, row: ActivityRow): ActivityRow {
   if (prev.kind === "tool_start" && row.kind === "tool_start" && prev.tool && row.tool) {
@@ -1233,7 +1237,7 @@ function mergeServerRow(prev: ActivityRow, row: ActivityRow): ActivityRow {
       at: merged.started_at,
     };
   }
-  return row;
+  return laterAttempt(prev, row);
 }
 
 /**
@@ -1335,7 +1339,7 @@ export function patchServerRow(existing: ActivityRow[], row: ActivityRow): Activ
   if (prev.tool?.raw_name && row.tool && row.tool.raw_name !== prev.tool.raw_name) {
     next[idx] = { ...row, tool: { ...row.tool, raw_name: prev.tool.raw_name } };
   } else {
-    next[idx] = row;
+    next[idx] = laterAttempt(prev, row);
   }
   return next;
 }
@@ -2259,20 +2263,22 @@ function mergeToolStart(prev: ToolCall, incoming: ToolCall): ToolCall {
 
 /**
  * Prepend an older page, merging a `tool_start` split across the page seam into the tail's synthesized placeholder.
- * A row the tail already has stays there: a prompt sent again under its id is in both pages.
+ * A row the tail already has stays there, with its later attempt: a prompt sent again under its id is in both pages.
  */
 export function mergePrependedActivity(olderRows: ActivityRow[], tailRows: ActivityRow[]): ActivityRow[] {
   const startIndexById = new Map<string, number>();
   tailRows.forEach((row, i) => {
     if (row.kind === "tool_start" && row.toolCallId) startIndexById.set(row.toolCallId, i);
   });
-  const held = new Set(tailRows.map((row) => row.id));
+  const held = new Map(tailRows.map((row, i) => [row.id, i]));
   let tail = tailRows;
   const prepended: ActivityRow[] = [];
   for (const row of olderRows) {
     const idx = row.kind === "tool_start" && row.toolCallId ? startIndexById.get(row.toolCallId) : undefined;
     if (idx === undefined) {
-      if (!held.has(row.id)) prepended.push(row);
+      const at = held.get(row.id);
+      if (at === undefined) prepended.push(row);
+      else if ((row.promptSeq ?? 0) > (tail[at]!.promptSeq ?? 0)) tail = tail.with(at, row);
       continue;
     }
     const existing = tail[idx];

@@ -353,6 +353,29 @@ describe("a labelled prompt whose row is gone", () => {
     expect(labels(retried)).toEqual([]);
   });
 
+  describe("a prompt whose attempts arrive out of order", () => {
+    const attempt = (promptSeq: number, rest: Partial<ActivityRow> = {}) => row("p1", { promptSeq }, rest);
+    const failure = { outcome: "refused" as const, reason: "worker gone", attempt: 4 };
+    const failed: Action = {
+      kind: "frame",
+      frame: { session_id: "s", seq: 5, event: { PromptHandoffFailed: { row_id: "p1", failure } } },
+    };
+    const page = (r: ActivityRow): Action => ({ kind: "frames", frames: [], rows: [r] });
+    const older = (r: ActivityRow): Action => ({ kind: "prepend", rows: [r], oldestSeq: 1 });
+    const patch = (r: ActivityRow): Action => ({ kind: "transcript_patch", row: r });
+    const first = attempt(4, { notSent: true });
+    it.each([
+      ["a replayed page read before the live retry", [patch(first), failed, patch(attempt(60)), page(attempt(4))]],
+      ["a replayed page that has the label", [patch(first), failed, patch(attempt(60)), page(first)]],
+      ["an older page that has the retry", [patch(first), failed, older(attempt(60))]],
+      ["a live update older than the page", [page(attempt(60)), failed, patch(first)]],
+    ] as [string, Action[]][])("keeps the later one after %s", (_name, actions) => {
+      const next = run(emptyAcpState(), ...actions);
+      expect(next.activity.map((r) => [r.id, r.promptSeq])).toEqual([["p1", 60]]);
+      expect(labels(next)).toEqual([]);
+    });
+  });
+
   it("is added back after the last row, with its text", () => {
     const next = sent({ kind: "rollback_optimistic_prompt", id: "p1" }, refuse);
     expect(next.optimisticRows[0]).toMatchObject({ text: "lost", afterId: "a1", sendFailure: "403" });

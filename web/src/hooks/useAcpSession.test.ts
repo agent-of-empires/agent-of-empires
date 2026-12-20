@@ -608,6 +608,41 @@ describe("recent-first cold open + loadOlder (#2236)", () => {
     expect(lastSocket().url).toContain("/acp/ws?since=50&handoffs=1&");
   });
 
+  it("keeps a live retry when lag recovery's page, read before it, arrives after it", async () => {
+    const sid = "sess-lag-retry";
+    const prompt = { id: "p1", kind: "user_prompt", at: "t", text: "lost" } as const;
+    const handoff_failure = { outcome: "refused", reason: "worker gone", attempt: 4 } as const;
+    const first = { ...prompt, prompt_seq: 4, handoff_failure };
+    cacheSet(sid, { ...emptyAcpState(), lastSeq: 5, oldestSeq: 1 });
+    const release = Promise.withResolvers<void>();
+    let lagging = false;
+    let heldRequests = 0;
+    installAcpFakes(({ url }) => {
+      if (!url.includes("/acp/replay")) return undefined;
+      const rows = new URL(url, "http://x").searchParams.get("view") === "rows" ? [first] : null;
+      const page = json({ frames: [], rows, lost: false, highest_seq: 5 });
+      if (!lagging) return page;
+      heldRequests += 1;
+      return release.promise.then(() => page);
+    });
+    const { result } = await openSession(sid);
+    const shown = () => result.current.state.activity.map((r) => [r.promptSeq, r.notSent]);
+    await vi.waitFor(() => expect(shown()).toEqual([[4, true]]));
+
+    const event = { PromptHandoffFailed: { row_id: "p1", failure: handoff_failure } };
+    lastSocket().message({ session_id: sid, seq: 5, event });
+    lagging = true;
+    lastSocket().message({ kind: "lagged", skipped: 3 });
+    await vi.waitFor(() => expect(heldRequests).toBe(2));
+    const retried = { ...prompt, prompt_seq: 60 };
+    lastSocket().message({ kind: "transcript_delta", seq: 60, delta: { Patch: { id: "p1", row: retried } } });
+    expect(shown()).toEqual([[60, undefined]]);
+
+    release.resolve();
+    await vi.waitFor(() => expect(result.current.state.lagged).toBe(false));
+    expect(shown()).toEqual([[60, undefined]]);
+  });
+
   it("drops an older page still in flight when the cursor reset reloads the tail", async () => {
     let releaseOlder: (res: Response) => void = () => {};
     let olderStarted = false;
