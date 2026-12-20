@@ -124,7 +124,7 @@ function ModeSheet({
   return (
     <ComposerSheet title="Mode" label="Mode" testId="mode-sheet" onClose={onClose}>
       <p className="px-1 pb-2 text-meta text-text-secondary">{channel.label}</p>
-      <div role="radiogroup" aria-label="Mode" className="flex flex-col gap-1">
+      <div role="group" aria-label="Mode" className="flex flex-col gap-1">
         {channel.modes.map((opt) => {
           const isActive = opt.id === channel.activeId;
           const isPending = opt.id === channel.pendingId;
@@ -132,8 +132,7 @@ function ModeSheet({
             <button
               key={opt.id}
               type="button"
-              role="radio"
-              aria-checked={isActive}
+              aria-pressed={isActive}
               disabled={isPending}
               data-testid={`mobile-mode-option-${opt.id}`}
               onClick={() => select(opt.id)}
@@ -176,7 +175,7 @@ function currentChoiceName(row: MobileChoiceRow): string {
 }
 
 function ChangedLine() {
-  return <span className="block text-meta text-brand-400">Changed for this Session</span>;
+  return <span className="block text-meta text-brand-400">Changed since you opened this</span>;
 }
 
 function RunOptionsSheet({
@@ -270,7 +269,7 @@ function RunOptionsSheet({
               </button>
               {isExpanded && (
                 <div id={listId} className="mb-1 ml-3 border-l border-surface-700/50 pl-2">
-                  <div role="radiogroup" aria-label={row.name} className="flex flex-col gap-0.5">
+                  <div role="group" aria-label={row.name} className="flex flex-col gap-0.5">
                     {row.options.map((opt) => {
                       const isCurrent = opt.value === row.current;
                       const isPending = pending === opt.value;
@@ -278,8 +277,7 @@ function RunOptionsSheet({
                         <button
                           key={opt.value}
                           type="button"
-                          role="radio"
-                          aria-checked={isCurrent}
+                          aria-pressed={isCurrent}
                           disabled={isPending || !!row.lockedReason}
                           data-testid={`mobile-option-${row.id}-value-${opt.value}`}
                           onClick={() => {
@@ -424,17 +422,8 @@ export function MobileComposerControls({
   const changed = hasChangedMobileOption(rows, baseline);
   const showOptions = rows.length > 0;
   const [sheet, setSheet] = useState<"mode" | "options" | null>(null);
-  const returnFocusRef = useRef<HTMLButtonElement | null>(null);
-
-  const open = (kind: "mode" | "options", el: HTMLButtonElement) => {
-    returnFocusRef.current = el;
-    setSheet(kind);
-  };
-  const close = () => {
-    const target = returnFocusRef.current;
-    setSheet(null);
-    requestAnimationFrame(() => target?.focus({ preventScroll: true }));
-  };
+  const open = (kind: "mode" | "options") => setSheet(kind);
+  const close = () => setSheet(null);
 
   if (!channel && !showOptions) return null;
   const currentMode = channel ? (channel.modes.find((m) => m.id === channel.activeId) ?? channel.modes[0]!) : null;
@@ -449,9 +438,9 @@ export function MobileComposerControls({
           aria-expanded={sheet === "mode"}
           title={currentMode.description || `Mode: ${currentMode.name}`}
           aria-label={`Mode: ${currentMode.name}`}
-          onClick={(e) => open("mode", e.currentTarget)}
+          onClick={() => open("mode")}
           className={[
-            "inline-flex min-h-11 min-w-11 max-w-[7rem] shrink-0 items-center gap-1 rounded-md border px-2 py-1 text-[11px] md:text-meta font-medium",
+            "inline-flex min-h-11 min-w-11 max-w-[7rem] shrink-0 items-center gap-1 rounded-md border px-1.5 py-1 text-[11px] font-medium",
             "transition-colors",
             modeTone(channel.activeId).chip,
           ].join(" ")}
@@ -466,9 +455,9 @@ export function MobileComposerControls({
           data-testid="composer-options-chip"
           aria-haspopup="dialog"
           aria-expanded={sheet === "options"}
-          aria-label={changed ? "Options, changed for this Session" : "Options"}
-          onClick={(e) => open("options", e.currentTarget)}
-          className="inline-flex min-h-11 shrink-0 items-center gap-1 rounded-md border border-surface-700 bg-surface-800/60 px-2 py-1 text-[11px] md:text-meta font-medium text-text-secondary transition-colors hover:border-brand-600/60 hover:text-text-primary"
+          aria-label={changed ? "Options, changed since you opened this" : "Options"}
+          onClick={() => open("options")}
+          className="inline-flex min-h-11 shrink-0 items-center gap-1 rounded-md border border-surface-700 bg-surface-800/60 px-1.5 py-1 text-[11px] font-medium text-text-secondary transition-colors hover:border-brand-600/60 hover:text-text-primary"
         >
           <span>Options</span>
           {changed && (

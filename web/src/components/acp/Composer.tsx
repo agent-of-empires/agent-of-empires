@@ -469,23 +469,32 @@ export function Composer(props: Props) {
             {/* The left cluster wraps rather than scrolls, which would clip the upward model dropdown. */}
             <div
               data-testid="composer-footer"
-              className="flex flex-wrap items-end gap-x-2 gap-y-1 border-t border-surface-800/60 px-2 pb-2 pt-1.5"
+              className={`flex flex-wrap items-end gap-y-1 border-t border-surface-800/60 pb-2 pt-1.5 ${
+                phoneLayout ? "gap-x-1 px-1" : "gap-x-2 px-2"
+              }`}
             >
-              <div className="flex min-w-0 flex-1 basis-64 flex-wrap items-center gap-x-1 gap-y-1">
+              <div
+                className={`flex min-w-0 flex-1 basis-64 flex-wrap items-center gap-y-1 ${
+                  phoneLayout ? "gap-x-px" : "gap-x-1"
+                }`}
+              >
                 <ToolbarButton
                   icon={<AtSign className="h-3.5 w-3.5" />}
                   label="Add file context (@)"
                   hint={phoneLayout ? undefined : "@"}
+                  phone={phoneLayout}
                   onClick={() => insertAtCaret(taRef, "@")}
                 />
                 <ToolbarButton
                   icon={<Slash className="h-3.5 w-3.5" />}
                   label="Slash command (/)"
                   hint={phoneLayout ? undefined : "/"}
+                  phone={phoneLayout}
                   onClick={() => insertAtCaret(taRef, "/")}
                 />
                 <ToolbarButton
                   icon={<Paperclip className="h-3.5 w-3.5" />}
+                  phone={phoneLayout}
                   label={
                     attachments.enabled
                       ? "Attach files (image / audio / resource)"
@@ -513,6 +522,7 @@ export function Composer(props: Props) {
                   <ToolbarButton
                     icon={<Mic className="h-3.5 w-3.5" />}
                     label="Voice mode"
+                    phone={phoneLayout}
                     onClick={props.onOpenVoice}
                   />
                 )}
@@ -536,7 +546,9 @@ export function Composer(props: Props) {
                       authStatus={props.authStatus}
                       signIn={props.signIn}
                     />
-                    {!phoneOptionsSheet && <AuthStatusHint authStatus={props.authStatus} signIn={props.signIn} />}
+                    {(!phoneOptionsSheet || props.authStatus?.kind === "none") && (
+                      <AuthStatusHint authStatus={props.authStatus} signIn={props.signIn} />
+                    )}
                   </>
                 ) : (
                   <>

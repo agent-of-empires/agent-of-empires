@@ -127,6 +127,11 @@ test("the phone footer keeps mode and options in compact chips on one row", asyn
   expect(footerBox.height).toBeLessThan(60);
   expect(modeBox.height).toBeGreaterThanOrEqual(44);
   expect(optionsBox.height).toBeGreaterThanOrEqual(44);
+  for (const name of ["Add file context (@)", "Slash command (/)"]) {
+    const box = (await page.getByRole("button", { name }).boundingBox())!;
+    expect(box.height).toBeGreaterThanOrEqual(44);
+    expect(box.width).toBeGreaterThanOrEqual(44);
+  }
   expect(Math.abs(modeBox.y - optionsBox.y)).toBeLessThan(6);
   expect(modeBox.y + modeBox.height).toBeGreaterThan(sendBox.y);
   expect(sendBox.y + sendBox.height).toBeGreaterThan(modeBox.y);
@@ -140,10 +145,10 @@ test("the Mode sheet lists the channel's modes, switches mode and returns focus 
   const sheet = page.getByRole("dialog", { name: "Mode" });
   await expect(sheet).toBeVisible();
   const plan = sheet.getByTestId("mobile-mode-option-plan");
-  await expect(sheet.getByTestId("mobile-mode-option-code")).toHaveAttribute("aria-checked", "true");
+  await expect(sheet.getByTestId("mobile-mode-option-code")).toHaveAttribute("aria-pressed", "true");
   await plan.tap();
   await expect.poll(() => mock.configOptionBodies).toContainEqual({ config_id: "mode", value: "plan" });
-  await expect(plan).toHaveAttribute("aria-checked", "true");
+  await expect(plan).toHaveAttribute("aria-pressed", "true");
 
   await page.keyboard.press("Escape");
   await expect(sheet).toBeHidden();
@@ -189,7 +194,7 @@ test("the Run options sheet groups model, effort, toggles and provider, and mark
       config_id: "model",
       value: "claude-sonnet-4-6",
     });
-  await expect(sheet.getByTestId("mobile-option-row-model")).toContainText("Changed for this Session");
+  await expect(sheet.getByTestId("mobile-option-row-model")).toContainText("Changed since you opened this");
 
   await sheet.getByTestId("mobile-option-row-effort").tap();
   await sheet.getByTestId("mobile-option-effort-value-high").tap();
@@ -201,7 +206,7 @@ test("the Run options sheet groups model, effort, toggles and provider, and mark
 
   await page.keyboard.press("Escape");
   await expect(sheet).toBeHidden();
-  await expect(chip).toHaveAttribute("aria-label", "Options, changed for this Session");
+  await expect(chip).toHaveAttribute("aria-label", "Options, changed since you opened this");
   await expect(page.getByTestId("composer-options-dot")).toBeVisible();
 
   // Returning to the first values clears the marker.
@@ -219,6 +224,7 @@ test("the Run options sheet groups model, effort, toggles and provider, and mark
 
 test("a logged-out phone reaches the sign-in steps from the Options sheet in one tap", async ({ page }) => {
   await openPhoneComposer(page, { kind: "none", label: "Not logged in" });
+  await expect(page.getByTestId("composer-footer").getByRole("button", { name: "Not logged in" })).toBeVisible();
   await page.getByTestId("composer-options-chip").tap();
   const sheet = page.getByRole("dialog", { name: "Run options" });
   await expect(sheet.getByTestId("mobile-options-plan-line")).toContainText("50%");

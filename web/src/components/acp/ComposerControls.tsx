@@ -98,12 +98,14 @@ export function ToolbarButton({
   icon,
   label,
   hint,
+  phone = false,
   disabled,
   onClick,
 }: {
   icon: React.ReactNode;
   label: string;
   hint?: string;
+  phone?: boolean;
   disabled?: boolean;
   onClick?: () => void;
 }) {
@@ -116,6 +118,7 @@ export function ToolbarButton({
       onClick={onClick}
       className={[
         "inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] md:text-meta text-text-dim",
+        phone ? "min-h-11 min-w-11 justify-center" : "",
         "hover:bg-surface-800 hover:text-text-secondary",
         "disabled:cursor-not-allowed disabled:opacity-60 disabled:hover:bg-transparent disabled:hover:text-text-dim",
         "transition-colors",

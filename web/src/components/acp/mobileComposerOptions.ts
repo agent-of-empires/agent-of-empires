@@ -1,4 +1,4 @@
-// The phone's compact run-options model: which rows a Session offers, and which differ from what it started with.
+// The phone's compact run-options model: which rows a Session offers, and which differ from the first value seen in this page load.
 
 import type { ConfigOptionChoice, ConfigOptionDescriptor } from "../../lib/acpTypes";
 import {
@@ -110,7 +110,7 @@ export function hasChangedMobileOption(rows: readonly MobileOptionRow[], baselin
 
 const baselines = new Map<string, MobileOptionsBaseline>();
 
-/** Seeds the Session's first reported values on first sight; later renders read the same baseline. */
+/** Seeds the first reported values seen in this page load; later renders read the same baseline. */
 export function sessionOptionBaseline(sessionId: string, rows: readonly MobileOptionRow[]): MobileOptionsBaseline {
   const existing = baselines.get(sessionId) ?? { values: {} };
   const next = seedOptionsBaseline(existing, rows);
