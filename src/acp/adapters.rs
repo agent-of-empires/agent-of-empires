@@ -1011,6 +1011,115 @@ mod tests {
         assert!(!installation_is_current(app, "not-an-adapter"));
     }
 
+    /// A plugin's adapter named like core's lives in its own dir, and neither install
+    /// stands in for the other.
+    #[test]
+    fn a_plugin_adapter_never_shares_cores_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = tmp.path();
+        let (binary, package) = ("claude-agent-acp", "@agentclientprotocol/claude-agent-acp");
+        let granted = "ab".repeat(32);
+        let adapter = PluginAdapter {
+            plugin_id: "acme".into(),
+            plugin_dir: app.join("plugin"),
+            binary: binary.into(),
+            upstream_package: package.into(),
+            upstream_pin: "1.0.0".into(),
+            package_dir: "adapter".into(),
+            agent_cli: None,
+            granted_digest: Some(granted.clone()),
+        };
+        let (core, plugin) = (
+            AdapterRef::Core(binary),
+            AdapterRef::Plugin(Box::new(adapter)),
+        );
+        let version = plugin.version_dir(app).unwrap();
+        assert!(version.starts_with(plugin_adapters_dir(app, "acme").unwrap()));
+        assert!(plugin_adapters_dir(app, "..").is_none());
+
+        let installed = version.join("node_modules").join(package);
+        std::fs::create_dir_all(installed.join("dist")).unwrap();
+        std::fs::write(installed.join("dist/index.js"), "").unwrap();
+        let manifest = serde_json::json!({"name": package, "version": "1.0.0", "bin": {binary: "dist/index.js"}});
+        std::fs::write(installed.join("package.json"), manifest.to_string()).unwrap();
+        std::fs::write(version.join(DIGEST_FILE), plugin_install_digest(&granted)).unwrap();
+        assert!(plugin.installed_bin(app).is_some());
+        assert!(
+            core.installed_bin(app).is_none(),
+            "the plugin's copy ran as core's"
+        );
+
+        std::fs::remove_dir_all(&version).unwrap();
+        touch_bin(app, binary);
+        write_digest(app, binary);
+        assert!(core.installed_bin(app).is_some());
+        assert!(
+            plugin.installed_bin(app).is_none(),
+            "core's copy ran as the plugin's"
+        );
+    }
+
+    /// Inputs that fail the lock check, differ from the approved digest, or need an
+    /// install script never reach npm, and leave nothing installed.
+    #[test]
+    fn a_plugin_install_refuses_inputs_it_cannot_trust() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (app, plugin_dir) = (tmp.path().join("app"), tmp.path().join("plugin"));
+        std::fs::create_dir_all(plugin_dir.join("adapter")).unwrap();
+        let adapter = PluginAdapter {
+            plugin_id: "acme".into(),
+            plugin_dir: plugin_dir.clone(),
+            binary: "up".into(),
+            upstream_package: "up".into(),
+            upstream_pin: "1.0.0".into(),
+            package_dir: "adapter".into(),
+            agent_cli: None,
+            granted_digest: None,
+        };
+        let node = ResolvedNode {
+            path: PathBuf::from("/nonexistent/node"),
+            version: "v99.0.0".to_string(),
+            source: NodeSource::Bundled,
+        };
+        let lock = |resolved: &str, scripted: bool| {
+            serde_json::json!({"lockfileVersion": 3, "packages": {
+                "": {"dependencies": {"up": "1.0.0"}},
+                "node_modules/up": {"version": "1.0.0", "resolved": resolved, "integrity": "sha512-a",
+                    "bin": {"up": "x.js"}, "hasInstallScript": scripted}}})
+        };
+        let good = "https://registry.npmjs.org/up/-/up-1.0.0.tgz";
+        let cases = [
+            (
+                "foreign tarball",
+                lock("https://evil.test/up-1.0.0.tgz", false),
+                false,
+            ),
+            ("unapproved lock", lock(good, false), true),
+            ("install script", lock(good, true), false),
+        ];
+        for (label, lock, unapproved) in cases {
+            let dir = plugin_dir.join("adapter");
+            std::fs::write(
+                dir.join("package.json"),
+                r#"{"dependencies": {"up": "1.0.0"}}"#,
+            )
+            .unwrap();
+            std::fs::write(dir.join("package-lock.json"), lock.to_string()).unwrap();
+            let inputs = adapter_lock::read_inputs(&plugin_dir, "adapter").unwrap();
+            let digest = match unapproved {
+                true => "0".repeat(64),
+                false => adapter_lock::inputs_digest(&inputs),
+            };
+            let result = install_plugin(&app, &node, &adapter, &digest, None);
+            let refused = match label {
+                "install script" => matches!(result, Err(AdapterError::NeedsInstallScript(_))),
+                _ => matches!(result, Err(AdapterError::LockMismatch(_))),
+            };
+            assert!(refused, "{label}: {result:?}");
+        }
+        assert!(!app.exists());
+    }
+
     /// A bounded install kills npm's whole process group past its timeout, a lifecycle
     /// script's child included, and leaves no staging dir.
     #[cfg(unix)]

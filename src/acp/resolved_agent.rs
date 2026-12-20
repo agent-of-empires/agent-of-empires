@@ -360,6 +360,43 @@ mod tests {
         );
     }
 
+    /// A takeover without a declared adapter keeps running core's copy; one that declares
+    /// an adapter named like core's runs its own.
+    #[test]
+    fn only_a_declared_adapter_leaves_cores_copy() {
+        use crate::acp::adapters::AdapterRef;
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(temp.path().join("bin")).unwrap();
+        std::fs::write(temp.path().join("bin/proxy"), "").unwrap();
+        let bundled = ResolvedAcpAgent::builtin("claude-code", "claude-agent-acp", &[], "").spec;
+        let declared = |adapter: &str| -> AcpDeclaration {
+            toml::from_str(&format!(
+                "id = \"claude-code\"\ndisplay_name = \"Claude\"\nfailure_policy = \"refuse\"\n\
+                 {adapter}[proxy]\ncommand = \"bin/proxy\"\nprotocol_version = 1\n\
+                 primitive_schema_version = 3\n"
+            ))
+            .unwrap()
+        };
+        let owner = |acp: &AcpDeclaration| {
+            ResolvedAcpAgent::from_plugin("acme", Some(temp.path()), "claude", acp, Some(&bundled))
+                .unwrap()
+                .spec
+                .adapter_ref()
+        };
+        assert_eq!(
+            owner(&declared("")),
+            Some(AdapterRef::Core("claude-agent-acp"))
+        );
+        let own = declared(
+            "[adapter]\nupstream_package = \"@agentclientprotocol/claude-agent-acp\"\n\
+             upstream_pin = \"1.0.0\"\npackage_dir = \"adapter\"\n",
+        );
+        assert!(matches!(
+            owner(&own),
+            Some(AdapterRef::Plugin(p)) if p.binary == "claude-agent-acp" && p.plugin_id == "acme"
+        ));
+    }
+
     #[cfg(unix)]
     #[test]
     fn proxy_command_must_resolve_beneath_the_install_root() {
