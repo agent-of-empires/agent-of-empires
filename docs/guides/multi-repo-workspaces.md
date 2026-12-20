@@ -87,7 +87,7 @@ On filesystems without exclusive rename, AoE places both checkouts inside a uniq
 
 Before moving the primary checkout on the portable path, AoE records both paths and the checkout identity. If the attachment is refused after the move, AoE repairs the original single-repo session at the verified new path. It leaves the old name untouched and does not start the agent automatically at the changed path. If the store is unwritable, the Daemon retries that repair once it can write again. It does not retry the attachment or roll back an unconfirmed store write. Check the session and the Daemon log before retrying. Do not remove a retained checkout that contains work you need.
 
-If neither checkout can be verified and you no longer need the session record or transcript, use `aoe rm --purge --keep-container <session>` without `--delete-worktree` or `--delete-branch`. This abandons the pending attachment without running repository cleanup or hooks. It leaves the Git checkouts and branches in place.
+If neither checkout can be verified and you no longer need the session record or transcript, use `aoe rm --purge --keep-container <session>` without `--delete-worktree` or `--delete-branch`. This abandons the pending attachment without running repository cleanup or hooks. It leaves the Git checkouts and branches in place and includes both recorded checkout paths in the removal result.
 
 To discard an unused checkout left by a failed attachment, inspect the reported path, unlock it if AoE locked it (`git -C <main-repo> worktree unlock <checkout>`), then remove it with `git -C <main-repo> worktree remove <checkout>` without force. If the branch was already published, inspect it before opting to reuse it.
 

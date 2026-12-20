@@ -1566,6 +1566,10 @@ pub(crate) struct PendingAttachMove {
 }
 
 impl PendingAttachMove {
+    pub(crate) fn paths(&self) -> (&Path, &Path) {
+        (&self.from, &self.to)
+    }
+
     fn verify_moved_checkout(&self) -> Result<AnchoredDir> {
         let source = CheckoutSlot::new(&self.from)?;
         let target = CheckoutSlot::new(&self.to)?;
@@ -2953,9 +2957,14 @@ mod tests {
         );
     }
 
-    #[test]
+    #[tokio::test]
     #[serial_test::serial]
-    fn abandon_keeps_an_unverifiable_checkout_and_a_concurrent_original_name() {
+    async fn abandon_keeps_an_unverifiable_checkout_and_reports_both_recorded_paths() {
+        use axum::{
+            extract::{Path as RoutePath, State},
+            response::IntoResponse,
+            Json,
+        };
         let _fallback = PortablePlacement::new();
         let root = tempfile::tempdir().unwrap();
         let profile = "attach-abandon";
@@ -2988,15 +2997,50 @@ mod tests {
         assert!(attach_planned(&store, &row.id, &row, plan, None)
             .unwrap_err()
             .is::<AttachPrimaryRecoveryRequired>());
-        let saved = store.load().unwrap().remove(0);
+        let mut saved = store.load().unwrap().remove(0);
+        saved.source_profile = profile.into();
         let intent = saved.pending_attach_move.as_deref().unwrap();
+        let moved = intent.to.clone();
         let displaced = root.path().join("manually-moved");
         std::fs::rename(&intent.to, &displaced).unwrap();
         std::fs::create_dir(&old).unwrap();
         let occupant = AnchoredDir::open_traversal(&old).unwrap();
 
         assert!(recover_pending_move(&store, &row.id).is_err());
-        abandon_pending_move(&store, &saved).unwrap();
+        let state = crate::server::test_support::build_native_test_app_state(vec![saved]).await;
+        let response = crate::server::api::sessions::delete_session(
+            State(state),
+            RoutePath(row.id.clone()),
+            Some(Json(crate::daemon::DeleteSessionBody {
+                cleanup_intent: Some(crate::daemon::CleanupIntent {
+                    keep_container: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+        )
+        .await
+        .into_response();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .unwrap();
+        assert_eq!(
+            status,
+            axum::http::StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        let crate::daemon::PurgeOutcome::Deleted { messages, .. } =
+            serde_json::from_slice(&body).unwrap()
+        else {
+            panic!("abandon did not return a deletion receipt");
+        };
+        for path in [&old, &moved] {
+            assert!(messages
+                .iter()
+                .any(|message| message.ends_with(path.to_str().unwrap())));
+        }
         assert!(store.load().unwrap().is_empty());
         verify_checkout(&old, &occupant).unwrap();
         assert_eq!(

@@ -123,23 +123,12 @@ pub async fn run(profile: &str, args: RemoveArgs) -> Result<()> {
             cleanup_errors,
         } => {
             for msg in &messages {
-                println!("  {msg}");
+                println!("  {}", super::terminal_text(msg));
             }
             for err in &cleanup_errors {
-                eprintln!("Warning: {err}");
+                eprintln!("Warning: {}", super::terminal_text(err));
             }
         }
-    }
-
-    let abandoned_attach = session
-        .lifecycle_reservation
-        .as_ref()
-        .is_some_and(|reservation| reservation.op == crate::session::LifecycleOperation::Attach);
-    if !args.delete_worktree && session.has_cleanable_worktree && !abandoned_attach {
-        println!(
-            "Worktree preserved at: {} (use --delete-worktree to remove)",
-            session.project_path
-        );
     }
     if session.is_sandboxed && args.keep_container {
         println!("Container preserved (--keep-container)");

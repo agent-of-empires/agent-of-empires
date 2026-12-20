@@ -340,6 +340,12 @@ impl<S: SessionStore + 'static> PurgeTransaction<S> {
         &self.request().instance
     }
 
+    pub(crate) fn retained_worktree_path(&self) -> Option<&str> {
+        let request = self.request();
+        (!request.delete_worktree && request.instance.has_managed_worktree_or_workspace())
+            .then_some(request.instance.project_path.as_str())
+    }
+
     fn adopt_row(&mut self, mut row: Instance) {
         let request = self
             .request

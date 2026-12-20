@@ -118,6 +118,24 @@ async fn purge_session_artifacts_inner(
                 cleanup_errors.push("Structured worker cleanup remains unproven".into());
             }
         }
+        let messages = if abandon_attach {
+            let (original, moved) = instance
+                .pending_attach_move
+                .as_deref()
+                .expect("abandoned row carried the selected attachment intent")
+                .paths();
+            vec![
+                "Session removed; pending attachment abandoned without cleaning either checkout"
+                    .into(),
+                format!("Recorded original checkout path: {}", original.display()),
+                format!("Recorded moved checkout path: {}", moved.display()),
+            ]
+        } else {
+            vec![
+                "Session record dropped after a forced purge failed; worktree files retained"
+                    .into(),
+            ]
+        };
         let cleanup_state = state.clone();
         if let Err(error) = tokio::task::spawn_blocking(move || {
             cleanup_abandoned_native(cleanup_state, instance, abandon_attach)
@@ -130,12 +148,7 @@ async fn purge_session_artifacts_inner(
         }
         release_removed_session_locks(state, id, &profile).await?;
         return Ok(PurgeOutcome::Deleted {
-            messages: vec![if abandon_attach {
-                "Session removed; pending attachment abandoned without cleaning either checkout"
-                    .into()
-            } else {
-                "Session record dropped after a forced purge failed; worktree files retained".into()
-            }],
+            messages,
             cleanup_errors,
         });
     }
@@ -217,6 +230,9 @@ async fn purge_session_artifacts_inner(
         None => transaction,
     };
     let transaction = tokio::task::spawn_blocking(move || transaction.run_hooks()).await??;
+    let retained_worktree = transaction
+        .retained_worktree_path()
+        .map(|path| format!("Worktree preserved at: {path}"));
     let transcript_purged = transaction.instance().is_structured();
     let result = if transcript_purged {
         let mut retirement =
@@ -249,7 +265,7 @@ async fn purge_session_artifacts_inner(
                     // Recovery will prove structured exit before retrying resource teardown.
                     drop(committed);
                     return Ok(PurgeOutcome::Deleted {
-                        messages: Vec::new(),
+                        messages: retained_worktree.into_iter().collect(),
                         cleanup_errors: vec![format!("Session removed, but resources retained because structured shutdown is unproven: {error}")],
                     });
                 }
@@ -295,7 +311,8 @@ async fn purge_session_artifacts_inner(
             }
             anyhow::bail!(result.errors.join("; "));
         }
-        DeletionDisposition::Removed | DeletionDisposition::AlreadyGone => {}
+        DeletionDisposition::Removed => messages.extend(retained_worktree),
+        DeletionDisposition::AlreadyGone => {}
     }
     let cleanup_errors = if result.disposition == DeletionDisposition::AlreadyGone {
         messages.extend(result.errors);
