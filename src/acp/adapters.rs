@@ -1122,7 +1122,7 @@ mod tests {
         std::fs::write(installed.join("package.json"), manifest.to_string()).unwrap();
         std::fs::write(
             version.join(DIGEST_FILE),
-            plugin_install_digest(&granted, plugin.agent_cli.is_some()),
+            plugin_install_digest(&granted, false),
         )
         .unwrap();
         assert!(plugin.installed_bin(app).is_some());
@@ -1200,6 +1200,78 @@ mod tests {
             assert!(refused, "{label}: {result:?}");
         }
         assert!(!app.exists());
+    }
+
+    fn adapter_dirs(parent: &Path) -> Vec<String> {
+        let mut dirs: Vec<String> = std::fs::read_dir(parent)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| !name.starts_with('.'))
+            .collect();
+        dirs.sort();
+        dirs
+    }
+
+    /// An approved lock installs the pinned package's own bin, and a later approved lock
+    /// replaces the old version dir.
+    #[cfg(unix)]
+    #[test]
+    fn a_plugin_install_succeeds_and_upgrades_on_a_lock_change() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let (app, plugin_dir) = (tmp.path().join("app"), tmp.path().join("plugin"));
+        let (root, pkg_dir) = (tmp.path().join("node"), plugin_dir.join("adapter"));
+        let node_bin = root.join("bin").join("node");
+        std::fs::create_dir_all(node_bin.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&pkg_dir).unwrap();
+        let fake_npm = "#!/bin/sh\nmkdir -p node_modules/up/dist\ntouch node_modules/up/dist/x.js\n\
+            echo '{\"name\":\"up\",\"version\":\"1.0.0\",\"bin\":{\"up\":\"dist/x.js\"}}' > node_modules/up/package.json\n";
+        std::fs::write(&node_bin, fake_npm).unwrap();
+        std::fs::set_permissions(&node_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let npm_cli = root.join("lib/node_modules/npm/bin/npm-cli.js");
+        std::fs::create_dir_all(npm_cli.parent().unwrap()).unwrap();
+        std::fs::write(&npm_cli, b"").unwrap();
+        let node = ResolvedNode {
+            path: node_bin,
+            version: "v99.0.0".to_string(),
+            source: NodeSource::Bundled,
+        };
+        std::fs::write(
+            pkg_dir.join("package.json"),
+            r#"{"dependencies": {"up": "1.0.0"}}"#,
+        )
+        .unwrap();
+        let mut adapter = PluginAdapter {
+            plugin_id: "acme".into(),
+            plugin_dir: plugin_dir.clone(),
+            binary: "up".into(),
+            upstream_package: "up".into(),
+            upstream_pin: "1.0.0".into(),
+            package_dir: "adapter".into(),
+            agent_cli: None,
+            granted_digest: None,
+        };
+        let mut install_with = |integrity: &str| {
+            let lock = serde_json::json!({"lockfileVersion": 3, "packages": {
+                "": {"dependencies": {"up": "1.0.0"}},
+                "node_modules/up": {"version": "1.0.0", "integrity": integrity, "bin": {"up": "dist/x.js"},
+                    "resolved": "https://registry.npmjs.org/up/-/up-1.0.0.tgz"}}});
+            std::fs::write(pkg_dir.join("package-lock.json"), lock.to_string()).unwrap();
+            let inputs = adapter_lock::read_inputs(&plugin_dir, "adapter").unwrap();
+            let digest = adapter_lock::inputs_digest(&inputs);
+            install_plugin(&app, &node, &adapter, &digest, None).unwrap();
+            adapter.granted_digest = Some(digest);
+            let bin = adapter.installed_bin(&app).expect("installed");
+            assert!(bin.ends_with("dist/x.js"));
+            adapter.parent(&app).unwrap()
+        };
+        let parent = install_with("sha512-a");
+        let first = adapter_dirs(&parent);
+        install_with("sha512-b");
+        let second = adapter_dirs(&parent);
+        assert_eq!((first.len(), second.len()), (1, 1));
+        assert_ne!(first, second, "the old version dir was not replaced");
     }
 
     /// A bounded install kills npm's whole process group past its timeout, a lifecycle
