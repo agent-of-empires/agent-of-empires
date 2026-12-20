@@ -866,11 +866,15 @@ impl Shared {
         &self,
         result: &Result<PromptResponse, agent_client_protocol::Error>,
     ) -> Option<RateLimitInfo> {
-        let shared = self;
         match result {
             Err(error) => {
-                let limit = shared.prompt_error_limit(error, crate::time::Timestamp::now());
-                if limit.is_some() || !shared.aoe.handles(Handled::RateLimit) {
+                let limit = self.prompt_error_limit(error, crate::time::Timestamp::now());
+                let sent = self
+                    .turn_error
+                    .lock()
+                    .expect("turn error mutex poisoned")
+                    .is_some();
+                if limit.is_some() || sent || !self.aoe.handles(Handled::RateLimit) {
                     return limit;
                 }
             }
@@ -878,12 +882,12 @@ impl Shared {
             Ok(_) => {}
         }
         let info = take_rate_limit_from_captured_rejection(
-            &shared.rate_limit_rejections,
+            &self.rate_limit_rejections,
             crate::time::Timestamp::now(),
         )?;
         info!(
             target: "acp.protocol",
-            session = %shared.session_label,
+            session = %self.session_label,
             resets_at = ?info.resets_at,
             "prompted turn ended on a rejected rate-limit window; parking session"
         );
@@ -1063,13 +1067,25 @@ mod tests {
     }
 
     /// A turn ending in error parks on a kept rejected window only when the proxy handles
-    /// `rate_limit`; otherwise the error text alone decides.
+    /// `rate_limit` and sent no `turn_error`; otherwise the error text or the sent kind decides.
     #[tokio::test]
     async fn an_errored_turn_parks_on_a_kept_window_only_when_rate_limit_is_handled() {
         let plain = agent_client_protocol::Error::internal_error().data("boom");
-        for (handles, parks) in [(&[Handled::RateLimit][..], true), (&[][..], false)] {
+        let auth = || {
+            Some(TurnError {
+                kind: TurnErrorKind::AuthRequired,
+                message: None,
+            })
+        };
+        let rl = &[Handled::RateLimit][..];
+        for (handles, sent, parks) in [
+            (rl, None, true),
+            (&[][..], None, false),
+            (rl, auth(), false),
+        ] {
             let (shared, _event_rx) = echo_shared(false);
             shared.aoe.begin_connection(true, handles);
+            *shared.turn_error.lock().unwrap() = sent;
             shared
                 .rate_limit_rejections
                 .lock()
