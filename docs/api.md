@@ -1744,7 +1744,7 @@ Edit a Session's `title`, `group` (empty string to ungroup), or `profile`. Omitt
 
 When `GET /api/runtime` advertises `cli_rename`, a CLI may send `cli: {"expected_profile":"work","branch":"team/task"}` with the runtime epoch header. `expected_profile` fences the edit to that Profile. Optional `branch` names the exact branch and suppresses a title-derived checkout move. `cli` cannot be combined with `profile`, nor `cli.branch` with `rename_branch`.
 
-A successful response includes the published Session, its runtime cursor headers, and `outcome.warnings`. For a CLI request `outcome.cli` records `old_title`, `title`, and, if changed, `new_path` and `new_branch`. Do not retry after an unconfirmed response without inspecting the Session and checkout.
+A successful response includes the published Session, its runtime cursor headers, and `outcome.warnings`. For a CLI request `outcome.cli` records `old_title` and `title`. It includes `new_branch` if the request renamed the branch and `new_path` only if the request moved the directory. Use the published Session's `project_path` for the recorded path, including when the Daemon recovers a checkout moved outside AoE. Do not retry after an unconfirmed response without inspecting the Session and checkout.
 
 ## PATCH /api/sessions/{id}/diff-base
 

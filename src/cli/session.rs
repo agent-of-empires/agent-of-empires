@@ -1940,8 +1940,9 @@ fn rename_mutation_error(error: DaemonClientError) -> anyhow::Error {
             code: Some(ApiErrorCode::OutcomeUnconfirmed),
             ..
         } => anyhow::anyhow!(RENAME_UNCONFIRMED),
-        DaemonClientError::Status { status, .. }
-            if status.is_client_error() && *status != StatusCode::REQUEST_TIMEOUT =>
+        DaemonClientError::Status { status, code, .. }
+            if *code == Some(ApiErrorCode::RenameNotApplied)
+                || (status.is_client_error() && *status != StatusCode::REQUEST_TIMEOUT) =>
         {
             anyhow::anyhow!("{}", super::terminal_text(&error.to_string()))
         }

@@ -8149,35 +8149,35 @@ async fn explicit_rename_fences_profile_and_preserves_checkout_for_a_running_ses
     crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
     for (profile, branch, code, shared) in [
         ("peer", "new", ApiErrorCode::ProfileMismatch, false),
-        ("default", "new", ApiErrorCode::WorktreeEditConflict, true),
+        ("default", "new", ApiErrorCode::RenameBranchShared, true),
         (
             "default",
             "bad name",
-            ApiErrorCode::WorktreeEditConflict,
+            ApiErrorCode::RenameBranchInvalid,
             false,
         ),
         (
             "default",
             "-option",
-            ApiErrorCode::WorktreeEditConflict,
+            ApiErrorCode::RenameBranchInvalid,
             false,
         ),
         (
             "default",
             "bad..name",
-            ApiErrorCode::WorktreeEditConflict,
+            ApiErrorCode::RenameBranchInvalid,
             false,
         ),
         (
             "default",
             "refs/heads/",
-            ApiErrorCode::WorktreeEditConflict,
+            ApiErrorCode::RenameBranchInvalid,
             false,
         ),
         (
             "default",
             "occupied",
-            ApiErrorCode::WorktreeEditConflict,
+            ApiErrorCode::RenameBranchExists,
             false,
         ),
     ] {
@@ -8207,7 +8207,10 @@ async fn explicit_rename_fences_profile_and_preserves_checkout_for_a_running_ses
     let external = external.to_str().unwrap();
     git(&["worktree", "add", "--force", external, "old"]);
     let refusal = explicit_branch_edit(&state, &row.id, "default", "new").await;
-    assert_eq!(refusal.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        refusal.headers()[ERROR_CODE_HEADER],
+        ApiErrorCode::RenameBranchShared.as_str()
+    );
     assert_eq!(
         git2::Repository::open(external)?.head()?.shorthand()?,
         "old"
@@ -8220,13 +8223,27 @@ async fn explicit_rename_fences_profile_and_preserves_checkout_for_a_running_ses
         "refs/remotes/origin/old",
     ]);
     let refusal = explicit_branch_edit(&state, &row.id, "default", "new").await;
-    assert_eq!(refusal.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        refusal.headers()[ERROR_CODE_HEADER],
+        ApiErrorCode::RenameBranchProtected.as_str()
+    );
     git(&["symbolic-ref", "--delete", "refs/remotes/origin/HEAD"]);
     assert_eq!(std::fs::read(storage.sessions_path())?, before);
     assert_eq!(checkout.head()?.shorthand()?, "old");
     assert!(checkout
         .find_branch("new", git2::BranchType::Local)
         .is_err());
+    let hold = crate::server::alias_io::held::Hold::install("default", "rename-branch-claims");
+    let unavailable = explicit_branch_edit(&state, &row.id, "default", "team/next").await;
+    hold.wait_entered();
+    assert_eq!(
+        unavailable.headers()[ERROR_CODE_HEADER],
+        ApiErrorCode::RenameNotApplied.as_str()
+    );
+    assert_eq!(std::fs::read(storage.sessions_path())?, before);
+    assert_eq!(checkout.head()?.shorthand()?, "old");
+    hold.release();
+    crate::server::alias_io::wait_idle_for_test("default");
     for expected in [Some("team/next"), None] {
         let response = explicit_branch_edit(&state, &row.id, "default", "team/next").await;
         let response = assert_response_status(response, StatusCode::OK, "explicit rename").await;
@@ -8268,7 +8285,7 @@ async fn explicit_rename_recovers_an_externally_moved_checkout_without_moving_it
     crate::git::GitWorktree::new(info.main_repo_path.clone().into())?.move_worktree(old, &moved)?;
     let before = std::fs::read(storage.sessions_path())?;
     let refused = explicit_branch_edit(&state, &row.id, "default", "-bad").await;
-    assert_eq!(refused.status(), StatusCode::CONFLICT);
+    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
     assert_eq!(std::fs::read(storage.sessions_path())?, before);
     let response = explicit_branch_edit(&state, &row.id, "default", "team/next").await;
     let response = assert_response_status(response, StatusCode::OK, "move recovery").await;
@@ -8322,6 +8339,51 @@ async fn cli_tied_rename_refuses_occupied_path_without_retiring_the_worker() -> 
     assert!(state.acp_supervisor.is_running(&row.id).await);
     assert_eq!(std::fs::read(storage.sessions_path())?, before);
     assert_eq!(checkout.head()?.shorthand()?, "old");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn explicit_rename_releases_stale_sandbox_before_adopting_checkout() -> anyhow::Result<()> {
+    use crate::session::test_support::{
+        fake_sandbox_pin, isolate_app_dir, missing_container_runtime,
+    };
+
+    let _home = isolate_app_dir();
+    let (root, mut row, moved, original_mount) = moved_worktree_fixture()?;
+    let (_ambient, _) = missing_container_runtime(root.path());
+    let (pin, calls) = fake_sandbox_pin(root.path(), "pinned-id", 0, "");
+    std::fs::write(&pin.runtime.program, "#!/bin/sh\nprintf '%s\\n' \"$*\" >> runtime-calls\ncase \"$4\" in '{{.Id}}') echo pinned-id;; '{{.State.Running}}') cat runtime-state;; esac\n")?;
+    let running = root.path().join("runtime-state");
+    std::fs::write(&running, "true")?;
+    let (dev, ino) = crate::process::metadata_identity(&original_mount);
+    row.sandbox_pin = Some(pin);
+    row.sandbox_info = Some(serde_json::from_value(serde_json::json!({
+        "enabled": true, "container_id": "pinned-id", "image": "fixture",
+        "container_name": "fixture", "workspace_root_identity": { "dev": dev, "ino": ino }
+    }))?);
+    let id = row.id.clone();
+    let (storage, state) = build_rename_test_state(vec![row.clone()], vec![row]);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+    let before = std::fs::read(storage.sessions_path())?;
+    let held = explicit_branch_edit(&state, &id, "default", "new").await;
+    assert_response_status(held, StatusCode::CONFLICT, "running sandbox").await;
+    assert_eq!(std::fs::read(storage.sessions_path())?, before);
+    let checkout = git2::Repository::open(&moved)?;
+    assert_eq!(checkout.head()?.shorthand()?, "recorded");
+    assert!(!std::fs::read_to_string(&calls)?
+        .lines()
+        .any(|line| line.starts_with("rm ")));
+
+    std::fs::write(&running, "false")?;
+    let edited = explicit_branch_edit(&state, &id, "default", "new").await;
+    assert_response_status(edited, StatusCode::OK, "stopped sandbox").await;
+    assert!(std::fs::read_to_string(&calls)?
+        .lines()
+        .any(|line| line == "rm -v pinned-id"));
+    assert_eq!(storage.load()?[0].project_path, moved.to_str().unwrap());
+    assert_eq!(checkout.head()?.shorthand()?, "new");
     Ok(())
 }
 

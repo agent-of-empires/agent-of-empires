@@ -1162,6 +1162,21 @@ fn cli_rename_and_rm_move_the_agent_tmux_session() {
     let project = h.project_path();
     let session_id = h.add_session(&[project.to_str().unwrap(), "-t", "OldName"]);
 
+    let not_managed = h.run_cli_err(&["session", "rename", &session_id, "--branch", "topic"]);
+    assert!(
+        not_managed.contains("requires an AoE-managed worktree"),
+        "{not_managed}"
+    );
+    let not_tied = h.run_cli_err(&[
+        "session",
+        "rename",
+        &session_id,
+        "--title",
+        "NewName",
+        "--rename-branch",
+    ]);
+    assert!(not_tied.contains("tied to the session title"), "{not_tied}");
+
     let old_name = set_cli_tmux_context(&mut h, &session_id, "OldName");
     h.run_cli_ok(&["session", "rename", "-t", "NewName", "-g", "next/group"]);
     let new_name = tmux_name(&session_id, "NewName");

@@ -122,6 +122,17 @@ fn edit_identity_matches(row: &Instance, expected: &Instance) -> bool {
         && row.worktree_info == expected.worktree_info
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("The Daemon could not verify branch ownership")]
+struct BranchOwnershipUnavailable;
+
+fn rename_not_applied() -> axum::response::Response {
+    api_error_with_code_header(
+        ApiErrorCode::RenameNotApplied,
+        "The Daemon could not verify the rename prerequisites. No rename was applied.",
+    )
+}
+
 fn check_explicit_branch_claims(
     storage: &Storage,
     before: &Instance,
@@ -176,14 +187,12 @@ fn check_explicit_branch_claims(
     );
     match (sample.fresh, sample.value.as_deref()) {
         (true, Some(Ok(false))) => Ok(()),
-        (true, Some(Ok(true))) => {
-            Err(BranchRenameRefused("Another session shares this branch or worktree").into())
-        }
+        (true, Some(Ok(true))) => Err(BranchRenameRefused::Shared.into()),
         (true, Some(Err(error))) => {
             tracing::warn!(target: "http.api.sessions", session = %before.id, %error, "could not verify branch ownership");
-            Err(crate::session::NativeStoreUnavailable.into())
+            Err(BranchOwnershipUnavailable.into())
         }
-        _ => Err(crate::session::NativeStoreUnavailable.into()),
+        _ => Err(BranchOwnershipUnavailable.into()),
     }
 }
 
@@ -709,16 +718,18 @@ async fn edit_session(
                 }
                 explicit_branch = body.cli.and_then(|cli| cli.branch);
                 if let Some(branch) = &explicit_branch {
-                    let info = after.worktree_info.as_mut().filter(|info| info.managed_by_aoe)
-                        .ok_or(BranchRenameRefused("Branch-only rename requires a managed worktree"))?;
+                    let info = after
+                        .worktree_info
+                        .as_mut()
+                        .filter(|info| info.managed_by_aoe)
+                        .ok_or(BranchRenameRefused::NotManaged)?;
                     info.branch.clone_from(branch);
                 } else if cli_rename && body.rename_branch && !tied {
-                    return Err(BranchRenameRefused(
-                        "--rename-branch only applies to a tied aoe-managed worktree session (session.tie_workdir_to_name)",
-                    ).into());
+                    return Err(BranchRenameRefused::NotTied.into());
                 }
-                let name = (explicit_branch.is_none() && tied && (title_requested || body.rename_branch))
-                    .then(|| worktree_edit::worktree_leaf_from_title(&after.title));
+                let name =
+                    (explicit_branch.is_none() && tied && (title_requested || body.rename_branch))
+                        .then(|| worktree_edit::worktree_leaf_from_title(&after.title));
                 (name, body.rename_branch, true)
             }
             SessionEdit::Worktree(body) => {
@@ -726,7 +737,11 @@ async fn edit_session(
                 (Some(body.name.trim().to_owned()), body.rename_branch, false)
             }
         };
-        let recovered = if name.is_some() || explicit_branch.is_some() { recovery? } else { None };
+        let recovered = if name.is_some() || explicit_branch.is_some() {
+            recovery?
+        } else {
+            None
+        };
         if let Some(found) = &recovered {
             anyhow::ensure!(
                 before.source_profile == found.profile
@@ -770,7 +785,10 @@ async fn edit_session(
         };
         if let Some(change) = change {
             if allow_unchanged {
-                if cli_rename && (change.moves_dir || change.renames_branch) && !before.is_structured() {
+                if cli_rename
+                    && (change.moves_dir || change.renames_branch)
+                    && !before.is_structured()
+                {
                     refresh_terminal_rename_status(&mut before);
                 }
                 ensure_idle(before.status.blocks_worktree_edit(), change, false)?;
@@ -784,18 +802,35 @@ async fn edit_session(
         let current_path = edit_checkout(&before, recovered.as_deref());
         if let Some(change) = change {
             let target_branch = change.renames_branch.then_some(
-                after.worktree_info.as_ref().expect("checked above").branch.as_str()
+                after
+                    .worktree_info
+                    .as_ref()
+                    .expect("checked above")
+                    .branch
+                    .as_str(),
             );
             if let Some(found) = recovered.as_ref().filter(|_| before.is_structured()) {
                 found.ensure_authority(native.storage(), change.moves_dir)?;
                 worktree_edit::check_worktree_edit_target(
-                    &found.git, current_path, FsPath::new(&after.project_path), target_branch,
+                    &found.git,
+                    current_path,
+                    FsPath::new(&after.project_path),
+                    target_branch,
                 )?;
-            } else if cli_rename && change.moves_dir && (before.is_structured() || before.is_sandboxed()) {
-                let worktree = before.worktree_info.as_ref().expect("worktree change validated");
+            } else if cli_rename
+                && change.moves_dir
+                && (before.is_structured() || before.is_sandboxed())
+            {
+                let worktree = before
+                    .worktree_info
+                    .as_ref()
+                    .expect("worktree change validated");
                 let git = crate::git::GitWorktree::new(PathBuf::from(&worktree.main_repo_path))?;
                 worktree_edit::check_worktree_edit_target(
-                    &git, current_path, FsPath::new(&after.project_path), target_branch,
+                    &git,
+                    current_path,
+                    FsPath::new(&after.project_path),
+                    target_branch,
                 )?;
             }
         }
@@ -814,10 +849,15 @@ async fn edit_session(
         ensure_unique(target_rows.as_deref().unwrap_or(&rows), &before, &after)?;
         let moves_directory = FsPath::new(&after.project_path) != current_path;
         let moves_workspace = moves_directory || after.project_path != before.project_path;
-        let explicit_branch = explicit_branch.map(|branch| {
-            let info = before.worktree_info.as_ref().expect("explicit branch worktree");
-            ExplicitBranchEdit::prepare(info, current_path, branch)
-        }).transpose()?;
+        let explicit_branch = explicit_branch
+            .map(|branch| {
+                let info = before
+                    .worktree_info
+                    .as_ref()
+                    .expect("explicit branch worktree");
+                ExplicitBranchEdit::prepare(info, current_path, branch)
+            })
+            .transpose()?;
         if moves_workspace && before.is_structured() {
             if let Some(edit) = &explicit_branch {
                 if let Some(found) = &recovered {
@@ -827,7 +867,7 @@ async fn edit_session(
                 check_explicit_branch_claims(native.storage(), &before, current_path, edit)?;
             }
         }
-        if recovered.is_some() && before.is_structured() && moves_workspace && explicit_branch.is_none() {
+        if recovered.is_some() && moves_workspace && (before.is_structured() || cli_rename) {
             release_recovered_sandbox(&before, false)?;
         }
         Ok((
@@ -866,15 +906,18 @@ async fn edit_session(
     ) = match prepared {
         Ok(Ok(prepared)) => prepared,
         Ok(Err(error)) => {
-            return Err(session_edit_error(
-                &error,
-                false,
-                typed_worktree_errors,
-                false,
-            ))
+            let response = session_edit_error(&error, false, typed_worktree_errors, false);
+            return Err(if cli_rename && response.status().is_server_error() {
+                rename_not_applied()
+            } else {
+                response
+            });
         }
         Err(error) => {
             tracing::error!(target: "http.api.sessions", %error, "session edit preparation task failed");
+            if cli_rename {
+                return Err(rename_not_applied());
+            }
             return Err(api_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "title_lock_failed",
@@ -911,6 +954,15 @@ async fn edit_session(
                     found.ensure_authority(native.storage(), false)?;
                 }
                 check_explicit_branch_claims(native.storage(), before, current_path, edit)?;
+                if let Some(found) = recovered
+                    .as_ref()
+                    .filter(|_| moves_workspace && before.is_sandboxed())
+                {
+                    edit.validate()?;
+                    let removed = release_recovered_sandbox(before, true)?;
+                    removed_flag.store(removed, std::sync::atomic::Ordering::SeqCst);
+                    found.ensure_authority(native.storage(), false)?;
+                }
                 match edit.apply() {
                     Ok(false) => {}
                     Ok(true) => {
@@ -950,9 +1002,6 @@ async fn edit_session(
                     .as_ref()
                     .filter(|info| info.branch != request.worktree_info.branch)
                     .map(|info| info.branch.as_str());
-                if allow_unchanged && !moves_directory && target_branch.is_none() {
-                    return Ok(());
-                }
                 worktree_edit::check_worktree_edit_target(
                     &found.git,
                     current_path,
@@ -963,6 +1012,9 @@ async fn edit_session(
                 removed_flag.store(removed, std::sync::atomic::Ordering::SeqCst);
                 if before.is_sandboxed() {
                     found.ensure_authority(native.storage(), moves_directory)?;
+                }
+                if allow_unchanged && !moves_directory && target_branch.is_none() {
+                    return Ok(());
                 }
                 worktree_edit::edit_worktree_workdir_in(request, Some(&found.git))
             } else {
@@ -1161,6 +1213,9 @@ fn session_edit_error(
             message.to_owned()
         }
     };
+    if error.is::<BranchOwnershipUnavailable>() {
+        return rename_not_applied();
+    }
     if error.is::<BranchRenameUnconfirmed>() {
         return api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1197,7 +1252,16 @@ fn session_edit_error(
         );
     }
     if let Some(error) = error.downcast_ref::<BranchRenameRefused>() {
-        return api_error_with_code_header(ApiErrorCode::WorktreeEditConflict, error.to_string());
+        let code = match error {
+            BranchRenameRefused::Conflict(_) => ApiErrorCode::WorktreeEditConflict,
+            BranchRenameRefused::TargetExists => ApiErrorCode::RenameBranchExists,
+            BranchRenameRefused::Shared => ApiErrorCode::RenameBranchShared,
+            BranchRenameRefused::Invalid => ApiErrorCode::RenameBranchInvalid,
+            BranchRenameRefused::Protected => ApiErrorCode::RenameBranchProtected,
+            BranchRenameRefused::NotManaged => ApiErrorCode::RenameBranchNotManaged,
+            BranchRenameRefused::NotTied => ApiErrorCode::RenameBranchNotTied,
+        };
+        return api_error_with_code_header(code, describe(&error.to_string()));
     }
     if let Some(error) = error.downcast_ref::<RecoveredSandboxUnverified>() {
         return if typed_worktree_errors {

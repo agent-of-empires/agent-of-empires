@@ -453,8 +453,22 @@ pub(crate) fn check_worktree_edit_target(
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-pub(crate) struct BranchRenameRefused(pub(crate) &'static str);
+pub(crate) enum BranchRenameRefused {
+    #[error("{0}")]
+    Conflict(&'static str),
+    #[error("Target branch already exists")]
+    TargetExists,
+    #[error("Another session or Git worktree shares this branch or checkout")]
+    Shared,
+    #[error("Provide an exact valid Git branch name")]
+    Invalid,
+    #[error("The default branch cannot be renamed as a task")]
+    Protected,
+    #[error("Branch-only rename requires an AoE-managed worktree")]
+    NotManaged,
+    #[error("--rename-branch requires an AoE-managed worktree tied to the session title")]
+    NotTied,
+}
 
 #[derive(Debug, thiserror::Error)]
 #[error("The result of the Git branch rename could not be verified")]
@@ -474,16 +488,13 @@ impl ExplicitBranchEdit {
         path: &Path,
         branch: String,
     ) -> anyhow::Result<Self> {
-        anyhow::ensure!(
-            info.managed_by_aoe,
-            BranchRenameRefused("Branch-only rename requires a managed worktree")
-        );
+        anyhow::ensure!(info.managed_by_aoe, BranchRenameRefused::NotManaged);
         anyhow::ensure!(
             !branch.is_empty()
                 && branch.trim() == branch
                 && !branch.starts_with('-')
                 && git2::Reference::is_valid_name(&format!("refs/heads/{branch}")),
-            BranchRenameRefused("Provide an exact valid Git branch name")
+            BranchRenameRefused::Invalid
         );
         let checkout = path.canonicalize()?;
         let proof = crate::git::diff::validate_ref(
@@ -492,7 +503,7 @@ impl ExplicitBranchEdit {
             Some(Path::new(&info.main_repo_path)),
             true,
         )
-        .context(BranchRenameRefused(
+        .context(BranchRenameRefused::Conflict(
             "Worktree path or branch no longer matches session metadata",
         ))?;
         let git = GitWorktree::new(proof.common_dir().canonicalize()?)?;
@@ -525,18 +536,18 @@ impl ExplicitBranchEdit {
         let protected = self.git.protected_default_branch_names()?;
         anyhow::ensure!(
             !["main", "master"].contains(&self.old.as_str()) && !protected.contains(&self.old),
-            BranchRenameRefused("The default branch cannot be renamed as a task")
+            BranchRenameRefused::Protected
         );
         anyhow::ensure!(
             !self.git.list_worktrees()?.iter().any(|wt| {
                 wt.branch.as_deref() == Some(&self.old)
                     && wt.path.canonicalize().ok().as_ref() != Some(&self.checkout)
             }),
-            BranchRenameRefused("Source branch is shared by another Git worktree")
+            BranchRenameRefused::Shared
         );
         anyhow::ensure!(
             !self.git.branch_exists(&self.new)?,
-            BranchRenameRefused("Target branch already exists")
+            BranchRenameRefused::TargetExists
         );
         Ok(())
     }
@@ -572,7 +583,7 @@ impl ExplicitBranchEdit {
             self.proof.same_checkout()
                 && GitWorktree::get_current_branch(&self.checkout)
                     .is_ok_and(|current| current == branch),
-            BranchRenameRefused("Worktree identity or checked-out branch changed")
+            BranchRenameRefused::Conflict("Worktree identity or checked-out branch changed")
         );
         Ok(())
     }

@@ -792,6 +792,7 @@ async fn rename_checks_support_and_never_replays_a_lost_receipt() -> anyhow::Res
         ("unsupported", "upgrade the Daemon"),
         ("lost", "outcome unconfirmed"),
         ("missing", "outcome unconfirmed"),
+        ("not-applied", "No rename was applied"),
         (
             "committed",
             "✓ Renamed session: Actual previous title → New",
@@ -826,6 +827,11 @@ async fn rename_checks_support_and_never_replays_a_lost_receipt() -> anyhow::Res
             }))
             .route("/api/sessions/{id}", patch(move |axum::extract::Path(id): axum::extract::Path<String>, headers: axum::http::HeaderMap, Json(body): Json<Value>| async move {
                 sent.send((id, headers[RUNTIME_EPOCH_HEADER].clone(), body)).unwrap();
+                if outcome == "not-applied" {
+                    return axum::response::Response::builder().status(StatusCode::SERVICE_UNAVAILABLE)
+                        .header(agent_of_empires::daemon::ERROR_CODE_HEADER, "rename_not_applied")
+                        .body(Body::empty()).unwrap();
+                }
                 let body = match outcome {
                     "lost" => Body::from_stream(futures_util::stream::once(async {
                         Err::<Bytes, _>(std::io::Error::other("lost response"))
@@ -871,6 +877,13 @@ async fn rename_checks_support_and_never_replays_a_lost_receipt() -> anyhow::Res
             assert_ne!(result.exit, 0);
             assert!(result.stdout.is_empty(), "{}", result.stdout);
             assert!(result.stderr.contains(expected), "{}", result.stderr);
+            if outcome == "not-applied" {
+                assert!(
+                    !result.stderr.contains("outcome unconfirmed"),
+                    "{}",
+                    result.stderr
+                );
+            }
         }
         if supports_rename {
             let (id, epoch, body) = received.try_recv()?;
