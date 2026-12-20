@@ -1070,8 +1070,11 @@ mod tests {
             before_next_adoption_for_test(move || {
                 state.canonical_metadata.blocking_write().profiles.clear()
             });
-            let turn =
-                PendingInitialTurn::acp_restart_continuation("interrupted".to_owned(), Vec::new());
+            let turn = PendingInitialTurn::acp_restart_continuation(
+                "interrupted".to_owned(),
+                Vec::new(),
+                None,
+            );
             let key = turn.id.clone();
             let error = store
                 .commit_metadata(&mut |rows, _| {

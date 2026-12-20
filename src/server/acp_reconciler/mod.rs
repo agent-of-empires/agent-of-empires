@@ -1067,7 +1067,7 @@ mod tests {
 
     fn seed_restart_park(state: &AppState, id: &str) {
         use crate::acp::{state::RateLimitInfo, Event};
-        let now = crate::time::Timestamp::now();
+        let now = crate::time::Timestamp::now() - crate::time::Duration::hours(1);
         let events = [
             Event::UserPromptSent {
                 text: INTERRUPTED.into(),
@@ -1230,6 +1230,106 @@ mod tests {
         state.acp_supervisor.flush_events();
         let store = &state.acp_event_store;
         assert!(store.rate_limit_park(&id).is_some());
+        assert!(!store
+            .replay_from(&id, 0)
+            .iter()
+            .any(|(_, event)| matches!(event, crate::acp::Event::RateLimitAutoResumed { .. })));
+    }
+
+    async fn queue_during_restart(state: Arc<AppState>, id: &str) -> axum::http::StatusCode {
+        use axum::{body::Body, http::Request, routing::post, Router};
+        use tower::ServiceExt;
+
+        Router::new()
+            .route(
+                "/api/sessions/{id}/queue",
+                post(crate::server::api::queue_enqueue),
+            )
+            .with_state(state)
+            .oneshot(
+                Request::post(format!("/api/sessions/{id}/queue"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"id":"newer","text":"new instruction"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn acp_restart_keeps_a_new_prompt_queued_during_launch() {
+        use crate::server::{acp_events::retry_test_gate::RevertGate, test_support as fixtures};
+
+        let home = crate::session::test_support::isolate_app_dir();
+        let row = workerless_restart_row(home.path(), crate::session::Status::Error);
+        let id = row.id.clone();
+        let launcher = fixtures::succeeding_launcher();
+        let state = fixtures::build_test_app_state_with_launcher(
+            vec![row],
+            Arc::new(move |config, id| {
+                let ready = launcher(config, id.clone());
+                Box::pin(async move {
+                    RevertGate::wait(&format!("{}#new-queue", id.0)).await;
+                    ready.await
+                })
+            }),
+        );
+        fixtures::seed_native_rows_for_test(&state).await;
+        seed_restart_park(&state, &id);
+        let (gate, launching) = RevertGate::arm(&format!("{id}#new-queue"));
+        let restart = start_cli_restart(&state, &id);
+        tokio::time::timeout(Duration::from_secs(5), launching)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(stored_turn_id(&id).is_some());
+        assert_eq!(
+            queue_during_restart(state, &id).await,
+            axum::http::StatusCode::OK
+        );
+        let rows = fixtures::load_instances_from_disk_for_test("default");
+        assert!(rows[0].pending_initial_turn.is_none());
+        assert_eq!(rows[0].queued_prompts[0].id, "newer");
+        gate.release();
+        assert_restart_running(restart.await.unwrap()).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn rate_limit_auto_resume_holds_the_park_when_the_prompt_is_unreadable() {
+        use crate::server::test_support as fixtures;
+
+        let home = crate::session::test_support::isolate_app_dir();
+        let row = workerless_restart_row(home.path(), crate::session::Status::Error);
+        let id = row.id.clone();
+        let db_path = home.path().join("unreadable-prompt.db");
+        let store = Arc::new(crate::acp::event_store::EventStore::open(&db_path, 100).unwrap());
+        let state = fixtures::build_test_app_state_impl_with_event_store(
+            vec![row],
+            Vec::new(),
+            Vec::new(),
+            None,
+            Some(store.clone()),
+            |_| {},
+            std::convert::identity,
+        );
+        fixtures::seed_native_rows_for_test(&state).await;
+        test_fixtures::enable_auto_resume(true);
+        seed_restart_park(&state, &id);
+        rusqlite::Connection::open(&db_path).unwrap().execute(
+            "UPDATE acp_events SET event_json = '{}' WHERE session_id = ?1 AND discriminant = 'UserPromptSent'",
+            [&id],
+        ).unwrap();
+        assert!(store.rate_limit_park(&id).is_some());
+        let mut attempted = HashSet::from([id.clone()]);
+        assert!(
+            reap_rate_limit_resumes(&state, &mut attempted, &HashSet::new())
+                .await
+                .is_empty()
+        );
+        assert!(attempted.contains(&id));
         assert!(!store
             .replay_from(&id, 0)
             .iter()

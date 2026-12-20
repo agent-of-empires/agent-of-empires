@@ -270,6 +270,23 @@ impl EventStore {
         &self,
         session_id: &str,
     ) -> anyhow::Result<Option<InterruptedPrompt>> {
+        self.read_rate_limited_turn_prompt(session_id, false)
+    }
+
+    /// Before replacement, an assignment after a prompt's first terminal proves
+    /// that the prompt belongs to an earlier worker, not to the current park.
+    pub fn restart_rate_limited_turn_prompt(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<Option<InterruptedPrompt>> {
+        self.read_rate_limited_turn_prompt(session_id, true)
+    }
+
+    fn read_rate_limited_turn_prompt(
+        &self,
+        session_id: &str,
+        fence_replaced: bool,
+    ) -> anyhow::Result<Option<InterruptedPrompt>> {
         let conn = self.conn();
         let prompt: Option<(i64, String)> = conn
             .query_row(
@@ -295,28 +312,31 @@ impl EventStore {
             } => (assembled_markdown, Vec::new()),
             _ => anyhow::bail!("unexpected event in interrupted prompt"),
         };
-        let terminator: Option<String> = conn
+        let terminator: Option<(String, bool)> = conn
             .query_row(
-                "SELECT event_json FROM acp_events
-                 WHERE session_id = ?1
-                   AND seq > ?2
-                   AND discriminant IN ('Stopped', 'AgentStartupError')
-                 ORDER BY seq ASC
+                "SELECT terminal.event_json, CASE WHEN ?3 THEN EXISTS(
+                    SELECT 1 FROM acp_events assigned
+                    WHERE assigned.session_id = ?1 AND assigned.seq > terminal.seq
+                      AND assigned.discriminant = 'AcpSessionAssigned'
+                 ) ELSE 0 END
+                 FROM acp_events terminal
+                 WHERE terminal.session_id = ?1 AND terminal.seq > ?2
+                   AND terminal.discriminant IN ('Stopped', 'AgentStartupError')
+                 ORDER BY terminal.seq ASC
                  LIMIT 1",
-                params![session_id, prompt_seq],
-                |row| row.get(0),
+                params![session_id, prompt_seq, fence_replaced],
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        match terminator
-            .as_deref()
-            .map(serde_json::from_str)
-            .transpose()?
-        {
-            Some(Event::Stopped { reason, .. }) => {
-                Ok((reason == "rate_limited").then_some((text, attachments)))
+        let Some((terminator, replaced)) = terminator else {
+            return Ok(None);
+        };
+        match serde_json::from_str(&terminator)? {
+            Event::Stopped { reason, .. } => {
+                Ok((!replaced && reason == "rate_limited").then_some((text, attachments)))
             }
-            Some(Event::AgentStartupError { .. }) | None => Ok(None),
-            Some(_) => anyhow::bail!("unexpected event in interrupted prompt terminator"),
+            Event::AgentStartupError { .. } => Ok(None),
+            _ => anyhow::bail!("unexpected event in interrupted prompt terminator"),
         }
     }
 
@@ -631,6 +651,49 @@ mod tests {
             .unwrap()
             .info
             .is_none());
+    }
+
+    #[test]
+    fn restart_replay_fences_a_terminal_followed_by_assignment() {
+        let (_tmp, store) = open_store(1000);
+        let id = "restart-current-park";
+        let assignment = || Event::AcpSessionAssigned {
+            acp_session_id: "native".into(),
+        };
+        for (index, event) in [
+            user_prompt("old"),
+            assignment(),
+            rate_limit_event(0),
+            stopped("rate_limited"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            store.record(id, index as u64 + 1, event).unwrap();
+        }
+        let (prompt, _) = store.restart_rate_limited_turn_prompt(id).unwrap().unwrap();
+        assert_eq!(prompt, "old", "the prompt stopped on the assigned worker");
+
+        for (index, event) in [
+            assignment(),
+            Event::AgentMessageChunk {
+                text: "new work".into(),
+                message_id: None,
+            },
+            rate_limit_event(0),
+            stopped("rate_limited"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            store.record(id, index as u64 + 5, event).unwrap();
+        }
+        assert!(store.rate_limit_park_checked(id).unwrap().is_some());
+        assert!(store
+            .restart_rate_limited_turn_prompt(id)
+            .unwrap()
+            .is_none());
+        assert!(store.rate_limit_interrupted_agent_turn_checked(id).unwrap());
     }
 
     #[test]

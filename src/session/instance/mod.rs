@@ -349,13 +349,21 @@ impl PendingInitialTurn {
     pub fn acp_restart_continuation(
         text: String,
         attachments: Vec<crate::daemon::PromptAttachmentRef>,
+        limit_at_ms: Option<i64>,
     ) -> Self {
-        Self::continuation_with_id(
-            text,
-            attachments,
-            crate::daemon::PromptOrigin::Aoe,
-            format!("{}{}", Self::ACP_RESTART_PREFIX, uuid::Uuid::new_v4()),
-        )
+        let nonce = uuid::Uuid::new_v4();
+        let id = match limit_at_ms {
+            Some(at) => format!("{}{at}:{nonce}", Self::ACP_RESTART_PREFIX),
+            None => format!("{}{nonce}", Self::ACP_RESTART_PREFIX),
+        };
+        Self::continuation_with_id(text, attachments, crate::daemon::PromptOrigin::Aoe, id)
+    }
+
+    /// A newer queue entry supersedes the restart's replay only for a dated limit.
+    pub fn acp_restart_limit_at_ms(&self) -> Option<i64> {
+        let tag = self.id.strip_prefix(Self::ACP_RESTART_PREFIX)?;
+        let (at, _) = tag.split_once(':')?;
+        at.parse().ok().filter(|_| self.synthesized)
     }
 
     pub fn is_acp_restart_continuation(&self) -> bool {

@@ -116,6 +116,8 @@ pub(crate) enum ContinuationOutcome {
     /// prompt cannot be derived. Nothing is installed and nothing licenses a
     /// breadcrumb: the park holds and a later pass retries.
     StopOwed,
+    /// The interrupted turn could not be read, so an automatic resume must hold the park.
+    ReadFailed,
 }
 
 /// Installs the rate-limit-interrupted prompt as the next turn so a resume
@@ -147,8 +149,13 @@ pub(crate) async fn install_rate_limit_continuation(
     {
         return ContinuationOutcome::Stands;
     }
-    let Ok(Some((text, attachments))) = interrupted_turn(state, id).await else {
-        return ContinuationOutcome::Stands;
+    let (text, attachments) = match interrupted_turn(state, id, false).await {
+        Ok(Some(prompt)) => prompt,
+        Ok(None) => return ContinuationOutcome::Stands,
+        Err(error) => {
+            tracing::warn!(target: "acp.supervisor", session = %id, %error, "could not read rate-limit continuation");
+            return ContinuationOutcome::ReadFailed;
+        }
     };
     #[cfg(test)]
     state.session_service.await_install_barrier(id).await;
@@ -197,10 +204,15 @@ pub(crate) async fn install_rate_limit_continuation(
 async fn interrupted_turn(
     state: &AppState,
     id: &str,
+    before_replacement: bool,
 ) -> anyhow::Result<Option<(String, Vec<crate::daemon::PromptAttachmentRef>)>> {
     let store = &state.acp_event_store;
-    let interrupted = query_store(store, id, "rate-limit continuation", |s, id| {
-        s.rate_limited_turn_prompt_checked(id)
+    let interrupted = query_store(store, id, "rate-limit continuation", move |s, id| {
+        if before_replacement {
+            s.restart_rate_limited_turn_prompt(id)
+        } else {
+            s.rate_limited_turn_prompt_checked(id)
+        }
     })
     .await
     .context("could not read the interrupted prompt")??;
@@ -227,7 +239,7 @@ pub(crate) async fn prepare_restart_continuation(
 ) -> anyhow::Result<()> {
     use crate::session::{LifecycleReservationError, PendingInitialTurn, SessionStore};
 
-    let Some((mut text, mut attachments)) = interrupted_turn(state, id).await? else {
+    let Some((mut text, mut attachments)) = interrupted_turn(state, id, true).await? else {
         return Ok(());
     };
     #[cfg(test)]
@@ -261,6 +273,7 @@ pub(crate) async fn prepare_restart_continuation(
                 let turn = PendingInitialTurn::acp_restart_continuation(
                     std::mem::take(&mut text),
                     std::mem::take(&mut attachments),
+                    limit_at_ms,
                 );
                 turn_key = Some(turn.id.clone());
                 row.pending_initial_turn = Some(turn);
@@ -550,6 +563,10 @@ pub(crate) async fn reap_rate_limit_resumes(
         match outcome {
             ContinuationOutcome::StopOwed => {
                 skip("the stop owed to the session is not stored yet");
+                continue;
+            }
+            ContinuationOutcome::ReadFailed => {
+                skip("the interrupted turn cannot be read yet");
                 continue;
             }
             ContinuationOutcome::Stands | ContinuationOutcome::Installed => {
