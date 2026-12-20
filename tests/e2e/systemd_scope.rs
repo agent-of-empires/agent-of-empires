@@ -202,6 +202,8 @@ fn tmux_session_runs_in_its_own_scope_until_removed() {
     }
     let mut h = TuiTestHarness::new("systemd_scope");
     let slice = configure_scopes(&mut h, true);
+    // `AOE_AGENT_PID` comes from the launch wrapper of hook-capable agents.
+    h.use_codex_agent();
     let agent = h.home_path().join("escapee-agent");
     write_executable(&agent, ESCAPEE_AGENT);
     let (id, mut guard) = start_session(&h, agent.to_str().unwrap(), &slice);
@@ -209,8 +211,15 @@ fn tmux_session_runs_in_its_own_scope_until_removed() {
     let scope_marker = format!("/background.slice/{slice}/aoe-session-{id}-");
     let (pane, cgroup) = agent_cgroup(&h, &id, |c| c.contains(&scope_marker));
     let escapee = find_in_cgroup(&cgroup, b"sleep\x00601\x00");
-    // `systemd-run` must not change the env.
+    // `systemd-run` must neither expand the launch's `$$` nor change the env.
     let agent = find_in_cgroup(&cgroup, b"sleep\x00600\x00").to_string();
+    let agent_pid = env_var(&agent, "AOE_AGENT_PID");
+    assert!(
+        agent_pid
+            .as_deref()
+            .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())),
+        "AOE_AGENT_PID={agent_pid:?}"
+    );
     assert_eq!(
         env_var(&agent, "INVOCATION_ID"),
         env_var(&pane, "INVOCATION_ID")
