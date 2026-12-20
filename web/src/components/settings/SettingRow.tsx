@@ -5,16 +5,7 @@ import type { SettingsFieldDescriptor } from "../../lib/types";
 import { settingKey, settingTags } from "../../lib/settingRow";
 import { SETTING_TAG } from "../../lib/surfaces";
 import { COMPACT_COPY_BUTTON_CLASS, useCopy } from "../acp/useCopy";
-import type { RowLabel } from "./rowLabel";
-
-/** Where the control sits: right of the text, or under it for wide editors. Phones put `inline` under it too. */
-export type ControlPlacement = "toggle" | "inline" | "block";
-
-const CONTROL_CLASS: Record<ControlPlacement, string> = {
-  toggle: "col-start-2 row-start-1 pt-0.5 md:self-center md:pt-0",
-  inline: "col-span-2 pt-1.5 sm:col-span-1 sm:col-start-2 sm:row-start-1 sm:w-60 sm:pt-0 md:self-center",
-  block: "col-span-2 pt-2",
-};
+import { CONTROL_CLASS, type ControlPlacement, type RowLabel } from "./rowLabel";
 
 // A phone shows the key on its own last line. With a mouse it takes the space left after the label and its tags,
 // laid over that space so it never adds a line, cut to fit, and shows on hover or focus; opacity keeps the copy
