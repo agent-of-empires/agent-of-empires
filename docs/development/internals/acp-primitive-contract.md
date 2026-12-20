@@ -26,7 +26,7 @@ A proxy must claim every one of those primitives it emits: a frame carrying one 
 
 A proxy that claims a primitive on a `tool_call` must rewrite the adapter's frame in place with `_meta.aoe` and must not replay the `tool_call` body as a separate annotation, or the call starts twice. `wakeup`, `background_task` and `monitor` are known only after the call, so anchor them to a later frame with `after_adapter_sequence`. A proxy that claims `wakeup` covers the pending window with a `lease`, since core no longer arms its between-prompt watchdog from the tool call.
 
-`rate_limit` turns off the `_claude/rateLimit` usage meta and the limit sentence in agent text, and `turn_error` turns off the `errorKind` and message text of a `session/prompt` error, including the `Authentication required` check.
+`rate_limit` turns off the `_claude/rateLimit` usage meta and the limit sentence in agent text at turn end, and `turn_error` turns off the `errorKind` and message text of a `session/prompt` error, including the `Authentication required` check. Terminal-repair (`src/server/acp_reconciler/idle.rs`) still parses a lone limit sentence until #5336 moves it. A lost integration claims neither, and ingest drops every frame, so only the prompt-error `errorKind` and the text fallback return; the `_claude/rateLimit` usage meta no longer reaches capture. A kept rejected `rate_limit` window parks a turn that ends in error, on its latest reset, only when the proxy claims `rate_limit`. A cancelled turn never parks.
 
 ## Envelope
 
