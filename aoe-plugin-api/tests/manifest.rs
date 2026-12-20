@@ -2093,14 +2093,14 @@ fn session_transcript_provide_is_gated_on_v47() {
 }
 
 #[test]
-fn resume_command_requires_api_63_and_one_id_placeholder() {
+fn resume_command_requires_api_65_and_one_id_placeholder() {
     let declaration = |command: &str| {
         format!(
             "[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n\
              [agent_integrations.launch]\nresume_command = \"{command}\"\n"
         )
     };
-    let launch = parse(63, &declaration("/resume {id}")).agent_integrations[0]
+    let launch = parse(65, &declaration("/resume {id}")).agent_integrations[0]
         .launch
         .clone()
         .unwrap();
@@ -2110,7 +2110,7 @@ fn resume_command_requires_api_63_and_one_id_placeholder() {
     assert!(
         errors
             .iter()
-            .any(|e| e.contains("resume_command requires api_version >= 63")),
+            .any(|e| e.contains("resume_command requires api_version >= 65")),
         "{errors:?}"
     );
     let long = format!("/{} {{id}}", "a".repeat(130));
@@ -2122,7 +2122,7 @@ fn resume_command_requires_api_63_and_one_id_placeholder() {
         " /resume {id}",
         &long,
     ] {
-        let errors = invalid(63, &declaration(bad));
+        let errors = invalid(65, &declaration(bad));
         assert!(
             errors.iter().any(|e| e.contains("resume_command must be")),
             "{bad}: {errors:?}"
@@ -2131,7 +2131,7 @@ fn resume_command_requires_api_63_and_one_id_placeholder() {
 }
 
 #[test]
-fn managed_argv_requires_api_63_and_strict_tokens() {
+fn managed_argv_requires_api_65_and_strict_tokens() {
     let declaration = |table: &str| {
         format!(
             "[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n\
@@ -2140,7 +2140,7 @@ fn managed_argv_requires_api_63_and_strict_tokens() {
     };
     let valid = "value_options = [\"--model\", \"-m\"]\nselector_flags = [\"--continue\"]\n\
                  hook_disabling_unless = [{ option = \"--setting-sources\", contains = \"user\" }]";
-    let argv = parse(63, &declaration(valid)).agent_integrations[0]
+    let argv = parse(65, &declaration(valid)).agent_integrations[0]
         .launch
         .clone()
         .unwrap()
@@ -2151,7 +2151,7 @@ fn managed_argv_requires_api_63_and_strict_tokens() {
     assert!(
         errors
             .iter()
-            .any(|e| e.contains("managed_argv requires api_version >= 63")),
+            .any(|e| e.contains("managed_argv requires api_version >= 65")),
         "{errors:?}"
     );
     let many = format!(
@@ -2182,13 +2182,13 @@ fn managed_argv_requires_api_63_and_strict_tokens() {
             "selector or resume flag",
         ),
     ] {
-        let errors = invalid(63, &declaration(bad));
+        let errors = invalid(65, &declaration(bad));
         assert!(
             errors.iter().any(|e| e.contains(field)),
             "{bad}: {errors:?}"
         );
     }
-    assert!(PluginManifest::from_toml_str(&manifest(63, &declaration("unknown = []"))).is_err());
+    assert!(PluginManifest::from_toml_str(&manifest(65, &declaration("unknown = []"))).is_err());
 }
 
 #[test]

@@ -563,7 +563,7 @@ fn declared_managed_argv_matches_the_legacy_policy() {
     ];
     let plugins = cases.map(|(id, tool, backend)| crate::plugin::LoadedPlugin {
         manifest: toml::from_str(&format!(
-            "id = \"{id}\"\nname = \"P\"\nversion = \"1.0.0\"\napi_version = 63\n\
+            "id = \"{id}\"\nname = \"P\"\nversion = \"1.0.0\"\napi_version = 65\n\
              [[agent_integrations]]\ntool = \"{tool}\"\ncommand = \"{tool}\"\n\
              [agent_integrations.launch.resume]\nkind = \"flag\"\nflag = \"--resume\"\n\
              [agent_integrations.launch.capture]\nbackend = \"{backend}\"\n\

@@ -2927,9 +2927,9 @@ impl PluginManifest {
                 }
                 if let Some(command) = &launch.resume_command {
                     check(
-                        self.api_version >= 63,
+                        self.api_version >= 65,
                         format!(
-                            "agent_integrations[{i}].launch.resume_command requires api_version >= 63"
+                            "agent_integrations[{i}].launch.resume_command requires api_version >= 65"
                         ),
                     );
                     check(
@@ -2941,9 +2941,9 @@ impl PluginManifest {
                 }
                 if let Some(argv) = &launch.managed_argv {
                     check(
-                        self.api_version >= 63,
+                        self.api_version >= 65,
                         format!(
-                            "agent_integrations[{i}].launch.managed_argv requires api_version >= 63"
+                            "agent_integrations[{i}].launch.managed_argv requires api_version >= 65"
                         ),
                     );
                     for (field, list, ok) in [

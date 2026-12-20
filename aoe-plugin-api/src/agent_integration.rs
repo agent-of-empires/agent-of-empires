@@ -598,11 +598,11 @@ pub struct AgentLaunchDeclaration {
     /// Needs `model_flag` and `oneshot_flag`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oneshot_cheap_model: Option<String>,
-    /// Requires API 63: the agent's in-session command that reopens a prior
+    /// Requires API 65: the agent's in-session command that reopens a prior
     /// conversation, with one `{id}` placeholder, such as `/resume {id}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_command: Option<String>,
-    /// Requires API 63: the arguments a managed conversation may carry. Absent
+    /// Requires API 65: the arguments a managed conversation may carry. Absent
     /// means a bundled or the host's generic table, not "accept anything".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub managed_argv: Option<ManagedArgvDeclaration>,

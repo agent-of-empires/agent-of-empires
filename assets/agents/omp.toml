@@ -2,7 +2,7 @@
 id = "aoe.omp-fallback"
 name = "OMP offline fallback"
 version = "1.0.0"
-api_version = 63
+api_version = 65
 
 [[agent_integrations]]
 tool = "omp"

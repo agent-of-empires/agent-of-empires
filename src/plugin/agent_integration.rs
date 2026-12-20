@@ -2614,7 +2614,7 @@ contains = "working"
 id = "acme.capture"
 name = "Capture"
 version = "1.0.0"
-api_version = 63
+api_version = 65
 [[agent_integrations]]
 tool = "example-helper"
 command = "TOKEN=local example-helper --flag"
