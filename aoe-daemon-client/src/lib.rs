@@ -202,6 +202,8 @@ fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &
             "Agent hook paths have not been approved; run `aoe hooks approve` on the Daemon host before launching".into(),
         Some(ApiErrorCode::LaunchIndeterminate) =>
             "Launch or readiness could not be verified. Check canonical state before retrying.".into(),
+        Some(ApiErrorCode::RestoredShellCollision) =>
+            "AoE cannot safely move the existing tmux pane. Inspect it before choosing Restart, which can discard work.".into(),
         Some(ApiErrorCode::SmartRenameSkipped) => {
             "Auto-name is unavailable for this session; check its repository and tool configuration"
                 .into()

@@ -1466,6 +1466,7 @@ Before delivery, the HTTP endpoint removes bracketed-paste delimiters and remain
 | `404` | `{"error": "not_found"}` | No session with that id |
 | `409` | `{"error": "session_not_running"}` | Session exists but the tmux pane is gone |
 | `409` | `{"error": "resume_failed", "message": "...", "resume_session_id": "..."}` | Auto-revive tried to resume a stored conversation, but the pane exited during the probe. The ID and failure marker are preserved in this call; the next default revival can start fresh. |
+| `409` | `{"error": "restored_shell_collision", "message": "..."}` | Automatic recovery could not safely free the managed tmux name. No input was sent. |
 | `409` | `{"error": "session_transient", "status": "..."}` | Session is mid-lifecycle and cannot accept input yet |
 | `409` | `{"error": "input_line_busy", "message": "..."}` | Claude Code's or Antigravity CLI's input box held text a person typed and had not sent for the whole 3 s wait, so nothing was typed. See below. |
 | `409` | `{"error": "agent_blocked", "message": "..."}` | The agent's plugin integration declares a blocked marker and its screen matched one, so nothing was typed. Answer the dialog in the terminal, then send the prompt. |
@@ -1509,6 +1510,20 @@ curl -sS -X POST \
   -d '{"message":"summarize the failing test"}' \
   "http://localhost:8080/api/sessions/abc123/send"
 ```
+
+### Restored shells on Start, Ensure Agent and Send
+
+With tmux 3.4 or later, the Daemon can rename a detached session whose only
+pane has a shell in the foreground, then continue normal conversation resume
+and readiness checks. The shell keeps its process, background jobs and scrollback.
+Send with `revive: false` does not request recovery.
+
+Sandboxed sessions are excluded. An idle host shell cannot prove that the
+agent inside a running container exited. Launching again could start a second
+agent in the same container.
+
+On `409` with `aoe-error-code: restored_shell_collision`, ask the user to
+inspect the pane before choosing Restart. Never restart automatically.
 
 ## GET /api/sessions/{id}/output
 
