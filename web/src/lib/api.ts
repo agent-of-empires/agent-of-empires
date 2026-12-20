@@ -806,8 +806,8 @@ export function getSettingsSchema(): Promise<SettingsFieldDescriptor[] | null> {
       "/api/settings/schema",
       { signal: AbortSignal.timeout(SETUP_REQUEST_TIMEOUT_MS) },
     ).then((s) => {
-      // A refresh overtook this read, so its callers get the newer schema.
-      if (schemaPromise !== read) return schemaPromise ?? s;
+      // A refresh overtook this read, so its schema may be out of date.
+      if (schemaPromise !== read) return getSettingsSchema();
       if (!s) schemaPromise = null;
       else for (const listener of schemaListeners) listener(s);
       return s;

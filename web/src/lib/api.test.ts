@@ -1808,6 +1808,10 @@ describe("profile settings write guard", () => {
     const refreshed = [...schema, field("plugin:acme.kit")];
     fetchSpy.mockResolvedValueOnce(new Response(JSON.stringify(refreshed)));
     expect(await api.refreshSettingsSchema()).toEqual(refreshed);
+    // Even after a later refresh failed, which leaves nothing cached.
+    fetchSpy.mockRejectedValueOnce(new Error("offline"));
+    expect(await api.refreshSettingsSchema()).toBeNull();
+    fetchSpy.mockResolvedValueOnce(new Response(JSON.stringify(refreshed)));
     first(new Response(JSON.stringify(schema)));
     expect(await before).toEqual(refreshed);
   });
