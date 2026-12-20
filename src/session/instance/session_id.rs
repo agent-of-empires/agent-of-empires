@@ -326,34 +326,23 @@ impl Instance {
         mint_fresh_id: &dyn Fn(&str) -> Option<String>,
     ) -> Option<String> {
         let backend = backend?;
-        if execution.is_none() && self.resolved_agent().is_none() && self.declared_agent().is_none()
-        {
+        if execution.is_none() && self.resolved_agent().is_none() {
             return None;
         }
         match backend {
             crate::agents::SessionCaptureBackend::Claude => Some(generate_session_uuid()),
             crate::agents::SessionCaptureBackend::OpenCode
             | crate::agents::SessionCaptureBackend::Pi => mint_fresh_id(&self.project_path),
-            _ if execution.map_or_else(
-                || {
-                    self.resolved_session_support()
-                        .is_some_and(|(capture, context)| {
-                            capture.preassign
-                                && context == crate::agents::SessionCaptureContext::PaneScoped
-                        })
-                },
-                |execution| {
-                    execution.agent.capture_spec().is_some_and(|capture| {
-                        let context = if execution.inputs.container.is_some() {
-                            capture.sandbox
-                        } else {
-                            capture.host
-                        };
-                        capture.preassign
-                            && context == crate::agents::SessionCaptureContext::PaneScoped
-                    })
-                },
-            ) =>
+            _ if execution.is_some_and(|execution| {
+                execution.agent.capture_spec().is_some_and(|capture| {
+                    let context = if execution.inputs.container.is_some() {
+                        capture.sandbox
+                    } else {
+                        capture.host
+                    };
+                    capture.preassign && context == crate::agents::SessionCaptureContext::PaneScoped
+                })
+            }) =>
             {
                 Some(generate_session_uuid())
             }
