@@ -570,7 +570,11 @@ async function postQueuedRow(
   }
   // A removal can reach the server before the POST.
   if (entry.removed.has(row.id)) {
-    return (await removeServerQueuedPrompt(sessionId, row.id)) === "removed" ? "cleared" : "confirmed";
+    if ((await removeServerQueuedPrompt(sessionId, row.id)) !== "removed") return "confirmed";
+    // The removal that came first may have failed and put the row back.
+    bumpQueueMutations();
+    dispatchQueueAction(sessionId, { kind: "dequeue_prompt", id: row.id });
+    return "cleared";
   }
   // A replay can return a row committed before the local edit.
   let storedText = "text" in saved ? saved.text : sent;
@@ -1143,27 +1147,26 @@ export function useAcpSession(
         notifyQueueDrop(sessionId, [id]);
         return;
       }
-      // A row whose POST is unanswered is removed again once the answer arrives.
-      const posts = queuePosts.get(sessionId);
-      const posting = row?.pending || posts?.posting?.id === id ? posts?.tail : undefined;
       markQueuedRemoved(sessionId, [id]);
       bumpQueueMutations();
-      const write = removeServerQueuedPrompt(sessionId, id).then(async (result) => {
+      const remove = async () => {
+        const first = await removeServerQueuedPrompt(sessionId, id);
+        // The queue list omits a row during its handoff; a second DELETE waits for the outcome, and
+        // answers "gone" when only the first response was lost.
+        const result =
+          first === "failed"
+            ? await beforeDeadline(removeServerQueuedPrompt(sessionId, id), WRITE_RECEIPT_DEADLINE_MS)
+            : first;
         if (result === "removed") notifyQueueDrop(sessionId, [id]);
-        if (result === "failed") {
-          await posting?.catch(() => undefined);
-          // The removal may have worked and only its response been lost.
-          const rows = await listServerQueue(sessionId);
-          if (!rows || rows.some((r) => r.id === id)) {
-            if (row && !held) showServerQueued(sessionId, id, row.text, row.attachments);
-            dispatchQueueAction(sessionId, { kind: "error", message: QUEUE_REMOVE_FAILED });
-            refreshQueue();
-            return;
-          }
+        if (result === "removed" || result === "gone") {
+          if (held) dispatchQueueAction(sessionId, { kind: "dequeue_prompt", id });
+          return;
         }
-        if (held) dispatchQueueAction(sessionId, { kind: "dequeue_prompt", id });
-      });
-      trackQueueWrite(sessionId, write);
+        if (row && !held) showServerQueued(sessionId, id, row.text, row.attachments);
+        dispatchQueueAction(sessionId, { kind: "error", message: QUEUE_REMOVE_FAILED });
+        refreshQueue();
+      };
+      trackQueueWrite(sessionId, remove());
     },
     [sessionId, queuedPromptsRef],
   );
