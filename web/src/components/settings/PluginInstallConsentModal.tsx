@@ -1,7 +1,6 @@
 import type { PluginInstallConsent } from "../../lib/api";
 import { agentIntegrationDetails, displayAgentText } from "./agentIntegrationDetails";
-import { BuildSteps, ModalActions, ModalSection, PluginModal } from "./PluginModal";
-import { uniqueSlots } from "./uniqueSlots";
+import { BuildSteps, ModalActions, ModalSection, PluginModal, PluginUiDisclosure } from "./PluginModal";
 
 interface Props {
   consent: PluginInstallConsent;
@@ -79,7 +78,7 @@ export function PluginInstallConsentModal({ consent, busy, error, onApprove, onC
 
       <BuildSteps steps={consent.build_steps} testId="plugin-install-build-steps" />
 
-      {consent.ui.length > 0 && <ModalSection label="Dashboard UI slots">{uniqueSlots(consent.ui)}</ModalSection>}
+      <PluginUiDisclosure ui={consent.ui} />
 
       <p className="mb-3 text-meta text-text-secondary">
         Installing trusts this plugin. In particular, its declared agent commands run as your user when launched.

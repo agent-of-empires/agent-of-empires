@@ -1008,6 +1008,8 @@ export async function fetchPluginDetails(source: string): Promise<PluginDetailRe
 export interface PluginUpdateUiView {
   slot: string;
   id: string;
+  /** The command a page's terminal view runs on the host. */
+  terminal?: string;
 }
 
 /** One changelog item between the installed and target version: a release's

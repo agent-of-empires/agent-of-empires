@@ -314,6 +314,7 @@ struct Prefixes {
     terminal: &'static str,
     container_terminal: &'static str,
     tool: &'static str,
+    page: &'static str,
 }
 
 const fn prefixes(kind: BuildKind) -> Prefixes {
@@ -323,12 +324,14 @@ const fn prefixes(kind: BuildKind) -> Prefixes {
             terminal: "aoe_term_",
             container_terminal: "aoe_cterm_",
             tool: "aoe_tool_",
+            page: "aoe_pluginpage_",
         },
         BuildKind::Debug => Prefixes {
             session: "aoe_dev_",
             terminal: "aoe_dev_term_",
             container_terminal: "aoe_dev_cterm_",
             tool: "aoe_dev_tool_",
+            page: "aoe_dev_pluginpage_",
         },
     }
 }
@@ -338,6 +341,7 @@ pub const SESSION_PREFIX: &str = prefixes(BUILD_KIND).session;
 pub const TERMINAL_PREFIX: &str = prefixes(BUILD_KIND).terminal;
 pub const CONTAINER_TERMINAL_PREFIX: &str = prefixes(BUILD_KIND).container_terminal;
 pub const TOOL_PREFIX: &str = prefixes(BUILD_KIND).tool;
+pub const PAGE_PREFIX: &str = prefixes(BUILD_KIND).page;
 
 #[derive(Debug, Clone)]
 pub enum ToolPaneOwner {
@@ -532,7 +536,7 @@ impl TmuxCommandDeadline {
 }
 #[cfg(test)]
 thread_local! {
-    static TMUX_COMMAND_EXECUTIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    pub(crate) static TMUX_COMMAND_EXECUTIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 fn run_tmux_command_with_timeout_inner(
@@ -592,7 +596,7 @@ const ESCAPED_TAIL_SEP: &str = r"\037";
 /// so a socket path that happens to contain either phrase cannot fake the
 /// empty case on a different errno. Callers MUST use [`tmux_query_command`] so
 /// the `strerror` text is stable English (see #3327/#3328).
-pub(super) fn tmux_no_server_running(stderr: &[u8]) -> bool {
+pub(crate) fn tmux_no_server_running(stderr: &[u8]) -> bool {
     let s = String::from_utf8_lossy(stderr);
     // tmux (`client.c`) prints both markers at the start of their own line
     // (`no server running on <socket>` / `error connecting to <socket>
@@ -945,7 +949,7 @@ fn rekey_session_name(id: &str, old_title: &str, new_title: &str) -> anyhow::Res
 }
 
 /// True for any tmux session name owned by this aoe namespace. Every session
-/// kind (agent, terminal, container terminal, tool) is prefixed with
+/// kind (agent, terminal, container terminal, tool, plugin page) is prefixed with
 /// `SESSION_PREFIX` (`aoe_` in release, `aoe_dev_` in debug), so the single
 /// root prefix matches all of them and never a release session from a debug
 /// build (or vice versa).

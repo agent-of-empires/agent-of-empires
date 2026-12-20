@@ -19,7 +19,8 @@ use serde_json::json;
 use super::{api_error, AppState};
 use crate::daemon::{
     ApplyUpdateBody, InstallPreviewBody, PluginJob, PluginJobAccepted, PluginJobKind, PluginJobLog,
-    PluginJobResponse, PluginJobStatus, StartInstallBody,
+    PluginJobResponse, PluginJobStatus, PluginPageTerminal, PluginPageTerminalBody,
+    StartInstallBody,
 };
 use crate::plugin;
 use crate::plugin::install::OperationLog;
@@ -1234,6 +1235,54 @@ pub async fn set_plugin_enabled(
     }
 }
 
+/// `POST /api/plugins/{id}/pages/{page_id}/terminal`: the tmux session of the page's terminal view,
+/// started if it isn't running. Only a local owner can use a tmux session, so only one may start it.
+pub async fn open_plugin_page_terminal(
+    State(state): State<std::sync::Arc<AppState>>,
+    principal: Option<axum::Extension<Principal>>,
+    Path((id, page_id)): Path<(String, String)>,
+    Json(body): Json<PluginPageTerminalBody>,
+) -> Response {
+    use crate::daemon::ApiErrorCode;
+    use plugin::page_terminal::{open, OpenError};
+    if state.read_only {
+        return super::read_only_response();
+    }
+    if let Some(resp) = super::cityhall_block(&state) {
+        return resp;
+    }
+    if !authorize(principal.as_deref(), Capability::NativeInteraction) {
+        return super::api_error_with_code_header(
+            ApiErrorCode::LocalOwnerRequired,
+            "Only the Daemon's owner on its own machine can open a plugin's terminal view",
+        );
+    }
+    let size = body.size.map(|s| (s.cols.get(), s.rows.get()));
+    let plugin = id.clone();
+    match tokio::task::spawn_blocking(move || open(&id, &page_id, size)).await {
+        Ok(Ok((tmux_session, created))) => Json(PluginPageTerminal {
+            tmux_session,
+            status: if created {
+                crate::daemon::TerminalTargetStatus::Created
+            } else {
+                crate::daemon::TerminalTargetStatus::Exists
+            },
+        })
+        .into_response(),
+        Ok(Err(e @ OpenError::Unknown)) => {
+            super::api_error_with_code_header(ApiErrorCode::PluginTerminalNotFound, e.to_string())
+        }
+        Ok(Err(e @ OpenError::Inactive)) => {
+            super::api_error_with_code_header(ApiErrorCode::PluginInactive, e.to_string())
+        }
+        Ok(Err(OpenError::Failed(e))) => {
+            tracing::warn!(target: "plugin.host", %plugin, "plugin terminal view failed: {e:#}");
+            super::api_error_with_code_header(ApiErrorCode::PluginTerminalFailed, format!("{e:#}"))
+        }
+        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()),
+    }
+}
+
 /// `POST /api/plugins/{id}/worker/restart`: reload plugins and replace the
 /// worker after an update applied outside the Daemon, such as a TUI-local update.
 pub async fn restart_plugin_worker(
@@ -2388,6 +2437,48 @@ mod tests {
         normal.plugin_jobs.finish(&running, Ok(()));
         for state in [normal, read_only, cityhall] {
             state.runtime.work.drain().await;
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn only_the_local_owner_may_open_a_page_terminal() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let normal = crate::server::test_support::build_test_app_state(Vec::new());
+        let cityhall = crate::server::test_support::build_test_app_state_cityhall(Vec::new());
+        let owner = Some(Principal::LocalPeer { uid: 1000 });
+        for (state, principal, status, error) in [
+            (&normal, None, 403, "local_owner_required"),
+            (
+                &normal,
+                Some(Principal::Device),
+                403,
+                "local_owner_required",
+            ),
+            (
+                &normal,
+                Some(Principal::TokenHolder),
+                403,
+                "local_owner_required",
+            ),
+            (&cityhall, owner, 403, "cityhall_mode"),
+            (&normal, owner, 404, "plugin_terminal_not_found"),
+        ] {
+            let response = open_plugin_page_terminal(
+                State(state.clone()),
+                principal.map(axum::Extension),
+                Path(("acme.board".into(), "board".into())),
+                Json(PluginPageTerminalBody { size: None }),
+            )
+            .await;
+            assert_eq!(response.status().as_u16(), status, "{principal:?}");
+            assert_eq!(
+                response.headers()[crate::daemon::ERROR_CODE_HEADER],
+                error,
+                "{principal:?}"
+            );
+            let body: serde_json::Value = decode(response).await;
+            assert_eq!(body["error"], error, "{principal:?}");
         }
     }
 

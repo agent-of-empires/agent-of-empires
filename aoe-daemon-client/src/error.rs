@@ -22,6 +22,12 @@ pub enum ApiErrorCode {
     PluginTreeHashMismatch,
     PluginJobActive,
     PluginAlreadyInstalled,
+    PluginInactive,
+    /// No installed plugin declares the page or its terminal view.
+    PluginTerminalNotFound,
+    PluginTerminalFailed,
+    /// Only the Daemon's owner on its Unix socket may ask for this.
+    LocalOwnerRequired,
     /// A companion extension decision named a changed plugin, or a target AoE did not install.
     AgentExtensionRefused,
     /// Another plugin operation holds the operation lock.
@@ -154,6 +160,10 @@ impl ApiErrorCode {
             Self::PluginTreeHashMismatch => "plugin_tree_hash_mismatch",
             Self::PluginJobActive => "plugin_job_active",
             Self::PluginAlreadyInstalled => "plugin_already_installed",
+            Self::PluginInactive => "plugin_inactive",
+            Self::PluginTerminalNotFound => "plugin_terminal_not_found",
+            Self::PluginTerminalFailed => "terminal_failed",
+            Self::LocalOwnerRequired => "local_owner_required",
             Self::AgentExtensionRefused => "agent_extension_refused",
             Self::AgentExtensionBusy => "agent_extension_busy",
             Self::LifecycleLocked => "lifecycle_locked",
@@ -260,6 +270,7 @@ impl ApiErrorCode {
             | Self::ElevationRequired
             | Self::AccessPolicyDenied
             | Self::LocalPluginSourceRequired
+            | Self::LocalOwnerRequired
             | Self::CityhallMode
             | Self::PullDisabled => StatusCode::FORBIDDEN,
             Self::LifecycleLocked
@@ -282,6 +293,7 @@ impl ApiErrorCode {
             | Self::AgentHooksNotApproved
             | Self::PluginJobActive
             | Self::PluginAlreadyInstalled
+            | Self::PluginInactive
             | Self::AgentExtensionRefused
             | Self::AgentExtensionBusy
             | Self::GroupNotEmpty
@@ -308,6 +320,7 @@ impl ApiErrorCode {
             | Self::AttachBranchExists
             | Self::AttachResumeBound
             | Self::WorktreeRestoreFailed => StatusCode::CONFLICT,
+            Self::PluginTerminalFailed => StatusCode::INTERNAL_SERVER_ERROR,
             Self::PendingTargetGone => StatusCode::NOT_FOUND,
             Self::ProviderPluginInactive | Self::ProviderCallUndeclared => StatusCode::NOT_FOUND,
             Self::ProviderRequestTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
@@ -339,7 +352,8 @@ impl ApiErrorCode {
             | Self::ProjectNotFound
             | Self::ProfileNotFound
             | Self::McpServerNotFound
-            | Self::McpLoginNotFound => StatusCode::NOT_FOUND,
+            | Self::McpLoginNotFound
+            | Self::PluginTerminalNotFound => StatusCode::NOT_FOUND,
             Self::McpLoginExpired => StatusCode::GONE,
             Self::McpLoginRateLimited => StatusCode::TOO_MANY_REQUESTS,
             Self::SmartRenameSkipped | Self::McpServerNoLoginNeeded => StatusCode::CONFLICT,
@@ -405,6 +419,10 @@ impl ApiErrorCode {
             b"plugin_tree_hash_mismatch" => Self::PluginTreeHashMismatch,
             b"plugin_job_active" => Self::PluginJobActive,
             b"plugin_already_installed" => Self::PluginAlreadyInstalled,
+            b"plugin_inactive" => Self::PluginInactive,
+            b"plugin_terminal_not_found" => Self::PluginTerminalNotFound,
+            b"terminal_failed" => Self::PluginTerminalFailed,
+            b"local_owner_required" => Self::LocalOwnerRequired,
             b"agent_extension_refused" => Self::AgentExtensionRefused,
             b"agent_extension_busy" => Self::AgentExtensionBusy,
             b"lifecycle_locked" => Self::LifecycleLocked,
@@ -815,6 +833,10 @@ mod tests {
             PluginTreeHashMismatch,
             PluginJobActive,
             PluginAlreadyInstalled,
+            PluginInactive,
+            PluginTerminalNotFound,
+            PluginTerminalFailed,
+            LocalOwnerRequired,
             AgentExtensionRefused,
             AgentExtensionBusy,
             LifecycleLocked,

@@ -1,7 +1,6 @@
 import type { PluginUpdateChangelog, PluginUpdateConsent } from "../../lib/api";
 import { agentIntegrationDetails, displayAgentText } from "./agentIntegrationDetails";
-import { BuildSteps, ModalActions, ModalSection, PluginModal } from "./PluginModal";
-import { uniqueSlots } from "./uniqueSlots";
+import { BuildSteps, ModalActions, ModalSection, PluginModal, PluginUiDisclosure } from "./PluginModal";
 
 interface Props {
   /** The access disclosure, or null for a safe version bump (changelog only). */
@@ -113,9 +112,7 @@ export function PluginUpdateConsentModal({
         </ModalSection>
       )}
 
-      {consent && consent.ui.length > 0 && (
-        <ModalSection label="Dashboard UI slots">{uniqueSlots(consent.ui)}</ModalSection>
-      )}
+      {consent && <PluginUiDisclosure ui={consent.ui} />}
 
       {needsConsent && (
         <p className="mb-3 text-meta text-text-secondary">

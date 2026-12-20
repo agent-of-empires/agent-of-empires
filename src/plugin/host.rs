@@ -769,6 +769,7 @@ impl PluginHost {
         for id in uninstalled {
             self.settle_owed_cleanup(&id, true).await;
         }
+        let _ = tokio::task::spawn_blocking(super::page_terminal::stop_undeclared).await;
     }
 
     /// Clear what a plugin gone from the registry published. Runs after its
