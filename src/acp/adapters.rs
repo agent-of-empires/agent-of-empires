@@ -258,7 +258,7 @@ impl AdapterRef {
     pub fn install_command(&self) -> String {
         match self {
             Self::Core(binary) => format!("aoe acp doctor --fix --adapter {binary}"),
-            Self::Plugin(_) => "aoe acp doctor --fix".to_string(),
+            Self::Plugin(adapter) => format!("aoe acp doctor --fix --adapter {}", adapter.agent_id),
         }
     }
 }
