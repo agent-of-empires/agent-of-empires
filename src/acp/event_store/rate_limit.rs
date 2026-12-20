@@ -187,10 +187,11 @@ impl EventStore {
             .and_then(|(.., account)| account.clone());
         let (anchor_seq, info, recorded_at_ms) = match latest_rate_limit {
             Some((seq, json, created_at, _)) => {
-                let Event::RateLimit { info } = serde_json::from_str(&json)? else {
-                    anyhow::bail!("unexpected event in rate-limit park");
+                let info = match decode_logged(&json, session_id, "rate_limit_park") {
+                    Some(Event::RateLimit { info }) => Some(info),
+                    _ => None,
                 };
-                (seq, Some(info), created_at)
+                (seq, info, created_at)
             }
             // Retention may have pruned the `RateLimit` row while its stop survives.
             None => conn
@@ -306,14 +307,17 @@ impl EventStore {
                 |row| row.get(0),
             )
             .optional()?;
-        let terminator: Option<Event> = terminator
+        match terminator
             .as_deref()
             .map(serde_json::from_str)
-            .transpose()?;
-        Ok(
-            matches!(terminator, Some(Event::Stopped { reason, .. }) if reason == "rate_limited")
-                .then_some((text, attachments)),
-        )
+            .transpose()?
+        {
+            Some(Event::Stopped { reason, .. }) => {
+                Ok((reason == "rate_limited").then_some((text, attachments)))
+            }
+            Some(Event::AgentStartupError { .. }) | None => Ok(None),
+            Some(_) => anyhow::bail!("unexpected event in interrupted prompt terminator"),
+        }
     }
 
     /// Whether the latest park ended a turn nobody prompted: the agent worked
@@ -599,6 +603,34 @@ mod tests {
             )
             .unwrap();
         assert!(store.rate_limited_turn_prompt_checked(id).is_err());
+
+        let id = "checked-terminator";
+        store.record(id, 1, &user_prompt("interrupted")).unwrap();
+        store.record(id, 2, &stopped("rate_limited")).unwrap();
+        store
+            .conn()
+            .execute(
+                "UPDATE acp_events SET event_json = ?1 WHERE session_id = ?2 AND seq = 2",
+                params![serde_json::to_string(&rate_limit_event(0)).unwrap(), id],
+            )
+            .unwrap();
+        assert!(store.rate_limited_turn_prompt_checked(id).is_err());
+
+        let id = "checked-park-metadata";
+        store.record(id, 1, &rate_limit_event(0)).unwrap();
+        store
+            .conn()
+            .execute(
+                "UPDATE acp_events SET event_json = '{\"RateLimit\":{}}' WHERE session_id = ?1",
+                [id],
+            )
+            .unwrap();
+        assert!(store
+            .rate_limit_park_checked(id)
+            .unwrap()
+            .unwrap()
+            .info
+            .is_none());
     }
 
     #[test]

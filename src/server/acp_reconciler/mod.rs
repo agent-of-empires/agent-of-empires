@@ -1129,17 +1129,22 @@ mod tests {
         })
     }
 
+    fn start_cli_restart(
+        state: &Arc<AppState>,
+        id: &str,
+    ) -> tokio::task::JoinHandle<axum::response::Response> {
+        let (state, id) = (state.clone(), id.to_owned());
+        tokio::spawn(async move {
+            restart_response(state, &id, crate::acp::protocol::ACP_RESTART_CONTENT_TYPE).await
+        })
+    }
+
     async fn restart_with_late_park(state: Arc<AppState>, id: &str) -> axum::response::Response {
         use crate::server::acp_events::retry_test_gate::RevertGate;
 
         state.acp_supervisor.test_insert_worker(id).await;
         let (gate, preparing) = RevertGate::arm(&format!("{id}#prepare"));
-        let task = tokio::spawn({
-            let (state, id) = (state.clone(), id.to_owned());
-            async move {
-                restart_response(state, &id, crate::acp::protocol::ACP_RESTART_CONTENT_TYPE).await
-            }
-        });
+        let task = start_cli_restart(&state, id);
         tokio::time::timeout(Duration::from_secs(5), preparing)
             .await
             .unwrap()
@@ -1212,12 +1217,7 @@ mod tests {
         fixtures::seed_native_rows_for_test(&state).await;
         seed_restart_park(&state, &id);
         let mut installs = state.session_service.arm_install_barrier();
-        let pending = tokio::spawn({
-            let (state, id) = (state.clone(), id.clone());
-            async move {
-                restart_response(state, &id, crate::acp::protocol::ACP_RESTART_CONTENT_TYPE).await
-            }
-        });
+        let pending = start_cli_restart(&state, &id);
         let (installing, proceed) = tokio::time::timeout(Duration::from_secs(5), installs.recv())
             .await
             .unwrap()
@@ -1236,15 +1236,36 @@ mod tests {
             .any(|(_, event)| matches!(event, crate::acp::Event::RateLimitAutoResumed { .. })));
     }
 
+    async fn stop_restart_worker(state: &Arc<AppState>, id: &str) -> axum::http::StatusCode {
+        use axum::{
+            extract::{Path, Query, State},
+            response::IntoResponse,
+        };
+
+        crate::server::api::shutdown_acp(
+            State(state.clone()),
+            Path(id.to_owned()),
+            Query(Default::default()),
+        )
+        .await
+        .into_response()
+        .status()
+    }
+
+    fn stored_turn_id(id: &str) -> Option<String> {
+        crate::server::test_support::load_instances_from_disk_for_test("default")
+            .into_iter()
+            .find(|row| row.id == id)
+            .unwrap()
+            .pending_initial_turn
+            .map(|turn| turn.id)
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn acp_restart_cancelled_by_stop_discards_only_its_own_turn() {
         use crate::server::{acp_events::retry_test_gate::RevertGate, test_support as fixtures};
-        use axum::{
-            extract::{Path, Query, State},
-            http::StatusCode,
-            response::IntoResponse,
-        };
+        use axum::http::StatusCode;
 
         let home = crate::session::test_support::isolate_app_dir();
         for existing in [false, true] {
@@ -1264,36 +1285,24 @@ mod tests {
             fixtures::seed_native_rows_for_test(&state).await;
             seed_restart_park(&state, &id);
             let (gate, installed) = RevertGate::arm(&format!("{id}#mode"));
-            let restart = tokio::spawn({
-                let (state, id) = (state.clone(), id.clone());
-                async move {
-                    restart_response(state, &id, crate::acp::protocol::ACP_RESTART_CONTENT_TYPE)
-                        .await
-                }
-            });
+            let restart = start_cli_restart(&state, &id);
             tokio::time::timeout(Duration::from_secs(5), installed)
                 .await
                 .unwrap()
                 .unwrap();
-            let read_turn = || {
-                fixtures::load_instances_from_disk_for_test("default")
-                    .into_iter()
-                    .find(|row| row.id == id)
-                    .unwrap()
-                    .pending_initial_turn
-                    .map(|turn| turn.id)
-            };
-            assert!(read_turn().is_some());
-            let stopped = crate::server::api::shutdown_acp(
-                State(state.clone()),
-                Path(id.clone()),
-                Query(Default::default()),
-            )
-            .await;
-            assert_eq!(stopped.into_response().status(), StatusCode::NO_CONTENT);
+            assert!(stored_turn_id(&id).is_some());
+            assert_eq!(
+                stop_restart_worker(&state, &id).await,
+                StatusCode::NO_CONTENT
+            );
+            assert_eq!(
+                stored_turn_id(&id),
+                keep,
+                "Stop commits cancellation before Restart can clean up"
+            );
             gate.release();
             assert_eq!(restart.await.unwrap().status(), StatusCode::CONFLICT);
-            assert_eq!(read_turn(), keep);
+            assert_eq!(stored_turn_id(&id), keep);
             assert!(state.acp_supervisor.take_restart_budget_resets().is_empty());
         }
     }

@@ -507,13 +507,26 @@ impl NativeSessionStore {
     }
 
     pub(crate) fn retire_trash_reservation(&self, id: &str, generation: u64) -> Result<()> {
-        self.settle_lifecycle_reservation(id, None, |row| {
+        self.settle_lifecycle_row(id, None, |row| {
             row.retire_trash_reservation_if_owned(generation, crate::time::Timestamp::now());
             Ok(false)
         })
     }
 
-    fn settle_lifecycle_reservation(
+    pub(crate) fn discard_acp_restart_turn(&self, id: &str, turn_id: &str) -> Result<()> {
+        self.settle_lifecycle_row(id, None, |row| {
+            if row
+                .pending_initial_turn
+                .as_ref()
+                .is_some_and(|turn| turn.id == turn_id && turn.is_acp_restart_continuation())
+            {
+                row.pending_initial_turn = None;
+            }
+            Ok(false)
+        })
+    }
+
+    fn settle_lifecycle_row(
         &self,
         id: &str,
         lifecycle: Option<crate::session::StorageFlock>,
@@ -600,7 +613,7 @@ impl SessionStore for NativeSessionStore {
             }
         }
         let birth_proven = release.probe_birth()?;
-        self.settle_lifecycle_reservation(id, lifecycle, |row| {
+        self.settle_lifecycle_row(id, lifecycle, |row| {
             release.apply(row, generation, birth_proven);
             let crate::session::LifecycleRelease::RefusedLaunch(status) = release else {
                 return Ok(false);
@@ -1041,6 +1054,48 @@ mod tests {
             .unwrap();
             assert_eq!(attempts, if retry { 2 } else { 1 });
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn acp_restart_turn_can_be_discarded_after_failed_adoption() {
+        use crate::session::{PendingInitialTurn, SessionCommitApplied};
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        let row = Instance::new("prepared restart", "/tmp");
+        let id = row.id.clone();
+        let state = crate::server::test_support::build_native_test_app_state(vec![row]).await;
+        tokio::task::spawn_blocking(move || {
+            let store = NativeSessionStore::open(state.clone(), "default", None).unwrap();
+            before_next_adoption_for_test(move || {
+                state.canonical_metadata.blocking_write().profiles.clear()
+            });
+            let turn =
+                PendingInitialTurn::acp_restart_continuation("interrupted".to_owned(), Vec::new());
+            let key = turn.id.clone();
+            let error = store
+                .commit_metadata(&mut |rows, _| {
+                    rows[0].pending_initial_turn = Some(turn.clone());
+                    Ok(())
+                })
+                .unwrap_err();
+            assert!(error.is::<SessionCommitApplied>());
+            assert_eq!(
+                store.storage().load().unwrap()[0]
+                    .pending_initial_turn
+                    .as_ref()
+                    .map(|turn| &turn.id),
+                Some(&key)
+            );
+            if let Err(error) = store.discard_acp_restart_turn(&id, &key) {
+                assert!(error.is::<SessionCommitApplied>());
+            }
+            assert!(store.storage().load().unwrap()[0]
+                .pending_initial_turn
+                .is_none());
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

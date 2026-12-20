@@ -759,11 +759,15 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
         Err(SupervisorError::PurgeInProgress(_)) => return restart_purge_conflict(),
         Err(e) => return supervisor_error_response("restart spawn failed", &e),
     };
-    let cancelled = |turn_id: Option<String>| async {
+    let discard = |turn_id: Option<String>| async {
         if let Some(turn_id) = turn_id {
-            if let Err(error) = discard_restart_continuation(&state, &id, turn_id).await {
-                return launch_error_response("discard cancelled restart continuation", &error);
-            }
+            discard_restart_continuation(&state, &id, native.clone(), turn_id).await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    let cancelled = |turn_id: Option<String>| async {
+        if let Err(error) = discard(turn_id).await {
+            return launch_error_response("discard cancelled restart continuation", &error);
         }
         supervisor_error_response(
             "restart cancelled by a stop request",
@@ -775,7 +779,7 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
         let prepared = prepare_restart_continuation(
             &state,
             &id,
-            native,
+            native.clone(),
             restart.cancellation().clone(),
             limit_at_ms,
             &mut installed_turn,
@@ -787,6 +791,14 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
             return cancelled(installed_turn).await;
         }
         if let Err(error) = prepared {
+            drop(reservation);
+            drop(exclusion);
+            if let Err(cleanup) = discard(installed_turn).await {
+                return launch_error_response(
+                    "discard failed restart continuation",
+                    &cleanup.context(error),
+                );
+            }
             return launch_error_response("prepare rate-limit continuation for restart", &error);
         }
         reservation.manual_rate_limit_resume = Some(resets_at);

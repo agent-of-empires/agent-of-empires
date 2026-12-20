@@ -73,10 +73,12 @@ fn rate_limit_unknown_reset_retry_at(recorded_at_ms: i64, redeliveries: i64) -> 
     Timestamp::from_millis(recorded_at_ms).unwrap_or_else(Timestamp::now) + retry_after
 }
 
-fn row_minted_at_ms(entry: &crate::daemon::QueuedPromptEntry) -> Option<i64> {
-    Timestamp::parse_rfc3339(&entry.created_at)
-        .ok()
+fn newest_queued_at_ms(entries: &[crate::daemon::QueuedPromptEntry]) -> Option<i64> {
+    entries
+        .iter()
+        .filter_map(|entry| Timestamp::parse_rfc3339(&entry.created_at).ok())
         .map(|queued_at| queued_at.as_millis())
+        .max()
 }
 
 /// Whether any queued prompt was minted after the limit that interrupted the
@@ -88,13 +90,8 @@ fn row_minted_at_ms(entry: &crate::daemon::QueuedPromptEntry) -> Option<i64> {
 /// An unknown limit never supersedes: the interrupted request is the older one
 /// and losing it is final, since the first prompt the drain delivers retires
 /// the park.
-fn queue_supersedes(minted_at_ms: &[i64], limit_at_ms: Option<i64>) -> bool {
-    let Some(limit_at_ms) = limit_at_ms else {
-        return false;
-    };
-    minted_at_ms
-        .iter()
-        .any(|queued_at| *queued_at > limit_at_ms)
+fn queue_supersedes(newest_at_ms: Option<i64>, limit_at_ms: Option<i64>) -> bool {
+    matches!((newest_at_ms, limit_at_ms), (Some(queued), Some(limit)) if queued > limit)
 }
 
 /// Sent when a limit ended an agent-initiated turn, which has no prompt to redeliver.
@@ -159,17 +156,14 @@ pub(crate) async fn install_rate_limit_continuation(
     // supersession. Only the mint times leave the read guard: a row carries its
     // whole text, and copying that under the shared lock is not worth one
     // timestamp.
-    let minted_at_ms: Vec<i64> = {
+    let newest_at_ms = {
         let instances = state.instances.read().await;
         let Some(inst) = instances.iter().find(|i| i.id == id) else {
             return ContinuationOutcome::Stands;
         };
-        inst.queued_prompts
-            .iter()
-            .filter_map(row_minted_at_ms)
-            .collect()
+        newest_queued_at_ms(&inst.queued_prompts)
     };
-    if !minted_at_ms.is_empty() {
+    if newest_at_ms.is_some() {
         // `None` covers a pruned limit row and a failed probe alike, and
         // neither proves a supersession, so the continuation stands.
         let limit_at_ms = query_store(
@@ -183,7 +177,7 @@ pub(crate) async fn install_rate_limit_continuation(
         )
         .await
         .flatten();
-        if queue_supersedes(&minted_at_ms, limit_at_ms) {
+        if queue_supersedes(newest_at_ms, limit_at_ms) {
             // A continuation an earlier cadence installed is no longer next.
             // `/queue` never clears the slot the way `acp_prompt` does, so this
             // is where a newer word takes it back. Only while the resume pass
@@ -251,8 +245,7 @@ pub(crate) async fn prepare_restart_continuation(
                 .iter_mut()
                 .find(|row| row.id == id)
                 .ok_or(crate::session::SessionGone)?;
-            let newest = row.queued_prompts.iter().filter_map(row_minted_at_ms).max();
-            if queue_supersedes(newest.as_slice(), limit_at_ms) {
+            if queue_supersedes(newest_queued_at_ms(&row.queued_prompts), limit_at_ms) {
                 if row.pending_initial_turn.as_ref().is_some_and(|pending| {
                     pending.synthesized
                         && pending.text == text
@@ -265,10 +258,9 @@ pub(crate) async fn prepare_restart_continuation(
                 .as_ref()
                 .is_none_or(|pending| pending.synthesized && pending.error.is_some())
             {
-                let turn = PendingInitialTurn::continuation(
+                let turn = PendingInitialTurn::acp_restart_continuation(
                     std::mem::take(&mut text),
                     std::mem::take(&mut attachments),
-                    crate::daemon::PromptOrigin::Aoe,
                 );
                 turn_key = Some(turn.id.clone());
                 row.pending_initial_turn = Some(turn);
@@ -282,46 +274,19 @@ pub(crate) async fn prepare_restart_continuation(
     committed
 }
 
-/// The winning Stop may have advanced the lifecycle generation.
+/// A newer Stop may advance the generation; compensation pins the profile and exact turn instead.
 pub(crate) async fn discard_restart_continuation(
     state: &Arc<AppState>,
     id: &str,
+    store: Arc<crate::server::session_store::NativeSessionStore>,
     turn_id: String,
 ) -> anyhow::Result<()> {
-    use crate::session::SessionStore;
-
-    let Ok(exclusion) =
-        crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), id, true).await
-    else {
-        return Ok(());
-    };
-    let Some(profile) = state
-        .instances
-        .read()
-        .await
-        .iter()
-        .find(|row| row.id == id)
-        .map(|row| row.source_profile.clone())
-    else {
-        return Ok(());
-    };
-    let (state, id) = (state.clone(), id.to_owned());
+    let exclusion =
+        crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), id, true).await?;
+    let id = id.to_owned();
     tokio::task::spawn_blocking(move || {
         let _exclusion = exclusion;
-        let store = crate::server::session_store::NativeSessionStore::open(state, &profile, None)?;
-        let _lifecycle = store.storage().acquire_instance_lifecycle_lock(&id)?;
-        store.commit_metadata(&mut |rows, _| {
-            if let Some(row) = rows.iter_mut().find(|row| row.id == id) {
-                if row
-                    .pending_initial_turn
-                    .as_ref()
-                    .is_some_and(|turn| turn.id == turn_id)
-                {
-                    row.pending_initial_turn = None;
-                }
-            }
-            Ok(())
-        })
+        store.discard_acp_restart_turn(&id, &turn_id)
     })
     .await?
 }

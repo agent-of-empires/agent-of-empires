@@ -334,10 +334,39 @@ pub struct PendingInitialTurn {
 }
 
 impl PendingInitialTurn {
+    // IDs are opaque to delivery. The prefix lets a committed Stop recognize
+    // restart-owned work without discarding other synthesized turns.
+    const ACP_RESTART_PREFIX: &str = "acp-restart:";
+
     pub fn continuation(
         text: String,
         attachments: Vec<crate::daemon::PromptAttachmentRef>,
         origin: crate::daemon::PromptOrigin,
+    ) -> Self {
+        Self::continuation_with_id(text, attachments, origin, Self::fresh_id())
+    }
+
+    pub fn acp_restart_continuation(
+        text: String,
+        attachments: Vec<crate::daemon::PromptAttachmentRef>,
+    ) -> Self {
+        Self::continuation_with_id(
+            text,
+            attachments,
+            crate::daemon::PromptOrigin::Aoe,
+            format!("{}{}", Self::ACP_RESTART_PREFIX, uuid::Uuid::new_v4()),
+        )
+    }
+
+    pub fn is_acp_restart_continuation(&self) -> bool {
+        self.synthesized && self.id.starts_with(Self::ACP_RESTART_PREFIX)
+    }
+
+    fn continuation_with_id(
+        text: String,
+        attachments: Vec<crate::daemon::PromptAttachmentRef>,
+        origin: crate::daemon::PromptOrigin,
+        id: String,
     ) -> Self {
         Self {
             text,
@@ -345,7 +374,7 @@ impl PendingInitialTurn {
             synthesized: true,
             error: None,
             error_code: None,
-            id: Self::fresh_id(),
+            id,
             origin,
             origin_session: None,
         }
