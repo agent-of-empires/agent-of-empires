@@ -25,6 +25,7 @@ fn cell_of(h: &TuiTestHarness, text: &str) -> (u16, u16) {
 fn clicks_enter_move_keep_and_leave_live_mode() {
     require_tmux!();
     const STARTUP: Duration = Duration::from_secs(30);
+    const LIVE: &str = "\u{25cf} LIVE ";
     let mut h = TuiTestHarness::new("live_clicks");
     let bin = h.install_path_command("fake-agent");
     write_executable(
@@ -52,7 +53,8 @@ fn clicks_enter_move_keep_and_leave_live_mode() {
     let (col, row) = cell_of(&h, "agent-ready");
     h.send_mouse_click(0, col, row);
     h.send_mouse_drag((col, row), (col + 6, row + 2));
-    h.assert_screen_contains("LIVE \u{2192}  Alpha");
+    h.wait_for_timeout(&format!("{LIVE} Copied "), STARTUP);
+    h.wait_for_timeout("LIVE \u{2192}  Alpha", STARTUP);
     h.send_keys("Escape");
 
     let (col, row) = cell_of(&h, "Beta");
@@ -61,5 +63,40 @@ fn clicks_enter_move_keep_and_leave_live_mode() {
 
     let (col, row) = cell_of(&h, " aoe ");
     h.send_mouse_click(0, col, row);
-    h.wait_for_absent("LIVE \u{2192}", Duration::from_secs(10));
+    h.wait_for_absent(LIVE, Duration::from_secs(10));
+}
+
+#[test]
+#[parallel]
+fn resting_on_a_row_previews_its_pane_until_a_key() {
+    require_tmux!();
+    const STARTUP: Duration = Duration::from_secs(30);
+    let mut h = TuiTestHarness::new("hover_preview");
+    let bin = h.install_path_command("fake-agent");
+    write_executable(
+        &bin.join("fake-agent"),
+        "#!/bin/sh\necho \"pane-of-$(basename \"$PWD\")\"\nexec sleep 300\n",
+    );
+    for title in ["alpha", "beta"] {
+        let dir = h.project_path().join(title);
+        std::fs::create_dir_all(&dir).expect("create project");
+        h.add_session(&[dir.to_str().unwrap(), "-t", title, "--launch"]);
+    }
+    h.spawn_tui();
+    h.wait_for_runtime_ready();
+    h.wait_for_timeout("pane-of-", STARTUP);
+    let other = if h.capture_screen().contains("pane-of-alpha") {
+        "beta"
+    } else {
+        "alpha"
+    };
+
+    let (col, row) = cell_of(&h, other);
+    h.send_mouse_move(col, row);
+    h.wait_for_timeout(&format!("pane-of-{other}"), STARTUP);
+    h.assert_screen_contains("pointer preview");
+    h.assert_screen_not_contains("LIVE");
+
+    h.send_keys("F9");
+    h.wait_for_absent(&format!("pane-of-{other}"), Duration::from_secs(10));
 }

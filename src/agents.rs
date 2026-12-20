@@ -159,6 +159,9 @@ pub struct SessionCaptureSpec {
     pub backend: SessionCaptureBackend,
     pub host: SessionCaptureContext,
     pub sandbox: SessionCaptureContext,
+    /// The host mints the conversation id and passes it on the launch line.
+    /// Independent of `host` and `sandbox`, which say where the id is read.
+    pub preassign: bool,
 }
 
 impl SessionCaptureSpec {
@@ -588,6 +591,7 @@ const fn session_support(
             backend,
             host,
             sandbox,
+            preassign: false,
         }),
     })
 }

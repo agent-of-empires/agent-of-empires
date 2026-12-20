@@ -177,9 +177,11 @@ fn views(prefix: &str) -> Result<Option<HashMap<String, bool>>> {
         Ok(output) => bail!("{}", String::from_utf8_lossy(&output.stderr).trim()),
         Err(error) => return Err(error.into()),
     };
-    // An agent's title can give it a name with this prefix.
+    // An agent's title can give it a name with this prefix. The program has the first pane, as in
+    // `probe_pane`; reversed, so that it is the one kept.
     let views = String::from_utf8_lossy(&output.stdout)
         .lines()
+        .rev()
         .filter_map(|line| line.split_once('|'))
         .filter(|(kind, _)| SessionKind::from_marker(kind) == Some(SessionKind::Page))
         .filter_map(|(_, view)| view.split_once('|'))
@@ -409,6 +411,10 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+        // A pane the person added does not stand in for the program.
+        let shell = ["new-window", "-d", "-t", &name, "exec sleep 600"];
+        let added = run_tmux_command_with_timeout(crate::tmux::tmux_command().args(shell));
+        assert!(added.unwrap().status.success());
         assert_eq!(state(), TerminalPageState::Stopped);
 
         install(&view, true, false);

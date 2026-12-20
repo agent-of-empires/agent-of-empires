@@ -94,3 +94,76 @@ fn a_click_only_selects_the_row_and_a_double_click_or_tab_opens_it() {
     env.view.handle_key(key(KeyCode::Tab), None);
     assert!(env.view.plugin_manager_dialog.is_some());
 }
+
+#[test]
+#[serial]
+fn a_rows_menu_ends_live_mode_and_goes_when_the_row_does() {
+    let mut env = env_with_rows();
+    let session = env.view.selected_session.clone().unwrap();
+    env.view.refresh_projection_presentation();
+    env.view.live_send = Some(live_send_state(&session, "live", "aoe_test_live"));
+    render_geometry(&mut env.view);
+    assert!(env.view.handle_right_click(5, 1));
+    assert!(env.view.context_menu.is_some());
+    assert!(env.view.live_send.is_none());
+    // Board is gone; its index now holds Desks.
+    env.view.plugin_ui.snapshot.terminal_pages.pop();
+    env.view.refresh_projection_presentation();
+    assert!(env.view.context_menu.is_none());
+
+    // So does the last row; the menu of the empty list then stays.
+    env.view.instances.clear();
+    env.view.refresh_projection_presentation();
+    render_geometry(&mut env.view);
+    assert!(env.view.handle_right_click(5, 1));
+    env.view.plugin_ui.snapshot.terminal_pages.clear();
+    env.view.refresh_projection_presentation();
+    assert!(env.view.flat_items.is_empty() && env.view.context_menu.is_none());
+    render_geometry(&mut env.view);
+    assert!(env.view.handle_right_click(5, 1));
+    env.view.refresh_projection_presentation();
+    assert!(env.view.context_menu.is_some());
+}
+
+#[test]
+#[serial]
+fn a_list_of_plugin_rows_alone_keeps_the_cursor_on_its_page() {
+    let mut env = env_with_rows();
+    env.view.instances.clear();
+    env.view.refresh_projection_presentation();
+    assert_eq!(env.view.flat_items.len(), 2);
+    let screen = render_home_to_string(&mut env.view, 160, 14);
+    assert!(
+        screen.contains("Desks") && screen.contains("No sessions yet"),
+        "{screen}"
+    );
+    env.view.cursor = 1;
+    env.view.update_selected();
+    // Board, above Desks, goes; Zoo, below it, must not get the cursor.
+    let pages = &mut env.view.plugin_ui.snapshot.terminal_pages;
+    pages[1].id = "zoo".into();
+    pages[1].title = "Zoo".into();
+    env.view.refresh_projection_presentation();
+    assert_eq!(env.view.plugin_page_at_cursor().unwrap().title, "Desks");
+}
+
+#[test]
+#[serial]
+fn a_double_click_is_two_clicks_on_the_same_page() {
+    let mut env = env_with_rows();
+    env.view.plugin_ui.snapshot.terminal_pages[0].title = "Agenda".into();
+    env.view.refresh_projection_presentation();
+    let now = std::time::Instant::now();
+    render_geometry(&mut env.view);
+    env.view.handle_click_at(now, 5, 1);
+    assert_eq!(env.view.plugin_page_at_cursor().unwrap().title, "Agenda");
+    // Agenda goes, so Board takes its place.
+    env.view.plugin_ui.snapshot.terminal_pages.remove(0);
+    env.view.refresh_projection_presentation();
+    render_geometry(&mut env.view);
+    env.view.handle_click_at(now, 5, 1);
+    assert!(env.view.plugin_manager_dialog.is_none());
+    render_geometry(&mut env.view);
+    env.view.handle_click_at(now, 5, 1);
+    assert!(env.view.plugin_manager_dialog.is_some());
+}

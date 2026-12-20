@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { SessionResponse } from "../lib/types";
 import { isSessionActive } from "../lib/session";
 import { useIdleDecayWindowMs } from "../lib/idleDecay";
@@ -56,6 +56,7 @@ export function Dashboard({
     onPrepareSuggestion && onViewAllSuggestions ? null : false,
   );
   const hasHomePanes = globalEntries(usePluginUiEntries(), "home-pane").length > 0;
+  const showsCards = !hasHomePanes && suggestionsShowItems === false;
   const idleDecayWindowMs = useIdleDecayWindowMs();
   const stats = useMemo(() => {
     const projects = new Set<string>();
@@ -76,6 +77,26 @@ export function Dashboard({
     }
     return { total, active, waiting, errors, projects: projects.size };
   }, [idleDecayWindowMs, sessions]);
+  const cardsShown = !readOnly && sessionsLoaded && stats.total > 0 && showsCards;
+  // A live update can remove the action cards under keyboard focus. Focus then goes to the heading, whose next Tab
+  // reaches what replaced the cards, unless the user has left the cards.
+  const cardsHadFocus = useRef(false);
+  const cardsRef = useRef<HTMLDivElement>(null);
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  // A removal blurs with nowhere to go, as a click on blank page does; only the click presses a pointer.
+  useEffect(() => {
+    const onPointerDown = (e: PointerEvent) => {
+      if (!cardsRef.current?.contains(e.target as Node)) cardsHadFocus.current = false;
+    };
+    document.addEventListener("pointerdown", onPointerDown, true);
+    return () => document.removeEventListener("pointerdown", onPointerDown, true);
+  }, []);
+  useLayoutEffect(() => {
+    if (cardsShown || !cardsHadFocus.current) return;
+    cardsHadFocus.current = false;
+    if (!document.activeElement || document.activeElement === document.body)
+      headingRef.current?.focus({ preventScroll: true });
+  }, [cardsShown]);
   return (
     <div
       className="flex-1 flex flex-col items-center justify-start overflow-y-auto bg-surface-950 px-4 py-6 md:justify-center md:py-0"
@@ -130,7 +151,9 @@ export function Dashboard({
       <div className="mb-1 text-center">
         <p className="text-[11px] md:text-xs font-mono text-text-muted uppercase tracking-[0.2em]">agent of</p>
         <h1
-          className="text-3xl md:text-5xl font-mono font-semibold text-brand-500 uppercase tracking-tight"
+          ref={headingRef}
+          tabIndex={-1}
+          className="rounded-sm focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-500 text-3xl md:text-5xl font-mono font-semibold text-brand-500 uppercase tracking-tight"
           style={{
             textShadow: AOE_BRAND_MARK_TEXT_SHADOW,
           }}
@@ -194,8 +217,15 @@ export function Dashboard({
             or press <kbd className="px-1 py-0.5 rounded bg-surface-800 border border-surface-700/40">n</kbd>
           </span>
         </div>
-      ) : hasHomePanes || suggestionsShowItems !== false ? null : (
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-3 max-w-2xl w-full">
+      ) : !showsCards ? null : (
+        <div
+          className="grid grid-cols-1 md:grid-cols-3 gap-3 max-w-2xl w-full"
+          ref={cardsRef}
+          onFocus={() => (cardsHadFocus.current = true)}
+          onBlur={(e) => {
+            if (e.relatedTarget && !e.currentTarget.contains(e.relatedTarget)) cardsHadFocus.current = false;
+          }}
+        >
           <ActionPane
             title="New session"
             subtitle="Pick a project, then launch a new session"

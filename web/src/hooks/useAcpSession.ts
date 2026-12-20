@@ -42,6 +42,7 @@ import {
 } from "./acpSession/stateCache";
 import { setLiveQueueCount } from "../lib/acpStateStorage";
 import { newRandomId } from "../lib/randomId";
+import { reportSendFailure } from "../lib/sendFailure";
 import { reportError } from "../lib/toastBus";
 import { useLatestRef } from "./useLatestRef";
 
@@ -221,6 +222,7 @@ interface QueuePosts {
 const queuePosts = new Map<string, QueuePosts>();
 const QUEUE_POST_FAILED = "Couldn't queue your message on the server; it may not send. Remove it and try again.";
 const QUEUE_EDIT_FAILED = "The Daemon could not save the queued prompt edit.";
+const QUEUE_REMOVE_FAILED = "Could not remove the queued message. It may still be sent.";
 
 type QueueClearState = "pending" | "unconfirmed" | "resumable";
 interface QueueAdmissionOrder {
@@ -568,7 +570,11 @@ async function postQueuedRow(
   }
   // A removal can reach the server before the POST.
   if (entry.removed.has(row.id)) {
-    return (await removeServerQueuedPrompt(sessionId, row.id)) ? "cleared" : "confirmed";
+    if ((await removeServerQueuedPrompt(sessionId, row.id)) !== "removed") return "confirmed";
+    // The removal that came first may have failed and put the row back.
+    bumpQueueMutations();
+    dispatchQueueAction(sessionId, { kind: "dequeue_prompt", id: row.id });
+    return "cleared";
   }
   // A replay can return a row committed before the local edit.
   let storedText = "text" in saved ? saved.text : sent;
@@ -860,6 +866,7 @@ export function useAcpSession(
           dispatchQueueAction(sessionId, { kind: settle, id: promptId });
           if (workerNotReady) return { kind: "worker_not_ready" };
           const failure = `Could not send prompt (${res.status}). ${detail}`.trim();
+          reportSendFailure(sessionId, rejected);
           const said = detail.trim() ? `: ${detail.trim()}` : "";
           return rejected
             ? { kind: "non_retryable_failure", message: failure, reason: `Refused (${res.status})${said}` }
@@ -882,6 +889,7 @@ export function useAcpSession(
           if (body.outcome === "delivery_unknown") {
             const message = "The Daemon could not confirm delivery of this prompt.";
             refreshQueue();
+            reportSendFailure(sessionId, false);
             return { kind: "unconfirmed", message, reason: "The Daemon could not confirm delivery" };
           }
           dispatchQueueAction(sessionId, { kind: "rollback_optimistic_prompt", id: promptId });
@@ -896,6 +904,7 @@ export function useAcpSession(
       } catch (e) {
         // Settling is the safe direction: a false idle converges on the next frame, a false active never does.
         dispatchQueueAction(sessionId, { kind: "settle_inflight_prompt", id: promptId });
+        reportSendFailure(sessionId, false);
         const message = `Network error sending prompt: ${describeError(e)}`;
         return { kind: "retryable_failure", message, reason: "No answer from the Daemon" };
       } finally {
@@ -1127,10 +1136,11 @@ export function useAcpSession(
     };
   }, [sessionId, status, state.turnActive, queuedPromptsRef, polledQueuedCount, queueClearState, queueRefresh]);
 
-  // Queue mutations are optimistic; a failed server call is corrected by the next hydrate.
+  // Queue mutations are optimistic; a failed server call puts the row back or lists the queue again.
   const removeQueuedPrompt = useCallback(
     (id: string) => {
-      const held = queuedPromptsRef.current.some((q) => q.id === id && q.held);
+      const row = queuedPromptsRef.current.find((q) => q.id === id);
+      const held = row?.held;
       if (!held) dispatch({ kind: "dequeue_prompt", id });
       if (!sessionId) return;
       if (queueAdmissionOrder.get(sessionId)?.waiting.delete(id)) {
@@ -1139,17 +1149,24 @@ export function useAcpSession(
       }
       markQueuedRemoved(sessionId, [id]);
       bumpQueueMutations();
-      const write = removeServerQueuedPrompt(sessionId, id).then((removed) => {
-        if (removed) notifyQueueDrop(sessionId, [id]);
-        if (!held) return;
-        if (removed) {
-          dispatchQueueAction(sessionId, { kind: "dequeue_prompt", id });
+      const remove = async () => {
+        const first = await removeServerQueuedPrompt(sessionId, id);
+        // The queue list omits a row during its handoff; a second DELETE waits for the outcome, and
+        // answers "gone" when only the first response was lost.
+        const result =
+          first === "failed"
+            ? await beforeDeadline(removeServerQueuedPrompt(sessionId, id), WRITE_RECEIPT_DEADLINE_MS)
+            : first;
+        if (result === "removed") notifyQueueDrop(sessionId, [id]);
+        if (result === "removed" || result === "gone") {
+          if (held) dispatchQueueAction(sessionId, { kind: "dequeue_prompt", id });
           return;
         }
-        dispatchQueueAction(sessionId, { kind: "error", message: "The Daemon could not remove the queued prompt." });
+        if (row && !held) showServerQueued(sessionId, id, row.text, row.attachments);
+        dispatchQueueAction(sessionId, { kind: "error", message: QUEUE_REMOVE_FAILED });
         refreshQueue();
-      });
-      trackQueueWrite(sessionId, write);
+      };
+      trackQueueWrite(sessionId, remove());
     },
     [sessionId, queuedPromptsRef],
   );

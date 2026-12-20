@@ -11,9 +11,9 @@ import {
   TextField,
   ToggleField,
 } from "./FormFields";
-import type { RowLabel } from "./rowLabel";
+import type { ControlPlacement, RowLabel } from "./rowLabel";
 import { CUSTOM_SETTINGS_WIDGETS } from "./customWidgetRegistry";
-import { SettingRow, type ControlPlacement } from "./SettingRow";
+import { SettingRow } from "./SettingRow";
 import { CronField, DynamicSelectField, ObjectListField } from "./StructuredWidgets";
 
 interface Props {
@@ -86,6 +86,7 @@ function placement(d: SettingsFieldDescriptor): ControlPlacement {
     case "text":
       return w.multiline ? "block" : "inline";
     case "custom":
+      if (w.id === "web-theme") return "split";
       return WIDE_CUSTOM_WIDGETS.has(w.id) || !CUSTOM_SETTINGS_WIDGETS[w.id] ? "block" : "inline";
     default:
       return "inline";
