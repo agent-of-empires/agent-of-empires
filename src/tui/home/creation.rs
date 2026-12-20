@@ -24,6 +24,17 @@ impl HomeView {
         });
     }
 
+    pub(super) fn refuse_missing_creation_profile(&mut self, profile: &str) -> bool {
+        if !self.session_feed.applied_profile_missing(profile) {
+            return false;
+        }
+        self.info_dialog = Some(InfoDialog::sized_to_fit(
+            "Profile Unavailable",
+            &format!("Profile '{profile}' is no longer available. Choose another profile to create a session."),
+        ));
+        true
+    }
+
     /// Sends `request` under a new stub, whose id is also the idempotency key, so a resubmit
     /// after a refusal is never answered with the refused attempt's replay.
     pub(super) fn submit_creation(
@@ -49,6 +60,9 @@ impl HomeView {
             self.flash_status("Wait for the canonical runtime before creating a session");
             return Err(Box::new(request));
         };
+        if self.refuse_missing_creation_profile(&data.profile) {
+            return Err(Box::new(request));
+        }
         // Pre-resolve the title with the same logic the daemon's builder runs,
         // so the placeholder and the committed row agree (otherwise an empty
         // title shows as the path basename here and a civilization name there).

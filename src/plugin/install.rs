@@ -1338,6 +1338,7 @@ fn escape_acp(acp: &mut AcpDeclaration) {
         .modes
         .iter_mut()
         .for_each(|mode| mode.id = esc(&mode.id));
+    acp.profile.initial_mode = acp.profile.initial_mode.as_deref().map(esc);
 }
 
 /// Binds a confirmation to the package and to the inherited env policy it was shown with.
