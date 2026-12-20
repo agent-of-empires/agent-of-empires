@@ -8,7 +8,7 @@ test("mutations are rejected with 403 before the body is parsed", async ({ serve
     {
       label: "valid session",
       path: "/api/sessions",
-      body: JSON.stringify({ title: "blocked", path: "/tmp/whatever", tool: "claude" }),
+      body: JSON.stringify({ title: "blocked", path: "/tmp/whatever", tool: "fake-agent" }),
     },
     { label: "wrong-shape JSON", path: "/api/sessions", body: JSON.stringify({ junk: true }) },
     { label: "non-JSON garbage", path: "/api/sessions", body: "not even json" },

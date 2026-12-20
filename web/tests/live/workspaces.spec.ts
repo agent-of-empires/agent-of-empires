@@ -75,7 +75,7 @@ test("saved-unpinned hidden; pin POSTs; unpin keeps the saved project", async ({
     seedFn: ({ home, env }) => {
       const projectA = initWorkingRepo(join(home, "projectA"), env).path;
       const projectB = initWorkingRepo(join(home, "projectB"), env).path;
-      aoe(env, ["add", projectA, "-t", "pin-session", "-c", "claude"]);
+      aoe(env, ["add", projectA, "-t", "pin-session", "-c", "fake-agent"]);
       aoe(env, ["project", "add", projectB, "--scope", "global"]);
     },
   });
@@ -180,7 +180,7 @@ test("attaching a project over the daemon converts the session into a workspace"
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       path: join(serve.home, "backend"),
-      tool: "claude",
+      tool: "fake-agent",
       title: "attach-live",
       worktree_branch: "feature/attach-live",
       create_new_branch: true,
