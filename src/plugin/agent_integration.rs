@@ -5405,14 +5405,14 @@ api_version = 36
 
     #[test]
     fn a_takeover_keeps_the_fallbacks_store_and_a_plain_tool_has_none() {
-        let store = "[agent_integrations.store]\nconfig_dir_env = \"PLUGIN_OWN_DIR\"\ndefault_dir = \".own\"\n";
+        let store = "[agent_integrations.store]\nconfig_dir_env = \"PLUGIN_OWN_DIR\"\ndefault_dir = \".own\"\npin_per_conversation = true\n";
         for (tool, id, expected) in [
             ("claude", "aoe.x", Some("CLAUDE_CONFIG_DIR")),
             ("example", "acme.x", None),
         ] {
             let manifest = format!(
-                "{}command = \"{tool}\"\n{store}",
-                bundled_manifest(id, 63, tool, "launch")
+                "{}{store}",
+                bundled_manifest(id, 63, tool, "launch command")
             );
             let registry = test_registry(&[(manifest, true)]);
             let agent = declared_agent(registry, tool, std::iter::empty()).unwrap();
