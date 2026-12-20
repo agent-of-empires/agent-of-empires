@@ -98,6 +98,12 @@ function navigateToSession(id: string) {
   requestOpenSession(id, `/session/${encodeURIComponent(id)}`);
 }
 
+const SANDBOX = "allow-scripts allow-downloads";
+
+/** Lets a link the user clicks open a normal tab; the Daemon's page policy repeats both lists. `openUrl` cannot do
+ *  that in WebKit, which does not carry a click over a MessagePort. */
+const LINK_TOKENS = "allow-popups allow-popups-to-escape-sandbox";
+
 interface PageContext {
   readOnly: boolean;
   cityhall: boolean;
@@ -105,6 +111,7 @@ interface PageContext {
   pluginId: string;
   pageId: string;
   link: string | null;
+  webLinks: boolean;
 }
 
 /** The `context` push: sent after `ready`, and again when `readOnly`, `cityhall` or `pageUpdated` changes. */
@@ -207,6 +214,7 @@ export function PluginPageView({
 }: Props) {
   const pages = usePluginPages();
   const page = pages?.find((p) => p.plugin_id === pluginId && p.id === pageId);
+  const webLinks = page?.capabilities.includes("browser_open") ?? false;
   const link = page?.deep_link && isDeepLinkValue(rawLink) ? rawLink : null;
   const linkRef = useRef(link);
   const [attempt, setAttempt] = useState(0);
@@ -299,8 +307,9 @@ export function PluginPageView({
         pluginId,
         pageId,
         link: linkRef.current,
+        webLinks,
       }),
-    [readOnly, cityhall, pageUpdated, pluginId, pageId],
+    [readOnly, cityhall, pageUpdated, pluginId, pageId, webLinks],
   );
   // A second link while the page is open arrives here instead of remounting it.
   useEffect(() => {
@@ -474,13 +483,14 @@ export function PluginPageView({
         pluginId,
         pageId,
         link: linkRef.current,
+        webLinks,
       });
       if (theme) channel.postMessage(bridgePush("theme", themePayload(theme)));
       channel.postMessage(bridgePush("selection", selectionRef.current));
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, [page, pluginId, pageId, readOnly, cityhall, pageUpdated, theme, host]);
+  }, [page, pluginId, pageId, readOnly, cityhall, pageUpdated, theme, host, webLinks]);
 
   useEffect(
     () =>
@@ -543,7 +553,7 @@ export function PluginPageView({
             ref={attachFrame}
             title={page.title}
             src={`${ticket.src}#${ticket.nonce}`}
-            sandbox="allow-scripts allow-downloads"
+            sandbox={webLinks ? `${SANDBOX} ${LINK_TOKENS}` : SANDBOX}
             // For a video's full-screen button. Not `allow="fullscreen"`: WebKit ignores it on this sandboxed frame.
             allowFullScreen
             // The dashboard URL carries `?link=` and `?session=`, which the page must not read from `document.referrer`.
