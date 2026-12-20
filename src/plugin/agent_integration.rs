@@ -1073,7 +1073,7 @@ pub(crate) fn inherited_env_policy(
 }
 
 /// Digest of each declared ACP adapter's install inputs, by ACP agent id.
-/// Unreadable or refused inputs are an error, so a grant never covers them.
+/// Only reads the files; the install validates the lock.
 pub(crate) fn adapter_digests(
     plugin_dir: &std::path::Path,
     integrations: &[AgentIntegrationContribution],
