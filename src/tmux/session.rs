@@ -28,11 +28,11 @@ pub struct InputTargetChanged;
 
 /// How [`Session::wait_until_ready_in_unless`] ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReadyIn {
+pub enum ReadyIn<B> {
     /// A ready marker, or two stable captures with no marker, said the pane is ready.
     Ready,
-    /// The screen showed a dialog the caller passed.
-    Blocked,
+    /// The screen showed this dialog the caller looked for.
+    Blocked(B),
     /// The pane was gone or dead.
     PaneGone,
     /// The budget ran out with neither.
@@ -1080,17 +1080,17 @@ impl Session {
     /// when `blocked` recognizes the plain-text screen as a dialog, which can replace the ready
     /// caption a marker wait looks for. A pane that is gone or dead is reported rather than
     /// waited out.
-    pub fn wait_until_ready_in_unless(
+    pub fn wait_until_ready_in_unless<B>(
         &self,
         pane: &str,
         max_wait: std::time::Duration,
         ready_markers: &[impl AsRef<str>],
-        blocked: impl Fn(&str) -> bool,
-    ) -> ReadyIn {
+        blocked: impl Fn(&str) -> Option<B>,
+    ) -> ReadyIn<B> {
         let waited = Self::poll_until_ready(
             std::time::Instant::now() + max_wait,
             ready_markers,
-            |screen| blocked(screen).then_some(ReadyIn::Blocked),
+            |screen| blocked(screen).map(ReadyIn::Blocked),
             |deadline| {
                 let mut probe = crate::tmux::tmux_command();
                 probe.args(["display-message", "-p", "-t", pane, "#{pane_dead}"]);
@@ -6607,7 +6607,7 @@ mod tests {
                 "blocked",
                 "echo 'reached the limit'; exec cat",
                 false,
-                ReadyIn::Blocked,
+                ReadyIn::Blocked(()),
             ),
             ("killed", "exec cat", true, ReadyIn::PaneGone),
         ] {
@@ -6637,7 +6637,7 @@ mod tests {
                         pane,
                         budget,
                         &["ask anything"],
-                        |screen| screen.contains("reached the limit"),
+                        |screen| screen.contains("reached the limit").then_some(()),
                     )
                 });
                 while captured_rx.recv_timeout(budget).is_ok() {
@@ -6655,7 +6655,7 @@ mod tests {
                 waiter.join().unwrap()
             });
             assert_eq!(result, expected, "{case}");
-            if kill || expected == ReadyIn::Blocked {
+            if kill || expected == ReadyIn::Blocked(()) {
                 assert!(started.elapsed() < budget, "{case}: ran to the deadline");
             }
         }
