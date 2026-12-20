@@ -127,7 +127,23 @@ impl LoadedPlugin {
     /// Whether page `page_id` may load `https:` images: only when it asks, in a release this build pins,
     /// since an image's address can carry data out and a release reviewed without it must not get it.
     pub fn loads_web_images(&self, page_id: &str) -> bool {
-        self.validation == ValidationState::Featured && self.manifest.page_web_images(page_id)
+        // The pin skips `.git` and the build output, so a page loaded from there was not reviewed.
+        let pinned = |path: Option<&str>| {
+            path.is_none_or(|path| {
+                let mut parts = path.split('/').filter(|part| *part != ".");
+                parts
+                    .next()
+                    .is_some_and(|first| first != integrity::BUILD_OUTPUT_DIR)
+                    && path.split('/').all(|part| part != ".git")
+            })
+        };
+        self.validation == ValidationState::Featured
+            && self.manifest.page_web_images(page_id)
+            && self
+                .manifest
+                .page_entry(page_id)
+                .is_some_and(|e| pinned(Some(e)))
+            && pinned(self.manifest.page_files(page_id))
     }
 
     /// An enabled, approved dev plugin that `aoe serve --remote` keeps inactive.
@@ -435,6 +451,55 @@ mod tests {
                 plugin.active_under(remote),
                 active,
                 "{validation:?} {remote}"
+            );
+        }
+    }
+
+    #[test]
+    fn web_images_need_a_featured_page_that_asks_from_pinned_files() {
+        let plugin = |validation, keys: &str| LoadedPlugin {
+            manifest: PluginManifest::from_toml_str(&format!(
+                "id = \"acme.board\"\nname = \"Board\"\nversion = \"1.0.0\"\napi_version = 64\n\n\
+                 [[ui]]\nslot = \"page\"\nid = \"board\"\ntitle = \"Board\"\n{keys}"
+            ))
+            .unwrap(),
+            enabled: true,
+            trust: TrustLevel::Community,
+            validation,
+            source: None,
+            dir: None,
+            manifest_hash: "sha256:0".to_string(),
+            granted: true,
+        };
+        let asks = "web_images = true\nentry = \"dist/board.html\"\n";
+        for (validation, keys, loads) in [
+            (ValidationState::Featured, asks.to_string(), true),
+            (ValidationState::Community, asks.to_string(), false),
+            (
+                ValidationState::Featured,
+                "entry = \"dist/board.html\"\n".to_string(),
+                false,
+            ),
+            (
+                ValidationState::Featured,
+                asks.replace("dist/", "./.aoe-build/"),
+                false,
+            ),
+            (
+                ValidationState::Featured,
+                format!("{asks}files = \".aoe-build/parts\"\n"),
+                false,
+            ),
+            (
+                ValidationState::Featured,
+                asks.replace("dist/", "dist/.git/"),
+                false,
+            ),
+        ] {
+            assert_eq!(
+                plugin(validation, &keys).loads_web_images("board"),
+                loads,
+                "{validation:?} {keys}"
             );
         }
     }
