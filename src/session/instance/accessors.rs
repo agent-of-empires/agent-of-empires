@@ -445,13 +445,14 @@ impl Instance {
         )
     }
 
-    /// The owner a launch records: the declaration that took over a bundled fallback's tool.
-    /// A declaration for any other tool is not a takeover and records none.
-    pub(crate) fn takeover_launch_declaration(&self) -> Option<LaunchDeclaration> {
+    /// The owner a launch through `declared` records: only a bundled tool's takeover has one.
+    pub(crate) fn launch_owner(
+        &self,
+        declared: &crate::plugin::agent_integration::DeclaredAgent,
+    ) -> Option<LaunchDeclaration> {
         if !crate::plugin::bundled_agents::contains(&self.tool) {
             return None;
         }
-        let declared = self.declared_agent()?;
         Some(LaunchDeclaration {
             plugin: declared.plugin_id().to_string(),
             command: declared.contribution().command.clone()?,

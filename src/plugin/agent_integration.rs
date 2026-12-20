@@ -2846,7 +2846,10 @@ provider_versions = [">=1.0.0"]
                 plugin: id.into(),
                 command: format!("{tool}-next"),
             });
-            assert_eq!(instance.takeover_launch_declaration(), expected, "{tool}");
+            let owner = instance
+                .declared_agent()
+                .and_then(|declared| instance.launch_owner(&declared));
+            assert_eq!(owner, expected, "{tool}");
         }
     }
 

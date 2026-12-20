@@ -4551,6 +4551,26 @@ sandbox = "pane_scoped"
         instance
             .validate_conversation_target(&fork.binding, Some(sid))
             .expect("the fork validates against the parent binding");
+
+        // A launch on the retained built-in route records no owner; a fresh one records it.
+        instance.resume_intent = ResumeIntent::Default;
+        let retained = instance
+            .prepare_launch_command(instance.conversation_state())
+            .expect("the retained binding launches");
+        assert_eq!(retained.launch_declaration, None);
+        let mut fresh = Instance::new("omp-fresh", project.to_str().unwrap());
+        fresh.tool = "omp".into();
+        fresh.command = "omp".into();
+        let fresh = fresh
+            .prepare_launch_command(fresh.conversation_state())
+            .expect("a fresh launch prepares");
+        assert_eq!(
+            fresh.launch_declaration,
+            Some(crate::session::LaunchDeclaration {
+                plugin: "aoe.sidecar".into(),
+                command: "omp".into()
+            })
+        );
     }
 
     /// Installs an OMP-backed declaration for `example-helper` in the isolated

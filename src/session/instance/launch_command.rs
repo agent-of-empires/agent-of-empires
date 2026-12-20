@@ -12,6 +12,7 @@ pub(super) struct LaunchCommandParts {
     fork_mints_child: bool,
     fork_child_capturable: bool,
     sandbox_launch: Option<super::SandboxLaunch>,
+    launch_declaration: Option<super::LaunchDeclaration>,
 }
 
 #[derive(Default)]
@@ -34,7 +35,7 @@ pub(super) struct PreparedLaunch {
     pub(super) expected_prior_omp_generation: Option<String>,
     pub(super) execution: Option<super::execution::NativeExecution>,
     pub(super) sandbox_launch: Option<super::SandboxLaunch>,
-    /// The takeover declaration this launch runs, recorded on commit.
+    /// The takeover declaration the launch branch taken runs, recorded on commit.
     pub(super) launch_declaration: Option<super::LaunchDeclaration>,
     /// Relocated and store-adopted conversations require durable confirmation.
     pub(super) require_conversation_publication: bool,
@@ -1215,7 +1216,6 @@ impl Instance {
             expected_conversation
         };
         let expected_prior_omp_generation = self.omp_capture_generation.clone();
-        let launch_declaration = self.takeover_launch_declaration();
         let prior_probe_failed_sid = self.resume_probe_failed_sid.clone();
         let preparation = (|| -> Result<_> {
             if matches!(self.resume_intent, ResumeIntent::Default) {
@@ -1273,10 +1273,6 @@ impl Instance {
                 unpinned.as_ref(),
                 &mut expected_conversation,
             )?;
-            anyhow::ensure!(
-                launch_declaration == self.takeover_launch_declaration(),
-                "the agent declaration changed while the launch was prepared; retry"
-            );
             if (managed || parts.is_existing) && validate_target {
                 if let Some(execution) = execution.as_ref() {
                     self.validate_conversation_target(
@@ -1304,6 +1300,7 @@ impl Instance {
                 fork_mints_child,
                 fork_child_capturable,
                 sandbox_launch,
+                launch_declaration,
             },
             mut execution,
             canonical_conversation,
@@ -1517,17 +1514,7 @@ impl Instance {
         if let Some(super::execution::NativeAgent::Declared(declared)) =
             execution.map(|execution| &execution.agent)
         {
-            return declared
-                .with_definition(|agent| {
-                    self.build_launch_command_for_agent_in(
-                        stores,
-                        execution,
-                        unpinned,
-                        expected,
-                        Some(agent),
-                    )
-                })
-                .context("invalid agent declaration")?;
+            return self.build_declared_launch_in(declared, stores, execution, unpinned, expected);
         }
         if execution.is_none() && crate::agents::get_agent(&self.tool).is_none() {
             let config = crate::session::config::repo_config::resolve_config_with_repo(
@@ -1554,17 +1541,9 @@ impl Instance {
                     self.command.is_empty()
                         || agent.contribution().command.as_deref() == Some(self.command.as_str())
                 }) {
-                    return declared
-                        .with_definition(|agent| {
-                            self.build_launch_command_for_agent_in(
-                                stores,
-                                execution,
-                                unpinned,
-                                expected,
-                                Some(agent),
-                            )
-                        })
-                        .context("invalid agent declaration")?;
+                    return self.build_declared_launch_in(
+                        &declared, stores, execution, unpinned, expected,
+                    );
                 }
             }
         }
@@ -1572,6 +1551,30 @@ impl Instance {
             .and_then(|execution| execution.agent.builtin())
             .or_else(|| self.default_selector_agent());
         self.build_launch_command_for_agent_in(stores, execution, unpinned, expected, agent)
+    }
+
+    /// Launch through `declared` and record it as the owner when it takes over a bundled tool.
+    fn build_declared_launch_in(
+        &mut self,
+        declared: &crate::plugin::agent_integration::DeclaredAgent,
+        stores: CaptureStorage<'_>,
+        execution: Option<&super::execution::NativeExecution>,
+        unpinned: Option<&UnpinnedCodexLaunch>,
+        expected: &mut ConversationState,
+    ) -> Result<LaunchCommandParts> {
+        let mut parts = declared
+            .with_definition(|agent| {
+                self.build_launch_command_for_agent_in(
+                    stores,
+                    execution,
+                    unpinned,
+                    expected,
+                    Some(agent),
+                )
+            })
+            .context("invalid agent declaration")??;
+        parts.launch_declaration = self.launch_owner(declared);
+        Ok(parts)
     }
 
     fn build_launch_command_for_agent_in(
@@ -1830,6 +1833,7 @@ impl Instance {
                     fallback_runtime.as_ref(),
                     fallback_container_name.as_deref(),
                 ),
+                launch_declaration: None,
             }
         } else {
             let mut result =
@@ -2127,6 +2131,7 @@ impl Instance {
                         fork_child_capturable,
                         launch_env: LaunchEnvironment::default(),
                         sandbox_launch: None,
+                        launch_declaration: None,
                     })
                 }
                 None => Ok(LaunchCommandParts {
@@ -2137,6 +2142,7 @@ impl Instance {
                     fork_child_capturable,
                     launch_env: LaunchEnvironment::default(),
                     sandbox_launch: None,
+                    launch_declaration: None,
                 }),
             }
         } else {
@@ -2230,6 +2236,7 @@ impl Instance {
                 fork_child_capturable,
                 launch_env: LaunchEnvironment::default(),
                 sandbox_launch: None,
+                launch_declaration: None,
             })
         }
     }
