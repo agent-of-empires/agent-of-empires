@@ -1149,6 +1149,7 @@ mod tests {
         for (id, settings) in [
             ("acme.bare", String::new()),
             ("acme.desks", shared.clone()),
+            ("acme.desks.extra", shared.clone()),
             ("acme.radar", shared + rare),
         ] {
             let manifest = format!(
@@ -1176,6 +1177,15 @@ mod tests {
         assert_eq!(view.fields.len(), 3);
         assert!(view.fields[1].is_section_header());
         assert_eq!(view.fields[2].ident(), "plugin:acme.radar.rare");
+
+        // A search hit opens its own plugin, not one whose id starts the same.
+        let ident = "plugin:acme.desks.extra.shared";
+        view.open_search();
+        let hit = view.search_hits.iter().position(|h| h.field_ident == ident);
+        view.search_selected = hit.expect("plugin settings are searchable");
+        view.jump_to_selected_search_hit();
+        assert_eq!(view.open_plugin.as_deref(), Some("acme.desks.extra"));
+        assert_eq!(view.fields[view.selected_field].ident(), ident);
 
         // Without settings there is nothing to fill the pane: its details open.
         view.show_plugin("acme.bare");
