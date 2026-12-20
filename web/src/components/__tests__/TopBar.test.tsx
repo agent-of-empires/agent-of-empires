@@ -7,6 +7,7 @@ import { MemoryRouter } from "react-router-dom";
 import { useSessions } from "../../hooks/useSessions";
 import { setServerDown } from "../../lib/connectionState";
 import { TopBar } from "../TopBar";
+import { PanelsSettings } from "../settings/PanelsSettings";
 import { DisconnectBanner } from "../DisconnectBanner";
 import { useConnectionBanner } from "../../hooks/useConnectionBanner";
 
@@ -59,6 +60,29 @@ describe("TopBar", () => {
     fireEvent.click(exit);
     expect(onExitFocusMode).toHaveBeenCalledTimes(1);
     expect(onToggleSidebar).not.toHaveBeenCalled();
+  });
+
+  it("drops the number, its label and its announcement while sidebar counts are switched off in Settings", () => {
+    const { getByRole, getByTestId, queryByTestId } = render(
+      <>
+        <TopBar {...topBarProps({ needsYouCount: 3 })} phoneFloating />
+        <PanelsSettings />
+      </>,
+      { wrapper: MemoryRouter },
+    );
+    const live = getByTestId("topbar-attention-live-region");
+    const counts = getByRole("checkbox", { name: /Show counts in the sidebar/ });
+    expect(getByTestId("topbar-needs-you-badge").textContent).toBe("3");
+    expect(live.textContent).toBe("3 need you");
+
+    fireEvent.click(counts);
+    expect(queryByTestId("topbar-needs-you-badge")).toBeNull();
+    expect(getByRole("button", { name: "Toggle sidebar" })).toBeTruthy();
+    expect(getByRole("button", { name: "Show sessions" }).textContent).toBe("");
+    expect(live.textContent).toBe("");
+
+    fireEvent.click(counts);
+    expect(getByRole("button", { name: "Show sessions, 3 need you" }).textContent).toBe("3");
   });
 });
 

@@ -552,6 +552,7 @@ pub(super) const CITYHALL_MUTATION_DENY: &[(&str, &str)] = &[
     ("POST", "/api/plugins/{id}/action"),
     ("POST", "/api/plugins/{id}/provider-calls/{name}"),
     ("POST", "/api/plugins/{id}/enabled"),
+    ("POST", "/api/plugins/{id}/pages/{page_id}/terminal"),
     ("POST", "/api/plugins/{id}/worker/restart"),
     ("POST", "/api/plugins/{id}/uninstall"),
     ("POST", "/api/plugins/{id}/update/apply"),
@@ -1921,6 +1922,7 @@ mod tests {
         ("POST", "/api/plugins/install/preview", Elevation::NotElevated, "{}"),
         ("POST", "/api/plugins/{id}/action", Elevation::NotElevated, "{}"),
         ("POST", "/api/plugins/{id}/enabled", Elevation::Elevated, "{\"enabled\":true}"),
+        ("POST", "/api/plugins/{id}/pages/{page_id}/terminal", Elevation::NotElevated, "{}"),
         ("POST", "/api/plugins/{id}/pages/{page_id}/ticket", Elevation::NotElevated, "{}"),
         ("POST", "/api/plugins/{id}/provider-calls/{name}", Elevation::NotElevated, "{}"),
         ("POST", "/api/plugins/{id}/settings/options/resolve", Elevation::NotElevated, "{}"),
@@ -2189,13 +2191,9 @@ mod tests {
                 .is_ok_and(|json| json["error"] == "elevation_required");
             match class {
                 Elevation::Elevated => {
-                    // The settings PATCHes answer through `reject_response`, which sets no
-                    // `AoE-Error-Code` header, so only their body carries the code.
-                    let header_expected = !(*method == "PATCH"
-                        && matches!(*path, "/api/settings" | "/api/profiles/{name}/settings"));
                     if status != axum::http::StatusCode::FORBIDDEN
                         || !refused_in_body
-                        || header_refused != header_expected
+                        || !header_refused
                     {
                         failures.push(format!(
                             "{method} {path} answered {status}, not elevation_required: {}",

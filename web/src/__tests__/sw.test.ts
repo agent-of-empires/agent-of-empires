@@ -124,8 +124,13 @@ describe("service worker push handler (#2491)", () => {
     const { handlers, showNotification, getSubscription } = loadSw();
     getSubscription.mockResolvedValue(sub);
     const url = "https://aoe.test/plugins/acme.desks/desk?link=c-1";
-    await dispatchPush(handlers, { title: "Ship it?", url, tag: "plugin:acme.desks:c-1", seq: 1 });
-    expect(showNotification.mock.calls[0][1].navigate).toBe(opens ? url : undefined);
+    // Both about one item: the seq keeps the addresses apart.
+    for (const seq of [1, 2]) {
+      await dispatchPush(handlers, { title: "Ship it?", url, tag: "plugin:acme.desks:c-1", seq });
+      const { navigate, data } = showNotification.mock.lastCall![1];
+      expect(data.url).toBe(`${url}&push=${seq}`);
+      expect(navigate).toBe(opens ? data.url : undefined);
+    }
   });
 
   it("closes only notifications older than the clear's seq, for the cleared tag alone", async () => {

@@ -58,7 +58,7 @@ pub(crate) fn generic_host_config_path_for(
         crate::agents::HookFormat::CodexJson => {
             crate::hooks::codex_hooks_json_path_in(home, host_environment)
         }
-        crate::agents::HookFormat::JsonSettings => {
+        crate::agents::HookFormat::JsonSettings | crate::agents::HookFormat::JsonNamedGroups => {
             crate::hooks::agent_settings_path_in(home, hook_cfg, host_environment)
         }
     }
@@ -842,7 +842,8 @@ impl Instance {
                     }
                 }
             }
-            crate::agents::HookFormat::JsonSettings => {
+            crate::agents::HookFormat::JsonSettings
+            | crate::agents::HookFormat::JsonNamedGroups => {
                 // An install replaces every AoE entry in the file, so a plugin
                 // must not share a built-in agent's file and strip its hooks.
                 if hook_cfg.strict
@@ -922,15 +923,23 @@ impl Instance {
                     project_path, agent.name, path.display());
                 return;
             }
+            // A `home` trust file may name folders, so it could also reach a settings file.
+            let session = &config.session;
             if crate::hooks::is_other_builtin_trust_file(
                 &path,
                 agent.name,
                 &home,
                 &environment,
-                &config.session,
+                session,
+            ) || crate::hooks::is_other_builtin_hook_path(
+                &path,
+                agent.name,
+                &home,
+                &environment,
+                session,
             ) {
                 tracing::warn!(target: "session.store",
-                    "Not pre-trusting {} for {}: {} is another agent's trust file",
+                    "Not pre-trusting {} for {}: {} is another agent's trust or settings file",
                     project_path, agent.name, path.display());
                 return;
             }
@@ -1357,7 +1366,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let _home_guard = crate::session::test_support::isolate_home(tmp.path());
         let _app = crate::session::test_support::isolate_app_dir_at(tmp.path());
-        let _env = EnvGuard::unset(&["EXAMPLE_CONFIG_DIR"]);
+        let _env = EnvGuard::unset(&["EXAMPLE_CONFIG_DIR", "CLAUDE_CONFIG_DIR"]);
         let manifest = |settings: &str, trust_file: &str| {
             format!(
                 "id = \"acme.declared-launch\"\nname = \"Declared launch\"\nversion = \"1.0.0\"\n\
@@ -1420,6 +1429,23 @@ mod tests {
         launch(&mut inst);
         assert_eq!(std::fs::read_to_string(&settings).unwrap(), "{not json");
 
+        // A named-group declaration gets AoE's `aoe` group through the same launch.
+        crate::session::test_support::install_agent_plugin(
+            "acme.declared-launch",
+            &manifest(".example/hooks.json", ".example.json")
+                .replace("api_version = 28", "api_version = 58")
+                .replace("json_settings", "json_named_groups"),
+        );
+        launch(&mut inst);
+        let named: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(tmp.path().join(".example/hooks.json")).unwrap(),
+        )
+        .unwrap();
+        let stop = named["aoe"]["Stop"][0]["command"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(stop.contains("aoe-hooks"), "{named}");
+
         // Another agent's settings file is never taken over.
         crate::session::test_support::install_agent_plugin(
             "acme.declared-launch",
@@ -1430,6 +1456,33 @@ mod tests {
         assert!(
             !tmp.path().join(".claude.json").exists(),
             "another agent's trust file is never written"
+        );
+
+        // A `home` trust file may sit in folders, but is never another agent's settings file.
+        let home_list = |file: &str| {
+            manifest(".example/settings.json", file)
+                .replace("api_version = 28", "api_version = 59")
+                .replace("config_dir_or_home", "home")
+                .replace(
+                    "/projects/{path}/trusted\"\nvalue = true",
+                    "/trustedWorkspaces/-\"\nvalue = \"{path}\"",
+                )
+        };
+        for (file, written) in [
+            (".agy/cli/settings.json", true),
+            (".claude/settings.json", false),
+        ] {
+            crate::session::test_support::install_agent_plugin(
+                "acme.declared-launch",
+                &home_list(file),
+            );
+            launch(&mut inst);
+            assert_eq!(tmp.path().join(file).exists(), written, "{file}");
+        }
+        let listed = std::fs::read_to_string(tmp.path().join(".agy/cli/settings.json")).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&listed).unwrap()["trustedWorkspaces"],
+            serde_json::json!([project.to_str().unwrap()])
         );
     }
 

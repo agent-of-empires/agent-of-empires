@@ -1,5 +1,6 @@
 export type ToastKind = "error" | "info";
 
+/** Info messages are toasts; errors go to the bar under the header (`errorLog`). */
 export interface ToastApi {
   push: (message: string, kind?: ToastKind) => void;
   error: (message: string) => void;
@@ -9,7 +10,7 @@ export interface ToastApi {
    *  worker `ui.open_url`, which cannot `window.open` from an async push without
    *  the popup blocker, so the open waits for the user's click. */
   openLink: (message: string, href: string, kind?: ToastKind) => void;
-  /** An error toast with one button, such as reopening what failed. It is dismissed once
+  /** An error with one button, such as reopening what failed. It is dismissed once
    *  used, unless `onAction` returns false to keep it for later. */
   action: (message: string, label: string, onAction: () => boolean | void) => void;
   /** An info toast with one button, such as a link to where the change lives or an Undo. It times out like any

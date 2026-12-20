@@ -13,8 +13,10 @@ use super::update_bar::UpdateBar;
 use super::{
     get_indent, live_send, DragKind, HomeView, TerminalMode, ViewMode, ICON_ARCHIVED_SECTION,
     ICON_COLLAPSED, ICON_DELETING, ICON_DORMANT, ICON_ERROR, ICON_EXPANDED, ICON_IDLE, ICON_PINNED,
-    ICON_STOPPED, ICON_SUGGESTED, ICON_TERMINAL, ICON_TRASH_SECTION, ICON_UNKNOWN, ICON_UNREAD,
+    ICON_PLUGIN_PAGE, ICON_STOPPED, ICON_SUGGESTED, ICON_TERMINAL, ICON_TRASH_SECTION,
+    ICON_UNKNOWN, ICON_UNREAD,
 };
+use crate::plugin::ui_state::TerminalPageState;
 use crate::session::config::{GroupByMode, NarrowLayout, RowTagMode, SidebarPosition, SortOrder};
 use crate::session::{Item, Status};
 use crate::tui::components::hover::paint_hover_bg;
@@ -2193,6 +2195,15 @@ impl HomeView {
                     .fg(if *failed { theme.error } else { theme.group })
                     .bold(),
             ),
+            Item::PluginPage { page, .. } => (
+                ICON_PLUGIN_PAGE,
+                Cow::Borrowed(page.title.as_str()),
+                Style::default().fg(if page.state == TerminalPageState::NeedsApproval {
+                    theme.dimmed
+                } else {
+                    theme.text
+                }),
+            ),
             Item::Session { id, .. } => {
                 if let Some(inst) = self.get_instance(id) {
                     // Each view mode contributes only the live-state glyph and color for
@@ -2337,6 +2348,10 @@ impl HomeView {
         } else {
             style
         };
+        if matches!(item, Item::PluginPage { page, .. } if page.state != TerminalPageState::NeedsApproval)
+        {
+            icon_style = icon_style.fg(theme.accent);
+        }
         if is_match {
             icon_style = icon_style.add_modifier(ratatui::style::Modifier::BOLD);
             text_style = text_style.add_modifier(ratatui::style::Modifier::BOLD);
@@ -2378,6 +2393,25 @@ impl HomeView {
         let prefix_width: usize = line_spans.iter().map(|s| rendered_width(&s.content)).sum();
         let room = (list_width as usize).saturating_sub(prefix_width);
         let text_width = rendered_width(&text);
+
+        if let Item::PluginPage { page, count } = item {
+            // The name gives way, so the count or state always shows.
+            let (note, note_style) = super::plugin_pages::row_note(page.state, *count, theme);
+            let note_room = rendered_width(&note) + LAST_ACTIVITY_RIGHT_MARGIN;
+            let title = truncate_to_width(&text, room.saturating_sub(note_room + 1));
+            let gap = room.saturating_sub(rendered_width(&title) + note_room);
+            line_spans.push(Span::styled(title, text_style));
+            line_spans.push(Span::raw(" ".repeat(gap)));
+            line_spans.push(Span::styled(
+                note,
+                if is_selected {
+                    selected_row_style(note_style, theme)
+                } else {
+                    note_style
+                },
+            ));
+            return Line::from(line_spans);
+        }
 
         let Some((id, inst)) = inst else {
             line_spans.push(Span::styled(truncate_to_width(&text, room), text_style));
@@ -4868,9 +4902,10 @@ impl HomeView {
                 }
             }
 
-            // Structured rows keep the plain "Attach" label. The Suggested row takes both
-            // keys into its pane, so it advertises only Enter. Mirrors `HelpOverlay`'s wording.
-            let on_suggested = self.on_suggested_row();
+            // Structured rows keep the plain "Attach" label. Mirrors `HelpOverlay`'s wording.
+            // The Suggested row and a plugin row open with both keys, so they advertise only
+            // Enter. Neither is a session: view, tool and group keys do not apply.
+            let no_session_keys = self.on_suggested_row() || self.plugin_page_at_cursor().is_some();
             let (enter_action_text, tab_action_text) = match self.flat_items.get(self.cursor) {
                 Some(Item::Group {
                     collapsed: true, ..
@@ -4889,6 +4924,13 @@ impl HomeView {
                     }
                 }
                 Some(Item::Suggested { .. }) => (Some("Browse"), None),
+                Some(Item::PluginPage { page, .. }) => {
+                    let approve = page.state == TerminalPageState::NeedsApproval;
+                    (
+                        Some(if approve { "Review" } else { "Open in browser" }),
+                        None,
+                    )
+                }
                 None => (None, None),
             };
             // After another window took live control: its status, then the key that takes
@@ -4927,8 +4969,7 @@ impl HomeView {
                 groups.push((2, ktab, mk(&tab_label, tab_action_text)));
             }
 
-            // The Suggested row is not a session: view, tool and group keys do not apply.
-            if !on_suggested {
+            if !no_session_keys {
                 let (click, key) = bound(ActionId::ToggleView);
                 groups.push((2, click, mk(&key, "View")));
                 if matches!(self.view_mode, ViewMode::Tool(_)) {
@@ -4977,7 +5018,7 @@ impl HomeView {
                 let (click, key) = bound(ActionId::SendMessage);
                 groups.push((1, click, mk(&key, "Msg")));
             }
-            if !self.flat_items.is_empty() && !on_suggested {
+            if !self.flat_items.is_empty() && !no_session_keys {
                 let (click, key) = bound(ActionId::Delete);
                 groups.push((3, click, mk(&key, "Del")));
             }
@@ -5007,7 +5048,7 @@ impl HomeView {
 
             let (click, key) = bound(ActionId::SearchStart);
             groups.push((4, click, mk_key(&key)));
-            if !on_suggested {
+            if !no_session_keys {
                 let (click, key) = bound(ActionId::Diff);
                 groups.push((4, click, mk(&key, "Diff")));
             }

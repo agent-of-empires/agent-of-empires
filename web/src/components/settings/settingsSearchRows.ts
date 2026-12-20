@@ -32,6 +32,14 @@ export const PASSKEYS_ROW: SettingsSearchRow = {
   available: passkeysSupported,
 };
 
+export const SIDEBAR_COUNTS_ROW: SettingsSearchRow = {
+  id: "sidebar-counts",
+  tab: "layout",
+  label: "Show counts in the sidebar",
+  summary: "How many Sessions need you, on the sidebar button and its headers.",
+  keywords: ["badge", "number", "unread", "attention", "needs you"],
+};
+
 export const SPLIT_DIFF_ROW: SettingsSearchRow = {
   id: "diff-split",
   tab: "layout",
@@ -68,6 +76,7 @@ export const SETTINGS_SEARCH_ROWS: readonly SettingsSearchRow[] = [
   FONT_ROW,
   CONNECTED_DEVICES_ROW,
   PASSKEYS_ROW,
+  SIDEBAR_COUNTS_ROW,
   SPLIT_DIFF_ROW,
   TREE_DIFF_ROW,
   MOBILE_KEYS_ROW,

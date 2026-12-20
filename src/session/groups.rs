@@ -529,6 +529,11 @@ pub enum Item {
         total: usize,
         failed: bool,
     },
+    /// A plugin page with a terminal view, above every other row.
+    PluginPage {
+        page: crate::plugin::ui_state::TerminalPage,
+        count: u64,
+    },
 }
 
 impl Item {
@@ -536,7 +541,7 @@ impl Item {
         match self {
             Item::Group { depth, .. } => *depth,
             Item::Session { depth, .. } => *depth,
-            Item::Suggested { .. } => 0,
+            Item::Suggested { .. } | Item::PluginPage { .. } => 0,
         }
     }
 }

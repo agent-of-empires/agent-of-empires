@@ -233,6 +233,8 @@ export function MobileMainPane({
                   onOpenTerminal={onOpenTerminal ? (mode) => onOpenTerminal(session.id, mode) : undefined}
                   canRestartAgent={canRestartAgent}
                   newSessionLike={newSessionLike?.(session)}
+                  initialPromptError={session.initial_prompt_error}
+                  initialPromptErrorCode={session.initial_prompt_error_code}
                 />
               )}
             />

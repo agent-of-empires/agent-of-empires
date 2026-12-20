@@ -673,7 +673,7 @@ pub fn display_command(command: &str) -> String {
 
 /// [`display_command`] of one argv element, single-quoted unless it is plain ASCII, so
 /// `["a b"]` and `["a", "b"]` disclose differently.
-fn display_arg(arg: &str) -> String {
+pub(super) fn display_arg(arg: &str) -> String {
     let shown = display_command(arg);
     if !shown.is_empty()
         && shown
@@ -1032,13 +1032,22 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
                 )
             })
             .unwrap_or_default();
+        let write = match aoe_plugin_api::agent_integration::parse_trust_pointer(&trust.pointer) {
+            Some(aoe_plugin_api::agent_integration::TrustPointer::Append(list)) => format!(
+                "appends the project path to /{} in",
+                display_command(&list.join("/"))
+            ),
+            _ => format!(
+                "writes {} = {} into",
+                display_command(&trust.pointer),
+                match &trust.value {
+                    AgentTrustValue::Bool(value) => value.to_string(),
+                    AgentTrustValue::String(value) => format!("{:?}", display_command(value)),
+                }
+            ),
+        };
         lines.push(format!(
-            "  trust: writes {} = {} into ~/{}{} (sandbox: {:?}); kept on uninstall",
-            display_command(&trust.pointer),
-            match &trust.value {
-                AgentTrustValue::Bool(value) => value.to_string(),
-                AgentTrustValue::String(value) => format!("{:?}", display_command(value)),
-            },
+            "  trust: {write} ~/{}{} (sandbox: {:?}); kept on uninstall",
             display_command(&trust.file),
             relocated,
             trust.sandbox
@@ -1221,6 +1230,12 @@ fn acp_consent_lines(acp: &AcpDeclaration, inherited: Option<AcpEnv>) -> Vec<Str
                 .join(", ")
         ));
     }
+    if let Some(initial) = &acp.profile.initial_mode {
+        lines.push(format!(
+            "    ACP initial mode: {}",
+            display_command(initial)
+        ));
+    }
     lines.push(format!(
         "    ACP failure policy: {}",
         match acp.failure_policy {
@@ -1303,6 +1318,33 @@ fn profile_consent_lines(profile: &AgentProfileDeclaration) -> Vec<String> {
                 .collect::<Vec<_>>()
                 .join(", ")
         ));
+    }
+    if profile.declares_execution() {
+        lines.extend(execution_consent_lines(profile));
+    }
+    lines
+}
+
+/// The declared execution fields, which the host honors only for a featured or core plugin.
+fn execution_consent_lines(profile: &AgentProfileDeclaration) -> Vec<String> {
+    let on_off = |on: bool| if on { "on" } else { "off" };
+    let mut lines = vec!["    execution (applies only to a featured or core plugin):".to_string()];
+    for (label, aliases) in [
+        ("clear aliases", &profile.clear_aliases),
+        ("compact aliases", &profile.compact_aliases),
+    ] {
+        if !aliases.is_empty() {
+            lines.push(format!("      {label}: {}", aliases.join(", ")));
+        }
+    }
+    if let Some(driven) = profile.clear_requires_driven_reset {
+        lines.push(format!("      driven reset: {}", on_off(driven)));
+    }
+    if let Some(mode) = &profile.yolo_mode_id {
+        lines.push(format!("      YOLO mode id: {}", display_command(mode)));
+    }
+    if let Some(fallback) = profile.legacy_mode_fallback {
+        lines.push(format!("      legacy mode fallback: {}", on_off(fallback)));
     }
     lines
 }
@@ -4208,6 +4250,7 @@ api_version = 36
                         id: "auto".into(),
                         approval_class: aoe_plugin_api::acp::ApprovalClass::Unattended,
                     }],
+                    initial_mode: None,
                 },
                 failure_policy: AcpFailurePolicy::Refuse,
             }),
@@ -4262,6 +4305,8 @@ api_version = 36
                     labels: vec!["No, and tell me".into(), r#"Say "stop""#.into()],
                 },
             ),
+            clear_aliases: vec!["/reset".into()],
+            yolo_mode_id: Some("bypass".into()),
             ..Default::default()
         });
         let lines = consent_lines("acme.helper", &integration);
@@ -4271,6 +4316,9 @@ api_version = 36
             "    memory path regex (runs in the browser):",
             r#"    mcp title separator: ": ""#,
             r#"    free-text options (highlighted by ">"): "No, and tell me", "Say \"stop\"""#,
+            "    execution (applies only to a featured or core plugin):",
+            "      clear aliases: /reset",
+            "      YOLO mode id: bypass",
         ] {
             assert!(
                 lines.iter().any(|line| line.contains(expected)),
@@ -4934,15 +4982,16 @@ api_version = 36
         assert_eq!(custom.source, ProfileSource::Default);
         assert!(custom.profile.subagent_tool_names.is_empty());
 
+        let agents = crate::acp::AgentRegistry::with_snapshot(&registry);
         let mut session = crate::session::config::SessionConfig::default();
         assert_eq!(
-            client_profile(registry.clone(), "fresh", &session).subagent_tool_names,
+            client_profile(registry.clone(), &agents, "fresh", &session).subagent_tool_names,
             ["Reset"]
         );
         session
             .custom_agents
             .insert("fresh".into(), "my-fresh".into());
-        assert!(client_profile(registry.clone(), "fresh", &session)
+        assert!(client_profile(registry.clone(), &agents, "fresh", &session)
             .subagent_tool_names
             .is_empty());
 
@@ -4951,8 +5000,9 @@ api_version = 36
         let wire = |session: &crate::session::config::SessionConfig| {
             crate::acp::agent_profiles::wire_for(
                 registry.clone(),
+                &agents,
                 "fresh",
-                crate::acp::agent_profiles::custom_agent_names(session),
+                session,
                 &probes,
             )
         };

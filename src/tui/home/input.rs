@@ -89,8 +89,8 @@ impl HomeView {
     }
 }
 
-/// Whether two list rows name the same session, group or Suggested row.
-fn same_row(a: &Item, b: &Item) -> bool {
+/// Whether two list rows name the same session, group, plugin page or Suggested row.
+pub(super) fn same_row(a: &Item, b: &Item) -> bool {
     match (a, b) {
         (Item::Session { id: a, .. }, Item::Session { id: b, .. }) => a == b,
         (
@@ -106,6 +106,9 @@ fn same_row(a: &Item, b: &Item) -> bool {
             },
         ) => a == b && a_profile == b_profile,
         (Item::Suggested { .. }, Item::Suggested { .. }) => true,
+        (Item::PluginPage { page: a, .. }, Item::PluginPage { page: b, .. }) => {
+            a.plugin_id == b.plugin_id && a.id == b.id
+        }
         _ => false,
     }
 }
@@ -945,14 +948,18 @@ impl HomeView {
     /// Open the web dashboard in the browser. The flash never names the URL, which can
     /// carry the token.
     pub(super) fn open_web_dashboard(&mut self) {
-        let Some(url) = self.web_dashboard_link().map(str::to_owned) else {
-            return;
-        };
-        let status = match crate::util::open_url::open_url(&url) {
-            Ok(()) => "opened the web dashboard".to_owned(),
+        if let Some(url) = self.web_dashboard_link().map(str::to_owned) {
+            self.open_dashboard_url(&url, "the web dashboard");
+        }
+    }
+
+    /// `what` names it in the flash, which must not show the URL.
+    pub(super) fn open_dashboard_url(&mut self, url: &str, what: &str) {
+        let status = match crate::util::open_url::open_url(url) {
+            Ok(()) => format!("opened {what}"),
             Err(e) => {
-                crate::tui::clipboard::copy_to_clipboard(&url);
-                format!("{e}; copied the web dashboard link")
+                crate::tui::clipboard::copy_to_clipboard(url);
+                format!("{e}; copied the link to {what}")
             }
         };
         self.flash_status(status);
@@ -1930,6 +1937,9 @@ impl HomeView {
             }
             return true;
         }
+        if self.new_dialog.is_some() && self.handle_info_dialog_click(col, row) {
+            return true;
+        }
         if let Some(dialog) = &mut self.new_dialog {
             if let Some(result) = dialog.handle_click(col, row) {
                 self.pending_dialog_click_action = self.apply_new_dialog_result(result);
@@ -2004,10 +2014,7 @@ impl HomeView {
             let _ = view.handle_click(col, row);
             return true;
         }
-        if let Some(dialog) = &self.info_dialog {
-            if let Some(DialogResult::Cancel) = dialog.handle_click(col, row) {
-                self.dismiss_info_dialog();
-            }
+        if self.handle_info_dialog_click(col, row) {
             return true;
         }
         if let Some(view) = &mut self.connections_view {
@@ -2293,6 +2300,16 @@ impl HomeView {
         }
     }
 
+    fn handle_info_dialog_click(&mut self, col: u16, row: u16) -> bool {
+        let Some(dialog) = &self.info_dialog else {
+            return false;
+        };
+        if let Some(DialogResult::Cancel) = dialog.handle_click(col, row) {
+            self.dismiss_info_dialog();
+        }
+        true
+    }
+
     /// Act on a new-session dialog result, from a key or a click.
     fn apply_new_dialog_result(&mut self, result: DialogResult<NewSessionData>) -> Option<Action> {
         match result {
@@ -2320,6 +2337,9 @@ impl HomeView {
             // The creation already continues once the sent answer is saved.
             DialogResult::Submit(_) if self.pending_extension_decision.is_some() => None,
             DialogResult::Submit(data) => {
+                if self.refuse_missing_creation_profile(&data.profile) {
+                    return None;
+                }
                 // Check if the tool uses hooks and user hasn't acknowledged yet
                 let tool_name = if data.tool.is_empty() {
                     "claude".to_string()
@@ -3260,6 +3280,13 @@ impl HomeView {
                         } else {
                             Some(name)
                         };
+                        if profile
+                            .as_deref()
+                            .is_some_and(|name| self.session_feed.applied_profile_missing(name))
+                        {
+                            self.show_profile_picker();
+                            return None;
+                        }
                         if let Err(e) = self.switch_profile(profile) {
                             tracing::error!(target: "tui.input", "Failed to switch profile: {}", e);
                         }
@@ -3783,7 +3810,7 @@ impl HomeView {
         match id {
             ActionId::Quit => return Some(Action::Quit),
             ActionId::Activate => {
-                if self.focus_suggestions_pane() {
+                if self.focus_suggestions_pane() || self.activate_plugin_page() {
                     return None;
                 }
                 if self.selected_session.is_some() {
@@ -3794,7 +3821,7 @@ impl HomeView {
                 }
             }
             ActionId::ActivateAlt => {
-                if self.focus_suggestions_pane() {
+                if self.focus_suggestions_pane() || self.activate_plugin_page() {
                     return None;
                 }
                 // A structured view has no pane to attach, so the press opens it the way
@@ -3998,6 +4025,9 @@ impl HomeView {
     }
 
     fn open_new_from_selection(&mut self) {
+        if self.pick_profile_if_missing() {
+            return;
+        }
         if self.creating_stub_id.is_some() {
             self.info_dialog = Some(InfoDialog::new(
                 "Please Wait",
@@ -4255,6 +4285,9 @@ impl HomeView {
     /// path and group like "new from selection". Refuses with an info dialog when the
     /// agent can't fork or nothing is captured yet.
     pub(super) fn open_fork_from_selection(&mut self) {
+        if self.pick_profile_if_missing() {
+            return;
+        }
         if self.creating_stub_id.is_some() {
             self.info_dialog = Some(InfoDialog::new(
                 "Please Wait",
@@ -4940,7 +4973,7 @@ impl HomeView {
                         },
                     });
                 }
-                Item::Suggested { .. } => {}
+                Item::Suggested { .. } | Item::PluginPage { .. } => {}
             }
         }
         entries.extend(self.selected_session_source_commands());
@@ -5172,6 +5205,12 @@ impl HomeView {
                     self.system_health_open = false;
                     self.ensure_suggestions_view();
                 }
+                Item::PluginPage { .. } => {
+                    self.selected_session = None;
+                    self.selected_group = None;
+                    self.selected_group_profile = None;
+                    self.system_health_open = false;
+                }
             }
             if self.selected_session != prev_session {
                 self.live_takeover = None;
@@ -5378,7 +5417,7 @@ impl HomeView {
             .filter_map(|item| match item {
                 Item::Group { path, profile, .. } => Some((true, profile.clone(), path.clone())),
                 Item::Session { id, .. } => Some((false, None, id.clone())),
-                Item::Suggested { .. } => None,
+                Item::Suggested { .. } | Item::PluginPage { .. } => None,
             })
             .collect()
     }
@@ -5928,6 +5967,10 @@ impl HomeView {
                     return true;
                 }
             }
+            if let super::Item::PluginPage { .. } = &self.flat_items[idx] {
+                self.context_menu = Some(ContextMenuDialog::for_plugin_page(anchor));
+                return true;
+            }
             // The Suggested row has no session or group actions to offer.
             if matches!(self.flat_items[idx], super::Item::Suggested { .. }) {
                 return true;
@@ -6168,6 +6211,8 @@ impl HomeView {
             ContextMenuAction::OpenSortPicker => self.show_sort_picker(),
             ContextMenuAction::AddProject => self.open_add_project_for_selected(),
             ContextMenuAction::OpenGroupPicker => self.show_group_picker(),
+            ContextMenuAction::OpenPluginPage => self.open_plugin_page_in_browser(),
+            ContextMenuAction::PluginSettings => self.open_plugin_at_cursor(),
             ContextMenuAction::TogglePin => {
                 // The right-click already moved the cursor onto the project header, so
                 // the toggle acts on the project the menu was opened for.
@@ -6220,6 +6265,9 @@ impl HomeView {
     /// info dialog while a session is being created, the no-agents dialog when no tool is
     /// available, otherwise the full dialog. Shared by `'n'` and the empty-sidebar click.
     pub(super) fn open_new_session_dialog(&mut self) {
+        if self.pick_profile_if_missing() {
+            return;
+        }
         self.open_new_session_dialog_with(self.dialog_tools());
     }
 
@@ -6787,7 +6835,7 @@ impl HomeView {
         let item = self.flat_items[abs_idx].clone();
         let target = match &item {
             Item::Session { id, .. } => Some(id.clone()),
-            Item::Group { .. } | Item::Suggested { .. } => None,
+            Item::Group { .. } | Item::Suggested { .. } | Item::PluginPage { .. } => None,
         };
         let is_double_click = matches!(
             &self.last_click,
@@ -6815,11 +6863,13 @@ impl HomeView {
                     self.activate_selected_session()
                 }
                 Item::Group { .. } => None,
-                Item::Suggested { .. } => {
+                Item::Suggested { .. } | Item::PluginPage { .. } => {
                     self.leave_live();
                     self.cursor = abs_idx;
                     self.update_selected();
-                    self.focus_suggestions_pane();
+                    if !self.activate_plugin_page() {
+                        self.focus_suggestions_pane();
+                    }
                     None
                 }
             };
@@ -6831,7 +6881,7 @@ impl HomeView {
                 self.leave_live();
                 None
             }
-            Item::Suggested { .. } => {
+            Item::Suggested { .. } | Item::PluginPage { .. } => {
                 self.leave_live();
                 self.cursor = abs_idx;
                 self.update_selected();
@@ -8146,6 +8196,7 @@ impl HomeView {
                     format!("{} {}", name, path)
                 }
                 Item::Suggested { .. } => "Suggested".to_string(),
+                Item::PluginPage { page, .. } => page.title.clone(),
             };
 
             let haystack_utf32 = Utf32Str::new(&haystack, &mut buf);
@@ -8201,6 +8252,7 @@ impl HomeView {
                     format!("{} {}", name, path)
                 }
                 Item::Suggested { .. } => "Suggested".to_string(),
+                Item::PluginPage { page, .. } => page.title.clone(),
             };
 
             let haystack_utf32 = Utf32Str::new(&haystack, &mut buf);
