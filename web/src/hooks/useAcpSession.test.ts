@@ -1291,7 +1291,11 @@ describe("sendPrompt outcomes", () => {
     });
     act(() => result.current.removeQueuedPrompt(rows[0]!.id));
     expect(result.current.state.queuedPrompts).toMatchObject([{ id: rows[0]!.id, held: true }]);
-    await waitFor(() => expect(result.current.state.interactionError?.message).toMatch(/could not remove/i));
+    await waitFor(() =>
+      expect(result.current.state.interactionError?.message).toBe(
+        "Could not remove the queued message. It may still be sent.",
+      ),
+    );
   });
 
   it.each([204, 403, 500])("keeps the held row visible until Clear all settles with %i", async (status) => {
@@ -1588,6 +1592,9 @@ describe("server queue", () => {
   let dropQueuePostReply: boolean;
   // Holds a removal before it is applied.
   let queueRemovalHeld: Promise<void> | null;
+  // One per request, then "ok". "lost" removes the row and loses the reply, "stalled" never
+  // answers; a status or "network" leaves the row queued.
+  let queueRemovalReplies: ("ok" | "lost" | "stalled" | "network" | number)[];
   let clearReply: "ok" | "refused" | "lost" | "network" | number;
   let promptReplyHeld: Promise<void> | null;
   // Holds a PATCH before it is applied.
@@ -1618,6 +1625,7 @@ describe("server queue", () => {
     queuePostUncommitted = null;
     dropQueuePostReply = false;
     queueRemovalHeld = null;
+    queueRemovalReplies = [];
     clearReply = "ok";
     promptReplyHeld = null;
     queuePatchHeld = null;
@@ -1671,9 +1679,14 @@ describe("server queue", () => {
         if ((method === "DELETE" && item) || (method === "PATCH" && !item)) {
           const apply = () => {
             if (item) {
+              const reply = queueRemovalReplies.shift() ?? "ok";
+              if (reply === "stalled") return new Promise<Response>(() => {});
+              if (reply === "network") throw new TypeError("connection lost");
+              if (typeof reply === "number") return new Response("no", { status: reply });
               if (!queue.delete(decodeURIComponent(item))) {
                 return new Response("queued prompt not found", { status: 404 });
               }
+              if (reply === "lost") throw new TypeError("response lost");
             } else {
               if (clearReply === "network") throw new Error("connection lost");
               if (typeof clearReply === "number") return new Response("clear failed", { status: clearReply });
@@ -3256,6 +3269,76 @@ describe("server queue", () => {
     await waitFor(() => expect(dropped).toEqual([["q1"], ["q2"]]));
     expect(serverQueue.has("q3")).toBe(true);
     unsubscribe();
+    hook.unmount();
+  });
+
+  const REMOVE_FAILED = "Could not remove the queued message. It may still be sent.";
+
+  it.each([
+    ["two refusals", { replies: [500, 500] }, true],
+    ["no connection", { replies: ["network", "network"] }, true],
+    ["two refusals and no readable queue", { replies: [500, 500], listFails: true }, true],
+    ["one refusal, then works", { replies: [500] }, false],
+    ["a lost reply", { replies: ["lost"] }, false],
+    ["a row that was already delivered", { replies: [], delivered: true }, false],
+    ["a held row that is already gone", { replies: [], delivered: true, held: true }, false],
+  ] as const)("a removal that meets %s", async (name, { replies, ...opts }, reported) => {
+    const { listFails, delivered, held } = { listFails: false, delivered: false, held: false, ...opts };
+    serverQueue.set("q1", row("q1", "first", held ? { held } : {}));
+    const hook = await openSession(`sess-remove-${name.replaceAll(" ", "-")}`);
+    const shown = () => hook.result.current.state.queuedPrompts.map((q) => q.id);
+    await waitFor(() => expect(shown()).toEqual(["q1"]));
+
+    queueRemovalReplies = [...replies];
+    queueListFails = listFails;
+    if (delivered) serverQueue.delete("q1");
+    await act(async () => hook.result.current.removeQueuedPrompt("q1"));
+    await flushAsync();
+
+    if (reported) await waitFor(() => expect(hook.result.current.state.interactionError?.message).toBe(REMOVE_FAILED));
+    else expect(hook.result.current.state.interactionError).toBeNull();
+    await waitFor(() => expect(shown()).toEqual(reported ? ["q1"] : []));
+    expect(queueRemovalReplies).toEqual([]);
+    hook.unmount();
+  });
+
+  it("reports a removal whose retry gets no answer once the deadline passes", async () => {
+    vi.useFakeTimers();
+    serverQueue.set("q1", row("q1", "first"));
+    const hook = await openSession("sess-remove-stalled");
+    queueRemovalReplies = [500, "stalled"];
+    await act(async () => hook.result.current.removeQueuedPrompt("q1"));
+    await flushAsync();
+    expect(hook.result.current.state.interactionError).toBeNull();
+    await act(() => vi.advanceTimersByTimeAsync(WRITE_RECEIPT_DEADLINE_MS));
+    await flushAsync();
+    expect(hook.result.current.state.interactionError?.message).toBe(REMOVE_FAILED);
+    expect(hook.result.current.state.queuedPrompts.map((q) => q.id)).toEqual(["q1"]);
+    hook.unmount();
+  });
+
+  it("reports a failed removal while the row's POST is unanswered, and drops the row once the POST lands", async () => {
+    const post = Promise.withResolvers<void>();
+    const started = Promise.withResolvers<void>();
+    queuePostHeld = post.promise;
+    queuePostStarted = started.resolve;
+    workerDown = true;
+    const hook = await openSession("sess-remove-during-post");
+    let sending!: Promise<PromptSendOutcome>;
+    act(() => void (sending = hook.result.current.sendPrompt("run the tests")));
+    await started.promise;
+    const shown = () => hook.result.current.state.queuedPrompts;
+    await waitFor(() => expect(shown()).toHaveLength(1));
+
+    queueRemovalReplies = [500, 500];
+    await act(async () => hook.result.current.removeQueuedPrompt(shown()[0]!.id));
+    await waitFor(() => expect(hook.result.current.state.interactionError?.message).toBe(REMOVE_FAILED));
+    expect(shown()).toHaveLength(1);
+    await act(async () => post.resolve());
+
+    expect(await sending).toMatchObject({ kind: "refused" });
+    await waitFor(() => expect(shown()).toEqual([]));
+    expect(serverQueue.size).toBe(0);
     hook.unmount();
   });
 

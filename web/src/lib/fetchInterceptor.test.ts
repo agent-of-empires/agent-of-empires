@@ -336,6 +336,15 @@ describe("installFetchErrorToasts", () => {
     ["a session action", json(500, {}), "/api/sessions/abc/stop", { method: "POST" }, false, null],
     // The session that sent it says so, or the bar does with the session's name.
     ["a prompt", json(500, {}), "/api/sessions/abc/acp/prompt", { method: "POST" }, false, null],
+    ["a queued message's removal", json(500, {}), "/api/sessions/abc/queue/q1", { method: "DELETE" }, false, null],
+    [
+      "queueing a message",
+      json(500, {}),
+      "/api/sessions/abc/queue",
+      { method: "POST" },
+      false,
+      "Server error 500 from /api/sessions/abc/queue",
+    ],
     [
       "another agent route",
       new Response("worker_not_ready", { status: 503 }),
