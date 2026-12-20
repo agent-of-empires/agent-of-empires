@@ -414,7 +414,10 @@ impl Session {
             turn.flags.prompt_cancelled = matches!(response.stop_reason, StopReason::Cancelled);
             turn.flags.agent_stop_reason = Some(response.stop_reason);
         }
-        if let Some(info) = self.shared.completion_rate_limit(&res) {
+        if let Some(info) = self
+            .shared
+            .completion_rate_limit(&res, turn.flags.cancelling || turn.flags.orphan_cancel_sent)
+        {
             turn.flags.rate_limit = Some(info);
             turn.flags.shutdown = true;
             return Ok(Flow::Break);

@@ -861,10 +861,12 @@ impl Shared {
 
     /// The adapter can end a limited turn normally, so a still-future rejected
     /// window captured during it is the only evidence; park like the error path.
-    /// A turn ending in error parks on a kept window only when the proxy handles `rate_limit`.
+    /// A turn ending in error parks on a kept window only when the proxy handles `rate_limit`
+    /// and the user did not cancel it.
     pub(super) fn completion_rate_limit(
         &self,
         result: &Result<PromptResponse, agent_client_protocol::Error>,
+        cancelled: bool,
     ) -> Option<RateLimitInfo> {
         match result {
             Err(error) => {
@@ -874,7 +876,7 @@ impl Shared {
                     .lock()
                     .expect("turn error mutex poisoned")
                     .is_some();
-                if limit.is_some() || sent || !self.aoe.handles(Handled::RateLimit) {
+                if limit.is_some() || sent || cancelled || !self.aoe.handles(Handled::RateLimit) {
                     return limit;
                 }
             }
@@ -1078,10 +1080,11 @@ mod tests {
             })
         };
         let rl = &[Handled::RateLimit][..];
-        for (handles, sent, parks) in [
-            (rl, None, true),
-            (&[][..], None, false),
-            (rl, auth(), false),
+        for (handles, sent, cancelled, parks) in [
+            (rl, None, false, true),
+            (&[][..], None, false, false),
+            (rl, auth(), false, false),
+            (rl, None, true, false),
         ] {
             let (shared, _event_rx) = echo_shared(false);
             shared.aoe.begin_connection(true, handles);
@@ -1091,7 +1094,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .insert("seven_day".into(), 4_070_905_200);
-            let got = shared.completion_rate_limit(&Err(plain.clone()));
+            let got = shared.completion_rate_limit(&Err(plain.clone()), cancelled);
             assert_eq!(got.is_some(), parks, "{handles:?}");
         }
     }
