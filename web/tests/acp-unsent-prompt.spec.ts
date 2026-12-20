@@ -49,6 +49,9 @@ async function openSession(page: Page, title: string, status = 400, history = fa
   return { composer: composerBox(page), sent, fail: answer, transcript };
 }
 
+/** The visible error; the sr-only status says the same. */
+const refusalStrip = (page: Page) => page.locator("span.block", { hasText: /Could not send prompt \(400\)/ });
+
 test("a send the Daemon refuses goes back in the empty composer, not the transcript", async ({ page }) => {
   const { composer, sent, fail, transcript } = await openSession(page, "story-unsent-restored");
   await composer.fill("fix the flaky build");
@@ -56,7 +59,8 @@ test("a send the Daemon refuses goes back in the empty composer, not the transcr
   await sent;
   await expect(composer).toHaveValue("");
   fail();
-  await expect(page.getByText(/Could not send prompt \(400\)/)).toBeVisible();
+  await expect(refusalStrip(page)).toBeVisible();
+  await expect(page.getByTestId("send-result-status")).toContainText("Could not send prompt (400)");
   await expect(composer).toHaveValue("fix the flaky build");
   await expect(transcript.getByText("fix the flaky build")).toHaveCount(0);
   await expect(page.getByTestId("user-message-not-sent")).toHaveCount(0);
@@ -152,7 +156,7 @@ test.describe("on a phone", () => {
     await expect(line).toContainText("Message to “Fix the login page” failed");
     await expect(line.getByRole("button", { name: "Open session" })).toHaveCount(0);
     await pickPhoneView(page, "Agent");
-    await expect(page.getByText(/Could not send prompt \(400\)/)).toBeVisible();
+    await expect(refusalStrip(page)).toBeVisible();
     await expect(line).toHaveCount(0);
   });
 });

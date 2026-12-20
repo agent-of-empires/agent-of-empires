@@ -2,7 +2,13 @@ import { createContext, Fragment, useContext, useMemo, useState } from "react";
 
 import { MessagePrimitive, useAui, useAuiState } from "@assistant-ui/react";
 
-import { isElicitationAnswersPayload, type ActivityRow, type ToolCall, type ToolOutputBlock } from "../../lib/acpTypes";
+import {
+  isElicitationAnswersPayload,
+  type AcpState,
+  type ActivityRow,
+  type ToolCall,
+  type ToolOutputBlock,
+} from "../../lib/acpTypes";
 import { parseJsonObject } from "../../lib/acpArgs";
 import { pickDiffs } from "../../lib/diffPreview";
 import { pickMemoryRecall } from "../../lib/memoryRecall";
@@ -45,23 +51,44 @@ const LABEL_NEWS = {
 export function SendResultStatus({
   rows,
   serverRows = NO_ROWS,
+  error = null,
 }: {
   rows: readonly ActivityRow[];
   serverRows?: readonly ActivityRow[];
+  /** The error strip, which says why a refused message went back to the composer. */
+  error?: AcpState["interactionError"];
 }) {
-  const [seen, setSeen] = useState(() => ({ rows, serverRows, labels: labelsOf(rows, serverRows) }));
+  const [seen, setSeen] = useState(() => {
+    const labels = labelsOf(rows, serverRows);
+    // What was said about each message sent here, null for nothing yet. It outlives the row, whose server row may come
+    // back late, after a refusal or a reconnect.
+    const said = new Map(rows.map((r) => [r.id, labels.get(r.id) ?? null]));
+    return { rows, serverRows, labels, said };
+  });
   const [notice, setNotice] = useState({ text: "", count: 0 });
   if (seen.rows !== rows || seen.serverRows !== serverRows) {
     const labels = labelsOf(rows, serverRows);
+    const said = new Map(seen.said);
     let next: string | null = null;
+    const refused = error?.promptId;
+    if (refused && said.get(refused) === null && !labels.has(refused)) {
+      said.set(refused, "notSent");
+      next = error.message;
+    }
     for (const [id, label] of labels) {
       const row = rows.find((r) => r.id === id);
-      if (label === null || seen.labels.get(id) === label || (!row && !seen.labels.has(id))) continue;
+      if (label === null) {
+        if (row) said.set(id, null);
+        continue;
+      }
+      const before = said.has(id) ? said.get(id) : seen.labels.get(id);
+      if (before === label || (!row && before === undefined)) continue;
+      if (row || said.has(id)) said.set(id, label);
       const reason = (row ?? serverRows.find((r) => r.id === id))?.sendFailure;
       next = LABEL_NEWS[label];
       if (reason) next = `${next} ${reason}`;
     }
-    setSeen({ rows, serverRows, labels });
+    setSeen({ rows, serverRows, labels, said });
     if (next !== null) setNotice({ text: next, count: notice.count + 1 });
   }
   // A new node per notice, so a repeated one is announced again; the region itself stays mounted.

@@ -164,6 +164,39 @@ describe("SendResultStatus", () => {
     expect(screen.getByRole("status").textContent).toBe("The outcome of your message is unknown. reply lost");
   });
 
+  it("announces a refusal once when its text goes back to the composer, however late its server row comes", () => {
+    const refused: ActivityRow = { ...sent("a", "notSent"), sendFailure: "too long" };
+    const error = { message: "Could not send prompt (400). too long", promptId: "a" };
+    const view = render(<SendResultStatus rows={[sent("a")]} serverRows={[]} />);
+    const status = screen.getByRole("status");
+    view.rerender(<SendResultStatus rows={[]} serverRows={[]} error={error} />);
+    expect(status.textContent).toBe(error.message);
+    const said = status.firstChild;
+    // The reconnect replays older history and the message, first without its label.
+    for (const row of [sent("a"), refused]) {
+      view.rerender(<SendResultStatus rows={[]} serverRows={[sent("old", "notSent"), row]} error={error} />);
+      expect(status.firstChild).toBe(said);
+    }
+    // The same message sent again is a new send.
+    view.rerender(<SendResultStatus rows={[sent("a")]} serverRows={[sent("old", "notSent")]} />);
+    view.rerender(<SendResultStatus rows={[]} serverRows={[sent("old", "notSent"), refused]} />);
+    expect(status.firstChild).not.toBe(said);
+    expect(status.textContent).toBe("Your message was not sent. too long");
+  });
+
+  it("announces the label of a message sent here that a reconnect brings back", () => {
+    const view = render(<SendResultStatus rows={[sent("a")]} serverRows={[]} />);
+    view.rerender(<SendResultStatus rows={[]} serverRows={[sent("a")]} />);
+    view.rerender(<SendResultStatus rows={[]} serverRows={[]} />);
+    expect(screen.getByRole("status").textContent).toBe("");
+    view.rerender(<SendResultStatus rows={[]} serverRows={[sent("old", "unconfirmed"), sent("a", "notSent")]} />);
+    expect(screen.getByRole("status").textContent).toBe("Your message was not sent.");
+    const said = screen.getByRole("status").firstChild;
+    view.rerender(<SendResultStatus rows={[]} serverRows={[]} />);
+    view.rerender(<SendResultStatus rows={[]} serverRows={[sent("a", "notSent")]} />);
+    expect(screen.getByRole("status").firstChild).toBe(said);
+  });
+
   it("announces a second failure with the same label as a new message", () => {
     const view = render(<SendResultStatus rows={[sent("a"), sent("b")]} />);
     const status = screen.getByRole("status");
