@@ -2,6 +2,7 @@
 
 use serde::Serialize;
 
+use crate::acp::adapters::AdapterRef;
 use crate::server::api::{api_error, find_instance};
 
 use super::*;
@@ -136,18 +137,24 @@ async fn install_in_container(
     .await
 }
 
-/// The agent a session's Structured view spawns as, and its adapter binary.
+/// The agent a session's Structured view spawns as, and its adapter binary and owner.
 async fn session_adapter(
     state: &AppState,
     instance: &crate::session::Instance,
-) -> (String, Result<String, SupervisorError>) {
+) -> (
+    String,
+    Result<(String, Option<AdapterRef>), SupervisorError>,
+) {
     let agent = pick_agent(state, instance, instance.agent_name.as_deref()).await;
-    let binary = state
+    let adapter = state
         .acp_supervisor
         .resolve_agent(&agent)
         .await
-        .map(|spec| spec.command);
-    (agent, binary)
+        .map(|spec| {
+            let owner = spec.adapter_ref();
+            (spec.command, owner)
+        });
+    (agent, adapter)
 }
 
 /// How to install a session's adapter, for the startup error banner. Describes
@@ -181,15 +188,15 @@ pub async fn agent_install_info(
     let Some(instance) = find_instance(&state, &id).await else {
         return session_not_found();
     };
-    let (agent, binary) = session_adapter(&state, &instance).await;
+    let (agent, resolved) = session_adapter(&state, &instance).await;
     // A host Session runs only aoe's own copy of a pinned adapter, never a global one.
-    let managed = !instance.is_sandboxed()
-        && binary
-            .as_deref()
-            .is_ok_and(crate::acp::adapters::is_bundled);
-    let binary = binary.ok();
-    let pinned = binary.clone().filter(|_| managed);
-    let managed_by = managed.then(managed_block);
+    let (binary, owner) = match resolved {
+        Ok((binary, owner)) => (Some(binary), owner),
+        Err(_) => (None, None),
+    };
+    let pinned = owner.filter(|_| !instance.is_sandboxed());
+    let managed = pinned.is_some();
+    let managed_by = pinned.as_ref().map(managed_block);
     let binary = binary.filter(|_| !managed);
     let package = binary
         .as_deref()
@@ -220,7 +227,7 @@ pub async fn agent_install_info(
             .map(|package| container_install_argv(&id, &package).join(" ")),
         doctor_command: pinned
             .filter(|_| managed_by == Some(InstallBlock::AutoInstallOff))
-            .map(|adapter| doctor_command(&adapter)),
+            .map(|adapter| adapter.install_command()),
         managed_by,
         agent,
     })
@@ -242,13 +249,10 @@ pub enum InstallBlock {
     Prebuilt,
 }
 
-fn doctor_command(adapter: &str) -> String {
-    format!("aoe acp doctor --fix --adapter {adapter}")
-}
-
-/// How a host Session gets its pinned adapter, which is never npm's.
-fn managed_block() -> InstallBlock {
-    if crate::acp::adapters::prebuilt_dir().is_some() {
+/// How a host Session gets its pinned adapter, which is never npm's. A prebuilt dir
+/// replaces core's install only.
+fn managed_block(adapter: &AdapterRef) -> InstallBlock {
+    if matches!(adapter, AdapterRef::Core(_)) && crate::acp::adapters::prebuilt_dir().is_some() {
         InstallBlock::Prebuilt
     } else if crate::session::Config::load_or_warn()
         .acp
@@ -286,7 +290,7 @@ fn install_gate(state: &AppState) -> Result<(), Response> {
 }
 
 /// `adapter` names the pinned adapter a managed refusal's recovery targets.
-fn refusal(block: InstallBlock, adapter: Option<&str>) -> Response {
+fn refusal(block: InstallBlock, adapter: Option<&AdapterRef>) -> Response {
     match block {
         InstallBlock::ReadOnly => crate::server::api::read_only_response(),
         InstallBlock::Cityhall => crate::server::api::cityhall_response(),
@@ -310,7 +314,10 @@ fn refusal(block: InstallBlock, adapter: Option<&str>) -> Response {
             "not_npm_installable",
             format!(
                 "aoe runs its own copy of this connector, and acp.auto_install_adapters is off. Run {}, then retry.",
-                doctor_command(adapter.unwrap_or("<adapter>"))
+                adapter.map_or_else(
+                    || "aoe acp doctor --fix --adapter <adapter>".to_string(),
+                    AdapterRef::install_command
+                )
             ),
         ),
         InstallBlock::Prebuilt => api_error(
@@ -336,9 +343,9 @@ pub async fn install_agent(
         return session_not_found();
     };
 
-    let (agent, binary) = session_adapter(&state, &instance).await;
-    let binary = match binary {
-        Ok(binary) => binary,
+    let (agent, resolved) = session_adapter(&state, &instance).await;
+    let (binary, owner) = match resolved {
+        Ok(resolved) => resolved,
         Err(e) => {
             return api_error(
                 StatusCode::BAD_REQUEST,
@@ -347,8 +354,8 @@ pub async fn install_agent(
             );
         }
     };
-    if !instance.is_sandboxed() && crate::acp::adapters::is_bundled(&binary) {
-        return refusal(managed_block(), Some(&binary));
+    if let Some(owner) = owner.filter(|_| !instance.is_sandboxed()) {
+        return refusal(managed_block(&owner), Some(&owner));
     }
     let Some(package) = crate::acp::install_hints::npm_package_for(&binary) else {
         let hint =
