@@ -46,7 +46,7 @@ pub(super) fn document<'a>(
     };
     let mut document = Document::new(source)?;
     let rows = &invocations.rows;
-    let backend = Disk(Rc::clone(context));
+    let backend = Disk::new(Rc::clone(context));
     let mut times = super::render::TurnTimes::new();
     let now = crate::time::Timestamp::now();
     let mut index = 0;
@@ -282,7 +282,7 @@ fn markdown(
         store: &context.store,
         spool: &context.spool,
     };
-    if Disk(Rc::clone(context)).trim_empty(text)? {
+    if Disk::new(Rc::clone(context)).trim_empty(text)? {
         document.literal("…", Style::default())?;
         document.end_line()?;
     } else {

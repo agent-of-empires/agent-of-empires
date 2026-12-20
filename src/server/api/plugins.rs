@@ -571,7 +571,10 @@ pub async fn plugin_ui_state(
     } else {
         crate::session::Config::default()
     };
-    let pages: Vec<_> = registry.active().flat_map(|p| p.pages(&config)).collect();
+    let pages: Vec<_> = registry
+        .active()
+        .flat_map(|p| p.pages(&config, &registry))
+        .collect();
     // Only the terminal app lists these. A dashboard must not wait for tmux, and its plugin pages
     // must not learn about each other's.
     let mut terminal_pages = Vec::new();
@@ -3394,13 +3397,15 @@ id = "voice"
         let resp = get("/api/plugins/acme.idle/pages/board").await.unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 
-        let resp = get("/api/plugins/ui-state").await.unwrap();
-        let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
-            .await
-            .unwrap();
-        let state: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let pages = async || {
+            let resp = get("/api/plugins/ui-state").await.unwrap();
+            let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["pages"].clone()
+        };
         assert_eq!(
-            state["pages"],
+            pages().await,
             json!([{
                 "plugin_id": "acme.board",
                 "id": "board",
@@ -3412,7 +3417,19 @@ id = "voice"
                 "placement": "header",
                 "split_view": false,
                 "hidden": false,
+                "revision": PluginManifest::hash_bytes(b"<p>acme.board</p>"),
             }])
+        );
+
+        // An update that changes the page's file gives it another revision.
+        let entry = crate::plugin::plugins_dir()
+            .unwrap()
+            .join("acme.board/dist/board.html");
+        std::fs::write(entry, "<p>new</p>").unwrap();
+        crate::plugin::reload_registry();
+        assert_eq!(
+            pages().await[0]["revision"],
+            PluginManifest::hash_bytes(b"<p>new</p>")
         );
     }
 

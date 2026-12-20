@@ -68,7 +68,7 @@ fn unnamed_terminal_fallback_keeps_independent_output_flags() {
     use std::io::Write;
     use std::os::fd::AsFd;
 
-    let (mut master, slave) = super::test_pty::private_terminal();
+    let (mut master, slave) = crate::test_pty::private_terminal();
     fcntl(&slave, FcntlArg::F_SETFL(OFlag::empty())).unwrap();
     let mut output = reopen_terminal_output(slave.as_fd(), None).unwrap();
     let original = OFlag::from_bits_truncate(fcntl(&slave, FcntlArg::F_GETFL).unwrap());
@@ -77,7 +77,7 @@ fn unnamed_terminal_fallback_keeps_independent_output_flags() {
     assert!(reopened.contains(OFlag::O_NONBLOCK));
     output.write_all(b"fallback").unwrap();
     let mut bytes = Vec::new();
-    super::test_pty::read_terminal_until(&mut master, &mut bytes, b"fallback");
+    crate::test_pty::read_terminal_until(&mut master, &mut bytes, b"fallback");
     assert_eq!(bytes, b"fallback");
 }
 

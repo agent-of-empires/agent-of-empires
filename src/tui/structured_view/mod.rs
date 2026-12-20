@@ -2651,7 +2651,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn pending_frame_receipt_cannot_authorize_replacement_approval() {
-        use crate::process::test_pty::{drain_terminal, private_terminal};
+        use crate::test_pty::{drain_terminal, private_terminal};
         use crate::tui::terminal_output::{
             install_test_output,
             tests::{block_terminal, resume_terminal},
@@ -2756,7 +2756,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn stalled_error_screen_completes_without_a_dismiss_key() {
-        use crate::process::test_pty::private_terminal;
+        use crate::test_pty::private_terminal;
         use crate::tui::terminal_output::{
             install_test_output,
             tests::{block_terminal, resume_terminal, TerminalDrainer},

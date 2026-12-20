@@ -16,7 +16,7 @@ use crate::acp::transcript::{
     TranscriptDelta, UnfinishedToolOutput,
 };
 
-pub(crate) struct DiskRows(pub(super) RowArena);
+pub struct DiskRows(pub(super) RowArena);
 impl DiskRows {
     pub fn new(context: Rc<Context>) -> io::Result<Self> {
         Ok(Self(RowArena::new(context)?))
@@ -193,7 +193,7 @@ impl Keyed for Position {
         self.id
     }
 }
-pub(crate) struct Positions(KeyMap<Position>);
+pub struct Positions(KeyMap<Position>);
 impl Positions {
     pub fn new(context: Rc<Context>) -> io::Result<Self> {
         KeyMap::new(context).map(Self)
@@ -223,7 +223,7 @@ impl crate::acp::transcript::storage::Positions<Disk> for Positions {
     }
 }
 
-pub(crate) struct DiskSet(KeyMap<TextRef>);
+pub struct DiskSet(KeyMap<TextRef>);
 impl DiskSet {
     pub fn new(context: Rc<Context>) -> io::Result<Self> {
         KeyMap::new(context).map(Self)
@@ -286,7 +286,7 @@ impl Life {
         })
     }
 }
-pub(crate) struct DiskTools(KeyMap<Life>);
+pub struct DiskTools(KeyMap<Life>);
 impl DiskTools {
     pub fn new(context: Rc<Context>) -> io::Result<Self> {
         KeyMap::new(context).map(Self)
@@ -358,7 +358,7 @@ record!(Output {
     text: TextRef,
     first_seq: u64
 });
-pub(crate) struct DiskOutputs {
+pub struct DiskOutputs {
     context: Rc<Context>,
     collection: i64,
 }
@@ -472,7 +472,7 @@ impl Drop for ChangeRows {
         let _ = self.arena.context.store.truncate(self.collection, 0);
     }
 }
-pub(crate) struct DiskChanges {
+pub struct DiskChanges {
     context: Rc<Context>,
     data: Option<ChangeRows>,
     length: u64,

@@ -14,11 +14,11 @@ use crate::acp::transcript::{
 };
 
 /// Disk-backed replay provenance, captured before shared start-row replacement.
-pub(crate) struct Replay {
+pub struct Replay {
     model: Core<Disk>,
     invocations: Invocations,
 }
-pub(crate) struct Invocations {
+pub struct Invocations {
     context: Rc<Context>,
     pub rows: DiskRows,
     positions: Positions,
@@ -30,7 +30,7 @@ pub(crate) struct Invocations {
 impl Replay {
     pub fn new(context: Rc<Context>) -> io::Result<Self> {
         Ok(Self {
-            model: Core::new(Disk(Rc::clone(&context)))?,
+            model: Core::new(Disk::new(Rc::clone(&context)))?,
             invocations: Invocations {
                 rows: DiskRows::new(Rc::clone(&context))?,
                 positions: Positions::new(Rc::clone(&context))?,

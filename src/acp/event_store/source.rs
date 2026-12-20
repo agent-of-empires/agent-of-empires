@@ -9,7 +9,7 @@ use crate::acp::{
     transcript::event::{has_retained_payload, matches_header},
 };
 
-pub(crate) enum RetainedSourceRead {
+pub enum RetainedSourceRead {
     Changed,
     InvalidCursor,
     Block {
@@ -19,7 +19,7 @@ pub(crate) enum RetainedSourceRead {
 }
 
 impl EventStore {
-    pub(crate) fn retained_source(
+    pub fn retained_source(
         &self,
         session: &str,
         query: &RetainedSourceQuery,
@@ -39,8 +39,11 @@ impl EventStore {
         {
             return Ok(RetainedSourceRead::Changed);
         }
-        #[cfg(test)]
-        self.pause_retained_read(session, super::test_support::RetainedReadStage::Snapshot);
+        #[cfg(any(test, debug_assertions))]
+        self.pause_retained_read(
+            session,
+            super::retained_test_support::RetainedReadStage::Snapshot,
+        );
         let table = self.schema.events_table();
         let (highest, lowest): (Option<i64>, Option<i64>) = transaction.query_row(
             &format!(

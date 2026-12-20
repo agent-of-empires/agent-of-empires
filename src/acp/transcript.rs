@@ -10,8 +10,8 @@ use super::state::{
 use crate::daemon::PromptAttachmentRef;
 
 pub(crate) mod event;
-pub(crate) mod reducer;
-pub(crate) mod storage;
+pub mod reducer;
+pub mod storage;
 
 /// Reasons with this prefix are hidden before the first prompt, since a never-prompted
 /// session can legitimately fail `session/load`.
@@ -149,13 +149,13 @@ pub struct RetainedTranscript {
 }
 
 #[derive(Default)]
-pub(crate) struct RetainedTranscriptBuilder {
+pub struct RetainedTranscriptBuilder {
     model: TranscriptModel,
     transcript: RetainedTranscript,
 }
 
 impl RetainedTranscriptBuilder {
-    pub(crate) fn apply(&mut self, seq: u64, event: &Event, recorded_at: Option<Timestamp>) {
+    pub fn apply(&mut self, seq: u64, event: &Event, recorded_at: Option<Timestamp>) {
         let explicit_start = matches!(event, Event::ToolCallStarted { .. });
         for delta in self.model.apply_recorded_event(seq, event, recorded_at) {
             let row = match delta {
@@ -177,7 +177,7 @@ impl RetainedTranscriptBuilder {
         }
     }
 
-    pub(crate) fn finish(mut self) -> RetainedTranscript {
+    pub fn finish(mut self) -> RetainedTranscript {
         self.transcript.rows = self.model.into_rows();
         self.transcript
     }

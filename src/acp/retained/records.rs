@@ -100,7 +100,7 @@ impl Record for List {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct Comments {
+pub struct Comments {
     pub intro: TextRef,
     pub outro: TextRef,
     pub is_multi_repo: bool,
@@ -162,7 +162,7 @@ struct ToolExtra {
 }
 record!(ToolExtra { parent: Option<TextRef>, recall: Option<ValueRef>, diffs: List, prompt: Option<TextRef> });
 
-pub(crate) struct Owned<T>(pub T);
+pub struct Owned<T>(pub T);
 impl<T> Deref for Owned<T> {
     type Target = T;
     fn deref(&self) -> &T {

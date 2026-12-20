@@ -6,7 +6,7 @@ use crate::acp::state::Event;
 
 macro_rules! event_view {
     ($lifetime:lifetime, $backend:ident; $($variant:ident $({$($field:ident: $ty:ty),* $(,)?})?),* $(,)?) => {
-        pub(crate) enum View<$lifetime, $backend: Backend> {
+        pub enum View<$lifetime, $backend: Backend> {
             $($variant $({$($field: $ty),*})?),*,
             AcpSessionAssigned,
             Other,

@@ -23,7 +23,7 @@ use crate::acp::{
 };
 
 #[derive(Clone, Default)]
-pub(crate) struct Cancellation {
+pub struct Cancellation {
     flag: Arc<AtomicBool>,
     network: CancellationToken,
 }
@@ -40,7 +40,7 @@ impl Cancellation {
     }
 }
 
-pub(crate) struct Loaded {
+pub struct Loaded {
     pub context: Rc<Context>,
     pub projection: Projection<Disk>,
     pub invocations: Invocations,
@@ -49,7 +49,7 @@ pub(crate) struct Loaded {
     pub incomplete: bool,
 }
 
-pub(crate) fn read(
+pub fn read(
     http: &HttpClient,
     session: &str,
     runtime: &Handle,
@@ -140,7 +140,7 @@ pub(crate) fn read(
     })
 }
 
-pub(crate) fn probe(
+pub fn probe(
     http: &HttpClient,
     session: &str,
     runtime: &Handle,

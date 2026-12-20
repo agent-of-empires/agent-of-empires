@@ -13,7 +13,7 @@ use super::{TranscriptRow, TranscriptRowKind, UnfinishedToolOutput, LOAD_FAILED_
 use crate::acp::state::{PayloadCollection, ToolCall};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub(crate) struct Buffer<Text> {
+pub struct Buffer<Text> {
     pub first_seq: Option<u64>,
     pub text: Text,
 }
@@ -26,7 +26,7 @@ impl<Text> Buffer<Text> {
     }
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub(crate) enum ToolLifecycle<Text> {
+pub enum ToolLifecycle<Text> {
     Buffered(Buffer<Text>),
     Open(Buffer<Text>),
     Terminal(Buffer<Text>),
@@ -39,7 +39,7 @@ impl<Text> ToolLifecycle<Text> {
     }
 }
 
-pub(crate) struct Projection<B: Backend> {
+pub struct Projection<B: Backend> {
     pub unfinished: B::Outputs,
 }
 

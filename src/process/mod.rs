@@ -20,8 +20,6 @@ mod linux;
 
 #[cfg(target_os = "macos")]
 mod macos;
-#[cfg(all(test, unix))]
-pub(crate) mod test_pty;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod unix;
 pub(crate) fn validate_recovery_file(file: &std::fs::File) -> anyhow::Result<()> {
@@ -215,8 +213,7 @@ pub fn metadata_identity(metadata: &std::fs::Metadata) -> (u64, u64) {
     platform::metadata_identity(metadata)
 }
 
-pub(crate) fn clipboard_commands() -> impl Iterator<Item = (&'static str, &'static [&'static str])>
-{
+pub fn clipboard_commands() -> impl Iterator<Item = (&'static str, &'static [&'static str])> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         platform::clipboard_commands()
@@ -237,7 +234,7 @@ pub(crate) fn open_read_nonblocking(path: &std::path::Path) -> std::io::Result<s
     }
 }
 
-pub(crate) fn independent_terminal_output() -> std::io::Result<std::fs::File> {
+pub fn independent_terminal_output() -> std::io::Result<std::fs::File> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         unix::independent_terminal_output()
@@ -251,7 +248,7 @@ pub(crate) fn independent_terminal_output() -> std::io::Result<std::fs::File> {
     }
 }
 
-pub(crate) fn terminal_writable(file: &std::fs::File, remaining: Duration) -> std::io::Result<()> {
+pub fn terminal_writable(file: &std::fs::File, remaining: Duration) -> std::io::Result<()> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         platform::terminal_writable(file, remaining)
@@ -1208,7 +1205,7 @@ pub fn run_status_with_timeout_process_group(
 }
 
 /// Preserve a clipboard owner after successful transfer. Bound the wait after SIGKILL.
-pub(crate) fn run_clipboard_transfer(
+pub fn run_clipboard_transfer(
     cmd: &mut Command,
     timeout: Duration,
     cancel: &CancellationToken,
@@ -1451,7 +1448,7 @@ pub fn reset_signals_on_exec(cmd: &mut Command) {
 /// macOS marks a new pipe close-on-exec in a second call (rust-lang/rust#95584). A child forked
 /// in between holds it open, and a `spawn` on another thread that reads it blocks until that
 /// child exits.
-pub(crate) fn close_descriptors_on_exec(cmd: &mut Command) {
+pub fn close_descriptors_on_exec(cmd: &mut Command) {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     unix::close_descriptors_on_exec(cmd);
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]

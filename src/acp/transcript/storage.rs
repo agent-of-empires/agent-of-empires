@@ -14,14 +14,13 @@ use crate::acp::{
 };
 use crate::daemon::PromptAttachmentRef;
 
-pub(crate) type ToolOf<B> =
-    ToolCall<<B as Backend>::Text, <B as Backend>::Recall, <B as Backend>::Diffs>;
-pub(crate) type InputTool<'a, B> = ToolCall<
+pub type ToolOf<B> = ToolCall<<B as Backend>::Text, <B as Backend>::Recall, <B as Backend>::Diffs>;
+pub type InputTool<'a, B> = ToolCall<
     <B as Backend>::Input<'a>,
     <B as Backend>::RecallInput<'a>,
     <B as Backend>::DiffsInput<'a>,
 >;
-pub(crate) type RowOf<B> = TranscriptRow<
+pub type RowOf<B> = TranscriptRow<
     <B as Backend>::Text,
     ToolOf<B>,
     <B as Backend>::Output,
@@ -30,7 +29,7 @@ pub(crate) type RowOf<B> = TranscriptRow<
     <B as Backend>::Answers,
     <B as Backend>::PromptIds,
 >;
-pub(crate) type DeltaOf<B> = TranscriptDelta<
+pub type DeltaOf<B> = TranscriptDelta<
     <B as Backend>::Text,
     ToolOf<B>,
     <B as Backend>::Output,
@@ -40,24 +39,27 @@ pub(crate) type DeltaOf<B> = TranscriptDelta<
     <B as Backend>::PromptIds,
 >;
 
-pub(crate) enum Part<'a, T> {
+pub enum Part<'a, T> {
     Literal(&'a str),
     Text(T),
     Number(u64),
 }
 
-pub(crate) trait TextWriter<B: Backend>: Sized {
+pub trait TextWriter<B: Backend>: Sized {
     fn literal(&mut self, value: &str) -> Result<(), B::Error>;
     fn text<'a>(&mut self, value: B::Input<'a>) -> Result<(), B::Error>;
     fn number(&mut self, value: u64) -> Result<(), B::Error>;
     fn finish(self) -> Result<B::Text, B::Error>;
 }
 
-pub(crate) trait Rows<B: Backend> {
+pub trait Rows<B: Backend> {
     type Read<'a>: Deref<Target = RowOf<B>>
     where
         Self: 'a;
     fn len(&self) -> u64;
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
     fn read(&self, index: u64) -> Result<Self::Read<'_>, B::Error>;
     fn update<R>(
         &mut self,
@@ -71,21 +73,21 @@ pub(crate) trait Rows<B: Backend> {
     ) -> Result<(), B::Error>;
 }
 
-pub(crate) trait Set<B: Backend> {
+pub trait Set<B: Backend> {
     fn contains<'a>(&self, value: B::Input<'a>) -> Result<bool, B::Error>;
     fn insert(&mut self, value: B::Text) -> Result<(), B::Error>;
     fn remove<'a>(&mut self, value: B::Input<'a>) -> Result<bool, B::Error>;
     fn clear(&mut self) -> Result<(), B::Error>;
 }
 
-pub(crate) trait Positions<B: Backend> {
+pub trait Positions<B: Backend> {
     fn get<'a>(&self, value: B::Input<'a>) -> Result<Option<u64>, B::Error>;
     fn insert(&mut self, value: B::Text, index: u64) -> Result<(), B::Error>;
     fn remove<'a>(&mut self, value: B::Input<'a>) -> Result<(), B::Error>;
     fn clear(&mut self) -> Result<(), B::Error>;
 }
 
-pub(crate) trait Tools<B: Backend>: Sized {
+pub trait Tools<B: Backend>: Sized {
     type Read<'a>: Deref<Target = ToolLifecycle<B::Text>>
     where
         Self: 'a;
@@ -108,7 +110,7 @@ pub(crate) trait Tools<B: Backend>: Sized {
         -> impl Iterator<Item = Result<(B::Text, ToolLifecycle<B::Text>), B::Error>>;
 }
 
-pub(crate) trait Outputs<B: Backend>: Sized {
+pub trait Outputs<B: Backend>: Sized {
     fn push(&mut self, output: UnfinishedToolOutput<B::Text>) -> Result<(), B::Error>;
     fn retain(
         &mut self,
@@ -116,13 +118,13 @@ pub(crate) trait Outputs<B: Backend>: Sized {
     ) -> Result<(), B::Error>;
 }
 
-pub(crate) trait Changes<B: Backend>: Sized {
+pub trait Changes<B: Backend>: Sized {
     fn is_empty(&self) -> bool;
     fn push(&mut self, delta: DeltaOf<B>) -> Result<(), B::Error>;
     fn into_iter(self) -> impl Iterator<Item = Result<DeltaOf<B>, B::Error>>;
 }
 
-pub(crate) trait Backend: Sized + 'static {
+pub trait Backend: Sized + 'static {
     type Error;
     type Text: Clone;
     type Input<'a>: Copy;

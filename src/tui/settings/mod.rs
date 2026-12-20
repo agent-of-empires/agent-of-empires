@@ -1637,7 +1637,7 @@ mod dirty_tracking_tests {
         assert!(!view.global_config.plugins["acme.staged"].enabled);
         assert!(view.has_changes);
         drop(lease);
-        for builtin in crate::plugin::registry::BUILTINS {
+        for builtin in crate::plugin::registry::builtins() {
             let manifest =
                 aoe_plugin_api::PluginManifest::from_toml_str(builtin.manifest_toml).unwrap();
             let id = manifest.id.as_str().to_owned();

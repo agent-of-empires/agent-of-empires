@@ -112,6 +112,10 @@
             }
           );
 
+          # For the lint and test checks: a release build has no shared test helpers.
+          commonArgsDev = commonArgs // { CARGO_PROFILE = "dev"; };
+          cargoArtifactsDev = craneLib.buildDepsOnly commonArgsDev;
+
           aoe = craneLib.buildPackage (commonArgs // {
             inherit cargoArtifacts;
             cargoExtraArgs = "--package agent-of-empires";
@@ -217,19 +221,19 @@
             inherit aoe;
             inherit aoeWithWeb;
 
-            aoe-clippy = craneLib.cargoClippy (commonArgs // {
-              inherit cargoArtifacts;
+            aoe-clippy = craneLib.cargoClippy (commonArgsDev // {
+              cargoArtifacts = cargoArtifactsDev;
               # --all-targets skips e2e (`test = false`); ci.yml lints it.
-              cargoClippyExtraArgs = "--package agent-of-empires --package aoe-daemon-client --all-targets -- --deny warnings";
+              cargoClippyExtraArgs = "--package agent-of-empires --package aoe-core --package aoe-daemon-client --all-targets -- --deny warnings";
             });
 
             aoe-fmt = craneLib.cargoFmt {
               inherit (commonArgs) src;
             };
 
-            aoe-test = craneLib.cargoTest (commonArgs // {
-              inherit cargoArtifacts;
-              cargoTestExtraArgs = "--package agent-of-empires --package aoe-daemon-client";
+            aoe-test = craneLib.cargoTest (commonArgsDev // {
+              cargoArtifacts = cargoArtifactsDev;
+              cargoTestExtraArgs = "--package agent-of-empires --package aoe-core --package aoe-daemon-client";
               nativeBuildInputs = commonArgs.nativeBuildInputs ++ [ pkgs.git pkgs.curl ];
             });
           };

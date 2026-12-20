@@ -17,9 +17,9 @@ use crate::acp::{
 mod collections;
 mod date;
 mod event;
-pub(crate) mod invocation;
+pub mod invocation;
 mod json;
-pub(crate) mod load;
+pub mod load;
 mod records;
 
 pub(crate) use collections::Positions;
@@ -29,7 +29,7 @@ use records::Comments;
 
 static NEXT_SOURCE: AtomicU64 = AtomicU64::new(1);
 
-pub(crate) struct Context {
+pub struct Context {
     pub store: Store,
     pub spool: Spool,
     arena: Arena,
@@ -170,7 +170,7 @@ impl Context {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct List {
+pub struct List {
     value: Option<ValueRef>,
     length: u64,
 }
@@ -181,9 +181,15 @@ impl PayloadCollection for List {
 }
 
 #[derive(Clone)]
-pub(crate) struct Disk(pub Rc<Context>);
+pub struct Disk(Rc<Context>);
 
-pub(crate) struct Writer<'a> {
+impl Disk {
+    pub fn new(context: Rc<Context>) -> Self {
+        Self(context)
+    }
+}
+
+pub struct Writer<'a> {
     spool: &'a Spool,
     writer: pulldown_cmark::disk::Writer<'a>,
 }

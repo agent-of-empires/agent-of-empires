@@ -180,7 +180,7 @@ pub fn test_token_lifetime_override() -> Option<Duration> {
 }
 
 #[cfg(not(debug_assertions))]
-pub(crate) fn test_token_lifetime_override() -> Option<Duration> {
+pub fn test_token_lifetime_override() -> Option<Duration> {
     None
 }
 
@@ -195,7 +195,7 @@ pub fn test_token_grace_override() -> Option<Duration> {
 }
 
 #[cfg(not(debug_assertions))]
-pub(crate) fn test_token_grace_override() -> Option<Duration> {
+pub fn test_token_grace_override() -> Option<Duration> {
     None
 }
 

@@ -478,7 +478,7 @@ impl HttpClient {
     }
 
     /// Start one bounded read of a pinned retained transcript source.
-    pub(crate) async fn retained_source(
+    pub async fn retained_source(
         &self,
         session_id: &str,
         query: &crate::acp::protocol::RetainedSourceQuery,

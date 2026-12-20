@@ -36,7 +36,7 @@ pub use rate_limit::{RateLimitPark, ResetProvenance};
 pub use replay::last_replay_gap_end;
 pub use replay::{cursor_evicted, cursor_outside_retained, ReplayPage, ReplaySnapshot};
 pub use search::ContentHit;
-pub(crate) use source::RetainedSourceRead;
+pub use source::RetainedSourceRead;
 pub use transcript_checkpoint::TRANSCRIPT_RUNGS_KEPT;
 pub use turns::{CompletedTurn, TerminalRepairProbe, UnresolvedBackgroundAgentLaunch};
 
@@ -143,8 +143,8 @@ pub struct EventStore {
     /// Most event rows one replay read returned.
     #[cfg(any(test, debug_assertions))]
     largest_read: AtomicU64,
-    #[cfg(test)]
-    retained_read_gate: Mutex<Option<test_support::RetainedReadGate>>,
+    #[cfg(any(test, debug_assertions))]
+    retained_read_gate: Mutex<Option<retained_test_support::RetainedReadGate>>,
     #[cfg(any(test, debug_assertions))]
     floor_fails: std::sync::atomic::AtomicBool,
     #[cfg(test)]
@@ -284,7 +284,7 @@ impl EventStore {
             rows_read: AtomicU64::new(0),
             #[cfg(any(test, debug_assertions))]
             largest_read: AtomicU64::new(0),
-            #[cfg(test)]
+            #[cfg(any(test, debug_assertions))]
             retained_read_gate: Mutex::new(None),
             #[cfg(any(test, debug_assertions))]
             floor_fails: std::sync::atomic::AtomicBool::new(false),
@@ -385,8 +385,9 @@ impl EventStore {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn test_replace_event_json(&self, session_id: &str, seq: i64, json: &str) {
+    #[cfg(any(test, debug_assertions))]
+    #[doc(hidden)]
+    pub fn test_replace_event_json(&self, session_id: &str, seq: i64, json: &str) {
         let changed = self
             .conn()
             .execute(
@@ -1162,13 +1163,13 @@ fn event_kind(json: &str) -> &str {
         .unwrap_or_default()
 }
 
-#[cfg(test)]
-pub(crate) mod test_support {
-    use super::*;
-    use tempfile::TempDir;
+#[cfg(any(test, debug_assertions))]
+#[doc(hidden)]
+pub mod retained_test_support {
+    use super::EventStore;
 
     #[derive(Clone, Copy, PartialEq, Eq)]
-    pub(crate) enum RetainedReadStage {
+    pub enum RetainedReadStage {
         Snapshot,
         BeforeDecode,
     }
@@ -1180,7 +1181,7 @@ pub(crate) mod test_support {
         release: std::sync::mpsc::Receiver<()>,
     }
 
-    pub(crate) fn gate_retained_read(
+    pub fn gate_retained_read(
         store: &EventStore,
         session: &str,
         stage: RetainedReadStage,
@@ -1221,6 +1222,13 @@ pub(crate) mod test_support {
             }
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    pub(super) use super::retained_test_support::{gate_retained_read, RetainedReadStage};
+    use super::*;
+    use tempfile::TempDir;
 
     pub(in crate::acp::event_store) fn open_store(max: usize) -> (TempDir, EventStore) {
         let tmp = TempDir::new().unwrap();

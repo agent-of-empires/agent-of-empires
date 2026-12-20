@@ -570,6 +570,7 @@ test.describe("Plugin pages (#4460)", () => {
         data: {
           readOnly: false,
           cityhall: false,
+          pageUpdated: false,
           pluginId: "acme.kit",
           pageId: "board",
           bridgeVersion: 1,

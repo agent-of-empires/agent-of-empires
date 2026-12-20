@@ -19,7 +19,7 @@ pub(super) enum Kind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ValueRef {
+pub struct ValueRef {
     collection: i64,
     index: u64,
 }

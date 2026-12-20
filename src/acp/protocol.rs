@@ -239,8 +239,8 @@ pub struct ReplayResponse {
     pub recorded_at: std::collections::BTreeMap<u64, crate::time::Timestamp>,
 }
 
-pub(crate) const RETAINED_SOURCE_BLOCK_BYTES: usize = 64 * 1024;
-pub(crate) const RETAINED_SOURCE_HEADER: &str = "aoe-retained-source";
+pub const RETAINED_SOURCE_BLOCK_BYTES: usize = 64 * 1024;
+pub const RETAINED_SOURCE_HEADER: &str = "aoe-retained-source";
 
 /// Byte cursor for a pinned retained transcript, independent of event size.
 #[derive(Debug, Default, Serialize, Deserialize)]

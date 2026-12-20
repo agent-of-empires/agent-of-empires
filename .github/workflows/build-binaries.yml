@@ -112,9 +112,10 @@ jobs:
         shell: bash
         env:
           VERSION: ${{ inputs.version }}
-        # Keep the native Daemon client's HTTP User-Agent on the binary's version.
+        # aoe-core holds the version the binary reports; the native Daemon client's
+        # HTTP User-Agent follows it.
         # Cargo refreshes Cargo.lock on build.
-        run: perl -0pi -e 's/^version = "[^"]*"/version = "$ENV{VERSION}"/m' Cargo.toml aoe-daemon-client/Cargo.toml
+        run: perl -0pi -e 's/^version = "[^"]*"/version = "$ENV{VERSION}"/m' Cargo.toml aoe-core/Cargo.toml aoe-daemon-client/Cargo.toml
 
       - name: Install web frontend dependencies
         working-directory: web

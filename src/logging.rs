@@ -122,6 +122,7 @@ impl From<&LoggingConfig> for RotationPolicy {
 
 pub const DEFAULT_TARGET_ROOTS: &[&str] = &[
     "agent_of_empires",
+    "aoe_core",
     "acp",
     "terminal",
     "auth",
@@ -1107,7 +1108,7 @@ mod tests {
         )
         .unwrap();
         let mut out = Vec::new();
-        let workspace = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let workspace = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/.."));
         for source in ["src", "aoe-daemon-client/src"] {
             walk(&workspace.join(source), &pattern, &mut out);
         }

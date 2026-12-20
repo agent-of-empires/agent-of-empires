@@ -678,7 +678,7 @@ async fn retained_loader_rejects_coherent_successful_blocks_with_distinct_identi
 
 #[tokio::test]
 async fn retained_source_snapshot_does_not_block_publication_and_rejects_stale_identity() {
-    use crate::acp::event_store::test_support::{gate_retained_read, RetainedReadStage};
+    use crate::acp::event_store::retained_test_support::{gate_retained_read, RetainedReadStage};
     use crate::acp::supervisor::{BroadcastSink, ChannelSink};
     use axum::{body::Body, http::Request, routing::get, Router};
     use std::sync::{mpsc, Arc};
