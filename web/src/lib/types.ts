@@ -115,6 +115,12 @@ export interface SessionResponse {
   archived_at?: string | null;
   /** Ignored because another session manages it; distinct from archive and trash. */
   ignored_at?: string | null;
+  /** When the Session itself was hidden. */
+  hidden_at?: string | null;
+  /** Listed in the Hidden section, by `hidden_at` or by `hidden_group`. Placement only. */
+  hidden?: boolean;
+  /** The topmost hidden Group above the Session, which hides it with the Group. */
+  hidden_group?: string | null;
   /** Null once the snooze expires, so any non-null value is an active snooze. */
   snoozed_until?: string | null;
   trashed_at?: string | null;
@@ -181,8 +187,6 @@ export interface SessionResponse {
   acp_can_fork?: boolean;
   /** `acp.structured_view = off` for this session: a terminal session cannot switch to structured. */
   structured_view_off?: boolean;
-  /** @deprecated Read `agent_profile.fullscreen`. */
-  claude_fullscreen: boolean;
   workspace_repos: WorkspaceRepoSummary[];
   /** Non-fatal notes: on create, rename, trash and restore responses. */
   warnings?: string[];
@@ -389,6 +393,11 @@ export interface Workspace {
   sessions: SessionResponse[];
 }
 
+export interface AgentUnavailable {
+  plugin_id: string;
+  install_hint: string;
+}
+
 export interface AgentInfo {
   name: string;
   /** How copy names the agent; the registry id for custom agents. */
@@ -404,6 +413,10 @@ export interface AgentInfo {
   install_hint: string;
   /** A dev plugin's agent the remote Daemon keeps inactive; `install_hint` says why. Never selectable. */
   held_by_remote?: boolean;
+  /** A featured plugin provides this agent and is not installed. Never selectable. */
+  unavailable?: AgentUnavailable;
+  /** The agent a new session launches when none is named, set only when it is selectable; the wizard preselects it. */
+  default?: boolean;
   /** Has a one-shot mode for smart rename. Always false for custom agents. */
   oneshot_capable?: boolean;
   acp_capable: boolean;

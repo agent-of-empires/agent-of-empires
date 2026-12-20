@@ -26,6 +26,8 @@ pub enum Capability {
     OwnerDiagnostics,
     /// Read a local plugin source directory or install development code.
     LocalPluginSource,
+    /// Tell the Daemon its binary was replaced by a newer one.
+    ReportReplacedBinary,
 }
 
 /// The one decision point for Principal-dependent authority. An absent Principal holds none.
@@ -38,7 +40,8 @@ pub fn authorize(principal: Option<&Principal>, capability: Capability) -> bool 
             | Capability::NativeInteraction
             | Capability::CreateHookDetail
             | Capability::OwnerDiagnostics
-            | Capability::LocalPluginSource,
+            | Capability::LocalPluginSource
+            | Capability::ReportReplacedBinary,
         ) => true,
         (Some(Principal::Device | Principal::TokenHolder) | None, _) => false,
     }
@@ -63,6 +66,7 @@ mod tests {
             Capability::CreateHookDetail,
             Capability::OwnerDiagnostics,
             Capability::LocalPluginSource,
+            Capability::ReportReplacedBinary,
         ];
         for (principal, expected) in [
             (None, false),

@@ -269,6 +269,7 @@ async fn spawn_agent(port: u16, cwd: PathBuf) -> AcpClient {
         artifact_dir: None,
         proxy: None,
         degraded: None,
+        execution: None,
         adapter_compat: None,
         sandbox_info: None,
         workspace_info: None,

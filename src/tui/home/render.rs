@@ -13,8 +13,10 @@ use super::update_bar::UpdateBar;
 use super::{
     get_indent, live_send, DragKind, HomeView, TerminalMode, ViewMode, ICON_ARCHIVED_SECTION,
     ICON_COLLAPSED, ICON_DELETING, ICON_DORMANT, ICON_ERROR, ICON_EXPANDED, ICON_IDLE, ICON_PINNED,
-    ICON_STOPPED, ICON_SUGGESTED, ICON_TERMINAL, ICON_TRASH_SECTION, ICON_UNKNOWN, ICON_UNREAD,
+    ICON_PLUGIN_PAGE, ICON_STOPPED, ICON_SUGGESTED, ICON_TERMINAL, ICON_TRASH_SECTION,
+    ICON_UNKNOWN, ICON_UNREAD,
 };
+use crate::plugin::ui_state::TerminalPageState;
 use crate::session::config::{GroupByMode, NarrowLayout, RowTagMode, SidebarPosition, SortOrder};
 use crate::session::{Item, Status};
 use crate::tui::components::hover::paint_hover_bg;
@@ -1760,7 +1762,10 @@ impl HomeView {
         const SHELF_MIN_ROWS: usize = 2;
         let inner_h = inner.height as usize;
         let (list_region, divider_y, shelf_region) = if shelf_start.is_some() {
-            let shelf_len = self.flat_items.len() - list_len;
+            let shelf_len: usize = self
+                .row_heights(list_len..self.flat_items.len())
+                .iter()
+                .sum();
             let divider_rows = if show_divider { 1 } else { 0 };
             // Keep the shelf near 40% of the pane at most so an expanded Trash
             // can't crowd out the workspace list, but always leave room for the
@@ -1799,70 +1804,65 @@ impl HomeView {
         } else {
             list_region.height as usize
         };
-        // The cursor may be parked in the shelf; clamp it to the last list row
-        // for scroll purposes so the list keeps a stable offset instead of
-        // trying to scroll to a shelf index. No list row ends up selected in
-        // that case, because the real `self.cursor` never matches a list index.
-        let list_cursor = self.cursor.min(list_len.saturating_sub(1));
-        let scroll = crate::tui::components::scroll::calculate_weighted_scroll(
-            &self.list_row_heights(list_len),
-            list_cursor,
-            list_visible_height,
-        );
-
-        let mut lines: Vec<Line> = Vec::new();
-        if scroll.has_more_above {
-            lines.push(Line::from(Span::styled(
-                format!("  [{} more above]", scroll.scroll_offset),
-                Style::default().fg(theme.dimmed),
-            )));
-        }
-        for (i, item) in self.flat_items[..list_len]
-            .iter()
-            .skip(scroll.scroll_offset)
-            .take(scroll.list_visible)
-            .enumerate()
-        {
-            let abs_idx = i + scroll.scroll_offset;
-            let is_selected = self.is_sidebar_item_selected(item, abs_idx);
-            let is_hovered = !is_selected && Some(abs_idx) == hover_idx;
-            let is_match =
-                !self.search_matches.is_empty() && self.search_matches.contains(&abs_idx);
-            let mut line = self.render_list_line(
-                item,
-                is_selected,
-                is_match,
-                theme,
-                inner.width,
-                pin_gutter,
-                &needs_you,
-            );
-            // Selection wins over hover, so the already-selected row under the
-            // mouse keeps the brighter selected background.
-            if is_selected || is_hovered {
-                let pad = (inner.width as usize).saturating_sub(line.width());
-                if pad > 0 {
-                    line.spans.push(Span::raw(" ".repeat(pad)));
+        let region_lines = |rows: std::ops::Range<usize>, height: usize| {
+            let (scroll, _) = self.region_scroll(rows.clone(), height);
+            let first = rows.start + scroll.scroll_offset;
+            let mut lines: Vec<Line> = Vec::new();
+            if scroll.has_more_above {
+                lines.push(Line::from(Span::styled(
+                    format!("  [{} more above]", scroll.scroll_offset),
+                    Style::default().fg(theme.dimmed),
+                )));
+            }
+            for (abs_idx, item) in self
+                .flat_items
+                .iter()
+                .enumerate()
+                .skip(first)
+                .take(scroll.list_visible)
+            {
+                let is_selected = self.is_sidebar_item_selected(item, abs_idx);
+                let is_hovered = !is_selected && Some(abs_idx) == hover_idx;
+                let is_match =
+                    !self.search_matches.is_empty() && self.search_matches.contains(&abs_idx);
+                let mut line = self.render_list_line(
+                    item,
+                    is_selected,
+                    is_match,
+                    theme,
+                    inner.width,
+                    pin_gutter,
+                    &needs_you,
+                );
+                // Selection wins over hover, so the already-selected row under the
+                // mouse keeps the brighter selected background.
+                if is_selected || is_hovered {
+                    let pad = (inner.width as usize).saturating_sub(line.width());
+                    if pad > 0 {
+                        line.spans.push(Span::raw(" ".repeat(pad)));
+                    }
+                    let bg = if is_selected {
+                        theme.session_selection
+                    } else {
+                        theme.selection
+                    };
+                    line = line.style(Style::default().bg(bg));
                 }
-                let bg = if is_selected {
-                    theme.session_selection
-                } else {
-                    theme.selection
-                };
-                line = line.style(Style::default().bg(bg));
+                lines.push(line);
+                if let Item::Session { id, depth } = item {
+                    lines.extend(self.subagent_lines(id, *depth, theme, inner.width, pin_gutter));
+                }
             }
-            lines.push(line);
-            if let Item::Session { id, depth } = item {
-                lines.extend(self.subagent_lines(id, *depth, theme, inner.width, pin_gutter));
+            if scroll.has_more_below {
+                let remaining = rows.end - first - scroll.list_visible;
+                lines.push(Line::from(Span::styled(
+                    format!("  [{remaining} more below]"),
+                    Style::default().fg(theme.dimmed),
+                )));
             }
-        }
-        if scroll.has_more_below {
-            let remaining = list_len - scroll.scroll_offset - scroll.list_visible;
-            lines.push(Line::from(Span::styled(
-                format!("  [{} more below]", remaining),
-                Style::default().fg(theme.dimmed),
-            )));
-        }
+            lines
+        };
+        let lines = region_lines(0..list_len, list_visible_height);
         frame.render_widget(Paragraph::new(lines), list_region);
 
         // --- Divider between the workspace list and pinned shelf ---
@@ -1884,66 +1884,11 @@ impl HomeView {
 
         // --- Pinned shelf (Trash / Archived sections), scrolled on its own ---
         if shelf_start.is_some() && shelf_region.height > 0 {
-            let shelf_items = &self.flat_items[list_len..];
-            let shelf_visible = shelf_region.height as usize;
-            let shelf_cursor = self
-                .cursor
-                .saturating_sub(list_len)
-                .min(shelf_items.len().saturating_sub(1));
-            let sscroll = crate::tui::components::scroll::calculate_scroll(
-                shelf_items.len(),
-                shelf_cursor,
-                shelf_visible,
+            let lines = region_lines(
+                list_len..self.flat_items.len(),
+                shelf_region.height as usize,
             );
-            let mut slines: Vec<Line> = Vec::new();
-            if sscroll.has_more_above {
-                slines.push(Line::from(Span::styled(
-                    format!("  [{} more above]", sscroll.scroll_offset),
-                    Style::default().fg(theme.dimmed),
-                )));
-            }
-            for (i, item) in shelf_items
-                .iter()
-                .skip(sscroll.scroll_offset)
-                .take(sscroll.list_visible)
-                .enumerate()
-            {
-                let abs_idx = list_len + sscroll.scroll_offset + i;
-                let is_selected = self.is_sidebar_item_selected(item, abs_idx);
-                let is_hovered = !is_selected && Some(abs_idx) == hover_idx;
-                let is_match =
-                    !self.search_matches.is_empty() && self.search_matches.contains(&abs_idx);
-                let mut line = self.render_list_line(
-                    item,
-                    is_selected,
-                    is_match,
-                    theme,
-                    inner.width,
-                    pin_gutter,
-                    &needs_you,
-                );
-                if is_selected || is_hovered {
-                    let pad = (inner.width as usize).saturating_sub(line.width());
-                    if pad > 0 {
-                        line.spans.push(Span::raw(" ".repeat(pad)));
-                    }
-                    let bg = if is_selected {
-                        theme.session_selection
-                    } else {
-                        theme.selection
-                    };
-                    line = line.style(Style::default().bg(bg));
-                }
-                slines.push(line);
-            }
-            if sscroll.has_more_below {
-                let remaining = shelf_items.len() - sscroll.scroll_offset - sscroll.list_visible;
-                slines.push(Line::from(Span::styled(
-                    format!("  [{} more below]", remaining),
-                    Style::default().fg(theme.dimmed),
-                )));
-            }
-            frame.render_widget(Paragraph::new(slines), shelf_region);
+            frame.render_widget(Paragraph::new(lines), shelf_region);
         }
 
         // Render the search bar while typing and while a committed search is live, so
@@ -2068,9 +2013,26 @@ impl HomeView {
         )
     }
 
-    /// Line count of each list row: a session row plus its display-only subagent lines.
-    pub(super) fn list_row_heights(&self, list_len: usize) -> Vec<usize> {
-        self.flat_items[..list_len]
+    /// The scroll window over `rows` of `flat_items` in a region `height` lines tall, and each
+    /// row's line count. A cursor outside `rows` is clamped into them.
+    pub(super) fn region_scroll(
+        &self,
+        rows: std::ops::Range<usize>,
+        height: usize,
+    ) -> (crate::tui::components::scroll::ScrollLayout, Vec<usize>) {
+        let cursor = self
+            .cursor
+            .saturating_sub(rows.start)
+            .min(rows.len().saturating_sub(1));
+        let heights = self.row_heights(rows);
+        let scroll =
+            crate::tui::components::scroll::calculate_weighted_scroll(&heights, cursor, height);
+        (scroll, heights)
+    }
+
+    /// Line count of each of `rows`: a session row plus its display-only subagent lines.
+    fn row_heights(&self, rows: std::ops::Range<usize>) -> Vec<usize> {
+        self.flat_items[rows]
             .iter()
             .map(|item| match item {
                 Item::Session { id, .. } => {
@@ -2238,6 +2200,15 @@ impl HomeView {
                     .fg(if *failed { theme.error } else { theme.group })
                     .bold(),
             ),
+            Item::PluginPage { page, .. } => (
+                ICON_PLUGIN_PAGE,
+                Cow::Borrowed(page.title.as_str()),
+                Style::default().fg(if page.state == TerminalPageState::NeedsApproval {
+                    theme.dimmed
+                } else {
+                    theme.text
+                }),
+            ),
             Item::Session { id, .. } => {
                 if let Some(inst) = self.get_instance(id) {
                     // Each view mode contributes only the live-state glyph and color for
@@ -2382,6 +2353,10 @@ impl HomeView {
         } else {
             style
         };
+        if matches!(item, Item::PluginPage { page, .. } if page.state != TerminalPageState::NeedsApproval)
+        {
+            icon_style = icon_style.fg(theme.accent);
+        }
         if is_match {
             icon_style = icon_style.add_modifier(ratatui::style::Modifier::BOLD);
             text_style = text_style.add_modifier(ratatui::style::Modifier::BOLD);
@@ -2423,6 +2398,25 @@ impl HomeView {
         let prefix_width: usize = line_spans.iter().map(|s| rendered_width(&s.content)).sum();
         let room = (list_width as usize).saturating_sub(prefix_width);
         let text_width = rendered_width(&text);
+
+        if let Item::PluginPage { page, count } = item {
+            // The name gives way, so the count or state always shows.
+            let (note, note_style) = super::plugin_pages::row_note(page.state, *count, theme);
+            let note_room = rendered_width(&note) + LAST_ACTIVITY_RIGHT_MARGIN;
+            let title = truncate_to_width(&text, room.saturating_sub(note_room + 1));
+            let gap = room.saturating_sub(rendered_width(&title) + note_room);
+            line_spans.push(Span::styled(title, text_style));
+            line_spans.push(Span::raw(" ".repeat(gap)));
+            line_spans.push(Span::styled(
+                note,
+                if is_selected {
+                    selected_row_style(note_style, theme)
+                } else {
+                    note_style
+                },
+            ));
+            return Line::from(line_spans);
+        }
 
         let Some((id, inst)) = inst else {
             line_spans.push(Span::styled(truncate_to_width(&text, room), text_style));
@@ -4919,7 +4913,8 @@ impl HomeView {
             // keep the plain "Attach" label. The Suggested row takes both keys into its pane,
             // so it advertises only Enter and the hints never repeat a label. Mirrors
             // `HelpOverlay`'s wording.
-            let on_suggested = self.on_suggested_row();
+            // Neither row is a session: view, tool and group keys do not apply.
+            let no_session_keys = self.on_suggested_row() || self.plugin_page_at_cursor().is_some();
             let (enter_action_text, tab_action_text) = match self.flat_items.get(self.cursor) {
                 Some(Item::Group {
                     collapsed: true, ..
@@ -4943,6 +4938,13 @@ impl HomeView {
                     }
                 }
                 Some(Item::Suggested { .. }) => (Some("Browse"), None),
+                Some(Item::PluginPage { page, .. }) => {
+                    let approve = page.state == TerminalPageState::NeedsApproval;
+                    (
+                        Some(if approve { "Review" } else { "Open in browser" }),
+                        None,
+                    )
+                }
                 None => (None, None),
             };
             // After another window took live control: its status, then the key that takes
@@ -4984,8 +4986,7 @@ impl HomeView {
                 }
             }
 
-            // The Suggested row is not a session: view, tool and group keys do not apply.
-            if !on_suggested {
+            if !no_session_keys {
                 let (click, key) = bound(ActionId::ToggleView);
                 groups.push((2, click, mk(&key, "View")));
                 if matches!(self.view_mode, ViewMode::Tool(_)) {
@@ -5034,7 +5035,7 @@ impl HomeView {
                 let (click, key) = bound(ActionId::SendMessage);
                 groups.push((1, click, mk(&key, "Msg")));
             }
-            if !self.flat_items.is_empty() && !on_suggested {
+            if !self.flat_items.is_empty() && !no_session_keys {
                 let (click, key) = bound(ActionId::Delete);
                 groups.push((3, click, mk(&key, "Del")));
             }
@@ -5064,7 +5065,7 @@ impl HomeView {
 
             let (click, key) = bound(ActionId::SearchStart);
             groups.push((4, click, mk_key(&key)));
-            if !on_suggested {
+            if !no_session_keys {
                 let (click, key) = bound(ActionId::Diff);
                 groups.push((4, click, mk(&key, "Diff")));
             }

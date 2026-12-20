@@ -10,7 +10,7 @@ export type ProfileDefaults = Omit<Extract<Action, { type: "APPLY_PROFILE_DEFAUL
 /**
  * Reads a profile's settings payload into wizard defaults. `preferredTool` wins
  * over the profile's own default; `currentTool` only picks the ACP entry when
- * neither names a tool, since the reducer keeps the current tool for an empty one.
+ * neither names a tool, and the reducer seeds it only if the form keeps that tool.
  */
 export function profileDefaults(settings: Settings, preferredTool: string, currentTool: string): ProfileDefaults {
   const session = settings.session;
@@ -23,7 +23,8 @@ export function profileDefaults(settings: Settings, preferredTool: string, curre
     ? (settings.acp?.structured_view_agents as unknown[]).filter((v): v is string => typeof v === "string")
     : [];
   // `acp_defaults` lives in the [acp] section, not [session] (moved by v019).
-  const acp = (settings.acp?.acp_defaults as Obj)?.[tool || currentTool] as Obj;
+  const modelTool = tool || currentTool;
+  const acp = (settings.acp?.acp_defaults as Obj)?.[modelTool] as Obj;
   return {
     yoloMode: (session?.yolo_mode_default as boolean) ?? false,
     sandboxEnabled: (sandbox?.enabled_by_default as boolean) ?? false,
@@ -36,6 +37,7 @@ export function profileDefaults(settings: Settings, preferredTool: string, curre
       : [],
     agentModel: typeof acp?.model === "string" ? acp.model : "",
     agentEffort: typeof acp?.effort === "string" ? acp.effort : "",
+    modelTool,
     structuredViewOffered: structuredView !== "off",
     profileStructuredDefault: structuredView === "auto" || structuredView === "structured",
     structuredViewAgents,

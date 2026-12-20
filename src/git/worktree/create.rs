@@ -13,6 +13,13 @@ use super::{path_str, GitWorktree, FETCH_REMOTE};
 use crate::git::error::{GitError, Result};
 use crate::git::open_repo_at;
 
+#[derive(Clone, Copy)]
+enum BranchMode {
+    Reuse,
+    Create,
+    Defer,
+}
+
 /// Redacts the userinfo of `scheme://user:token@host` URLs, which git echoes
 /// in fetch errors, before stderr is logged or shown.
 fn sanitize_remote_credentials(s: &str) -> String {
@@ -295,14 +302,51 @@ impl GitWorktree {
         created: &mut super::WorktreeCreation,
         requested: Option<Instant>,
     ) -> Result<Vec<String>> {
+        let mode = if create_branch {
+            BranchMode::Create
+        } else {
+            BranchMode::Reuse
+        };
+        self.prepare_worktree(branch, path, mode, base_branch, created, requested)
+            .map(|(warnings, _)| warnings)
+    }
+
+    /// Set up a checkout without publishing a new branch until attachment is ready.
+    pub(crate) fn prepare_attachment_worktree(
+        &self,
+        branch: &str,
+        path: &Path,
+        create_branch: bool,
+        base_branch: Option<&str>,
+        created: &mut super::WorktreeCreation,
+    ) -> Result<(Vec<String>, Option<git2::Oid>)> {
+        let mode = if create_branch {
+            BranchMode::Defer
+        } else {
+            BranchMode::Reuse
+        };
+        self.prepare_worktree(branch, path, mode, base_branch, created, None)
+    }
+
+    fn prepare_worktree(
+        &self,
+        branch: &str,
+        path: &Path,
+        mode: BranchMode,
+        base_branch: Option<&str>,
+        created: &mut super::WorktreeCreation,
+        requested: Option<Instant>,
+    ) -> Result<(Vec<String>, Option<git2::Oid>)> {
         *created = super::WorktreeCreation::default();
-        let total_start = Instant::now();
+        let total_start = requested.unwrap_or_else(Instant::now);
         let mut warnings: Vec<String> = Vec::new();
         tracing::info!(target: "git.worktree",
             "worktree create: start branch={} path={}", branch, path.display());
 
-        if path.exists() {
-            return Err(GitError::WorktreeAlreadyExists(path.to_path_buf()));
+        match path.symlink_metadata() {
+            Ok(_) => return Err(GitError::WorktreeAlreadyExists(path.to_path_buf())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
         }
 
         // A stale entry at exactly this path may be one aoe locked, and prune
@@ -312,14 +356,22 @@ impl GitWorktree {
         self.prune_worktrees()?;
         tracing::info!(target: "git.worktree", "worktree create: prune done in {:?}", t.elapsed());
 
+        let create_branch = !matches!(mode, BranchMode::Reuse);
+        let mut deferred_tip = None;
         let t = Instant::now();
         let requested = requested.unwrap_or(t);
         if create_branch {
             let base = self.fetch_base(&mut warnings, base_branch, requested);
             tracing::info!(target: "git.worktree", "worktree create: fetch step done in {:?}", t.elapsed());
             let t = Instant::now();
-            self.create_branch_from_base(branch, base)?;
-            created.branch_created = true;
+            let repo = open_repo_at(&self.repo_path)?;
+            let tip = Self::resolve_branch_base(&repo, base)?;
+            if matches!(mode, BranchMode::Create) {
+                repo.branch(branch, &repo.find_commit(tip)?, false)?;
+                created.branch_created = Some(tip);
+            } else {
+                deferred_tip = Some(tip);
+            }
             tracing::info!(target: "git.worktree", "worktree create: branch resolve done in {:?}", t.elapsed());
         } else {
             self.fetch_with_warning(&mut warnings, FETCH_REMOTE, branch, requested);
@@ -329,8 +381,21 @@ impl GitWorktree {
             tracing::info!(target: "git.worktree", "worktree create: branch resolve done in {:?}", t.elapsed());
         }
 
-        self.add_worktree(branch, path, &mut warnings)?;
+        // `^{commit}` cannot be a branch name; Git creates a detached checkout.
+        let detached_revision = deferred_tip.map(|tip| format!("{tip}^{{commit}}"));
+        let target = detached_revision.as_deref().unwrap_or(branch);
+        let confirmed = match self.add_worktree(target, path, &mut warnings) {
+            Ok(confirmed) => confirmed,
+            Err(error) => {
+                created.checkout_uncertain = !matches!(
+                    path.symlink_metadata(),
+                    Err(probe) if probe.kind() == std::io::ErrorKind::NotFound
+                );
+                return Err(error);
+            }
+        };
         created.checkout_created = true;
+        created.checkout_uncertain = !confirmed;
 
         // Relative, so the checkout resolves when mounted elsewhere.
         let t = Instant::now();
@@ -364,7 +429,7 @@ impl GitWorktree {
             path.display(),
             warnings.len()
         );
-        Ok(warnings)
+        Ok((warnings, deferred_tip))
     }
 
     /// Fetches the base for a new branch. An explicit base uses the freshest
@@ -399,12 +464,10 @@ impl GitWorktree {
     /// `<base>`. An explicit base that resolves to none of them is
     /// `BranchNotFound` so a typo cannot anchor a session to a bystander
     /// commit; an autodetected one falls back to HEAD, then any local branch.
-    fn create_branch_from_base(
-        &self,
-        branch: &str,
+    fn resolve_branch_base(
+        repo: &git2::Repository,
         (base, base_remote, explicit): (String, Option<String>, bool),
-    ) -> Result<()> {
-        let repo = open_repo_at(&self.repo_path)?;
+    ) -> Result<git2::Oid> {
         let branch_tip = |name: &str, kind| {
             repo.find_branch(name, kind)
                 .ok()
@@ -422,7 +485,7 @@ impl GitWorktree {
         })
         .or_else(|| branch_tip(&base, git2::BranchType::Local));
 
-        let commit_oid = match direct_match {
+        Ok(match direct_match {
             Some(oid) => oid,
             None if explicit => return Err(GitError::BranchNotFound(base)),
             None => repo
@@ -438,9 +501,7 @@ impl GitWorktree {
                 .ok_or_else(|| {
                     GitError::WorktreeCommandFailed("No commits found to branch from".to_string())
                 })?,
-        };
-        repo.branch(branch, &repo.find_commit(commit_oid)?, false)?;
-        Ok(())
+        })
     }
 
     /// An existing branch must be local or on some remote.
@@ -471,7 +532,7 @@ impl GitWorktree {
     /// `git worktree add`. Repo hooks never run: a sandbox could have written
     /// them. A failure after the checkout exists leaves a usable worktree, so
     /// it becomes a warning.
-    fn add_worktree(&self, branch: &str, path: &Path, warnings: &mut Vec<String>) -> Result<()> {
+    fn add_worktree(&self, branch: &str, path: &Path, warnings: &mut Vec<String>) -> Result<bool> {
         let t = Instant::now();
         let output = {
             let repo = repo_lock(&self.repo_path);
@@ -520,7 +581,7 @@ impl GitWorktree {
                 if stats.capped { ", walk capped" } else { "" }
             );
         }
-        Ok(())
+        Ok(output.status.success())
     }
 
     fn initialize_submodules(&self, worktree_path: &Path) -> Result<String> {
@@ -568,6 +629,7 @@ impl GitWorktree {
         } else {
             stderr
         };
+        let message = sanitize_remote_credentials(&message);
         let lower = message.to_ascii_lowercase();
         if lower.contains("transport 'file' not allowed")
             || lower.contains("transport \"file\" not allowed")

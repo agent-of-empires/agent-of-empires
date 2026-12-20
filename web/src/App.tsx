@@ -346,6 +346,7 @@ import type { NewSessionLike } from "./components/acp/ContainerGoneCard";
 import type { ProjectInfo, RepoGroup, SessionResponse, Workspace } from "./lib/types";
 import { Dashboard } from "./components/Dashboard";
 import { ClockStrip } from "./components/ClockStrip";
+import { clearErrors } from "./lib/errorLog";
 import { LoginPage } from "./components/LoginPage";
 import { TokenEntryPage } from "./components/TokenEntryPage";
 import { LOGIN_REQUIRED_EVENT, TOKEN_EXPIRED_EVENT, resetTokenExpired } from "./lib/fetchInterceptor";
@@ -437,6 +438,7 @@ export default function App() {
   }, [refreshAppSettings]);
 
   const handleTokenSuccess = () => {
+    clearErrors();
     setTokenExpired(false);
     // Re-check login status now that token auth works
     loginStatus().then(({ required, authenticated }) => {
@@ -449,6 +451,8 @@ export default function App() {
   };
 
   const handleLoginSuccess = () => {
+    // A request still under way at sign-out, or an expired login, can have left errors of whoever was here before.
+    clearErrors();
     setLoginAuthenticated(true);
     // First point at which settings are readable on a login-walled server.
     void refreshAppSettings();
@@ -459,6 +463,7 @@ export default function App() {
   const handleLogout = async () => {
     await logout();
     clearAcpCache();
+    clearErrors();
     setLoginAuthenticated(false);
   };
 
@@ -617,6 +622,7 @@ function AppContent({
     sidebarView,
     polledSidebarView,
     groupOrder,
+    hiddenGroups,
     moveGroup,
     changeOrdering,
     orderingSaving,
@@ -2733,6 +2739,8 @@ function AppContent({
                           }
                           canRestartAgent={canRestartAgent}
                           newSessionLike={newSessionLike(session)}
+                          initialPromptError={session.initial_prompt_error}
+                          initialPromptErrorCode={session.initial_prompt_error_code}
                         />
                       )}
                     />
@@ -3222,6 +3230,7 @@ function AppContent({
       onRetryServerSettings={serverAbout ? undefined : () => void recoverServerAbout()}
       onRetryConnection={retryConnection}
       askUsageCounts={!caps.readOnly && !caps.cityhall && !isAutomatedSession()}
+      covered={drawerPushed}
     />
   );
   const pluginPageTitle = pluginPageMatch ? (openPluginPage?.title ?? pluginPageMatch.params.pageId ?? "") : null;
@@ -3354,6 +3363,7 @@ function AppContent({
                     onSortChange={sidebar.selectSort}
                     groups={sidebar.groups}
                     nestedGroups={sidebar.nestedGroups}
+                    hiddenGroups={hiddenGroups}
                     trashedWorkspaces={trashedWorkspaces}
                     trashedCount={trashedCount}
                     trashLoaded={trashLoaded}
@@ -3441,11 +3451,11 @@ function AppContent({
                     </div>
                   )}
                   {phoneDrawer && (
-                    // In the card's flow under the floating header, whose menus open over it. While it shows, the
-                    // views below it start right under it instead of clearing the header themselves.
+                    // In the card's flow under the floating header, whose menus open over it and which it follows when
+                    // iOS pans. While it shows, the views below it start right under it instead of clearing the header.
                     <div
                       data-phone-banner
-                      className={`md:hidden shrink-0 mx-3 mb-2 ${phoneHome ? "" : "mt-[var(--phone-header-h)]"} ${PHONE_BANNER_CARD}`}
+                      className={`md:hidden relative top-[var(--vv-offset-top,0px)] z-20 shrink-0 mx-3 mb-2 ${phoneHome ? "" : "mt-[var(--phone-header-h)]"} ${PHONE_BANNER_CARD}`}
                     >
                       {bannerStack}
                     </div>

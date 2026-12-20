@@ -14,7 +14,7 @@ use crate::acp::state::{
 use crate::events;
 
 /// A background agent silent this long without completing no longer holds a turn open.
-const BACKGROUND_AGENT_STALE_AFTER_MS: i64 = 6 * 60 * 1000;
+pub(super) const BACKGROUND_AGENT_STALE_AFTER_MS: i64 = 6 * 60 * 1000;
 
 const IN_FLIGHT_BACKGROUND_AGENT_SQL: &str = "SELECT COUNT(*) FROM (
      SELECT aid, MAX(created_at) AS last_at FROM (

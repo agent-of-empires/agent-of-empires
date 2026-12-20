@@ -61,6 +61,7 @@ export const ACP_EVENT_TAGS: Record<AcpEventTag, true> = {
   SessionContextReset: true,
   WakeupScheduled: true,
   MonitorArmed: true,
+  MonitorTaskStarted: true,
   SessionCleared: true,
   ConversationCompactionStarted: true,
   ConversationCompacted: true,

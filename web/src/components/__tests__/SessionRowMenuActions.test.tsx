@@ -4,6 +4,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 
+import type { SessionResponse } from "../../lib/types";
 import { firstRequest, makeSession, makeWorkspace, openRowMenu, stubFetch } from "./fixtures";
 
 const PAST = "2026-01-01T00:00:00Z";
@@ -47,6 +48,23 @@ describe("Session menu managed-session actions", () => {
       cleanup();
       fetchSpy.mockClear();
     }
+  });
+
+  it.each<[string, Partial<SessionResponse>, string, { url: string; body: unknown }]>([
+    ["hides a shown row", {}, "Hide", { url: "/api/sessions/s1/hidden", body: { hidden: true } }],
+    [
+      "unhides the Group that hides the row",
+      { hidden: true, hidden_group: "old", group_path: "old/x" },
+      "Unhide group",
+      { url: "/api/groups/hide", body: { group: { profile: "default", path: "old" }, hidden: false } },
+    ],
+  ])("%s", async (_, over, label, request) => {
+    openRowMenu(makeWorkspace("w", [makeSession(over)]));
+    const hide = screen.getByTestId("sidebar-context-menu-hide");
+    expect(hide.textContent).toContain(label);
+    fireEvent.click(hide);
+    await waitFor(() => expect(fetchSpy).toHaveBeenCalled());
+    expect(firstRequest(fetchSpy)).toEqual({ ...request, method: "PATCH" });
   });
 
   it("reclaims ownership of a managed row", async () => {

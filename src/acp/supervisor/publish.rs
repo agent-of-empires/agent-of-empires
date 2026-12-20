@@ -24,8 +24,8 @@ pub struct UserPrompt<'a> {
     pub origin: crate::daemon::PromptOrigin,
     pub origin_plugin: Option<String>,
     pub origin_session: Option<String>,
-    /// The profile a caller already cut the turn with; `None` looks it up.
-    pub classified_as: Option<&'static crate::acp::agent_profiles::AgentProfile>,
+    /// The execution a caller already cut the turn with; `None` looks it up.
+    pub classified_as: Option<crate::acp::agent_profiles::Execution>,
 }
 
 impl<S: BroadcastSink> Supervisor<S> {
@@ -153,6 +153,22 @@ impl<S: BroadcastSink> Supervisor<S> {
         self.publish_next(session_id, &Event::AgentSwitched { from, to, reason })
     }
 
+    /// Record a prompt the daemon withheld, so the transcript offers it again.
+    /// True only once the rejection is stored.
+    pub fn publish_prompt_rejected(&self, session_id: &str, reason: &str, text: String) -> bool {
+        publish_next_persisted(
+            self.sink.as_ref(),
+            &self.next_seqs,
+            session_id,
+            &Event::PromptRejected {
+                reason: reason.to_string(),
+                text,
+                attachments: Vec::new(),
+            },
+        )
+        .1
+    }
+
     pub fn publish_conversation_summary(
         &self,
         session_id: &str,
@@ -230,12 +246,12 @@ impl<S: BroadcastSink> Supervisor<S> {
         } = prompt;
         // Before any await or store, so an idle stop cannot claim the worker in between.
         let _admission = super::lock_recover(&self.lifecycle).note_admission(session_id);
-        let profile = match classified_as {
-            Some(profile) => profile,
-            None => self.profile_for_session(session_id, &text).await,
+        let execution = match classified_as {
+            Some(execution) => execution,
+            None => self.execution_for_session(session_id, &text).await,
         };
-        let is_clear = profile.is_clear_command(&text);
-        let disposition = if profile.drives_reset(&text) {
+        let is_clear = execution.is_clear_command(&text);
+        let disposition = if execution.drives_reset(&text) {
             PromptDisposition::ResetContext
         } else {
             PromptDisposition::Forward
@@ -314,26 +330,39 @@ impl<S: BroadcastSink> Supervisor<S> {
         journaled
     }
 
-    /// The session's agent profile, read from its worker or registry record. A session with
-    /// neither predates the key and runs `claude`.
-    pub(crate) async fn profile_for_session(
+    /// The execution of the session's agent, read from its worker or registry record. A session
+    /// with neither predates the key and runs `claude`.
+    pub(crate) async fn execution_for_session(
         &self,
         session_id: &str,
         text: &str,
-    ) -> &'static crate::acp::agent_profiles::AgentProfile {
-        use crate::acp::agent_profiles::resolve;
+    ) -> crate::acp::agent_profiles::Execution {
+        use crate::acp::agent_profiles::{could_be_declared_alias, resolve};
+        if let Some(pinned) = self.pinned(session_id).await {
+            if !could_be_declared_alias(text) {
+                return pinned.execution;
+            }
+            return match self.worker_agent(session_id).await {
+                Some((_, profile, cwd)) => {
+                    pinned
+                        .live(&profile.unwrap_or_default(), &cwd)
+                        .await
+                        .execution
+                }
+                None => pinned.execution,
+            };
+        }
         let Some((agent_key, source_profile, cwd)) = self.worker_agent(session_id).await else {
-            return resolve("claude");
+            return resolve("claude").execution.clone();
         };
-        // Only a `/clear` or `/new` can match a declared alias, so other prompts skip the
-        // configuration read.
+        // Only a slash command can match an alias, so other prompts skip the configuration read.
         if !crate::acp::agent_profiles::could_be_declared_alias(text) {
-            return resolve(&agent_key);
+            return resolve(&agent_key).execution.clone();
         }
         super::SessionAgent::Worker(agent_key)
             .classify(&source_profile.unwrap_or_default(), &cwd)
             .await
-            .profile
+            .execution
     }
 
     /// The registry key, source profile and cwd of the session's live runner, else of its
@@ -360,6 +389,56 @@ impl<S: BroadcastSink> Supervisor<S> {
             .map(|record| (record.agent_key, record.source_profile, record.cwd))
     }
 
+    /// The agent and execution the session's runner was pinned with: the installed worker's,
+    /// else that of a live runner not reattached yet, read from its record.
+    pub(crate) async fn pinned(&self, session_id: &str) -> Option<super::Classified> {
+        if let Some(handle) = self.workers.lock().await.get(session_id) {
+            return handle.pinned.clone();
+        }
+        let session_id = session_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            live_record_agent(&session_id).map(|record| super::launch::record_pin(&record))
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    /// [`Self::pinned`] for each of `session_ids` that has one.
+    pub(crate) async fn pinned_executions(
+        &self,
+        session_ids: Vec<String>,
+    ) -> std::collections::HashMap<String, super::Classified> {
+        let mut pins = std::collections::HashMap::new();
+        let mut unresolved = Vec::new();
+        {
+            let workers = self.workers.lock().await;
+            for id in session_ids {
+                match workers.get(&id) {
+                    Some(handle) => {
+                        if let Some(pin) = &handle.pinned {
+                            pins.insert(id, pin.clone());
+                        }
+                    }
+                    None => unresolved.push(id),
+                }
+            }
+        }
+        let recorded = tokio::task::spawn_blocking(move || {
+            unresolved
+                .into_iter()
+                .filter_map(|id| {
+                    let record = live_record_agent(&id)?;
+                    Some((id, super::launch::record_pin(&record)))
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default();
+        pins.extend(recorded);
+        pins
+    }
+
     /// The session's worker agent key; see [`Self::worker_agent`].
     pub(crate) async fn worker_agent_key(&self, session_id: &str) -> Option<String> {
         #[cfg(test)]
@@ -379,6 +458,7 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 
     /// Bind identity validation to the client that will receive the classified turn.
+    /// Also returns the execution the receiving worker was pinned with, read with its client.
     pub(crate) async fn classified_receiver(
         &self,
         session_id: &str,
@@ -386,16 +466,21 @@ impl<S: BroadcastSink> Supervisor<S> {
         std::sync::Arc<crate::acp::acp_client::AcpClient>,
         String,
         u64,
+        Option<crate::acp::agent_profiles::Execution>,
     )> {
-        let (client, epoch) = {
+        let (client, epoch, pinned) = {
             let workers = self.workers.lock().await;
             let handle = workers.get(session_id)?;
-            (std::sync::Arc::clone(&handle.client), handle.launch_epoch)
+            (
+                std::sync::Arc::clone(&handle.client),
+                handle.launch_epoch,
+                handle.pinned.as_ref().map(|pin| pin.execution.clone()),
+            )
         };
         let agent = self.worker_agent_key(session_id).await?;
         self.classified_receiver_is_ready(session_id, epoch)
             .await
-            .then_some((client, agent, epoch))
+            .then_some((client, agent, epoch, pinned))
     }
 
     pub(crate) async fn classified_receiver_is_ready(&self, session_id: &str, epoch: u64) -> bool {
@@ -435,13 +520,6 @@ impl<S: BroadcastSink> Supervisor<S> {
         .unwrap_or_default();
         keys.extend(recorded);
         keys
-    }
-
-    /// The session's agent registry key, else `claude` for records that predate the key.
-    pub(super) async fn agent_key_for_session(&self, session_id: &str) -> String {
-        self.worker_agent_key(session_id)
-            .await
-            .unwrap_or_else(|| "claude".to_string())
     }
 
     pub(super) fn cancel_orphaned_requests(&self, session_id: &str) {
@@ -781,6 +859,49 @@ mod tests {
             matches!(&frames[0].2, Event::Stopped { reason, .. } if reason == "inferred_prompt_complete")
         );
         assert!(!sup.publish_stopped_if_seq("s-1", "inferred_prompt_complete", 7));
+    }
+
+    /// A plugin change after spawn does not reach a live worker's prompts.
+    #[tokio::test]
+    async fn a_live_worker_keeps_the_execution_it_was_pinned_with() {
+        let sup = Supervisor::new(VecSink::new());
+        sup.test_insert_worker("s-pinned").await;
+        let mut execution = crate::acp::agent_profiles::resolve("claude")
+            .execution
+            .clone();
+        execution.clear_aliases = vec!["/reset".into()];
+        sup.workers.lock().await.get_mut("s-pinned").unwrap().pinned =
+            Some(super::super::Classified {
+                agent: "claude".into(),
+                execution,
+            });
+        // No plugin declares `/reset` any more; the worker still resets on it.
+        let executed = sup.execution_for_session("s-pinned", "/reset").await;
+        assert!(executed.drives_reset("/reset") && !executed.is_clear_command("/clear"));
+    }
+
+    /// A runner alive but not reattached yet executes its record's pin, not what the current
+    /// registry resolves for its agent.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_runner_before_reattach_executes_its_recorded_pin() {
+        let _home = isolate_home();
+        let sup = Supervisor::new(VecSink::new());
+        let _live = save_agent_record("s-recorded", "claude", true);
+        let mut execution = crate::acp::agent_profiles::resolve("claude")
+            .execution
+            .clone();
+        execution.clear_aliases = vec!["/reset".into()];
+        let mut record = worker_registry::load("s-recorded").unwrap().unwrap();
+        record.execution = Some(execution.clone());
+        worker_registry::save(&record).unwrap();
+        let executed = sup.execution_for_session("s-recorded", "/reset").await;
+        assert!(executed.drives_reset("/reset") && !executed.is_clear_command("/clear"));
+        assert_eq!(
+            sup.pinned_executions(vec!["s-recorded".into()]).await["s-recorded"].execution,
+            execution
+        );
+        worker_registry::delete("s-recorded").ok();
     }
 
     #[tokio::test]

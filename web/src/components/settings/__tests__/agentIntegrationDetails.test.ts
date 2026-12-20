@@ -14,6 +14,8 @@ describe("agentIntegrationDetails", () => {
         mcp_title_separator: ": ",
         memory_path_regex: "memory/[a-z]+$",
         free_text_options: { selected: ">", labels: ["No, and tell me", 'Say "stop"'] },
+        clear_aliases: ["/reset"],
+        yolo_mode_id: "bypass",
       },
     });
     expect(after).toEqual([
@@ -23,6 +25,7 @@ describe("agentIntegrationDetails", () => {
       'profile mcp title separator: ": "',
       "profile memory path regex (runs in the browser): memory/[a-z]+$",
       'profile free-text options (highlighted by ">"): "No, and tell me", "Say \\"stop\\""',
+      "profile execution (applies only to a featured or core plugin): clear aliases /reset; YOLO mode id bypass",
       "native replies: no",
     ]);
     expect(before).toEqual(["native replies: no"]);
@@ -190,7 +193,7 @@ describe("agentIntegrationDetails", () => {
             min_version: "2.0.0",
             capability_min_versions: { steering: "2.1.0" },
           },
-          profile: { modes: [{ id: "auto", approval_class: "unattended" }] },
+          profile: { modes: [{ id: "auto", approval_class: "unattended" }], initial_mode: "auto" },
           failure_policy: "refuse",
         },
       }),
@@ -205,6 +208,7 @@ describe("agentIntegrationDetails", () => {
       "ACP env defaults: REGION=eu",
       "ACP compat: name @acme/agent-acp; min version 2.0.0; steering from 2.1.0",
       "ACP modes: auto (unattended)",
+      "ACP initial mode: auto",
       "ACP failure policy: refuse the session",
     ]);
   });

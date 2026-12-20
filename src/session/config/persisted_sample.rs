@@ -101,6 +101,7 @@ pub(crate) fn app_state() -> Value {
         "sidebar_view_changed_by": "tui",
         "last_browse_dir": "/tmp",
         "archived_section_collapsed": true,
+        "hidden_section_collapsed": true,
         "project_group_collapsed": ["p"],
         "tips_seen": ["t"],
         "new_session_more_options": true,

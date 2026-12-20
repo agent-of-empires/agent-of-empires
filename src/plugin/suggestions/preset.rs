@@ -27,11 +27,12 @@ pub(crate) struct Preset {
 
 /// The new-Session defaults of `config`, with the plugin's own prompt.
 pub(crate) fn default_preset(config: &Config) -> Preset {
-    let agent = config
-        .session
-        .default_tool
-        .clone()
-        .unwrap_or_else(|| "claude".to_string());
+    let available = crate::tmux::AvailableTools::detect_with_custom_agents(&config.session);
+    let agent = crate::agents::resolve_default_tool(
+        config.session.default_tool.clone(),
+        available.available_list(),
+    )
+    .unwrap_or_default();
     // Same rule as the web wizard, including the Agent's own default view; the spawn
     // fills model and effort from `acp_defaults`.
     // A suggestion starts from the dashboard, where `auto` means Structured view.

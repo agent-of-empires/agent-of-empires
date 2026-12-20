@@ -260,6 +260,10 @@ fn run_inner<R: Read>(
             .ok_or_else(|| {
                 anyhow!("payload has no top-level string conversation_id or session_id")
             })?,
+        crate::agents::HookIdentityField::RootConversationId => value
+            .get("rootConversationId")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow!("payload has no top-level string rootConversationId"))?,
         crate::agents::HookIdentityField::HermesForegroundSessionId => {
             hermes_foreground_session_id(&value)
                 .ok_or_else(|| anyhow!("payload is not from the Hermes foreground agent"))?
@@ -583,6 +587,24 @@ mod tests {
             read_sidecar(&base, "conversation_fallback").as_deref(),
             Some(OTHER)
         );
+    }
+
+    /// A subagent's hook carries its own `conversationId`; only the root may reach the sidecar.
+    #[test]
+    #[serial_test::serial(hook_base)]
+    fn root_conversation_identity_reads_only_the_root() {
+        let (_g, base, _tmp) = BaseGuard::ready();
+        let field = crate::agents::HookIdentityField::RootConversationId;
+        let subagent = format!(r#"{{"conversationId":"child-1","rootConversationId":"{OTHER}"}}"#);
+        run_inner(subagent.as_bytes(), "root_from_subagent", field, None).unwrap();
+        assert_eq!(
+            read_sidecar(&base, "root_from_subagent").as_deref(),
+            Some(OTHER)
+        );
+
+        let older = r#"{"conversationId":"child-1"}"#;
+        assert!(run_inner(older.as_bytes(), "root_missing", field, None).is_err());
+        assert!(read_sidecar(&base, "root_missing").is_none());
     }
 
     /// Hermes runs delegated subagents and side tasks in the pane's own process, firing the same

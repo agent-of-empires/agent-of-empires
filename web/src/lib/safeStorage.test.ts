@@ -26,3 +26,21 @@ it("swallows every storage error and returns a fallback", () => {
     expect(() => safeRemoveItem(KEY), error.name).not.toThrow();
   }
 });
+
+it("contains a throwing localStorage getter", () => {
+  const error = new DOMException("denied", "SecurityError");
+  const original = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    get() {
+      throw error;
+    },
+  });
+  try {
+    expect(safeGetItem(KEY)).toBeNull();
+    expect(safeSetItem(KEY, "v")).toBe(false);
+    expect(safeRemoveItem(KEY)).toBe(true);
+  } finally {
+    if (original) Object.defineProperty(globalThis, "localStorage", original);
+  }
+});

@@ -7,6 +7,7 @@ use super::{OwnerLoadDiagnostic, ProfileMutation, RuntimeInfo, RuntimeSnapshot};
 pub(crate) enum NamespaceMutation {
     CreateGroup(super::CreateGroupBody),
     CollapseGroup(super::CollapseGroupBody),
+    HideGroup(super::HideGroupBody),
     MoveGroup(super::MoveGroupBody),
     DeleteGroup(super::DeleteGroupBody),
     Reorder(super::ReorderBody),

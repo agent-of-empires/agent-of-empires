@@ -36,9 +36,12 @@
 #   source = "gh:agent-of-empires/example"
 #   versions = { "1.0" = "sha256:<hex>", "1.1" = "sha256:<hex>" }
 #   suggestions = true  # optional; see below
+#   provides_agents = ["example"]  # optional; see below
 #
 # `suggestions = true` flags the plugin in discover results. Set it by hand when
 # the pinned release's manifest declares `[suggestions]`.
+# `provides_agents` lists the agent ids the plugin provides; an id may appear
+# under one plugin only.
 
 [plugins."agent-of-empires.github"]
 source = "gh:agent-of-empires/plugin-github"
@@ -123,7 +126,7 @@ versions = {"0.5.0" = "sha256:a2d718a00808b815ae6f3dcd7b05f6a81fdb6fedf642cb8883
 # plugin-opencode v0.1.1 @ 84a4049
 [plugins."agent-of-empires.opencode"]
 source = "gh:agent-of-empires/plugin-opencode"
-versions = {"0.1.0" = "sha256:78526b6fae6810aaa8396b524af2209c23a5a390de6ac18412f045f24aaa274d", "0.1.1" = "sha256:1b3a12924f0835cc0f08d715206cabd51f726b90d1535f3047cddd59092821c2"}
+versions = {"0.1.0" = "sha256:78526b6fae6810aaa8396b524af2209c23a5a390de6ac18412f045f24aaa274d", "0.1.1" = "sha256:1b3a12924f0835cc0f08d715206cabd51f726b90d1535f3047cddd59092821c2", "0.2.0" = "sha256:f2eab420597425cda341e811d9850db96a19bdd7f4eba7093c5057d8bfebc942"}
 
 # Released and pinned at `v0.1.1`, so an install with no `@ref` resolves that
 # tag instead of a moving default branch.
@@ -166,4 +169,4 @@ versions = {"0.1.0" = "sha256:63b52264ea082b210ff4f31044586df289a89f11f814fd6669
 # plugin-desks v0.2.0 @ https://github.com/agent-of-empires/plugin-desks/tree/v0.2.0
 [plugins."agent-of-empires.desks"]
 source = "gh:agent-of-empires/plugin-desks"
-versions = {"0.2.0" = "sha256:e778db16a33d35421db986dff1c5d342144c6f8d6cec54ffee2f187b936630ef", "0.3.0" = "sha256:539e629dba4fa326bf9918175772425b0b75373b34ac23c8d9fe1c25e8b1771d", "0.3.1" = "sha256:c452dc8b690ec18ee10921347e6064398ab874c5f85d3cb4a1ca4d5377158b59", "0.3.2" = "sha256:4a09b787bf642cadf0ea7bd225f3a838e9444e0d9ed1ea676a0e033bb0116e09", "0.3.3" = "sha256:83a31b0079b2166fbc3a5e2329930e806462fa060672ce91a3cd71cf373d5c8e", "0.4.0" = "sha256:4bec7262a7ab3528ba966c446d43ec2061421f4bb33c61070aab9fecf791bea9", "0.5.0" = "sha256:5de717399fad29f64ee04b059364fab5e238dd183d40dc5dc936f24afb9c947c"}
+versions = {"0.2.0" = "sha256:e778db16a33d35421db986dff1c5d342144c6f8d6cec54ffee2f187b936630ef", "0.3.0" = "sha256:539e629dba4fa326bf9918175772425b0b75373b34ac23c8d9fe1c25e8b1771d", "0.3.1" = "sha256:c452dc8b690ec18ee10921347e6064398ab874c5f85d3cb4a1ca4d5377158b59", "0.3.2" = "sha256:4a09b787bf642cadf0ea7bd225f3a838e9444e0d9ed1ea676a0e033bb0116e09", "0.3.3" = "sha256:83a31b0079b2166fbc3a5e2329930e806462fa060672ce91a3cd71cf373d5c8e", "0.4.0" = "sha256:4bec7262a7ab3528ba966c446d43ec2061421f4bb33c61070aab9fecf791bea9", "0.5.0" = "sha256:5de717399fad29f64ee04b059364fab5e238dd183d40dc5dc936f24afb9c947c", "0.6.0" = "sha256:f67858d425c789ce7c8a330027b921ceaa4d6c375669fafa51154d85914acf19", "0.7.0" = "sha256:dc2c1c98b51ca7d73361ed829dc56ea16f246106429fae18eac2e26c3b55bf12", "0.7.1" = "sha256:042864503df46845831f2532b3bd64594ea2883dfe70017edcdf02a461efe4c7"}
