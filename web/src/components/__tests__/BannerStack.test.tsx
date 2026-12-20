@@ -63,6 +63,7 @@ vi.mock("../../lib/platform", async (importOriginal) => ({
 import { BannerStack as Stack } from "../BannerStack";
 import { ErrorAnnouncer, ErrorCount } from "../ErrorBar";
 import { SandboxImageProvider } from "../SandboxImageProvider";
+import { TerminalComposeSheet } from "../TerminalComposeSheet";
 import { setServerDown } from "../../lib/connectionState";
 import { addError, clearErrors } from "../../lib/errorLog";
 
@@ -207,6 +208,22 @@ describe("BannerStack", () => {
     await act(async () => void (sheet.className = ""));
     expect(lifted()).toBe(true);
     await act(async () => sheet.remove());
+    expect(lifted()).toBe(false);
+
+    // The terminal's Compose sheet dims only the pane under the header, so the line stays in its slot.
+    render(
+      <TerminalComposeSheet
+        readOnly={false}
+        draftKey="compose"
+        title="api"
+        bottomInset={0}
+        onSubmit={() => true}
+        notSentReason="Not sent."
+        canSend
+        onClose={() => {}}
+      />,
+    );
+    await act(async () => {});
     expect(lifted()).toBe(false);
   });
 
