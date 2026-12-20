@@ -72,11 +72,11 @@ pub fn install(declarations: Vec<(String, String, Vec<DeclaredRule>)>) {
     // A pane polled while its detector was absent kept its old capture key, so a detector
     // that returns unchanged must still force a capture.
     let changed = next.len() != registry.agents.len()
-        || next.iter().any(|(agent, (_, detector))| {
+        || next.iter().any(|(agent, declared)| {
             registry
                 .agents
                 .get(agent)
-                .is_none_or(|(_, old)| !std::ptr::eq(*old, *detector))
+                .is_none_or(|old| !std::ptr::eq(old.detector, declared.detector))
         });
     registry.agents = next;
     if changed {
@@ -209,6 +209,7 @@ mod tests {
         let rules = || {
             vec![(
                 "declared-gen".to_string(),
+                "plugin".to_string(),
                 vec![contains(Status::Running, "working")],
             )]
         };
