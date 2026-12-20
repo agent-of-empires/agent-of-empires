@@ -335,6 +335,9 @@ fn pinned_declared_rows(entry: &Declaration) -> Result<Vec<AgentConfigMount>, St
             }
         }
         declared_rows.push(AgentConfigMount {
+            rewrite_home_paths: mount
+                .rewrite_home_paths
+                .or_else(|| pinned.rewrite_home_paths.clone()),
             credential: pinned.credential,
             login: pinned.login,
             seed_files: pinned.seed_files,
@@ -1000,10 +1003,11 @@ fn shared_credential_path(sandbox_dir: &Path, name: &str) -> Option<PathBuf> {
 }
 
 /// A file's content, or `None` when it is absent, empty (the placeholder a
-/// runtime leaves under a file mount) or not a plain file. A plain file that
-/// cannot be read is an error, never `None`: the caller would take absence as
-/// leave to write over it. The store is container-writable, so a link planted
-/// there is not followed; the host file is the user's own.
+/// runtime leaves under a file mount), over [`STORE_FILE_READ_MAX`] (no
+/// credential is, so a login may replace it) or not a plain file. A plain file
+/// that cannot be read is an error, never `None`: the caller would take absence
+/// as leave to write over it. The store is container-writable, so a link
+/// planted there is not followed; the host file is the user's own.
 fn read_credential_file(dir: &Path, name: &str, follow: SymlinkPolicy) -> Result<Option<String>> {
     let path = dir.join(name);
     let metadata = match follow {
@@ -1011,10 +1015,9 @@ fn read_credential_file(dir: &Path, name: &str, follow: SymlinkPolicy) -> Result
         SymlinkPolicy::Never => std::fs::symlink_metadata(&path),
     };
     if metadata.is_ok_and(|metadata| metadata.len() > STORE_FILE_READ_MAX) {
-        anyhow::bail!(
-            "{} is larger than {STORE_FILE_READ_MAX} bytes",
-            path.display()
-        );
+        tracing::warn!(target: "session.profile",
+            "Ignoring {}: larger than {STORE_FILE_READ_MAX} bytes", path.display());
+        return Ok(None);
     }
     if let Some(content) = follow.read(&path)? {
         return Ok(Some(content).filter(|content| !content.trim().is_empty()));
