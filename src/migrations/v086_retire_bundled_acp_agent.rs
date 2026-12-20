@@ -1,59 +1,131 @@
-//! Migration v086: repoint a persisted `acp.default_agent = "aoe-agent"` to
-//! the Pi default after the bundled `aoe-agent` adapter was retired.
+//! Migration v086: repoint persisted `acp.default_agent` and
+//! `session.default_tool` values of `"aoe-agent"` to the Pi default after the
+//! bundled `aoe-agent` adapter was retired. Profile configs are included, since
+//! a profile value overrides the global one.
 
 use super::config_file;
+use super::setting_notices::register;
+use crate::session::acquire_storage_flock;
+use crate::session::config::{
+    profile_config::PROFILE_CONFIG_LOCK_FILENAME, SettingNotice, CONFIG_LOCK_FILENAME,
+};
 use anyhow::Result;
 use std::path::Path;
 use tracing::info;
 
+const RETIRED: &str = "aoe-agent";
+const REPLACEMENT: &str = "pi";
+const VERSION: &str = "1.31.0";
+
 pub fn run() -> Result<()> {
-    let app_dir = crate::session::get_app_dir()?;
-    run_in(&app_dir.join("config.toml"))
+    run_in(&crate::session::get_app_dir()?)
 }
 
-pub(crate) fn run_in(path: &Path) -> Result<()> {
-    config_file::rewrite(path, |doc| {
-        let Some(acp) = doc.get_mut("acp").and_then(|s| s.as_table_mut()) else {
-            return false;
-        };
-        if acp.get("default_agent").and_then(|v| v.as_str()) != Some("aoe-agent") {
-            return false;
+pub(crate) fn run_in(app_dir: &Path) -> Result<()> {
+    let _lock = acquire_storage_flock(app_dir, CONFIG_LOCK_FILENAME)?;
+    let state = app_dir.join("state.toml");
+    for path in config_file::all_configs(app_dir)? {
+        if !path.exists() {
+            continue;
         }
-        acp.insert(
-            "default_agent".into(),
-            crate::acp::quickstart::DEFAULT_AGENT.into(),
-        );
-        info!(
-            "v086: repointed acp.default_agent from the retired aoe-agent to {} in {}",
-            crate::acp::quickstart::DEFAULT_AGENT,
-            path.display()
-        );
-        true
-    })
+        let profile = path.parent().filter(|dir| *dir != app_dir);
+        let _lock = profile
+            .map(|dir| acquire_storage_flock(dir, PROFILE_CONFIG_LOCK_FILENAME))
+            .transpose()?;
+        let mut registered = Ok(());
+        config_file::rewrite(&path, |doc| {
+            let mut rewrote = false;
+            for (section, key) in [("acp", "default_agent"), ("session", "default_tool")] {
+                let Some(table) = doc.get_mut(section).and_then(|s| s.as_table_mut()) else {
+                    continue;
+                };
+                let Some(value) = table.get(key).and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                if value.trim() != RETIRED {
+                    continue;
+                }
+                let notice = SettingNotice {
+                    key: format!("{section}.{key}"),
+                    from: RETIRED.into(),
+                    to: REPLACEMENT.into(),
+                    version: VERSION.into(),
+                };
+                registered = register(&state, notice);
+                if registered.is_err() {
+                    return false;
+                }
+                table.insert(key.into(), REPLACEMENT.into());
+                info!(
+                    target: "migrations.v086",
+                    path = %path.display(),
+                    field = %format!("{section}.{key}"),
+                    "repointed the retired aoe-agent to {REPLACEMENT}"
+                );
+                rewrote = true;
+            }
+            rewrote
+        })?;
+        registered?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::migrations::test_cases::assert_rewrites;
 
     #[test]
-    fn rewrites_only_the_retired_default() {
-        let unchanged = |toml: &'static str| (Some(toml), Some(toml));
-        assert_rewrites(
-            "config.toml",
-            run_in,
-            &[
-                (
-                    Some("[acp]\ndefault_agent = \"aoe-agent\"\nmax_concurrent_workers = 5\n"),
-                    Some("[acp]\ndefault_agent = \"pi\"\nmax_concurrent_workers = 5\n"),
-                ),
-                unchanged("[acp]\ndefault_agent = \"codex\"\n"),
-                unchanged("[acp]\ndefault_agent = \"pi\"\n"),
-                unchanged("[acp]\nreplay_events = 0\n"),
-                unchanged("this is not = = toml"),
-                (None, None),
-            ],
+    fn rewrites_global_and_profile_values_and_registers_notices() {
+        let app = tempfile::tempdir().unwrap();
+        let profile = app.path().join("profiles/work");
+        std::fs::create_dir_all(&profile).unwrap();
+        let global = app.path().join("config.toml");
+        let work = profile.join("config.toml");
+        std::fs::write(
+            &global,
+            "[acp]\ndefault_agent = \" aoe-agent \"\nmax_concurrent_workers = 5\n\
+             [session]\ndefault_tool = \"aoe-agent\"\n",
+        )
+        .unwrap();
+        std::fs::write(&work, "[acp]\ndefault_agent = \"aoe-agent\"\n").unwrap();
+
+        for _ in 0..2 {
+            run_in(app.path()).unwrap();
+            let global_doc: toml::Table =
+                std::fs::read_to_string(&global).unwrap().parse().unwrap();
+            assert_eq!(global_doc["acp"]["default_agent"].as_str(), Some("pi"));
+            assert_eq!(
+                global_doc["acp"]["max_concurrent_workers"].as_integer(),
+                Some(5)
+            );
+            assert_eq!(global_doc["session"]["default_tool"].as_str(), Some("pi"));
+            let work_doc: toml::Table = std::fs::read_to_string(&work).unwrap().parse().unwrap();
+            assert_eq!(work_doc["acp"]["default_agent"].as_str(), Some("pi"));
+            let state: toml::Table = std::fs::read_to_string(app.path().join("state.toml"))
+                .unwrap()
+                .parse()
+                .unwrap();
+            let notices = state["setting_notices"].as_array().unwrap();
+            assert_eq!(notices.len(), 2);
+        }
+    }
+
+    #[test]
+    fn leaves_other_values_and_invalid_configs_alone() {
+        let app = tempfile::tempdir().unwrap();
+        let global = app.path().join("config.toml");
+        let original = "[acp]\ndefault_agent = \"codex\"\n[session]\ndefault_tool = \"claude\"\n";
+        std::fs::write(&global, original).unwrap();
+        run_in(app.path()).unwrap();
+        assert_eq!(std::fs::read_to_string(&global).unwrap(), original);
+        assert!(!app.path().join("state.toml").exists());
+
+        std::fs::write(&global, "this is not = = toml").unwrap();
+        run_in(app.path()).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&global).unwrap(),
+            "this is not = = toml"
         );
     }
 }

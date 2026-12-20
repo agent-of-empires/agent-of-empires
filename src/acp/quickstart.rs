@@ -23,6 +23,9 @@ const CLAUDE_CODE_ALIAS: &str = "claude-code";
 /// Pi is not installed and no install is permitted, so a detected agent takes
 /// the default.
 const FALLBACK_NO_PI: &str = "Pi (`pi`) is not installed on this machine";
+/// Pi is excluded by `[acp] allowed_agents`, so a detected agent takes the
+/// default.
+const FALLBACK_NOT_ALLOWED: &str = "Pi (`pi`) is not permitted by [acp] allowed_agents";
 
 /// What this machine has, as `aoe agents` and `aoe acp doctor` see it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -143,7 +146,7 @@ pub fn plan(detection: &Detection, config: &AcpConfig, install_allowed: bool) ->
             (DEFAULT_AGENT.to_string(), true, None, false)
         }
         None if !agent_allowed(config, DEFAULT_AGENT) => match alternatives.first() {
-            Some(first) => (first.clone(), false, Some(FALLBACK_NO_PI), false),
+            Some(first) => (first.clone(), false, Some(FALLBACK_NOT_ALLOWED), false),
             None => (DEFAULT_AGENT.to_string(), true, None, true),
         },
         None => match alternatives.first() {
@@ -345,6 +348,7 @@ mod tests {
         assert_eq!(permitted.agent, "codex");
         assert!(!permitted.default_agent);
         assert_eq!(permitted.install, None);
+        assert_eq!(permitted.fallback, Some(FALLBACK_NOT_ALLOWED));
         assert_eq!(permitted.alternatives, vec!["codex"]);
 
         let nothing = plan(&detection, &restricted(&[]), true);

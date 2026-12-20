@@ -10,13 +10,21 @@ use crate::acp::agent_policy::AgentPolicy;
 use crate::acp::agent_registry::{AgentRegistry, AgentSpec, SpawnSpec};
 use crate::session::config::repo_config::resolve_config_with_repo_or_warn;
 
+fn missing_agent(name: &str) -> SupervisorError {
+    if name.trim() == crate::acp::agent_registry::RETIRED_BUNDLED_AGENT {
+        SupervisorError::AgentRetired(name.trim().into())
+    } else {
+        SupervisorError::UnknownAgent(name.into())
+    }
+}
+
 impl<S: BroadcastSink> Supervisor<S> {
     pub async fn resolve_agent(&self, name: &str) -> Result<AgentSpec, SupervisorError> {
         self.registry_snapshot()
             .await
             .get(name)
             .cloned()
-            .ok_or_else(|| SupervisorError::UnknownAgent(name.into()))
+            .ok_or_else(|| missing_agent(name))
     }
 
     /// Resolve `name` against `registry` and the session's config, see
@@ -34,7 +42,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         registry
             .resolve_spec(name, config)
             .map_err(SupervisorError::InvalidAgentCommand)?
-            .ok_or_else(|| SupervisorError::UnknownAgent(name.into()))
+            .ok_or_else(|| missing_agent(name))
     }
 
     /// Pick the agent name to spawn for an instance's tool.

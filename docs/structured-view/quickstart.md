@@ -9,12 +9,13 @@ aoe setup
 ```
 
 `aoe setup` prints every setting it wrote, how to undo it, and the session command that fits
-this machine; it starts nothing itself. On a machine with the `pi` CLI installed, that command
-is:
+this machine; it starts nothing itself. When setup selects Pi, that command is:
 
 ```bash
 aoe add . --agent pi --structured-view
 ```
+
+If you saved another default, such as `codex`, setup keeps it and prints that agent instead.
 
 If Pi is not installed yet, setup still names Pi as the default when no other agent is
 available, and prints how to install it:

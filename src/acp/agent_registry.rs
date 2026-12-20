@@ -2,6 +2,10 @@
 
 use super::acp_client::ProxySpec;
 use super::resolved_agent::{AcpAgentSource, Provenance, ResolvedAcpAgent};
+
+/// The bundled adapter retired in v086. Existing sessions and commands that
+/// name it get an explicit refusal instead of a silent fallback.
+pub const RETIRED_BUNDLED_AGENT: &str = "aoe-agent";
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -527,8 +531,14 @@ pub(crate) fn pick_acp_agent_name_with_default(
     tool: &str,
     explicit_override: Option<&str>,
 ) -> String {
-    pick_own_acp_agent_name(registry, session, tool, explicit_override)
-        .unwrap_or_else(|| default_agent.to_string())
+    if let Some(name) = pick_own_acp_agent_name(registry, session, tool, explicit_override) {
+        return name;
+    }
+    let named = explicit_override.unwrap_or(tool).trim();
+    if named == RETIRED_BUNDLED_AGENT {
+        return named.to_string();
+    }
+    default_agent.to_string()
 }
 
 /// [`pick_acp_agent_name_with_default`] without the default agent: `None` when nothing
@@ -998,6 +1008,8 @@ mod tests {
             ("claude", None, "claude"),
             ("unknown", None, "opencode"),
             ("bad-sp", None, "claude"),
+            ("aoe-agent", None, "aoe-agent"),
+            ("claude", Some("aoe-agent"), "aoe-agent"),
         ] {
             let with_config = pick_acp_agent_name(&registry, &session, &acp, tool, explicit);
             assert_eq!(with_config, want, "{tool} / {explicit:?}");

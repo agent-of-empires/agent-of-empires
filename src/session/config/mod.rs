@@ -484,8 +484,8 @@ pub struct AcpConfig {
     pub structured_view_agents: Vec<String>,
     /// Acp agent used when --agent is not specified (e.g. claude-code,
     /// codex). Absent means the built-in default, and a value here is a choice
-    /// the setup quickstart keeps. Must name an agent that can start: `pi`
-    /// is not packaged yet (#3553).
+    /// the setup quickstart keeps. Must name an agent that can start; `pi`
+    /// needs the `pi` CLI and the companion plugin installed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[setting(
         label = "Default Agent in Structured view",

@@ -164,6 +164,9 @@ pub enum SupervisorError {
     Acp(#[from] AcpError),
     #[error("agent {0:?} not in registry")]
     UnknownAgent(String),
+    /// The bundled `aoe-agent` adapter was retired; the user picks another agent.
+    #[error("the bundled agent {0:?} was retired; pick another agent for this session")]
+    AgentRetired(String),
     /// Registered, but refused by `[acp] allowed_agents` (a 403, not a 400).
     #[error(
         "agent {0:?} is not permitted by [acp] allowed_agents; ask the operator to allow it or pick a permitted agent"
