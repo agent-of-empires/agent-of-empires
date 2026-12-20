@@ -175,7 +175,7 @@ fn grant_covers_manifest(
             .iter()
             .all(|c| grant.capabilities.iter().any(|g| g == c.as_str()))
         && super::agent_integration::adapter_digests(plugin_dir, &manifest.agent_integrations)
-            .is_ok_and(|digests| digests == grant.adapter_digests)
+            == grant.adapter_digests
 }
 
 fn grant_covers_takeover(grant: &CapabilityGrant, manifest: &PluginManifest) -> bool {
@@ -707,21 +707,36 @@ package_dir = "adapter"
 "#,
         )
         .unwrap();
-        let digests = super::super::agent_integration::adapter_digests(
-            dir.path(),
-            &manifest.agent_integrations,
-        )
-        .unwrap();
+        let digests = || {
+            super::super::agent_integration::adapter_digests(
+                dir.path(),
+                &manifest.agent_integrations,
+            )
+        };
         let grant = CapabilityGrant {
             manifest_hash: "sha256:abc".to_string(),
             capabilities: vec!["acp.agent.provide".into()],
             env_policy: None,
             takeover_policy: super::super::agent_integration::fixture_takeover_policy(&manifest),
-            adapter_digests: digests,
+            adapter_digests: digests(),
             granted_at: crate::time::Timestamp::now(),
         };
         assert!(grant_covers(&grant, &manifest, "sha256:abc", dir.path()));
         std::fs::write(adapter.join("package-lock.json"), b"v2").unwrap();
         assert!(!grant_covers(&grant, &manifest, "sha256:abc", dir.path()));
+
+        // An unreadable lock drops only that adapter, so the plugin stays approvable.
+        std::fs::remove_file(adapter.join("package-lock.json")).unwrap();
+        let reapproved = CapabilityGrant {
+            adapter_digests: digests(),
+            ..grant
+        };
+        assert!(reapproved.adapter_digests.is_empty());
+        assert!(grant_covers(
+            &reapproved,
+            &manifest,
+            "sha256:abc",
+            dir.path()
+        ));
     }
 }

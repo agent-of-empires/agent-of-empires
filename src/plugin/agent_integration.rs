@@ -1073,21 +1073,21 @@ pub(crate) fn inherited_env_policy(
 }
 
 /// Digest of each declared ACP adapter's install inputs, by ACP agent id.
-/// Only reads the files; the install validates the lock.
+/// Only reads the files; the install validates the lock. An adapter whose inputs
+/// cannot be read is left out, so no grant covers it and it refuses to install.
 pub(crate) fn adapter_digests(
     plugin_dir: &std::path::Path,
     integrations: &[AgentIntegrationContribution],
-) -> Result<std::collections::BTreeMap<String, String>, crate::acp::adapter_lock::AdapterLockError>
-{
+) -> std::collections::BTreeMap<String, String> {
     use crate::acp::adapter_lock::{inputs_digest, read_inputs};
-    let mut digests = std::collections::BTreeMap::new();
-    for acp in integrations.iter().filter_map(|i| i.acp.as_ref()) {
-        if let Some(adapter) = &acp.adapter {
-            let inputs = read_inputs(plugin_dir, &adapter.package_dir)?;
-            digests.insert(acp.id.clone(), inputs_digest(&inputs));
-        }
-    }
-    Ok(digests)
+    integrations
+        .iter()
+        .filter_map(|i| i.acp.as_ref())
+        .filter_map(|acp| {
+            let inputs = read_inputs(plugin_dir, &acp.adapter.as_ref()?.package_dir).ok()?;
+            Some((acp.id.clone(), inputs_digest(&inputs)))
+        })
+        .collect()
 }
 
 /// `sha256:<hex>` over the tool-sorted envs, with each env's lists sorted.

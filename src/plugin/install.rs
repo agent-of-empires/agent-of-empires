@@ -1004,7 +1004,7 @@ async fn prepare_install(
         let adapter_digests = super::agent_integration::adapter_digests(
             &fetched.tree,
             &fetched.manifest.agent_integrations,
-        )?;
+        );
         let fingerprint = fingerprint(
             &fetched.tree_hash,
             fetched.asset_sha256.as_deref(),
@@ -1564,7 +1564,7 @@ async fn prepare_update(
         let adapter_digests = super::agent_integration::adapter_digests(
             &fetched.tree,
             &fetched.manifest.agent_integrations,
-        )?;
+        );
         let prior_fingerprint = prior_locked.map(|l| {
             let prior_policy = installed.as_ref().and_then(|(manifest, _)| {
                 super::agent_integration::inherited_env_policy(id, &manifest.agent_integrations)
@@ -2029,12 +2029,13 @@ fn reapproval(id: &str) -> Result<(ReapproveConsent, CapabilityGrant)> {
     if plugin.builtin() {
         bail!("{id} is a builtin plugin; it is always granted");
     }
-    let adapter_digests = match plugin.dir.as_deref() {
-        Some(dir) => {
-            super::agent_integration::adapter_digests(dir, &plugin.manifest.agent_integrations)?
-        }
-        None => BTreeMap::new(),
-    };
+    let adapter_digests = plugin
+        .dir
+        .as_deref()
+        .map(|dir| {
+            super::agent_integration::adapter_digests(dir, &plugin.manifest.agent_integrations)
+        })
+        .unwrap_or_default();
     let grant = CapabilityGrant {
         manifest_hash: plugin.manifest_hash.clone(),
         capabilities: capability_strings(&plugin.manifest)?,
