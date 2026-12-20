@@ -29,6 +29,7 @@ pub mod host_api;
 pub mod mcp_rewrite;
 pub mod mcp_serve;
 pub(crate) mod message_keys;
+pub(crate) mod page_terminal;
 pub(crate) mod phone_push;
 pub mod protocol;
 pub mod provider_call;

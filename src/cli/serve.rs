@@ -828,6 +828,13 @@ struct RollbackPassphrase<S> {
     passphrase: Option<S>,
 }
 
+fn check_serve_lock(pid: u32) -> Result<()> {
+    try_lock_serve().with_context(|| {
+        format!("Cannot use serve.lock; the Daemon (PID {pid}) was left running")
+    })?;
+    Ok(())
+}
+
 fn retain_rollback_launch(
     transaction: &crate::daemon::lifecycle::Transaction,
     launch: &ServeLaunch,
@@ -839,12 +846,7 @@ fn retain_rollback_launch(
     );
     // An invalid lock refuses the replacement, so the pair retained before it must survive.
     check_lifetime_lock(transaction, launch.pid)?;
-    try_lock_serve().with_context(|| {
-        format!(
-            "Cannot use serve.lock; the Daemon (PID {}) was left running",
-            launch.pid
-        )
-    })?;
+    check_serve_lock(launch.pid)?;
     let record = launch_file("serve.rollback.launch")?;
     let secret = launch_file("serve.rollback.passphrase")?;
     let credential = RollbackPassphrase {
@@ -916,6 +918,7 @@ async fn rollback_daemon() -> Result<()> {
     match daemon_status() {
         DaemonStatus::Verified(pid) => {
             managed_launch(pid)?;
+            check_serve_lock(pid)?;
             stop_daemon_locked(&transaction, AfterStop::Replacement, true).await?;
         }
         DaemonStatus::Unverified => bail!("Cannot verify the existing daemon; refusing rollback"),
@@ -1150,6 +1153,40 @@ pub(crate) fn recorded_launch() -> Option<ServeLaunch> {
     managed_launch(daemon_pid()?).ok()
 }
 
+/// Detached from the Daemon that spawns it, so stopping that Daemon does not stop the restart.
+/// Its output stays out of the log: the restart announces the successor's URL, which can hold the token.
+pub(crate) fn restart_command(exe: &std::path::Path) -> std::process::Command {
+    use std::process::{Command, Stdio};
+    let mut cmd = Command::new(exe);
+    cmd.args(["serve", "--restart"])
+        .env_remove(SERVE_INSTANCE_ENV)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    new_session(&mut cmd);
+    cmd
+}
+
+pub(crate) fn launch_is_replayable(pid: u32) -> bool {
+    replayable_launch(pid).is_ok_and(|launch| launch.is_some())
+}
+
+/// Create a new session so the child is not killed by SIGHUP when the parent terminal closes.
+fn new_session(cmd: &mut std::process::Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: setsid() is async-signal-safe per POSIX, which is the
+        // only requirement for pre_exec closures.
+        unsafe {
+            cmd.pre_exec(|| {
+                nix::unistd::setsid().map_err(std::io::Error::other)?;
+                Ok(())
+            });
+        }
+    }
+}
+
 /// The `serve.launch` record when it proves aoe launched `pid` and replay can use it. Replay
 /// reconciles older schemas first, so judge the record in that upgraded shape.
 fn replayable_launch(pid: u32) -> Result<Option<ServeLaunch>> {
@@ -1170,7 +1207,7 @@ fn replayable_launch(pid: u32) -> Result<Option<ServeLaunch>> {
 /// startup migration offer's rule, so `--no-autostart` only ever gets the command.
 pub(crate) fn outdated_daemon_remedy(pid: u32) -> crate::daemon::OutdatedDaemonRemedy {
     use crate::daemon::{DaemonIncarnation, OutdatedDaemonRemedy};
-    if !replayable_launch(pid).is_ok_and(|launch| launch.is_some()) {
+    if !launch_is_replayable(pid) {
         return OutdatedDaemonRemedy::External;
     }
     match DaemonIncarnation::of(pid) {
@@ -1911,20 +1948,7 @@ async fn start_daemon(
 
     cmd.stdin(transaction.handoff()?);
 
-    // Create a new session so the daemon is not killed by SIGHUP when the
-    // parent terminal closes. setsid() is async-signal-safe.
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        // SAFETY: setsid() is async-signal-safe per POSIX, which is the
-        // only requirement for pre_exec closures.
-        unsafe {
-            cmd.pre_exec(|| {
-                nix::unistd::setsid().map_err(std::io::Error::other)?;
-                Ok(())
-            });
-        }
-    }
+    new_session(&mut cmd);
 
     // Route the child's stdout/stderr into the configured log file so panic
     // backtraces and stray prints land alongside structured tracing rather

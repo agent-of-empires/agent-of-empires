@@ -130,7 +130,6 @@ test("saved-unpinned hidden; pin POSTs; unpin keeps the saved project", async ({
 });
 
 test("attaching a project over the daemon converts the session into a workspace", async ({ spawnServe }) => {
-  // #3103. No agent runs, so the worker outcome is deterministic.
   const git = (env: NodeJS.ProcessEnv, args: string[], cwd: string) => {
     const res = spawnSync("git", args, { cwd, env: gitEnv(env), encoding: "utf8" });
     if (res.error || res.status !== 0) {
@@ -189,12 +188,15 @@ test("attaching a project over the daemon converts the session into a workspace"
   });
   if (!created.ok) throw new Error(`POST /api/sessions failed: ${created.status} ${await created.text()}`);
   const { id } = (await created.json()) as { id: string };
+  await expect
+    .poll(async () => (await listSessions(serve.baseUrl)).find((session) => session.id === id)?.agent_pane)
+    .toMatchObject({ state: "alive" });
 
   const attached = await attachOk(serve, id, { project: join(serve.home, "frontend") });
   expect(attached.attached.name).toBe("frontend");
   expect(attached.attached.branch).toBe("feature/attach-live");
   expect(attached.attached.branch_created).toBe(true);
-  expect(attached.worker.status).toBe("not_running");
+  expect(attached.worker.status).toBe("restarted");
 
   // The worktree session converts into a workspace directory holding both repos.
   const workspaceDir = attached.attached.moved_to;

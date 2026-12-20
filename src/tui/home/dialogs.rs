@@ -206,6 +206,9 @@ impl HomeView {
     /// Open the saved-project picker that starts a new session pre-filled with
     /// the chosen project's path. Opens the add-project form when none exist.
     pub(in crate::tui) fn open_project_session_picker(&mut self) {
+        if self.pick_profile_if_missing() {
+            return;
+        }
         let profile = self.config_profile();
         match crate::session::projects::load_merged(&profile) {
             Ok(projects) if projects.is_empty() => {

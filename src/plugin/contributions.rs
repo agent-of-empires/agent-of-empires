@@ -4,7 +4,7 @@ use std::path::{Component, Path, PathBuf};
 
 use super::registry::LoadedPlugin;
 
-fn resolve_under_dir(plugin: &LoadedPlugin, rel: &str) -> Option<PathBuf> {
+pub(super) fn resolve_under_dir(plugin: &LoadedPlugin, rel: &str) -> Option<PathBuf> {
     let dir = plugin.dir.as_ref()?;
     let rel = Path::new(rel);
     if rel.as_os_str().is_empty()

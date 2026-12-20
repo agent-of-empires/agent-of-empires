@@ -10,11 +10,15 @@ impl HomeView {
     }
 
     pub fn request_plugin_ui_refresh(&mut self) {
-        self.plugin_ui.request_refresh(!self.instances.is_empty());
+        self.plugin_ui.request_refresh();
     }
 
     pub fn apply_plugin_ui_updates(&mut self) -> bool {
-        self.plugin_ui.apply_pending()
+        let changed = self.plugin_ui.apply_pending();
+        if changed {
+            self.refresh_projection_presentation();
+        }
+        changed
     }
 
     /// Request a system-health sample in the background while either health
@@ -676,6 +680,7 @@ impl HomeView {
                 (row.archived_at.as_deref(), &mut instance.archived_at),
                 (row.snoozed_until.as_deref(), &mut instance.snoozed_until),
                 (row.pinned_at.as_deref(), &mut instance.pinned_at),
+                (row.hidden_at.as_deref(), &mut instance.hidden_at),
                 (
                     row.last_accessed_at.as_deref(),
                     &mut instance.last_accessed_at,
@@ -953,8 +958,12 @@ impl HomeView {
                                 self.reload_failure_state.record_canonical(&Ok(()));
                                 self.observed_workspace_ordering = persisted_ordering;
                                 self.adopt_sidebar_view(snapshot.contents.sidebar_view.clone());
+                                let profile_was_missing = self.active_profile_missing();
                                 metadata_changed |=
                                     self.session_feed.mark_snapshot_applied(snapshot);
+                                if !profile_was_missing && self.active_profile_missing() {
+                                    self.flash_status("The active profile is no longer available. Choose another profile.");
+                                }
                                 snapshot_applied = true;
                                 self.enforce_trash_read_only();
                             }

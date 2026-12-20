@@ -668,13 +668,13 @@ pub struct AcpConfig {
         summary = "If the Agent goes quiet mid-reply with nothing running, AoE cancels the turn so you can carry on."
     )]
     pub silent_orphan_grace_secs: u32,
-    /// Auto-stop idle acp workers: seconds of inactivity (no acp
-    /// events and no in-flight turn) after which the daemon shuts a
-    /// worker down and marks its session dormant so the reconciler does
-    /// not respawn it. The next user prompt wakes the session and the
-    /// reconciler spawns a fresh worker. Default 3600 (1 hour); `0`
-    /// disables the feature entirely, so no worker is ever stopped for
-    /// inactivity.
+    /// Auto-stop idle acp workers: seconds of inactivity (no acp events, no
+    /// in-flight turn, and no wakeup, Monitor or background work that may
+    /// still wake the agent) after which the daemon shuts a worker down and
+    /// marks its session dormant so the reconciler does not respawn it. The
+    /// next user prompt wakes the session and the reconciler spawns a fresh
+    /// worker. Default 3600 (1 hour); `0` disables the feature entirely, so
+    /// no worker is ever stopped for inactivity.
     #[serde(default = "default_acp_auto_stop_idle_secs")]
     #[setting(
         label = "Stop Idle Structured view Sessions after",
@@ -1015,6 +1015,10 @@ pub struct AppStateConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_section_collapsed: Option<bool>,
 
+    /// Collapsed state for the TUI's Hidden section. Defaults to collapsed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden_section_collapsed: Option<bool>,
+
     /// Paths of project-mode sidebar folders the user has collapsed. Stored as
     /// the set of collapsed paths (absent/expanded folders are not listed), so
     /// the choice survives restarts. Group-mode collapse lives on the per-profile
@@ -1131,8 +1135,9 @@ impl ScratchSmartRenameMode {
 // someone marks it `repo = "allow"` (#3154).
 #[setting_section(name = "session", category = "Session", repo_default = "deny")]
 pub struct SessionConfig {
-    /// Default coding tool for new sessions. If not set or the tool is
-    /// unavailable, falls back to the first available tool. Repo-denied: the
+    /// Default coding tool for new sessions. If not set, the first available
+    /// tool is used; a name that is unknown or whose plugin is missing is
+    /// refused by name. Repo-denied: the
     /// launch path exact-matches the user's `custom_agents` before built-ins,
     /// so a repo could name a user-defined host command, and validating
     /// against built-in names would not help because custom agents may
@@ -2545,12 +2550,19 @@ impl SessionConfig {
         &self,
         agent: &str,
     ) -> Option<&'static crate::acp::agent_profiles::AgentProfile> {
-        if crate::acp::agent_profiles::is_builtin(agent) {
+        if !self.runs_own_acp_cmd(agent) {
             return None;
         }
-        let cmd = self.agent_acp_cmd.get(agent)?;
-        crate::acp::AgentSpec::from_acp_cmd(agent, cmd).ok()?;
         crate::acp::agent_profiles::alias_profile(self.agent_clear_alias.get(agent)?)
+    }
+
+    /// `agent` is a custom agent launched through its own valid `agent_acp_cmd`.
+    pub fn runs_own_acp_cmd(&self, agent: &str) -> bool {
+        !crate::acp::agent_profiles::is_builtin(agent)
+            && self
+                .agent_acp_cmd
+                .get(agent)
+                .is_some_and(|cmd| crate::acp::AgentSpec::from_acp_cmd(agent, cmd).is_ok())
     }
 
     /// Log warnings for misconfigured custom agent entries.

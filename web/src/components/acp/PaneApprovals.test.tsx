@@ -95,6 +95,16 @@ describe("PaneApprovals", () => {
     expect(screen.queryByTestId("pane-approval-error")).toBeNull();
   });
 
+  it("keeps the card when a 404 does not name a gone prompt", async () => {
+    fetchMock.mockResolvedValue(jsonResponse(404, '{"error":"not_found","message":"Session not found"}'));
+    render(<PaneApprovals sessionId="s-1" approvals={[makeApproval()]} />);
+
+    fireEvent.click(screen.getByRole("button", { name: /Allow/ }));
+
+    expect((await screen.findByTestId("pane-approval-error")).textContent).toBe("Session not found");
+    expect(screen.getByTestId("pane-approval")).toBeTruthy();
+  });
+
   it("shows the API's message rather than its JSON body", async () => {
     fetchMock.mockResolvedValue(jsonResponse(403, '{"error":"read_only","message":"Server is in read-only mode"}'));
     render(<PaneApprovals sessionId="s-1" approvals={[makeApproval()]} />);

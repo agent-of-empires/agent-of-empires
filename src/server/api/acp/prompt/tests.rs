@@ -3843,3 +3843,142 @@ async fn resolve_approval_pane_recovers_the_durable_reply_after_a_save_failure()
     ));
     assert!(super::super::pane_published_approval(&instance, &revived).is_none());
 }
+
+/// The broker publishes a pane approval under its prompt nonce, answers it once with
+/// the plugin's declared key, refuses a competing answer, and reports an unconfirmed
+/// wake after a restart rather than a settled prompt.
+#[tokio::test]
+#[serial_test::serial]
+async fn pane_approval_takes_one_decision_and_delivers_its_wake_key() {
+    use crate::acp::protocol::ApprovalDecisionWire;
+    use std::os::unix::fs::MetadataExt as _;
+
+    if !crate::tmux::test_helpers::tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
+        return;
+    }
+    let mut fixture = PaneApprovalFixture::new();
+    fixture.start_pane();
+    let instance = fixture.instance().await;
+    let approvals = super::super::PaneApprovals::default();
+    let wait_for_wakes = |tmux: &crate::tmux::Session, wanted: usize| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut pane = String::new();
+        while std::time::Instant::now() < deadline {
+            pane = tmux.capture_pane(20).unwrap();
+            if pane.matches("^[[24~").count() >= wanted {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        pane
+    };
+
+    let published = super::super::pane_published_approval(&instance, &approvals)
+        .expect("a pane prompt is published on the row");
+    assert_eq!(published.tool_name, "Run command?");
+    assert!(!published.choice, "the plugin's keys are allow and deny");
+    assert_eq!(published.nonce, fixture.nonce);
+
+    assert!(matches!(
+        super::super::pane_answer(
+            &instance,
+            &approvals,
+            &published.nonce,
+            ApprovalDecisionWire::Deny,
+            None
+        ),
+        super::super::PaneAnswer::Answered
+    ));
+    let reply_meta = std::fs::metadata(&fixture.reply_path).unwrap();
+    assert_eq!(reply_meta.mode() & 0o7777, 0o600);
+    let reply = fixture.reply();
+    assert_eq!(reply["prompt_id"], "approval");
+    assert_eq!(reply["instance_id"], instance.id);
+    assert_eq!(reply["response"]["choice"], "deny");
+    let pane = wait_for_wakes(&fixture.pane.as_ref().unwrap().0, 1);
+    assert_eq!(
+        pane.matches("^[[24~").count(),
+        1,
+        "the answer delivers its declared F12, got {pane:?}"
+    );
+
+    // A second Client still holding the nonce cannot replace the decision the
+    // provider is about to read, and is told which one it lost to.
+    match super::super::pane_answer(
+        &instance,
+        &approvals,
+        &published.nonce,
+        ApprovalDecisionWire::Allow,
+        None,
+    ) {
+        super::super::PaneAnswer::Refused(message) => {
+            assert!(message.contains("already answered deny"), "{message}")
+        }
+        _ => panic!("a competing answer was not refused"),
+    }
+    assert_eq!(
+        fixture.reply()["response"]["choice"],
+        "deny",
+        "the refused answer writes nothing"
+    );
+    assert_eq!(
+        fixture
+            .pane
+            .as_ref()
+            .unwrap()
+            .0
+            .capture_pane(20)
+            .unwrap()
+            .matches("^[[24~")
+            .count(),
+        1,
+        "the refused answer wakes nothing"
+    );
+    assert!(
+        super::super::pane_published_approval(&instance, &approvals).is_none(),
+        "the row stops publishing an answered prompt"
+    );
+
+    // The same decision again after a confirmed wake is idempotent success: it
+    // does not send the key a second time.
+    assert!(matches!(
+        super::super::pane_answer(
+            &instance,
+            &approvals,
+            &published.nonce,
+            ApprovalDecisionWire::Deny,
+            None
+        ),
+        super::super::PaneAnswer::Answered
+    ));
+    assert_eq!(
+        fixture
+            .pane
+            .as_ref()
+            .unwrap()
+            .0
+            .capture_pane(20)
+            .unwrap()
+            .matches("^[[24~")
+            .count(),
+        1,
+        "an already-woken answer does not wake the pane again"
+    );
+
+    // A pane that is gone cannot be woken. A restarted broker recovers the durable
+    // reply, sees the wake was never confirmed, and reports the failed wake rather
+    // than a settled prompt the provider may still be waiting on.
+    let restarted = super::super::PaneApprovals::default();
+    let _ = fixture.pane.as_ref().unwrap().0.kill();
+    assert!(matches!(
+        super::super::pane_answer(
+            &instance,
+            &restarted,
+            &published.nonce,
+            ApprovalDecisionWire::Deny,
+            None
+        ),
+        super::super::PaneAnswer::WakeFailed(_)
+    ));
+}

@@ -91,6 +91,7 @@ export function ProjectStep({
   // owns the adapter; a configured custom adapter never grants import.
   const importAgents = agents
     .filter((a) => a.kind !== "custom" && a.acp_capable && a.installed && a.acp_installed && a.acp_allowed !== false)
+    .sort((a, b) => Number(!!b.default) - Number(!!a.default))
     .map((a) => a.name);
 
   const tabs: { id: Tab; label: string }[] = [

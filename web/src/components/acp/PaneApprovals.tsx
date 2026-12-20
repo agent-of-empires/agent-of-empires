@@ -30,7 +30,8 @@ export function PaneApprovals({ sessionId, approvals, readOnly, focusFallback }:
   const [inflight, setInflight] = useState<string | null>(null);
   const [failed, setFailed] = useState<{ nonce: string; message: string } | null>(null);
   // The row keeps publishing until the plugin clears its prompt, so an answer hides
-  // its own card here rather than leaving it open for a second answer.
+  // its own card here rather than leaving it open for a second answer. Nonces include
+  // the snapshot revision, so a new prompt gets a new nonce and this list needs no pruning.
   const [answered, setAnswered] = useState<string[]>([]);
   // A wake failure is known before the next row poll carries its retry state, so
   // remember the accepted decision locally as well.

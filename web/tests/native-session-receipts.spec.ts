@@ -110,8 +110,11 @@ for (const staleKind of ["same epoch", "abandoned epoch"] as const) {
     await consume(page, await next(), good, 1n, "old-boot");
     await consume(page, await next(), good, 10n, "current-boot");
     await expect.poll(() => readVisibleSessionTitles(page)).toEqual(["alpha", "beta"]);
-    await (await next()).fulfill({ status: 503 });
     const offline = page.getByText("Daemon unreachable. Reconnecting…");
+    await (await next()).fulfill({ status: 503 });
+    const repeated = await next();
+    await expect(offline).toHaveCount(0);
+    await repeated.fulfill({ status: 503 });
     await expect(offline).toBeVisible();
     const poisoned = {
       ...initialA,

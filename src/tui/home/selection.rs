@@ -23,7 +23,8 @@ impl HomeView {
 
     /// Rebuild `flat_items` and move the cursor back onto the selected session or group.
     pub(super) fn rebuild_flat_items_keeping_cursor(&mut self) {
-        let on_suggested = self.on_suggested_row();
+        let left = self.flat_items.get(self.cursor).cloned();
+        let starting = (self.flat_items.iter()).all(|row| matches!(row, Item::PluginPage { .. }));
         self.rebuild_flat_items();
         if self.flat_items.is_empty() {
             self.cursor = 0;
@@ -35,9 +36,6 @@ impl HomeView {
             return;
         }
         let restored = match (&self.selected_session, &self.selected_group) {
-            // The Suggested row carries neither selection; once it is gone the cursor
-            // stays on the index, which now holds its neighbour.
-            _ if on_suggested => self.suggested_row(),
             (Some(sid), _) => self.session_row(sid),
             (None, Some(gpath)) => {
                 // Two profiles can hold the same group path in the all-profiles list, and
@@ -56,7 +54,15 @@ impl HomeView {
                         )
                     })
             }
-            (None, None) => None,
+            // The first sessions to arrive take the cursor from the plugin rows above them.
+            (None, None) if starting => {
+                (self.flat_items.iter()).position(|item| !matches!(item, Item::PluginPage { .. }))
+            }
+            // A row that is neither, such as Suggested; once it is gone the cursor stays on the
+            // index, which now holds its neighbour.
+            (None, None) => left.and_then(|left| {
+                (self.flat_items.iter()).position(|item| super::input::same_row(item, &left))
+            }),
         };
         let hidden_header = restored
             .is_none()
@@ -180,6 +186,12 @@ impl HomeView {
                     return Ok(false);
                 }
             }
+        }
+        if self
+            .get_instance(id)
+            .is_some_and(|inst| self.in_hidden_section(inst))
+        {
+            self.reveal_hidden_section();
         }
         // A session asked for by name must show, so the needs-you filter and the Filter
         // dialog's picks step aside.

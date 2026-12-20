@@ -19,10 +19,12 @@ const storedSessionIds = () =>
   ]);
 
 let storedBeforeList: ReadonlySet<string> | null = null;
+let recordedAt: number | undefined;
 
 /** Records which Sessions this browser holds state for. Call it before the first session list is requested: the sweep
  *  removes only those, so a Session another tab creates after the list was built keeps its state. */
 export function recordStoredSessions(): void {
+  recordedAt = Date.now();
   storedBeforeList = storedSessionIds();
 }
 
@@ -67,7 +69,7 @@ export function useOrphanSweep(
       const listed = [...latest.current.sessions.map((s) => s.id), ...inventory];
       // Kept: listed, or first stored after the record (all of them if it was never taken).
       const ids = new Set([...listed, ...[...storedSessionIds()].filter((id) => !storedBeforeList?.has(id))]);
-      sweepOrphanDrafts(ids);
+      sweepOrphanDrafts(ids, recordedAt);
       sweepOrphanComments(ids);
       sweepOrphanPaneLayouts(ids);
       sweepOrphanDiffScopes(ids);

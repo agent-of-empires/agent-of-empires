@@ -352,6 +352,23 @@ impl GitWorktree {
         }
     }
 
+    pub(crate) fn branch_namespace_conflict(&self, branch: &str) -> Result<Option<String>> {
+        let repo = open_repo_at(&self.repo_path)?;
+        let wanted = branch.as_bytes();
+        let nested_under = |name: &[u8], parent: &[u8]| {
+            name.strip_prefix(parent)
+                .is_some_and(|tail| tail.starts_with(b"/"))
+        };
+        for entry in repo.branches(Some(git2::BranchType::Local))? {
+            let (entry, _) = entry?;
+            let name = entry.get().shorthand_bytes();
+            if nested_under(name, wanted) || nested_under(wanted, name) {
+                return Ok(Some(String::from_utf8_lossy(name).into_owned()));
+            }
+        }
+        Ok(None)
+    }
+
     /// Whether `refs/heads/<branch>` exists. `Err` means the check itself
     /// failed or timed out; callers must fail closed on it (#2653).
     pub fn branch_exists(&self, branch: &str) -> Result<bool> {

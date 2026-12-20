@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use crate::daemon::{
     ApiErrorCode, DaemonClient, DaemonClientError, RestartSessionBody, RestoreOutcome,
     RuntimeHealth, RuntimeInfo, SessionMutation, SessionResponse, UpdateArchiveBody,
-    UpdateSnoozeBody, RUNTIME_PROTOCOL_VERSION,
+    UpdateHiddenBody, UpdateSnoozeBody, RUNTIME_PROTOCOL_VERSION,
 };
 use crate::session::rename_transaction::{
     apply_worktree_edit, ensure_unique, rekey_tmux, rekey_warning, worktree_edit_gate,
@@ -93,6 +93,14 @@ pub enum SessionCommands {
 
     /// Unpin a session
     Unpin(SessionIdArgs),
+
+    /// Hide a session: move it to the Hidden section of the session list. It keeps
+    /// running, notifying and taking sends, and using it does not unhide it. Hiding
+    /// clears the pin; pinning clears the session's own hide, not its group's.
+    Hide(SessionIdArgs),
+
+    /// Unhide a session. One in a hidden group stays hidden until the group is unhidden.
+    Unhide(SessionIdArgs),
 
     /// Archive a session: move it to the Archived section and tear down its
     /// tmux sessions. Worktree, branch, container preserved. `--no-kill`
@@ -417,6 +425,8 @@ pub async fn run(profile: &str, command: SessionCommands) -> Result<()> {
         SessionCommands::Unsnooze(args) => unsnooze_session(profile, args).await,
         SessionCommands::Pin(args) => set_pin(profile, args, true).await,
         SessionCommands::Unpin(args) => set_pin(profile, args, false).await,
+        SessionCommands::Hide(args) => set_hidden(profile, &args.identifier, true).await,
+        SessionCommands::Unhide(args) => set_hidden(profile, &args.identifier, false).await,
         SessionCommands::Archive(args) => archive_session(profile, args).await,
         SessionCommands::Unarchive(args) => unarchive_session(profile, args).await,
         SessionCommands::Restore(args) => restore_session(profile, args).await,
@@ -516,6 +526,18 @@ async fn set_archived(
         .mutate_session(&row.id, &mutation, &info.epoch)
         .await
         .map_err(refusal)?;
+    println!("{verb}: {}", super::terminal_text(&row.title));
+    Ok(())
+}
+
+async fn set_hidden(profile: &str, identifier: &str, hidden: bool) -> Result<()> {
+    let mutation = SessionMutation::Hidden(UpdateHiddenBody { hidden });
+    let (daemon, info, row) = daemon_row(Some(profile), pick_by_identifier(identifier)).await?;
+    daemon
+        .mutate_session(&row.id, &mutation, &info.epoch)
+        .await
+        .map_err(refusal)?;
+    let verb = if hidden { "Hidden" } else { "Unhidden" };
     println!("{verb}: {}", super::terminal_text(&row.title));
     Ok(())
 }
@@ -2764,95 +2786,136 @@ async fn set_session_id(profile: &str, args: SetSessionIdArgs) -> Result<()> {
 }
 
 async fn add_project(profile: &str, args: AddProjectArgs) -> Result<()> {
-    let storage = Storage::open_unwatched(profile)?;
-    let instances = storage.load()?;
-    let inst = super::resolve_session(&args.identifier, &instances)?;
-    let id = inst.id.clone();
-    let title = inst.title.clone();
-    let is_sandboxed = inst.is_sandboxed();
+    use super::terminal_text;
+    use crate::acp::client::HttpClient;
+    use crate::cli::daemon_start::require_config_daemon;
+    use crate::daemon::{AttachProjectBody, AttachedWorkerOutcome};
 
-    if inst.status.blocks_worktree_edit() {
-        bail!(
-            "'{title}' has a turn in flight and attaching restarts the agent. Wait for it to \
-             finish, or stop the session first."
-        );
+    anyhow::ensure!(
+        !matches!(
+            std::env::var("AOE_DAEMON_URL"),
+            Err(std::env::VarError::NotUnicode(_))
+        ),
+        "AOE_DAEMON_URL must be valid UTF-8"
+    );
+    let endpoint = require_config_daemon().await?;
+    let local = endpoint.unix_path().is_some();
+    let (daemon, info, _) = HttpClient::new(endpoint)?.runtime_mutation_client().await?;
+    anyhow::ensure!(
+        info.cli_attach_project,
+        "Daemon does not support profile-fenced project attachment; upgrade the Daemon"
+    );
+    anyhow::ensure!(
+        info.interaction_capabilities.mutations,
+        "Daemon does not allow mutations"
+    );
+    let (_, row) = snapshot_row(
+        &daemon,
+        &info,
+        Some(profile),
+        pick_by_identifier(&args.identifier),
+    )
+    .await?;
+
+    let mut project = args.project;
+    if local {
+        let path = std::path::Path::new(&project);
+        if path.is_relative() && path.exists() {
+            project = std::env::current_dir()?
+                .join(path)
+                .into_os_string()
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("The project path is not valid UTF-8"))?;
+        }
     }
-
-    let repo_path = if std::path::Path::new(&args.project).exists()
-        || args.project.contains(std::path::MAIN_SEPARATOR)
-    {
-        std::path::PathBuf::from(&args.project)
-    } else {
-        let resolved =
-            crate::session::projects::resolve_names(profile, std::slice::from_ref(&args.project))?;
-        match resolved.into_iter().next() {
-            Some(p) => std::path::PathBuf::from(p.path),
-            None => bail!("Project '{}' is not in the registry", args.project),
-        }
+    eprintln!(
+        "Attaching '{}' to '{}'; this can take several minutes.",
+        terminal_text(&project),
+        terminal_text(&row.title)
+    );
+    let body = AttachProjectBody {
+        project,
+        attach_existing_branch: args.attach_existing_branch,
+        expected_profile: Some(row.profile),
     };
-
-    let on_existing = if args.attach_existing_branch {
-        crate::session::attach_project::ExistingBranch::Attach
-    } else {
-        crate::session::attach_project::ExistingBranch::Refuse
-    };
-
-    let plan = crate::session::attach_project::plan(inst, profile, &repo_path, on_existing)?;
-    let restarts = crate::session::attach_project::needs_restart(&plan, is_sandboxed);
-    let quiesced = if restarts {
-        println!("Stopping '{title}' so its working directory can move...");
-        crate::session::attach_project::quiesce_for_conversion(&storage, inst)?
-    } else {
-        crate::session::attach_project::Quiesced::default()
-    };
-
-    let outcome = match crate::session::attach_project::attach_planned(
-        &storage,
-        &id,
-        inst,
-        plan,
-        quiesced.lifecycle_generation,
-    ) {
-        Ok(outcome) => outcome,
-        Err(e) => {
-            crate::session::attach_project::resume_after_conversion(&storage, &id, quiesced);
-            return Err(e);
-        }
-    };
-
-    println!("Attached '{}' to session '{}'", outcome.repo.name, title);
-    println!("  Worktree: {}", outcome.repo.worktree_path);
+    let outcome = daemon
+        .attach_session_project(&row.id, &body, &info.epoch)
+        .await
+        .map_err(|error| add_project_error(error, &row.id))?
+        .outcome;
+    let attached = outcome.attached;
+    println!(
+        "Attached '{}' to session '{}'",
+        terminal_text(&attached.name),
+        terminal_text(&row.title)
+    );
+    println!("  Worktree: {}", terminal_text(&attached.worktree_path));
     println!(
         "  Branch:   {} ({})",
-        outcome.repo.branch,
-        if outcome.repo.branch_preexisting {
-            "existing, aoe will not delete it"
-        } else {
+        terminal_text(&attached.branch),
+        if attached.branch_created {
             "created"
+        } else {
+            "existing, aoe will not delete it"
         }
     );
-    if let Some(moved_to) = &outcome.moved_to {
-        println!("  Workspace: {moved_to}");
-        println!(
-            "  This session is now a multi-repo workspace; its working directory moved to the \
-             path above."
-        );
+    if let Some(moved_to) = attached.moved_to {
+        println!("  Workspace: {}", terminal_text(&moved_to));
+        println!("  This session is now a multi-repo workspace; its working directory moved to the path above.");
     }
-    for warning in &outcome.warnings {
-        println!("  Warning:  {warning}");
+    for warning in outcome.warnings {
+        println!("  Warning:  {}", terminal_text(&warning));
     }
-
-    if restarts {
-        println!("Restarting the session so it comes up with the new repo.");
-    } else {
-        println!("The agent is already working in this directory, so nothing was restarted.");
+    match outcome.worker {
+        AttachedWorkerOutcome::Restarted => {
+            println!("The agent restarted with the attached project.")
+        }
+        AttachedWorkerOutcome::NotRunning => println!("No agent restart was needed."),
+        AttachedWorkerOutcome::RestartFailed { message } => {
+            println!(
+                "Project attachment committed, but the agent restart was not confirmed: {}",
+                terminal_text(&message)
+            );
+        }
     }
-    for warning in crate::session::attach_project::resume_after_conversion(&storage, &id, quiesced)
-    {
-        println!("  Warning:  {warning}");
-    }
-
     Ok(())
+}
+
+fn add_project_error(error: DaemonClientError, id: &str) -> anyhow::Error {
+    let message = match error {
+        DaemonClientError::Status { code: Some(code), .. } => match code {
+            ApiErrorCode::ProfileMismatch => "Session changed profiles; no project was attached",
+            ApiErrorCode::SessionRunning => "The session is active; wait for its turn to finish or stop the session first",
+            ApiErrorCode::SessionArchived => "Unarchive the session before attaching a project",
+            ApiErrorCode::SessionTrashed => "Restore the session before attaching a project",
+            ApiErrorCode::AttachBranchExists | ApiErrorCode::AttachProjectRefused => {
+                let mut message = error.to_string();
+                message.retain(|ch| ch == '\n' || !ch.is_control());
+                return anyhow::anyhow!(message);
+            }
+            ApiErrorCode::AttachResumeBound => "The conversation is bound to the current working directory. Clear the resume target before attaching to start a new conversation",
+            ApiErrorCode::RuntimeEpochMismatch => "The Daemon changed before the request; no project was attached",
+            ApiErrorCode::SessionNotFound => "The selected session no longer exists",
+            ApiErrorCode::ReadOnly => "The Daemon is read-only; no project was attached",
+            ApiErrorCode::CityhallMode | ApiErrorCode::AccessPolicyDenied => "Daemon policy refused project attachment",
+            _ => return unknown_add_project_outcome(id),
+        },
+        DaemonClientError::Status { status, .. }
+            if matches!(status, reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN) =>
+        {
+            return anyhow::anyhow!("Project attachment refused (HTTP {status})");
+        }
+        _ => return unknown_add_project_outcome(id),
+    };
+    anyhow::anyhow!("{message}")
+}
+
+fn unknown_add_project_outcome(id: &str) -> anyhow::Error {
+    let id = super::terminal_text(id);
+    anyhow::anyhow!(
+        "Project attachment outcome unconfirmed for session '{id}'; inspect it with `aoe session show --json {}` on the same Daemon and profile before retrying",
+        shell_words::quote(&id),
+    )
 }
 
 async fn set_base(profile: &str, args: SetBaseArgs) -> Result<()> {

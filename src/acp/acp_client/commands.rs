@@ -46,6 +46,30 @@ impl From<Vec<ContentBlock>> for PromptInput {
     }
 }
 
+/// Why a mode switch was not confirmed.
+pub(super) enum ModeFailure {
+    /// The adapter answered that it does not apply the mode.
+    Refused(String),
+    /// The connection ended before the adapter answered.
+    Lost,
+}
+
+impl ModeFailure {
+    /// A connection the SDK ended is `Lost`; any error the adapter sent is a refusal.
+    pub(super) fn from_response_error(error: &agent_client_protocol::Error) -> Self {
+        if agent_client_protocol::is_connection_terminated(error)
+            || agent_client_protocol::is_incoming_transport_closed(error)
+        {
+            Self::Lost
+        } else {
+            Self::Refused(error.to_string())
+        }
+    }
+}
+
+/// Answered `Ok` once the adapter accepts a mode, else with why it was not confirmed.
+pub(super) type ModeConfirmation = oneshot::Sender<Result<(), ModeFailure>>;
+
 /// Commands sent from `AcpClient` methods to the background connection task.
 pub(super) enum ClientCmd {
     Prompt(PromptInput),
@@ -64,7 +88,10 @@ pub(super) enum ClientCmd {
     /// Force-stop now: end the in-flight turn with `user_forced` and let
     /// the drain task kill the worker process group + respawn. See #1727.
     ForceStop,
-    SetMode(String),
+    SetMode {
+        mode_id: String,
+        confirmed: Option<ModeConfirmation>,
+    },
     /// Send `session/set_config_option` for the given (`config_id`,
     /// `value`) pair. The connection task fires the request detached so
     /// the cmd_rx loop keeps polling for Cancel during the round-trip.
