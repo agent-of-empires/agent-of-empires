@@ -6,12 +6,14 @@ use crate::acp::agent_profiles::AgentProfile;
 use crate::acp::background_agent::{spawn_tailer, TailerStart, TranscriptSource};
 use crate::acp::state::{BackgroundTaskLaunch, Event, RateLimitInfo, SubagentRecord, TurnIdentity};
 use crate::acp::task_transcript::{spawn_task_tailer, ActiveTasks};
-use agent_client_protocol::v1::schema::{ContentBlock, SessionId, SessionUpdate};
+use agent_client_protocol::v1::schema::{
+    ContentBlock, PromptResponse, SessionId, SessionUpdate, StopReason,
+};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::{mpsc, watch};
-use tracing::debug;
+use tracing::{debug, info};
 
 use crate::acp::acp_client::aoe_ingress::{AoeIngress, Ingested};
 use crate::acp::acp_client::between_prompt::BetweenPromptTracker;
@@ -21,7 +23,8 @@ use crate::acp::acp_client::lifecycle::{
 use crate::acp::acp_client::pre_assignment::PreAssignment;
 use crate::acp::acp_client::rate_limit::{
     captured_rate_limit_reset, classify_rate_limit_error, record_primitive_rate_limit,
-    record_rate_limit_report, turn_error_limit, AgentTurnText,
+    record_rate_limit_report, take_rate_limit_from_captured_rejection, turn_error_limit,
+    AgentTurnText,
 };
 use crate::acp::acp_client::session_identity::{Admitted, SessionIngress};
 use crate::acp::acp_client::session_sandbox::SessionSandbox;
@@ -856,6 +859,37 @@ impl Shared {
         }
     }
 
+    /// The adapter can end a limited turn normally, so a still-future rejected
+    /// window captured during it is the only evidence; park like the error path.
+    /// A turn ending in error parks on a kept window only when the proxy handles `rate_limit`.
+    pub(super) fn completion_rate_limit(
+        &self,
+        result: &Result<PromptResponse, agent_client_protocol::Error>,
+    ) -> Option<RateLimitInfo> {
+        let shared = self;
+        match result {
+            Err(error) => {
+                let limit = shared.prompt_error_limit(error, crate::time::Timestamp::now());
+                if limit.is_some() || !shared.aoe.handles(Handled::RateLimit) {
+                    return limit;
+                }
+            }
+            Ok(response) if matches!(response.stop_reason, StopReason::Cancelled) => return None,
+            Ok(_) => {}
+        }
+        let info = take_rate_limit_from_captured_rejection(
+            &shared.rate_limit_rejections,
+            crate::time::Timestamp::now(),
+        )?;
+        info!(
+            target: "acp.protocol",
+            session = %shared.session_label,
+            resets_at = ?info.resets_at,
+            "prompted turn ended on a rejected rate-limit window; parking session"
+        );
+        Some(info)
+    }
+
     /// Whether a failed prompt reports a missing login, by the same precedence.
     pub(super) fn prompt_needs_auth(&self, error: &agent_client_protocol::Error) -> bool {
         match self
@@ -987,7 +1021,6 @@ mod tests {
     /// windows share one capture map, so the turn parks once on the latest reset.
     #[tokio::test]
     async fn a_handled_rate_limit_skips_the_claude_meta_and_parks_once() {
-        use crate::acp::acp_client::rate_limit::take_rate_limit_from_captured_rejection;
         use serde_json::json;
         let claude_reset = 4_070_905_200_i64; // An hour before the primitive's reset.
         for (handles, want) in [
@@ -1026,6 +1059,24 @@ mod tests {
                 || take_rate_limit_from_captured_rejection(&shared.rate_limit_rejections, now);
             assert_eq!(take().map(|info| info.kind).as_deref(), Some("seven_day"));
             assert!(take().is_none(), "{handles:?}: parks once");
+        }
+    }
+
+    /// A turn ending in error parks on a kept rejected window only when the proxy handles
+    /// `rate_limit`; otherwise the error text alone decides.
+    #[tokio::test]
+    async fn an_errored_turn_parks_on_a_kept_window_only_when_rate_limit_is_handled() {
+        let plain = agent_client_protocol::Error::internal_error().data("boom");
+        for (handles, parks) in [(&[Handled::RateLimit][..], true), (&[][..], false)] {
+            let (shared, _event_rx) = echo_shared(false);
+            shared.aoe.begin_connection(true, handles);
+            shared
+                .rate_limit_rejections
+                .lock()
+                .unwrap()
+                .insert("seven_day".into(), 4_070_905_200);
+            let got = shared.completion_rate_limit(&Err(plain.clone()));
+            assert_eq!(got.is_some(), parks, "{handles:?}");
         }
     }
 

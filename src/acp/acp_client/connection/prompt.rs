@@ -24,10 +24,7 @@ use crate::acp::acp_client::errors::{
 };
 use crate::acp::acp_client::lifecycle::{LifecycleSignal, OffProtocolWorkKind};
 use crate::acp::acp_client::opencode::recover_opencode_prompt_error;
-use crate::acp::acp_client::rate_limit::{
-    clear_captured_rejections, is_unsupported_session_error,
-    take_rate_limit_from_captured_rejection,
-};
+use crate::acp::acp_client::rate_limit::{clear_captured_rejections, is_unsupported_session_error};
 use crate::acp::acp_client::reset::ResetSessionOutcome;
 use crate::acp::acp_client::steer::{SteerOutcome, SteerRequest};
 use crate::acp::acp_client::turns::CancelOutcome;
@@ -417,7 +414,7 @@ impl Session {
             turn.flags.prompt_cancelled = matches!(response.stop_reason, StopReason::Cancelled);
             turn.flags.agent_stop_reason = Some(response.stop_reason);
         }
-        if let Some(info) = self.completion_rate_limit(&res) {
+        if let Some(info) = self.shared.completion_rate_limit(&res) {
             turn.flags.rate_limit = Some(info);
             turn.flags.shutdown = true;
             return Ok(Flow::Break);
@@ -475,33 +472,6 @@ impl Session {
             debug!(target: "acp.protocol", %error, "cancel after a rejected prompt failed");
         }
         Ok(Flow::Break)
-    }
-
-    /// The adapter can end a limited turn normally, so a still-future rejected
-    /// window captured during it is the only evidence; park like the error path.
-    pub(super) fn completion_rate_limit(
-        &self,
-        result: &AcpResult<PromptResponse>,
-    ) -> Option<RateLimitInfo> {
-        let shared = &self.shared;
-        match result {
-            Err(error) => {
-                return shared.prompt_error_limit(error, crate::time::Timestamp::now());
-            }
-            Ok(response) if matches!(response.stop_reason, StopReason::Cancelled) => return None,
-            Ok(_) => {}
-        }
-        let info = take_rate_limit_from_captured_rejection(
-            &shared.rate_limit_rejections,
-            crate::time::Timestamp::now(),
-        )?;
-        info!(
-            target: "acp.protocol",
-            session = %shared.session_label,
-            resets_at = ?info.resets_at,
-            "prompted turn ended on a rejected rate-limit window; parking session"
-        );
-        Some(info)
     }
 
     /// Starts the cancel escalation grace once and returns its deadline; a
