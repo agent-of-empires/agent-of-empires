@@ -35,8 +35,8 @@ const profiles = [
   { name: "Beta", is_default: false },
 ];
 const settings = {
-  Alpha: { session: { default_tool: "fake-agent", yolo_mode_default: false }, worktree: { enabled: false } },
-  Beta: { session: { default_tool: "fake-agent", yolo_mode_default: true }, worktree: { enabled: true } },
+  Alpha: { session: { default_tool: "mock-agent", yolo_mode_default: false }, worktree: { enabled: false } },
+  Beta: { session: { default_tool: "mock-agent", yolo_mode_default: true }, worktree: { enabled: true } },
 };
 
 test("focus refresh retains the acknowledged registry on failure and closes writes on served-profile change", async ({

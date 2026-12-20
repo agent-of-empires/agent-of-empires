@@ -84,9 +84,10 @@ export async function launch(page: Page) {
     .click();
 }
 
+/** A worktree- and sandbox-capable mock; not the real host-only `fake-agent`. */
 export const FAKE_AGENT = {
-  name: "fake-agent",
-  binary: "fake-agent",
+  name: "mock-agent",
+  binary: "mock-agent",
   host_only: false,
   installed: true,
   install_hint: "",

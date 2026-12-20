@@ -180,7 +180,7 @@ test.describe("scratch sessions", () => {
     // The server provisions the directory, so no path is sent.
     await expect.poll(() => created[0]?.scratch).toBe(true);
     expect(created[0]?.path).toBe("");
-    expect(created[0]?.tool).toBe("fake-agent");
+    expect(created[0]?.tool).toBe("mock-agent");
   });
 });
 

@@ -29,7 +29,7 @@ test.describe("essentials", () => {
     await expect(page.getByRole("button", { name: "Next" })).toHaveCount(0);
     await setTitle(page, "kbd-launch");
     await page.keyboard.press("ControlOrMeta+Enter");
-    await expect.poll(() => created[0]?.tool).toBe("fake-agent");
+    await expect.poll(() => created[0]?.tool).toBe("mock-agent");
     expect(created[0]?.path).toBe("/tmp/example");
     expect(created[0]?.worktree_enabled).toBe(true);
     // The branch derives server-side from the title unless edited.
@@ -334,7 +334,7 @@ test.describe("agents and presets", () => {
       profileSettings: {
         "yolo-sandbox": {
           sandbox: { enabled_by_default: true, environment: ["FOO=bar"] },
-          session: { yolo_mode_default: true, default_tool: "fake-agent" },
+          session: { yolo_mode_default: true, default_tool: "mock-agent" },
         },
       },
     });
@@ -367,7 +367,7 @@ test.describe("agents and presets", () => {
     };
     const created = await startWizard(page, {
       agents: [
-        { ...FAKE_AGENT, kind: "builtin", installed: false, install_hint: "install fake-agent" },
+        { ...FAKE_AGENT, kind: "builtin", installed: false, install_hint: "install mock-agent" },
         { ...FAKE_AGENT, name: "remote-helper", kind: "custom", binary: hidden[0], acp_capable: false },
       ],
     });
@@ -376,8 +376,8 @@ test.describe("agents and presets", () => {
     await openPanel(page, "Agent");
     await expect(w.getByText("No agents installed")).toHaveCount(0);
     await expect(w.getByRole("button", { name: /remote-helper/ })).toContainText("Custom");
-    // Anchored: the recent-project row's label also mentions the seed's fake-agent tool.
-    await expect(w.getByRole("button", { name: /^fake-agent/ })).toHaveCount(0);
+    // Anchored: the recent-project row's label also mentions the seed session's tool.
+    await expect(w.getByRole("button", { name: /^mock-agent/ })).toHaveCount(0);
     await closePanel(page);
 
     await selectAgent(page, /remote-helper/);
