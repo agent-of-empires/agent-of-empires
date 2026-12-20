@@ -106,6 +106,7 @@ impl HomeView {
     fn hover_preview_allowed(&self, id: &str) -> bool {
         self.live_send.is_none()
             && !self.has_non_live_send_overlay()
+            && !self.system_health_open
             && !self
                 .structured_preview
                 .as_ref()
