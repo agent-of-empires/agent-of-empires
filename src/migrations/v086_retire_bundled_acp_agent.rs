@@ -28,6 +28,11 @@ pub(crate) fn run_in(app_dir: &Path) -> Result<()> {
         if !path.exists() {
             continue;
         }
+        // `rewrite` fails on a file that is not UTF-8, and a repoint is not
+        // worth blocking boot over.
+        if std::fs::read(&path).is_ok_and(|bytes| std::str::from_utf8(&bytes).is_err()) {
+            continue;
+        }
         let profile = path.parent().filter(|dir| *dir != app_dir);
         let _lock = profile
             .map(|dir| acquire_storage_flock(dir, PROFILE_CONFIG_LOCK_FILENAME))
