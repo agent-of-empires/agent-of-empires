@@ -16,7 +16,13 @@ import {
   type WriteResult,
 } from "../lib/api";
 import type { GroupMove, GroupOrder } from "../lib/groupOrder";
-import { isServerDown, noteDaemonChanged, setServerDown } from "../lib/connectionState";
+import {
+  isServerDown,
+  noteDaemonChanged,
+  setAuthLockout,
+  setServerDown,
+  wasAuthRejected,
+} from "../lib/connectionState";
 import { hiddenLongEnough, listen } from "./domEvents";
 import {
   applyViewPatch,
@@ -250,7 +256,7 @@ export function useSessions() {
   );
 
   const applyResult = useCallback(
-    (data: SessionsEnvelope | null) => {
+    (data: SessionsEnvelope | null, authRejected = false) => {
       setLoaded(true);
       if (data !== null) {
         setError(false);
@@ -350,7 +356,10 @@ export function useSessions() {
         for (const listener of sharedReadListeners.current) listener(read);
       } else {
         setError(true);
-        setServerDown(true);
+        if (!authRejected) {
+          setAuthLockout(null);
+          setServerDown(true);
+        }
       }
     },
     [noteSeen],
@@ -461,16 +470,18 @@ export function useSessions() {
       controller = request;
       deadline = setTimeout(() => {
         request.abort();
-        applyResult(null);
+        applyResult(null, wasAuthRejected(request.signal));
         scheduleNext();
       }, POLL_DEADLINE_MS);
       let data = await fetchSessions(request.signal);
       // Firefox reports a read whose connection was cut, where Chromium resends it: read once more, within the
-      // same deadline, before saying down.
-      if (data === null && controller === request) data = await fetchSessions(request.signal);
+      // same deadline, before saying down. A known auth rejection is not a connection cut.
+      if (data === null && controller === request && !wasAuthRejected(request.signal)) {
+        data = await fetchSessions(request.signal);
+      }
       if (controller !== request) return;
       clearTimeout(deadline);
-      applyResult(data);
+      applyResult(data, wasAuthRejected(request.signal));
       if (poll) void syncTrash();
       scheduleNext();
     };
