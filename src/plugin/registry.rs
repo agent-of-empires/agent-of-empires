@@ -139,13 +139,15 @@ pub(super) fn grant_covers(
             .all(|c| grant.capabilities.iter().any(|g| g == c.as_str()))
 }
 
+type FolderListing = std::sync::OnceLock<Option<Arc<PageFolder>>>;
+
 pub struct PluginRegistry {
     plugins: Vec<LoadedPlugin>,
     load_errors: Vec<String>,
     /// The hash of each page's file, by page URL.
     page_revisions: HashMap<String, String>,
     /// Listed when first asked for, by plugin and folder; `None` when it could not be.
-    page_folders: std::sync::Mutex<HashMap<(String, String), Option<Arc<PageFolder>>>>,
+    page_folders: std::sync::Mutex<HashMap<(String, String), Arc<FolderListing>>>,
 }
 
 fn page_revisions(plugins: &[LoadedPlugin]) -> HashMap<String, String> {
@@ -245,23 +247,24 @@ impl PluginRegistry {
 
     /// The files a page's document may load. Reads the folder the first time, so call it where blocking is fine.
     pub fn page_folder(&self, plugin: &LoadedPlugin, folder: &str) -> Option<Arc<PageFolder>> {
-        let folders = || {
-            self.page_folders
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-        };
-        let key = (plugin.id().to_string(), folder.to_string());
-        if let Some(listed) = folders().get(&key) {
-            return listed.clone();
-        }
-        // Listed without the lock, which every page and file request takes.
-        let listed = PageFolder::list(plugin.id(), plugin.dir.as_ref()?, folder)
-            .inspect_err(|error| {
-                tracing::warn!(target: "plugin.page", plugin = plugin.id(), folder, "page files are not served: {error:#}");
+        let listing = self
+            .page_folders
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .entry((plugin.id().to_string(), folder.to_string()))
+            .or_default()
+            .clone();
+        // Outside the lock that every page and file request takes; callers for this folder share one walk.
+        listing
+            .get_or_init(|| {
+                PageFolder::list(plugin.id(), plugin.dir.as_ref()?, folder)
+                    .inspect_err(|error| {
+                        tracing::warn!(target: "plugin.page", plugin = plugin.id(), folder, "page files are not served: {error:#}");
+                    })
+                    .ok()
+                    .map(Arc::new)
             })
-            .ok()
-            .map(Arc::new);
-        folders().entry(key).or_insert(listed).clone()
+            .clone()
     }
 }
 
