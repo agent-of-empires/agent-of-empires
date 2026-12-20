@@ -1274,7 +1274,11 @@ describe("sendPrompt outcomes", () => {
     });
     act(() => result.current.removeQueuedPrompt(rows[0]!.id));
     expect(result.current.state.queuedPrompts).toMatchObject([{ id: rows[0]!.id, held: true }]);
-    await waitFor(() => expect(result.current.state.interactionError?.message).toMatch(/could not remove/i));
+    await waitFor(() =>
+      expect(result.current.state.interactionError?.message).toBe(
+        "Could not remove the queued message. It may still be sent.",
+      ),
+    );
   });
 
   it.each([204, 403, 500])("keeps the held row visible until Clear all settles with %i", async (status) => {
@@ -1571,6 +1575,8 @@ describe("server queue", () => {
   let dropQueuePostReply: boolean;
   // Holds a removal before it is applied.
   let queueRemovalHeld: Promise<void> | null;
+  // "lost" removes the row and loses the reply; a status or "network" leaves it queued.
+  let queueRemovalReply: "ok" | "lost" | "network" | number;
   let clearReply: "ok" | "refused" | "lost" | "network" | number;
   let promptReplyHeld: Promise<void> | null;
   // Holds a PATCH before it is applied.
@@ -1601,6 +1607,7 @@ describe("server queue", () => {
     queuePostUncommitted = null;
     dropQueuePostReply = false;
     queueRemovalHeld = null;
+    queueRemovalReply = "ok";
     clearReply = "ok";
     promptReplyHeld = null;
     queuePatchHeld = null;
@@ -1654,9 +1661,12 @@ describe("server queue", () => {
         if ((method === "DELETE" && item) || (method === "PATCH" && !item)) {
           const apply = () => {
             if (item) {
+              if (queueRemovalReply === "network") throw new TypeError("connection lost");
+              if (typeof queueRemovalReply === "number") return new Response("no", { status: queueRemovalReply });
               if (!queue.delete(decodeURIComponent(item))) {
                 return new Response("queued prompt not found", { status: 404 });
               }
+              if (queueRemovalReply === "lost") throw new TypeError("response lost");
             } else {
               if (clearReply === "network") throw new Error("connection lost");
               if (typeof clearReply === "number") return new Response("clear failed", { status: clearReply });
@@ -3239,6 +3249,62 @@ describe("server queue", () => {
     await waitFor(() => expect(dropped).toEqual([["q1"], ["q2"]]));
     expect(serverQueue.has("q3")).toBe(true);
     unsubscribe();
+    hook.unmount();
+  });
+
+  const REMOVE_FAILED = "Could not remove the queued message. It may still be sent.";
+
+  it.each([
+    ["a refusal with the row still queued", { reply: 500 }, true],
+    ["no answer with the row still queued", { reply: "network" }, true],
+    ["a refusal with no readable queue", { reply: 500, listFails: true }, true],
+    ["no answer after the row was removed", { reply: "lost" }, false],
+    ["a row that was already delivered", { reply: "ok", delivered: true }, false],
+    ["a held row that is already gone", { reply: "ok", delivered: true, held: true }, false],
+  ] as const)("a removal that meets %s", async (name, { reply, ...opts }, reported) => {
+    const { listFails, delivered, held } = { listFails: false, delivered: false, held: false, ...opts };
+    serverQueue.set("q1", row("q1", "first", held ? { held } : {}));
+    const hook = await openSession(`sess-remove-${name.replaceAll(" ", "-")}`);
+    const shown = () => hook.result.current.state.queuedPrompts.map((q) => q.id);
+    await waitFor(() => expect(shown()).toEqual(["q1"]));
+
+    queueRemovalReply = reply;
+    queueListFails = listFails;
+    if (delivered) serverQueue.delete("q1");
+    await act(async () => hook.result.current.removeQueuedPrompt("q1"));
+    await flushAsync();
+
+    if (reported) await waitFor(() => expect(hook.result.current.state.interactionError?.message).toBe(REMOVE_FAILED));
+    else expect(hook.result.current.state.interactionError).toBeNull();
+    await waitFor(() => expect(shown()).toEqual(reported ? ["q1"] : []));
+    hook.unmount();
+  });
+
+  it("says nothing when a removal fails during the row's POST and works after it", async () => {
+    const post = Promise.withResolvers<void>();
+    const started = Promise.withResolvers<void>();
+    queuePostHeld = post.promise;
+    queuePostStarted = started.resolve;
+    workerDown = true;
+    const hook = await openSession("sess-remove-during-post");
+    let sending!: Promise<PromptSendOutcome>;
+    act(() => void (sending = hook.result.current.sendPrompt("run the tests")));
+    await started.promise;
+    const shown = () => hook.result.current.state.queuedPrompts;
+    await waitFor(() => expect(shown()).toHaveLength(1));
+
+    queueRemovalReply = 500;
+    await act(async () => hook.result.current.removeQueuedPrompt(shown()[0]!.id));
+    await flushAsync();
+    expect(hook.result.current.state.interactionError).toBeNull();
+    queueRemovalReply = "ok";
+    await act(async () => post.resolve());
+
+    expect(await sending).toMatchObject({ kind: "refused" });
+    await flushAsync();
+    expect(serverQueue.size).toBe(0);
+    expect(shown()).toEqual([]);
+    expect(hook.result.current.state.interactionError).toBeNull();
     hook.unmount();
   });
 

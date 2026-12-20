@@ -305,7 +305,7 @@ const requestCases: RequestCase[] = [
     () => api.editServerQueuedPrompt("s1", "q1", "edited"),
     { body: { text: "edited" }, result: "saved" },
   ],
-  ["DELETE /api/sessions/a%2Fb/queue/c%20d", () => api.removeServerQueuedPrompt("a/b", "c d"), { result: true }],
+  ["DELETE /api/sessions/a%2Fb/queue/c%20d", () => api.removeServerQueuedPrompt("a/b", "c d"), { result: "removed" }],
   ["GET /api/devices", () => api.fetchDevices()],
   ["DELETE /api/login/sessions/sess%2F1", () => api.revokeDevice("sess/1"), { result: true }],
   ["POST /api/login/logout-all", () => api.signOutAllDevices(), { result: true }],
@@ -1040,6 +1040,18 @@ it("callPluginWorker gives up on a reply whose body stalls, later than any decla
   } finally {
     timeout.mockRestore();
   }
+});
+
+describe("removeServerQueuedPrompt", () => {
+  it("tells a row that is gone from a removal that failed", async () => {
+    const remove = () => api.removeServerQueuedPrompt("s1", "q1");
+    fetchSpy.mockResolvedValueOnce(new Response("queued prompt not found", { status: 404 }));
+    expect(await remove()).toBe("gone");
+    fetchSpy.mockResolvedValueOnce(new Response("not saved", { status: 500 }));
+    expect(await remove()).toBe("failed");
+    fetchSpy.mockRejectedValueOnce(new TypeError("offline"));
+    expect(await remove()).toBe("failed");
+  });
 });
 
 describe("queue Clear receipts", () => {

@@ -2486,8 +2486,17 @@ export async function editServerQueuedPrompt(
 }
 
 /** Remove one queued prompt (DELETE /queue/{id}). */
-export async function removeServerQueuedPrompt(sessionId: string, promptId: string): Promise<boolean> {
-  return fetchOk(queuePath(sessionId, promptId), { method: "DELETE" });
+export async function removeServerQueuedPrompt(
+  sessionId: string,
+  promptId: string,
+): Promise<"removed" | "gone" | "failed"> {
+  try {
+    const response = await fetch(queuePath(sessionId, promptId), { method: "DELETE" });
+    if (response.ok) return "removed";
+    return response.status === 404 ? "gone" : "failed";
+  } catch {
+    return "failed";
+  }
 }
 
 /** Retry an unconfirmed Clear once with its original scope. */
