@@ -668,6 +668,12 @@ pub struct AgentCaptureDeclaration {
     pub backend: AgentCaptureBackend,
     pub host: AgentCaptureContext,
     pub sandbox: AgentCaptureContext,
+    /// The host mints the conversation id and passes it through `resume.new_session`.
+    /// Requires API 62, `resume = flag_pair` and `backend = "extension_sidecar"`. The host
+    /// mints only where the context in use (`sandbox` in a sandboxed session, else `host`)
+    /// is `pane_scoped`; `unsupported` mints nothing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub preassign: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

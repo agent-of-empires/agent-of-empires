@@ -44,6 +44,7 @@ static CLAUDE: LazyLock<AgentDef<'static>> = LazyLock::new(|| {
             backend: SessionCaptureBackend::Claude,
             host: SessionCaptureContext::PaneScoped,
             sandbox: SessionCaptureContext::PaneScoped,
+            preassign: false,
         }),
     });
     definition

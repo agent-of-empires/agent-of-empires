@@ -1461,10 +1461,12 @@ export function fetchPluginPane(
   });
 }
 
-/** Lets the next frame load of a page's `url` authenticate when device binding is on; the ticket rides an HttpOnly cookie. */
-export async function mintPluginPageTicket(url: string): Promise<boolean> {
+/** The address to frame a page's `url` at, or null when refused. With token sign-in it carries a one-time ticket; with device binding the ticket rides an HttpOnly cookie. */
+export async function mintPluginPageTicket(url: string): Promise<string | null> {
   const reply = await send(`${url}/ticket`, { method: "POST" }).catch(() => null);
-  return reply?.ok ?? false;
+  if (!reply?.ok) return null;
+  const ticket = stringField(reply.payload, "ticket");
+  return ticket ? `${url}?ticket=${ticket}` : url;
 }
 
 export async function setPluginEnabled(id: string, enabled: boolean): Promise<PluginToggleResult> {
@@ -2513,8 +2515,17 @@ export async function editServerQueuedPrompt(
 }
 
 /** Remove one queued prompt (DELETE /queue/{id}). */
-export async function removeServerQueuedPrompt(sessionId: string, promptId: string): Promise<boolean> {
-  return fetchOk(queuePath(sessionId, promptId), { method: "DELETE" });
+export async function removeServerQueuedPrompt(
+  sessionId: string,
+  promptId: string,
+): Promise<"removed" | "gone" | "failed"> {
+  try {
+    const response = await fetch(queuePath(sessionId, promptId), { method: "DELETE" });
+    if (response.ok) return "removed";
+    return response.status === 404 ? "gone" : "failed";
+  } catch {
+    return "failed";
+  }
 }
 
 /** Retry an unconfirmed Clear once with its original scope. */
