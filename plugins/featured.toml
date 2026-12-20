@@ -126,7 +126,7 @@ versions = {"0.5.0" = "sha256:a2d718a00808b815ae6f3dcd7b05f6a81fdb6fedf642cb8883
 # plugin-opencode v0.1.1 @ 84a4049
 [plugins."agent-of-empires.opencode"]
 source = "gh:agent-of-empires/plugin-opencode"
-versions = {"0.1.0" = "sha256:78526b6fae6810aaa8396b524af2209c23a5a390de6ac18412f045f24aaa274d", "0.1.1" = "sha256:1b3a12924f0835cc0f08d715206cabd51f726b90d1535f3047cddd59092821c2", "0.2.0" = "sha256:f2eab420597425cda341e811d9850db96a19bdd7f4eba7093c5057d8bfebc942"}
+versions = {"0.1.0" = "sha256:78526b6fae6810aaa8396b524af2209c23a5a390de6ac18412f045f24aaa274d", "0.1.1" = "sha256:1b3a12924f0835cc0f08d715206cabd51f726b90d1535f3047cddd59092821c2", "0.2.0" = "sha256:f2eab420597425cda341e811d9850db96a19bdd7f4eba7093c5057d8bfebc942", "0.2.1" = "sha256:412fb6a86a8523de4431c6e033043910627d4e76606ac8b0c4dad318b8153fc5"}
 
 # Released and pinned at `v0.1.1`, so an install with no `@ref` resolves that
 # tag instead of a moving default branch.
