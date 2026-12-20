@@ -2,7 +2,7 @@
 
 use super::*;
 
-use crate::server::session_service::SessionService;
+use crate::server::session_service::{SessionService, TerminalPromptBlocker};
 
 #[derive(Deserialize)]
 pub struct SendMessageRequest {
@@ -30,6 +30,8 @@ pub(crate) enum SendKeysError {
     InputLineBusy,
     /// The agent is showing a dialog of its own, drawn over that input box.
     AgentBlocked,
+    /// Claude Code is on a first-run question, where Enter exits it.
+    FirstRunDialog(TerminalPromptBlocker),
     Gone,
     Tmux(anyhow::Error),
     Preparation {
@@ -529,21 +531,28 @@ async fn send_terminal_message_inner(
             // dialog can replace the ready caption, so the plugin's blocked markers are checked
             // during both waits: a refusal must not wait out the readiness budget.
             let blocked = instance.blocked_markers();
-            let is_declared = |screen: &str| {
-                crate::server::session_service::TerminalPromptBlocker::declared(&blocked, screen)
-                    .is_some()
+            let is_declared =
+                |screen: &str| TerminalPromptBlocker::declared(&blocked, screen).is_some();
+            let ready = instance.ready_markers();
+            // A conversation can quote a first-run question; with the input box up it is not one.
+            let first_run = |screen: &str| {
+                let shown = screen.to_lowercase();
+                if ready.iter().any(|marker| shown.contains(marker)) {
+                    return None;
+                }
+                TerminalPromptBlocker::detect(&instance.tool, screen, || {
+                    instance.pre_trust_in_effect()
+                })
             };
             match session.wait_until_ready_in_unless(
                 pane,
                 std::time::Duration::from_secs(5),
-                &instance.ready_markers(),
-                is_declared,
+                &ready,
+                |screen| {
+                    first_run(screen).or_else(|| TerminalPromptBlocker::declared(&blocked, screen))
+                },
             ) {
-                crate::tmux::ReadyIn::Blocked => {
-                    return Err(anyhow::Error::new(
-                        crate::server::session_service::TerminalPromptBlocker::DeclaredBlock,
-                    ))
-                }
+                crate::tmux::ReadyIn::Blocked(blocker) => return Err(blocker.into()),
                 crate::tmux::ReadyIn::PaneGone => {
                     return Err(anyhow::Error::new(TerminalNotRunning))
                 }
@@ -560,9 +569,7 @@ async fn send_terminal_message_inner(
                 crate::tmux::InputLineWait::Cleared => {}
                 crate::tmux::InputLineWait::Busy => return Err(anyhow::Error::new(InputLineBusy)),
                 crate::tmux::InputLineWait::Blocked => {
-                    return Err(anyhow::Error::new(
-                        crate::server::session_service::TerminalPromptBlocker::DeclaredBlock,
-                    ))
+                    return Err(TerminalPromptBlocker::DeclaredBlock.into())
                 }
                 // The pane went unreadable, so nothing shows it is free of a dialog. Same
                 // refusal the readiness wait gives a pane it cannot reach.
@@ -624,11 +631,11 @@ async fn send_terminal_message_inner(
             SendKeysError::NotRunning
         } else if error.is::<InputLineBusy>() {
             SendKeysError::InputLineBusy
-        } else if matches!(
-            error.downcast_ref::<crate::server::session_service::TerminalPromptBlocker>(),
-            Some(crate::server::session_service::TerminalPromptBlocker::DeclaredBlock)
-        ) {
-            SendKeysError::AgentBlocked
+        } else if let Some(blocker) = error.downcast_ref::<TerminalPromptBlocker>() {
+            match blocker {
+                TerminalPromptBlocker::DeclaredBlock => SendKeysError::AgentBlocked,
+                first_run => SendKeysError::FirstRunDialog(*first_run),
+            }
         } else if let Some(response) = super::lifecycle::lifecycle_rejection(&state, &error) {
             SendKeysError::Preparation {
                 response: Box::new(response),
@@ -671,6 +678,9 @@ impl IntoResponse for TerminalSendError {
                 crate::daemon::ApiErrorCode::AgentBlocked,
                 "The agent is showing a dialog of its own, so the message was not typed",
             ),
+            SendKeysError::FirstRunDialog(blocker) => {
+                crate::server::api::api_error_with_code_header(blocker.code(), blocker.to_string())
+            }
             SendKeysError::Preparation { response, .. } => *response,
             SendKeysError::Transient(status) => (
                 StatusCode::CONFLICT,
