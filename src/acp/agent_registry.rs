@@ -362,6 +362,22 @@ impl AgentRegistry {
                 }
                 continue;
             }
+            if let (Some(dir), Some(adapter)) =
+                (plugin.dir.as_deref(), agent.spec.plugin_adapter.as_mut())
+            {
+                // `granted` means the grant's digests equal the ones computed from disk.
+                adapter.granted_digest = plugin
+                    .granted
+                    .then(|| {
+                        crate::plugin::agent_integration::adapter_digests(
+                            dir,
+                            &plugin.manifest.agent_integrations,
+                        )
+                        .ok()?
+                        .remove(&acp.id)
+                    })
+                    .flatten();
+            }
             agent.provenance = Provenance::of_plugin(plugin.validation);
             agent.declared_profile = profile.cloned();
             for id in replaced {
@@ -659,6 +675,46 @@ mod tests {
 
     fn registry_of(plugins: Vec<crate::plugin::LoadedPlugin>) -> AgentRegistry {
         AgentRegistry::with_snapshot(&crate::plugin::PluginRegistry::from_test_plugins(plugins))
+    }
+
+    #[test]
+    fn plugin_adapter_carries_a_digest_only_under_a_covering_grant() {
+        use aoe_plugin_api::agent_integration::AcpAdapter;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = plugin_dir(temp.path(), "acme");
+        std::fs::create_dir_all(dir.join("adapter")).unwrap();
+        std::fs::write(dir.join("adapter/package.json"), "{}").unwrap();
+        std::fs::write(dir.join("adapter/package-lock.json"), "{}").unwrap();
+        let declared = |granted: bool| {
+            let mut loaded = acp_plugin("acme.zeta", "zzzeta", "zeta-acp", &[], &dir);
+            loaded.granted = granted;
+            loaded.manifest.agent_integrations[0]
+                .acp
+                .as_mut()
+                .unwrap()
+                .adapter = Some(AcpAdapter {
+                upstream_package: "@acme/zeta-acp".into(),
+                upstream_pin: "2.1.0".into(),
+                package_dir: "adapter".into(),
+                binary: None,
+                agent_cli: None,
+            });
+            loaded
+        };
+        let digest = |granted| {
+            let registry = registry_of(vec![declared(granted)]);
+            let agent = registry.resolved("zeta-acp").unwrap();
+            agent.spec.plugin_adapter.clone().unwrap().granted_digest
+        };
+        let expected = crate::plugin::agent_integration::adapter_digests(
+            &dir,
+            &declared(true).manifest.agent_integrations,
+        )
+        .unwrap()
+        .remove("zeta-acp");
+        assert!(expected.is_some());
+        assert_eq!(digest(true), expected);
+        assert_eq!(digest(false), None);
     }
 
     #[test]
