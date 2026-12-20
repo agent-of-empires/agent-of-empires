@@ -379,6 +379,7 @@ pub(super) async fn agent_target_response(
     if instance.is_structured() {
         return StatusCode::BAD_REQUEST.into_response();
     }
+    let tool = instance.tool.clone();
     if resume_outcome.is_some() {
         instance = match tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
             instance.wait_for_pane_ready()?;
@@ -518,10 +519,19 @@ pub(super) async fn agent_target_response(
         body["resume_outcome"] = resume_outcome.into();
     }
     if let Some(sid) = prior_session_id {
-        body["message"] = format!(
-            "Started fresh; the prior conversation {sid} remains available in the agent's history."
-        )
+        let resume_command = crate::agents::resume_command(&tool, &sid);
+        body["message"] = match &resume_command {
+            Some(command) => format!(
+                "Started fresh; the prior conversation {sid} can be reopened in the agent with `{command}`."
+            ),
+            None => format!(
+                "Started fresh; the prior conversation {sid} remains available in the agent's history."
+            ),
+        }
         .into();
+        if let Some(command) = resume_command {
+            body["resume_command"] = command.into();
+        }
         body["prior_session_id"] = sid.into();
     }
     crate::server::runtime::mutation_response(&snapshot.value.cursor, Json(body))

@@ -3875,6 +3875,7 @@ async fn finish_structured_restart(
                     profile,
                     target: None,
                     prior_session_id: None,
+                    resume_command: None,
                 }),
             )
             .await
@@ -5486,16 +5487,20 @@ async fn prepare_agent_session_inner(
                                 && row.agent_pane.state == crate::session::PanePresence::Alive
                         })
                         .ok_or_else(receipt_unavailable)?;
+                    let prior_session_id = match &outcome {
+                        Some(crate::session::StartOutcome::FreshAfterFailedResume { sid }) => {
+                            Some(sid.clone())
+                        }
+                        _ => None,
+                    };
                     Ok(Some(crate::daemon::RestartOutcome {
                         lifecycle_generation: generation,
                         target: Some(target(name, &profile)),
                         profile,
-                        prior_session_id: match outcome {
-                            Some(crate::session::StartOutcome::FreshAfterFailedResume { sid }) => {
-                                Some(sid)
-                            }
-                            _ => None,
-                        },
+                        resume_command: prior_session_id
+                            .as_deref()
+                            .and_then(|sid| crate::agents::resume_command(&row.tool, sid)),
+                        prior_session_id,
                     }))
                 })
                 .await;
@@ -5539,6 +5544,7 @@ async fn prepare_agent_session_inner(
                 profile,
                 target,
                 prior_session_id: None,
+                resume_command: None,
             }),
         )
         .await;
@@ -5584,11 +5590,21 @@ async fn prepare_agent_session_inner(
         let outcome = if report_start {
             use crate::daemon::TerminalStartOutcome;
             use crate::session::StartOutcome;
+            let tool = state
+                .instances
+                .read()
+                .await
+                .iter()
+                .find(|row| row.id == id)
+                .map(|row| row.tool.clone())
+                .unwrap_or_default();
+            let resume_command = |sid: &str| crate::agents::resume_command(&tool, sid);
             Some(match outcome {
                 None => TerminalStartOutcome::AlreadyReady,
                 Some(StartOutcome::Resumed) => TerminalStartOutcome::Resumed,
                 Some(StartOutcome::Fresh) => match abandoned_session_id {
                     Some(prior_session_id) => TerminalStartOutcome::AssociationReplaced {
+                        resume_command: resume_command(&prior_session_id),
                         prior_session_id,
                         after_failed_resume: false,
                     },
@@ -5596,6 +5612,7 @@ async fn prepare_agent_session_inner(
                 },
                 Some(StartOutcome::FreshAfterFailedResume { sid }) => {
                     TerminalStartOutcome::AssociationReplaced {
+                        resume_command: resume_command(&sid),
                         prior_session_id: sid,
                         after_failed_resume: true,
                     }

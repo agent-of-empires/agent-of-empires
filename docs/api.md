@@ -1392,7 +1392,9 @@ The outgoing worker must exit before its replacement is admitted.
 `aoe-runtime-epoch`, and the session must still be a Terminal session in that
 source profile. It does not move the session. A guarded
 restart that starts fresh after a previous resume failed includes
-`outcome.prior_session_id`; the prior conversation remains in the agent's history.
+`outcome.prior_session_id`. When the agent declares a resume command, the outcome
+also carries `resume_command`, the command that reopens the prior conversation;
+otherwise the prior conversation remains in the agent's history.
 
 ```json
 { "command_override": "my-agent", "extra_args": "--verbose", "unsnooze": true }

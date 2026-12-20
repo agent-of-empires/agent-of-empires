@@ -781,6 +781,7 @@ async fn start_session(profile: &str, args: SessionIdArgs) -> Result<()> {
     if let TerminalStartOutcome::AssociationReplaced {
         prior_session_id,
         after_failed_resume,
+        resume_command,
     } = receipt.outcome
     {
         let reason = if after_failed_resume {
@@ -792,6 +793,12 @@ async fn start_session(profile: &str, args: SessionIdArgs) -> Result<()> {
             "AoE replaced its association with conversation {}{reason}. The original transcript was not deleted.",
             super::terminal_text(&prior_session_id),
         );
+        if let Some(command) = resume_command {
+            println!(
+                "Reopen it in the agent with `{}`.",
+                super::terminal_text(&command)
+            );
+        }
     }
     Ok(())
 }
@@ -1400,7 +1407,7 @@ async fn restart_all_sessions(profile: &str, parallel: usize) -> Result<()> {
 
     let mut succeeded: Vec<(String, String)> = Vec::new();
     let mut failed: Vec<(String, String)> = Vec::new();
-    let mut fresh_after_failed_resume: Vec<(String, String)> = Vec::new();
+    let mut fresh_after_failed_resume: Vec<(String, String, Option<String>)> = Vec::new();
     let mut restarted: Vec<crate::session::Instance> = Vec::new();
     let mut skipped: Vec<(String, String)> = Vec::new();
     while let Some(joined) = join_set.join_next().await {
@@ -1413,6 +1420,10 @@ async fn restart_all_sessions(profile: &str, parallel: usize) -> Result<()> {
             }
         }
         let id = inst_opt.as_ref().map(|i| i.id.clone()).unwrap_or_default();
+        let tool = inst_opt
+            .as_ref()
+            .map(|i| i.tool.clone())
+            .unwrap_or_default();
         if let Some(inst) =
             inst_opt.filter(|_| !matches!(&result, Ok(StartOutcome::Indeterminate { .. })))
         {
@@ -1427,7 +1438,8 @@ async fn restart_all_sessions(profile: &str, parallel: usize) -> Result<()> {
                 failed.push((title, cause.message().to_owned()))
             }
             Ok(StartOutcome::FreshAfterFailedResume { sid }) => {
-                fresh_after_failed_resume.push((title.clone(), sid));
+                let command = crate::agents::resume_command(&tool, &sid);
+                fresh_after_failed_resume.push((title.clone(), sid, command));
                 succeeded.push((id, title));
             }
             Ok(StartOutcome::Resumed | StartOutcome::Fresh) => succeeded.push((id, title)),
@@ -1459,9 +1471,13 @@ async fn restart_all_sessions(profile: &str, parallel: usize) -> Result<()> {
     for (_id, title) in &succeeded {
         println!("  · {}", title);
     }
-    for (title, sid) in &fresh_after_failed_resume {
+    for (title, sid, command) in &fresh_after_failed_resume {
+        let history = match command {
+            Some(command) => format!("reopen the old conversation in the agent with `{command}`"),
+            None => "the old conversation remains in the agent's history".to_owned(),
+        };
         println!(
-            "  · {}: started fresh after a prior resume failed for sid {}; the old conversation remains in the agent's history",
+            "  · {}: started fresh after a prior resume failed for sid {}; {history}",
             title, sid
         );
     }
@@ -1567,8 +1583,15 @@ async fn restart_terminal_session(profile: &str, identifier: &str) -> Result<()>
     let title = super::terminal_text(&row.title);
     if let Some(sid) = receipt.outcome.prior_session_id {
         let sid = super::terminal_text(&sid);
+        let history = match receipt.outcome.resume_command {
+            Some(command) => format!(
+                "reopen the old conversation in the agent with `{}`",
+                super::terminal_text(&command)
+            ),
+            None => "the old conversation remains in the agent's history".to_owned(),
+        };
         println!(
-            "Restarted session: {title} (started fresh after a prior resume failed for sid {sid}; the old conversation remains in the agent's history)"
+            "Restarted session: {title} (started fresh after a prior resume failed for sid {sid}; {history})"
         );
     } else {
         println!("✓ Restarted session: {title}");
