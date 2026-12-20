@@ -418,13 +418,13 @@ fn prior_message_marker(
     }
 }
 
-/// The chunks of `first`'s kind right below `before`, oldest first: the open
-/// message or thought a page starting with `first` continues.
+/// The chunks right below `before`, oldest first, of the message or thought
+/// `events` continues. Failed handoffs, in the page or below it, don't end it.
 fn chunk_run_before(
     store: &crate::acp::event_store::EventStore,
     session_id: &str,
     before: u64,
-    first: &crate::acp::state::Event,
+    events: &[(u64, crate::acp::state::Event)],
     batch: usize,
 ) -> Vec<(u64, crate::acp::state::Event)> {
     use crate::acp::state::Event;
@@ -433,18 +433,20 @@ fn chunk_run_before(
         Event::AgentThoughtChunk { .. } => Some(false),
         _ => None,
     };
+    let labels_only = |event: &Event| matches!(event, Event::PromptHandoffFailed { .. });
     let mut run = Vec::new();
-    if kind(first).is_none() {
+    let first = events.iter().find(|(_, event)| !labels_only(event));
+    let Some(open) = first.and_then(|(_, event)| kind(event)) else {
         return run;
-    }
+    };
     let mut cursor = before;
     loop {
         let page = store.replay_page_before(session_id, cursor, Some(batch));
         for (seq, event) in page.events.into_iter().rev() {
-            if matches!(event, Event::PromptHandoffFailed { .. }) {
+            if labels_only(&event) {
                 continue;
             }
-            if kind(&event) != kind(first) {
+            if kind(&event) != Some(open) {
                 run.reverse();
                 return run;
             }
@@ -466,14 +468,14 @@ fn page_model(
     events: &[(u64, crate::acp::state::Event)],
 ) -> crate::acp::transcript::TranscriptModel {
     use crate::acp::transcript::TranscriptModel;
-    let Some((lowest, first)) = events.first() else {
+    let Some((lowest, _)) = events.first() else {
         return TranscriptModel::new();
     };
     if let Some(grouping) = store.transcript_grouping_before(session_id, *lowest) {
         return TranscriptModel::from_grouping(grouping, lowest - 1);
     }
     let mut model = TranscriptModel::new();
-    let run = chunk_run_before(store, session_id, *lowest, first, ROWS_PRIOR_BATCH);
+    let run = chunk_run_before(store, session_id, *lowest, events, ROWS_PRIOR_BATCH);
     if let Some((seq, prior)) = prior_message_marker_for_page(run.iter().chain(events), |lowest| {
         prior_message_marker(store, session_id, lowest, ROWS_PRIOR_BATCH)
     }) {
@@ -1076,10 +1078,16 @@ done
     }
 
     fn state_with_log(log: &[(u64, Event)]) -> (Arc<AppState>, String) {
+        state_with_capped_log(log, 0)
+    }
+
+    /// With a cap, the store keeps no transcript grouping.
+    fn state_with_capped_log(log: &[(u64, Event)], max_events: usize) -> (Arc<AppState>, String) {
         let inst = crate::session::Instance::new("t", "/tmp");
         let id = inst.id.clone();
         let store = Arc::new(
-            crate::acp::event_store::EventStore::temporary_for_test(0).expect("event store"),
+            crate::acp::event_store::EventStore::temporary_for_test(max_events)
+                .expect("event store"),
         );
         let state = crate::server::test_support::build_test_app_state_impl_with_event_store(
             vec![inst],
@@ -1175,18 +1183,31 @@ done
         }
     }
 
-    /// A page without stored grouping reads the reply it continues from the log.
-    #[test]
-    fn a_failed_handoff_does_not_end_the_run_a_page_continues() {
-        let log = numbered(vec![
-            prompt("lost"),
-            agent_message("one ", None),
-            crate::acp::state::test_support::handoff_failed(1),
-            agent_message("reply", None),
-        ]);
-        let (state, id) = state_with_log(&log);
-        let run = chunk_run_before(&state.acp_event_store, &id, 4, &log[3].1, 1);
-        assert_eq!(run.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(), [2]);
+    #[tokio::test]
+    async fn a_failed_handoff_does_not_end_the_run_a_page_continues() {
+        use crate::acp::state::test_support::handoff_failed;
+        let thought = |text: &str| Event::AgentThoughtChunk {
+            text: text.into(),
+            message_id: None,
+        };
+        for [one, two] in [
+            [agent_message("one ", None), agent_message("two", None)],
+            [thought("one "), thought("two")],
+        ] {
+            let log = numbered(vec![prompt("lost"), one, handoff_failed(1), two]);
+            let fold = folded(&log);
+            let (state, id) = state_with_capped_log(&log, 100);
+            for (cursor, limit) in [
+                // The first two pages start with the failure, the last with the chunk after it.
+                (Cursor::Since(2), None),
+                (Cursor::Before(5), Some(2)),
+                (Cursor::Since(3), None),
+            ] {
+                let rows = rows_page(&state, &id, cursor, limit).await;
+                assert_eq!(rows.len(), 1, "{cursor:?}");
+                assert_follows_fold(&rows, &fold, &format!("{:?} {cursor:?}", log[1].1));
+            }
+        }
     }
 
     #[tokio::test]
