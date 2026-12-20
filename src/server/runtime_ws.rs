@@ -25,6 +25,7 @@ use serde::Serialize;
 #[cfg(test)]
 use tokio_tungstenite::tungstenite;
 
+use super::principal::{authorize, Capability, Principal};
 use super::AppState;
 use crate::cli::runtime_read::dto::{
     wire_timestamp, GroupRead, ProjectRead, ProjectScope, SessionRead,
@@ -51,10 +52,20 @@ pub(crate) const NAMESPACE: &str = if cfg!(debug_assertions) {
 /// Bound snapshot production and frame writes, not idle close handshakes.
 pub(crate) const RUNTIME_READ_CONCURRENCY: usize = 8;
 
-pub async fn runtime_ws(ws: WebSocketUpgrade, State(state): State<Arc<AppState>>) -> Response {
-    // CityHall lockdown must not be bypassable by opening this route directly.
-    if let Some(response) = super::api::cityhall_block(&state) {
-        return response;
+pub async fn runtime_ws(
+    ws: WebSocketUpgrade,
+    State(state): State<Arc<AppState>>,
+    principal: Option<axum::Extension<Principal>>,
+) -> Response {
+    // CityHall lockdown must not be bypassable by opening this route directly,
+    // except by the local owner.
+    if !authorize(
+        principal.as_ref().map(|p| &p.0),
+        Capability::RuntimeReadInCityHall,
+    ) {
+        if let Some(response) = super::api::cityhall_block(&state) {
+            return response;
+        }
     }
     // Bound the connection, including a peer that stops reading or closing.
     ws.max_message_size(MESSAGE_LIMIT)
