@@ -6,6 +6,7 @@
 use super::config::SandboxConfig;
 use super::instance::SandboxInfo;
 use crate::containers::container_interface::EnvEntry;
+use aoe_plugin_api::agent_integration::AgentProvider;
 
 /// Process essentials shared by host agent launchers.
 pub(crate) const HOST_BASE_ENV_KEYS: &[&str] = &[
@@ -23,62 +24,39 @@ pub(crate) const HOST_BASE_ENV_KEYS: &[&str] = &[
 pub(crate) const DEFAULT_TERMINAL_ENV_VARS: &[&str] =
     &["TERM", "COLORTERM", "FORCE_COLOR", "NO_COLOR"];
 
-/// Vertex provider env vars auto-forwarded into sandbox containers when
-/// `CLAUDE_CODE_USE_VERTEX` is set on the host. The flag itself is included
-/// so the container sees a consistent state.
-///
-/// `ANTHROPIC_API_KEY` is intentionally not in this list: Vertex auth uses
-/// GCP credentials, and force-forwarding the Anthropic API key would change
-/// behavior for users who happen to have it on their shell for unrelated
-/// reasons. Users who want it forwarded can add it to `sandbox.environment`
-/// explicitly.
-pub(crate) const AUTO_FORWARD_VERTEX_ENV_VARS: &[&str] = &[
-    "ANTHROPIC_VERTEX_PROJECT_ID",
-    "ANTHROPIC_VERTEX_REGION",
-    "CLAUDE_CODE_USE_VERTEX",
-    "CLOUD_ML_REGION",
-];
-
-/// Returns true when `CLAUDE_CODE_USE_VERTEX` is set on the host to a
-/// non-empty value. An empty string is treated as unset to match how the
-/// flag is conventionally interpreted.
-pub(crate) fn host_vertex_enabled() -> bool {
-    std::env::var("CLAUDE_CODE_USE_VERTEX")
-        .ok()
-        .is_some_and(|v| !v.is_empty())
+/// The provider in effect for `pick`, and whether the session picked it. A
+/// declared pick wins; without one, the first provider whose `active_when` host
+/// variable is non-empty. An undeclared pick defers to the host like no pick.
+pub(crate) fn effective_provider<'a>(
+    providers: &'a [AgentProvider],
+    pick: Option<&str>,
+) -> Option<(&'a AgentProvider, bool)> {
+    if let Some(picked) = pick.and_then(|pick| providers.iter().find(|p| p.id == pick)) {
+        return Some((picked, true));
+    }
+    providers
+        .iter()
+        .find(|provider| {
+            provider
+                .active_when
+                .as_deref()
+                .is_some_and(|key| std::env::var(key).is_ok_and(|value| !value.is_empty()))
+        })
+        .map(|provider| (provider, false))
 }
 
-/// The LLM backends a session can be pinned to. `None` on a session means the
-/// host environment decides, which is the behavior before a pick is made.
-pub const AGENT_PROVIDERS: &[&str] = &["api", "bedrock", "vertex"];
-
-/// The Claude routing flags that pin a session to `provider`, or `None` when
-/// the name is not one of [`AGENT_PROVIDERS`].
-///
-/// Both flags are written for every pick, because the override has to beat an
-/// inherited host value rather than merely be absent. Off is the empty string,
-/// never `"0"`: the adapter reads these with a JavaScript truthiness test, for
-/// which `"0"` is on. Credentials are not touched; they stay wherever the host
-/// put them.
-pub(crate) fn provider_override_env(provider: &str) -> Option<Vec<(String, String)>> {
-    let (bedrock, vertex) = match provider {
-        "api" => ("", ""),
-        "bedrock" => ("1", ""),
-        "vertex" => ("", "1"),
-        _ => return None,
-    };
-    Some(vec![
-        ("CLAUDE_CODE_USE_BEDROCK".to_string(), bedrock.to_string()),
-        ("CLAUDE_CODE_USE_VERTEX".to_string(), vertex.to_string()),
-    ])
-}
-
-/// Whether Vertex is in effect: a session's pick wins, and without one the
-/// host flag decides.
-pub(crate) fn vertex_enabled(provider: Option<&str>) -> bool {
-    match provider {
-        Some(pick) if AGENT_PROVIDERS.contains(&pick) => pick == "vertex",
-        _ => host_vertex_enabled(),
+/// The routing flags a session's declared pick writes; none without one.
+pub(crate) fn provider_routing(
+    providers: &[AgentProvider],
+    pick: Option<&str>,
+) -> Vec<(String, String)> {
+    match effective_provider(providers, pick) {
+        Some((provider, true)) => provider
+            .env
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -682,7 +660,7 @@ pub fn validate_env_entry(entry: &str) -> Option<String> {
 }
 
 /// Collect all environment entries from defaults, global config, and
-/// per-session extras.
+/// per-session extras. `providers` are what the session's agent declares.
 ///
 /// `EnvEntry` retains whether a value was inherited or configured literally
 /// for container-creation semantics. The tmux/docker-exec path treats both as
@@ -692,6 +670,7 @@ pub fn validate_env_entry(entry: &str) -> Option<String> {
 pub fn collect_environment(
     sandbox_config: &SandboxConfig,
     sandbox_info: &SandboxInfo,
+    providers: &[AgentProvider],
 ) -> Vec<EnvEntry> {
     let mut seen_keys = std::collections::HashSet::new();
     let mut result = Vec::new();
@@ -706,26 +685,32 @@ pub fn collect_environment(
     // A session's provider pick is claimed before everything else: this list wins a shared key
     // against both the request auth payload and the per-adapter allowlist, so the routing flags
     // have to be set here to beat whatever the host exported.
-    let provider = sandbox_info.provider.as_deref();
-    for (key, value) in provider.and_then(provider_override_env).unwrap_or_default() {
+    let pick = sandbox_info.provider.as_deref();
+    for (key, value) in provider_routing(providers, pick) {
         if seen_keys.insert(key.clone()) {
             result.push(EnvEntry::Literal { key, value });
         }
     }
 
-    // Terminal defaults, plus Vertex provider vars when Vertex is in effect. A key is claimed
-    // even when unset on the host, so later entries cannot supply it.
-    let vertex: &[&str] = if vertex_enabled(provider) {
-        AUTO_FORWARD_VERTEX_ENV_VARS
-    } else {
-        &[]
-    };
-    for &key in DEFAULT_TERMINAL_ENV_VARS.iter().chain(vertex) {
+    // Terminal defaults are claimed even when unset on the host, so later entries cannot
+    // supply them. A provider's forwarded keys are claimed only when the host sets them.
+    for &key in DEFAULT_TERMINAL_ENV_VARS {
         if seen_keys.insert(key.to_string()) {
-            if let Ok(val) = std::env::var(key) {
+            if let Ok(value) = std::env::var(key) {
                 result.push(EnvEntry::Inherit {
                     key: key.to_string(),
-                    value: val,
+                    value,
+                });
+            }
+        }
+    }
+    let forward = effective_provider(providers, pick).map_or(&[][..], |(p, _)| &p.forward);
+    for key in forward {
+        if let Ok(value) = std::env::var(key) {
+            if seen_keys.insert(key.clone()) {
+                result.push(EnvEntry::Inherit {
+                    key: key.clone(),
+                    value,
                 });
             }
         }
@@ -829,7 +814,7 @@ pub(crate) fn resolved_sandbox_environment(
     project_path: &std::path::Path,
 ) -> Vec<(String, String)> {
     let sandbox_config = resolved_sandbox_config(profile, project_path);
-    collect_environment(&sandbox_config, sandbox)
+    collect_environment(&sandbox_config, sandbox, &[])
         .into_iter()
         .map(|entry| (entry.key().to_string(), entry.value().to_string()))
         .collect()
@@ -890,7 +875,7 @@ pub(crate) fn build_docker_env_args(
     project_path: &std::path::Path,
 ) -> DockerExecEnv {
     let config = resolved_sandbox_config(profile, project_path);
-    build_docker_env_args_with_managed_codex_home(&config, sandbox, None)
+    build_docker_env_args_with_managed_codex_home(&config, sandbox, &[], None)
 }
 
 /// Build docker exec environment flags and add AoE's managed Codex home when
@@ -898,14 +883,16 @@ pub(crate) fn build_docker_env_args(
 pub(crate) fn build_docker_env_args_with_managed_codex_home(
     sandbox_config: &SandboxConfig,
     sandbox: &SandboxInfo,
+    providers: &[AgentProvider],
     managed_codex_home: Option<&str>,
 ) -> DockerExecEnv {
-    docker_exec_environment(sandbox, sandbox_config, managed_codex_home)
+    docker_exec_environment(sandbox, sandbox_config, providers, managed_codex_home)
 }
 
 pub(crate) fn docker_exec_environment(
     sandbox: &SandboxInfo,
     sandbox_config: &SandboxConfig,
+    providers: &[AgentProvider],
     managed_codex_home: Option<&str>,
 ) -> DockerExecEnv {
     tracing::debug!(target: "session.create",
@@ -914,7 +901,7 @@ pub(crate) fn docker_exec_environment(
         sandbox.extra_env.as_ref().map_or(0, Vec::len)
     );
 
-    let mut env_entries = collect_environment(sandbox_config, sandbox);
+    let mut env_entries = collect_environment(sandbox_config, sandbox, providers);
     if let Some(codex_home) = managed_codex_home {
         if !env_entries.iter().any(|entry| entry.key() == "CODEX_HOME") {
             env_entries.push(EnvEntry::Literal {
@@ -1355,24 +1342,32 @@ environment = ["AOE_TEST_REPO_SECRET_3710", "LEAK=$AOE_TEST_REPO_SECRET_3710"]
     #[test]
     #[serial_test::serial]
     fn collect_environment_applies_the_provider_pick() {
-        for (pick, host, bedrock, vertex, credentials) in [
-            (Some("api"), "1", Some(""), Some(""), false),
-            (Some("bedrock"), "1", Some("1"), Some(""), false),
-            (Some("vertex"), "1", Some(""), Some("1"), true),
-            (Some("vertex"), "", Some(""), Some("1"), true),
-            (None, "1", None, Some("1"), true),
-            (None, "", None, None, false),
+        let claude = crate::plugin::bundled_agents::providers("claude");
+        // (agent providers, pick, host Vertex flag, BEDROCK, VERTEX, Vertex keys forwarded)
+        for (providers, pick, host, bedrock, vertex, credentials) in [
+            (claude, Some("api"), "1", Some(""), Some(""), false),
+            (claude, Some("bedrock"), "1", Some("1"), Some(""), false),
+            (claude, Some("vertex"), "1", Some(""), Some("1"), true),
+            (claude, Some("vertex"), "", Some(""), Some("1"), true),
+            (claude, Some("anthropic"), "1", None, Some("1"), true),
+            (claude, None, "1", None, Some("1"), true),
+            (claude, None, "", None, None, false),
+            (&[][..], Some("vertex"), "1", None, None, false),
         ] {
             let _env = EnvGuard::set(&[
                 ("CLAUDE_CODE_USE_VERTEX", host),
                 ("ANTHROPIC_VERTEX_PROJECT_ID", "proj"),
                 ("CLOUD_ML_REGION", "europe-west1"),
-            ]);
+                ("ANTHROPIC_API_KEY", "sk-host-key"),
+            ])
+            .and_unset(&["ANTHROPIC_VERTEX_REGION"]);
             let config = SandboxConfig {
-                environment: Vec::new(),
+                environment: vec!["ANTHROPIC_VERTEX_REGION=from-config".into()],
                 ..Default::default()
             };
-            let entries = collect_environment(&config, &sandbox_for(pick));
+            let entries = collect_environment(&config, &sandbox_for(pick), providers);
+            let case = format!("providers={} pick={pick:?} host={host:?}", providers.len());
+            let explicit = pick.is_some_and(|pick| providers.iter().any(|p| p.id == pick));
             for (key, expected) in [
                 ("CLAUDE_CODE_USE_BEDROCK", bedrock),
                 ("CLAUDE_CODE_USE_VERTEX", vertex),
@@ -1383,8 +1378,8 @@ environment = ["AOE_TEST_REPO_SECRET_3710", "LEAK=$AOE_TEST_REPO_SECRET_3710"]
                 });
                 assert_eq!(
                     actual,
-                    expected.map(|value| (value, pick.is_none())),
-                    "pick={pick:?} host={host:?} key={key}"
+                    expected.map(|value| (value, !explicit)),
+                    "{case} {key}"
                 );
                 assert_eq!(
                     entries.iter().filter(|entry| entry.key() == key).count(),
@@ -1395,10 +1390,40 @@ environment = ["AOE_TEST_REPO_SECRET_3710", "LEAK=$AOE_TEST_REPO_SECRET_3710"]
                 assert_eq!(
                     find_entry(&entries, key).is_some(),
                     credentials,
-                    "pick={pick:?} host={host:?} key={key}"
+                    "{case} {key}"
                 );
             }
+            assert!(
+                find_entry(&entries, "ANTHROPIC_API_KEY").is_none(),
+                "{case}"
+            );
+            // A forwarded key the host lacks stays open to the configured entries.
+            assert!(
+                matches!(
+                    find_entry(&entries, "ANTHROPIC_VERTEX_REGION"),
+                    Some(EnvEntry::Literal { value, .. }) if value == "from-config"
+                ),
+                "{case}"
+            );
         }
+    }
+
+    /// The bundled Claude declaration writes the flags the hardcoded routing did.
+    #[test]
+    fn bundled_claude_providers_reproduce_the_old_routing_flags() {
+        let claude = crate::plugin::bundled_agents::providers("claude");
+        for (pick, bedrock, vertex) in [("api", "", ""), ("bedrock", "1", ""), ("vertex", "", "1")]
+        {
+            assert_eq!(
+                provider_routing(claude, Some(pick)),
+                vec![
+                    ("CLAUDE_CODE_USE_BEDROCK".to_string(), bedrock.to_string()),
+                    ("CLAUDE_CODE_USE_VERTEX".to_string(), vertex.to_string()),
+                ],
+                "{pick}"
+            );
+        }
+        assert!(provider_routing(claude, Some("anthropic")).is_empty());
     }
 
     /// Helper to find an entry by key and check its value
@@ -1450,7 +1475,7 @@ environment = ["AOE_TEST_REPO_SECRET_3710", "LEAK=$AOE_TEST_REPO_SECRET_3710"]
             owned(&[("MINT_REPO", "a/b"), ("SHARED", "hook"), ("OTHER", "bar")])
         );
 
-        let container = collect_environment(&SandboxConfig::default(), &info);
+        let container = collect_environment(&SandboxConfig::default(), &info, &[]);
         assert!(find_entry(&container, "MINT_REPO").is_none());
         assert_eq!(find_entry(&container, "SHARED").unwrap().value(), "sandbox");
     }
@@ -1478,7 +1503,7 @@ environment = ["AOE_TEST_REPO_SECRET_3710", "LEAK=$AOE_TEST_REPO_SECRET_3710"]
             workspace_root_identity: None,
         };
 
-        let result = collect_environment(&config, &info);
+        let result = collect_environment(&config, &info, &[]);
         let entries: Vec<_> = result.iter().filter(|e| e.key() == "GH_TOKEN").collect();
         assert_eq!(entries.len(), 1, "deduped to a single GH_TOKEN entry");
         assert_eq!(entries[0].value(), "ghs_fresh");
@@ -1516,7 +1541,7 @@ environment = ["AOE_TEST_REPO_SECRET_3710", "LEAK=$AOE_TEST_REPO_SECRET_3710"]
             container_workdir: None,
             workspace_root_identity: None,
         };
-        let configured = collect_environment(&config, &base);
+        let configured = collect_environment(&config, &base, &[]);
         assert!(find_entry(&configured, "VALID_CONFIG").is_some());
         assert!(find_entry(&configured, "VALID_HOOK").is_some());
         assert!(!configured
@@ -1528,7 +1553,7 @@ environment = ["AOE_TEST_REPO_SECRET_3710", "LEAK=$AOE_TEST_REPO_SECRET_3710"]
             "EXTRA`touch /tmp/extra_injected`=secret".to_string(),
             "VALID_EXTRA=ok".to_string(),
         ]);
-        let resolved_extra = collect_environment(&config, &extra);
+        let resolved_extra = collect_environment(&config, &extra, &[]);
         assert!(find_entry(&resolved_extra, "VALID_EXTRA").is_some());
         assert!(!resolved_extra
             .iter()
@@ -1552,7 +1577,7 @@ environment = ["AOE_TEST_REPO_SECRET_3710", "LEAK=$AOE_TEST_REPO_SECRET_3710"]
             workspace_root_identity: None,
         };
 
-        let result = collect_environment(&config, &info);
+        let result = collect_environment(&config, &info, &[]);
         let count = find_entry(&result, "GIT_CONFIG_COUNT").expect("GIT_CONFIG_COUNT not found");
         assert_eq!(count.value(), "1");
         assert!(matches!(count, EnvEntry::Literal { .. }));
@@ -1587,7 +1612,7 @@ environment = ["AOE_TEST_REPO_SECRET_3710", "LEAK=$AOE_TEST_REPO_SECRET_3710"]
             workspace_root_identity: None,
         };
 
-        let result = collect_environment(&config, &info);
+        let result = collect_environment(&config, &info, &[]);
         let dup_entries: Vec<_> = result.iter().filter(|e| e.key() == "DUP_KEY").collect();
         assert_eq!(dup_entries.len(), 1);
         assert_eq!(dup_entries[0].value(), "from_session");
@@ -1615,7 +1640,7 @@ environment = ["AOE_TEST_REPO_SECRET_3710", "LEAK=$AOE_TEST_REPO_SECRET_3710"]
             workspace_root_identity: None,
         };
 
-        let result = collect_environment(&config, &info);
+        let result = collect_environment(&config, &info, &[]);
         let entry = find_entry(&result, "INJECTED").expect("INJECTED not found");
         assert_eq!(entry.value(), "host_val");
         assert!(matches!(entry, EnvEntry::Inherit { .. }));
@@ -1717,6 +1742,7 @@ environment = ["AOE_TEST_REPO_SECRET_3710", "LEAK=$AOE_TEST_REPO_SECRET_3710"]
             let result = build_docker_env_args_with_managed_codex_home(
                 &resolved_sandbox_config("", project_path),
                 &sandbox,
+                &[],
                 Some(managed_home),
             );
             let codex_home = result
@@ -1804,32 +1830,5 @@ environment = ["AOE_TEST_REPO_SECRET_3710", "LEAK=$AOE_TEST_REPO_SECRET_3710"]
             let _shell = EnvGuard::set(&[("SHELL", shell)]);
             assert_eq!(user_posix_shell(), "bash", "{shell}");
         }
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn test_collect_environment_does_not_auto_forward_anthropic_api_key() {
-        let _env_0 = EnvGuard::set(&[("CLAUDE_CODE_USE_VERTEX", "1")]);
-        let _env_1 = EnvGuard::set(&[("ANTHROPIC_API_KEY", "sk-host-key")]);
-        let config = SandboxConfig::default();
-        let info = SandboxInfo {
-            provider: None,
-            enabled: true,
-            container_id: None,
-            image: "test".to_string(),
-            container_name: "test".to_string(),
-            extra_env: None,
-            custom_instruction: None,
-            before_start_env: Vec::new(),
-            before_start_hook_env: Vec::new(),
-            container_workdir: None,
-            workspace_root_identity: None,
-        };
-
-        let result = collect_environment(&config, &info);
-        assert!(
-            find_entry(&result, "ANTHROPIC_API_KEY").is_none(),
-            "ANTHROPIC_API_KEY must not be auto-forwarded; users opt in via sandbox.environment",
-        );
     }
 }

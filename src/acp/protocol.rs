@@ -373,7 +373,7 @@ pub struct SwitchAgentResponse {
 /// `POST /api/sessions/{id}/acp/switch-provider` body.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct SwitchProviderRequest {
-    /// One of `crate::session::environment::AGENT_PROVIDERS`.
+    /// The id of a provider the session's agent declares.
     pub provider: String,
 }
 

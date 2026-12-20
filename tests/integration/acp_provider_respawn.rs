@@ -19,8 +19,8 @@ use agent_of_empires::acp::state::{AcpSessionId, Event};
 
 use crate::common::{shim_path, shim_ready, EnvGuard};
 
-/// The flags `provider_override_env` produces, restated here because the
-/// crate does not export it. Its own table test covers the mapping; what this
+/// The flags the bundled Claude providers declare, restated here because the
+/// crate does not export them. Its own table test covers the mapping; what this
 /// file is for is where the pairs land in the env layering.
 fn routing_for(provider: Option<&str>) -> Vec<(String, String)> {
     let (bedrock, vertex) = match provider {

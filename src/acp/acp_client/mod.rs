@@ -724,8 +724,15 @@ impl AcpClient {
                 let (info, cwd, config_path) =
                     (info.clone(), config.cwd.clone(), config.config_path.clone());
                 let profile = config.source_profile.clone();
+                let providers = config.agent_providers();
                 let resolved = tokio::task::spawn_blocking(move || {
-                    SessionSandbox::from_info(&info, cwd.as_path(), &config_path, profile)
+                    SessionSandbox::from_info(
+                        &info,
+                        cwd.as_path(),
+                        &config_path,
+                        profile,
+                        providers,
+                    )
                 })
                 .await
                 .map_err(|e| AcpError::Spawn(format!("sandbox resolve task panicked: {e}")))??;

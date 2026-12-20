@@ -10,7 +10,7 @@ use std::{
 use anyhow::{bail, ensure, Context, Result};
 use aoe_plugin_api::agent_integration::{
     AcpDeclaration, AcpDigestSource, AcpEnv, AcpFailurePolicy, AgentHookStatus,
-    AgentIntegrationContribution, AgentKeyDeclaration, AgentProfileDeclaration,
+    AgentIntegrationContribution, AgentKeyDeclaration, AgentProfileDeclaration, AgentProvider,
     AgentResumeDeclaration, AgentTrustValue, AgentYoloDeclaration,
 };
 use aoe_plugin_api::agent_integration::{
@@ -1049,6 +1049,54 @@ pub(crate) fn applies_sandbox_mounts(
         && crate::session::config::container_config::sandbox_mounts_apply(integration)
 }
 
+/// Whether a launch honours `integration`'s provider `forward` and `mounts`, which
+/// pull host secrets into a sandbox: only for a reserved-namespace launch takeover.
+pub(crate) fn applies_provider_secrets(
+    plugin_id: &str,
+    integration: &AgentIntegrationContribution,
+) -> bool {
+    claims_bundled(integration) && takes_over(plugin_id, integration)
+}
+
+/// The providers a session of `tool` routes through: the active declaration's
+/// own, without `forward` and `mounts` unless they apply, else the bundled
+/// fallback's.
+pub fn agent_providers(tool: &str) -> Vec<AgentProvider> {
+    if let Some(agent) = declared_agent(super::registry(), tool, std::iter::empty()) {
+        let entry = agent.contribution();
+        if !entry.providers.is_empty() {
+            let secrets = applies_provider_secrets(agent.plugin_id(), entry);
+            return entry
+                .providers
+                .iter()
+                .map(|provider| AgentProvider {
+                    forward: if secrets {
+                        provider.forward.clone()
+                    } else {
+                        Vec::new()
+                    },
+                    mounts: if secrets {
+                        provider.mounts.clone()
+                    } else {
+                        Vec::new()
+                    },
+                    ..provider.clone()
+                })
+                .collect();
+        }
+    }
+    super::bundled_agents::providers(tool).to_vec()
+}
+
+/// [`agent_providers`] for an ACP agent, through the native tool it runs.
+pub fn acp_agent_providers(agent: &str) -> Vec<AgentProvider> {
+    agent_providers(
+        crate::acp::agent_profiles::resolve(agent)
+            .native_config_agent
+            .unwrap_or(agent),
+    )
+}
+
 /// Digest of the bundled env every inheriting takeover in `integrations` keeps,
 /// so a grant is bound to it. `None` when no takeover inherits.
 pub(crate) fn inherited_env_policy(
@@ -1536,6 +1584,48 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
             display_command(&mount.host_dir),
             display_command(&mount.container_dir),
             display_command(&integration.tool)
+        ));
+    }
+    let secrets = applies_provider_secrets(plugin_id, integration);
+    for provider in &integration.providers {
+        let shown = |names: &mut dyn Iterator<Item = &String>| {
+            names
+                .map(|name| display_command(name))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let mut parts = vec![format!("sets {}", shown(&mut provider.env.keys()))];
+        if secrets && !provider.forward.is_empty() {
+            parts.push(format!(
+                "forwards host {} into the sandbox",
+                shown(&mut provider.forward.iter())
+            ));
+        }
+        for mount in provider.mounts.iter().filter(|_| secrets) {
+            let source = [
+                mount
+                    .host_path_env
+                    .as_ref()
+                    .map(|var| format!("${}", display_command(var))),
+                mount
+                    .host_path
+                    .as_ref()
+                    .map(|path| format!("~/{}", display_command(path))),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(", else ");
+            parts.push(format!(
+                "mounts {source} read-only at /root/{}",
+                display_command(&mount.container_path)
+            ));
+        }
+        lines.push(format!(
+            "  provider {} ({}): {}",
+            display_command(&provider.id),
+            display_command(&provider.label),
+            parts.join("; ")
         ));
     }
     if let Some(acp) = &integration.acp {
@@ -4735,7 +4825,8 @@ api_version = 36
     #[test]
     fn consent_lines_disclose_the_sandbox_mounts_a_launch_applies() {
         use aoe_plugin_api::agent_integration::{
-            AcpProxy, AgentHomeSeedFile, AgentLaunchDeclaration, AgentSandboxMount, HomeSeed,
+            AcpProxy, AgentHomeSeedFile, AgentLaunchDeclaration, AgentProviderMount,
+            AgentSandboxMount, HomeSeed,
         };
         let mount = |dir: &str| AgentSandboxMount {
             host_dir: dir.into(),
@@ -4762,6 +4853,19 @@ api_version = 36
             command: Some(format!("{tool}-next")),
             launch: Some(AgentLaunchDeclaration::default()),
             sandbox_mounts: vec![mount(dir)],
+            providers: vec![AgentProvider {
+                id: "cloud".into(),
+                label: "Cloud".into(),
+                description: None,
+                env: [("USE_CLOUD".to_string(), "1".to_string())].into(),
+                active_when: None,
+                forward: vec!["CLOUD_REGION".into()],
+                mounts: vec![AgentProviderMount {
+                    host_path_env: Some("CLOUD_CREDS".into()),
+                    host_path: Some(".cloud/creds.json".into()),
+                    container_path: ".cloud/creds.json".into(),
+                }],
+            }],
             ..Default::default()
         };
         let shown = |id: &str, integration: &AgentIntegrationContribution| {
@@ -4774,6 +4878,17 @@ api_version = 36
                 "  sandbox mount: copies ~/.claude into the sandbox at /root/.claude (refreshed each launch: a\\u{1b}b, CLAUDE.md; seeded when absent: skills; kept once present: settings.json; imports followed in: CLAUDE.md; home files: .claude.json); new stores are also seeded from the bundled claude defaults"
             ),
             "{applied}"
+        );
+        assert!(
+            applied.contains(
+                "  provider cloud (Cloud): sets USE_CLOUD; forwards host CLOUD_REGION into the sandbox; mounts $CLOUD_CREDS, else ~/.cloud/creds.json read-only at /root/.cloud/creds.json"
+            ),
+            "{applied}"
+        );
+        let helper = shown("acme.helper", &integration("helper", ".helper"));
+        assert!(
+            helper.contains("  provider cloud (Cloud): sets USE_CLOUD"),
+            "{helper}"
         );
         let acp_only = AgentIntegrationContribution {
             launch: None,
@@ -4805,6 +4920,11 @@ api_version = 36
         ] {
             let lines = shown(id, &integration);
             assert!(!lines.contains("sandbox mount"), "{id}: {lines}");
+            assert_eq!(
+                lines.contains("forwards host"),
+                id.starts_with("aoe.") && integration.launch.is_some(),
+                "{id}: {lines}"
+            );
         }
     }
 

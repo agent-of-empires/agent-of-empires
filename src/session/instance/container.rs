@@ -1518,16 +1518,25 @@ impl Instance {
             before_start_env: hook_env,
             ..sandbox.clone()
         };
-        let mut env =
-            crate::session::environment::collect_environment(launch_config.sandbox(), &sandbox);
+        let structured_agent = (self.view == View::Structured).then(|| {
+            launch_agent
+                .or(self.agent_name.as_deref())
+                .unwrap_or(&self.tool)
+        });
+        let providers = match structured_agent {
+            Some(agent) => crate::plugin::agent_integration::acp_agent_providers(agent),
+            None => crate::plugin::agent_integration::agent_providers(&self.tool),
+        };
+        let mut env = crate::session::environment::collect_environment(
+            launch_config.sandbox(),
+            &sandbox,
+            &providers,
+        );
         // A structured launch also forwards the request's `provider_env` and the adapter's
         // allowlisted host variables (an API key or token the daemon has set), after the
         // sandbox environment has claimed its own; the launch's own resolution decides which
         // of them cross, so this sees what the launch will run with.
-        if self.view == View::Structured {
-            let agent = launch_agent
-                .or(self.agent_name.as_deref())
-                .unwrap_or(&self.tool);
+        if let Some(agent) = structured_agent {
             // The launch resolves profile and repository settings, so admission does too.
             let resolved;
             let session = match repo_session {

@@ -768,6 +768,10 @@ impl<S: BroadcastSink> Supervisor<S> {
                 )
             };
 
+        let provider_routing = crate::session::environment::provider_routing(
+            &crate::plugin::agent_integration::acp_agent_providers(native),
+            req.provider.as_deref(),
+        );
         Ok((
             SpawnConfig {
                 launch_lease: None,
@@ -804,11 +808,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 wrapper_substitution,
                 generation,
                 claude_store_pin,
-                provider_routing: req
-                    .provider
-                    .as_deref()
-                    .and_then(crate::session::environment::provider_override_env)
-                    .unwrap_or_default(),
+                provider_routing,
             },
             context_reset,
             mcp_notices,
@@ -1146,6 +1146,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 let (info, config_path) = (info.clone(), config_path.clone());
                 let cwd = cwd.clone();
                 let profile = record.source_profile.clone();
+                let providers = crate::plugin::agent_integration::acp_agent_providers(&agent_key);
                 Some(
                     tokio::task::spawn_blocking(move || {
                         crate::acp::acp_client::SessionSandbox::from_info(
@@ -1153,6 +1154,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                             cwd.as_path(),
                             &config_path,
                             profile,
+                            providers,
                         )
                     })
                     .await

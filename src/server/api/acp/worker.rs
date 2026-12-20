@@ -1423,6 +1423,30 @@ async fn persist_provider_switch(
     .await?
 }
 
+/// Refuses `provider` unless `agent` declares it.
+fn check_declared_provider(agent: &str, provider: &str) -> Result<(), axum::response::Response> {
+    let providers = crate::plugin::agent_integration::acp_agent_providers(agent);
+    if providers.is_empty() {
+        return Err(super::super::api_error(
+            StatusCode::CONFLICT,
+            "provider_switch_unsupported",
+            format!("{agent} declares no providers to switch between"),
+        ));
+    }
+    if !providers.iter().any(|declared| declared.id == provider) {
+        let ids: Vec<&str> = providers.iter().map(|p| p.id.as_str()).collect();
+        return Err(super::super::api_error(
+            StatusCode::BAD_REQUEST,
+            "unknown_provider",
+            format!(
+                "unknown provider {provider:?}; expected one of {}",
+                ids.join(", ")
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Re-route a structured session to another LLM provider, keeping the
 /// transcript: the worker stops between turns and the respawn resumes the
 /// stored ACP session.
@@ -1448,16 +1472,6 @@ pub async fn switch_acp_provider(
         Err(rej) => return rej.into_response(),
     };
     let provider = req.provider.trim().to_string();
-    if !crate::session::environment::AGENT_PROVIDERS.contains(&provider.as_str()) {
-        return super::super::api_error(
-            StatusCode::BAD_REQUEST,
-            "unknown_provider",
-            format!(
-                "unknown provider {provider:?}; expected one of {}",
-                crate::session::environment::AGENT_PROVIDERS.join(", ")
-            ),
-        );
-    }
     let _switch_request = match state.acp_supervisor.begin_switch_request(&id) {
         Ok(request) => request,
         Err(error) => return supervisor_error_response("provider switch failed", &error),
@@ -1496,13 +1510,8 @@ pub async fn switch_acp_provider(
         );
     }
     let agent = pick_agent(&state, &instance, instance.agent_name.as_deref()).await;
-    // The routing flags are Claude-specific; no other adapter reads them.
-    if !matches!(agent.as_str(), "claude" | "claude-code") {
-        return super::super::api_error(
-            StatusCode::CONFLICT,
-            "provider_switch_unsupported",
-            format!("provider switching is Claude-only; this session runs {agent}"),
-        );
+    if let Err(response) = check_declared_provider(&agent, &provider) {
+        return response;
     }
     if instance.agent_provider.as_deref() == Some(provider.as_str()) {
         return super::super::api_error(
@@ -2395,11 +2404,7 @@ mod tests {
             .try_begin_restart_with_reason(&id)
             .await
             .unwrap();
-        let provider = crate::session::environment::AGENT_PROVIDERS
-            .iter()
-            .find(|provider| **provider != "anthropic")
-            .unwrap()
-            .to_string();
+        let provider = "vertex".to_string();
         let spawn = spawn_acp(
             State(state.clone()),
             Path(id.clone()),
@@ -3238,7 +3243,10 @@ mod tests {
         use crate::session::test_support::isolate_app_dir;
         let profile = "default";
 
-        for provider in crate::session::environment::AGENT_PROVIDERS {
+        for provider in crate::plugin::bundled_agents::providers("claude")
+            .iter()
+            .map(|provider| provider.id.as_str())
+        {
             let _tmp = isolate_app_dir();
             let mut inst = crate::session::Instance::new("claude", "/tmp/aoe-switch-provider");
             inst.source_profile = profile.into();
@@ -3271,7 +3279,7 @@ mod tests {
             let stored = on_disk.iter().find(|i| i.id == id).expect("seeded row");
             assert_eq!(
                 stored.agent_provider.as_deref(),
-                Some(*provider),
+                Some(provider),
                 "the disk row is what a restart reads"
             );
             assert_eq!(stored.agent_model.as_deref(), Some(PROVIDER_DEFAULT_MODEL));
@@ -3280,8 +3288,46 @@ mod tests {
 
             let memory = state.instances.read().await;
             let live = memory.iter().find(|i| i.id == id).expect("instance");
-            assert_eq!(live.agent_provider.as_deref(), Some(*provider));
+            assert_eq!(live.agent_provider.as_deref(), Some(provider));
             assert_eq!(live.agent_model.as_deref(), Some(PROVIDER_DEFAULT_MODEL));
+        }
+    }
+
+    /// A switch names a provider the session's agent declares; an agent that
+    /// declares none cannot switch.
+    #[tokio::test]
+    async fn a_provider_switch_accepts_only_a_declared_provider() {
+        for (agent, provider, refusal) in [
+            ("claude", "vertex", None),
+            ("claude-code", "bedrock", None),
+            (
+                "claude",
+                "anthropic",
+                Some((StatusCode::BAD_REQUEST, "unknown_provider")),
+            ),
+            (
+                "codex",
+                "vertex",
+                Some((StatusCode::CONFLICT, "provider_switch_unsupported")),
+            ),
+        ] {
+            let Err(response) = check_declared_provider(agent, provider) else {
+                assert_eq!(refusal, None, "{agent} {provider}");
+                continue;
+            };
+            let (status, code) = refusal.expect("an accepted provider");
+            assert_eq!(response.status(), status, "{agent} {provider}");
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["error"], code, "{agent} {provider}");
+            if code == "unknown_provider" {
+                assert!(body["message"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with("api, bedrock, vertex"));
+            }
         }
     }
 

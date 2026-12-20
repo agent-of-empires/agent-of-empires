@@ -111,6 +111,15 @@ pub(crate) fn sandbox_mounts() -> impl Iterator<
         })
 }
 
+/// The providers the fallback for `tool` declares; empty for any other tool.
+pub fn providers(tool: &str) -> &'static [aoe_plugin_api::agent_integration::AgentProvider] {
+    [&*CLAUDE_MANIFEST, &*OMP_MANIFEST]
+        .into_iter()
+        .flat_map(|manifest| &manifest.agent_integrations)
+        .find(|entry| entry.tool == tool)
+        .map_or(&[], |entry| &entry.providers)
+}
+
 /// Static fallback metadata; callers decide whether an approved declaration takes over.
 pub(crate) fn definitions() -> impl Iterator<Item = &'static AgentDef<'static>> {
     [&*CLAUDE, &*OMP, &*ANTIGRAVITY].into_iter()

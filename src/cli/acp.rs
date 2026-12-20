@@ -235,8 +235,8 @@ pub enum AcpCommands {
         /// `[session.agent_config_dir]` (e.g. `claude-b`).
         tool: String,
     },
-    /// Re-route a Claude session to a different LLM provider, keeping the
-    /// transcript. Refused mid-turn; once idle the worker restarts and
+    /// Re-route a session to another LLM provider its agent declares, such
+    /// as Claude's api, bedrock or vertex, keeping the transcript. Refused mid-turn; once idle the worker restarts and
     /// resumes the same conversation. Credentials are not provisioned by
     /// this: the target provider's own variables must already be set on the
     /// host (for example `ANTHROPIC_VERTEX_PROJECT_ID` and `CLOUD_ML_REGION`
@@ -245,8 +245,7 @@ pub enum AcpCommands {
     SwitchProvider {
         /// Acp session id.
         session: String,
-        /// Provider to route through.
-        #[arg(value_parser = ["api", "bedrock", "vertex"])]
+        /// Provider id to route through; the daemon checks it against the agent.
         provider: String,
     },
 }

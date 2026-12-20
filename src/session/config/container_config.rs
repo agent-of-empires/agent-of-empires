@@ -3629,7 +3629,8 @@ pub(crate) fn build_container_config(
 
     let sandbox_config = launch_config.sandbox();
 
-    let mut environment = collect_environment(sandbox_config, sandbox_info);
+    let providers = crate::plugin::agent_integration::agent_providers(agent_selection.tool);
+    let mut environment = collect_environment(sandbox_config, sandbox_info, &providers);
     // Pin the home used to place agent hooks. Container images may declare a
     // different ENV HOME, so absence is not proof that `/root` is effective.
     if !environment.iter().any(|entry| entry.key() == "HOME") {
@@ -3705,41 +3706,33 @@ pub(crate) fn build_container_config(
         }
     }
 
-    // Mount GCP credentials at the well-known ADC path for Claude+Vertex.
-    // `CLAUDE_CODE_USE_VERTEX` is Claude-specific, so a globally exported flag
-    // must not hand GCP creds to other agents. `GOOGLE_APPLICATION_CREDENTIALS`
-    // is not forwarded: client libraries find the well-known path themselves.
-    if agent_selection.tool == "claude"
-        && crate::session::environment::vertex_enabled(sandbox_info.provider.as_deref())
-    {
-        let container_cred_path = format!(
-            "{}/.config/gcloud/application_default_credentials.json",
-            CONTAINER_HOME
-        );
-        if let Ok(cred_path) = std::env::var("GOOGLE_APPLICATION_CREDENTIALS") {
-            let cred_file = std::path::Path::new(&cred_path);
-            if cred_file.exists() {
-                volumes.push(VolumeMount {
-                    host_path: cred_path.clone(),
-                    container_path: container_cred_path,
-                    read_only: true,
-                });
-            } else {
-                tracing::warn!(target: "session.profile",
-                    "GOOGLE_APPLICATION_CREDENTIALS points to non-existent file: {}",
-                    cred_path
-                );
+    // The provider in effect mounts its declared files read-only. A set variable
+    // naming a missing file mounts nothing rather than the home fallback.
+    let provider = crate::session::environment::effective_provider(
+        &providers,
+        sandbox_info.provider.as_deref(),
+    );
+    for mount in provider.map_or(&[][..], |(provider, _)| &provider.mounts) {
+        let from_env = mount
+            .host_path_env
+            .as_deref()
+            .and_then(|key| Some((key, std::env::var(key).ok()?)));
+        let host_path = match from_env {
+            Some((_, path)) if Path::new(&path).exists() => PathBuf::from(path),
+            Some((key, _)) => {
+                tracing::warn!(target: "session.profile", "{key} names a file that does not exist; not mounting it");
+                continue;
             }
-        } else {
-            let adc_path = home.join(".config/gcloud/application_default_credentials.json");
-            if adc_path.exists() {
-                volumes.push(VolumeMount {
-                    host_path: adc_path.to_string_lossy().to_string(),
-                    container_path: container_cred_path,
-                    read_only: true,
-                });
-            }
-        }
+            None => match mount.host_path.as_deref().map(|rel| home.join(rel)) {
+                Some(path) if path.exists() => path,
+                _ => continue,
+            },
+        };
+        volumes.push(VolumeMount {
+            host_path: host_path.to_string_lossy().to_string(),
+            container_path: format!("{CONTAINER_HOME}/{}", mount.container_path),
+            read_only: true,
+        });
     }
 
     // Bind only the resolved agent's config, including declared custom roots.

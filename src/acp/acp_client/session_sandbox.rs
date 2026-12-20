@@ -29,6 +29,8 @@ pub struct SessionSandbox {
     /// Where `resolved_sandbox_config` reads repo-local overrides; see
     /// `SpawnRequest::config_path`.
     pub config_path: PathBuf,
+    /// The providers the session's agent declares.
+    pub providers: Vec<aoe_plugin_api::agent_integration::AgentProvider>,
 }
 
 impl SessionSandbox {
@@ -40,6 +42,7 @@ impl SessionSandbox {
         project_path: &Path,
         config_path: &Path,
         source_profile: Option<String>,
+        providers: Vec<aoe_plugin_api::agent_integration::AgentProvider>,
     ) -> Result<(Self, SandboxPathMap), AcpError> {
         let layout = SandboxLayout::resolve(sandbox, project_path, None)?;
         let mounts: Vec<(PathBuf, PathBuf)> = layout
@@ -54,6 +57,7 @@ impl SessionSandbox {
                 sandbox_info: sandbox.clone(),
                 source_profile,
                 config_path: config_path.to_path_buf(),
+                providers,
             },
             SandboxPathMap::new(mounts),
         ))
@@ -78,7 +82,11 @@ impl SessionSandbox {
         };
         let sandbox_config =
             crate::session::environment::resolved_sandbox_config(profile, &self.config_path);
-        crate::session::environment::collect_environment(&sandbox_config, &self.sandbox_info)
+        crate::session::environment::collect_environment(
+            &sandbox_config,
+            &self.sandbox_info,
+            &self.providers,
+        )
     }
 }
 
@@ -160,8 +168,11 @@ pub(super) fn build_sandbox_docker_argv(
     let profile_for_env = config.source_profile.as_deref().unwrap_or("");
     let sandbox_config =
         crate::session::environment::resolved_sandbox_config(profile_for_env, &config.config_path);
-    let mut env_entries =
-        crate::session::environment::collect_environment(&sandbox_config, sandbox);
+    let mut env_entries = crate::session::environment::collect_environment(
+        &sandbox_config,
+        sandbox,
+        &config.agent_providers(),
+    );
     // Bind-mounted at the fixed container path by build_container_config;
     // export it so the agent writes viewable artifacts there (#2587).
     env_entries.push(crate::containers::EnvEntry::Literal {
@@ -377,7 +388,7 @@ mod tests {
         );
 
         let (resources, _map) =
-            SessionSandbox::from_info(&info, &worktree, &worktree, None).unwrap();
+            SessionSandbox::from_info(&info, &worktree, &worktree, None, Vec::new()).unwrap();
         assert_eq!(
             resources.container_workdir,
             PathBuf::from("/workspace/repo-worktrees/feature"),

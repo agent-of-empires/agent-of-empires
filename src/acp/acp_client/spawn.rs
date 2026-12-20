@@ -103,8 +103,8 @@ pub struct SpawnConfig {
     pub claude_store_pin: Option<crate::session::capture::ClaudeStorePin>,
     /// Trusted environment before the current hook overlay or Claude routing.
     pub base_host_environment: Vec<(String, String)>,
-    /// Claude routing flags for the session's provider pick, from
-    /// `session::environment::provider_override_env`. Its own field
+    /// Routing flags for the session's provider pick, from
+    /// `session::environment::provider_routing`. Its own field
     /// rather than an entry in `provider_env` or `host_environment`: it has to
     /// outrank both, and a respawn that re-derives `host_environment` from
     /// `base_host_environment` must not drop it.
@@ -127,12 +127,21 @@ pub struct SpawnConfig {
 }
 
 impl SpawnConfig {
-    pub(crate) fn uses_native_prime(&self) -> bool {
+    /// The adapter that runs: a wrapper's base, else the agent itself.
+    fn native_agent(&self) -> &str {
         self.wrapper_substitution
             .as_ref()
             .map(|(_, base)| base.as_str())
             .unwrap_or(&self.agent_key)
-            == "prime-agent"
+    }
+
+    pub(crate) fn uses_native_prime(&self) -> bool {
+        self.native_agent() == "prime-agent"
+    }
+
+    /// The providers the launched adapter's agent declares.
+    pub(crate) fn agent_providers(&self) -> Vec<aoe_plugin_api::agent_integration::AgentProvider> {
+        crate::plugin::agent_integration::acp_agent_providers(self.native_agent())
     }
 }
 

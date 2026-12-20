@@ -1,4 +1,4 @@
-# Offline launch, reply, hook, trust, store and sandbox mount contract; an approved plugin declaration supersedes it.
+# Offline launch, reply, hook, trust, store, sandbox mount and provider contract; an approved plugin declaration supersedes it.
 id = "aoe.claude-fallback"
 name = "Claude offline fallback"
 version = "1.0.0"
@@ -90,6 +90,31 @@ home_seed_files = [
 config_dir_env = "CLAUDE_CONFIG_DIR"
 default_dir = ".claude"
 pin_per_conversation = true
+
+# Off is "", never "0": the adapter reads the flags with a JavaScript truthiness test.
+[[agent_integrations.providers]]
+id = "api"
+label = "Anthropic API"
+description = "Direct api.anthropic.com"
+env = { CLAUDE_CODE_USE_BEDROCK = "", CLAUDE_CODE_USE_VERTEX = "" }
+
+[[agent_integrations.providers]]
+id = "bedrock"
+label = "Bedrock"
+description = "AWS credentials from the host"
+env = { CLAUDE_CODE_USE_BEDROCK = "1", CLAUDE_CODE_USE_VERTEX = "" }
+
+# ANTHROPIC_API_KEY is not forwarded: Vertex authenticates with GCP credentials.
+[[agent_integrations.providers]]
+id = "vertex"
+label = "Vertex AI"
+description = "GCP credentials from the host"
+env = { CLAUDE_CODE_USE_BEDROCK = "", CLAUDE_CODE_USE_VERTEX = "1" }
+active_when = "CLAUDE_CODE_USE_VERTEX"
+forward = ["ANTHROPIC_VERTEX_PROJECT_ID", "ANTHROPIC_VERTEX_REGION", "CLAUDE_CODE_USE_VERTEX", "CLOUD_ML_REGION"]
+mounts = [
+    { host_path_env = "GOOGLE_APPLICATION_CREDENTIALS", host_path = ".config/gcloud/application_default_credentials.json", container_path = ".config/gcloud/application_default_credentials.json" },
+]
 
 [agent_integrations.reply_fallback]
 allow = [{ kind = "literal", value = "1" }]
