@@ -559,7 +559,7 @@ pub(crate) async fn install_adapters(
     let prebuilt = crate::acp::adapters::prebuilt_dir();
     if let Some(dir) = &prebuilt {
         println!(
-            "AOE_ACP_ADAPTERS_DIR is set, so aoe runs its pinned adapters from {} and installs none of them.",
+            "AOE_ACP_ADAPTERS_DIR is set, so aoe runs its pinned adapters from {} and installs none of core's.",
             dir.display()
         );
     }
@@ -568,7 +568,10 @@ pub(crate) async fn install_adapters(
         if prebuilt.is_some() && matches!(adapter, AdapterRef::Core(_)) {
             continue;
         }
-        println!("Installing aoe's pinned {adapter}...");
+        match adapter {
+            AdapterRef::Core(_) => println!("Installing aoe's pinned {adapter}..."),
+            AdapterRef::Plugin(_) => println!("Installing {adapter}..."),
+        }
         match crate::acp::adapters::ensure(app_dir, adapter, None).await {
             Ok(()) => println!("{adapter} ready."),
             Err(e) => {

@@ -179,13 +179,18 @@ impl AcpError {
                         .as_ref()
                         .and_then(AdapterRef::unapproved)
                         .unwrap_or_else(|| {
+                            let (label, install) = adapter.as_ref().map_or_else(
+                                || {
+                                    (
+                                        format!("aoe's copy of `{command}`"),
+                                        format!("aoe acp doctor --fix --adapter {command}"),
+                                    )
+                                },
+                                |adapter| (adapter.copy_label(), adapter.install_command()),
+                            );
                             format!(
-                                "aoe's copy of `{command}` isn't installed, and \
-                         acp.auto_install_adapters is off. Install it with: {}",
-                                adapter.map_or_else(
-                                    || format!("aoe acp doctor --fix --adapter {command}"),
-                                    |adapter| adapter.install_command()
-                                )
+                                "{label} isn't installed, and acp.auto_install_adapters is off. \
+                                 Install it with: {install}"
                             )
                         }),
                 ),

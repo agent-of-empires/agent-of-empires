@@ -260,6 +260,18 @@ impl AdapterRef {
     }
 }
 
+impl AdapterRef {
+    /// Names whose install this is, for the message that it is missing.
+    pub fn copy_label(&self) -> String {
+        match self {
+            Self::Core(binary) => format!("aoe's copy of `{binary}`"),
+            Self::Plugin(adapter) => {
+                format!("plugin `{}`'s `{}`", adapter.plugin_id, adapter.binary)
+            }
+        }
+    }
+}
+
 impl std::fmt::Display for AdapterRef {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -789,8 +801,8 @@ pub fn pinned_launch_block(
         || crate::session::get_app_dir().is_ok_and(|dir| adapter.runtime_is_ready(&dir));
     (!auto_install && !installed()).then(|| {
         format!(
-            "aoe's copy of `{adapter}` isn't installed, and acp.auto_install_adapters is off. \
-             Install it with: {}",
+            "{} isn't installed, and acp.auto_install_adapters is off. Install it with: {}",
+            adapter.copy_label(),
             adapter.install_command()
         )
     })
