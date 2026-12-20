@@ -2251,7 +2251,7 @@ impl Instance {
             // a new session's is reported, never what decides.
             let ambient = value(&store.config_dir_env)
                 .filter(|value| !value.is_empty())
-                .map(PathBuf::from);
+                .map(|value| absolute(PathBuf::from(value)));
             let route = crate::session::capture::store::resolve(
                 store,
                 &crate::session::capture::store::StoreInputs {
