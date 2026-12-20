@@ -4507,7 +4507,7 @@ api_version = 36
                 display_name: "claude".into(),
                 proxy: AcpProxy {
                     command: "bin/proxy".into(),
-                    protocol_version: 1,
+                    protocol_version: 2,
                     primitive_schema_version: 3,
                 },
                 adapter: None,
@@ -4596,7 +4596,7 @@ api_version = 36
                 display_name: "Helper\u{202e}".into(),
                 proxy: AcpProxy {
                     command: "bin/pro\u{1b}xy".into(),
-                    protocol_version: 1,
+                    protocol_version: 2,
                     primitive_schema_version: 3,
                 },
                 adapter: Some(AcpAdapter {
@@ -4751,7 +4751,7 @@ api_version = 36
                 display_name: tool.into(),
                 proxy: AcpProxy {
                     command: "bin/proxy".into(),
-                    protocol_version: 1,
+                    protocol_version: 2,
                     primitive_schema_version: 3,
                 },
                 adapter: None,

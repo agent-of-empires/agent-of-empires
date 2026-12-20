@@ -572,15 +572,17 @@ impl Shared {
         }
         let restored_title =
             restore_wake_tool_title(&self.tool_context_cache, &notification.update);
-        let restored_wake_event = restored_title
-            .as_deref()
-            .and_then(|title| restored_wake_tool_event(self.profile, &notification.update, title));
+        let handled = self.aoe.handled();
+        let restored_wake_event = restored_title.as_deref().and_then(|title| {
+            restored_wake_tool_event(self.profile, handled, &notification.update, title)
+        });
         // `epoch` is the prompt current when the frame arrived, so its signals
         // belong to that prompt even if the frame was held.
         let (lifecycle, wakeup) = classify_watchdog_notification_signals(
             &notification.update,
             restored_title.as_deref(),
             self.profile,
+            handled,
             suppressing,
         );
         if lifecycle.is_some() || wakeup.is_some() {
@@ -621,7 +623,11 @@ impl Shared {
             || !user_echo
             || self.seed_user_replay.load(Ordering::Relaxed)
         {
-            events.extend(map_update_to_events(notification.update, self.profile));
+            events.extend(map_update_to_events(
+                notification.update,
+                self.profile,
+                handled,
+            ));
         }
         // The event log is seeded from a conversation that predates it. The replay may
         // outlast the reply, so this holds until the first local prompt.
@@ -645,10 +651,6 @@ impl Shared {
         .await;
         for mut event in events {
             if failed_main_turn && matches!(event, Event::ThinkingStarted) {
-                continue;
-            }
-            // A proxy ends a monitor by its call id, which Claude's own task id must not replace.
-            if self.aoe.is_proxied() && matches!(event, Event::MonitorTaskStarted { .. }) {
                 continue;
             }
             if let Event::BackgroundAgentLaunched {
@@ -903,7 +905,7 @@ mod tests {
             json!({"command": "tail -f log", "persistent": true}),
         ] {
             let (shared, mut event_rx) = echo_shared(false);
-            shared.aoe.begin_connection(true);
+            shared.aoe.begin_connection(true, Default::default());
             let tmp = tempfile::tempdir().unwrap();
             let store = crate::acp::event_store::EventStore::open(&tmp.path().join("acp.db"), 1000)
                 .unwrap();
@@ -945,7 +947,13 @@ mod tests {
         use serde_json::json;
         for proxied in [true, false] {
             let (shared, mut event_rx) = echo_shared(false);
-            shared.aoe.begin_connection(proxied);
+            shared.aoe.begin_connection(
+                proxied,
+                proxied
+                    .then_some(crate::acp::aoe_meta::Primitive::Monitor)
+                    .into_iter()
+                    .collect(),
+            );
             let tmp = tempfile::tempdir().unwrap();
             let store = crate::acp::event_store::EventStore::open(&tmp.path().join("acp.db"), 1000)
                 .unwrap();

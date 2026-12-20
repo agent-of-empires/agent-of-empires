@@ -4,7 +4,7 @@
 use super::session_identity::Admitted;
 use crate::acp::aoe_meta::lease::{derived_op, LeaseNamespace, LeaseTable, LeaseTableFull};
 use crate::acp::aoe_meta::ordering::{Arrival, ArrivalOrder};
-use crate::acp::aoe_meta::{self, Envelope};
+use crate::acp::aoe_meta::{self, Envelope, Handled};
 use crate::acp::state::{Event, IntegrationLostReason};
 use agent_client_protocol::v1::schema::SessionUpdate;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -57,6 +57,7 @@ pub(super) enum Ingested {
 pub(super) struct AoeIngress {
     pub(super) leases: Arc<LeaseTable>,
     proxied: AtomicBool,
+    handled: Mutex<Handled>,
     lost: AtomicBool,
     /// A `session/load` is replaying stored history, which holds no lease.
     loading_history: AtomicBool,
@@ -69,8 +70,9 @@ pub(super) struct AoeIngress {
 impl AoeIngress {
     /// Adapter frames are numbered per connection, so each starts clean.
     /// Returns the events finishing the tasks and runs the last one left open.
-    pub(super) fn begin_connection(&self, proxied: bool) -> Vec<Event> {
+    pub(super) fn begin_connection(&self, proxied: bool, handled: Handled) -> Vec<Event> {
         self.proxied.store(proxied, Ordering::Relaxed);
+        *self.handled.lock().expect("aoe handled mutex poisoned") = handled;
         self.lost.store(false, Ordering::Relaxed);
         let finished = finish_events(self.leases.clear());
         *self.order.lock().expect("aoe ordering mutex poisoned") = ArrivalOrder::default();
@@ -80,6 +82,11 @@ impl AoeIngress {
     /// Whether this connection's agent sent a valid hello.
     pub(super) fn is_proxied(&self) -> bool {
         self.proxied.load(Ordering::Relaxed)
+    }
+
+    /// The primitives this connection's proxy owns; empty when unproxied.
+    pub(super) fn handled(&self) -> Handled {
+        *self.handled.lock().expect("aoe handled mutex poisoned")
     }
 
     pub(super) fn set_loading_history(&self, loading: bool) {
@@ -336,7 +343,7 @@ mod tests {
 
     fn ingress(proxied: bool) -> AoeIngress {
         let i = AoeIngress::default();
-        i.begin_connection(proxied);
+        i.begin_connection(proxied, Handled::default());
         i
     }
 
@@ -566,7 +573,7 @@ mod tests {
             .apply_all(&[(LeaseNamespace::Explicit, explicit)], 100_000_000)
             .unwrap();
         assert_eq!(
-            finished_ids(&i.begin_connection(true)),
+            finished_ids(&i.begin_connection(true, Handled::default())),
             ["run:w", "task:b", "task:stale"],
             "explicit leases are not reported"
         );

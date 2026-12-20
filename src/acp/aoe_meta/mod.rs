@@ -8,6 +8,8 @@ pub mod lease;
 pub mod lint;
 pub mod ordering;
 
+use std::collections::BTreeSet;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -31,10 +33,43 @@ type Meta = serde_json::Map<String, serde_json::Value>;
 pub struct ProxyHello {
     #[schemars(regex(pattern = r"\S"))]
     pub plugin_id: String,
-    #[schemars(range(min = 1, max = 1))]
+    #[schemars(range(min = 2, max = 2))]
     pub protocol_version: u32,
     #[schemars(range(min = 3, max = 3))]
     pub primitive_schema_version: u32,
+    /// The primitives the proxy owns for this connection: core skips its own
+    /// agent-specific parsing for each. Empty hands every one to core.
+    pub handles: BTreeSet<Primitive>,
+}
+
+/// A primitive a proxy may claim in its hello.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum Primitive {
+    ParentToolCall,
+    MemoryRecall,
+    Ephemeral,
+    Wakeup,
+    Monitor,
+    BackgroundTask,
+}
+
+/// The primitives a connection's proxy claimed, as a cheap copy for the mapper.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Handled(u8);
+
+impl Handled {
+    pub fn contains(self, primitive: Primitive) -> bool {
+        self.0 & (1 << primitive as u8) != 0
+    }
+}
+
+impl FromIterator<Primitive> for Handled {
+    fn from_iter<I: IntoIterator<Item = Primitive>>(iter: I) -> Self {
+        Self(iter.into_iter().fold(0, |bits, p| bits | 1 << p as u8))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -456,27 +491,37 @@ mod tests {
             ("absent", json!({}), Ok(None)),
             (
                 "valid",
-                json!({"aoe": {"proxy": {"plugin_id": "p.claude", "protocol_version": 1, "primitive_schema_version": 3}}}),
+                json!({"aoe": {"proxy": {"plugin_id": "p.claude", "protocol_version": 2, "primitive_schema_version": 3, "handles": []}}}),
                 Ok(Some("p.claude")),
             ),
             (
                 "empty id",
-                json!({"aoe": {"proxy": {"plugin_id": " ", "protocol_version": 1, "primitive_schema_version": 3}}}),
+                json!({"aoe": {"proxy": {"plugin_id": " ", "protocol_version": 2, "primitive_schema_version": 3, "handles": []}}}),
                 Err("empty"),
             ),
             (
                 "future protocol",
-                json!({"aoe": {"proxy": {"plugin_id": "p", "protocol_version": 2, "primitive_schema_version": 3}}}),
+                json!({"aoe": {"proxy": {"plugin_id": "p", "protocol_version": 3, "primitive_schema_version": 3, "handles": []}}}),
                 Err("protocol_version"),
             ),
             (
                 "future schema",
-                json!({"aoe": {"proxy": {"plugin_id": "p", "protocol_version": 1, "primitive_schema_version": 9}}}),
+                json!({"aoe": {"proxy": {"plugin_id": "p", "protocol_version": 2, "primitive_schema_version": 9, "handles": []}}}),
                 Err("primitive_schema_version"),
             ),
             (
                 "unknown field",
-                json!({"aoe": {"proxy": {"plugin_id": "p", "protocol_version": 1, "primitive_schema_version": 3, "x": 1}}}),
+                json!({"aoe": {"proxy": {"plugin_id": "p", "protocol_version": 2, "primitive_schema_version": 3, "handles": [], "x": 1}}}),
+                Err("malformed"),
+            ),
+            (
+                "handles required",
+                json!({"aoe": {"proxy": {"plugin_id": "p", "protocol_version": 2, "primitive_schema_version": 3}}}),
+                Err("handles"),
+            ),
+            (
+                "unknown primitive",
+                json!({"aoe": {"proxy": {"plugin_id": "p", "protocol_version": 2, "primitive_schema_version": 3, "handles": ["tool_name"]}}}),
                 Err("malformed"),
             ),
         ];
