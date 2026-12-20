@@ -133,11 +133,12 @@ describe("ReplacedBinaryBanner restart", () => {
       true,
       /The restart didn't start\. Check the banner/,
     ],
-    ["500", () => refusal(500, "daemon_restart_failed"), false, /(couldn't|could not) start/i],
+    ["403 access_policy_denied", () => refusal(403, "access_policy_denied"), false, /(couldn't|could not) start/i],
     ["network error", () => HttpResponse.error(), true, /may have begun/],
     ["502", () => refusal(502), true, /may have begun/],
     ["503", () => refusal(503), true, /may have begun/],
     ["504", () => refusal(504), true, /may have begun/],
+    ["530 from a proxy", () => refusal(530), true, /may have begun/],
     ["403 elevation_required", () => refusal(403, "elevation_required"), false, null],
   ])("handles %s without a second request", async (_name, answer, refreshes, line) => {
     const bodies = mockRestart(answer);

@@ -57,11 +57,14 @@ export function ReplacedBinaryBanner({
     if (result.ok) onRestartAccepted();
     else if (result.status === 409) {
       refuse(result.code === "report_changed" ? "daemon-changed" : "not-started", await onRefresh());
-    } else if (result.status === 500) refuse("failed");
-    else if (GATEWAY_STATUSES.includes(result.status)) {
+    } else if (GATEWAY_STATUSES.includes(result.status) || (result.status >= 500 && result.code === null)) {
+      // Every Daemon refusal carries a code, so a 5xx without one came from a proxy and the request may have landed.
       const about = await onRefresh();
       if (about?.replaced_binary?.restarting) onRestartAccepted();
       else refuse(about ? "not-started" : "unconfirmed", about);
+    } else if (result.status !== 401 && result.code !== "elevation_required") {
+      // The fetch interceptor answers these two with a sign-in or elevation prompt.
+      refuse("failed");
     }
     setSending(false);
   };
