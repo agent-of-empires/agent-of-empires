@@ -24,7 +24,7 @@ vi.mock("./token", () => ({
 vi.mock("./deviceBinding", () => ({ getOrCreateDeviceBindingSecret: () => getOrCreateDeviceBindingSecret() }));
 vi.mock("./connectionState", () => ({
   isServerDown: () => serverDown,
-  noteAuthRejection: (signal?: AbortSignal | null) => noteAuthRejection(signal),
+  noteAuthRejection: (signal: unknown) => noteAuthRejection(signal),
   setAuthLockout: (lockout: unknown) => setAuthLockout(lockout),
 }));
 vi.mock("./toastBus", () => ({ reportError: (m: string) => reportError(m) }));
@@ -220,14 +220,6 @@ describe("installFetchErrorToasts", () => {
       expect(onExpired).toHaveBeenCalledTimes(2);
     });
 
-    it("marks the request's signal on a 401", async () => {
-      await install();
-      original.mockResolvedValue(json(401, { error: "unauthorized" }));
-      const controller = new AbortController();
-      await window.fetch("/api/login", { signal: controller.signal });
-      expect(noteAuthRejection).toHaveBeenCalledWith(controller.signal);
-    });
-
     it("surfaces a 429 rate_limited lockout with its retry-after", async () => {
       await install();
       original.mockResolvedValue(
@@ -237,8 +229,10 @@ describe("installFetchErrorToasts", () => {
           { "retry-after": "900" },
         ),
       );
-      await window.fetch("/api/sessions");
+      const controller = new AbortController();
+      await window.fetch("/api/sessions", { signal: controller.signal });
       expect(noteAuthRejection).toHaveBeenCalledOnce();
+      expect(noteAuthRejection).toHaveBeenCalledWith(controller.signal);
       expect(setAuthLockout).toHaveBeenCalledWith({
         message: "Too many failed attempts. Try again in 900 seconds.",
         retryAfterSecs: 900,

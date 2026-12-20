@@ -16,14 +16,13 @@ let authLockout: AuthLockout | null = null;
 let authLockoutTimer: ReturnType<typeof setTimeout> | undefined;
 const authLockoutListeners = new Set<() => void>();
 
-/** Marks that an API request's signal failed authentication or auth rate limiting rather than connectivity. */
+/** Marks that an API response failed authentication or auth rate limiting rather than connectivity. */
 export function noteAuthRejection(signal?: AbortSignal | null): void {
   if (signal) authRejectedSignals.add(signal);
 }
 
-/** Whether this request's signal was marked by `noteAuthRejection`. */
 export function wasAuthRejected(signal?: AbortSignal | null): boolean {
-  return !!signal && authRejectedSignals.has(signal);
+  return signal ? authRejectedSignals.has(signal) : false;
 }
 
 export function setAuthLockout(next: AuthLockout | null): void {
@@ -31,18 +30,24 @@ export function setAuthLockout(next: AuthLockout | null): void {
     clearTimeout(authLockoutTimer);
     authLockoutTimer = undefined;
   }
-  if (next?.retryAfterSecs != null) {
-    authLockoutTimer = setTimeout(() => setAuthLockout(null), next.retryAfterSecs * 1000);
-  }
   const same =
     authLockout === next ||
     (authLockout !== null &&
       next !== null &&
       authLockout.message === next.message &&
       authLockout.retryAfterSecs === next.retryAfterSecs);
-  if (same) return;
   authLockout = next;
-  for (const fn of authLockoutListeners) fn();
+  if (next !== null && next.retryAfterSecs !== null) {
+    const lockout = next;
+    const delay = next.retryAfterSecs * 1000;
+    authLockoutTimer = setTimeout(() => {
+      authLockoutTimer = undefined;
+      if (authLockout !== lockout) return;
+      authLockout = null;
+      for (const fn of authLockoutListeners) fn();
+    }, delay);
+  }
+  if (!same) for (const fn of authLockoutListeners) fn();
 }
 
 const subscribeAuthLockout = (onChange: () => void) => {

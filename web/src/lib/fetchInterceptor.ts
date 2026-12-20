@@ -69,7 +69,7 @@ export function installFetchErrorToasts(): void {
     const isApi = path.startsWith("/api/");
     const sameOrigin = isSameOrigin(rawUrl);
     const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
-    const requestSignal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+    const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
     const toastFailures =
       isApi && !(method === "GET" ? SELF_REPORTED.has(path.split("?")[0]!) : SELF_REPORTED_ACTIONS.test(path));
 
@@ -106,7 +106,7 @@ export function installFetchErrorToasts(): void {
       }
       if (isApi && res.ok) setAuthLockout(null);
       if (res.status === 401 && isApi) {
-        noteAuthRejection(requestSignal);
+        noteAuthRejection(signal);
         const authError = await classifyAuthError(res);
         if (authError === "login_required") {
           handleLoginRequired();
@@ -116,7 +116,7 @@ export function installFetchErrorToasts(): void {
         }
       }
       if (res.status === 429 && isApi) {
-        noteAuthRejection(requestSignal);
+        noteAuthRejection(signal);
         let payload: { error?: unknown; message?: unknown } | null = null;
         try {
           payload = (await res.clone().json()) as { error?: unknown; message?: unknown } | null;
