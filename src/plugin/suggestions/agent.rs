@@ -3,7 +3,7 @@
 
 use super::*;
 
-pub(crate) const PROVIDER_ID: &str = "builtin.agent";
+pub const PROVIDER_ID: &str = "builtin.agent";
 pub(crate) const CRITERION: &str = "agent";
 
 pub(crate) fn provider() -> Provider {
@@ -24,7 +24,7 @@ pub(crate) fn provider() -> Provider {
 }
 
 /// What a session or the CLI supplies for one suggestion.
-pub(crate) struct Push {
+pub struct Push {
     /// A stable key; pushing it again replaces the item. Generated when absent.
     pub id: Option<String>,
     pub title: String,
@@ -36,7 +36,7 @@ pub(crate) struct Push {
 }
 
 /// Adds or replaces one item. Returns its id.
-pub(crate) fn push(conn: &Connection, profile: &str, input: Push) -> Result<Value, DispatchError> {
+pub fn push(conn: &Connection, profile: &str, input: Push) -> Result<Value, DispatchError> {
     let provider = provider();
     let id = input
         .id

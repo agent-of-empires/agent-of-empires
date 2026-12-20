@@ -89,7 +89,7 @@ pub(super) fn record_status(
     Ok(())
 }
 
-pub(crate) fn set_source(
+pub fn set_source(
     conn: &Connection,
     profile: &str,
     provider_id: &str,
@@ -132,15 +132,6 @@ pub(super) fn load_items(
     Ok(items)
 }
 
-pub(crate) const ITEM_STATE_TABLES: [&str; 6] = [
-    "suggestion_dismissals",
-    "suggestion_links",
-    "suggestion_auto_started",
-    "suggestion_auto_skips",
-    "suggestion_stale",
-    "suggestion_auto_sessions",
-];
-
 pub(crate) fn table_has_state(
     conn: &Connection,
     table: &str,
@@ -158,37 +149,50 @@ pub(crate) fn table_has_state(
     )
 }
 
-pub(crate) fn item_has_state(
-    conn: &Connection,
-    profile: &str,
-    provider_id: &str,
-    item_id: &str,
-) -> rusqlite::Result<bool> {
-    for table in ITEM_STATE_TABLES {
-        if table_has_state(conn, table, profile, provider_id, item_id)? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+/// A row of the rename ledger.
+pub(crate) struct RenameEntry {
+    pub id: i64,
+    pub batch: i64,
+    /// Tables whose move from the old ID was blocked, with the source row's
+    /// fingerprint so a reused ID cannot be mistaken for the original row.
+    pub blocked: HashMap<String, String>,
 }
 
-/// Whether `old` -> `new` is the current transition, so the same publication
-/// replay is idempotent. A later transition into `old` starts a new one.
-pub(crate) fn rename_recorded(
+fn parse_blocked(raw: &str) -> HashMap<String, String> {
+    if raw.is_empty() {
+        return HashMap::new();
+    }
+    serde_json::from_str(raw).unwrap_or_default()
+}
+
+pub(crate) fn blocked_json(blocked: &HashMap<String, String>) -> String {
+    if blocked.is_empty() {
+        return String::new();
+    }
+    let sorted: BTreeMap<&String, &String> = blocked.iter().collect();
+    serde_json::to_string(&sorted).unwrap_or_default()
+}
+
+/// The latest ledger row for `old` -> `new`, unless a later transition into
+/// `old` superseded it. `None` means the pair is new for this publication.
+pub(crate) fn latest_rename(
     conn: &Connection,
     profile: &str,
     provider_id: &str,
     old: &str,
     new: &str,
-) -> rusqlite::Result<bool> {
-    let batch: Option<i64> = conn.query_row(
-        "SELECT MAX(batch) FROM suggestion_item_renames
-         WHERE profile = ?1 AND provider_id = ?2 AND old_item_id = ?3 AND new_item_id = ?4",
-        params![profile, provider_id, old, new],
-        |row| row.get(0),
-    )?;
-    let Some(batch) = batch else {
-        return Ok(false);
+) -> rusqlite::Result<Option<RenameEntry>> {
+    let row: Option<(i64, i64, String)> = conn
+        .query_row(
+            "SELECT id, batch, blocked FROM suggestion_item_renames
+             WHERE profile = ?1 AND provider_id = ?2 AND old_item_id = ?3 AND new_item_id = ?4
+             ORDER BY batch DESC, id DESC LIMIT 1",
+            params![profile, provider_id, old, new],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((id, batch, blocked)) = row else {
+        return Ok(None);
     };
     let superseded: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM suggestion_item_renames
@@ -196,7 +200,49 @@ pub(crate) fn rename_recorded(
         params![profile, provider_id, batch, old],
         |row| row.get(0),
     )?;
-    Ok(!superseded)
+    Ok((!superseded).then(|| RenameEntry {
+        id,
+        batch,
+        blocked: parse_blocked(&blocked),
+    }))
+}
+
+/// Pending blocked renames of this provider and profile whose latest row still
+/// carries blocked tables.
+pub(crate) fn pending_renames(
+    conn: &Connection,
+    profile: &str,
+    provider_id: &str,
+) -> rusqlite::Result<Vec<(RenameEntry, String, String)>> {
+    conn.prepare(
+        "SELECT r.id, r.batch, r.blocked, r.old_item_id, r.new_item_id
+         FROM suggestion_item_renames r
+         WHERE r.profile = ?1 AND r.provider_id = ?2 AND r.blocked <> ''
+           AND r.id = (
+               SELECT MAX(r2.id) FROM suggestion_item_renames r2
+               WHERE r2.profile = r.profile AND r2.provider_id = r.provider_id
+                 AND r2.old_item_id = r.old_item_id AND r2.new_item_id = r.new_item_id
+           )
+           AND NOT EXISTS (
+               SELECT 1 FROM suggestion_item_renames later
+               WHERE later.profile = r.profile AND later.provider_id = r.provider_id
+                 AND later.batch > r.batch AND later.new_item_id = r.old_item_id
+           )
+         ORDER BY r.batch, r.id",
+    )?
+    .query_map(params![profile, provider_id], |row| {
+        let raw: String = row.get(2)?;
+        Ok((
+            RenameEntry {
+                id: row.get(0)?,
+                batch: row.get(1)?,
+                blocked: parse_blocked(&raw),
+            },
+            row.get(3)?,
+            row.get(4)?,
+        ))
+    })?
+    .collect()
 }
 
 pub(crate) fn next_rename_batch(
@@ -219,20 +265,97 @@ pub(crate) fn record_rename(
     old: &str,
     new: &str,
     batch: i64,
-) -> rusqlite::Result<()> {
+    blocked: &str,
+) -> rusqlite::Result<i64> {
     conn.execute(
         "INSERT INTO suggestion_item_renames
-             (profile, provider_id, old_item_id, new_item_id, batch)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![profile, provider_id, old, new, batch],
+             (profile, provider_id, old_item_id, new_item_id, batch, blocked)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![profile, provider_id, old, new, batch, blocked],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+pub(crate) fn update_rename_blocked(
+    conn: &Connection,
+    id: i64,
+    blocked: &str,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE suggestion_item_renames SET blocked = ?2 WHERE id = ?1",
+        params![id, blocked],
     )?;
     Ok(())
+}
+
+/// A stable fingerprint of one item's row in a single-row state table, used to
+/// tell the original blocked source row from state a later publication or user
+/// put at the same ID. `None` when the table has no row for the item.
+pub(crate) fn row_fingerprint(
+    conn: &Connection,
+    table: &str,
+    profile: &str,
+    provider_id: &str,
+    item_id: &str,
+) -> rusqlite::Result<Option<String>> {
+    match table {
+        "suggestion_dismissals" => conn
+            .query_row(
+                "SELECT trigger FROM suggestion_dismissals
+                 WHERE profile = ?1 AND provider_id = ?2 AND item_id = ?3",
+                params![profile, provider_id, item_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional(),
+        "suggestion_links" => Ok(conn
+            .query_row(
+                "SELECT holder, pending, started_via, started_prompt FROM suggestion_links
+                 WHERE profile = ?1 AND provider_id = ?2 AND item_id = ?3",
+                params![profile, provider_id, item_id],
+                |row| {
+                    Ok(format!(
+                        "{}\x1f{}\x1f{}\x1f{:?}",
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Option<String>>(3)?
+                    ))
+                },
+            )
+            .optional()?),
+        "suggestion_auto_started" => Ok(conn
+            .query_row(
+                "SELECT failure FROM suggestion_auto_started
+                 WHERE profile = ?1 AND provider_id = ?2 AND item_id = ?3",
+                params![profile, provider_id, item_id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .map(|failure| format!("{failure:?}"))),
+        "suggestion_auto_skips" => conn
+            .query_row(
+                "SELECT note FROM suggestion_auto_skips
+                 WHERE profile = ?1 AND provider_id = ?2 AND item_id = ?3",
+                params![profile, provider_id, item_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional(),
+        "suggestion_stale" => Ok(conn
+            .query_row(
+                "SELECT since FROM suggestion_stale
+                 WHERE profile = ?1 AND provider_id = ?2 AND item_id = ?3",
+                params![profile, provider_id, item_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+            .map(|since| since.to_string())),
+        _ => Ok(None),
+    }
 }
 
 /// The ID that holds `item_id`'s auto-start attempt now, when a publication
 /// renamed it. `None` when `item_id` still holds its own attempt or the ledger
 /// has no path.
-#[cfg(test)]
 pub(crate) fn renamed_item_id(
     conn: &Connection,
     profile: &str,
@@ -294,7 +417,7 @@ pub(crate) fn find_item(
 /// Whether `origin` names an active provider's live, non-stale item in the
 /// profile's store: what a session may be recorded as started from, the same
 /// bar `prepare` applies.
-pub(crate) fn is_published(
+pub fn is_published(
     conn: &Connection,
     profile: &str,
     providers: &[Provider],
@@ -311,7 +434,7 @@ pub(crate) fn is_published(
 /// `expected` names an occurrence other than the stored one, so a client that
 /// acted on stale content never hides a newer occurrence. A permanent dismissal
 /// is not weakened by a later trigger-scoped one.
-pub(crate) fn set_dismissed(
+pub fn set_dismissed(
     conn: &Connection,
     profile: &str,
     provider: &Provider,
@@ -412,11 +535,7 @@ fn interleave(lists: Vec<Vec<Value>>) -> Vec<Value> {
     }
 }
 
-pub(crate) fn snapshot(
-    conn: &Connection,
-    profile: &str,
-    providers: &[Provider],
-) -> anyhow::Result<Value> {
+pub fn snapshot(conn: &Connection, profile: &str, providers: &[Provider]) -> anyhow::Result<Value> {
     let dismissals: HashMap<(String, String), String> = conn
         .prepare(LIVE_DISMISSALS_SQL)?
         .query_map([profile], |row| {
@@ -510,7 +629,7 @@ pub(crate) fn snapshot(
 
 /// The primary Session of each linked item, as snapshot JSON keyed by
 /// `(provider_id, id)`, for links whose Session is live. Trashed Sessions do not count.
-pub(crate) fn started_sessions<'a>(
+pub fn started_sessions<'a>(
     links: &[Link],
     instances: impl IntoIterator<Item = &'a Instance>,
 ) -> HashMap<(String, String), Value> {
@@ -540,7 +659,7 @@ pub(crate) fn started_sessions<'a>(
 }
 
 /// Sets `started_session` on the snapshot items that have one.
-pub(crate) fn attach_started(snapshot: &mut Value, started: &HashMap<(String, String), Value>) {
+pub fn attach_started(snapshot: &mut Value, started: &HashMap<(String, String), Value>) {
     let Some(items) = snapshot["items"].as_array_mut() else {
         return;
     };
@@ -567,7 +686,7 @@ pub(super) fn check_mapping_key(key: &str) -> Result<(), String> {
 
 /// A mapping's paths as the registered paths they name, or the first
 /// violation. Run before storing; stored rows may go stale afterwards.
-pub(crate) fn normalize_mapping(
+pub fn normalize_mapping(
     mapping_key: &str,
     paths: &[String],
     registered: &[Project],
@@ -592,7 +711,7 @@ pub(crate) fn normalize_mapping(
     Ok(stored)
 }
 
-pub(crate) fn put_mapping(
+pub fn put_mapping(
     conn: &Connection,
     profile: &str,
     provider_id: &str,
@@ -614,7 +733,7 @@ pub(crate) fn put_mapping(
 }
 
 /// `true` when a row existed.
-pub(crate) fn delete_mapping(
+pub fn delete_mapping(
     conn: &Connection,
     profile: &str,
     provider_id: &str,
@@ -647,7 +766,7 @@ pub(super) fn get_mapping(
 /// Every stored mapping of the profile, including those of inactive
 /// providers, so orphaned rows stay visible and removable. Paths are returned
 /// as stored, stale or not.
-pub(crate) fn list_mappings(conn: &Connection, profile: &str) -> anyhow::Result<Value> {
+pub fn list_mappings(conn: &Connection, profile: &str) -> anyhow::Result<Value> {
     let rows: Vec<(String, String, String)> = conn
         .prepare(
             "SELECT provider_id, mapping_key, projects_json FROM suggestion_mappings

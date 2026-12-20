@@ -725,22 +725,23 @@ pub async fn rewrite_servers_with(
     }
 }
 
-#[cfg(test)]
-pub(crate) mod test_support {
+#[cfg(any(test, debug_assertions))]
+pub mod test_support {
     use super::*;
 
     /// Installs a process-global rewriter and restores the empty slot on drop, panic included.
     /// Tests that hold one must be `#[serial_test::serial]`.
-    pub(crate) struct SlotGuard;
+    pub struct SlotGuard;
 
     impl SlotGuard {
+        #[cfg(test)]
         pub(crate) fn install(rewriter: Arc<dyn McpRewriter>) -> Self {
             set_rewriter(Some(rewriter));
             Self
         }
 
         /// For code under test that installs the rewriter itself.
-        pub(crate) fn clear_on_drop() -> Self {
+        pub fn clear_on_drop() -> Self {
             Self
         }
     }
@@ -751,17 +752,19 @@ pub(crate) mod test_support {
         }
     }
 
-    pub(crate) fn slot_is_set() -> bool {
+    pub fn slot_is_set() -> bool {
         current_rewriter().is_some()
     }
 
     /// Returns a fixed set and records each call's sandbox for assertions after the run.
+    #[cfg(test)]
     pub(crate) struct RecordingRewriter {
         pub(crate) sandboxes: Mutex<Vec<Option<McpSandbox>>>,
         inputs: Mutex<Vec<Vec<String>>>,
         result: Rewritten,
     }
 
+    #[cfg(test)]
     impl RecordingRewriter {
         /// Server names each call received.
         pub(crate) fn input_names(&self) -> Vec<Vec<String>> {
@@ -780,6 +783,7 @@ pub(crate) mod test_support {
         }
     }
 
+    #[cfg(test)]
     impl McpRewriter for RecordingRewriter {
         fn rewrite<'a>(
             &'a self,
@@ -800,7 +804,7 @@ pub(crate) mod test_support {
     }
 
     /// A workspace at `dir` whose repos have worktrees `dir/<name>` and the given main repos.
-    pub(crate) fn workspace_info(dir: &Path, repos: &[(&str, &Path)]) -> WorkspaceInfo {
+    pub fn workspace_info(dir: &Path, repos: &[(&str, &Path)]) -> WorkspaceInfo {
         WorkspaceInfo {
             branch: "feature".into(),
             workspace_dir: dir.to_string_lossy().into_owned(),
@@ -826,8 +830,9 @@ pub(crate) mod test_support {
 
     /// A main repo that cannot exist, so a fixture needs no git repos: it shares only `/`
     /// with any workspace dir and mounts at `/workspace` plus its own path.
-    pub(crate) const OUTSIDE_MAIN: &str = "/aoe-test-no-such-dir/alpha";
+    pub const OUTSIDE_MAIN: &str = "/aoe-test-no-such-dir/alpha";
 
+    #[cfg(test)]
     pub(crate) fn outside_main_mount() -> McpSandboxMount {
         McpSandboxMount {
             host: OUTSIDE_MAIN.into(),

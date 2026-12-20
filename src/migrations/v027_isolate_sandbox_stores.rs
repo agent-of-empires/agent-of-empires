@@ -17,7 +17,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const JOURNAL: &str = ".v027-sandbox-transition.json";
-pub(crate) const LOCK: &str = ".v027-sandbox-transition.lock";
+pub const LOCK: &str = ".v027-sandbox-transition.lock";
 /// Set to any non-empty value to start without moving stores: every sandboxed
 /// session stays on its shared store and is retried on a later start (or with
 /// `aoe migrate`). The schema version still advances, so this is a deferral,
@@ -318,7 +318,7 @@ impl MigrationScope<'_> {
 
 type RegistryLocks = [crate::session::StorageFlock];
 
-pub(crate) struct LockedSandboxCheckpoint<'a> {
+pub struct LockedSandboxCheckpoint<'a> {
     app_dir: &'a Path,
     registries: &'a [Registry],
     directories: &'a [PathBuf],
@@ -328,7 +328,7 @@ pub(crate) struct LockedSandboxCheckpoint<'a> {
 
 #[derive(Debug, thiserror::Error)]
 #[error("sandbox registry checkpoint failed")]
-pub(crate) struct SandboxCheckpointFailure {
+pub struct SandboxCheckpointFailure {
     pub profile: Option<String>,
     #[source]
     pub source: anyhow::Error,
@@ -366,7 +366,7 @@ pub(super) fn initial_profile_inventory_failure(error: &anyhow::Error) -> Option
     failure.profile.as_deref()
 }
 
-pub(crate) struct SandboxProfileCommit {
+pub struct SandboxProfileCommit {
     pub storage: crate::session::Storage,
     pub rows: Vec<crate::session::Instance>,
     pub groups: Vec<crate::session::Group>,
@@ -384,7 +384,7 @@ enum PreparedRegistry {
     },
 }
 
-pub(crate) struct PreparedSandboxCheckpoint<'a> {
+pub struct PreparedSandboxCheckpoint<'a> {
     registries: Vec<PreparedRegistry>,
     transition: &'a crate::session::StorageTransition,
     _locks: &'a RegistryLocks,
@@ -400,7 +400,7 @@ impl<'a> LockedSandboxCheckpoint<'a> {
         Ok(())
     }
 
-    pub(crate) fn prepare(
+    pub fn prepare(
         self,
         file_watch: &std::sync::Arc<crate::file_watch::FileWatchService>,
     ) -> Result<PreparedSandboxCheckpoint<'a>> {
@@ -457,7 +457,7 @@ impl<'a> LockedSandboxCheckpoint<'a> {
 }
 
 impl PreparedSandboxCheckpoint<'_> {
-    pub(crate) fn profiles(&self) -> impl Iterator<Item = &crate::session::Storage> {
+    pub fn profiles(&self) -> impl Iterator<Item = &crate::session::Storage> {
         self.registries
             .iter()
             .filter_map(|registry| match registry {
@@ -466,7 +466,7 @@ impl PreparedSandboxCheckpoint<'_> {
             })
     }
 
-    pub(crate) fn commit(self) -> Result<Vec<SandboxProfileCommit>> {
+    pub fn commit(self) -> Result<Vec<SandboxProfileCommit>> {
         for registry in &self.registries {
             let profile = match registry {
                 PreparedRegistry::Profile { commit, .. } => Some(commit.storage.profile()),
@@ -537,14 +537,14 @@ pub fn run() -> Result<()> {
     )
 }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 #[derive(Clone, Copy)]
 pub(super) struct TestReconcileProbes {
     pub(super) running: fn(&str) -> Result<bool>,
     pub(super) reap: fn(&str) -> Result<bool>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 thread_local! {
     pub(super) static TEST_RECONCILE_PROBES: std::cell::Cell<Option<TestReconcileProbes>> = const { std::cell::Cell::new(None) };
 }
@@ -558,7 +558,7 @@ thread_local! {
 pub(crate) fn reconcile_pending(explicit_migrate: bool) -> Result<()> {
     let runtime = crate::containers::get_container_runtime();
     let running = batched_running_probe(&runtime, explicit_migrate);
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     if let Some(probes) = TEST_RECONCILE_PROBES.get() {
         return reconcile_scoped(
             explicit_migrate,
@@ -602,10 +602,10 @@ pub(crate) fn migrate_instance(
     )
 }
 
-/// [`migrate_instance`] with the container probes injected, so a test can
+/// `migrate_instance` with the container probes injected, so a test can
 /// drive the launch-time move end to end with no container runtime.
-#[cfg(test)]
-pub(crate) fn migrate_instance_with(
+#[cfg(any(test, debug_assertions))]
+pub fn migrate_instance_with(
     id: &str,
     is_running: &RunningProbe<'_>,
     reap: &ReapProbe<'_>,
@@ -719,7 +719,7 @@ fn on_shared_store(row: &Value) -> bool {
 
 /// How many sandboxed sessions still use a shared agent store, so `aoe
 /// migrate` does not call a run that left some there complete.
-pub(crate) fn sessions_on_shared_store() -> Result<usize> {
+pub fn sessions_on_shared_store() -> Result<usize> {
     let app_dir = crate::session::get_app_dir()?;
     Ok(load_registries(&app_dir)?
         .iter()
@@ -864,26 +864,26 @@ fn try_acquire_cohort_lock(
     crate::session::try_acquire_storage_flock(app_dir, &cohort_lock_name(root))
 }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 pub(crate) type CopyGate = Box<dyn Fn(&Path)>;
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 thread_local! {
     /// A test's hold on the copy phase: called once per root about to be
     /// copied, before its first `publish_store`, on the thread running the
     /// pass, with only that root's cohort lock held.
-    pub(crate) static COPY_GATE: std::cell::RefCell<Option<CopyGate>> =
+    pub static COPY_GATE: std::cell::RefCell<Option<CopyGate>> =
         const { std::cell::RefCell::new(None) };
 }
 
 fn copy_gate(root: &Path) {
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     COPY_GATE.with(|gate| {
         if let Some(gate) = gate.borrow().as_ref() {
             gate(root);
         }
     });
-    #[cfg(not(test))]
+    #[cfg(not(any(test, debug_assertions)))]
     let _ = root;
 }
 

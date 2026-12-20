@@ -57,7 +57,7 @@ const POINTER = `(() => {
 
 /** Open a recording browser. `{ mobile: true }` uses an iPhone 13 with touch. */
 export async function launch(name, { mobile = false } = {}) {
-  const browser = await chromium.launch();
+  const browser = await chromium.launch({ headless: true });
   const dir = path.join(RAW, name);
   fs.rmSync(dir, { recursive: true, force: true });
   const context = await browser.newContext(
@@ -124,7 +124,7 @@ export async function ring(page, locator, on = true) {
 
 /** Run `fn` in an unrecorded, authenticated dashboard page, e.g. to seed state through the API. */
 export async function prep(fn) {
-  const browser = await chromium.launch();
+  const browser = await chromium.launch({ headless: true });
   const page = await (await browser.newContext()).newPage();
   await page.goto(URL0);
   await page.waitForTimeout(1500);

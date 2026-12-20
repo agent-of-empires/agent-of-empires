@@ -43,7 +43,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             if remaining.is_zero() {
                 return false;
             }
-            #[cfg(test)]
+            #[cfg(any(test, debug_assertions))]
             let notified = {
                 let mut reported = false;
                 std::future::poll_fn(move |cx| {
@@ -120,11 +120,11 @@ impl<S: BroadcastSink> Supervisor<S> {
         yolo_mode: bool,
     ) -> Result<(), SupervisorError> {
         let client = self.ready_client(session_id).await?;
-        let agent_key = self.agent_key_for_session(session_id).await;
+        let execution = self.execution_for_session(session_id, text).await;
         self.reset_client_context(
             &client,
             session_id,
-            &agent_key,
+            execution.yolo_mode_id.as_deref(),
             text,
             acp_mode_id,
             yolo_mode,
@@ -132,11 +132,11 @@ impl<S: BroadcastSink> Supervisor<S> {
         .await
     }
 
-    pub(crate) async fn reset_client_context(
+    pub async fn reset_client_context(
         &self,
         client: &AcpClient,
         session_id: &str,
-        agent_key: &str,
+        yolo_mode_id: Option<&str>,
         text: &str,
         acp_mode_id: Option<&str>,
         yolo_mode: bool,
@@ -159,13 +159,11 @@ impl<S: BroadcastSink> Supervisor<S> {
         }
         // An explicit persisted mode wins over the yolo bool, as on spawn.
         let mode_id = match (acp_mode_id, yolo_mode) {
-            (Some(id), _) => Some(id.to_string()),
-            (None, true) => crate::acp::agent_profiles::resolve(agent_key)
-                .yolo_mode_id
-                .clone(),
+            (Some(id), _) => Some(id),
+            (None, true) => yolo_mode_id,
             (None, false) => None,
         };
-        apply_mode(client, session_id, mode_id.as_deref(), "conversation reset").await;
+        apply_mode(client, session_id, mode_id, "conversation reset").await;
         Ok(())
     }
 
@@ -193,14 +191,14 @@ impl<S: BroadcastSink> Supervisor<S> {
         }
     }
 
-    pub(crate) async fn live_turn_identity(&self, session_id: &str) -> Option<TurnIdentity> {
+    pub async fn live_turn_identity(&self, session_id: &str) -> Option<TurnIdentity> {
         let workers = self.workers.lock().await;
         let worker = workers.get(session_id)?;
         let identity = worker.client.live_turn_identity()?;
         (identity.generation == worker.lease.epoch()).then_some(identity)
     }
 
-    pub(crate) async fn end_tracked_turn(&self, session_id: &str, owner: TurnIdentity) {
+    pub async fn end_tracked_turn(&self, session_id: &str, owner: TurnIdentity) {
         if let Ok(client) = self.client_for_session(session_id).await {
             client.turns().end(Some(owner));
         }
@@ -240,10 +238,7 @@ impl<S: BroadcastSink> Supervisor<S> {
     /// carried to it, then those typed since, and whether its session was
     /// already assigned (no client counts as unassigned). Call with the
     /// submission barrier held, so none is accepted after.
-    pub(crate) async fn take_unconsumed_prompts(
-        &self,
-        session_id: &str,
-    ) -> (Vec<PromptInput>, bool) {
+    pub async fn take_unconsumed_prompts(&self, session_id: &str) -> (Vec<PromptInput>, bool) {
         let mut prompts = lock_recover(&self.lifecycle)
             .current_lease(session_id)
             .and_then(|lease| lease.carried_prompts())
@@ -307,7 +302,7 @@ impl<S: BroadcastSink> Supervisor<S> {
     /// list's lock so a stop or the replacement cannot interleave. A failed
     /// write leaves the Stopped owed: to the lease's stop debt, or, with no
     /// lease, to the periodic teardown pass.
-    pub(crate) fn abandon_carried_prompts(&self, session_id: &str, carried: &CarriedPrompts) {
+    pub fn abandon_carried_prompts(&self, session_id: &str, carried: &CarriedPrompts) {
         let lease = lock_recover(&self.lifecycle).current_lease(session_id);
         let mut orphaned = false;
         let mut owed_to = None;
@@ -391,6 +386,17 @@ impl<S: BroadcastSink> Supervisor<S> {
     pub async fn set_mode(&self, session_id: &str, mode_id: &str) -> Result<(), SupervisorError> {
         let client = self.ready_client(session_id).await?;
         client.set_mode(mode_id).await?;
+        Ok(())
+    }
+
+    /// [`Self::set_mode`], `Ok` only once the adapter accepts the mode.
+    pub async fn set_mode_confirmed(
+        &self,
+        session_id: &str,
+        mode_id: &str,
+    ) -> Result<(), SupervisorError> {
+        let client = self.ready_client(session_id).await?;
+        client.set_mode_confirmed(mode_id).await?;
         Ok(())
     }
 

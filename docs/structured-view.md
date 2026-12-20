@@ -2,7 +2,7 @@
 
 The **structured view** renders agent state as plans, tool-call cards, diffs and approvals instead of terminal output. It is the web dashboard's default view and is also available in the native TUI, with mobile and multi-pane desktop layouts.
 
-AoE is the client of the [Agent Client Protocol](https://agentclientprotocol.com/) (ACP), and the agent is the server. ACP-capable agents can use structured view or terminal view per session; agents without an adapter always use terminal view.
+AoE is the client of the [Agent Client Protocol](https://agentclientprotocol.com/) (ACP), and the agent is the server. ACP-capable agents can use structured view or terminal view per session. An agent without an adapter runs in the terminal view, but where its integration records finished turns for the Daemon, those turns still render as cards on a device that asks for them; see [Interface](structured-view/interface.md).
 
 ![The structured view rendering an agent's plan, tool-call cards, and a pending approval](assets/structured-view/overview.png)
 
@@ -147,9 +147,11 @@ aoe acp doctor --fix --adapter codex-acp        # install a specific adapter ins
 aoe acp doctor --fix --all-adapters            # install every bundled adapter
 ```
 
+`--adapter` also takes an agent id, and `--fix` prints a manual-install hint for adapters aoe does not bundle.
+
 `--fix` installs a pinned adapter under `$AOE_DATA_DIR/acp-worker/adapter-versions/<adapter>/<version>/`, the same install a Session start runs, without sudo or a global npm install.
 
-It exits 1 if Node is missing, 2 if some agents are unreachable, else 0. Pass `--json` for machine-readable output. Install the native CLIs (opencode / gemini / vibe / omp / kimi / prime-agent) through their own channels.
+It exits 0 when Node and at least one agent are usable, 1 when neither is, and 2 for anything in between, including an outdated or unavailable agent. Pass `--json` for machine-readable output; it uses the same exit codes. Install the native CLIs (opencode / gemini / vibe / omp / kimi / prime-agent) through their own channels.
 
 ## Choosing the view per session
 

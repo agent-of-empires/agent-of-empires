@@ -1142,14 +1142,23 @@ pub(super) async fn start_suggestion_with(
     // The sweep admitted this Session from an earlier read: an item that now
     // needs the user (a YOLO preset, another Project linked) must not start
     // unseen, and the Project alone does not say so.
+    let profile = state.served_profile().to_string();
     if auto.is_some() {
-        if let Err(reason) = auto::eligible(&prefill) {
-            return api_error(StatusCode::CONFLICT, "eligibility_changed", reason);
+        let (profile, prefill) = (profile.clone(), prefill.clone());
+        let verdict = tokio::task::spawn_blocking(move || {
+            auto::eligible(&prefill, &auto::launch_session(&profile, &prefill))
+        })
+        .await;
+        match verdict {
+            Ok(Ok(_)) => {}
+            Ok(Err(reason)) => {
+                return api_error(StatusCode::CONFLICT, "eligibility_changed", reason)
+            }
+            Err(error) => return internal(error),
         }
     }
 
     // The create gate still refuses unapproved hooks; this tells the caller what to approve.
-    let profile = state.served_profile().to_string();
     let (review_profile, review_path) = (profile.clone(), path.clone());
     let review = tokio::task::spawn_blocking(move || {
         super::sessions::review_start_trust(&review_profile, std::path::Path::new(&review_path))

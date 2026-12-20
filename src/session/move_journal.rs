@@ -8,27 +8,31 @@ use serde::{Deserialize, Serialize};
 
 use super::storage::{atomic_write_verified, sync_parent_directory};
 
-/// Bump when the entry shape changes. Entries written by an older version
-/// carry no arbitration authority (see [`MoveJournalEntry::is_current`]).
-pub(crate) const MOVE_JOURNAL_VERSION: u32 = 1;
+/// Bump when a field changes meaning; a new one may default instead. Entries written by an
+/// older version carry no arbitration authority (see `MoveJournalEntry::is_current`).
+pub const MOVE_JOURNAL_VERSION: u32 = 1;
 
 const JOURNAL_DIR_NAME: &str = ".move-journal";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct MoveJournalEntry {
-    pub(crate) version: u32,
+pub struct MoveJournalEntry {
+    pub version: u32,
     /// Sorted session ids covered by one move batch.
-    pub(crate) ids: Vec<String>,
-    pub(crate) source_profile: String,
-    pub(crate) target_profile: String,
+    pub ids: Vec<String>,
+    pub source_profile: String,
+    pub target_profile: String,
     /// Absolute paths of both profiles' `sessions.json`, as recorded at
     /// journal-write time. Recovery re-checks them against the live stores.
-    pub(crate) source_sessions_path: PathBuf,
-    pub(crate) target_sessions_path: PathBuf,
-    pub(crate) group_move_source_path: String,
-    pub(crate) group_move_target_path: String,
-    pub(crate) group_move_subtree: bool,
-    pub(crate) created_at_epoch_ms: u64,
+    pub source_sessions_path: PathBuf,
+    pub target_sessions_path: PathBuf,
+    pub group_move_source_path: String,
+    pub group_move_target_path: String,
+    pub group_move_subtree: bool,
+    /// Hidden groups the move adds to the target, each with its mark: a later hide of the same
+    /// path has another one.
+    #[serde(default)]
+    pub target_hidden_groups: Vec<(String, crate::time::Timestamp)>,
+    pub created_at_epoch_ms: u64,
 }
 
 impl MoveJournalEntry {
@@ -46,7 +50,7 @@ fn journal_dir_for(sessions_path: &Path) -> PathBuf {
 }
 
 /// Persist one entry next to the source profile's `sessions.json` and return its path.
-pub(crate) fn record(entry: &MoveJournalEntry, source_sessions_path: &Path) -> Result<PathBuf> {
+pub fn record(entry: &MoveJournalEntry, source_sessions_path: &Path) -> Result<PathBuf> {
     record_with_sync(entry, source_sessions_path, sync_parent_directory)
 }
 
@@ -173,6 +177,7 @@ mod tests {
             group_move_source_path: "work".to_string(),
             group_move_target_path: "moved".to_string(),
             group_move_subtree: false,
+            target_hidden_groups: Vec::new(),
             created_at_epoch_ms: 1,
         }
     }

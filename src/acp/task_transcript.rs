@@ -193,17 +193,21 @@ impl ActiveTasks {
         self.lock().is_empty()
     }
 
-    /// Ends `task_id` because `TaskStop` killed it. A following tailer
-    /// publishes the end itself; with none, the stop is kept for the resumed
-    /// tailer that registers next.
-    pub(crate) fn stop(&self, task_id: &str) {
+    /// Ends `task_id` because `TaskStop` killed it. Returns whether a tailer
+    /// follows it and publishes the end; with none, the stop is kept for the
+    /// resumed tailer that registers next.
+    pub(crate) fn stop(&self, task_id: &str) -> bool {
         match self.lock().get(task_id) {
-            Some(owner) => owner.stop.cancel(),
+            Some(owner) => {
+                owner.stop.cancel();
+                true
+            }
             None => {
                 self.stopped_early
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .insert(task_id.to_string());
+                false
             }
         }
     }
@@ -214,12 +218,21 @@ impl ActiveTasks {
             .unwrap_or_else(PoisonError::into_inner)
             .remove(task_id)
     }
+}
 
-    fn owns(&self, task_id: &str, owner: &Arc<TaskOwner>) -> bool {
-        self.lock()
-            .get(task_id)
-            .is_some_and(|current| Arc::ptr_eq(current, owner))
+/// Ends `owner`'s claim on the task. False when another launch holds it.
+fn release(
+    owners: &mut HashMap<String, Arc<TaskOwner>>,
+    task_id: &str,
+    owner: &Arc<TaskOwner>,
+) -> bool {
+    let owned = owners
+        .get(task_id)
+        .is_some_and(|current| Arc::ptr_eq(current, owner));
+    if owned {
+        owners.remove(task_id);
     }
+    owned
 }
 
 struct ActiveGuard {
@@ -230,13 +243,7 @@ struct ActiveGuard {
 
 impl Drop for ActiveGuard {
     fn drop(&mut self) {
-        let mut owners = self.active.lock();
-        if owners
-            .get(&self.task_id)
-            .is_some_and(|current| Arc::ptr_eq(current, &self.owner))
-        {
-            owners.remove(&self.task_id);
-        }
+        release(&mut self.active.lock(), &self.task_id, &self.owner);
     }
 }
 
@@ -317,7 +324,16 @@ impl TaskTailer {
             }
             // Keep owner validation and enqueue ordered against replacement starts.
             let _publication = self.active.publication.lock().await;
-            if !self.active.owns(&self.task_id, &owner) {
+            let Some(tx) = self.event_tx.upgrade() else {
+                return;
+            };
+            let Ok(permit) = tx.reserve().await else {
+                return;
+            };
+            // Released and enqueued under the lock `stop` takes: a stop either still changes
+            // this end, or finds no owner and its caller reports it after this event.
+            let mut owners = self.active.lock();
+            if !release(&mut owners, &self.task_id, &owner) {
                 return;
             }
             // A stop that landed after tracking gave up still ends the task.
@@ -328,17 +344,13 @@ impl TaskTailer {
                     ended_at: Timestamp::now(),
                 })
             });
-            if let Some(tx) = self.event_tx.upgrade() {
-                let _ = tx
-                    .send(Event::BackgroundTaskFinished {
-                        task_id: self.task_id.clone(),
-                        // With no end seen, the status stays unknown.
-                        status: end.map(|e| e.status.into()),
-                        exit_code: end.and_then(|e| e.exit_code),
-                        ended_at: end.map(|e| e.ended_at),
-                    })
-                    .await;
-            }
+            permit.send(Event::BackgroundTaskFinished {
+                task_id: self.task_id.clone(),
+                // With no end seen, the status stays unknown.
+                status: end.map(|e| e.status.into()),
+                exit_code: end.and_then(|e| e.exit_code),
+                ended_at: end.map(|e| e.ended_at),
+            });
         }))
     }
 }
@@ -979,6 +991,19 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_task_that_cannot_be_followed_ends_without_a_status_or_a_monitor() {
+        let mut f = fixture("{}\n");
+        std::fs::remove_file(&f.transcript).unwrap();
+        f.spawn(TailerStart::Live).await;
+        assert!(matches!(
+            f.next().await,
+            Event::BackgroundTaskFinished { status: None, .. }
+        ));
+        f.drop_sender();
+        assert!(f.rx.recv().await.is_none(), "nothing else is published");
+    }
+
     /// Tracking gives up (no transcript) while the run's journal is still
     /// settling; a stop landing then must still end the task as stopped.
     #[tokio::test]
@@ -1039,6 +1064,44 @@ mod tests {
             }
             other => panic!("expected BackgroundTaskFinished, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn a_stop_while_the_end_waits_for_the_channel_is_not_lost() {
+        let mut f = fixture("{}\n");
+        std::fs::remove_file(&f.transcript).unwrap();
+        let tx = f.tx.clone().expect("sender kept");
+        while tx.try_send(Event::ThinkingStarted).is_ok() {}
+        f.spawn(TailerStart::Live).await;
+        // On this runtime the tailer runs on from the lock until the full channel stops it.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while f.active.publication.try_lock().is_ok() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the tailer is about to report");
+        assert!(f.active.stop("t-1"), "the tailer still owns the task");
+        let end = loop {
+            match f.next().await {
+                Event::ThinkingStarted => {}
+                event => break event,
+            }
+        };
+        assert!(
+            matches!(
+                end,
+                Event::BackgroundTaskFinished {
+                    status: Some(BackgroundTaskStatus::Stopped),
+                    ..
+                }
+            ),
+            "{end:?}"
+        );
+        assert!(
+            !f.active.stop("t-1"),
+            "a later stop is its caller's to report"
+        );
     }
 
     #[tokio::test]

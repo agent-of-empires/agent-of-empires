@@ -150,18 +150,17 @@ export async function clearAttachments(sessionId: string, rev: Revision): Promis
   });
 }
 
-/** Removes the record unless a revision newer than `upTo` is there: the fallback that still frees
- *  the bytes when a tombstone does not fit. */
-export async function deleteAttachmentsUpTo(sessionId: string, upTo: Revision): Promise<void> {
+/** Removes the record unless a revision newer than `upTo` is there, or `keep` (asked inside the transaction) says
+ *  not to: the fallback that still frees the bytes when a tombstone does not fit. */
+export async function deleteAttachmentsUpTo(
+  sessionId: string,
+  upTo: Revision,
+  keep: () => boolean = () => false,
+): Promise<void> {
   await mutate(sessionId, (store, current) => {
-    if (current && compareRevisions(current.rev, upTo) > 0) return;
+    if ((current && compareRevisions(current.rev, upTo) > 0) || keep()) return;
     store.delete(sessionId);
   });
-}
-
-/** Removes the record outright, tombstone included. Only for sessions that no longer exist. */
-export async function deleteAttachments(sessionId: string): Promise<void> {
-  await run("readwrite", (s) => s.delete(sessionId));
 }
 
 export async function listAttachmentSessionIds(): Promise<string[]> {

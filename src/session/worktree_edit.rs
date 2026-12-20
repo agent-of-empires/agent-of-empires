@@ -22,6 +22,8 @@
 
 use std::path::{Path, PathBuf};
 
+use anyhow::Context;
+
 use crate::containers::{DockerContainer, Probe, Teardown};
 use crate::git::error::GitError;
 use crate::git::template::sanitize_branch_name;
@@ -50,27 +52,10 @@ pub fn worktree_leaf_from_title(title: &str) -> String {
 /// The single source of truth for the sanitizer chain (git-ref sanitizer, then
 /// the path-safe one) so [`worktree_move_required`] cannot drift from the
 /// operation it gates.
-pub(crate) fn target_worktree_path(current_path: &Path, new_name: &str) -> Option<PathBuf> {
+pub fn target_worktree_path(current_path: &Path, new_name: &str) -> Option<PathBuf> {
     let parent = current_path.parent()?;
     let new_leaf = sanitize_branch_name(&git_sanitize_branch_name(new_name));
     Some(parent.join(new_leaf))
-}
-
-/// The tied-rename destination directory for `title`, as a string: the path
-/// [`edit_worktree_workdir`] would move `current_path` to, or `current_path`
-/// unchanged when it has no parent to rename within.
-///
-/// Single source for the destination the duplicate-identity check keys on
-/// across the CLI, server, and TUI rename paths: it slugs `title` to a
-/// sibling leaf ([`worktree_leaf_from_title`]) and resolves the move target
-/// ([`target_worktree_path`]), so the uniqueness gate always tests the exact
-/// path the directory would land on rather than the row's current path.
-pub(crate) fn derived_worktree_path(current_path: &Path, title: &str) -> String {
-    let leaf = worktree_leaf_from_title(title);
-    target_worktree_path(current_path, &leaf)
-        .unwrap_or_else(|| current_path.to_path_buf())
-        .to_string_lossy()
-        .into_owned()
 }
 
 /// Whether a workdir edit for `new_name` would actually move the worktree
@@ -274,7 +259,7 @@ pub fn stop_sandbox_container(session_id: &str, is_sandboxed: bool) -> anyhow::R
 
 /// Stop, but retain, the container this row pinned. Unpinned or replaced containers are
 /// left running rather than guessed from the current runtime configuration.
-pub(crate) fn stop_pinned_sandbox_container(row: &super::Instance) -> anyhow::Result<()> {
+pub fn stop_pinned_sandbox_container(row: &super::Instance) -> anyhow::Result<()> {
     if !row.is_sandboxed() {
         return Ok(());
     }
@@ -359,7 +344,7 @@ pub fn edit_worktree_workdir(
     edit_worktree_workdir_in(req, None)
 }
 
-pub(crate) fn edit_worktree_workdir_in(
+pub fn edit_worktree_workdir_in(
     req: WorktreeEditRequest,
     verified_repo: Option<&GitWorktree>,
 ) -> Result<WorktreeEditOutcome, WorktreeEditError> {
@@ -447,7 +432,7 @@ pub(crate) fn edit_worktree_workdir_in(
     })
 }
 
-pub(crate) fn check_worktree_edit_target(
+pub fn check_worktree_edit_target(
     git: &GitWorktree,
     current: &Path,
     target: &Path,
@@ -467,79 +452,137 @@ pub(crate) fn check_worktree_edit_target(
     Ok(())
 }
 
-/// Rename a managed branch without moving its directory or touching its files.
-/// The caller holds the session identity and lifecycle locks and persists the result.
-pub fn rename_worktree_branch(
-    info: &WorktreeInfo,
-    path: &Path,
-    branch: &str,
-) -> anyhow::Result<bool> {
-    anyhow::ensure!(
-        info.managed_by_aoe,
-        "Branch-only rename requires a managed worktree"
-    );
-    anyhow::ensure!(
-        !branch.is_empty() && branch.trim() == branch && !branch.starts_with('-'),
-        "Provide an exact Git branch name"
-    );
-    anyhow::ensure!(
-        git2::Reference::is_valid_name(&format!("refs/heads/{branch}")),
-        "Provide an exact valid Git branch name"
-    );
-    let git = GitWorktree::new(PathBuf::from(&info.main_repo_path))?;
-    let canonical = path.canonicalize()?;
-    anyhow::ensure!(
-        Path::new(&info.main_repo_path).canonicalize()? != canonical,
-        "The main checkout cannot be renamed as a task"
-    );
-    let worktrees = git.list_worktrees()?;
-    anyhow::ensure!(
-        worktrees.iter().any(
-            |wt| wt.path.canonicalize().ok().as_ref() == Some(&canonical)
-                && wt.branch.as_deref() == Some(&info.branch)
-        ),
-        "Worktree path or branch no longer matches session metadata"
-    );
-    anyhow::ensure!(
-        GitWorktree::get_current_branch(path)? == info.branch,
-        "Worktree branch changed; refresh session metadata before renaming"
-    );
-    if branch == info.branch {
-        return Ok(false);
-    }
-    let protected = git.protected_default_branch_names()?;
-    anyhow::ensure!(
-        !["main", "master"].contains(&info.branch.as_str()) && !protected.contains(&info.branch),
-        "The default branch cannot be renamed as a task"
-    );
-    anyhow::ensure!(
-        !worktrees.iter().any(|wt| {
-            wt.branch.as_deref() == Some(&info.branch)
-                && wt.path.canonicalize().ok().as_ref() != Some(&canonical)
-        }),
-        "Source branch is shared by another Git worktree"
-    );
-    anyhow::ensure!(
-        !git.branch_exists(branch)?,
-        "Target branch already exists: {branch}"
-    );
-    git.rename_branch(&info.branch, branch)?;
-    Ok(true)
+#[derive(Debug, thiserror::Error)]
+pub enum BranchRenameRefused {
+    #[error("{0}")]
+    Conflict(&'static str),
+    #[error("Target branch already exists")]
+    TargetExists,
+    #[error("Another session or Git worktree shares this branch or checkout")]
+    Shared,
+    #[error("Provide an exact valid Git branch name")]
+    Invalid,
+    #[error("The default branch cannot be renamed as a task")]
+    Protected,
+    #[error("Branch-only rename requires an AoE-managed worktree")]
+    NotManaged,
+    #[error("--rename-branch requires an AoE-managed worktree tied to the session title")]
+    NotTied,
 }
 
-/// Roll back a branch rename only while the worktree still uses the renamed branch.
-pub fn rollback_worktree_branch(
-    info: &WorktreeInfo,
-    path: &Path,
-    renamed_branch: &str,
-) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        GitWorktree::get_current_branch(path)? == renamed_branch,
-        "Worktree branch changed concurrently; refusing branch rollback"
-    );
-    GitWorktree::new(PathBuf::from(&info.main_repo_path))?
-        .rename_branch(renamed_branch, &info.branch)?;
-    Ok(())
+#[derive(Debug, thiserror::Error)]
+#[error("The result of the Git branch rename could not be verified")]
+pub struct BranchRenameUnconfirmed;
+
+pub struct ExplicitBranchEdit {
+    checkout: PathBuf,
+    new: String,
+    old: String,
+    proof: crate::git::diff::CheckoutProof,
+    git: GitWorktree,
+}
+
+impl ExplicitBranchEdit {
+    pub fn prepare(info: &WorktreeInfo, path: &Path, branch: String) -> anyhow::Result<Self> {
+        anyhow::ensure!(info.managed_by_aoe, BranchRenameRefused::NotManaged);
+        anyhow::ensure!(
+            !branch.is_empty()
+                && branch.trim() == branch
+                && !branch.starts_with('-')
+                && git2::Reference::is_valid_name(&format!("refs/heads/{branch}")),
+            BranchRenameRefused::Invalid
+        );
+        let checkout = path.canonicalize()?;
+        let proof = crate::git::diff::validate_ref(
+            &checkout,
+            &format!("refs/heads/{}", info.branch),
+            Some(Path::new(&info.main_repo_path)),
+            true,
+        )
+        .context(BranchRenameRefused::Conflict(
+            "Worktree path or branch no longer matches session metadata",
+        ))?;
+        let git = GitWorktree::new(proof.common_dir().canonicalize()?)?;
+        Ok(Self {
+            checkout,
+            new: branch,
+            old: info.branch.clone(),
+            proof,
+            git,
+        })
+    }
+
+    pub fn common_dir(&self) -> &Path {
+        &self.git.repo_path
+    }
+
+    pub fn branch(&self) -> &str {
+        &self.new
+    }
+
+    pub fn changes_branch(&self) -> bool {
+        self.old != self.new
+    }
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        self.require_checkout_branch(&self.old)?;
+        if !self.changes_branch() {
+            return Ok(());
+        }
+        let protected = self.git.protected_default_branch_names()?;
+        anyhow::ensure!(
+            !["main", "master"].contains(&self.old.as_str()) && !protected.contains(&self.old),
+            BranchRenameRefused::Protected
+        );
+        anyhow::ensure!(
+            !self.git.list_worktrees()?.iter().any(|wt| {
+                wt.branch.as_deref() == Some(&self.old)
+                    && wt.path.canonicalize().ok().as_ref() != Some(&self.checkout)
+            }),
+            BranchRenameRefused::Shared
+        );
+        anyhow::ensure!(
+            !self.git.branch_exists(&self.new)?,
+            BranchRenameRefused::TargetExists
+        );
+        Ok(())
+    }
+
+    /// The caller holds identity and lifecycle exclusion and persists the result.
+    pub fn apply(&self) -> anyhow::Result<bool> {
+        self.validate()?;
+        if !self.changes_branch() {
+            return Ok(false);
+        }
+        if let Err(error) = self.git.rename_branch(&self.old, &self.new) {
+            if self.require_checkout_branch(&self.old).is_ok()
+                && self.git.branch_exists(&self.old).ok() == Some(true)
+                && self.git.branch_exists(&self.new).ok() == Some(false)
+            {
+                return Err(error.into());
+            }
+            return Err(anyhow::Error::new(error).context(BranchRenameUnconfirmed));
+        }
+        self.require_checkout_branch(&self.new)
+            .context(BranchRenameUnconfirmed)?;
+        Ok(true)
+    }
+
+    pub fn rollback(&self) -> anyhow::Result<()> {
+        self.require_checkout_branch(&self.new)?;
+        self.git.rename_branch(&self.new, &self.old)?;
+        Ok(())
+    }
+
+    fn require_checkout_branch(&self, branch: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.proof.same_checkout()
+                && GitWorktree::get_current_branch(&self.checkout)
+                    .is_ok_and(|current| current == branch),
+            BranchRenameRefused::Conflict("Worktree identity or checked-out branch changed")
+        );
+        Ok(())
+    }
 }
 
 #[cfg(test)]

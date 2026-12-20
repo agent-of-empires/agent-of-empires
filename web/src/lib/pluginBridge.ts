@@ -31,6 +31,7 @@ export type BridgeCall =
   | { method: "openSession"; sessionId: string; newTab: boolean }
   | { method: "openUrl"; url: string }
   | ({ method: "header.tabs" } & PageTabs)
+  | { method: "reload" }
   | { method: "session.archive" | "session.trash"; sessionId: string }
   | { method: "session.contextMenu"; sessionId: string; x: number; y: number; items: PageMenuItem[] }
   | {
@@ -219,6 +220,8 @@ const METHODS = new Map<string, { capabilities?: string[]; mutates?: boolean; pa
   ["openUrl", { capabilities: ["browser_open"], parse: parseOpenUrl }],
   // Not `mutates`: it changes only the header of the dashboard showing the page.
   ["header.tabs", { parse: parseHeaderTabs }],
+  // Not `mutates`: a read-only dashboard shows the new version too.
+  ["reload", { parse: () => ({ method: "reload" }) }],
   ["session.archive", { capabilities: TARGET_CAPS, mutates: true, parse: sessionTarget("session.archive") }],
   ["session.trash", { capabilities: TARGET_CAPS, mutates: true, parse: sessionTarget("session.trash") }],
   // Not `mutates`: the user picks every action in the host's own menu, which applies the dashboard's modes itself.

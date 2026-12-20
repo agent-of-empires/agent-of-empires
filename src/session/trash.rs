@@ -300,7 +300,7 @@ fn holding_matches_registered_worktree(inst: &Instance, holding: &Path, original
         })
 }
 
-pub(crate) fn trashed_worktree_location_is_verified(inst: &Instance) -> bool {
+pub fn trashed_worktree_location_is_verified(inst: &Instance) -> bool {
     if !is_managed_single_worktree(inst) {
         return true;
     }
@@ -321,7 +321,7 @@ pub(crate) fn trashed_worktree_location_is_verified(inst: &Instance) -> bool {
         .any(|entry| entry.path == path && entry.branch.as_deref() == Some(info.branch.as_str()))
 }
 
-pub(crate) fn trashed_worktree_paths_are_missing(inst: &Instance) -> bool {
+pub fn trashed_worktree_paths_are_missing(inst: &Instance) -> bool {
     if !inst.is_trashed() || !is_managed_single_worktree(inst) {
         return false;
     }
@@ -364,7 +364,7 @@ pub(crate) fn trashed_worktree_paths_are_missing(inst: &Instance) -> bool {
 }
 
 /// Recover a proven holding move while the caller owns a retried Trash transition.
-pub(crate) fn recover_trashed_worktree_move(inst: &mut Instance) -> Option<RelocateOutcome> {
+pub fn recover_trashed_worktree_move(inst: &mut Instance) -> Option<RelocateOutcome> {
     let ReconcilePlan::PointAtHolding { holding, original } = plan_trashed_reconcile(inst) else {
         return None;
     };
@@ -864,7 +864,7 @@ fn reconcile_unless_pane_live(durable: &mut Instance) -> bool {
 /// Reconcile one trashed worktree as a serialized lifecycle transition.
 ///
 /// Pending Trash teardown must be resumed through the lifecycle handler.
-pub(crate) fn reconcile_trashed_transition(
+pub fn reconcile_trashed_transition(
     store: &dyn crate::session::SessionStore,
     inst: &mut Instance,
 ) -> anyhow::Result<bool> {

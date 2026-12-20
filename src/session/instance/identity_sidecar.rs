@@ -52,8 +52,8 @@ impl Drop for FailNextPiPathWriteGuard {
 }
 
 impl Instance {
-    #[cfg(test)]
-    pub(crate) fn mark_pi_extension_launched_for_test(&mut self) {
+    #[cfg(any(test, debug_assertions))]
+    pub fn mark_pi_extension_launched_for_test(&mut self) {
         self.pi_extension_launched = true;
     }
 
@@ -269,7 +269,7 @@ impl Instance {
         }
     }
 
-    pub(crate) fn uses_pi_session_sidecar(&self) -> bool {
+    pub fn uses_pi_session_sidecar(&self) -> bool {
         self.pi_sidecar_source().is_some_and(|source| {
             self.pi_extension_launched
                 || self

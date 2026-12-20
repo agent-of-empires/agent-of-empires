@@ -256,6 +256,9 @@ impl NativeRuntime {
         let project_ms = project_started.elapsed().as_secs_f64() * 1000.0;
         self.projection_runs.fetch_add(1, Ordering::Relaxed);
         let metadata = state.canonical_metadata.read().await;
+        for session in &mut sessions {
+            super::api::sessions::overlay_hidden(session, &metadata.profiles);
+        }
         let workspace_ordering =
             super::api::sessions::compute_merged_ordering(&sessions, &metadata.workspace_ordering);
         super::api::sessions::rank_by_workspace(&mut sessions, &workspace_ordering);
@@ -495,7 +498,9 @@ impl NativeRuntime {
             app_version: Some(env!("CARGO_PKG_VERSION").into()),
             cli_creation: true,
             cli_set_base_selection: true,
+            cli_rename: true,
             cli_set_worktree_name: true,
+            cli_attach_project: true,
             cli_no_sandbox: true,
             cli_terminal_stop: true,
             cli_terminal_start: true,

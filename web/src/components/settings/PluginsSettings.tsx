@@ -1,37 +1,51 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 
-import {
-  fetchPlugins,
-  setPluginEnabled,
-  startPluginUninstall,
-  type PluginListResponse,
-  type PluginView,
-} from "../../lib/api";
-import { BACKDROP, BUTTON_DANGER, BUTTON_GHOST, BUTTON_SECONDARY, DIALOG } from "../../lib/surfaces";
+import { setPluginEnabled, startPluginUninstall, type PluginView } from "../../lib/api";
+import { BACKDROP, BUTTON_DANGER, BUTTON_GHOST, BUTTON_SECONDARY, CARD, DIALOG, ROWS } from "../../lib/surfaces";
 import { CancelButton, ConfirmButton, Dialog } from "../Dialog";
 import { Notice, PanelMessage } from "../panelParts";
 import { useConfirmKeys, useDialogFocus } from "../dialogHooks";
-import { PluginCard } from "./PluginCard";
 import { PluginDetailModal } from "./PluginDetailModal";
 import { PluginInstallConsentModal } from "./PluginInstallConsentModal";
 import { PluginJobProgressModal } from "./PluginJobProgressModal";
 import { PluginMarketplace } from "./PluginMarketplace";
+import { PluginPage } from "./PluginPage";
+import { PluginRow } from "./PluginRow";
 import { PluginUpdateConsentModal } from "./PluginUpdateConsentModal";
-import { usePluginMarketplace, usePluginUpdates, type PluginJobRef } from "./pluginFlows";
+import { usePluginMarketplace, usePluginUpdates, type PluginJobRef, type PluginList } from "./pluginFlows";
 
 const WEB_PLUGIN_ID = "aoe.web";
 
 type DetailTarget = Pick<Parameters<typeof PluginDetailModal>[0], "source" | "title" | "fallback" | "installCommand">;
 
-/** Plugin management: installed list with toggles and lifecycle jobs, plus the
- *  marketplace. Mutations need an elevated session; the fetch interceptor
- *  handles `403 elevation_required`. */
+interface Props {
+  list: PluginList;
+  readOnly?: boolean;
+  initialMarketplaceFilter?: "suggestions";
+  /** The plugin whose page is open, in place of the list. */
+  pluginId: string | null;
+  onOpenPlugin: (plugin: PluginView) => void;
+  /** Leaves a plugin's page for the list. */
+  onClosePlugin: () => void;
+  /** A plugin was turned on or off, updated, installed or removed, which changes the settings there are. */
+  onPluginsChanged?: () => void;
+  /** The open plugin's settings rows; null when it has none to show. Unset, its page leaves the section out. */
+  renderSettings?: (pluginId: string) => ReactNode;
+}
+
+/** Plugin management: the installed list, a page per plugin, and the marketplace. Mutations need an elevated
+ *  session; the fetch interceptor handles `403 elevation_required`. */
 export function PluginsSettings({
+  list,
   readOnly = false,
   initialMarketplaceFilter,
-}: { readOnly?: boolean; initialMarketplaceFilter?: "suggestions" } = {}) {
-  const [data, setData] = useState<PluginListResponse | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  pluginId,
+  onOpenPlugin,
+  onClosePlugin,
+  onPluginsChanged,
+  renderSettings,
+}: Props) {
+  const { data, setData, error, setError, reload } = list;
   const [busy, setBusy] = useState(false);
   const [tab, setTab] = useState<"installed" | "marketplace">(
     initialMarketplaceFilter && !readOnly ? "marketplace" : "installed",
@@ -55,23 +69,14 @@ export function PluginsSettings({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const reload = useCallback(async () => {
-    const next = await fetchPlugins();
-    if (next) {
-      setData(next);
-      setError(null);
-    } else {
-      setError("Failed to load plugins.");
-    }
-  }, []);
-
+  // The page on screen, for work that outlives it.
+  const shownPluginRef = useRef<string | null>(null);
   useEffect(() => {
-    // Deferred so the effect body does not set state synchronously.
-    const timer = setTimeout(() => {
-      void reload();
-    }, 0);
-    return () => clearTimeout(timer);
-  }, [reload]);
+    shownPluginRef.current = pluginId;
+    return () => {
+      shownPluginRef.current = null;
+    };
+  }, [pluginId]);
 
   useEffect(() => {
     if (!confirmUninstall) return;
@@ -94,6 +99,7 @@ export function PluginsSettings({
       const result = await setPluginEnabled(plugin.id, enabled);
       if (result.kind === "ok") {
         setData(result.data);
+        onPluginsChanged?.();
       } else {
         setError(result.message);
       }
@@ -115,11 +121,67 @@ export function PluginsSettings({
     return <PanelMessage className="px-1">Loading plugins…</PanelMessage>;
   }
 
+  const requestToggle = (plugin: PluginView, enabled: boolean) =>
+    plugin.id === WEB_PLUGIN_ID && !enabled ? setConfirmWebOff(plugin) : void onToggle(plugin, enabled);
+
   const review = updates.review;
+  const opened = pluginId === null ? undefined : data?.plugins.find((p) => p.id === pluginId);
   return (
     <div className="space-y-4">
+      {error && (pluginId !== null || tab === "installed") && (
+        <PanelMessage tone="error" className="px-1">
+          {error}
+        </PanelMessage>
+      )}
+      {!data && (pluginId !== null || tab === "installed") && (
+        <button type="button" className={BUTTON_GHOST} onClick={() => void reload()}>
+          Retry
+        </button>
+      )}
+
+      {opened && (
+        <PluginPage
+          key={opened.id}
+          plugin={opened}
+          update={updates.updates[opened.id]}
+          readOnly={readOnly}
+          toggleBusy={busy}
+          updating={updates.updatingId === opened.id}
+          checking={updates.checking}
+          settings={renderSettings?.(opened.id)}
+          onToggle={(enabled) => requestToggle(opened, enabled)}
+          onCheckUpdate={() => void updates.check()}
+          onUpdate={() => void updates.preview(opened)}
+          onUninstall={() => setConfirmUninstall(opened)}
+          onOpenDetail={() =>
+            setDetail({
+              source: opened.source ?? "",
+              title: opened.name,
+              fallback: {
+                version: opened.version,
+                description: opened.description,
+                capabilities: opened.capabilities,
+                ui_contributions: opened.ui_contributions,
+                icon: opened.icon,
+                icon_asset_url: opened.icon_asset_url,
+              },
+            })
+          }
+        />
+      )}
+      {pluginId !== null && data && !opened && (
+        <div className="space-y-3" data-testid="plugin-missing">
+          <PanelMessage className="px-1">
+            <code>{pluginId}</code> isn&apos;t installed.
+          </PanelMessage>
+          <button type="button" className={BUTTON_SECONDARY} onClick={onClosePlugin}>
+            All plugins
+          </button>
+        </div>
+      )}
+
       {/* Read-only (CityHall) hides the marketplace and every lifecycle control. */}
-      {!readOnly && (
+      {pluginId === null && !readOnly && (
         <div role="tablist" className="flex gap-4 border-b border-surface-700/50 px-1">
           {(["installed", "marketplace"] as const).map((t) => (
             <button
@@ -141,7 +203,7 @@ export function PluginsSettings({
         </div>
       )}
 
-      {tab === "marketplace" && (
+      {pluginId === null && tab === "marketplace" && (
         <PluginMarketplace
           market={market}
           installedSources={new Set(data?.plugins.map((p) => p.source))}
@@ -149,14 +211,8 @@ export function PluginsSettings({
         />
       )}
 
-      {tab === "installed" && (
+      {pluginId === null && tab === "installed" && (
         <div className="space-y-3">
-          {error && (
-            <PanelMessage tone="error" className="px-1">
-              {error}
-            </PanelMessage>
-          )}
-
           {data && data.load_errors.length > 0 && (
             <Notice tone="warning" title="Plugin load problems">
               {data.load_errors.map((e) => (
@@ -182,35 +238,23 @@ export function PluginsSettings({
               No plugins detected.
             </PanelMessage>
           )}
-          {data?.plugins.map((plugin) => (
-            <PluginCard
-              key={plugin.id}
-              plugin={plugin}
-              update={updates.updates[plugin.id]}
-              readOnly={readOnly}
-              toggleBusy={busy}
-              updating={updates.updatingId === plugin.id}
-              onOpen={() =>
-                setDetail({
-                  source: plugin.source ?? "",
-                  title: plugin.name,
-                  fallback: {
-                    version: plugin.version,
-                    description: plugin.description,
-                    capabilities: plugin.capabilities,
-                    ui_contributions: plugin.ui_contributions,
-                    icon: plugin.icon,
-                    icon_asset_url: plugin.icon_asset_url,
-                  },
-                })
-              }
-              onToggle={(enabled) =>
-                plugin.id === WEB_PLUGIN_ID && !enabled ? setConfirmWebOff(plugin) : void onToggle(plugin, enabled)
-              }
-              onUpdate={() => void updates.preview(plugin)}
-              onUninstall={() => setConfirmUninstall(plugin)}
-            />
-          ))}
+          {data && data.plugins.length > 0 && (
+            <div className={`${CARD} !px-0 overflow-hidden ${ROWS}`}>
+              {data.plugins.map((plugin) => (
+                <PluginRow
+                  key={plugin.id}
+                  plugin={plugin}
+                  update={updates.updates[plugin.id]}
+                  readOnly={readOnly}
+                  toggleBusy={busy}
+                  updating={updates.updatingId === plugin.id}
+                  onOpen={() => onOpenPlugin(plugin)}
+                  onToggle={(enabled) => requestToggle(plugin, enabled)}
+                  onUpdate={() => void updates.preview(plugin)}
+                />
+              ))}
+            </div>
+          )}
         </div>
       )}
 
@@ -297,7 +341,12 @@ export function PluginsSettings({
           title={job.title}
           onClose={() => {
             setJob(null);
-            void reload();
+            onPluginsChanged?.();
+            void reload().then((next) => {
+              // An uninstalled plugin's page has nothing left to show.
+              const gone = opened && next && !next.plugins.some((p) => p.id === opened.id);
+              if (gone && shownPluginRef.current === opened.id) onClosePlugin();
+            });
           }}
         />
       )}

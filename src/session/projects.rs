@@ -89,6 +89,19 @@ pub struct Project {
     pub scope: ProjectScope,
 }
 
+impl From<Project> for aoe_daemon_client::ProjectResponse {
+    fn from(project: Project) -> Self {
+        Self {
+            name: project.name,
+            path: canonical_key(project.path),
+            scope: project.scope,
+            default_base_branch: project.default_base_branch,
+            pinned: project.pinned,
+            overrides: project.overrides,
+        }
+    }
+}
+
 fn default_scope() -> ProjectScope {
     ProjectScope::Global
 }
@@ -173,12 +186,12 @@ fn profile_path(profile: &str) -> Result<PathBuf> {
 pub struct ProjectCommit<R> {
     pub result: R,
     pub projects: Vec<Project>,
-    pub(crate) target: super::anchored_fs::ResolvedDataFile,
-    pub(crate) effect: Option<EffectiveChange>,
+    pub target: super::anchored_fs::ResolvedDataFile,
+    pub effect: Option<EffectiveChange>,
 }
 
 impl<R> ProjectCommit<R> {
-    pub(crate) fn map_result<S>(self, map: impl FnOnce(R) -> S) -> ProjectCommit<S> {
+    pub fn map_result<S>(self, map: impl FnOnce(R) -> S) -> ProjectCommit<S> {
         ProjectCommit {
             result: map(self.result),
             projects: self.projects,
@@ -199,7 +212,7 @@ impl<R> ProjectCommit<(R, Option<EffectiveChange>)> {
     }
 }
 
-pub(crate) fn open_registry(profile: Option<&str>) -> Result<super::anchored_fs::ResolvedDataFile> {
+pub fn open_registry(profile: Option<&str>) -> Result<super::anchored_fs::ResolvedDataFile> {
     super::anchored_fs::ResolvedDataFile::open(&match profile {
         Some(profile) => profile_path(profile)?,
         None => global_path()?,
@@ -260,7 +273,7 @@ pub fn load_merged(profile: &str) -> Result<Vec<Project>> {
 }
 
 /// Profile rows replace matching global rows without changing their positions.
-pub(crate) fn merge_project_scopes<T, K: Eq + std::hash::Hash>(
+pub fn merge_project_scopes<T, K: Eq + std::hash::Hash>(
     global: impl IntoIterator<Item = T>,
     profile: impl IntoIterator<Item = T>,
     key: impl Fn(&T) -> K,
@@ -290,7 +303,7 @@ pub(crate) fn merge_project_scopes<T, K: Eq + std::hash::Hash>(
     merged
 }
 
-pub(crate) fn canonical_key<'a>(path: impl Into<std::borrow::Cow<'a, str>>) -> String {
+pub fn canonical_key<'a>(path: impl Into<std::borrow::Cow<'a, str>>) -> String {
     let path = path.into();
     Path::new(path.as_ref())
         .canonicalize()

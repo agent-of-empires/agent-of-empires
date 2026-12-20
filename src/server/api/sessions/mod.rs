@@ -18,7 +18,7 @@ use crate::daemon::{
     ContextResumeUnavailableReason, CreateSessionBody, DeleteSessionBody, ListSessionsQuery,
     PendingApproval, PlanSummary, PurgeOutcome, ReclaimOwnershipBody, SessionResponse,
     SessionSuggestion, SubagentSummary, TrashSessionBody, Tristate, UpdateArchiveBody,
-    UpdateDiffBaseBody, UpdateGroupBody, UpdateIgnoredBody, UpdateMcpAccessBody,
+    UpdateDiffBaseBody, UpdateGroupBody, UpdateHiddenBody, UpdateIgnoredBody, UpdateMcpAccessBody,
     UpdateNotificationsBody, UpdatePinBody, UpdateSnoozeBody, UpdateUnreadBody,
     WorkspaceRepoSummary,
 };
@@ -65,9 +65,9 @@ pub use file_tree::*;
 pub(crate) use lifecycle::recovery_restart;
 pub use lifecycle::*;
 pub use list::*;
-pub(crate) use model::session_response_from_instance;
 pub(crate) use model::SessionCfgStore;
 use model::*;
+pub(crate) use model::{overlay_hidden, session_response_from_instance};
 pub use rename::*;
 pub use search::*;
 pub use send::*;

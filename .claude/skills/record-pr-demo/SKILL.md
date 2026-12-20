@@ -34,11 +34,11 @@ mkdir -p $XDG_CONFIG_HOME/agent-of-empires-dev $CLAUDE_CONFIG_DIR
 printf '[session.custom_agents]\nshell = "bash"\n' > $XDG_CONFIG_HOME/agent-of-empires-dev/config.toml
 ln -sf ~/.claude/.credentials.json $CLAUDE_CONFIG_DIR/.credentials.json
 echo '{"hasCompletedOnboarding":true,"theme":"dark"}' > $CLAUDE_CONFIG_DIR/.claude.json
-nohup aoe serve --foreground > $DEMO/serve.log 2>&1 &
+nohup aoe serve --foreground --no-open > $DEMO/serve.log 2>&1 &
 aoe hooks approve   # isolated install only; the real ~/.claude is untouched
 ```
 
-`XDG_CONFIG_HOME` isolates the app dir on Linux; on macOS check `aoe serve` output for the app dir it used. The browser authenticates with `?token=` from `serve.token` in that app dir.
+`--no-open` keeps `aoe serve` from opening the user's default browser; the clips drive headless Playwright Chromium (`demo-lib.mjs`), never a visible window. `XDG_CONFIG_HOME` isolates the app dir on Linux; on macOS check `aoe serve` output for the app dir it used. The browser authenticates with `?token=` from `serve.token` in that app dir.
 
 Done when `aoe list` answers and `curl -s localhost:8081` returns the dashboard.
 

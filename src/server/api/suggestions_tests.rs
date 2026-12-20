@@ -1404,6 +1404,7 @@ async fn an_auto_start_holds_its_project_until_its_first_turn_begins() {
                 auto_start: Some(&store::AutoOrigin {
                     criterion: "assigned".into(),
                     project_path: project.clone(),
+                    attempt: None,
                 }),
             },
             &|_| false,
@@ -1588,6 +1589,7 @@ async fn auto_start_keeps_attribution_while_the_session_inventory_is_degraded() 
                 auto_start: Some(&store::AutoOrigin {
                     criterion: "assigned".into(),
                     project_path: project.clone(),
+                    attempt: None,
                 }),
             },
             &|_| false,
@@ -1670,6 +1672,7 @@ async fn an_auto_start_refuses_a_suggestion_whose_project_moved() {
         Some(crate::plugin::suggestions::AutoOrigin {
             criterion: "assigned".into(),
             project_path: "/somewhere/else".into(),
+            attempt: None,
         }),
         None,
     )
@@ -1728,6 +1731,7 @@ async fn an_auto_start_refuses_an_item_that_now_needs_the_user() {
         Some(crate::plugin::suggestions::AutoOrigin {
             criterion: "assigned".into(),
             project_path: project,
+            attempt: None,
         }),
         None,
     )

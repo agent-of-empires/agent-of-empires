@@ -15,3 +15,14 @@ export function rowInputProps(row: RowLabel | undefined) {
 export function rowGroupProps(row: RowLabel) {
   return { role: "group", "aria-labelledby": row.labelId, "aria-describedby": row.describedBy };
 }
+
+/** Where the control sits: right of the text, or under it for wide editors. Phones put `inline` under it too.
+ *  A `split` control places its own parts with `CONTROL_CLASS`. */
+export type ControlPlacement = "toggle" | "inline" | "block" | "split";
+
+export const CONTROL_CLASS: Record<ControlPlacement, string> = {
+  toggle: "col-start-2 row-start-1 pt-0.5 md:self-center md:pt-0",
+  inline: "col-span-2 pt-1.5 sm:col-span-1 sm:col-start-2 sm:row-start-1 sm:w-60 sm:pt-0 md:self-center",
+  block: "col-span-2 pt-2",
+  split: "contents",
+};

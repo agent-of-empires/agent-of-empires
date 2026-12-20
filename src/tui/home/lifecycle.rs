@@ -135,7 +135,6 @@ impl HomeView {
                 != crate::session::config::TmuxSettingMode::Disabled,
             hyperlink_cells: crate::tui::hyperlink::SharedHyperlinks::default(),
             vt_live_enabled: resolved.tmux.vt_live,
-            profile_default_attach_mode: resolved.session.default_attach_mode,
             project_group_collapsed: user_config
                 .as_ref()
                 .map(|c| {
@@ -333,6 +332,7 @@ impl HomeView {
             list_inner_area: Rect::default(),
             shelf_inner_area: Rect::default(),
             mouse_pos: None,
+            hover_preview: Default::default(),
             last_click: None,
             last_preview_click: None,
             unread_dwell: None,
@@ -398,6 +398,10 @@ impl HomeView {
             archived_section_collapsed: user_config
                 .as_ref()
                 .and_then(|c| c.app_state.archived_section_collapsed)
+                .unwrap_or(true),
+            hidden_section_collapsed: user_config
+                .as_ref()
+                .and_then(|c| c.app_state.hidden_section_collapsed)
                 .unwrap_or(true),
             trashed_section_collapsed: true,
             suggestions_focused: false,

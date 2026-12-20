@@ -206,6 +206,9 @@ impl HomeView {
     /// Open the saved-project picker that starts a new session pre-filled with
     /// the chosen project's path. Opens the add-project form when none exist.
     pub(in crate::tui) fn open_project_session_picker(&mut self) {
+        if self.pick_profile_if_missing() {
+            return;
+        }
         let profile = self.config_profile();
         match crate::session::projects::load_merged(&profile) {
             Ok(projects) if projects.is_empty() => {
@@ -347,6 +350,14 @@ impl HomeView {
 
 fn setting_notice_text(notice: &crate::session::config::SettingNotice) -> Option<String> {
     use crate::session::config::settings_schema::{descriptor, WidgetKind};
+    if notice.key == crate::session::config::SettingNotice::SESSION_OPENING {
+        // Two rows of 80 columns is all a notice gets.
+        return Some(format!(
+            "From {} Enter or a click opens live mode, Tab opens tmux, a click outside leaves. \
+             Swap keys: activate, activate-alt in the global [keybinds].",
+            notice.version,
+        ));
+    }
     let (section, field) = notice.key.split_once('.')?;
     let descriptor = descriptor(section, field)?;
     let shown = |value: &str| match &descriptor.widget {

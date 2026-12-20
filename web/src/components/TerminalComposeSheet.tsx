@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import { useSwipeToClose } from "../hooks/useSwipeToClose";
 import type { KeyboardEvent as ReactKeyboardEvent } from "react";
-import { BACKDROP, BUTTON_PRIMARY, INPUT, SHEET, SHEET_HANDLE } from "../lib/surfaces";
+import { BUTTON_PRIMARY, INPUT, PANE_BACKDROP, SHEET, SHEET_HANDLE } from "../lib/surfaces";
 import {
   clearComposeDraftIfHeld,
   discardComposeDraft,
@@ -117,7 +117,7 @@ export function TerminalComposeSheet({
       dismiss();
     } else if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
       e.preventDefault();
-      deliver(true);
+      if (!e.repeat) deliver(true);
     }
   };
 
@@ -126,7 +126,7 @@ export function TerminalComposeSheet({
       className="absolute inset-x-0 top-0 z-30 flex flex-col justify-end"
       style={{ bottom: `calc(${bottomInset}px + env(safe-area-inset-bottom))` }}
     >
-      <div className={`absolute inset-0 ${BACKDROP}`} onClick={dismiss} data-compose-backdrop />
+      <div className={`absolute inset-0 ${PANE_BACKDROP}`} onClick={dismiss} data-compose-backdrop />
       <div
         ref={dialogRef}
         role="dialog"

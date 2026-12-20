@@ -5,15 +5,15 @@
 //! a crash or a failed create never starts the same item twice.
 use super::*;
 
-pub(crate) const DEFAULT_CAP: u32 = 3;
-pub(crate) const MAX_CAP: u32 = 10;
-pub(crate) const DEFAULT_IN_FLIGHT: u32 = 3;
-pub(crate) const MAX_IN_FLIGHT: u32 = 10;
+pub const DEFAULT_CAP: u32 = 3;
+pub const MAX_CAP: u32 = 10;
+pub const DEFAULT_IN_FLIGHT: u32 = 3;
+pub const MAX_IN_FLIGHT: u32 = 10;
 
 /// How far one criterion's auto start may go: `cap` items per refresh, and
 /// `in_flight` Sessions running at once in any one Project the kind resolves to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct AutoStart {
+pub struct AutoStart {
     pub cap: u32,
     pub in_flight: u32,
 }
@@ -21,7 +21,7 @@ pub(crate) struct AutoStart {
 /// `Some(start)` turns auto start on for the criterion, `None` off. `true` only
 /// when this turned it on from off: a cap change or a repeated request leaves
 /// the refresh's allowance alone, so it must not wake the sweep.
-pub(crate) fn set_auto_start(
+pub fn set_auto_start(
     conn: &Connection,
     profile: &str,
     provider_id: &str,
@@ -56,7 +56,7 @@ pub(crate) fn set_auto_start(
 
 /// The cap and in-flight limit of each criterion with auto start on, by
 /// `(provider, criterion)`.
-pub(crate) fn auto_starts(
+pub fn auto_starts(
     conn: &Connection,
     profile: &str,
 ) -> rusqlite::Result<HashMap<(String, String), AutoStart>> {
@@ -78,7 +78,7 @@ pub(crate) fn auto_starts(
 
 /// Records the attempt before the create and returns its stable row id.
 /// `None` when the item was attempted before.
-pub(crate) fn claim_auto_attempt(
+pub fn claim_auto_attempt(
     conn: &Connection,
     profile: &str,
     provider_id: &str,
@@ -93,8 +93,7 @@ pub(crate) fn claim_auto_attempt(
 }
 
 /// Records the attempt before the create. `false` when the item was attempted before.
-#[cfg(test)]
-pub(crate) fn claim_auto(
+pub fn claim_auto(
     conn: &Connection,
     profile: &str,
     provider_id: &str,
@@ -103,7 +102,6 @@ pub(crate) fn claim_auto(
     Ok(claim_auto_attempt(conn, profile, provider_id, item_id)?.is_some())
 }
 
-#[cfg(test)]
 fn current_item_id(
     conn: &Connection,
     profile: &str,
@@ -117,8 +115,7 @@ fn current_item_id(
 }
 
 /// Keeps the ledger row and records why the create failed.
-#[cfg(test)]
-pub(crate) fn fail_auto(
+pub fn fail_auto(
     conn: &Connection,
     profile: &str,
     provider_id: &str,
@@ -136,8 +133,7 @@ pub(crate) fn fail_auto(
 
 /// Frees the attempt of an item no Session was made for, so a later pass may
 /// admit it again.
-#[cfg(test)]
-pub(crate) fn release_auto(
+pub fn release_auto(
     conn: &Connection,
     profile: &str,
     provider_id: &str,
@@ -153,7 +149,7 @@ pub(crate) fn release_auto(
 }
 
 /// Keeps the attempt row and records why its create failed, by attempt id.
-pub(crate) fn fail_auto_attempt(
+pub fn fail_auto_attempt(
     conn: &Connection,
     profile: &str,
     provider_id: &str,
@@ -169,7 +165,7 @@ pub(crate) fn fail_auto_attempt(
 }
 
 /// Frees an attempt no Session was made for, by attempt id, even after a rename.
-pub(crate) fn release_auto_attempt(
+pub fn release_auto_attempt(
     conn: &Connection,
     profile: &str,
     provider_id: &str,
@@ -186,7 +182,7 @@ pub(crate) fn release_auto_attempt(
 /// Writes the provider's skip notes, `(item_id, note)`. A pass over every kind
 /// replaces what was there; a pass for one kind (`prune` false) leaves the
 /// notes the other kinds' last pass wrote.
-pub(crate) fn set_auto_skips(
+pub fn set_auto_skips(
     conn: &Connection,
     profile: &str,
     provider_id: &str,
@@ -212,7 +208,7 @@ pub(crate) fn set_auto_skips(
 
 /// Live items of `criterion` auto start may consider, in published order: not
 /// stale, dismissed, ever started by hand or by auto start.
-pub(crate) fn auto_candidates(
+pub fn auto_candidates(
     conn: &Connection,
     profile: &str,
     provider: &Provider,
@@ -249,7 +245,7 @@ pub(crate) fn auto_candidates(
 
 /// A Session auto start created, and the Project path it was admitted under.
 #[derive(Debug)]
-pub(crate) struct AutoSession {
+pub struct AutoSession {
     pub session_id: String,
     /// `None` on a row adopted from a build that did not record it, which falls
     /// back to the Session's own path.
@@ -262,7 +258,7 @@ pub(crate) struct AutoSession {
 /// Session, so one whose item stopped being published still counts, one a user
 /// started by hand is never among them, and one whose link a later start took
 /// over keeps counting.
-pub(crate) fn auto_sessions(
+pub fn auto_sessions(
     conn: &Connection,
     profile: &str,
     provider_id: &str,
@@ -283,7 +279,7 @@ pub(crate) fn auto_sessions(
 }
 
 /// Drops the attribution of Sessions the daemon no longer has.
-pub(crate) fn forget_auto_sessions(
+pub fn forget_auto_sessions(
     conn: &Connection,
     profile: &str,
     session_ids: &[String],
@@ -299,11 +295,7 @@ pub(crate) fn forget_auto_sessions(
 
 /// Adds each source's `auto_start` (`null` when off) and, to items auto start
 /// left alone or failed to start while it was on, `auto_note`.
-pub(crate) fn attach_auto(
-    conn: &Connection,
-    profile: &str,
-    snapshot: &mut Value,
-) -> rusqlite::Result<()> {
+pub fn attach_auto(conn: &Connection, profile: &str, snapshot: &mut Value) -> rusqlite::Result<()> {
     let starts = auto_starts(conn, profile)?;
     for provider in snapshot["providers"].as_array_mut().into_iter().flatten() {
         let provider_id = provider["id"].as_str().unwrap_or_default().to_string();
@@ -442,6 +434,7 @@ mod tests {
             let auto = criterion.map(|criterion| AutoOrigin {
                 criterion: criterion.to_string(),
                 project_path: "/repos/acme".to_string(),
+                attempt: None,
             });
             claim_link(
                 &conn,

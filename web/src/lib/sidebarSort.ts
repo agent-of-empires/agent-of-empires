@@ -145,6 +145,18 @@ export function workspaceIsSunk(ws: Workspace): boolean {
   return ws.sessions.every((s) => s.archived_at != null || s.snoozed_until != null || s.trashed_at != null);
 }
 
+/** Not sunk, and every session that is not archived, snoozed or trashed is hidden: the row lists in the Hidden
+ *  section. A sidebar row never mixes hidden and visible Sessions: `buildSessionGroups` splits them. */
+export function workspaceIsHidden(ws: Workspace): boolean {
+  const live = ws.sessions.filter((s) => s.archived_at == null && s.snoozed_until == null && s.trashed_at == null);
+  return live.length > 0 && live.every((s) => s.hidden === true);
+}
+
+/** Neither sunk nor hidden: the row lists under its header. */
+export function workspaceIsListed(ws: Workspace): boolean {
+  return !workspaceIsSunk(ws) && !workspaceIsHidden(ws);
+}
+
 /** Every session trashed. */
 export function workspaceIsTrashed(ws: Workspace): boolean {
   if (ws.sessions.length === 0) return false;

@@ -227,7 +227,7 @@ impl DaemonControlClient {
 
     /// A `HandshakeFailed` reconstructs the agent's own error, as direct stdio
     /// would.
-    pub(super) async fn initialize(
+    pub async fn initialize(
         &self,
         request: serde_json::Value,
     ) -> Result<serde_json::Value, agent_client_protocol::Error> {

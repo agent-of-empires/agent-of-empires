@@ -32,6 +32,7 @@ pub enum SessionMutation {
     Archive(super::UpdateArchiveBody),
     Access,
     Pin(super::UpdatePinBody),
+    Hidden(super::UpdateHiddenBody),
     Group(super::UpdateGroupBody),
     McpAccess(super::UpdateMcpAccessBody),
     Notifications(super::UpdateNotificationsBody),
@@ -51,6 +52,7 @@ impl SessionMutation {
             Self::Archive(_) => "archive",
             Self::Access => "access",
             Self::Pin(_) => "pin",
+            Self::Hidden(_) => "hidden",
             Self::Group(_) => "group",
             Self::McpAccess(_) => "mcp-access",
             Self::Notifications(_) => "notifications",
@@ -143,9 +145,15 @@ pub struct RuntimeInfo {
     /// Supports strict, epoch-fenced CLI diff-base writes with selector revalidation.
     #[serde(default)]
     pub cli_set_base_selection: bool,
+    /// Supports profile-fenced CLI renames, including an exact branch name.
+    #[serde(default)]
+    pub cli_rename: bool,
     /// Supports profile-fenced worktree name edits with a committed outcome.
     #[serde(default)]
     pub cli_set_worktree_name: bool,
+    /// Supports CLI project attachment with a selected-profile fence.
+    #[serde(default)]
+    pub cli_attach_project: bool,
     /// Honours `cli.no_sandbox`.
     #[serde(default)]
     pub cli_no_sandbox: bool,

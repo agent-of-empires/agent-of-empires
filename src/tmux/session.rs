@@ -24,7 +24,7 @@ pub struct Session {
 }
 #[derive(Debug, thiserror::Error)]
 #[error("aoe-input-refused: terminal input target changed")]
-pub(crate) struct InputTargetChanged;
+pub struct InputTargetChanged;
 
 /// How [`Session::wait_until_ready_in_unless`] ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -369,11 +369,11 @@ fn chrome_rows(window_height: u16, pane_height: u16) -> u16 {
 
 /// One live-view capture of a session's window.
 #[derive(Debug, Default)]
-pub(crate) struct WindowCapture {
-    pub(crate) content: String,
-    pub(crate) cursor: Option<PaneCursor>,
+pub struct WindowCapture {
+    pub content: String,
+    pub cursor: Option<PaneCursor>,
     /// Rows of `content` that soft-wrap onto the next row, ascending.
-    pub(crate) wrapped: Vec<u32>,
+    pub wrapped: Vec<u32>,
 }
 
 /// A `capture-pane` result: its output, or `None` when tmux reported failure.
@@ -482,7 +482,7 @@ impl Session {
     /// snapshot only, never refreshing. A stale snapshot yields the derived
     /// name until the background snapshot poller refreshes it; paint must
     /// never wait on tmux.
-    pub(crate) fn resolve_name_for_display(id: &str, title: &str) -> String {
+    pub fn resolve_name_for_display(id: &str, title: &str) -> String {
         crate::tmux::agent_session_name_for_display(id, &Self::generate_name(id, title))
     }
 
@@ -502,7 +502,7 @@ impl Session {
         crate::tmux::session_exists(&self.name)
     }
 
-    pub(crate) fn exists_live(&self) -> bool {
+    pub fn exists_live(&self) -> bool {
         crate::tmux::session_exists_live(&self.name)
     }
     pub(crate) fn exists_with_deadline(&self, deadline: &crate::tmux::TmuxCommandDeadline) -> bool {
@@ -1034,7 +1034,7 @@ impl Session {
     /// Capture a pane the caller already resolved, skipping the existence and pane-id probes.
     /// `None` when the capture failed or the pane no longer belongs to this session, so a stale
     /// or moved id never reads as a blank pane.
-    pub(crate) fn capture_pane_at(&self, pane_id: &str, lines: usize) -> Option<String> {
+    pub fn capture_pane_at(&self, pane_id: &str, lines: usize) -> Option<String> {
         capture_pane_in_session(pane_id, &self.name, lines)
             .ok()
             .flatten()
@@ -1195,7 +1195,7 @@ impl Session {
         self.capture_window_composited_with_cursor_with_deadline(lines, &deadline)
     }
 
-    pub(crate) fn capture_window_composited_with_cursor_with_deadline(
+    pub fn capture_window_composited_with_cursor_with_deadline(
         &self,
         lines: usize,
         deadline: &crate::tmux::TmuxCommandDeadline,
@@ -1211,7 +1211,7 @@ impl Session {
     /// panes on every call. A pane moved to another session is
     /// followed until the live loop's 1 s pane probe drops the cache, since a
     /// membership check per capture would cost the fork this avoids.
-    pub(crate) fn capture_window_with_wraps_cached(
+    pub fn capture_window_with_wraps_cached(
         &self,
         lines: usize,
         pane0: &mut Option<String>,
@@ -1232,7 +1232,7 @@ impl Session {
         capture
     }
 
-    pub(crate) fn capture_bound_window_with_wraps(
+    pub fn capture_bound_window_with_wraps(
         &self,
         lines: usize,
         receipt: &crate::session::LegacyToolObservation,
@@ -1241,7 +1241,7 @@ impl Session {
         self.capture_bound_window_with_deadline(lines, receipt, true, &deadline)
     }
 
-    pub(crate) fn capture_bound_window_with_deadline(
+    pub fn capture_bound_window_with_deadline(
         &self,
         lines: usize,
         receipt: &crate::session::LegacyToolObservation,
@@ -1497,7 +1497,7 @@ impl Session {
             .collect()
     }
 
-    pub(crate) fn capture_window_layout_with_deadline(
+    pub fn capture_window_layout_with_deadline(
         &self,
         count: u16,
         deadline: &crate::tmux::TmuxCommandDeadline,
@@ -1624,7 +1624,7 @@ impl Session {
         self.capture_plain_for_preview(lines, None)
     }
 
-    pub(crate) fn capture_plain_for_preview(
+    pub fn capture_plain_for_preview(
         &self,
         lines: usize,
         pinned_pane: Option<&AgentPaneIdentity>,
@@ -1718,7 +1718,7 @@ impl Session {
         }
     }
 
-    pub(crate) fn live_pane_target_with_deadline(
+    pub fn live_pane_target_with_deadline(
         &self,
         deadline: &crate::tmux::TmuxCommandDeadline,
     ) -> Result<String> {
@@ -1730,7 +1730,7 @@ impl Session {
     }
 
     /// Sample the foreground identity of a pane while it belongs to this session.
-    pub(crate) fn agent_pane_identity(
+    pub fn agent_pane_identity(
         &self,
         pane: &str,
         deadline: &crate::tmux::TmuxCommandDeadline,
@@ -1740,7 +1740,7 @@ impl Session {
             .map(|(identity, _)| identity))
     }
 
-    pub(crate) fn matches_agent_pane(
+    pub fn matches_agent_pane(
         &self,
         expected: &AgentPaneIdentity,
         deadline: &crate::tmux::TmuxCommandDeadline,
@@ -1753,7 +1753,7 @@ impl Session {
 
     /// Whether the pane's own process is a shell. `None` while another process has the
     /// foreground: a shell its agent opened, or a command run from its shell.
-    pub(crate) fn pane_process_is_shell(
+    pub fn pane_process_is_shell(
         &self,
         pane: &str,
         deadline: &crate::tmux::TmuxCommandDeadline,
@@ -1881,7 +1881,7 @@ impl Session {
             })
     }
 
-    pub(crate) fn capture_pane_with_cursor_with_deadline(
+    pub fn capture_pane_with_cursor_with_deadline(
         &self,
         lines: usize,
         pinned_pane: Option<&AgentPaneIdentity>,
@@ -2069,7 +2069,7 @@ impl Session {
     }
 
     /// Submit only while the receipt's pane still holds a live agent, including after the delay.
-    pub(crate) fn send_keys_to_agent_pane(
+    pub fn send_keys_to_agent_pane(
         &self,
         pane: &AgentPaneIdentity,
         receipt: &crate::session::LegacyToolObservation,
@@ -2084,14 +2084,11 @@ impl Session {
         )
     }
 
-    pub(crate) fn observe_input_pane(
-        &self,
-        pane: &str,
-    ) -> Result<crate::session::LegacyToolObservation> {
+    pub fn observe_input_pane(&self, pane: &str) -> Result<crate::session::LegacyToolObservation> {
         super::utils::observe_input_pane(&self.name, pane, &crate::tmux::TmuxCommandDeadline::new())
     }
 
-    pub(crate) fn send_keys_to_observed_pane(
+    pub fn send_keys_to_observed_pane(
         receipt: &crate::session::LegacyToolObservation,
         text: &str,
         enter_delay_ms: u64,
@@ -2111,7 +2108,7 @@ impl Session {
         if enter_delay_ms > 0 {
             std::thread::sleep(std::time::Duration::from_millis(enter_delay_ms));
         }
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         crate::tmux::test_helpers::after_text_typed(target);
         let result = input.send_keys(&["Enter"]);
         if matches!(input, InputPane::Agent(..)) {
@@ -2121,7 +2118,7 @@ impl Session {
         }
     }
 
-    pub(crate) fn send_observed_input_body(
+    pub fn send_observed_input_body(
         receipt: &crate::session::LegacyToolObservation,
         text: &str,
         submit: bool,
@@ -2134,13 +2131,11 @@ impl Session {
         }
     }
 
-    pub(crate) fn submit_observed_input(
-        receipt: &crate::session::LegacyToolObservation,
-    ) -> Result<()> {
+    pub fn submit_observed_input(receipt: &crate::session::LegacyToolObservation) -> Result<()> {
         Self::guarded_input(receipt, "send-keys", &["Enter"])
     }
 
-    pub(crate) fn send_observed_input_bytes(
+    pub fn send_observed_input_bytes(
         receipt: &crate::session::LegacyToolObservation,
         bytes: &[u8],
         accepted: impl FnOnce(),
@@ -2388,7 +2383,7 @@ impl Session {
 
     /// Restore automatic sizing for `windows`, except the session's current
     /// window: a surface that took over sizes that one and must keep it.
-    pub(crate) fn restore_automatic_size_except(&self, windows: &[u32]) {
+    pub fn restore_automatic_size_except(&self, windows: &[u32]) {
         let deadline = crate::tmux::TmuxCommandDeadline::new();
         let mut probe = crate::tmux::tmux_command();
         probe.args([
@@ -3106,7 +3101,7 @@ impl Session {
         self.resize_at_if_owner_with_deadline(owner_id, cols, rows, None, deadline)
     }
 
-    pub(crate) fn resize_agent_window_if_owner(
+    pub fn resize_agent_window_if_owner(
         &self,
         pane: &AgentPaneIdentity,
         owner_id: &str,
@@ -3129,7 +3124,7 @@ impl Session {
         ))
     }
 
-    pub(crate) fn resize_bound_window_if_owner(
+    pub fn resize_bound_window_if_owner(
         &self,
         receipt: &crate::session::LegacyToolObservation,
         owner_id: &str,
@@ -3376,7 +3371,7 @@ impl Session {
         self.release_size_owner_and_restore(owner_id, SizeRestore::Current);
     }
 
-    pub(crate) fn release_size_owner_for_windows(&self, owner_id: &str, windows: &[u32]) {
+    pub fn release_size_owner_for_windows(&self, owner_id: &str, windows: &[u32]) {
         self.release_size_owner_and_restore(owner_id, SizeRestore::Windows(windows));
     }
 
@@ -3435,7 +3430,7 @@ impl Session {
 
 /// One physical destination for every write, including the parts of a split payload.
 #[derive(Clone, Copy)]
-pub(crate) enum InputPane<'a> {
+pub enum InputPane<'a> {
     Resolved(&'a str),
     Agent(
         &'a Session,
@@ -3469,7 +3464,7 @@ impl<'a> InputPane<'a> {
         Ok(self.id())
     }
 
-    pub(crate) fn send_literal(self, text: &str) -> Result<()> {
+    pub fn send_literal(self, text: &str) -> Result<()> {
         if !matches!(self, Self::Resolved(_)) {
             // Hex bytes keep the payload out of tmux command parsing and carry
             // any `;` or newline verbatim through the guarded write.
@@ -3489,7 +3484,7 @@ impl<'a> InputPane<'a> {
         self.send_raw_bytes_while(bytes, || Ok(()))
     }
 
-    pub(crate) fn send_raw_bytes_while(
+    pub fn send_raw_bytes_while(
         self,
         bytes: &[u8],
         mut before_chunk: impl FnMut() -> Result<()>,
@@ -3513,11 +3508,7 @@ impl<'a> InputPane<'a> {
     }
 
     /// The named buffer belongs to this paste; delete it even if authorization is lost after loading.
-    pub(crate) fn paste_while(
-        self,
-        text: &str,
-        authorize: impl FnOnce() -> Result<()>,
-    ) -> Result<()> {
+    pub fn paste_while(self, text: &str, authorize: impl FnOnce() -> Result<()>) -> Result<()> {
         static SEND_COUNTER: AtomicU64 = AtomicU64::new(0);
         let seq = SEND_COUNTER.fetch_add(1, Ordering::Relaxed);
         let buf_name = format!("aoe-send-{}-{}", std::process::id(), seq);
@@ -3593,7 +3584,7 @@ impl<'a> InputPane<'a> {
         result
     }
 
-    pub(crate) fn send_keys(self, args: &[&str]) -> Result<()> {
+    pub fn send_keys(self, args: &[&str]) -> Result<()> {
         if let Self::Observed(receipt) = self {
             return Session::guarded_input(receipt, "send-keys", args);
         }

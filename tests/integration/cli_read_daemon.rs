@@ -192,6 +192,42 @@ fn pin_writes_require_a_writable_daemon_and_stay_in_profile() {
     assert!(!pinned(&main));
 }
 
+#[test]
+#[parallel]
+fn hide_commands_change_the_named_session_or_group() {
+    let fixture = Fixture::new();
+    let profile = fixture.app.join("profiles/main");
+    let read = |file: &str| -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(profile.join(file)).unwrap()).unwrap()
+    };
+    let mut rows = read("sessions.json");
+    rows[0]["group_path"] = "work".into();
+    std::fs::write(profile.join("sessions.json"), rows.to_string()).unwrap();
+    let groups = r#"[{"name": "work", "path": "work", "collapsed": false}]"#;
+    std::fs::write(profile.join("groups.json"), groups).unwrap();
+    let start = fixture.run(&["serve", "--core-only"]);
+    assert!(start.status.success(), "{start:?}");
+    let run = |noun, verb, name| fixture.run(&["--no-autostart", noun, verb, name]);
+
+    for (noun, verb, name, session_hidden, group_hidden) in [
+        ("session", "hide", "daemon-only-row", true, false),
+        ("group", "hide", "work", true, true),
+        ("session", "unhide", "daemon-only-row", false, true),
+        ("group", "unhide", "work", false, false),
+    ] {
+        let output = run(noun, verb, name);
+        assert!(output.status.success(), "{noun} {verb}: {output:?}");
+        let stored =
+            ["sessions.json", "groups.json"].map(|file| read(file)[0]["hidden_at"].is_string());
+        assert_eq!(stored, [session_hidden, group_hidden], "{noun} {verb}");
+    }
+    assert_refused(
+        &run("session", "hide", "missing"),
+        "Session not found: missing",
+    );
+    assert_refused(&run("group", "hide", "missing"), "HTTP 404");
+}
+
 #[tokio::test]
 #[parallel]
 async fn pin_requires_cursor_support_and_never_replays_a_patch() {
@@ -416,7 +452,7 @@ fn failed_local_acquisition_never_uses_the_store() {
 
 #[tokio::test]
 #[parallel]
-async fn a_cityhall_daemon_refuses_reads_with_the_typed_cityhall_mode() {
+async fn a_cityhall_daemon_answers_reads_from_its_local_owner() {
     use agent_of_empires::daemon::RUNTIME_PROTOCOL_VERSION;
     use std::process::Stdio;
     use std::time::Duration;
@@ -476,11 +512,9 @@ async fn a_cityhall_daemon_refuses_reads_with_the_typed_cityhall_mode() {
     let pid = std::fs::read_to_string(fixture.app.join("serve.pid")).unwrap();
     assert_eq!(pid.trim().parse::<u32>().unwrap(), foreground.0.id());
     let output = fixture.run(&["list", "--json", "--no-autostart"]);
-    assert_refused(&output, "daemon read: cityhall_mode");
-    assert_eq!(output.status.code(), Some(4));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!stderr.contains("--daemon-url"), "{stderr}");
-    assert!(!stderr.contains("AOE_DAEMON_URL"), "{stderr}");
+    assert!(output.status.success(), "{output:?}");
+    let rows: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(rows[0]["id"], "daemon-only-row");
     assert_eq!(
         std::fs::read_to_string(fixture.app.join("serve.pid")).unwrap(),
         pid

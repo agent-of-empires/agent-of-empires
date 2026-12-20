@@ -72,6 +72,7 @@ variant_names!(
     SessionContextReset,
     WakeupScheduled,
     MonitorArmed,
+    MonitorTaskStarted,
     SessionCleared,
     ConversationCompactionStarted,
     ConversationCompacted,

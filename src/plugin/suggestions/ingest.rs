@@ -17,7 +17,7 @@ pub(crate) fn sources(
     Ok(json!({ "sources": sources }))
 }
 
-pub(crate) fn set(
+pub fn set(
     conn: &Connection,
     profile: &str,
     provider_id: &str,
@@ -57,7 +57,11 @@ fn set_at(
     let validated =
         validate_items(spec, api_version, request.items).map_err(DispatchError::invalid_params)?;
     let renames = item_renames(&validated);
-    apply_item_renames(&tx, profile, provider_id, &renames).map_err(db_error)?;
+    let published_hashes: HashMap<String, String> = validated
+        .iter()
+        .map(|item| (item.id.clone(), trigger_hash(item)))
+        .collect();
+    apply_item_renames(&tx, profile, provider_id, &renames, &published_hashes).map_err(db_error)?;
     let accepted: Vec<Suggestion> = validated
         .into_iter()
         .filter(|item| effective_enabled(spec, &overrides, &item.criterion))
@@ -136,96 +140,376 @@ fn item_renames(published: &[Suggestion]) -> Vec<(String, String)> {
     renames
 }
 
-/// Moves the persisted per-item state from an old id to its new id once.
+const SINGLE_ROW_TABLES: [&str; 5] = [
+    "suggestion_dismissals",
+    "suggestion_links",
+    "suggestion_auto_started",
+    "suggestion_auto_skips",
+    "suggestion_stale",
+];
+const SESSION_TABLE: &str = "suggestion_auto_sessions";
+
+struct RenamePair {
+    old: String,
+    new: String,
+    order: usize,
+    ledger: Option<RenameEntry>,
+    blocked: HashMap<String, String>,
+}
+
+struct MoveEdge {
+    pair: usize,
+    old: String,
+    new: String,
+    order: usize,
+    fingerprint: String,
+}
+
+/// Moves persisted per-item state from old ids to their new ids. Each pair is
+/// recorded once, even when its rows stay behind because another row occupies
+/// the destination; a blocked move is retried only for the source row it saw.
 fn apply_item_renames(
     tx: &rusqlite::Transaction<'_>,
     profile: &str,
     provider_id: &str,
     renames: &[(String, String)],
+    published_hashes: &HashMap<String, String>,
 ) -> rusqlite::Result<()> {
-    let mut candidates = Vec::new();
-    for rename in renames {
-        if !rename_recorded(tx, profile, provider_id, &rename.0, &rename.1)? {
-            candidates.push(rename.clone());
+    let mut pending_by_old: HashMap<String, (RenameEntry, String, String)> = HashMap::new();
+    for (entry, old, new) in pending_renames(tx, profile, provider_id)? {
+        if let Some((previous, _, _)) =
+            pending_by_old.insert(old.clone(), (entry, old.clone(), new))
+        {
+            update_rename_blocked(tx, previous.id, "")?;
         }
     }
-    if candidates.is_empty() {
+    let declared_order: Vec<(String, String)> = renames
+        .iter()
+        .map(|(old, new)| (old.clone(), new.clone()))
+        .collect();
+    let mut pairs: Vec<RenamePair> = Vec::new();
+    for (order, (old, new)) in declared_order.iter().enumerate() {
+        let Some(entry) = latest_rename(tx, profile, provider_id, old, new)? else {
+            if let Some((pending, _, _)) = pending_by_old.remove(old) {
+                update_rename_blocked(tx, pending.id, "")?;
+            }
+            pairs.push(RenamePair {
+                old: old.clone(),
+                new: new.clone(),
+                order,
+                ledger: None,
+                blocked: HashMap::new(),
+            });
+            continue;
+        };
+        if entry.blocked.is_empty() {
+            if let Some((pending, _, _)) = pending_by_old.remove(old) {
+                update_rename_blocked(tx, pending.id, "")?;
+            }
+            continue;
+        }
+        if let Some((previous, _, _)) = pending_by_old.remove(old) {
+            if previous.id != entry.id {
+                update_rename_blocked(tx, previous.id, "")?;
+            }
+        }
+        let blocked = entry.blocked.clone();
+        pairs.push(RenamePair {
+            old: old.clone(),
+            new: new.clone(),
+            order,
+            ledger: Some(entry),
+            blocked,
+        });
+    }
+    let mut pending: Vec<_> = pending_by_old.into_values().collect();
+    pending.sort_by_key(|(entry, _, _)| (entry.batch, entry.id));
+    for (index, (entry, old, new)) in pending.into_iter().enumerate() {
+        let blocked = entry.blocked.clone();
+        pairs.push(RenamePair {
+            old,
+            new,
+            order: 1_000_000 + index,
+            ledger: Some(entry),
+            blocked,
+        });
+    }
+    if pairs.is_empty() {
         return Ok(());
     }
-    let source_has_state: Vec<bool> = candidates
-        .iter()
-        .map(|(old, _)| item_has_state(tx, profile, provider_id, old))
-        .collect::<rusqlite::Result<_>>()?;
-    let mut moved_any = vec![false; candidates.len()];
-    for table in ITEM_STATE_TABLES {
-        let mut moves: Vec<(usize, String, String)> = Vec::new();
-        for (index, (old, new)) in candidates.iter().enumerate() {
-            if table_has_state(tx, table, profile, provider_id, old)? {
-                moves.push((index, old.clone(), new.clone()));
+    for table in SINGLE_ROW_TABLES {
+        reconcile_single_table(
+            tx,
+            profile,
+            provider_id,
+            table,
+            &mut pairs,
+            published_hashes,
+        )?;
+    }
+    reconcile_sessions(tx, profile, provider_id, &mut pairs)?;
+    let mut batch: Option<i64> = None;
+    for pair in pairs {
+        let blocked = blocked_json(&pair.blocked);
+        match pair.ledger {
+            None => {
+                let current = match batch {
+                    Some(current) => current,
+                    None => {
+                        let current = next_rename_batch(tx, profile, provider_id)?;
+                        batch = Some(current);
+                        current
+                    }
+                };
+                record_rename(
+                    tx,
+                    profile,
+                    provider_id,
+                    &pair.old,
+                    &pair.new,
+                    current,
+                    &blocked,
+                )?;
             }
-        }
-        loop {
-            let before = moves.len();
-            let leaving: HashSet<String> = moves.iter().map(|(_, old, _)| old.clone()).collect();
-            let mut targets = HashSet::new();
-            let mut kept = Vec::with_capacity(moves.len());
-            for (index, old, new) in moves {
-                // Leave a row in place when the destination already holds one
-                // that stays, or an earlier rename already fills that slot.
-                if table_has_state(tx, table, profile, provider_id, &new)?
-                    && !leaving.contains(&new)
-                {
-                    continue;
+            Some(entry) => {
+                if blocked != blocked_json(&entry.blocked) {
+                    update_rename_blocked(tx, entry.id, &blocked)?;
                 }
-                if !targets.insert(new.clone()) {
-                    continue;
-                }
-                kept.push((index, old, new));
             }
-            moves = kept;
-            if moves.len() == before {
-                break;
-            }
-        }
-        // Two phases keep an id swap from overwriting the other row.
-        let mut staged = Vec::with_capacity(moves.len());
-        for (index, old, new) in &moves {
-            let temp = format!("__reconcile__{}", uuid::Uuid::new_v4().simple());
-            let changed = tx.execute(
-                &format!(
-                    "UPDATE {table} SET item_id = ?4
-                     WHERE profile = ?1 AND provider_id = ?2 AND item_id = ?3"
-                ),
-                params![profile, provider_id, old, temp],
-            )?;
-            if changed > 0 {
-                staged.push((*index, temp, new.clone()));
-                moved_any[*index] = true;
-            }
-        }
-        for (_, temp, new) in staged {
-            tx.execute(
-                &format!(
-                    "UPDATE {table} SET item_id = ?4
-                     WHERE profile = ?1 AND provider_id = ?2 AND item_id = ?3"
-                ),
-                params![profile, provider_id, temp, new],
-            )?;
         }
     }
-    let mut batch = None;
-    for (index, (old, new)) in candidates.iter().enumerate() {
-        if !source_has_state[index] || moved_any[index] {
-            let current = match batch {
-                Some(current) => current,
-                None => {
-                    let current = next_rename_batch(tx, profile, provider_id)?;
-                    batch = Some(current);
-                    current
-                }
+    Ok(())
+}
+
+fn reconcile_single_table(
+    tx: &rusqlite::Transaction<'_>,
+    profile: &str,
+    provider_id: &str,
+    table: &str,
+    pairs: &mut [RenamePair],
+    published_hashes: &HashMap<String, String>,
+) -> rusqlite::Result<()> {
+    let mut edges: Vec<MoveEdge> = Vec::new();
+    for (index, pair) in pairs.iter_mut().enumerate() {
+        let fingerprint = if pair.ledger.is_none() {
+            match row_fingerprint(tx, table, profile, provider_id, &pair.old)? {
+                Some(fingerprint) => fingerprint,
+                None => continue,
+            }
+        } else {
+            let Some(stored) = pair.blocked.get(table).cloned() else {
+                continue;
             };
-            record_rename(tx, profile, provider_id, old, new, current)?;
+            match row_fingerprint(tx, table, profile, provider_id, &pair.old)? {
+                Some(current) if current == stored => current,
+                _ => {
+                    pair.blocked.remove(table);
+                    continue;
+                }
+            }
+        };
+        edges.push(MoveEdge {
+            pair: index,
+            old: pair.old.clone(),
+            new: pair.new.clone(),
+            order: pair.order,
+            fingerprint,
+        });
+    }
+    if edges.is_empty() {
+        return Ok(());
+    }
+    let old_to_edge: HashMap<&str, usize> = edges
+        .iter()
+        .enumerate()
+        .map(|(index, edge)| (edge.old.as_str(), index))
+        .collect();
+    let mut selected: HashSet<usize> = HashSet::new();
+    let mut dropped: HashSet<usize> = HashSet::new();
+    let mut claimed: HashSet<String> = HashSet::new();
+    let mut leaving: HashSet<String> = HashSet::new();
+    let mut done: HashSet<String> = HashSet::new();
+    // Cycles are swaps, so select them before an alias into a cycle can take
+    // the slot one of its members leaves.
+    for start in 0..edges.len() {
+        if done.contains(&edges[start].old) {
+            continue;
         }
+        let mut path: Vec<usize> = Vec::new();
+        let mut seen: HashMap<String, usize> = HashMap::new();
+        let mut current = edges[start].old.clone();
+        loop {
+            if done.contains(&current) {
+                break;
+            }
+            if let Some(&at) = seen.get(&current) {
+                for &edge in &path[at..] {
+                    selected.insert(edge);
+                }
+                break;
+            }
+            let Some(&edge) = old_to_edge.get(current.as_str()) else {
+                break;
+            };
+            seen.insert(current.clone(), path.len());
+            path.push(edge);
+            current = edges[edge].new.clone();
+        }
+        for edge in path {
+            done.insert(edges[edge].old.clone());
+        }
+    }
+    for &edge in &selected {
+        claimed.insert(edges[edge].new.clone());
+        leaving.insert(edges[edge].old.clone());
+    }
+    let mut remaining: HashSet<usize> = (0..edges.len())
+        .filter(|index| !selected.contains(index))
+        .collect();
+    remaining.retain(|&edge| {
+        if claimed.contains(&edges[edge].new) {
+            dropped.insert(edge);
+            false
+        } else {
+            true
+        }
+    });
+    loop {
+        let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
+        for &edge in &remaining {
+            let target = &edges[edge].new;
+            if claimed.contains(target) {
+                dropped.insert(edge);
+                continue;
+            }
+            let free = !table_has_state(tx, table, profile, provider_id, target)?
+                || leaving.contains(target);
+            if free {
+                groups.entry(target.clone()).or_default().push(edge);
+            }
+        }
+        if groups.is_empty() {
+            break;
+        }
+        let mut chosen: Vec<usize> = Vec::new();
+        for mut group in groups.into_values() {
+            group.sort_by_key(|&edge| {
+                let rank = if table == "suggestion_dismissals" {
+                    if edges[edge].fingerprint.is_empty() {
+                        0
+                    } else if published_hashes.get(&edges[edge].new)
+                        == Some(&edges[edge].fingerprint)
+                    {
+                        1
+                    } else {
+                        2
+                    }
+                } else {
+                    0
+                };
+                (rank, edges[edge].order)
+            });
+            let best = group[0];
+            chosen.push(best);
+            for &edge in &group[1..] {
+                dropped.insert(edge);
+            }
+        }
+        for edge in chosen {
+            if remaining.remove(&edge) {
+                selected.insert(edge);
+                claimed.insert(edges[edge].new.clone());
+                leaving.insert(edges[edge].old.clone());
+            }
+        }
+        remaining.retain(|&edge| {
+            if claimed.contains(&edges[edge].new) {
+                dropped.insert(edge);
+                false
+            } else {
+                true
+            }
+        });
+        if remaining.is_empty() {
+            break;
+        }
+    }
+    // Two phases keep an id swap from overwriting the other row.
+    let mut staged = Vec::with_capacity(selected.len());
+    for &edge_index in &selected {
+        let edge = &edges[edge_index];
+        let temp = format!("__reconcile__{}", uuid::Uuid::new_v4().simple());
+        let changed = tx.execute(
+            &format!(
+                "UPDATE {table} SET item_id = ?4
+                 WHERE profile = ?1 AND provider_id = ?2 AND item_id = ?3"
+            ),
+            params![profile, provider_id, &edge.old, &temp],
+        )?;
+        if changed > 0 {
+            staged.push((temp, edge.new.clone()));
+        }
+    }
+    for (temp, new) in staged {
+        tx.execute(
+            &format!(
+                "UPDATE {table} SET item_id = ?4
+                 WHERE profile = ?1 AND provider_id = ?2 AND item_id = ?3"
+            ),
+            params![profile, provider_id, &temp, &new],
+        )?;
+    }
+    for (edge_index, edge) in edges.iter().enumerate() {
+        if selected.contains(&edge_index) || dropped.contains(&edge_index) {
+            pairs[edge.pair].blocked.remove(table);
+        } else {
+            pairs[edge.pair]
+                .blocked
+                .insert(table.to_string(), edge.fingerprint.clone());
+        }
+    }
+    Ok(())
+}
+
+fn reconcile_sessions(
+    tx: &rusqlite::Transaction<'_>,
+    profile: &str,
+    provider_id: &str,
+    pairs: &mut [RenamePair],
+) -> rusqlite::Result<()> {
+    let mut moves: Vec<(String, String)> = Vec::new();
+    for pair in pairs.iter_mut() {
+        let participates = pair.ledger.is_none() || pair.blocked.contains_key(SESSION_TABLE);
+        if !participates {
+            continue;
+        }
+        if table_has_state(tx, SESSION_TABLE, profile, provider_id, &pair.old)? {
+            moves.push((pair.old.clone(), pair.new.clone()));
+        }
+        pair.blocked.remove(SESSION_TABLE);
+    }
+    let mut staged = Vec::with_capacity(moves.len());
+    for (old, new) in moves {
+        let temp = format!("__reconcile__{}", uuid::Uuid::new_v4().simple());
+        let changed = tx.execute(
+            &format!(
+                "UPDATE {SESSION_TABLE} SET item_id = ?4
+                 WHERE profile = ?1 AND provider_id = ?2 AND item_id = ?3"
+            ),
+            params![profile, provider_id, &old, &temp],
+        )?;
+        if changed > 0 {
+            staged.push((temp, new));
+        }
+    }
+    for (temp, new) in staged {
+        tx.execute(
+            &format!(
+                "UPDATE {SESSION_TABLE} SET item_id = ?4
+                 WHERE profile = ?1 AND provider_id = ?2 AND item_id = ?3"
+            ),
+            params![profile, provider_id, &temp, &new],
+        )?;
     }
     Ok(())
 }
@@ -651,6 +935,7 @@ mod tests {
         let origin = AutoOrigin {
             criterion: "assigned".into(),
             project_path: "/repos/acme".into(),
+            attempt: None,
         };
         assert_eq!(
             claim_link(
@@ -1018,6 +1303,7 @@ mod tests {
             let origin = AutoOrigin {
                 criterion: "assigned".into(),
                 project_path: "/repos/acme".into(),
+                attempt: None,
             };
             assert_eq!(
                 claim_link(
@@ -1198,6 +1484,230 @@ mod tests {
     }
 
     #[test]
+    fn rename_prefers_a_matching_dismissal_over_list_order() {
+        let conn = store();
+        let p = provider();
+        let mut stale = item("a", "assigned");
+        stale.reason = "Old content".into();
+        let matching = item("b", "assigned");
+        publish(&conn, "p", &[stale, matching]);
+        assert!(set_dismissed(&conn, "p", &p, "a", true, DismissScope::Trigger, None).unwrap());
+        assert!(set_dismissed(&conn, "p", &p, "b", true, DismissScope::Trigger, None).unwrap());
+
+        publish(&conn, "p", &[renamed("c", &["a", "b"])]);
+        let snapshot = snap(&conn, "p");
+        assert_eq!(snapshot["items"][0]["dismissed"], true);
+        assert_eq!(
+            scalar::<i64>(
+                &conn,
+                "SELECT COUNT(*) FROM suggestion_dismissals WHERE item_id = 'b'"
+            ),
+            0
+        );
+        assert_eq!(
+            scalar::<i64>(
+                &conn,
+                "SELECT COUNT(*) FROM suggestion_dismissals WHERE item_id = 'a'"
+            ),
+            1
+        );
+    }
+
+    #[test]
+    fn rename_prefers_a_permanent_dismissal_then_replays_without_effect() {
+        let conn = store();
+        let p = provider();
+        publish(&conn, "p", &[item("a", "assigned"), item("b", "assigned")]);
+        assert!(set_dismissed(&conn, "p", &p, "a", true, DismissScope::Item, None).unwrap());
+        assert!(set_dismissed(&conn, "p", &p, "b", true, DismissScope::Item, None).unwrap());
+        publish(&conn, "p", &[renamed("c", &["a", "b"])]);
+        let snapshot = snap(&conn, "p");
+        assert_eq!(snapshot["items"][0]["dismissed"], true);
+        assert_eq!(snapshot["items"][0]["dismissal"], "item");
+        assert_eq!(
+            scalar::<i64>(
+                &conn,
+                "SELECT COUNT(*) FROM suggestion_dismissals WHERE item_id = 'a'"
+            ),
+            0
+        );
+        assert_eq!(
+            scalar::<i64>(
+                &conn,
+                "SELECT COUNT(*) FROM suggestion_dismissals WHERE item_id = 'b'"
+            ),
+            1,
+            "the alias that lost stays behind"
+        );
+
+        assert!(set_dismissed(&conn, "p", &p, "c", false, DismissScope::Item, None).unwrap());
+        publish(&conn, "p", &[renamed("c", &["a", "b"])]);
+        let snapshot = snap(&conn, "p");
+        assert_eq!(snapshot["items"][0]["dismissed"], false);
+        assert_eq!(
+            scalar::<i64>(
+                &conn,
+                "SELECT COUNT(*) FROM suggestion_dismissals WHERE item_id = 'b'"
+            ),
+            1
+        );
+    }
+
+    #[test]
+    fn blocked_rename_retries_only_the_source_row_it_saw() {
+        let conn = store();
+        const P: &str = "acme.github";
+        publish(&conn, "p", &[item("a", "assigned"), item("b", "assigned")]);
+        set_auto_skips(
+            &conn,
+            "p",
+            P,
+            &[("a".into(), "note a".into()), ("b".into(), "note b".into())],
+            true,
+        )
+        .unwrap();
+        publish(&conn, "p", &[renamed("b", &["a"])]);
+        assert_eq!(
+            scalar::<String>(
+                &conn,
+                "SELECT note FROM suggestion_auto_skips WHERE item_id = 'a'"
+            ),
+            "note a"
+        );
+
+        // A fresh item reuses a and starts; replaying the blocked publication
+        // must not move that new attempt.
+        assert!(claim_auto(&conn, "p", P, "a").unwrap());
+        publish(&conn, "p", &[renamed("b", &["a"])]);
+        assert_eq!(
+            scalar::<i64>(
+                &conn,
+                "SELECT COUNT(*) FROM suggestion_auto_started WHERE item_id = 'a'"
+            ),
+            1
+        );
+        assert_eq!(
+            scalar::<i64>(
+                &conn,
+                "SELECT COUNT(*) FROM suggestion_auto_started WHERE item_id = 'b'"
+            ),
+            0
+        );
+
+        conn.execute("DELETE FROM suggestion_auto_skips WHERE item_id = 'b'", [])
+            .unwrap();
+        publish(&conn, "p", &[renamed("b", &["a"])]);
+        assert_eq!(
+            scalar::<String>(
+                &conn,
+                "SELECT note FROM suggestion_auto_skips WHERE item_id = 'b'"
+            ),
+            "note a"
+        );
+        assert_eq!(
+            scalar::<i64>(
+                &conn,
+                "SELECT COUNT(*) FROM suggestion_auto_skips WHERE item_id = 'a'"
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn cycle_swap_wins_over_an_alias_into_the_cycle() {
+        let conn = store();
+        const P: &str = "acme.github";
+        publish(
+            &conn,
+            "p",
+            &[
+                item("a", "assigned"),
+                item("b", "assigned"),
+                item("c", "assigned"),
+            ],
+        );
+        let origin = AutoOrigin {
+            criterion: "assigned".into(),
+            project_path: "/repos/acme".into(),
+            attempt: None,
+        };
+        for (id, session) in [("a", "sA"), ("b", "sB"), ("c", "sC")] {
+            assert_eq!(
+                claim_link(
+                    &conn,
+                    "p",
+                    P,
+                    id,
+                    Start {
+                        session_id: session,
+                        via: StartedVia::Start(None),
+                        auto_start: None,
+                    },
+                    &|_| false,
+                )
+                .unwrap(),
+                Claim::Won
+            );
+        }
+        let _ = origin;
+        publish(
+            &conn,
+            "p",
+            &[renamed("a", &["c", "b"]), renamed("b", &["a"])],
+        );
+        let links = links(&conn, "p").unwrap();
+        let holder = |id: &str| {
+            links
+                .iter()
+                .find(|link| link.item_id == id)
+                .unwrap()
+                .session_id
+                .clone()
+        };
+        assert_eq!(holder("a"), "sB");
+        assert_eq!(holder("b"), "sA");
+        assert_eq!(holder("c"), "sC");
+    }
+
+    #[test]
+    fn several_aliases_move_all_session_attribution() {
+        let conn = store();
+        const P: &str = "acme.github";
+        publish(&conn, "p", &[item("a", "assigned"), item("b", "assigned")]);
+        let origin = AutoOrigin {
+            criterion: "assigned".into(),
+            project_path: "/repos/acme".into(),
+            attempt: None,
+        };
+        for (id, session) in [("a", "sA"), ("b", "sB")] {
+            assert_eq!(
+                claim_link(
+                    &conn,
+                    "p",
+                    P,
+                    id,
+                    Start {
+                        session_id: session,
+                        via: StartedVia::Start(None),
+                        auto_start: Some(&origin),
+                    },
+                    &|_| false,
+                )
+                .unwrap(),
+                Claim::Won
+            );
+        }
+        publish(&conn, "p", &[renamed("c", &["a", "b"])]);
+        assert_eq!(
+            scalar::<i64>(
+                &conn,
+                "SELECT COUNT(*) FROM suggestion_auto_sessions WHERE item_id = 'c'"
+            ),
+            2
+        );
+    }
+
+    #[test]
     fn previous_ids_are_versioned_bounded_and_unique() {
         let old_version = validate_items(
             &spec(),
@@ -1206,7 +1716,7 @@ mod tests {
         );
         assert!(old_version
             .unwrap_err()
-            .contains("previous_ids requires api_version >= 57"));
+            .contains("previous_ids requires api_version >= 63"));
         for (expected, previous) in [
             ("empty id", vec![" ".to_string()]),
             ("limited to 256", vec!["x".repeat(257)]),

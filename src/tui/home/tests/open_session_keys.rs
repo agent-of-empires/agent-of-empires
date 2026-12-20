@@ -1,7 +1,5 @@
-/// Tests for `default_attach_mode`, which decides whether Enter or a double-click on an
-/// existing Structured-view row attaches to tmux or enters live-send.
+/// Tests for the keys that open a Session.
 use super::*;
-use crate::session::config::{update_config, AttachMode};
 
 fn add_session(view: &mut HomeView, title: &str) -> String {
     let mut inst = Instance::new(title, "/tmp/test");
@@ -11,63 +9,48 @@ fn add_session(view: &mut HomeView, title: &str) -> String {
     id
 }
 
-fn write_global_default_attach_mode(mode: AttachMode) {
-    update_config(|config| {
-        config.session.default_attach_mode = mode;
-    })
-    .unwrap();
-}
-
-/// Enter (and double-click) enter live mode by default in every view and Tab attaches tmux;
-/// Tmux swaps the two. Structured rows ignore the setting. The help overlay's Enter label
-/// follows.
+/// Enter enters live mode in every view and Tab attaches the pane on screen. Structured rows
+/// open their own view with either key. `[keybinds]` can swap the two.
 #[test]
 #[serial]
-fn enter_and_tab_route_by_default_attach_mode() {
-    use crate::tui::home::ViewMode;
+fn enter_goes_live_and_tab_attaches_unless_keybinds_swap_them() {
+    use crate::tui::home::{keybinds, ViewMode};
     #[derive(Debug)]
     enum Expect {
-        Attach,
         Live,
+        Attach,
         AttachTerminal,
         Structured,
     }
+    use Expect::*;
+    use KeyCode::{Enter, Tab};
+    let swapped = crate::session::Config {
+        keybinds: [("activate", "Tab"), ("activate-alt", "Enter")]
+            .map(|(action, key)| (action.to_string(), vec![key.to_string()]))
+            .into(),
+        ..Default::default()
+    };
     let cases = [
-        (
-            Some(AttachMode::Tmux),
-            ViewMode::Structured,
-            KeyCode::Enter,
-            Expect::Attach,
-        ),
-        (None, ViewMode::Structured, KeyCode::Enter, Expect::Live),
-        (
-            Some(AttachMode::LiveSend),
-            ViewMode::Terminal,
-            KeyCode::Enter,
-            Expect::Live,
-        ),
-        (
-            Some(AttachMode::Tmux),
-            ViewMode::Terminal,
-            KeyCode::Enter,
-            Expect::AttachTerminal,
-        ),
-        (None, ViewMode::Structured, KeyCode::Tab, Expect::Attach),
-        (
-            Some(AttachMode::LiveSend),
-            ViewMode::Structured,
-            KeyCode::Enter,
-            Expect::Structured,
-        ),
+        (false, ViewMode::Structured, Enter, Live),
+        (false, ViewMode::Structured, Tab, Attach),
+        (false, ViewMode::Terminal, Enter, Live),
+        (false, ViewMode::Terminal, Tab, AttachTerminal),
+        (false, ViewMode::Structured, Enter, Structured),
+        (false, ViewMode::Structured, Tab, Structured),
+        (true, ViewMode::Structured, Tab, Live),
+        (true, ViewMode::Structured, Enter, Attach),
     ];
-    for (mode, view_mode, code, expect) in cases {
+    for (swap, view_mode, code, expect) in cases {
         let mut env = create_test_env_empty();
-        if let Some(mode) = mode {
-            write_global_default_attach_mode(mode);
-        }
+        let (keymap, warnings) = if swap {
+            keybinds::from_config(&swapped)
+        } else {
+            Default::default()
+        };
+        assert!(warnings.is_empty(), "{warnings:?}");
+        keybinds::install(keymap);
         let id = add_session(&mut env.view, "session-one");
-        let structured = matches!(expect, Expect::Structured);
-        if structured {
+        if matches!(expect, Structured) {
             env.view.mutate_instance(&id, |inst| {
                 inst.view = crate::session::View::Structured;
             });
@@ -75,31 +58,19 @@ fn enter_and_tab_route_by_default_attach_mode() {
         env.view.flat_items = env.view.build_flat_items();
         env.view.cursor = 0;
         env.view.update_selected();
-        if !structured {
-            assert_eq!(
-                env.view.default_attach_mode(&id),
-                Some(mode.unwrap_or(AttachMode::LiveSend))
-            );
-            assert_eq!(
-                env.view.help_live_on_enter(),
-                Some(mode != Some(AttachMode::Tmux))
-            );
-        }
         env.view.view_mode = view_mode.clone();
         let action = env.view.handle_key(key(code), None);
-        let ok = match expect {
-            Expect::Attach => action == Some(Action::AttachSession(id.clone())),
-            Expect::Live => action == Some(Action::EnterLiveSend(id.clone())),
-            Expect::AttachTerminal => {
-                matches!(&action, Some(Action::AttachTerminal(returned, _)) if returned == &id)
-            }
-            Expect::Structured => {
-                matches!(&action, Some(Action::OpenStructuredView(returned)) if returned == &id)
-            }
+        keybinds::install(keybinds::Keymap::default());
+        let ok = match (&expect, &action) {
+            (Live, Some(Action::EnterLiveSend(got)))
+            | (Attach, Some(Action::AttachSession(got)))
+            | (AttachTerminal, Some(Action::AttachTerminal(got, _)))
+            | (Structured, Some(Action::OpenStructuredView(got))) => *got == id,
+            _ => false,
         };
         assert!(
             ok,
-            "{mode:?} {view_mode:?} {code:?}: expected {expect:?}, got {action:?}"
+            "swap {swap} {view_mode:?} {code:?}: expected {expect:?}, got {action:?}"
         );
     }
 }

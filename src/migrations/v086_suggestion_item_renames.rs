@@ -1,4 +1,4 @@
-//! Migration v083: record applied suggestion item renames.
+//! Migration v086: record applied suggestion item renames.
 //!
 //! The ledger applies a declared `previous_ids` rename once and lets
 //! completion writes find the new item ID after the published payload no
@@ -33,10 +33,24 @@ fn migrate_database(path: &Path) -> Result<()> {
              provider_id TEXT NOT NULL,
              old_item_id TEXT NOT NULL,
              new_item_id TEXT NOT NULL,
-             batch       INTEGER NOT NULL
-         );",
+             batch       INTEGER NOT NULL,
+             blocked     TEXT NOT NULL DEFAULT ''
+         );
+         CREATE INDEX IF NOT EXISTS idx_suggestion_item_renames_pair
+             ON suggestion_item_renames (profile, provider_id, old_item_id, new_item_id, batch);
+         CREATE INDEX IF NOT EXISTS idx_suggestion_item_renames_incoming
+             ON suggestion_item_renames (profile, provider_id, new_item_id, batch);",
     )?;
-    info!(target: "migrations.v083", "Suggestion item rename ledger ready");
+    let columns: Vec<String> = conn
+        .prepare("PRAGMA table_info(suggestion_item_renames)")?
+        .query_map([], |row| row.get(1))?
+        .collect::<Result<_, _>>()?;
+    if !columns.iter().any(|column| column == "blocked") {
+        conn.execute_batch(
+            "ALTER TABLE suggestion_item_renames ADD COLUMN blocked TEXT NOT NULL DEFAULT '';",
+        )?;
+    }
+    info!(target: "migrations.v086", "Suggestion item rename ledger ready");
     Ok(())
 }
 
@@ -63,7 +77,9 @@ mod tests {
         rusqlite::Connection::open(path)
             .unwrap()
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'suggestion_item_renames')",
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'suggestion_item_renames')
+                    AND EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_suggestion_item_renames_pair')
+                    AND EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_suggestion_item_renames_incoming')",
                 [],
                 |row| row.get(0),
             )

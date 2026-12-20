@@ -3,6 +3,7 @@
 use aoe_daemon_client::{AgentProfileWire, FreeTextOptionsWire, SpecialTitlesWire, WIRE_VERSION};
 use std::sync::{Arc, LazyLock};
 
+use crate::acp::resolved_agent::Provenance;
 use crate::json_probe::JsonProbe;
 
 /// Option labels that ask for typed text, and the marker of the highlighted option.
@@ -33,6 +34,89 @@ pub struct SpecialTitles {
     pub workflow_names: Vec<String>,
 }
 
+/// The fields the daemon executes prompts with, and that clients get with the same values.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Execution {
+    /// Slash commands that reset the conversation.
+    pub clear_aliases: Vec<String>,
+    /// Slash commands that compact the conversation.
+    pub compact_aliases: Vec<String>,
+    pub clear_requires_driven_reset: bool,
+    /// ACP session-mode id that means "bypass all permission prompts"
+    /// (the wizard's "Auto-approve" / profile `yolo_mode_default`).
+    pub yolo_mode_id: Option<String>,
+    /// May fall back to Claude's mode taxonomy when the agent advertises no modes.
+    pub legacy_mode_fallback: bool,
+    /// The worker was launched through the agent's own valid `agent_acp_cmd`. Not sent to
+    /// clients; it decides whether `live_execution` reads the configured reset alias.
+    pub own_command: bool,
+}
+
+impl Execution {
+    /// True when `text` matches any clear-conversation alias, tolerating surrounding whitespace
+    /// and a trailing argument cluster.
+    pub fn is_clear_command(&self, text: &str) -> bool {
+        matches_alias(&self.clear_aliases, text)
+    }
+
+    pub fn drives_reset(&self, text: &str) -> bool {
+        self.clear_requires_driven_reset && self.is_clear_command(text)
+    }
+
+    /// Same matching for the compact-conversation aliases.
+    pub fn is_compact_command(&self, text: &str) -> bool {
+        matches_alias(&self.compact_aliases, text)
+    }
+
+    /// Commands that must run as their own turn, never steered into a
+    /// running one or batched with neighbouring prompts.
+    pub fn is_solo_command(&self, text: &str) -> bool {
+        self.is_clear_command(text) || self.is_compact_command(text)
+    }
+
+    /// This execution where a clear alias drives a reset only when `core` drives it too.
+    pub fn resets_only_as(mut self, core: &Self) -> Self {
+        if self.clear_requires_driven_reset {
+            self.clear_aliases.retain(|alias| core.drives_reset(alias));
+        }
+        self
+    }
+
+    /// This execution with each field `decl` sets replaced, where an empty alias list keeps the
+    /// current one; `None` when a command would then both clear and compact.
+    fn merged(
+        &self,
+        decl: &aoe_plugin_api::agent_integration::AgentProfileDeclaration,
+    ) -> Option<Self> {
+        let mut merged = self.clone();
+        merged.apply(decl);
+        (!merged
+            .clear_aliases
+            .iter()
+            .any(|alias| merged.compact_aliases.contains(alias)))
+        .then_some(merged)
+    }
+
+    fn apply(&mut self, decl: &aoe_plugin_api::agent_integration::AgentProfileDeclaration) {
+        if !decl.clear_aliases.is_empty() {
+            self.clear_aliases = decl.clear_aliases.clone();
+        }
+        if !decl.compact_aliases.is_empty() {
+            self.compact_aliases = decl.compact_aliases.clone();
+        }
+        if let Some(driven) = decl.clear_requires_driven_reset {
+            self.clear_requires_driven_reset = driven;
+        }
+        if let Some(mode) = &decl.yolo_mode_id {
+            self.yolo_mode_id = Some(mode.clone());
+        }
+        if let Some(fallback) = decl.legacy_mode_fallback {
+            self.legacy_mode_fallback = fallback;
+        }
+    }
+}
+
 /// Per-agent server-side profile.
 #[derive(Debug, Clone)]
 pub struct AgentProfile {
@@ -41,11 +125,7 @@ pub struct AgentProfile {
     /// `_meta.<namespace>.parentToolUseId` lookup order for subagent
     /// linkage.
     pub parent_meta_namespaces: Vec<String>,
-    /// Slash commands that reset the conversation.
-    pub clear_aliases: Vec<String>,
-    /// Slash commands that compact the conversation.
-    pub compact_aliases: Vec<String>,
-    pub clear_requires_driven_reset: bool,
+    pub execution: Execution,
     /// When true, a `switch_mode` approval carries its `raw_input.plan`
     /// markdown for the plan viewer (Claude's ExitPlanMode shape).
     pub supports_exit_plan_mode: bool,
@@ -56,9 +136,6 @@ pub struct AgentProfile {
     /// long-running tools under a derived id `<baseToolId>-heartbeat-<N>`
     /// (see `acp_client::is_heartbeat_tool_call_id`).
     pub emits_heartbeat_keepalives: bool,
-    /// ACP session-mode id that means "bypass all permission prompts"
-    /// (the wizard's "Auto-approve" / profile `yolo_mode_default`).
-    pub yolo_mode_id: Option<String>,
     /// Native agent whose on-disk configuration carries conversation state.
     pub native_config_agent: Option<&'static str>,
     /// When true, the agent implements the ACP subagents RFD, so aoe declares
@@ -75,8 +152,6 @@ pub struct AgentProfile {
     pub todos: bool,
     /// The agent has a Skill tool, so title heuristics may render a skill card.
     pub skills: bool,
-    /// May fall back to Claude's mode taxonomy when the agent advertises no modes.
-    pub legacy_mode_fallback: bool,
     /// `raw_name`s that launch an off-protocol subagent, matched case-sensitively.
     pub subagent_tool_names: Vec<String>,
     pub mcp_prefixes: Vec<String>,
@@ -98,8 +173,9 @@ pub struct AgentProfile {
     pub oneshot_gate: Option<&'static str>,
     /// Case-insensitive line regexes of the startup banner dropped from a one-shot capture.
     pub oneshot_strip_patterns: &'static [&'static str],
-    /// Whether automation may treat the agent's mode taxonomy as reviewed. Core profiles only.
-    pub reviewed: bool,
+    /// Core has reviewed the agent's mode taxonomy. Read only through
+    /// [`SessionProfile::reviewed`], which also requires a trusted provenance.
+    taxonomy_reviewed: bool,
 }
 
 fn matches_alias(aliases: &[impl AsRef<str>], text: &str) -> bool {
@@ -114,28 +190,6 @@ fn matches_alias(aliases: &[impl AsRef<str>], text: &str) -> bool {
 }
 
 impl AgentProfile {
-    /// True when `text` matches any of this profile's clear-conversation
-    /// slash aliases, tolerating surrounding whitespace and a trailing
-    /// argument cluster.
-    pub fn is_clear_command(&self, text: &str) -> bool {
-        matches_alias(&self.clear_aliases, text)
-    }
-
-    pub(crate) fn drives_reset(&self, text: &str) -> bool {
-        self.clear_requires_driven_reset && self.is_clear_command(text)
-    }
-
-    /// Same matching for the compact-conversation aliases.
-    pub fn is_compact_command(&self, text: &str) -> bool {
-        matches_alias(&self.compact_aliases, text)
-    }
-
-    /// Commands that must run as their own turn, never steered into a
-    /// running one or batched with neighbouring prompts.
-    pub fn is_solo_command(&self, text: &str) -> bool {
-        self.is_clear_command(text) || self.is_compact_command(text)
-    }
-
     /// Read a parent tool-call id from an ACP `_meta` blob, trying each
     /// namespace this profile knows about.
     pub fn parent_tool_use_id_from_meta(
@@ -172,24 +226,25 @@ impl AgentProfile {
     }
 }
 
-pub(crate) fn to_wire(profile: &AgentProfile, fullscreen: bool) -> AgentProfileWire {
+pub fn to_wire(profile: &AgentProfile, fullscreen: bool) -> AgentProfileWire {
     let cards = &profile.card_aliases;
     let titles = &profile.special_titles;
+    let execution = &profile.execution;
     AgentProfileWire {
         v: WIRE_VERSION,
         key: profile.key.clone(),
         parent_meta_namespaces: profile.parent_meta_namespaces.clone(),
-        clear_aliases: profile.clear_aliases.clone(),
-        compact_aliases: profile.compact_aliases.clone(),
-        clear_requires_driven_reset: profile.clear_requires_driven_reset,
+        clear_aliases: execution.clear_aliases.clone(),
+        compact_aliases: execution.compact_aliases.clone(),
+        clear_requires_driven_reset: execution.clear_requires_driven_reset,
         supports_exit_plan_mode: profile.supports_exit_plan_mode,
         supports_wakeup_tools: profile.supports_wakeup_tools,
         emits_heartbeat_keepalives: profile.emits_heartbeat_keepalives,
-        yolo_mode_id: profile.yolo_mode_id.clone(),
+        yolo_mode_id: execution.yolo_mode_id.clone(),
         supports_subagents: profile.supports_subagents,
         todos: profile.todos,
         skills: profile.skills,
-        legacy_mode_fallback: profile.legacy_mode_fallback,
+        legacy_mode_fallback: execution.legacy_mode_fallback,
         subagent_tool_names: profile.subagent_tool_names.clone(),
         mcp_prefixes: profile.mcp_prefixes.clone(),
         mcp_title_separator: profile.mcp_title_separator.clone(),
@@ -238,20 +293,16 @@ impl AgentProfile {
         Self {
             key: "default".into(),
             parent_meta_namespaces: Vec::new(),
-            clear_aliases: Vec::new(),
-            compact_aliases: Vec::new(),
-            clear_requires_driven_reset: false,
+            execution: Execution::default(),
             supports_exit_plan_mode: false,
             supports_wakeup_tools: false,
             emits_heartbeat_keepalives: false,
-            yolo_mode_id: None,
             native_config_agent: None,
             supports_subagents: false,
             expands_mcp_env_refs: false,
             ignores_mcp_servers: false,
             todos: false,
             skills: false,
-            legacy_mode_fallback: false,
             subagent_tool_names: Vec::new(),
             mcp_prefixes: strs(&["mcp__"]),
             mcp_title_separator: None,
@@ -264,31 +315,20 @@ impl AgentProfile {
             fullscreen_probe: None,
             oneshot_gate: None,
             oneshot_strip_patterns: &[],
-            reviewed: false,
+            taxonomy_reviewed: false,
         }
     }
 
-    /// Take the fields the daemon executes with from `executed`: the reset, compact, YOLO and
-    /// legacy-mode fields, and the fullscreen probe a client row reports the setting from.
-    fn take_executed(&mut self, executed: &AgentProfile) {
-        self.clear_aliases = executed.clear_aliases.clone();
-        self.compact_aliases = executed.compact_aliases.clone();
-        self.clear_requires_driven_reset = executed.clear_requires_driven_reset;
-        self.yolo_mode_id = executed.yolo_mode_id.clone();
-        self.legacy_mode_fallback = executed.legacy_mode_fallback;
-        self.fullscreen_probe = executed.fullscreen_probe;
-    }
-
-    /// A plugin's declaration, with the fields in [`Self::take_executed`] from `resolve(key)`.
-    /// The other fields a declaration cannot carry keep the base values, so a plugin never
-    /// inherits host-trust settings.
+    /// A plugin's presentation fields. The other fields keep the base values, so a plugin never
+    /// inherits host-trust settings; [`client_profile`] adds the execution and fullscreen probe
+    /// the session runs with.
     fn from_declaration(
         key: &str,
         decl: &aoe_plugin_api::agent_integration::AgentProfileDeclaration,
     ) -> Self {
         let cards = &decl.card_aliases;
         let titles = &decl.special_titles;
-        let mut profile = Self {
+        Self {
             key: key.to_string(),
             parent_meta_namespaces: decl.parent_meta_namespaces.clone(),
             supports_exit_plan_mode: decl.supports_exit_plan_mode,
@@ -330,9 +370,7 @@ impl AgentProfile {
                     labels: options.labels.clone(),
                 }),
             ..Self::base()
-        };
-        profile.take_executed(resolve(key));
-        profile
+        }
     }
 }
 
@@ -352,19 +390,19 @@ pub static CLAUDE: CoreProfile = LazyLock::new(|| {
     core(|p| {
         p.key = "claude".into();
         p.parent_meta_namespaces = strs(&["claudeCode"]);
-        p.clear_aliases = strs(&["/clear"]);
-        p.compact_aliases = strs(&["/compact"]);
-        p.clear_requires_driven_reset = true;
+        p.execution.clear_aliases = strs(&["/clear"]);
+        p.execution.compact_aliases = strs(&["/compact"]);
+        p.execution.clear_requires_driven_reset = true;
         p.supports_exit_plan_mode = true;
         p.supports_wakeup_tools = true;
         p.emits_heartbeat_keepalives = true;
-        p.yolo_mode_id = Some("bypassPermissions".into());
+        p.execution.yolo_mode_id = Some("bypassPermissions".into());
         p.native_config_agent = Some("claude");
         p.supports_subagents = true;
         p.expands_mcp_env_refs = true;
         p.todos = true;
         p.skills = true;
-        p.legacy_mode_fallback = true;
+        p.execution.legacy_mode_fallback = true;
         p.mcp_title_separator = Some(": ".into());
         p.special_titles = SpecialTitles {
             skill_names: strs(&["skill", "claude-skill"]),
@@ -395,7 +433,7 @@ pub static CLAUDE: CoreProfile = LazyLock::new(|| {
         });
         p.oneshot_gate = Some("claude code");
         p.oneshot_strip_patterns = CLAUDE_BANNER_PATTERNS;
-        p.reviewed = true;
+        p.taxonomy_reviewed = true;
     })
 });
 
@@ -424,9 +462,9 @@ pub static CLAUDE_CODE: CoreProfile = LazyLock::new(|| {
 pub static CODEX: CoreProfile = LazyLock::new(|| {
     core(|p| {
         p.key = "codex".into();
-        p.clear_aliases = strs(&["/new"]);
-        p.clear_requires_driven_reset = true;
-        p.yolo_mode_id = Some("agent-full-access".into());
+        p.execution.clear_aliases = strs(&["/new"]);
+        p.execution.clear_requires_driven_reset = true;
+        p.execution.yolo_mode_id = Some("agent-full-access".into());
         p.native_config_agent = Some("codex");
         p.supports_subagents = true;
         p.card_aliases = CardAliases {
@@ -435,7 +473,7 @@ pub static CODEX: CoreProfile = LazyLock::new(|| {
             read: strs(&["view_file", "read_file", "read"]),
             ..CardAliases::default()
         };
-        p.reviewed = true;
+        p.taxonomy_reviewed = true;
     })
 });
 
@@ -444,7 +482,7 @@ pub static CODEX: CoreProfile = LazyLock::new(|| {
 pub static OPENCODE: CoreProfile = LazyLock::new(|| {
     core(|p| {
         p.key = "opencode".into();
-        p.clear_aliases = strs(&["/new"]);
+        p.execution.clear_aliases = strs(&["/new"]);
         p.native_config_agent = Some("opencode");
         p.todos = true;
         p.subagent_tool_names = strs(&["task"]);
@@ -464,7 +502,7 @@ pub static OPENCODE: CoreProfile = LazyLock::new(|| {
 pub static GEMINI: CoreProfile = LazyLock::new(|| {
     core(|p| {
         p.key = "gemini".into();
-        p.yolo_mode_id = Some("yolo".into());
+        p.execution.yolo_mode_id = Some("yolo".into());
         p.native_config_agent = Some("gemini");
         p.card_aliases = CardAliases {
             execute: strs(&["run_shell_command"]),
@@ -474,7 +512,7 @@ pub static GEMINI: CoreProfile = LazyLock::new(|| {
             fetch: strs(&["web_fetch"]),
             ..CardAliases::default()
         };
-        p.reviewed = true;
+        p.taxonomy_reviewed = true;
     })
 });
 
@@ -499,7 +537,7 @@ pub static PI: CoreProfile = LazyLock::new(|| {
 pub static OMP: CoreProfile = LazyLock::new(|| {
     core(|p| {
         p.key = "omp".into();
-        p.clear_aliases = strs(&["/new"]);
+        p.execution.clear_aliases = strs(&["/new"]);
         p.native_config_agent = Some("omp");
     })
 });
@@ -508,10 +546,10 @@ pub static OMP: CoreProfile = LazyLock::new(|| {
 pub static KIMI: CoreProfile = LazyLock::new(|| {
     core(|p| {
         p.key = "kimi".into();
-        p.clear_aliases = strs(&["/new"]);
-        p.yolo_mode_id = Some("yolo".into());
+        p.execution.clear_aliases = strs(&["/new"]);
+        p.execution.yolo_mode_id = Some("yolo".into());
         p.native_config_agent = Some("kimi");
-        p.reviewed = true;
+        p.taxonomy_reviewed = true;
     })
 });
 
@@ -529,16 +567,16 @@ pub static PRIME_AGENT: CoreProfile = LazyLock::new(|| {
 pub static AOE_AGENT: CoreProfile = LazyLock::new(|| {
     core(|p| {
         p.key = "aoe-agent".into();
-        p.clear_aliases = strs(&["/clear"]);
-        p.clear_requires_driven_reset = true;
-        p.reviewed = true;
+        p.execution.clear_aliases = strs(&["/clear"]);
+        p.execution.clear_requires_driven_reset = true;
+        p.taxonomy_reviewed = true;
     })
 });
 
-/// True when `text` could be a declared reset command (`/clear` or `/new`). A prompt that is
-/// neither never needs the session configuration to be read to classify it.
+/// True when `text` could be a reset or compact alias, which is always one `/` token. A prompt
+/// that is not never needs the session configuration to be read to classify it.
 pub fn could_be_declared_alias(text: &str) -> bool {
-    matches_alias(&["/clear", "/new"], text)
+    text.trim_start().starts_with('/')
 }
 
 /// True when `key` names a built-in agent: one in the agent registry or with its own profile.
@@ -551,8 +589,8 @@ pub fn is_builtin(key: &str) -> bool {
 pub static CUSTOM_CLEAR: CoreProfile = LazyLock::new(|| {
     core(|p| {
         p.key = "custom-clear".into();
-        p.clear_aliases = strs(&["/clear"]);
-        p.clear_requires_driven_reset = true;
+        p.execution.clear_aliases = strs(&["/clear"]);
+        p.execution.clear_requires_driven_reset = true;
     })
 });
 
@@ -560,8 +598,8 @@ pub static CUSTOM_CLEAR: CoreProfile = LazyLock::new(|| {
 pub static CUSTOM_NEW: CoreProfile = LazyLock::new(|| {
     core(|p| {
         p.key = "custom-new".into();
-        p.clear_aliases = strs(&["/new"]);
-        p.clear_requires_driven_reset = true;
+        p.execution.clear_aliases = strs(&["/new"]);
+        p.execution.clear_requires_driven_reset = true;
     })
 });
 
@@ -594,24 +632,26 @@ pub fn resolve_with_config(
     session.clear_alias_profile(key).unwrap_or(resolve(key))
 }
 
-/// The profile clients are shown: [`resolve_for`] with the session's custom agents, where a
-/// custom agent takes the reset alias `session` declares for it. A plugin profile takes its
-/// executed fields from [`resolve_with_config`], so a reset alias the daemon honors is shown.
+/// The profile clients are shown: [`resolve_for`] with the session's custom agents, carrying
+/// the execution `resolve_session` gives `key`, so the reset alias and YOLO mode shown are
+/// the ones the daemon runs.
 pub fn client_profile(
     registry: Arc<crate::plugin::PluginRegistry>,
+    agents: &crate::acp::AgentRegistry,
     key: &str,
     session: &crate::session::config::SessionConfig,
 ) -> Arc<AgentProfile> {
+    let executed = resolve_session(agents, session, key);
     let resolved = resolve_for(registry, key, custom_agent_names(session));
-    if matches!(resolved.source, ProfileSource::Plugin) {
-        let mut profile = (*resolved.profile).clone();
-        profile.take_executed(resolve_with_config(key, session));
-        return Arc::new(profile);
-    }
-    match session.clear_alias_profile(key) {
-        Some(alias) => Arc::new(alias.clone()),
-        None => resolved.profile,
-    }
+    let mut profile = match resolved.source {
+        ProfileSource::Plugin => AgentProfile {
+            fullscreen_probe: executed.profile.fullscreen_probe,
+            ..(*resolved.profile).clone()
+        },
+        ProfileSource::Core | ProfileSource::Default => executed.profile.clone(),
+    };
+    profile.execution = executed.execution;
+    Arc::new(profile)
 }
 
 fn core_profile(key: &str) -> Option<&'static Arc<AgentProfile>> {
@@ -635,6 +675,85 @@ fn core_profile(key: &str) -> Option<&'static Arc<AgentProfile>> {
 /// so it is what decides how prompts execute; clients get [`resolve_for`].
 pub fn resolve(key: &str) -> &'static AgentProfile {
     core_profile(key).unwrap_or(&DEFAULT)
+}
+
+/// The profile a session runs an ACP agent with, and how far the host trusts that agent.
+#[derive(Debug, Clone)]
+pub(crate) struct SessionProfile {
+    /// Core's profile for the agent, under the session's reset alias.
+    pub(crate) profile: &'static AgentProfile,
+    /// What prompts execute with: the core execution, with a trusted launching plugin's
+    /// declared fields applied.
+    pub(crate) execution: Execution,
+    pub(crate) provenance: Provenance,
+}
+
+impl SessionProfile {
+    fn trusted(provenance: Provenance) -> bool {
+        matches!(provenance, Provenance::Builtin | Provenance::Featured)
+    }
+
+    /// Automation may trust the agent's mode taxonomy: core reviewed it, and core or a featured
+    /// plugin runs the agent.
+    pub(crate) fn reviewed(&self) -> bool {
+        self.profile.taxonomy_reviewed && Self::trusted(self.provenance)
+    }
+
+    /// `mode` bypasses permission prompts: core's YOLO mode id for the agent, or the one the
+    /// session executes with. A plugin can add a floor but never lift core's.
+    pub(crate) fn is_yolo_mode(&self, mode: &str) -> bool {
+        [&self.profile.execution, &self.execution]
+            .iter()
+            .any(|execution| execution.yolo_mode_id.as_deref() == Some(mode))
+    }
+}
+
+/// The execution prompts run with, given the one `agent` was pinned with: a worker launched
+/// through the custom agent's own `agent_acp_cmd` takes the reset alias `session` configures now, since the daemon drives
+/// that reset itself and no adapter can disagree with it. Every other field, and every other
+/// agent, keeps its pin.
+pub fn live_execution(
+    mut pinned: Execution,
+    session: &crate::session::config::SessionConfig,
+    agent: &str,
+) -> Execution {
+    if pinned.own_command && session.runs_own_acp_cmd(agent) {
+        let live = &resolve_with_config(agent, session).execution;
+        pinned.clear_aliases.clone_from(&live.clear_aliases);
+        pinned.clear_requires_driven_reset = live.clear_requires_driven_reset;
+    }
+    pinned
+}
+
+/// Resolve the picked ACP agent name `agent` for admission and prompt execution: core's profile
+/// for that name, and the provenance of the row that launches it, where the user's
+/// `agent_acp_cmd` or a name no row serves is unverified. The execution takes the fields the
+/// launching plugin's own profile declares only when that plugin is core or featured.
+pub(crate) fn resolve_session(
+    registry: &crate::acp::AgentRegistry,
+    session: &crate::session::config::SessionConfig,
+    agent: &str,
+) -> SessionProfile {
+    let profile = resolve_with_config(agent, session);
+    let row = registry.launched_row(agent, session);
+    let mut execution = profile.execution.clone();
+    if let Some(declared) = row
+        .filter(|row| SessionProfile::trusted(row.provenance))
+        .and_then(|row| row.declared_profile.as_ref())
+    {
+        match execution.merged(declared) {
+            Some(merged) => execution = merged,
+            // Debug, not warn: this runs for every slash prompt.
+            None => tracing::debug!(target: "plugin.agents", %agent,
+                "declared aliases overlap the clear and compact commands; keeping core's execution"),
+        }
+    }
+    execution.own_command = session.runs_own_acp_cmd(agent);
+    SessionProfile {
+        profile,
+        execution,
+        provenance: row.map_or(Provenance::Unverified, |row| row.provenance),
+    }
 }
 
 /// Where a resolved profile came from.
@@ -688,16 +807,21 @@ pub fn resolve_for<'a>(
     }
 }
 
-/// The profile clients are shown for `key`, as [`resolve_for`] with the session's custom
-/// agents. Every endpoint that serves `agent_profile` builds it here.
-pub(crate) fn wire_for<'a>(
+/// The wire form of [`client_profile`]. Every endpoint that serves `agent_profile` builds it here.
+pub fn wire_for(
     registry: Arc<crate::plugin::PluginRegistry>,
+    agents: &crate::acp::AgentRegistry,
     key: &str,
-    custom_names: impl IntoIterator<Item = &'a str>,
+    session: &crate::session::config::SessionConfig,
     probes: &crate::json_probe::Memo,
 ) -> AgentProfileWire {
-    let profile = resolve_for(registry, key, custom_names).profile;
+    let profile = client_profile(registry, agents, key, session);
     to_wire(&profile, profile.probe_fullscreen(probes))
+}
+
+/// True when `text` is a clear or compact command of the client profile `wire`.
+pub fn wire_is_solo(wire: &AgentProfileWire, text: &str) -> bool {
+    matches_alias(&wire.clear_aliases, text) || matches_alias(&wire.compact_aliases, text)
 }
 
 #[cfg(test)]
@@ -706,6 +830,11 @@ mod tests {
 
     fn empty_registry() -> Arc<crate::plugin::PluginRegistry> {
         Arc::new(crate::plugin::PluginRegistry::from_test_plugins(Vec::new()))
+    }
+
+    fn client(key: &str, session: &crate::session::config::SessionConfig) -> Arc<AgentProfile> {
+        let agents = crate::acp::AgentRegistry::with_snapshot(&empty_registry());
+        client_profile(empty_registry(), &agents, key, session)
     }
 
     #[test]
@@ -729,7 +858,7 @@ mod tests {
         ];
         for (profile, text, want) in cases {
             assert_eq!(
-                profile.is_clear_command(text),
+                profile.execution.is_clear_command(text),
                 want,
                 "{} {text:?}",
                 profile.key
@@ -766,23 +895,19 @@ mod tests {
             ("cursor", "/clear", false),
         ];
         for (agent, text, resets) in cases {
-            let profile = client_profile(empty_registry(), agent, &session);
-            assert_eq!(
-                profile.is_clear_command(text) && profile.clear_requires_driven_reset,
-                resets,
-                "{agent} {text:?}"
-            );
+            let execution = &client(agent, &session).execution;
+            assert_eq!(execution.drives_reset(text), resets, "{agent} {text:?}");
         }
     }
 
     #[test]
-    fn only_a_clear_or_new_command_can_match_a_declared_alias() {
+    fn only_a_slash_command_can_match_an_alias() {
         // (text, could match)
         let cases = [
             ("/clear", true),
             ("  /new  ", true),
             ("/clear --hard", true),
-            ("/compact", false),
+            ("/compact", true),
             ("clear the cache", false),
             ("please /clear", false),
             ("", false),
@@ -867,7 +992,7 @@ mod tests {
             "unknown",
             "my-agent",
         ] {
-            let profile = client_profile(empty_registry(), key, &session);
+            let profile = client(key, &session);
             let value = serde_json::to_value(to_wire(&profile, false)).unwrap();
             let mut keys: Vec<&str> = value
                 .as_object()
@@ -901,8 +1026,8 @@ mod tests {
         );
         let plain = serde_json::to_value(to_wire(&DEFAULT, false)).unwrap();
         assert!(plain["free_text_options"].is_null());
-        let custom = client_profile(empty_registry(), "my-agent", &session);
-        assert_eq!(custom.clear_aliases, ["/new"]);
+        let custom = client("my-agent", &session);
+        assert_eq!(custom.execution.clear_aliases, ["/new"]);
     }
 
     /// Pins the values `web/src/lib/__tests__/agentProfileFixtures.ts` hardcodes.

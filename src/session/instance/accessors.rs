@@ -4,9 +4,9 @@
 use super::*;
 
 /// How to bind a Structured view conversation so a switch to Terminal view can carry it.
-pub(crate) const UNBOUND_STORE_HINT: &str = "ACP does not prove a native conversation store; bind its current ID with aoe session set-session-id SESSION ID --store /absolute/claude-store before switching to terminal";
+pub const UNBOUND_STORE_HINT: &str = "ACP does not prove a native conversation store; bind its current ID with aoe session set-session-id SESSION ID --store /absolute/claude-store before switching to terminal";
 
-pub(crate) fn generate_id() -> String {
+pub fn generate_id() -> String {
     Uuid::new_v4().to_string().replace("-", "")[..16].to_string()
 }
 
@@ -38,6 +38,7 @@ impl Instance {
             last_idle_at: None,
             archived_at: None,
             ignored_at: None,
+            hidden_at: None,
             snoozed_until: None,
             unread: false,
             idle_dormant_since: None,
@@ -49,6 +50,7 @@ impl Instance {
             pre_trash_project_path: None,
             lifecycle_reservation: None,
             terminal_handoff: None,
+            pending_attach_move: None,
             plugin_meta: std::collections::BTreeMap::new(),
             created_by_plugin: None,
             plugin_create_idempotency: None,
@@ -239,7 +241,7 @@ impl Instance {
 
     /// Whether structured view can carry this terminal transcript to `acp_agent`.
     /// Resolves config only for a non-claude tool paired with a claude agent.
-    pub(crate) fn acp_transcript_cli_resumable(&self, acp_agent: &str) -> bool {
+    pub fn acp_transcript_cli_resumable(&self, acp_agent: &str) -> bool {
         crate::agents::acp_transcript_cli_resumable(
             &self.execution_identity_name(acp_agent),
             acp_agent,
@@ -247,7 +249,7 @@ impl Instance {
     }
 
     /// As [`Self::acp_transcript_cli_resumable`], with the caller's resolved `config`.
-    pub(crate) fn acp_transcript_cli_resumable_with(
+    pub fn acp_transcript_cli_resumable_with(
         &self,
         acp_agent: &str,
         config: &crate::session::config::SessionConfig,
@@ -273,7 +275,7 @@ impl Instance {
 
     /// The ACP agent a structured switch launches; resolves config at the repo
     /// only for a custom tool.
-    pub(crate) fn effective_acp_agent(&self) -> String {
+    pub fn effective_acp_agent(&self) -> String {
         self.effective_acp_agent_with(|| {
             crate::session::config::repo_config::resolve_config_with_repo_or_warn(
                 &self.effective_profile(),
@@ -285,7 +287,7 @@ impl Instance {
 
     /// Mirrors `pick_agent_for_tool` minus the live registry and default-agent
     /// fallback. `session` runs only for a custom tool.
-    pub(crate) fn effective_acp_agent_with<
+    pub fn effective_acp_agent_with<
         C: std::borrow::Borrow<crate::session::config::SessionConfig>,
     >(
         &self,
@@ -315,7 +317,7 @@ impl Instance {
 
     /// Name of the native agent this session executes as, so a custom tool with
     /// `agent_execution_as = "claude"` counts as claude. Falls back to the tool.
-    pub(crate) fn execution_identity_name(&self, acp_agent: &str) -> String {
+    pub fn execution_identity_name(&self, acp_agent: &str) -> String {
         if self.tool == "claude" || !matches!(acp_agent, "claude" | "claude-code") {
             return self.tool.clone();
         }
@@ -323,7 +325,7 @@ impl Instance {
             .map_or_else(|| self.tool.clone(), |agent| agent.name.to_string())
     }
 
-    pub(crate) fn declared_agent(&self) -> Option<crate::plugin::agent_integration::DeclaredAgent> {
+    pub fn declared_agent(&self) -> Option<crate::plugin::agent_integration::DeclaredAgent> {
         if !self.may_be_declared() {
             return None;
         }
@@ -336,7 +338,7 @@ impl Instance {
     }
 
     /// As [`Self::declared_agent`], with the caller's resolved `config`.
-    pub(crate) fn declared_agent_in(
+    pub fn declared_agent_in(
         &self,
         config: &crate::session::config::SessionConfig,
     ) -> Option<crate::plugin::agent_integration::DeclaredAgent> {
@@ -380,7 +382,7 @@ impl Instance {
     /// effective identity rules out a custom wrapper, command override, stored
     /// command or ambiguous claim first, so those keep the built-in table's
     /// pace for their tool instead of inheriting another program's delay.
-    pub(crate) fn send_keys_enter_delay(&self) -> u64 {
+    pub fn send_keys_enter_delay(&self) -> u64 {
         let declared = self.declared_agent().and_then(|agent| {
             agent
                 .contribution()
@@ -397,7 +399,7 @@ impl Instance {
     /// A custom wrapper, command override, stored command, retained native
     /// execution or ambiguous claim keeps the built-in table's markers for its
     /// tool. An unknown agent's list is empty, which refuses automatic input.
-    pub(crate) fn ready_markers(&self) -> Vec<String> {
+    pub fn ready_markers(&self) -> Vec<String> {
         let declared = self.declared_agent().and_then(|agent| {
             agent.with_definition(|definition| {
                 definition
@@ -423,7 +425,7 @@ impl Instance {
     /// stored command or ambiguous claim declares nothing and the host's own
     /// blocker rules decide. A built-in agent declares none here either; its
     /// dialogs stay in the host's own blocker rules.
-    pub(crate) fn blocked_markers(&self) -> Vec<String> {
+    pub fn blocked_markers(&self) -> Vec<String> {
         self.declared_agent()
             .and_then(|agent| {
                 agent.contribution().launch.as_ref().map(|launch| {
@@ -441,12 +443,12 @@ impl Instance {
     /// built-in binary, or the command its declaration names. A wrapper or an
     /// override is something else, so automatic input cannot expect the agent's
     /// input box behind it.
-    pub(crate) fn launches_agent_itself(&self) -> bool {
+    pub fn launches_agent_itself(&self) -> bool {
         self.launches_agent_itself_with(|| self.declared_agent())
     }
 
     /// As [`Self::launches_agent_itself`], with the caller's declaration lookup.
-    pub(crate) fn launches_agent_itself_with(
+    pub fn launches_agent_itself_with(
         &self,
         declared: impl FnOnce() -> Option<crate::plugin::agent_integration::DeclaredAgent>,
     ) -> bool {
@@ -950,11 +952,7 @@ impl Instance {
         }
     }
 
-    pub(crate) fn is_managed_capture_peer(
-        &self,
-        current_id: &str,
-        is_current_profile: bool,
-    ) -> bool {
+    pub fn is_managed_capture_peer(&self, current_id: &str, is_current_profile: bool) -> bool {
         !(is_current_profile && self.id == current_id)
             && self.is_sandboxed()
             && self.archived_at.is_none()
@@ -962,7 +960,7 @@ impl Instance {
             && !matches!(self.status, Status::Stopped | Status::Deleting)
     }
 
-    pub(crate) fn managed_capture_store_conflicts(
+    pub fn managed_capture_store_conflicts(
         &self,
         backend: crate::agents::SessionCaptureBackend,
         current_store: &Path,
@@ -1009,7 +1007,7 @@ impl Instance {
     /// host while the profile's `pre_trust_agent_folders` is on. Read when the
     /// dialog shows, so pre-trust turned on after a host launch counts as a refused
     /// write that the Daemon log has no reason for.
-    pub(crate) fn pre_trust_in_effect(&self) -> bool {
+    pub fn pre_trust_in_effect(&self) -> bool {
         self.is_sandboxed()
             || crate::session::config::profile_config::resolve_config_or_warn(
                 &self.effective_profile(),
@@ -1064,7 +1062,7 @@ impl Instance {
     }
 
     /// Require an asserted or worker-proven native store before planning a terminal handoff.
-    pub(crate) fn terminal_keep_context_state(
+    pub fn terminal_keep_context_state(
         &self,
         worker: Option<&ExecutionBinding>,
     ) -> Result<ConversationState> {
@@ -1107,7 +1105,7 @@ impl Instance {
         })
     }
 
-    pub(crate) fn selected_claude_conversation(&self) -> Option<(&str, &ExecutionBinding)> {
+    pub fn selected_claude_conversation(&self) -> Option<(&str, &ExecutionBinding)> {
         if self.is_sandboxed() || matches!(self.resume_intent, ResumeIntent::Fork { .. }) {
             return None;
         }
@@ -1121,9 +1119,7 @@ impl Instance {
     }
 
     /// Legacy route markers follow current launch configuration so alias changes stay visible.
-    pub(crate) fn selected_claude_store_pin(
-        &self,
-    ) -> Option<crate::session::capture::ClaudeStorePin> {
+    pub fn selected_claude_store_pin(&self) -> Option<crate::session::capture::ClaudeStorePin> {
         let (_, execution) = self.selected_claude_conversation()?;
         let mut pin = crate::session::capture::ClaudeStorePin::of(execution)?;
         if pin.exported_default_store.is_none() {
@@ -1146,7 +1142,7 @@ impl Instance {
 
     /// Whether Claude's transcript for `sid` is where this session's agent reads it; `None`
     /// when that can't be told.
-    pub(crate) fn claude_transcript_on_disk(&self, sid: &str) -> Option<bool> {
+    pub fn claude_transcript_on_disk(&self, sid: &str) -> Option<bool> {
         if self.is_sandboxed() {
             return crate::session::capture::claude_transcript_lookup_in(
                 &self.sandbox_capture_store_dir()?,
@@ -1170,10 +1166,7 @@ impl Instance {
     /// intent adopted, and a sandboxed session routes to an isolated store the
     /// host's Claude namespace says nothing about, so it attests nothing.
     /// Idempotent: the second call finds the marker written and returns false.
-    pub(crate) fn attest_launch_default_store(
-        &mut self,
-        observed: Option<&ExecutionBinding>,
-    ) -> bool {
+    pub fn attest_launch_default_store(&mut self, observed: Option<&ExecutionBinding>) -> bool {
         if self.is_sandboxed() {
             return false;
         }
@@ -1195,7 +1188,7 @@ impl Instance {
 
     /// Persist the store a worker observed for the ACP id it was just assigned,
     /// so a dormant session can still prove it at the next terminal switch.
-    pub(crate) fn record_observed_acp_store(
+    pub fn record_observed_acp_store(
         &mut self,
         sid: &str,
         observed: Option<&ExecutionBinding>,
@@ -1268,7 +1261,7 @@ impl Instance {
 
 /// Resolve a built-in from the instance's stored alias or its profile registry.
 /// The stored value wins; legacy rows with no value consult the live registry.
-pub(crate) fn resolved_agent_for(
+pub fn resolved_agent_for(
     profile: &str,
     tool: &str,
     detect_as: &str,

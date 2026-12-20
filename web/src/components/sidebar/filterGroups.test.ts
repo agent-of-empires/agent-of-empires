@@ -8,6 +8,8 @@ type SessionStub = {
   status?: string;
   tool?: string;
   archived_at?: string;
+  hidden?: boolean;
+  hidden_group?: string;
 };
 
 const workspace = (id: string, sessions: SessionStub[]): Workspace => ({ id, sessions }) as unknown as Workspace;
@@ -60,6 +62,32 @@ describe("renderedOrder", () => {
     // w1 has two archived slices but one footer row; a range must not reach the hidden slice.
     expect(renderedOrder([], false, true, groups)).toEqual(["Waiting::w1", "Stopped::w2"]);
     expect(renderedOrder([], false, false, groups)).toEqual([]);
+  });
+
+  it("keys the Hidden section after the list: hidden Groups' rows unless folded, then rows hidden alone", () => {
+    const view = (id: string, sessions: SessionStub[]) => ({ key: `${id}-row`, workspace: workspace(id, sessions) });
+    const groups = [
+      group("g", [
+        view("alone", [{ id: "a", hidden: true }]),
+        live("shown"),
+        // A live sibling keeps the row in the list.
+        view("mixed", [{ id: "m1", hidden: true }, { id: "m2" }]),
+        view("byGroup", [{ id: "b", hidden: true, hidden_group: "old" }]),
+      ]),
+    ];
+    expect(renderedOrder(groups, false, false)).toEqual(["shown-row", "mixed-row"]);
+    expect(renderedOrder(groups, false, false, groups, { expanded: true })).toEqual([
+      "shown-row",
+      "mixed-row",
+      "byGroup-row",
+      "alone-row",
+    ]);
+    const folded = new Set(["old"]);
+    expect(renderedOrder(groups, false, false, groups, { expanded: true, folded })).toEqual([
+      "shown-row",
+      "mixed-row",
+      "alone-row",
+    ]);
   });
 });
 

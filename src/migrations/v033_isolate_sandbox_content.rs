@@ -18,13 +18,13 @@ pub(crate) const RECOVERY: &str = ".aoe-sandbox-recovery";
 pub(crate) const CONTENT_POLICY: u8 = 1;
 pub(super) const VERSION: u32 = 33;
 
-#[cfg(test)]
-pub(crate) struct TestReconcileGuard {
+#[cfg(any(test, debug_assertions))]
+pub struct TestReconcileGuard {
     content: Option<TestReconcileProbes>,
     layout: Option<layout::TestReconcileProbes>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 impl Drop for TestReconcileGuard {
     fn drop(&mut self) {
         TEST_RECONCILE_PROBES.set(self.content);
@@ -32,8 +32,8 @@ impl Drop for TestReconcileGuard {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn install_test_reconcile_probes(
+#[cfg(any(test, debug_assertions))]
+pub fn install_test_reconcile_probes(
     running: fn(&str) -> Result<bool>,
     reap: fn(&str) -> Result<bool>,
     exposure: fn(&str) -> Result<Vec<PathBuf>>,
@@ -50,8 +50,8 @@ pub(crate) fn install_test_reconcile_probes(
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct ContentRoot {
-    pub(crate) path: PathBuf,
+pub struct ContentRoot {
+    pub path: PathBuf,
     pub(crate) host: PathBuf,
     pub(crate) roles: Vec<String>,
 }
@@ -75,7 +75,7 @@ pub(crate) struct SandboxContentReset {
     pub(crate) tool: String,
     pub(crate) agent: String,
     pub(crate) roots: Vec<PathBuf>,
-    pub(crate) recovery: Vec<PathBuf>,
+    pub recovery: Vec<PathBuf>,
     terminal: ResetLane,
     structured: ResetLane,
     /// Pre-retirement candidates; a later isolated context is never cleared
@@ -759,12 +759,7 @@ fn root_ready(app: &Path, instance: &str, root: &ContentRoot) -> Result<bool> {
     )
 }
 
-pub(crate) fn roots_ready(
-    app: &Path,
-    instance: &str,
-    tool: &str,
-    roots: &[ContentRoot],
-) -> Result<bool> {
+pub fn roots_ready(app: &Path, instance: &str, tool: &str, roots: &[ContentRoot]) -> Result<bool> {
     if pending_receipt(app, instance, tool)? {
         return Ok(false);
     }
@@ -886,20 +881,14 @@ pub(crate) fn retain_legacy_original(source: &Path, host: &Path) -> Result<Retai
 /// behaves the same on a host that has no runtime installed, which is also why
 /// an unset hook means "nothing is mounted".
 fn live_exposure(id: &str) -> Result<Vec<PathBuf>> {
-    #[cfg(test)]
-    {
-        let _ = id;
-        Ok(EXPOSED_SOURCES
+    if crate::test_mode::on() {
+        return Ok(EXPOSED_SOURCES
             .with(|hook| hook.borrow().clone())
-            .unwrap_or_default())
+            .unwrap_or_default());
     }
-    #[cfg(not(test))]
-    {
-        live_bind_sources(id)
-    }
+    live_bind_sources(id)
 }
 
-#[cfg(test)]
 thread_local! {
     pub(crate) static EXPOSED_SOURCES: std::cell::RefCell<Option<Vec<PathBuf>>> =
         const { std::cell::RefCell::new(None) };
@@ -2439,7 +2428,7 @@ pub fn run() -> Result<()> {
     reconcile_pending(progress::announced())
 }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 #[derive(Clone, Copy)]
 struct TestReconcileProbes {
     running: fn(&str) -> Result<bool>,
@@ -2456,7 +2445,7 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 thread_local! {
     static TEST_RECONCILE_PROBES: std::cell::Cell<Option<TestReconcileProbes>> = const { std::cell::Cell::new(None) };
 }
@@ -2471,7 +2460,7 @@ fn reconcile_pending_with_home(move_stores: bool, home: Option<PathBuf>) -> Resu
         return Ok(());
     };
     let app = crate::session::get_app_dir()?;
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     if let Some(probes) = TEST_RECONCILE_PROBES.get() {
         return reconcile_in(
             &app,

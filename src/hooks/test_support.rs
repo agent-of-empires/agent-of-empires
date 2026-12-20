@@ -1,14 +1,14 @@
 //! Shared hook test helpers. Hook-base tests must also run under
 //! `serial_test::serial(hook_base)`, since the base override is thread-local.
 
-#![cfg(test)]
+#![cfg(any(test, debug_assertions))]
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
 /// A thread-local hook base guarded against concurrent process-environment changes.
-pub(crate) struct BaseGuard(Option<std::sync::MutexGuard<'static, ()>>);
+pub struct BaseGuard(Option<std::sync::MutexGuard<'static, ()>>);
 
 impl BaseGuard {
     fn lock() -> Option<std::sync::MutexGuard<'static, ()>> {
@@ -25,14 +25,15 @@ impl BaseGuard {
         (Self(Self::lock()), base, tmp)
     }
 
-    /// As [`Self::fresh`], with the base created at 0o700.
-    pub(crate) fn ready() -> (Self, PathBuf, TempDir) {
+    /// As `Self::fresh`, with the base created at 0o700.
+    pub fn ready() -> (Self, PathBuf, TempDir) {
         let (g, base, tmp) = Self::fresh();
         make_correct_base(&base);
         (g, base, tmp)
     }
 
     /// An explicit base; the caller creates any parents it needs.
+    #[cfg(test)]
     pub(crate) fn with_base(base: PathBuf) -> Self {
         Self::set_thread_base(base);
         Self(Self::lock())
@@ -40,6 +41,10 @@ impl BaseGuard {
 
     /// The parent keeps the environment lock until its worker threads exit.
     pub(crate) fn set_thread_base(base: PathBuf) {
+        assert!(
+            crate::test_mode::on(),
+            "call test_mode::enable() before using a hook base"
+        );
         super::dir_guard::override_base_for_test(base);
         super::dir_guard::reset_for_test();
     }
@@ -58,6 +63,7 @@ pub(crate) fn make_correct_base(p: &Path) {
     std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700)).unwrap();
 }
 
+#[cfg(test)]
 #[cfg(target_os = "linux")]
 pub(crate) fn privdrop_test_enabled() -> bool {
     if std::env::var("AOE_PRIVDROP_TESTS").as_deref() != Ok("1") {
@@ -71,6 +77,7 @@ pub(crate) fn privdrop_test_enabled() -> bool {
     true
 }
 
+#[cfg(test)]
 #[cfg(target_os = "linux")]
 pub(crate) fn make_alien_owned(path: &Path) -> u32 {
     use nix::unistd::{chown, Gid, Uid};
@@ -94,6 +101,7 @@ pub(crate) fn make_alien_owned(path: &Path) -> u32 {
 }
 
 /// Resolved default hook events for `agent`, with `overrides` applied to its status map.
+#[cfg(test)]
 pub(crate) fn agent_events(
     agent: &str,
     overrides: &[(&str, crate::agents::HookStatus)],
@@ -115,11 +123,32 @@ pub(crate) fn agent_events(
     }
 }
 
+/// A named-groups declaration: a turn event with an identity hook, and a tool event.
+#[cfg(test)]
+pub(crate) fn named_group_events() -> Vec<crate::agents::ResolvedHookEvent> {
+    let event =
+        |name: &str, matcher: Option<&str>, identity_field| crate::agents::ResolvedHookEvent {
+            name: name.to_string(),
+            matcher: matcher.map(str::to_string),
+            status: Some(crate::agents::HookStatus::Running),
+            identity_field,
+            waiting_tools: Vec::new(),
+            publisher: Some("agy".to_string()),
+        };
+    let root = Some(crate::agents::HookIdentityField::RootConversationId);
+    vec![
+        event("PreInvocation", None, root),
+        event("PreToolUse", Some("*"), None),
+    ]
+}
+
+#[cfg(test)]
 pub(crate) fn read_json(path: &Path) -> serde_json::Value {
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
 
 /// Runs `f` and asserts `path` kept its bytes, inode and mtime.
+#[cfg(test)]
 pub(crate) fn assert_not_rewritten(path: &Path, f: impl FnOnce()) {
     use std::os::unix::fs::MetadataExt;
     let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
