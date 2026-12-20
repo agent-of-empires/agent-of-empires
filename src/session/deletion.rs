@@ -1333,8 +1333,41 @@ fn other_sessions_paths(instances: &[Instance], except_ids: &[&str]) -> Vec<Path
                         .map(|r| r.worktree_path.as_str()),
                 )
                 .map(PathBuf::from)
+                .chain(relocated_checkouts(instance))
         })
         .collect()
+}
+
+/// Where a purge, an unfinished trash or an unfinished attach may hold the checkout while the row
+/// names its old path.
+fn relocated_checkouts(instance: &Instance) -> impl Iterator<Item = PathBuf> + '_ {
+    let holding = instance.has_pending_trash().then(|| {
+        let original = instance
+            .pre_trash_project_path
+            .as_deref()
+            .unwrap_or(&instance.project_path);
+        crate::session::trash::trash_holding_path(Path::new(original), &instance.id)
+    });
+    // The workspace folder also holds the checkout being attached, which no row names yet.
+    let attaching = instance.pending_attach_move.iter().flat_map(|pending| {
+        let (_, to) = pending.paths();
+        [Some(to), to.parent()].into_iter().flatten()
+    });
+    super::orphans::purge_aside_path(instance)
+        .into_iter()
+        .chain(holding.flatten())
+        .chain(attaching.map(Path::to_path_buf))
+}
+
+/// Compares canonical paths. On Linux, `canonicalize` keeps the typed upper/lower case even where
+/// the mount ignores it, so the filesystem decides. The depth check only saves reads.
+fn same_directory(left: &Path, right: &Path) -> bool {
+    left == right
+        || left.components().count() == right.components().count()
+            && left
+                .metadata()
+                .and_then(|left| Ok((left, right.metadata()?)))
+                .is_ok_and(|(left, right)| super::storage::same_filesystem_identity(&left, &right))
 }
 
 /// The paths sessions outside a deletion use, across every profile.
@@ -1345,16 +1378,41 @@ pub enum PathsInUse {
 }
 
 impl PathsInUse {
+    pub(crate) fn by(instances: &[Instance]) -> Self {
+        Self::Known(other_sessions_paths(instances, &[]))
+    }
+
     pub fn covers(&self, root: &Path) -> bool {
         match self {
             Self::Known(paths) => {
                 let canonical_root = canonicalize_or_raw(root);
                 paths.iter().any(|path| {
-                    path.starts_with(root) || canonicalize_or_raw(path).starts_with(&canonical_root)
+                    path.starts_with(root)
+                        || canonicalize_or_raw(path)
+                            .ancestors()
+                            .any(|dir| same_directory(dir, &canonical_root))
                 })
             }
             Self::Unknown(_) => true,
         }
+    }
+
+    /// [`Self::covers`], or a session works in the folder that holds `checkout`. A session opened at
+    /// a workspace folder may not record its repos, and an attach creates the checkout before it
+    /// records it. Only the direct parent counts, or a session in a home folder would keep every
+    /// checkout below it. A repository is no workspace folder.
+    pub fn covers_checkout(&self, checkout: &Path) -> bool {
+        if self.covers(checkout) {
+            return true;
+        }
+        let (Self::Known(paths), Some(folder)) = (self, checkout.parent()) else {
+            return false;
+        };
+        let folder = canonicalize_or_raw(folder);
+        !GitWorktree::is_git_repo(&folder)
+            && paths
+                .iter()
+                .any(|path| same_directory(&canonicalize_or_raw(path), &folder))
     }
 
     pub(crate) fn contains_exact_path(&self, target: &Path) -> bool {
@@ -1385,7 +1443,7 @@ fn all_profile_storages() -> std::result::Result<(Vec<String>, Vec<Storage>), St
     Ok((profiles, storages))
 }
 
-fn scan_paths_in_use(storages: &[Storage], except_ids: &[&str]) -> PathsInUse {
+pub fn scan_paths_in_use(storages: &[Storage], except_ids: &[&str]) -> PathsInUse {
     let mut paths = Vec::new();
     for storage in storages {
         match storage.load_instances_complete() {
@@ -2701,6 +2759,36 @@ fn run_on_destroy_hooks(instance: &Instance, detach: bool, configured_hooks: &[S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An interrupted attach leaves the row on the old path, with both checkouts in the workspace.
+    #[test]
+    fn unfinished_attach_keeps_the_checkouts_in_its_workspace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("workspace");
+        let mut pending = crate::session::persisted_instance_sample()["pending_attach_move"].take();
+        pending["to"] = serde_json::json!(workspace.join("primary"));
+        let mut row = Instance::new("attaching", "/work/primary");
+        row.pending_attach_move = serde_json::from_value(pending).unwrap();
+
+        let in_use = PathsInUse::by(&[row]);
+
+        assert!(in_use.covers(&workspace.join("primary")));
+        assert!(in_use.covers_checkout(&workspace.join("added")));
+    }
+
+    /// Two spellings of one directory, as on a case-insensitive mount. A symlink stands in for it.
+    #[cfg(unix)]
+    #[test]
+    fn same_directory_goes_by_the_filesystem_not_the_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [one, other, alias] = ["one", "other", "alias"].map(|name| tmp.path().join(name));
+        std::fs::create_dir(&one).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        std::os::unix::fs::symlink(&one, &alias).unwrap();
+
+        assert!(same_directory(&one, &alias));
+        assert!(!same_directory(&one, &other));
+    }
 
     #[test]
     fn cleanup_intent_honors_repo_sandbox_retention_over_profile_default() {

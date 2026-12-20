@@ -22,7 +22,7 @@ const EXACT = [
   'src/session/config/container_config.rs',
   'src/session/instance/container.rs',
   'src/session/sandbox_store_reclaim.rs',
-  'build.rs', 'rust-toolchain.toml',
+  'build.rs', 'aoe-core/build.rs', 'build_linker.rs', 'rust-toolchain.toml',
 ];
 // A PR lockfile bump runs post-merge; the queue still checks it.
 const QUEUE_ONLY = ['Cargo.lock'];

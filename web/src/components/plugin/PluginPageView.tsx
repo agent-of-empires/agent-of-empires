@@ -98,15 +98,27 @@ function navigateToSession(id: string) {
   requestOpenSession(id, `/session/${encodeURIComponent(id)}`);
 }
 
-/** The `context` push: sent after `ready`, and again when `readOnly` or `cityhall` changes. */
-function contextPush(readOnly: boolean, cityhall: boolean, pluginId: string, pageId: string, link: string | null) {
+const SANDBOX = "allow-scripts allow-downloads";
+
+/** Lets a link the user clicks open a normal tab; the Daemon's page policy repeats both lists. `openUrl` cannot do
+ *  that in WebKit, which does not carry a click over a MessagePort. */
+const LINK_TOKENS = "allow-popups allow-popups-to-escape-sandbox";
+
+interface PageContext {
+  readOnly: boolean;
+  cityhall: boolean;
+  pageUpdated: boolean;
+  pluginId: string;
+  pageId: string;
+  link: string | null;
+  webLinks: boolean;
+}
+
+/** The `context` push: sent after `ready`, and again when `readOnly`, `cityhall` or `pageUpdated` changes. */
+function contextPush(context: PageContext) {
   return bridgePush("context", {
-    readOnly,
-    cityhall,
-    pluginId,
-    pageId,
+    ...context,
     bridgeVersion: BRIDGE_VERSION,
-    link,
     inputBridge: true,
     headerTabs: true,
     inlineMedia: true,
@@ -118,19 +130,12 @@ function contextPush(readOnly: boolean, cityhall: boolean, pluginId: string, pag
 function pushChangedModes(
   port: { current: MessagePort | null },
   pushed: { current: string | null },
-  context: {
-    readOnly: boolean;
-    cityhall: boolean;
-    pluginId: string;
-    pageId: string;
-    link: string | null;
-  },
+  context: PageContext,
 ) {
-  const modes = `${context.readOnly}:${context.cityhall}`;
+  const modes = `${context.readOnly}:${context.cityhall}:${context.pageUpdated}`;
   if (!port.current || pushed.current === modes) return;
   pushed.current = modes;
-  const { readOnly, cityhall, pluginId, pageId, link } = context;
-  port.current.postMessage(contextPush(readOnly, cityhall, pluginId, pageId, link));
+  port.current.postMessage(contextPush(context));
 }
 
 function closePort(port: { current: MessagePort | null }) {
@@ -209,6 +214,7 @@ export function PluginPageView({
 }: Props) {
   const pages = usePluginPages();
   const page = pages?.find((p) => p.plugin_id === pluginId && p.id === pageId);
+  const opensLinks = page?.capabilities.includes("browser_open") ?? false;
   const link = page?.deep_link && isDeepLinkValue(rawLink) ? rawLink : null;
   const linkRef = useRef(link);
   const [attempt, setAttempt] = useState(0);
@@ -217,14 +223,18 @@ export function PluginPageView({
   const [minted, setMinted] = useState<{
     url: string;
     attempt: number;
-    ok: boolean;
+    src: string | null;
     nonce: string;
+    /** The page's revision when the ticket was asked for; its frame shows this one or a newer one. */
+    revision?: string | null;
+    /** Whether its links open by themselves: a sandbox applies only to the next document. */
+    webLinks: boolean;
+    refused?: boolean;
   } | null>(null);
   const [lost, setLost] = useState(false);
-  // Each keyed by attempt, so a retry starts hidden and unexpired.
-  const [loadedAttempt, setLoadedAttempt] = useState<number | null>(null);
+  // Each keyed by its frame or attempt, so the next one starts hidden and unexpired.
+  const [loadedNonce, setLoadedNonce] = useState<string | null>(null);
   const [stalledAttempt, setStalledAttempt] = useState<number | null>(null);
-  const loaded = loadedAttempt === attempt;
   const stalled = stalledAttempt === attempt;
   const frameRef = useRef<HTMLIFrameElement | null>(null);
   // A frame's second load is a new document behind the same window, so it no longer holds the handshake.
@@ -241,9 +251,17 @@ export function PluginPageView({
   const [besidePref, toggleBeside] = usePersistedFlag(`aoe-plugin-page-split-beside:${pluginId}/${pageId}`, false);
   const side: SplitSide = roomForBeside && besidePref ? "beside" : "below";
   const ticket = page && minted?.url === page.url && minted.attempt === attempt ? minted : null;
+  const webLinks = ticket?.webLinks ?? false;
+  // A withdrawn permission ends with its document; a new one waits for the page's own reload.
+  if (webLinks && !opensLinks) setAttempt(attempt + 1);
+  const loaded = !!ticket && loadedNonce === ticket.nonce;
+  const revision = page?.revision;
+  // Without a revision the file could not be read, or the Daemon is an older one.
+  const newFile = !!ticket?.revision && !!revision && ticket.revision !== revision;
+  const pageUpdated = newFile || (!!ticket && opensLinks && !webLinks);
   // The split lives inside the framed page; an error in its place takes the session pane with it.
-  const framed = !lost && !stalled && !(pages !== null && !page) && ticket?.ok !== false;
-  const framing = framed && !!ticket?.ok;
+  const framed = !lost && !stalled && !(pages !== null && !page) && ticket?.src !== null && !ticket?.refused;
+  const framing = framed && !!ticket?.src;
   // Whether the page's openSession opens the split instead of leaving the page. The page is full size until it does.
   const splitView = wide && !!page?.split_view && framed;
   const shown = splitView ? selectedSessionId : null;
@@ -287,8 +305,17 @@ export function PluginPageView({
   }, [splitOpen]);
   // A page opened while the modes were unsettled, such as before /api/about answered, learns the new ones.
   useEffect(
-    () => pushChangedModes(port, pushedModes, { readOnly, cityhall, pluginId, pageId, link: linkRef.current }),
-    [readOnly, cityhall, pluginId, pageId],
+    () =>
+      pushChangedModes(port, pushedModes, {
+        readOnly,
+        cityhall,
+        pageUpdated,
+        pluginId,
+        pageId,
+        link: linkRef.current,
+        webLinks,
+      }),
+    [readOnly, cityhall, pageUpdated, pluginId, pageId, webLinks],
   );
   // A second link while the page is open arrives here instead of remounting it.
   useEffect(() => {
@@ -343,19 +370,39 @@ export function PluginPageView({
     loads.current = 0;
     closePort(port);
     setTabs(null);
+    menuResolve.current?.(null);
+    setMenuRequest(null);
   }, []);
 
-  // The frame load authenticates with the ticket this sets, so mint before rendering it.
+  const installed = useRef({ revision, webLinks: opensLinks });
+  useEffect(() => {
+    installed.current = { revision, webLinks: opensLinks };
+  }, [revision, opensLinks]);
+  const reloadRef = useRef<(channel: MessagePort) => Promise<void>>(() => Promise.resolve());
+  useEffect(() => {
+    reloadRef.current = async (channel) => {
+      const src = pageUrl && (await mintPluginPageTicket(pageUrl));
+      if (!src) throw new BridgeRefusal("failed", "The page could not be opened again.");
+      if (port.current !== channel) return;
+      nonce.current = newNonce();
+      setMinted({ url: pageUrl, attempt, src, nonce: nonce.current, revision, webLinks: opensLinks });
+    };
+  }, [pageUrl, attempt, revision, opensLinks]);
+  // The frame load authenticates with this ticket, so mint before rendering it.
   useEffect(() => {
     if (!pageUrl) return;
     let cancelled = false;
-    void mintPluginPageTicket(pageUrl).then((ok) => {
+    const asked = installed.current;
+    void mintPluginPageTicket(pageUrl).then((src) => {
       if (cancelled) return;
       nonce.current = newNonce();
-      setMinted({ url: pageUrl, attempt, ok, nonce: nonce.current });
+      setMinted({ url: pageUrl, attempt, src, nonce: nonce.current, ...asked });
     });
     return () => {
       cancelled = true;
+      // The ticket may work only once, so a plugin that comes back starts over.
+      setMinted(null);
+      setStalledAttempt(null);
     };
   }, [pageUrl, attempt]);
 
@@ -397,6 +444,8 @@ export function PluginPageView({
         setTabs: (list) => {
           if (port.current === channel) host.setTabs(list);
         },
+        pageUpdated,
+        reload: () => reloadRef.current(channel),
       };
       runCall(resolved.call, page.plugin_id, live).then(
         (result) => reply((id) => bridgeReply(id, result)),
@@ -415,6 +464,11 @@ export function PluginPageView({
       const frame = frameRef.current?.contentWindow;
       if (!frame || event.source !== frame || loads.current > 1 || port.current) return;
       const req = parseRequest(event.data);
+      // Sent by the Daemon's 401 page, whose status the dashboard cannot read.
+      if (req?.method === "signInFailed") {
+        setMinted((m) => m && { ...m, refused: true });
+        return;
+      }
       const channel = event.ports[0];
       if (
         req?.method !== "ready" ||
@@ -428,13 +482,21 @@ export function PluginPageView({
       channel.onmessage = serve(channel);
       channel.postMessage(bridgeReply(req.id, null));
       pushedModes.current = null;
-      pushChangedModes(port, pushedModes, { readOnly, cityhall, pluginId, pageId, link: linkRef.current });
+      pushChangedModes(port, pushedModes, {
+        readOnly,
+        cityhall,
+        pageUpdated,
+        pluginId,
+        pageId,
+        link: linkRef.current,
+        webLinks,
+      });
       if (theme) channel.postMessage(bridgePush("theme", themePayload(theme)));
       channel.postMessage(bridgePush("selection", selectionRef.current));
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, [page, pluginId, pageId, readOnly, cityhall, theme, host]);
+  }, [page, pluginId, pageId, readOnly, cityhall, pageUpdated, theme, host, webLinks]);
 
   useEffect(
     () =>
@@ -447,7 +509,7 @@ export function PluginPageView({
 
   const onFrameLoad = () => {
     loads.current += 1;
-    if (loads.current === 1) setLoadedAttempt(attempt);
+    if (loads.current === 1) setLoadedNonce(nonce.current);
     if (loads.current > 1) {
       closePort(port);
       setTabs(null);
@@ -465,11 +527,14 @@ export function PluginPageView({
   let body = null;
   if (pages !== null && !page) {
     body = <Empty title="Page not found" detail={`No active plugin ${pluginId} declares a page ${pageId}.`} />;
-  } else if (page && ticket?.ok === false) {
+  } else if (page && ticket?.src === null) {
     body = <Empty title="This page could not be opened" detail="Reload the dashboard to try again." />;
-  } else if (stalled) {
+  } else if (stalled || ticket?.refused) {
     body = (
-      <Empty title="This page did not load" detail="It took too long to answer.">
+      <Empty
+        title={stalled ? "This page did not load" : "This page could not sign in"}
+        detail={stalled ? "It took too long to answer." : "The server refused its sign-in."}
+      >
         <button onClick={reopen} className={`mt-3 ${BUTTON_SECONDARY}`}>
           Retry
         </button>
@@ -483,18 +548,18 @@ export function PluginPageView({
         </button>
       </Empty>
     );
-  } else if (page && ticket?.ok) {
+  } else if (page && ticket?.src) {
     body = (
       <SplitLayout
         side={side}
         maximized={maximized}
         page={(dragging) => (
           <iframe
-            key={attempt}
+            key={ticket.nonce}
             ref={attachFrame}
             title={page.title}
-            src={`${page.url}#${ticket.nonce}`}
-            sandbox="allow-scripts allow-downloads"
+            src={`${ticket.src}#${ticket.nonce}`}
+            sandbox={webLinks ? `${SANDBOX} ${LINK_TOKENS}` : SANDBOX}
             // For a video's full-screen button. Not `allow="fullscreen"`: WebKit ignores it on this sandboxed frame.
             allowFullScreen
             // The dashboard URL carries `?link=` and `?session=`, which the page must not read from `document.referrer`.

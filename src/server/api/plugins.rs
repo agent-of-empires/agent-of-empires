@@ -5,6 +5,7 @@
 //! requires read-write mode AND an elevated session when login is enabled,
 //! mirroring the requires-elevation settings fields.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -201,6 +202,23 @@ const PLUGIN_PAGE_CSP: &str = "sandbox allow-scripts allow-downloads; default-sr
     media-src data: blob:; connect-src 'none'; form-action 'none'; base-uri 'none'; \
     frame-ancestors 'self'";
 
+/// Lets a link the user clicks open a normal tab. The dashboard gives its iframe the same tokens.
+const PLUGIN_PAGE_LINK_TOKENS: &str = "allow-popups allow-popups-to-escape-sandbox";
+
+fn plugin_page_csp(opens_links: bool) -> Cow<'static, str> {
+    if !opens_links {
+        return Cow::Borrowed(PLUGIN_PAGE_CSP);
+    }
+    Cow::Owned(PLUGIN_PAGE_CSP.replacen(';', &format!(" {PLUGIN_PAGE_LINK_TOKENS};"), 1))
+}
+
+fn declares_browser_open(manifest: &aoe_plugin_api::PluginManifest) -> bool {
+    manifest
+        .capabilities
+        .iter()
+        .any(|capability| capability.as_str() == "browser_open")
+}
+
 const BRIDGE_SCRIPT_PATH: &str = "/plugin-page-bridge.js";
 
 /// Chrome blocks an opaque frame from fetching the dashboard host, so a page that
@@ -386,6 +404,17 @@ fn plugin_page_response_with(bytes: Vec<u8>, csp: &str) -> Response {
     response
 }
 
+/// The 401 of a page frame. Unlike the JSON one it may be framed, so the viewer sees more than
+/// a blank frame, and it tells the dashboard.
+pub(crate) fn page_sign_in_failed() -> Response {
+    let html =
+        "<!doctype html><p>This page could not sign in. Open it again from the dashboard.</p>\
+        <script>parent.postMessage({aoeBridge:1,id:0,method:'signInFailed'},'*')</script>";
+    let mut response = plugin_page_response_with(html.into(), PLUGIN_PAGE_CSP);
+    *response.status_mut() = StatusCode::UNAUTHORIZED;
+    response
+}
+
 /// `GET /api/plugins/{id}/pages/{page_id}`: the declared `entry` HTML of an
 /// active plugin's page. Anything undeclared, missing or escaping 404s.
 pub async fn serve_plugin_page(
@@ -405,12 +434,16 @@ pub async fn serve_plugin_page(
             "Plugin pages load only inside the dashboard frame",
         );
     }
-    // Page script can read its own URL, so a `?token=` must never reach it.
-    if uri.query().is_some() {
+    // Page script can read its own URL, so a `?token=` must never reach it. A page ticket may:
+    // it is spent by now.
+    if uri
+        .query()
+        .is_some_and(|q| !q.starts_with("ticket=") || q.contains('&'))
+    {
         return api_error(
             StatusCode::BAD_REQUEST,
             "query_not_allowed",
-            "Plugin page URLs take no query string",
+            "Plugin page URLs take no query string but the page ticket",
         );
     }
     let registry = plugin::registry();
@@ -423,6 +456,7 @@ pub async fn serve_plugin_page(
     ) else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    let csp = plugin_page_csp(declares_browser_open(&plugin.manifest));
     let resolved = tokio::task::spawn_blocking(move || {
         resolve_plugin_file(&dir, &rel, aoe_plugin_api::page_entry_path_ok)
     })
@@ -433,7 +467,7 @@ pub async fn serve_plugin_page(
     match tokio::fs::read(&path).await {
         Ok(mut bytes) => {
             inline_page_bridge(&mut bytes);
-            plugin_page_response_with(bytes, PLUGIN_PAGE_CSP)
+            plugin_page_response_with(bytes, &csp)
         }
         Err(_) => StatusCode::NOT_FOUND.into_response(),
     }
@@ -441,8 +475,8 @@ pub async fn serve_plugin_page(
 
 /// `POST /api/plugins/{id}/pages/{page_id}/ticket`: before framing a page, the dashboard
 /// lets a device-bound session hand that frame load a short-lived, page-scoped cookie, since
-/// a frame navigation cannot carry the binding header. Without a login session the frame
-/// authenticates as any other request and no cookie is set.
+/// a frame navigation cannot carry the binding header. A token holder gets a one-time ticket
+/// for the frame's address instead, since the frame's cookie may be missing.
 pub async fn mint_plugin_page_ticket(
     State(state): State<std::sync::Arc<AppState>>,
     Path((id, page_id)): Path<(String, String)>,
@@ -462,7 +496,7 @@ pub async fn mint_plugin_page_ticket(
     if let Some(axum::Extension(AuthenticatedBrowserSession(session_id))) = session {
         let ticket = state
             .login_manager
-            .mint_page_ticket(&session_id, &id, &page_id)
+            .mint_page_ticket(Some(&session_id), &id, &page_id)
             .await;
         let cookie = crate::server::login::build_page_ticket_cookie(
             &ticket,
@@ -473,6 +507,16 @@ pub async fn mint_plugin_page_ticket(
             axum::http::header::SET_COOKIE,
             cookie.parse().expect("manifest ids are header-safe"),
         );
+    } else if !state.login_manager.is_enabled() && !state.token_manager.is_no_auth().await {
+        let ticket = state
+            .login_manager
+            .mint_page_ticket(None, &id, &page_id)
+            .await;
+        return (
+            [(axum::http::header::CACHE_CONTROL, "no-store")],
+            axum::Json(serde_json::json!({ "ticket": ticket })),
+        )
+            .into_response();
     }
     response
 }
@@ -530,6 +574,7 @@ pub async fn plugin_commands(State(state): State<std::sync::Arc<AppState>>) -> R
 /// Includes worker slots, notifications, and active plugin pages.
 pub async fn plugin_ui_state(
     State(state): State<std::sync::Arc<AppState>>,
+    principal: Option<axum::Extension<Principal>>,
     headers: axum::http::HeaderMap,
 ) -> Response {
     if let Some(resp) = super::cityhall_block(&state) {
@@ -545,9 +590,17 @@ pub async fn plugin_ui_state(
     } else {
         crate::session::Config::default()
     };
-    let pages: Vec<_> = registry.active().flat_map(|p| p.pages(&config)).collect();
-    let terminal_pages = enabled().flat_map(|p| p.terminal_pages(&config)).collect();
-    let terminal_pages = with_stopped_pages(&state, terminal_pages).await;
+    let pages: Vec<_> = registry
+        .active()
+        .flat_map(|p| p.pages(&config, &registry))
+        .collect();
+    // Only the terminal app lists these. A dashboard must not wait for tmux, and its plugin pages
+    // must not learn about each other's.
+    let mut terminal_pages = Vec::new();
+    if authorize(principal.as_deref(), Capability::NativeInteraction) {
+        terminal_pages.extend(enabled().flat_map(|p| p.terminal_pages(&config)));
+        terminal_pages = with_stopped_pages(&state, terminal_pages).await;
+    }
     let empty = || json!({ "entries": [], "notifications": [] });
     let mut body = match state.plugin_host.as_ref().map(|h| h.ui_snapshot()) {
         Some(snapshot) => serde_json::to_value(snapshot).unwrap_or_else(|e| {
@@ -651,13 +704,8 @@ fn annotate_entry_plugin_names(body: &mut serde_json::Value) {
             .map(|p| p.manifest.name.as_str())
             .filter(|name| !name.is_empty())
             .unwrap_or(id);
-        let links_openable = plugin.is_some_and(|p| {
-            p.active()
-                && p.manifest
-                    .capabilities
-                    .iter()
-                    .any(|capability| capability.as_str() == "browser_open")
-        });
+        let links_openable =
+            plugin.is_some_and(|p| p.active() && declares_browser_open(&p.manifest));
         entry["plugin_name"] = json!(name);
         entry["links_openable"] = json!(links_openable);
     }
@@ -2582,7 +2630,13 @@ mod tests {
             .route(
                 "/page",
                 axum::routing::get(|| async {
-                    plugin_page_response_with(b"<p>hi</p>".to_vec(), PLUGIN_PAGE_CSP)
+                    plugin_page_response_with(b"<p>hi</p>".to_vec(), &plugin_page_csp(false))
+                }),
+            )
+            .route(
+                "/page-with-links",
+                axum::routing::get(|| async {
+                    plugin_page_response_with(b"<p>hi</p>".to_vec(), &plugin_page_csp(true))
                 }),
             )
             .route("/other", axum::routing::get(|| async { "ok" }))
@@ -2595,6 +2649,14 @@ mod tests {
                 "sandbox allow-scripts allow-downloads; default-src 'none'; script-src 'unsafe-inline'; \
                  style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:; \
                  connect-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'",
+                "SAMEORIGIN",
+            ),
+            (
+                "/page-with-links",
+                "sandbox allow-scripts allow-downloads allow-popups allow-popups-to-escape-sandbox; \
+                 default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; \
+                 img-src data: blob:; media-src data: blob:; connect-src 'none'; form-action 'none'; \
+                 base-uri 'none'; frame-ancestors 'self'",
                 "SAMEORIGIN",
             ),
             ("/other", crate::server::access::CSP, "DENY"),
@@ -2928,6 +2990,57 @@ id = "voice"
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn a_frame_without_the_token_cookie_loads_its_page_once_through_a_ticket() {
+        use crate::server::test_support::{
+            build_router_for_test, build_test_app_state_with_policy,
+        };
+        use tower::ServiceExt;
+        let _app_dir = AppDirEnvGuard::new();
+        install_page_plugins(&[("acme.board", true)], &["board", "notes"]);
+        let token = Some("secret-token".to_string());
+        let app = build_router_for_test(build_test_app_state_with_policy(
+            vec![],
+            vec![],
+            vec![],
+            token,
+        ));
+        let send = async |method: &str, path: &str, auth: &str| {
+            let req = axum::http::Request::builder()
+                .method(method)
+                .uri(path)
+                .header("host", "127.0.0.1")
+                .header("authorization", auth)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let (head, body) = app.clone().oneshot(req).await.unwrap().into_parts();
+            let body = axum::body::to_bytes(body, 64 * 1024).await.unwrap();
+            (head, String::from_utf8(body.to_vec()).unwrap())
+        };
+        let board = "/api/plugins/acme.board/pages/board";
+        let with_ticket = async |path: &str| {
+            let (_, body) = send("POST", &format!("{board}/ticket"), "Bearer secret-token").await;
+            let minted: serde_json::Value = serde_json::from_str(&body).expect("a ticket");
+            format!("{path}?ticket={}", minted["ticket"].as_str().unwrap())
+        };
+        let framed = with_ticket(board).await;
+        let (head, body) = send("GET", &framed, "").await;
+        assert_eq!(head.status, StatusCode::OK, "{body}");
+        for leak in ["set-cookie", "x-aoe-token"] {
+            assert!(!head.headers.contains_key(leak), "{leak}");
+        }
+        let (head, body) = send("GET", &framed, "").await;
+        assert_eq!(head.status, StatusCode::UNAUTHORIZED, "second use");
+        assert_eq!(head.headers["x-frame-options"], "SAMEORIGIN");
+        assert!(body.contains("signInFailed"), "{body}");
+        for other in ["acme.board/pages/notes", "ui-state"] {
+            let path = &format!("/api/plugins/{other}");
+            let (head, _) = send("GET", &with_ticket(path).await, "").await;
+            assert_eq!(head.status, StatusCode::UNAUTHORIZED, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn plugin_and_config_revisions_change_without_new_entries() {
         use axum::http::HeaderMap;
         let _app_dir = AppDirEnvGuard::new();
@@ -2956,7 +3069,7 @@ id = "voice"
         let snapshot = || {
             let state = state.clone();
             async move {
-                let resp = plugin_ui_state(State(state), HeaderMap::new()).await;
+                let resp = plugin_ui_state(State(state), None, HeaderMap::new()).await;
                 let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
                     .await
                     .unwrap();
@@ -3243,7 +3356,7 @@ id = "voice"
                 );
             });
 
-        let first = plugin_ui_state(State(state.clone()), HeaderMap::new()).await;
+        let first = plugin_ui_state(State(state.clone()), None, HeaderMap::new()).await;
         let etag = first.headers()[header::ETAG].clone();
 
         state.plugin_host.as_ref().unwrap().notify_host(
@@ -3255,7 +3368,7 @@ id = "voice"
 
         let mut revalidate = HeaderMap::new();
         revalidate.insert(header::IF_NONE_MATCH, etag.clone());
-        let after = plugin_ui_state(State(state), revalidate).await;
+        let after = plugin_ui_state(State(state), None, revalidate).await;
         assert_eq!(
             after.status(),
             StatusCode::OK,
@@ -3312,13 +3425,15 @@ id = "voice"
         let resp = get("/api/plugins/acme.idle/pages/board").await.unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 
-        let resp = get("/api/plugins/ui-state").await.unwrap();
-        let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
-            .await
-            .unwrap();
-        let state: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let pages = async || {
+            let resp = get("/api/plugins/ui-state").await.unwrap();
+            let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["pages"].clone()
+        };
         assert_eq!(
-            state["pages"],
+            pages().await,
             json!([{
                 "plugin_id": "acme.board",
                 "id": "board",
@@ -3330,7 +3445,19 @@ id = "voice"
                 "placement": "header",
                 "split_view": false,
                 "hidden": false,
+                "revision": PluginManifest::hash_bytes(b"<p>acme.board</p>"),
             }])
+        );
+
+        // An update that changes the page's file gives it another revision.
+        let entry = crate::plugin::plugins_dir()
+            .unwrap()
+            .join("acme.board/dist/board.html");
+        std::fs::write(entry, "<p>new</p>").unwrap();
+        crate::plugin::reload_registry();
+        assert_eq!(
+            pages().await[0]["revision"],
+            PluginManifest::hash_bytes(b"<p>new</p>")
         );
     }
 
@@ -3339,8 +3466,11 @@ id = "voice"
     async fn ui_state_hides_a_page_while_its_setting_is_off() {
         let _app_dir = AppDirEnvGuard::new();
         let id = "acme.desks";
-        let mut manifest =
-            format!("id = \"{id}\"\nname = \"Desks\"\nversion = \"1.0.0\"\napi_version = 50\n");
+        let mut manifest = format!(
+            "id = \"{id}\"\nname = \"Desks\"\nversion = \"1.0.0\"\napi_version = {}\n\
+             capabilities = [\"process.spawn\"]\n",
+            aoe_plugin_api::API_VERSION
+        );
         for (key, default) in [
             ("on", "default = true\n"),
             ("off", "default = false\n"),
@@ -3348,7 +3478,8 @@ id = "voice"
         ] {
             manifest.push_str(&format!(
                 "\n[[settings]]\nkey = \"{key}\"\ntype = \"bool\"\n{default}\n\
-                 [[ui]]\nslot = \"page\"\nid = \"{key}\"\ntitle = \"Desk\"\nentry = \"desk.html\"\nvisible_when = \"{key}\"\n"
+                 [[ui]]\nslot = \"page\"\nid = \"{key}\"\ntitle = \"Desk\"\nentry = \"desk.html\"\nvisible_when = \"{key}\"\n\
+                 terminal = [\"bin/view\"]\n"
             ));
         }
         let dir = crate::plugin::plugins_dir().unwrap().join(id);
@@ -3360,7 +3491,7 @@ id = "voice"
                 PluginConfig {
                     grant: Some(CapabilityGrant {
                         manifest_hash: PluginManifest::hash_bytes(manifest.as_bytes()),
-                        capabilities: Vec::new(),
+                        capabilities: vec!["process.spawn".into()],
                         env_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     }),
@@ -3372,12 +3503,19 @@ id = "voice"
         crate::plugin::reload_registry();
 
         let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let body = |principal: Option<Principal>| {
+            let state = State(state.clone());
+            let principal = principal.map(axum::Extension);
+            async move {
+                let resp = plugin_ui_state(state, principal, axum::http::HeaderMap::new()).await;
+                let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+                    .await
+                    .unwrap();
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+            }
+        };
         let hidden = || async {
-            let resp = plugin_ui_state(State(state.clone()), axum::http::HeaderMap::new()).await;
-            let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
-                .await
-                .unwrap();
-            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let body = body(None).await;
             let pages = body["pages"].as_array().unwrap().clone();
             pages
                 .iter()
@@ -3402,6 +3540,16 @@ id = "voice"
         })
         .expect("save config");
         assert_eq!(hidden().await, want(true, false, false), "changed");
+
+        // The terminal app's rows go to the local owner only.
+        for (principal, rows) in [
+            (Principal::TokenHolder, 0),
+            (Principal::LocalPeer { uid: 1000 }, 2),
+        ] {
+            let body = body(Some(principal)).await;
+            let listed = body["terminal_pages"].as_array().unwrap().len();
+            assert_eq!(listed, rows, "{principal:?}");
+        }
     }
 
     /// The relative tag is inlined on the real route. The opaque document never fetches it.

@@ -1454,7 +1454,7 @@ Cleanup orphaned worktrees
 
 ###### **Options:**
 
-* `-f`, `--force` — Actually remove worktrees (default is dry-run)
+* `-f`, `--force` — Actually remove worktrees (default is dry-run), except those with uncommitted changes
 
 
 

@@ -31,7 +31,7 @@ fn install_live_for_first_session(env: &mut TestEnv) -> String {
     // instance-missing branch fires instead.
     crate::tmux::test_inject_session_into_cache(&tmux_name);
     env.view.live_send = Some(LiveSendState {
-        session_id: inst.id.clone(),
+        session_id: Some(inst.id.clone()),
         title: inst.title,
         tmux_name,
         target: crate::tui::home::live_send::LiveSendTarget::Agent,
@@ -48,7 +48,7 @@ fn install_live_for_first_session(env: &mut TestEnv) -> String {
 /// + info dialog) when the underlying instance has vanished.
 fn install_live_orphan(env: &mut TestEnv) {
     env.view.live_send = Some(LiveSendState {
-        session_id: "missing-id".to_string(),
+        session_id: Some("missing-id".to_string()),
         title: "missing-title".to_string(),
         tmux_name: "missing-tmux".to_string(),
         target: crate::tui::home::live_send::LiveSendTarget::Agent,
@@ -73,7 +73,7 @@ fn a_takeover_ends_live_mode_with_a_footer_line_not_a_dialog() {
     let tmux_name = env.view.live_send.as_ref().unwrap().tmux_name.clone();
     let taken = |taker| {
         Some(TakenLive {
-            session_id: id.clone(),
+            session_id: Some(id.clone()),
             tmux_name: tmux_name.clone(),
             taker,
         })

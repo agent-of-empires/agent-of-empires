@@ -540,6 +540,10 @@ pub(super) const CITYHALL_MUTATION_DENY: &[(&str, &str)] = &[
     ("POST", "/api/mcp/auth/complete"),
     ("DELETE", "/api/mcp/auth/{id}"),
     ("DELETE", "/api/mcp/auth/attempts/{attempt_id}"),
+    // Speech input: CityHall would have to supply each user's connection first.
+    ("PUT", "/api/speech"),
+    ("DELETE", "/api/speech"),
+    ("POST", "/api/speech/transcriptions"),
     // Skills mutations.
     ("POST", "/api/skills"),
     ("POST", "/api/skills/sync"),
@@ -1946,6 +1950,9 @@ mod tests {
         ("POST", "/api/sandbox/image-dismiss", Elevation::NotElevated, "{}"),
         ("POST", "/api/sandbox/image-pull", Elevation::NotElevated, "{}"),
         ("POST", "/api/sandbox/image-pull/cancel", Elevation::NotElevated, "{}"),
+        ("PUT", "/api/speech", Elevation::Elevated, "{}"),
+        ("DELETE", "/api/speech", Elevation::Elevated, "{}"),
+        ("POST", "/api/speech/transcriptions", Elevation::NotElevated, "{}"),
         ("DELETE", "/api/sandbox/login", Elevation::Elevated, "{}"),
         ("POST", "/api/sandbox/login", Elevation::Elevated, "{}"),
         ("DELETE", "/api/sandbox/login/{login_id}", Elevation::Elevated, "{}"),

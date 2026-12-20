@@ -217,6 +217,9 @@ fn run_dev(args: DevArgs) {
             .watch(Path::new("aoe-daemon-client"), RecursiveMode::Recursive)
             .expect("failed to watch aoe-daemon-client/");
         watcher
+            .watch(Path::new("aoe-core"), RecursiveMode::Recursive)
+            .expect("failed to watch aoe-core/");
+        watcher
             .watch(Path::new("."), RecursiveMode::NonRecursive)
             .expect("failed to watch project root");
         Some(watcher)

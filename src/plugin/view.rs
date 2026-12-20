@@ -3,7 +3,7 @@
 use aoe_plugin_api::{UiContribution, UiSlot};
 use serde::Serialize;
 
-use super::registry::LoadedPlugin;
+use super::registry::{LoadedPlugin, PluginRegistry};
 use super::ui_state::{TerminalPage, TerminalPageState};
 use crate::session::Config;
 
@@ -56,6 +56,8 @@ pub struct PluginPageView {
     pub split_view: bool,
     /// The page's `visible_when` setting is off: the dashboard leaves the page out of its lists, and a direct link still opens it.
     pub hidden: bool,
+    /// Lets the dashboard tell an open page that another version of its file is installed.
+    pub revision: Option<String>,
 }
 
 pub fn page_url(plugin_id: &str, page_id: &str) -> String {
@@ -120,7 +122,11 @@ impl LoadedPlugin {
             .unwrap_or(false)
     }
 
-    pub fn pages<'a>(&'a self, config: &'a Config) -> impl Iterator<Item = PluginPageView> + 'a {
+    pub fn pages<'a>(
+        &'a self,
+        config: &'a Config,
+        registry: &'a PluginRegistry,
+    ) -> impl Iterator<Item = PluginPageView> + 'a {
         self.manifest
             .ui
             .iter()
@@ -136,6 +142,9 @@ impl LoadedPlugin {
                 placement: u.placement.unwrap_or_default().as_str(),
                 split_view: u.split_view,
                 hidden: self.hides(u, config),
+                revision: registry
+                    .page_revision(&page_url(self.id(), &u.id))
+                    .map(str::to_string),
             })
     }
 

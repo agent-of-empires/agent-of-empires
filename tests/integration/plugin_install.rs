@@ -307,6 +307,8 @@ capabilities = ["net"]
     // checkable when a builtin is compiled in, and `aoe.web` needs `web`.
     #[cfg(feature = "web")]
     {
+        agent_of_empires::register_builtins();
+        agent_of_empires::plugin::reload_registry();
         let err = install::reapprove_consent("aoe.web")
             .unwrap_err()
             .to_string();

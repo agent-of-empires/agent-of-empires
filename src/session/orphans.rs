@@ -5,20 +5,19 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 
+use super::deletion::PathsInUse;
 use super::Instance;
 use crate::git::{GitWorktree, WorktreeEntry};
 
 fn partition_orphaned_worktrees(
     worktrees: Vec<WorktreeEntry>,
     main_repo: &Path,
-    tracked_paths: &HashSet<String>,
+    in_use: &PathsInUse,
     protected_branches: &HashSet<String>,
 ) -> (Vec<WorktreeEntry>, Vec<WorktreeEntry>) {
     worktrees
         .into_iter()
-        .filter(|wt| {
-            wt.path != main_repo && !tracked_paths.contains(&wt.path.to_string_lossy().to_string())
-        })
+        .filter(|wt| wt.path != main_repo && !in_use.covers_checkout(&wt.path))
         .partition(|wt| {
             !wt.branch
                 .as_ref()
@@ -28,22 +27,23 @@ fn partition_orphaned_worktrees(
 
 /// Where a purge moves `inst`'s worktree. A row whose checkout is there is mid-purge or awaiting
 /// its retry, so neither is orphaned.
-fn purge_aside(inst: &Instance) -> Option<PathBuf> {
-    let path = Path::new(&inst.project_path);
-    path.parent()?
-        .join(format!(".aoe-purge-{}", inst.id))
-        .canonicalize()
-        .ok()
+pub(super) fn purge_aside_path(inst: &Instance) -> Option<PathBuf> {
+    let folder = Path::new(&inst.project_path).parent()?;
+    Some(folder.join(format!(".aoe-purge-{}", inst.id)))
 }
 
 /// A row is orphaned once its checkout is gone and no lifecycle operation, such as a purge that
 /// may restore it, has it reserved.
 pub fn is_orphaned_session(inst: &Instance, now: crate::time::Timestamp) -> bool {
-    if inst.has_fresh_lifecycle_reservation(now) || inst.has_pending_trash() {
+    if inst.has_fresh_lifecycle_reservation(now)
+        || inst.has_pending_trash()
+        || inst.pending_attach_move.is_some()
+    {
         return false;
     }
     if inst.worktree_info.is_some() {
-        !Path::new(&inst.project_path).exists() && purge_aside(inst).is_none()
+        !Path::new(&inst.project_path).exists()
+            && purge_aside_path(inst).is_none_or(|aside| !aside.exists())
     } else if let Some(ws_info) = &inst.workspace_info {
         !Path::new(&ws_info.workspace_dir).exists()
     } else {
@@ -65,32 +65,10 @@ pub fn find_orphaned_worktrees(
     instances: &[Instance],
     git_wt: &GitWorktree,
 ) -> Result<(Vec<WorktreeEntry>, Vec<WorktreeEntry>)> {
-    let tracked: HashSet<String> = instances
-        .iter()
-        .flat_map(|inst| {
-            let aside = purge_aside(inst).map(|aside| aside.to_string_lossy().into_owned());
-            let holding = inst
-                .has_pending_trash()
-                .then(|| {
-                    let original = inst
-                        .pre_trash_project_path
-                        .as_deref()
-                        .unwrap_or(&inst.project_path);
-                    crate::session::trash::trash_holding_path(Path::new(original), &inst.id)?
-                        .canonicalize()
-                        .ok()
-                        .map(|path| path.to_string_lossy().into_owned())
-                })
-                .flatten();
-            std::iter::once(inst.project_path.clone())
-                .chain(aside)
-                .chain(holding)
-        })
-        .collect();
     Ok(partition_orphaned_worktrees(
         git_wt.list_worktrees_with_abandoned_purges()?,
         &git_wt.repo_path,
-        &tracked,
+        &PathsInUse::by(instances),
         &git_wt.protected_default_branch_names()?,
     ))
 }
@@ -116,7 +94,7 @@ mod tests {
             entry("/p/wt/orphan", Some("feature/orphan")),
             entry("/p/wt/detached", None),
         ];
-        let tracked = HashSet::from(["/p/wt/tracked".to_string()]);
+        let tracked = PathsInUse::Known(vec![PathBuf::from("/p/wt/tracked")]);
         let protected = HashSet::from(["main".to_string()]);
 
         let (removable, kept) =

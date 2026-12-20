@@ -87,7 +87,8 @@ export type Action =
   | { kind: "blocked_launch"; message: string; cause: StartupCause | null; promptId: string }
   /** The prompt's POST ended: a refused launch can no longer arrive for it. */
   | { kind: "prompt_answered"; promptId: string }
-  | { kind: "clear_error" }
+  // With `message`, clears that error only.
+  | { kind: "clear_error"; message?: string }
   | { kind: "approval_resolved_locally"; nonce: string }
   | {
       kind: "elicitation_resolved_locally";
@@ -349,11 +350,12 @@ export function reducer(state: AcpState, action: Action): AcpState {
       return labelFailedHandoffs(withServerRows(next, mergePrependedActivity(action.rows, state.activity)), []);
     }
     case "reset":
-      // A new history: a Not sent or Not confirmed row may be the only copy of its prompt, so it stays.
+      // A new history: a Not sent, Not confirmed or pending queue row may be the only copy of its prompt, so it stays.
       return {
         ...emptyAcpState(),
         optimisticRows: state.optimisticRows.filter((r) => r.notSent || r.unconfirmed),
         dismissedLabels: state.dismissedLabels,
+        queuedPrompts: state.queuedPrompts.filter((q) => q.pending),
       };
     case "drop_rows":
       return { ...state, activity: [], oldestSeq: 0 };
@@ -416,6 +418,7 @@ export function reducer(state: AcpState, action: Action): AcpState {
       return { ...state, promptRecoveries };
     }
     case "clear_error":
+      if (action.message !== undefined && state.interactionError?.message !== action.message) return state;
       return state.interactionError
         ? { ...state, interactionError: null }
         : { ...state, lastError: null, lastErrorEvidence: null };

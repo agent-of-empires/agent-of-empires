@@ -44,14 +44,20 @@ export function isLoginAttemptPath(path: string): boolean {
   );
 }
 
-/** GETs whose failure Home, /suggestions, the plugin views and the server settings banner show themselves; the
+/** GETs whose failure Home, /suggestions, the plugin views, the server settings banner and Speech show themselves; the
  *  sidebar group just hides. */
 // `/api/sessions` is the poll that raises the Daemon unreachable banner, so its own failure is that banner.
-const SELF_REPORTED = new Set(["/api/sessions", "/api/about", "/api/suggestions", "/api/plugins/discover"]);
+const SELF_REPORTED = new Set([
+  "/api/sessions",
+  "/api/about",
+  "/api/suggestions",
+  "/api/plugins/discover",
+  "/api/speech/models",
+]);
 
 /** Actions whose every caller says itself what failed, so the general message would be a second one. */
 const SELF_REPORTED_ACTIONS =
-  /^\/api\/(sessions\/[^/]+\/(pin|snooze|stop|ignored|hidden|reclaim-ownership|acp\/prompt)|groups\/hide)$/;
+  /^\/api\/(sessions\/[^/]+\/(pin|snooze|stop|ignored|hidden|reclaim-ownership|acp\/prompt|queue\/[^/]+)|groups\/hide|speech)$/;
 
 /** Install a global fetch wrapper (idempotent) that attaches same-origin auth headers (iOS PWA relaunch drops `?token=`), adopts rotated `X-Aoe-Token`, routes 401/403 auth failures, and toasts 5xx and network failures. 4xx stays silent since many endpoints use it for validation. */
 export function installFetchErrorToasts(): void {

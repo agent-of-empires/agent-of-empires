@@ -332,6 +332,7 @@ impl HomeView {
             list_inner_area: Rect::default(),
             shelf_inner_area: Rect::default(),
             mouse_pos: None,
+            hover_preview: Default::default(),
             last_click: None,
             last_preview_click: None,
             unread_dwell: None,
@@ -561,9 +562,10 @@ impl HomeView {
 
         // Storage rebuilds and search re-scoring must not move the live-send
         // selection. Teardown reconciles it with the latest projection.
-        let preserve_live_selection = self.live_send.as_ref().is_some_and(|state| {
-            prev_selected_session.as_deref() == Some(state.session_id.as_str())
-        });
+        let preserve_live_selection = self
+            .live_send
+            .as_ref()
+            .is_some_and(|state| prev_selected_session == state.session_id);
 
         if self.search_active && !self.search_query.value().is_empty() {
             if preserve_live_selection {

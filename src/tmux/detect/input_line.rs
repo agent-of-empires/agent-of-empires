@@ -191,7 +191,7 @@ pub(super) fn classify(prompt: &Regex, capture: &str) -> InputLine {
 mod tests {
     use super::*;
 
-    const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/input-line");
+    const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/fixtures/input-line");
 
     #[test]
     fn claude_input_line_reads_typed_text_and_skips_its_ghost() {

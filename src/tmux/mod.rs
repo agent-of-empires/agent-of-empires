@@ -37,6 +37,19 @@ pub use utils::{attach_return_hint, first_pane_id, tmux_prefix_display};
 pub use session_kind::{append_session_kind_args, SessionKind};
 
 #[doc(hidden)]
+pub fn tmux_shell_move_version_supported(version: &str) -> bool {
+    #[cfg(unix)]
+    {
+        vt::parse_tmux_version(version).is_some_and(|version| version >= (3, 4))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = version;
+        false
+    }
+}
+
+#[doc(hidden)]
 #[cfg(debug_assertions)]
 pub fn tmux_pipe_version_supported(version: &str) -> bool {
     #[cfg(unix)]
@@ -216,6 +229,14 @@ fn socket_from_config_name(name: Option<String>) -> Option<TmuxSocket> {
     Some(TmuxSocket::Name(trimmed))
 }
 
+/// A directory that outlives any session worktree, used as the tmux client's
+/// cwd. The first tmux command starts the server, which inherits this cwd and
+/// keeps it; if it points into a worktree that is later purged, tmux silently
+/// ignores `-c` for every new pane on that server.
+fn tmux_client_cwd() -> Option<PathBuf> {
+    crate::session::get_app_dir().ok().or_else(dirs::home_dir)
+}
+
 /// A `tmux` [`Command`] preconfigured with this build's socket flag (`-S` for a
 /// path, `-L` for a name) when one applies. Every tmux invocation in aoe MUST
 /// go through this so all commands hit the same server; a raw
@@ -234,10 +255,15 @@ pub fn tmux_command() -> Command {
         }
         None => {}
     }
-    // The first command starts the server, which gives its environment to every pane.
+    if let Some(cwd) = tmux_client_cwd() {
+        cmd.current_dir(cwd);
+    }
+    // The first command starts the server, which gives its environment to every pane and keeps
+    // the descriptors it inherits.
     for name in env::SECRET_ENV {
         cmd.env_remove(name);
     }
+    crate::process::close_descriptors_on_exec(&mut cmd);
     // Attach runs while aoe ignores SIGINT/SIGQUIT, and SIG_IGN survives exec;
     // restore defaults so Ctrl+C still works in a hung tmux child.
     #[cfg(unix)]
@@ -1547,20 +1573,65 @@ const PANE_METADATA_FORMAT: &str = concat!(
 );
 
 /// Read pane zero of the first window without querying unrelated sessions.
-pub(crate) fn agent_pane_metadata_by_name(
+pub fn agent_pane_metadata_by_name(
     name: &str,
     deadline: &TmuxCommandDeadline,
 ) -> anyhow::Result<Option<PaneMetadata>> {
-    let output = deadline.run(tmux_query_command().args([
+    read_agent_pane_metadata(name, None, deadline)
+}
+
+pub fn agent_pane_metadata_on_server(
+    name: &str,
+    server: &crate::session::TmuxServerIdentity,
+    deadline: &TmuxCommandDeadline,
+) -> anyhow::Result<Option<PaneMetadata>> {
+    read_agent_pane_metadata(name, Some(server), deadline)
+}
+
+fn read_agent_pane_metadata(
+    name: &str,
+    server: Option<&crate::session::TmuxServerIdentity>,
+    deadline: &TmuxCommandDeadline,
+) -> anyhow::Result<Option<PaneMetadata>> {
+    let target = format!("={name}:");
+    let mut command = match server {
+        Some(server) => {
+            let mut command = tmux_query_command_for_socket(&server.socket);
+            command.args([
+                "list-panes",
+                "-t",
+                &target,
+                "-F",
+                "#{?pane_active,#{pid},}",
+                ";",
+            ]);
+            command
+        }
+        None => tmux_query_command(),
+    };
+    command.args([
         "list-panes",
         "-s",
         "-t",
-        &format!("={name}:"),
+        &target,
         "-F",
         PANE_METADATA_FORMAT,
-    ]))?;
+    ]);
+    let output = deadline.run(&mut command)?;
     anyhow::ensure!(output.status.success(), "agent pane inspection failed");
-    Ok(parse_pane_metadata(std::str::from_utf8(&output.stdout)?)
+    let mut rows = std::str::from_utf8(&output.stdout)?;
+    if let Some(server) = server {
+        let Some((pid, panes)) = rows.trim_start_matches('\n').split_once('\n') else {
+            return Ok(None);
+        };
+        if pid.trim().parse::<u32>().ok() != Some(server.pid)
+            || !crate::process::process_birth_is_live(server.pid, &server.birth)?
+        {
+            return Ok(None);
+        }
+        rows = panes;
+    }
+    Ok(parse_pane_metadata(rows)
         .remove(name)
         .filter(|pane| pane.first_window))
 }
@@ -5016,6 +5087,18 @@ pub(crate) mod tests {
         assert_eq!(args.first().map(|a| a.to_str().unwrap()), Some("-S"));
         assert!(args.get(1).is_some(), "socket path arg present");
         assert_eq!(cmd.get_program().to_str(), Some("tmux"));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn tmux_command_pins_cwd_to_app_dir() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        let expected = crate::session::get_app_dir().unwrap();
+        assert_eq!(
+            tmux_command().get_current_dir(),
+            Some(expected.as_path()),
+            "tmux server must not inherit the caller's cwd"
+        );
     }
 
     #[test]

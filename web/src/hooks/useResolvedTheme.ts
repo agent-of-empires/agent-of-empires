@@ -1,5 +1,5 @@
 import { useEffect, useSyncExternalStore } from "react";
-import { fetchCurrentTheme, fetchResolvedTheme } from "../lib/api";
+import { fetchCurrentTheme } from "../lib/api";
 import {
   getResolvedTheme,
   parseTheme,
@@ -11,10 +11,6 @@ import {
 import { listen } from "./domEvents";
 
 export const THEME_PICKER_CHANGED_EVENT = "aoe:theme-picker-changed";
-
-export interface ThemePickerChangedDetail {
-  name?: string;
-}
 
 /** The active theme; re-renders on every change. */
 export function useCurrentTheme(): ResolvedTheme | null {
@@ -28,9 +24,9 @@ export function useResolvedTheme(): ResolvedTheme | null {
     let nextSeq = 0;
     let lastAppliedSeq = 0;
     let unmounted = false;
-    const load = (name?: string) => {
+    const load = () => {
       const seq = ++nextSeq;
-      (name ? fetchResolvedTheme(name) : fetchCurrentTheme()).then((next) => {
+      fetchCurrentTheme().then((next) => {
         if (unmounted || !next || seq <= lastAppliedSeq) return;
         lastAppliedSeq = seq;
         setResolvedTheme(next);
@@ -38,7 +34,6 @@ export function useResolvedTheme(): ResolvedTheme | null {
     };
 
     load();
-    const onPick = (event: Event) => load((event as CustomEvent<ThemePickerChangedDetail>).detail?.name);
     // Another window of this browser picked a theme and cached it.
     const onStorage = (event: Event) => {
       const { key, newValue } = event as StorageEvent;
@@ -53,7 +48,7 @@ export function useResolvedTheme(): ResolvedTheme | null {
       if (document.visibilityState === "visible") load();
     };
     const stops = [
-      listen(onPick, [window, THEME_PICKER_CHANGED_EVENT]),
+      listen(load, [window, THEME_PICKER_CHANGED_EVENT]),
       listen(onStorage, [window, "storage"]),
       listen(onVisible, [document, "visibilitychange"]),
     ];
@@ -66,10 +61,7 @@ export function useResolvedTheme(): ResolvedTheme | null {
   return useCurrentTheme();
 }
 
-export function dispatchThemePickerChanged(name?: string): void {
-  window.dispatchEvent(
-    new CustomEvent<ThemePickerChangedDetail>(THEME_PICKER_CHANGED_EVENT, {
-      detail: { name },
-    }),
-  );
+/** Repaints after a saved pick. The Daemon says with which theme: the web's own, or the one the terminal app uses. */
+export function dispatchThemePickerChanged(): void {
+  window.dispatchEvent(new Event(THEME_PICKER_CHANGED_EVENT));
 }

@@ -286,7 +286,8 @@ pub(super) fn display_chord(spec: (KeyCode, KeyModifiers)) -> String {
 // scope from mod.rs: tighter trips `private_interfaces`, looser leaks the type.
 #[derive(Debug, Clone)]
 pub(in crate::tui) struct LiveSendState {
-    pub session_id: String,
+    /// `None` for a pane that belongs to no session.
+    pub session_id: Option<String>,
     pub title: String,
     pub tmux_name: String,
     /// Which paired pane the live-send targets, captured at entry so drift checks,
@@ -300,11 +301,11 @@ pub(in crate::tui) struct LiveSendState {
     pub leader: Option<(KeyCode, KeyModifiers)>,
 }
 
-/// A Session whose live control another window took. The footer names `taker`, and the
+/// A pane whose live control another window took. The footer names `taker`, and the
 /// preview reads `tmux_name` through capture-pane so the new owner can arm its VT pipe.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::tui) struct TakenLive {
-    pub session_id: String,
+    pub session_id: Option<String>,
     pub tmux_name: String,
     pub taker: LiveTakeover,
 }

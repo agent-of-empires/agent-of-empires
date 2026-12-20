@@ -209,6 +209,7 @@ mod divider_drag;
 mod footer_toolbar;
 mod fork_rename_dialogs;
 mod hide_stopped;
+mod hover_preview;
 mod keys_and_nav;
 mod live_send_boot_size_tests;
 mod live_send_mode;
@@ -698,7 +699,7 @@ pub(super) fn live_send_state(
     tmux_name: &str,
 ) -> super::live_send::LiveSendState {
     super::live_send::LiveSendState {
-        session_id: session_id.to_string(),
+        session_id: Some(session_id.to_string()),
         title: title.to_string(),
         tmux_name: tmux_name.to_string(),
         target: super::live_send::LiveSendTarget::Agent,

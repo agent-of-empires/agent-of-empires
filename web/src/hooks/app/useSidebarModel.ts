@@ -26,7 +26,7 @@ import { usePluginPages, usePluginUiEntries } from "../../lib/pluginUiContext";
 import { safeGetItem, safeRemoveItem, safeSetItem } from "../../lib/safeStorage";
 import { loadedFocusSessionId } from "../../lib/sessionRoute";
 import { reportInfo, toastBus } from "../../lib/toastBus";
-import { keepUnshown, moveId, moveInShown, orderStartingWith, withShown } from "../../lib/sidebarReorder";
+import { keepUnshown, moveId, orderStartingWith, withShown } from "../../lib/sidebarReorder";
 import { workspaceComparator, type PluginSortContext } from "../../lib/sidebarSort";
 import {
   GROUP_BY_FEATURE,
@@ -642,8 +642,8 @@ export function useSidebarModel({
     ],
   );
 
-  /** Moves a row next to `overId`, after it when the drag went down. `shown` lists the unpinned rows on screen in the
-   *  dragged row's list, in the order the drop was made in. */
+  /** Moves a row next to its sibling `overId`, after it when the drag went down; no other row moves. `shown` lists the
+   *  unpinned rows on screen in the dragged row's list. */
   const moveWorkspace = useCallback(
     (activeId: string, overId: string, after: boolean, shown?: readonly string[]) => {
       if (activeId === overId || refuseWhileSaving()) return;
@@ -654,15 +654,9 @@ export function useSidebarModel({
         switchToCustom({ ...onScreen, order: moveId(onScreen.order, activeId, overId, after) });
         return;
       }
-      // Nesting a child under its parent can show the list in another order than the saved one, and `after` is the
-      // direction on screen: move the row there, then give the rows back their saved places.
-      const ids = [...new Set(shown ?? [])];
-      if (ids.includes(activeId) && ids.includes(overId)) {
-        commit({ order: moveInShown(withShown(workspaceOrdering, ids), ids, activeId, overId, after) });
-        return;
-      }
-      const listed = workspaceOrdering.includes(activeId) && workspaceOrdering.includes(overId);
-      commit({ order: moveId(listed ? workspaceOrdering : onScreenOrder().order, activeId, overId, after) });
+      const saved = withShown(workspaceOrdering, [...new Set(shown ?? [])]);
+      const listed = saved.includes(activeId) && saved.includes(overId);
+      commit({ order: moveId(listed ? saved : onScreenOrder().order, activeId, overId, after) });
     },
     [refuseWhileSaving, frozen, workspaceOrdering, onScreenOrder, switchToCustom, commit],
   );

@@ -2418,6 +2418,7 @@ impl HomeView {
         // coords, so once the user does anything else the cells underneath can change and
         // it would point at unrelated content. Covers the live-send branch below too.
         self.clear_preview_selection();
+        self.end_hover_preview();
         self.enforce_trash_read_only();
         if self.retained_reader_focused() && !self.has_non_live_send_overlay() {
             match key.code {
@@ -5121,6 +5122,7 @@ impl HomeView {
         // painted alongside the keyboard-selected row. handle_hover only clears
         // `mouse_pos` on an off-list Moved, so a keyboard transition must clear it here.
         self.mouse_pos = None;
+        self.end_hover_preview();
         self.update_selected();
     }
 
@@ -5964,6 +5966,7 @@ impl HomeView {
                 }
             }
             if let super::Item::PluginPage { .. } = &self.flat_items[idx] {
+                self.exit_live_send_if_active();
                 self.context_menu = Some(ContextMenuDialog::for_plugin_page(anchor));
                 return true;
             }
@@ -6831,7 +6834,8 @@ impl HomeView {
         let item = self.flat_items[abs_idx].clone();
         let target = match &item {
             Item::Session { id, .. } => Some(id.clone()),
-            Item::Group { .. } | Item::Suggested { .. } | Item::PluginPage { .. } => None,
+            Item::PluginPage { page, .. } => Some(format!("{}/{}", page.plugin_id, page.id)),
+            Item::Group { .. } | Item::Suggested { .. } => None,
         };
         let is_double_click = matches!(
             &self.last_click,
@@ -7169,6 +7173,9 @@ impl HomeView {
         let prev_idx = self.hovered_index();
         self.mouse_pos = new_pos;
         let new_idx = self.hovered_index();
+        let hovered = self.hovered_session();
+        let preview_changed =
+            self.hover_preview_moved(over_sidebar, hovered, std::time::Instant::now());
 
         // Footer tips badge: highlight on hover like a session row, gated to no overlay
         // being open (the badge isn't clickable then), matching `handle_tips_badge_click`.
@@ -7191,6 +7198,7 @@ impl HomeView {
             || diagnostics_changed
             || badge_changed
             || web_link_changed
+            || preview_changed
             || prev_idx != new_idx
     }
 
@@ -7287,6 +7295,7 @@ impl HomeView {
         // underneath can change. Doing it here covers the drag-select -> right-click ->
         // paste-into-dialog sequence, which never goes through `handle_key`.
         self.clear_preview_selection();
+        self.end_hover_preview();
         if self.selected_is_trashed() {
             self.exit_live_send_if_active();
             if !self.has_non_live_send_overlay() || self.send_message_dialog.is_some() {
@@ -7300,7 +7309,9 @@ impl HomeView {
                         worker.send(key);
                     }
                 }
-                self.stamp_last_accessed(&state.session_id);
+                if let Some(id) = &state.session_id {
+                    self.stamp_last_accessed(id);
+                }
                 return;
             }
         }
@@ -7447,7 +7458,11 @@ impl HomeView {
             self.system_health_open = false;
             return Some(Action::OpenStructuredView(id));
         }
-        if self.live_send.as_ref().is_some_and(|s| s.session_id == id) {
+        if self
+            .live_send
+            .as_ref()
+            .is_some_and(|s| s.session_id.as_ref() == Some(&id))
+        {
             return None;
         }
         // Pick the target from the pane being previewed: Structured view to the agent
@@ -7484,7 +7499,8 @@ impl HomeView {
     /// leaving live mode. Re-enters through `EnterLiveSend` so a cold terminal gets the
     /// same revive path as a fresh entry; the view follows only once that succeeds.
     fn swap_live_send_target(&mut self, state: &live_send::LiveSendState) -> Option<Action> {
-        let inst = self.get_instance(&state.session_id)?;
+        let id = state.session_id.clone()?;
+        let inst = self.get_instance(&id)?;
         if inst.is_trashed() {
             return None;
         }
@@ -7497,7 +7513,7 @@ impl HomeView {
             }
         };
         self.pending_live_send_target = target;
-        Some(Action::EnterLiveSend(state.session_id.clone()))
+        Some(Action::EnterLiveSend(id))
     }
 
     /// Translate one key event in live-send mode and hand the result to
@@ -7512,8 +7528,10 @@ impl HomeView {
     /// runtime that owns the pane is gone, so the keystroke has nowhere to go.
     fn handle_live_send_key(&mut self, key: KeyEvent) -> Option<Action> {
         let state = self.live_send.clone()?;
-        if self
-            .get_instance(&state.session_id)
+        if state
+            .session_id
+            .as_deref()
+            .and_then(|id| self.get_instance(id))
             .is_some_and(|inst| inst.is_trashed())
         {
             self.teardown_live_send();
@@ -7613,7 +7631,9 @@ impl HomeView {
                 if is_ctrl_c {
                     self.flash_ctrl_c_hint();
                 }
-                self.stamp_last_accessed(&state.session_id);
+                if let Some(id) = &state.session_id {
+                    self.stamp_last_accessed(id);
+                }
             }
         }
         None
@@ -7627,7 +7647,9 @@ impl HomeView {
         let Some(state) = self.live_send.clone() else {
             return;
         };
-        let Some(message) = self.get_instance(&state.session_id).and_then(|inst| {
+        let id = state.session_id.as_deref();
+        let instance = id.and_then(|id| self.get_instance(id));
+        let Some(message) = instance.and_then(|inst| {
             if self.hidden_by_filter(inst) {
                 Some(if self.hidden_as_stopped(inst) {
                     "Live mode ended: its session is hidden (y to show)"
@@ -7635,7 +7657,7 @@ impl HomeView {
                     "Live mode ended: its session is hidden"
                 })
             } else {
-                self.session_row(&state.session_id)
+                self.session_row(&inst.id)
                     .is_none()
                     .then_some("Live mode ended: its session is under a collapsed header")
             }
@@ -7671,7 +7693,7 @@ impl HomeView {
     /// because the surface that took over has already sized the window and re-asserting
     /// `window-size latest` would stomp it.
     pub(in crate::tui) fn teardown_live_send(&mut self) {
-        let live_session_id = self.live_send.take().map(|state| state.session_id);
+        let live_session_id = self.live_send.take().and_then(|state| state.session_id);
         self.live_send_worker = None;
         // Leave the capture worker running: the same pane is still previewed, just at the
         // idle cadence, which the render reconcile retunes.
@@ -7737,7 +7759,7 @@ impl HomeView {
     ///
     /// The caller shows the message verbatim, so phrase it as a user-facing sentence.
     fn live_send_drift_reason(&self, state: &live_send::LiveSendState) -> Option<&'static str> {
-        let instance = self.get_instance(&state.session_id);
+        let instance = self.get_instance(state.session_id.as_deref()?);
         if let Some(reason) = Self::live_send_projection_drift_reason(instance, state) {
             return Some(reason);
         }
@@ -7777,8 +7799,10 @@ impl HomeView {
         &mut self,
         state: &live_send::LiveSendState,
     ) -> bool {
-        let Some(reason) =
-            Self::live_send_projection_drift_reason(self.get_instance(&state.session_id), state)
+        let Some(reason) = state
+            .session_id
+            .as_deref()
+            .and_then(|id| Self::live_send_projection_drift_reason(self.get_instance(id), state))
         else {
             return false;
         };
@@ -7852,7 +7876,9 @@ impl HomeView {
     pub(super) fn note_live_takeover(&mut self, taken: live_send::TakenLive) {
         if !self.show_shortcut_bar {
             let label = taken.taker.label();
-            let key = if self.structured_view_selected(&taken.session_id) {
+            let structured =
+                (taken.session_id.as_deref()).is_some_and(|id| self.structured_view_selected(id));
+            let key = if structured {
                 String::new()
             } else {
                 bindings::label(ActionId::Activate, self.strict_hotkeys)

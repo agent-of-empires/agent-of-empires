@@ -97,6 +97,12 @@ fn refusal(error: HttpError, identifier: &str) -> anyhow::Error {
             "{identifier}'s agent is showing a dialog of its own. Answer it in the terminal, then \
              retry."
         ),
+        "agent_folder_not_trusted" | "agent_folder_trust_refused" | "agent_bypass_not_accepted" => {
+            anyhow::anyhow!(
+            "{identifier}'s agent is asking a first-run question. Answer it in the terminal, then \
+             retry."
+        )
+        }
         "session_archived" => anyhow::anyhow!(StartBlocked::Archived),
         "session_trashed" => anyhow::anyhow!(StartBlocked::Trashed),
         _ => error.into(),
@@ -128,6 +134,9 @@ mod tests {
                     "blocked" => {
                         api_error_with_code_header(ApiErrorCode::AgentBlocked, "agent blocked")
                     }
+                    "untrusted" => {
+                        api_error_with_code_header(ApiErrorCode::AgentFolderNotTrusted, "trust?")
+                    }
                     _ => api_error_with_code_header(ApiErrorCode::StartFailed, "boom"),
                 }
             }),
@@ -155,6 +164,11 @@ mod tests {
             (
                 "blocked",
                 "blocked's agent is showing a dialog of its own. Answer it in the terminal, then \
+                 retry.",
+            ),
+            (
+                "untrusted",
+                "untrusted's agent is asking a first-run question. Answer it in the terminal, then \
                  retry.",
             ),
             ("archived", "session is archived; unarchive it first"),
