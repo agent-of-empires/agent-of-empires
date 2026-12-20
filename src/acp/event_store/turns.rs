@@ -187,7 +187,7 @@ const ACTIVE_SUBAGENTS_SQL: &str = "WITH g AS (
      ORDER BY g.first ASC";
 
 /// The latest snapshot of every subagent, by first announcement, after the
-/// last `AgentSwitched`.
+/// last `AgentSwitched`, `SessionCleared` or `SessionContextReset`.
 const LATEST_SUBAGENTS_SQL: &str = "WITH g AS (
        SELECT MIN(seq) AS first, MAX(seq) AS last
        FROM acp_events
@@ -195,7 +195,8 @@ const LATEST_SUBAGENTS_SQL: &str = "WITH g AS (
          AND discriminant = 'SubagentUpdated'
          AND seq > COALESCE((SELECT MAX(seq) FROM acp_events
                              WHERE session_id = ?1
-                               AND discriminant = 'AgentSwitched'), 0)
+                               AND discriminant IN ('AgentSwitched', 'SessionCleared',
+                                                    'SessionContextReset')), 0)
        GROUP BY json_extract(event_json, '$.SubagentUpdated.subagent.session_id'))
      SELECT e.event_json
      FROM g JOIN acp_events e ON e.session_id = ?1 AND e.seq = g.last
@@ -1437,9 +1438,9 @@ mod tests {
         }
     }
 
-    /// A fork copies each child's latest snapshot, oldest first, from after the last switch.
+    /// A fork copies each child's latest snapshot, oldest first, from after the last switch or clear.
     #[test]
-    fn latest_subagents_are_one_snapshot_per_child_after_the_last_switch() {
+    fn latest_subagents_are_one_snapshot_per_child_after_the_last_switch_or_clear() {
         use crate::acp::state::SubagentState;
         let (_tmp, store) = open_store(1000);
         let child = |id: &str, state| Event::SubagentUpdated {
@@ -1489,6 +1490,22 @@ mod tests {
             ]
         );
         assert!(store.latest_subagents("other").is_empty());
+        record_from(
+            &store,
+            "cleared",
+            1,
+            [
+                child("before", SubagentState::Idle),
+                Event::SessionCleared,
+                child("after", SubagentState::Idle),
+            ],
+        );
+        let ids: Vec<_> = store
+            .latest_subagents("cleared")
+            .into_iter()
+            .map(|c| c.session_id)
+            .collect();
+        assert_eq!(ids, ["after"]);
     }
 
     /// Only working children come back, in announcement order, without a
