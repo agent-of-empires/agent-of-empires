@@ -76,8 +76,9 @@ fn host_pane_inputs(
 /// Resolve a shell name or path to an absolute path via a PATH lookup.
 ///
 /// tmux's `default-shell` rejects a bare name ("not a suitable shell: bash"),
-/// and [`user_shell`] falls back to a bare `bash` when `$SHELL` is unset (e.g.
-/// an `aoe serve` daemon started from launchd/systemd). Returns an already
+/// and [`user_shell`] resolves the Unix account login shell when `$SHELL` is
+/// unset (e.g. an `aoe serve` daemon started from launchd/systemd), falling
+/// back to a bare `bash` only if that lookup yields no shell. Returns an already
 /// absolute, existing path unchanged, and `None` when the shell is not found
 /// so the caller can skip `default-shell` rather than fail creation.
 fn absolute_shell(shell: &str) -> Option<String> {
@@ -237,8 +238,9 @@ impl PairedTerminal {
         // server and poison `default-shell` + base env for every session,
         // including release ones (#2608). Container terminals are excluded;
         // their HOME/shell belong to the container, not the host.
-        // `user_shell` yields a bare `bash` when `$SHELL` is unset (a daemon
-        // launched from launchd/systemd), and tmux's `default-shell` rejects
+        // `user_shell` resolves the Unix account login shell when `$SHELL` is
+        // unset (a daemon launched from launchd/systemd), falling back to a bare
+        // `bash` only if that lookup yields no shell. tmux's `default-shell` rejects
         // anything that is not an absolute path to an existing executable
         // ("not a suitable shell: bash"). Resolve it once: `default_shell` is
         // `Some` only when `which` finds an executable, and pins `default-shell`
@@ -365,7 +367,7 @@ impl TerminalSession {
         PairedTerminal::resolve_name(TerminalKind::Host, id, title, index)
     }
 
-    pub(crate) fn metadata_in<'a>(
+    pub fn metadata_in<'a>(
         id: &str,
         title: &str,
         index: u32,
@@ -377,7 +379,7 @@ impl TerminalSession {
         })
     }
 
-    pub(crate) fn from_snapshot(
+    pub fn from_snapshot(
         id: &str,
         title: &str,
         index: u32,
@@ -473,7 +475,7 @@ impl ContainerTerminalSession {
         PairedTerminal::resolve_name(TerminalKind::Container, id, title, index)
     }
 
-    pub(crate) fn metadata_in<'a>(
+    pub fn metadata_in<'a>(
         id: &str,
         title: &str,
         index: u32,
@@ -491,7 +493,7 @@ impl ContainerTerminalSession {
         )
     }
 
-    pub(crate) fn from_snapshot(
+    pub fn from_snapshot(
         id: &str,
         title: &str,
         index: u32,

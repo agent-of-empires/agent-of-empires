@@ -68,6 +68,17 @@ function profileDetails(profile: PluginAgentProfile): string[] {
     const quoted = labels.map((label) => JSON.stringify(label)).join(", ");
     details.push(`profile free-text options (highlighted by ${JSON.stringify(selected)}): ${quoted}`);
   }
+  const onOff = (on: boolean) => (on ? "on" : "off");
+  const execution = [
+    profile.clear_aliases?.length ? `clear aliases ${profile.clear_aliases.join(", ")}` : null,
+    profile.compact_aliases?.length ? `compact aliases ${profile.compact_aliases.join(", ")}` : null,
+    profile.clear_requires_driven_reset != null ? `driven reset ${onOff(profile.clear_requires_driven_reset)}` : null,
+    profile.yolo_mode_id != null ? `YOLO mode id ${displayAgentText(profile.yolo_mode_id)}` : null,
+    profile.legacy_mode_fallback != null ? `legacy mode fallback ${onOff(profile.legacy_mode_fallback)}` : null,
+  ].filter((part) => part !== null);
+  if (execution.length > 0) {
+    details.push(`profile execution (applies only to a featured or core plugin): ${execution.join("; ")}`);
+  }
   return details;
 }
 
@@ -149,6 +160,21 @@ export function agentIntegrationDetails(agent: PluginAgentIntegration, sandboxRe
         .join(", ")}]${always}`,
     );
   }
+  for (const mount of agent.sandbox_mounts ?? []) {
+    const lists: [string, string[] | undefined][] = [
+      ["refreshed each launch", mount.copy_files?.filter((name) => !mount.preserve_files?.includes(name))],
+      ["seeded when absent", mount.copy_dirs],
+      ["kept once present", mount.preserve_files],
+      ["imports followed in", mount.follow_imports_in],
+      ["home files", mount.home_seed_files?.map((file) => file.name)],
+    ];
+    const parts = lists.flatMap(([label, names]) => (names?.length ? [`${label}: ${names.join(", ")}`] : []));
+    details.push(
+      `sandbox mount: copies ~/${mount.host_dir} into the sandbox at /root/${mount.container_dir}${
+        parts.length ? ` (${parts.join("; ")})` : ""
+      }; new stores are also seeded from the bundled ${displayAgentText(agent.tool)} defaults`,
+    );
+  }
   const acp = agent.acp;
   if (acp) {
     details.push(`Provides ACP agent ${acp.id} (${acp.display_name}) through proxy ${acp.proxy.command}`);
@@ -185,6 +211,7 @@ export function agentIntegrationDetails(agent: PluginAgentIntegration, sandboxRe
     if (acp.profile?.modes?.length) {
       details.push(`ACP modes: ${acp.profile.modes.map((m) => `${m.id} (${m.approval_class})`).join(", ")}`);
     }
+    if (acp.profile?.initial_mode) details.push(`ACP initial mode: ${acp.profile.initial_mode}`);
     details.push(
       `ACP failure policy: ${acp.failure_policy === "refuse" ? "refuse the session" : "start on the neutral boot"}`,
     );

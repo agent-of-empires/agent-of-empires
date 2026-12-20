@@ -137,7 +137,7 @@ pub use aoe_daemon_client::RateLimitInfo;
 pub(super) const AGENT_TEXT_MAX_CHARS: usize = 200;
 
 /// Recognize a provider quota notice without interpreting its reset time.
-pub(crate) fn rate_limit_from_agent_text(text: &str) -> Option<RateLimitInfo> {
+pub fn rate_limit_from_agent_text(text: &str) -> Option<RateLimitInfo> {
     let text = text.trim();
     if text.is_empty() || text.contains('\n') || text.chars().count() > AGENT_TEXT_MAX_CHARS {
         return None;
@@ -1036,7 +1036,7 @@ pub struct DiffComment {
 }
 
 /// Terminal park reason once rate-limit auto-resume exhausts its redelivery budget.
-pub(crate) const RATE_LIMIT_EXHAUSTED_RETRIES_REASON: &str = "rate_limit_exhausted_retries";
+pub const RATE_LIMIT_EXHAUSTED_RETRIES_REASON: &str = "rate_limit_exhausted_retries";
 
 /// A state mutation, persisted verbatim in the event log.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1239,7 +1239,8 @@ pub enum Event {
     /// A background task reached a terminal state.
     BackgroundTaskFinished {
         task_id: String,
-        /// Absent in older logs, read as `Completed`.
+        /// `None` when nothing saw the end, so the task may still run, and in older logs.
+        /// Clients show it as `Completed`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         status: Option<BackgroundTaskStatus>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1367,10 +1368,25 @@ pub enum Event {
     WakeupScheduled {
         at: Timestamp,
         reason: Option<String>,
+        /// The call that asked for it. If that call fails, nothing was scheduled.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_call_id: Option<String>,
     },
     /// The agent armed the Claude SDK's `Monitor` tool.
     MonitorArmed {
         description: Option<String>,
+        /// How long the monitor can last: 0 for a background command tracked as a
+        /// task, `None` when nothing tells.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
+        /// The `Monitor` call that asked for it. If that call fails, nothing was armed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_call_id: Option<String>,
+    },
+    /// The task an armed monitor runs as, which is what ends it.
+    MonitorTaskStarted {
+        tool_call_id: String,
+        task_id: String,
     },
     /// The conversation was cleared (`/clear` or a driven reset).
     SessionCleared,
@@ -1489,7 +1505,7 @@ impl AcpState {
         }
     }
 
-    pub(crate) fn prompt_failed(&self) -> bool {
+    pub fn prompt_failed(&self) -> bool {
         matches!(
             self.sidebar_phase,
             SidebarPhase::PromptFailed | SidebarPhase::PromptFailedDisconnected
@@ -1938,10 +1954,10 @@ impl AcpState {
             Event::WorkflowRunFinished { run_id } => {
                 self.lifecycle_runs.retain(|r| r.run_id != run_id);
             }
-            Event::WakeupScheduled { at, reason } => {
+            Event::WakeupScheduled { at, reason, .. } => {
                 self.pending_wakeup = Some(PendingWakeup { at, reason });
             }
-            Event::MonitorArmed { description } => {
+            Event::MonitorArmed { description, .. } => {
                 self.armed_monitor = Some(ArmedMonitor {
                     description,
                     worked: false,
@@ -1956,6 +1972,7 @@ impl AcpState {
             | Event::ToolCallContent { .. }
             | Event::ModeSwitchFailed { .. }
             | Event::RawAgentUpdate { .. }
+            | Event::MonitorTaskStarted { .. }
             | Event::ConversationSummary { .. }
             | Event::ConversationCompactionSummary { .. } => {}
             Event::TurnStarted {
@@ -2013,7 +2030,7 @@ impl AcpState {
         self.session_notices.retain(|n| n.id == degraded);
     }
 
-    pub(crate) fn clear_turn_token(&mut self) {
+    pub fn clear_turn_token(&mut self) {
         self.turn_seq = None;
         self.turn_identity = None;
     }
@@ -2176,6 +2193,7 @@ pub fn projects_control_state(event: &Event) -> bool {
         | Event::ToolCallContent { .. }
         | Event::ModeSwitchFailed { .. }
         | Event::RawAgentUpdate { .. }
+        | Event::MonitorTaskStarted { .. }
         | Event::ConversationSummary { .. }
         | Event::ConversationCompactionSummary { .. } => false,
         Event::PlanUpdated { .. }
@@ -2260,11 +2278,11 @@ fn replace_if_some<T>(slot: &mut Option<T>, value: Option<T>) {
 }
 
 /// Event fixtures shared by every module that folds the log.
-#[cfg(test)]
-pub(crate) mod test_support {
+#[cfg(any(test, debug_assertions))]
+pub mod test_support {
     use super::Event;
 
-    pub(crate) fn prompt(text: &str) -> Event {
+    pub fn prompt(text: &str) -> Event {
         Event::UserPromptSent {
             merged_prompt_ids: Vec::new(),
             prompt_id: None,
@@ -2277,20 +2295,21 @@ pub(crate) mod test_support {
         }
     }
 
-    pub(crate) fn chunk(text: &str) -> Event {
+    pub fn chunk(text: &str) -> Event {
         Event::AgentMessageChunk {
             text: text.into(),
             message_id: None,
         }
     }
 
-    pub(crate) fn stopped(reason: &str) -> Event {
+    pub fn stopped(reason: &str) -> Event {
         Event::Stopped {
             reason: reason.into(),
             initiator: None,
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn tool_started(id: &str) -> Event {
         Event::ToolCallStarted {
             tool_call: super::ToolCall {
@@ -2307,6 +2326,7 @@ pub(crate) mod test_support {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn form_elicitation(tool_call_id: &str) -> Event {
         Event::ElicitationRequested {
             elicitation: crate::acp::elicitations::Elicitation {
@@ -2326,6 +2346,7 @@ pub(crate) mod test_support {
 
     /// Every field of a fold, with `updated_at` (the wall clock of the last
     /// apply) cleared.
+    #[cfg(test)]
     pub(crate) fn comparable(state: &super::AcpState) -> String {
         let mut state = state.clone();
         state.updated_at = crate::time::Timestamp::default();
@@ -2563,10 +2584,18 @@ mod tests {
                 Event::WakeupScheduled {
                     at: Timestamp::now(),
                     reason: None,
+                    tool_call_id: None,
                 },
                 true,
             ),
-            (Event::MonitorArmed { description: None }, true),
+            (
+                Event::MonitorArmed {
+                    description: None,
+                    timeout_ms: None,
+                    tool_call_id: None,
+                },
+                true,
+            ),
             (Event::ThinkingStarted, true),
             (
                 Event::WorkflowRunProgress {
@@ -3407,11 +3436,14 @@ mod tests {
         let at = Timestamp::now();
         let armed = || Event::MonitorArmed {
             description: Some("watch ci".into()),
+            timeout_ms: None,
+            tool_call_id: None,
         };
         let s = applied([
             Event::WakeupScheduled {
                 at,
                 reason: Some("check".into()),
+                tool_call_id: None,
             },
             armed(),
             stopped("end"),
@@ -3444,8 +3476,13 @@ mod tests {
                 Event::WakeupScheduled {
                     at: Timestamp::now(),
                     reason: None,
+                    tool_call_id: None,
                 },
-                Event::MonitorArmed { description: None },
+                Event::MonitorArmed {
+                    description: None,
+                    timeout_ms: None,
+                    tool_call_id: None,
+                },
             ]
         };
         for end in [
@@ -3776,6 +3813,8 @@ mod tests {
         };
         let monitor = || Event::MonitorArmed {
             description: Some("watch".into()),
+            timeout_ms: None,
+            tool_call_id: None,
         };
         let events = vec![
             // Steering is only ever reported in the handshake.

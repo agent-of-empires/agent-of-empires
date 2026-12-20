@@ -23,6 +23,11 @@ chrome = [
 [mode]
 line = '^(?:\x{23F5}\x{23F5}|\x{23F8})\s+(?P<label>[^(\x{00B7}]*?\son)(?:\s|$)'
 
+# The sign-in menu's heading; the last one on screen is the active dialog.
+[markers.login_heading]
+contains = ["select login method:"]
+wrap = 3
+
 # The terminal title Claude publishes over OSC: a braille or half-circle spinner
 # frame while a turn runs, a static glyph when it is over.
 [[rules]]
@@ -179,6 +184,8 @@ contains = [
 # footer), a `Press Enter to continue` page, the Bypass Permissions warning,
 # where Enter exits Claude. A box at column 0 means the text is quoted; an open
 # menu hides that box, so the sign-in heading needs its first option after it.
+# Only rows below the last heading count: a `\u276F` row that is not an option, or a
+# second `1.` row, is another dialog drawn over the menu.
 [[rules]]
 id = "setup_screen"
 state = "waiting"
@@ -187,8 +194,13 @@ region = "whole_recent"
 visible = true
 any = [
   { region = "bottom_non_empty_lines(3)", regex = ['(?i)\benter\s+to\s+continue\b'] },
-  { region = "collapsed_recent", regex = ['(?i)select login method:\s+(?:\x{276F}\s*)?1\.'] },
-  { region = "collapsed_recent", contains = ["running in bypass permissions mode", "yes, i accept"] },
+  { region = "after(login_heading)", line_regex = ['^\s*(?:\x{276F}\s*)?1\.'], not = [
+    { line_regex = ['^\s*\x{276F}\s*(?:[^\s1-9]|$)'] },
+    { line_regex = ['^\s*(?:\x{276F}\s*)?1\.'], min_lines = 2 },
+  ] },
+  { region = "collapsed_recent", contains = ["running in bypass permissions mode", "yes, i accept"], all = [
+    { region = "bottom_non_empty_lines(3)", regex = ['(?i)\benter\s+to\s+confirm\b'] },
+  ] },
 ]
 not = [{ region = "prompt_box_body", line_regex = ['^\x{276F}'] }]
 

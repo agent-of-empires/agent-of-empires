@@ -23,14 +23,14 @@ use crate::session::{Instance, ResumeIntent, SidWrite, Status};
 /// auxiliary in-memory mirror (e.g. the TUI's `instances` map) can re-sync
 /// each affected entry from the slice.
 #[derive(Debug, Default, Clone)]
-pub(crate) struct SessionIdSyncOutcome {
+pub struct SessionIdSyncOutcome {
     /// Instances whose poller observation durably changed the conversation,
     /// confirmed an OMP pin, or stored a Pi transcript path. Only a different
     /// durable sid resets `resume_probe_failed_sid`.
-    pub(crate) applied: Vec<String>,
+    pub applied: Vec<String>,
     /// Instances whose in-memory state was reloaded from disk after a
     /// CAS-Skipped persist (peer wrote a different sid first).
-    pub(crate) rolled_back: Vec<String>,
+    pub rolled_back: Vec<String>,
     /// Instances whose poller-observed sid was rejected, including a terminal
     /// durable ownership conflict, validation failure, matched exclusion, or
     /// failed persist. The tmux env mirror is republished from the in-memory
@@ -38,11 +38,11 @@ pub(crate) struct SessionIdSyncOutcome {
     pub(crate) filtered: Vec<String>,
     /// Instances whose Capture lifecycle reservation advanced the durable
     /// generation and was released during this drain.
-    pub(crate) lifecycle_advanced: Vec<String>,
+    pub lifecycle_advanced: Vec<String>,
 }
 
 impl SessionIdSyncOutcome {
-    pub(crate) fn touched(&self) -> bool {
+    pub fn touched(&self) -> bool {
         !self.applied.is_empty()
             || !self.rolled_back.is_empty()
             || !self.filtered.is_empty()
@@ -134,7 +134,7 @@ impl CaptureStorage<'_> {
 
 /// Drain and persist captures, acquiring each session's lifecycle flock around
 /// its final compare-and-set.
-pub(crate) fn drain_and_persist_session_ids(
+pub fn drain_and_persist_session_ids(
     instances: &mut [Instance],
     file_watch: &Arc<FileWatchService>,
 ) -> SessionIdSyncOutcome {
@@ -546,7 +546,7 @@ fn drain_and_persist_session_ids_inner(
 /// Bound for a non-attaching CLI launch (`aoe session start` / import
 /// `--launch`) to wait for its poller. Covers the poller's first few ~2s
 /// ticks (`POLL_INITIAL_INTERVAL`) while keeping the foreground bounded.
-pub(crate) const CLI_SESSION_ID_CAPTURE_TIMEOUT: Duration = Duration::from_secs(8);
+pub const CLI_SESSION_ID_CAPTURE_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// How often the bounded CLI capture re-drains the poller while waiting. Short
 /// enough to land the id promptly once the poller observes it, coarse enough
@@ -577,7 +577,7 @@ const CLI_CAPTURE_POLL_INTERVAL: Duration = Duration::from_millis(200);
 /// one-line waiting notice after ~1s; parallel `restart --all` workers pass
 /// `false` so their notices do not interleave. The timeout note is always
 /// printed when the final poll still produced no session id.
-pub(crate) fn capture_launched_session_id_blocking(
+pub fn capture_launched_session_id_blocking(
     inst: &mut Instance,
     file_watch: &Arc<FileWatchService>,
     timeout: Duration,
@@ -1142,6 +1142,7 @@ mod tests {
             op: crate::session::LifecycleOperation::Trash,
             generation: 1,
             at: crate::time::Timestamp::now(),
+            owner: None,
         });
         seed_instance_on_disk(profile, &instance);
         attach_poller_with_update(&mut instance, sid);

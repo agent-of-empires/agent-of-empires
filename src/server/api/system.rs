@@ -143,6 +143,74 @@ pub struct AgentInfo {
     /// Clients must not select it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub held_by_remote: bool,
+    /// A featured plugin provides this agent and is not installed. Clients must not select it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unavailable: Option<AgentUnavailable>,
+    /// The agent a new session launches when the caller names none, for this profile and no
+    /// project, resolved as a create does. At most one row; none when that agent is not
+    /// selectable (not installed, or its plugin is missing).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub default: bool,
+}
+
+#[derive(Serialize)]
+pub struct AgentUnavailable {
+    pub plugin_id: String,
+    pub install_hint: String,
+}
+
+/// Rows for featured agents whose plugin is missing. A name already `listed` keeps its own row.
+fn unavailable_agent_infos<'a>(
+    registry: &crate::plugin::PluginRegistry,
+    featured: &crate::plugin::featured::FeaturedIndex,
+    listed: impl IntoIterator<Item = &'a str>,
+) -> Vec<AgentInfo> {
+    let listed: std::collections::HashSet<&str> = listed.into_iter().collect();
+    featured
+        .provided_agents()
+        .filter(|tool| !listed.contains(tool))
+        .filter_map(|tool| {
+            let availability =
+                crate::plugin::agent_integration::agent_availability(registry, featured, tool);
+            let (
+                Some(install_hint),
+                crate::plugin::agent_integration::AgentAvailability::Unavailable {
+                    plugin_id, ..
+                },
+            ) = (availability.install_hint(), availability)
+            else {
+                return None;
+            };
+            Some(AgentInfo {
+                kind: "plugin".to_string(),
+                name: tool.to_string(),
+                display_name: tool.to_string(),
+                icon: None,
+                binary: tool.to_string(),
+                host_only: false,
+                always_yolo: false,
+                acp_always_yolo: false,
+                installed: false,
+                install_hint: install_hint.clone(),
+                oneshot_capable: false,
+                acp_capable: false,
+                acp_installed: false,
+                acp_create_ready: false,
+                acp_allowed: false,
+                acp_command: None,
+                acp_args: Vec::new(),
+                lifecycle: crate::agents::AgentLifecycle::Active,
+                acp_install_command: None,
+                structured_only: false,
+                held_by_remote: false,
+                unavailable: Some(AgentUnavailable {
+                    plugin_id,
+                    install_hint,
+                }),
+                default: false,
+            })
+        })
+        .collect()
 }
 
 /// Rows for the agents of dev plugins that `aoe serve --remote` keeps inactive: not
@@ -181,6 +249,8 @@ fn remote_held_agent_infos<'a>(
         acp_install_command: None,
         structured_only: false,
         held_by_remote: true,
+        unavailable: None,
+        default: false,
     })
     .collect()
 }
@@ -222,6 +292,8 @@ fn bundled_agent_info(
         acp_install_command: None,
         structured_only: true,
         held_by_remote: false,
+        unavailable: None,
+        default: false,
     })
 }
 
@@ -316,6 +388,8 @@ fn build_custom_agent_infos(
                 acp_install_command: None,
                 structured_only: false,
                 held_by_remote: false,
+                unavailable: None,
+                default: false,
             }
         })
         .collect();
@@ -413,6 +487,8 @@ pub async fn list_agents(
                     acp_install_command: None,
                     structured_only: false,
                     held_by_remote: false,
+                    unavailable: None,
+                    default: false,
                 }
             })
             .collect::<Vec<_>>();
@@ -458,21 +534,15 @@ pub async fn list_agents(
                     .and_then(|(prefix, _)| prefix.last().map(|word| (*word).to_owned()))
                     .unwrap_or_else(|| integration.tool.to_owned()),
                 host_only: launch.is_some_and(|launch| launch.host_only),
-                // A launch declaration decides this itself, matching the new-session
-                // dialog. Only an agent without one inherits the built-in it aliases.
-                always_yolo: match launch {
-                    Some(launch) => matches!(
-                        launch.yolo.as_ref(),
-                        Some(aoe_plugin_api::agent_integration::AgentYoloDeclaration::Always)
-                    ),
-                    None => crate::acp::runs_always_yolo(
-                        integration.tool,
-                        crate::session::View::Terminal,
-                        agent_acp_cmd,
-                        agent_detect_as,
-                    ),
-                },
-                acp_always_yolo: crate::acp::runs_always_yolo(
+                always_yolo: crate::plugin::agent_integration::runs_always_yolo(
+                    launch,
+                    integration.tool,
+                    crate::session::View::Terminal,
+                    agent_acp_cmd,
+                    agent_detect_as,
+                ),
+                acp_always_yolo: crate::plugin::agent_integration::runs_always_yolo(
+                    launch,
                     integration.tool,
                     crate::session::View::Structured,
                     agent_acp_cmd,
@@ -496,6 +566,8 @@ pub async fn list_agents(
                 acp_install_command: None,
                 structured_only: false,
                 held_by_remote: false,
+                unavailable: None,
+                default: false,
             });
         }
         agents.extend(build_custom_agent_infos(
@@ -543,12 +615,27 @@ pub async fn list_agents(
         let held =
             remote_held_agent_infos(&registry, agents.iter().map(|agent| agent.name.as_str()));
         agents.extend(held);
+        if let Ok(featured) = crate::plugin::featured::FeaturedIndex::load() {
+            let missing = unavailable_agent_infos(
+                &registry,
+                &featured,
+                agents.iter().map(|agent| agent.name.as_str()),
+            );
+            agents.extend(missing);
+        }
         agents.extend(bundled_agent_info(
             &config,
             &policy,
             data_dir.as_deref(),
             crate::acp::quickstart::bundled_ready_cached,
         ));
+        // Marked as a create resolves it, and only when a client could select that row.
+        if let Ok(name) = super::sessions::resolve_offer_tool("", None, &config) {
+            if let Some(agent) = agents.iter_mut().find(|agent| agent.name == name) {
+                agent.default =
+                    agent.unavailable.is_none() && (agent.kind == "custom" || agent.installed);
+            }
+        }
         agents
     })
     .await
@@ -732,9 +819,15 @@ fn first_leaf(patch: &serde_json::Value) -> Option<String> {
 }
 
 /// Map a schema [`PatchRejection`] to the HTTP response shape the dashboard
-/// expects. `elevation_required` mirrors the path-shape gate's 403 so the web
-/// client's interceptor fires the passphrase prompt unchanged.
+/// expects. `elevation_required` mirrors the path-shape gate's 403, header
+/// included, so the web client's interceptor fires the passphrase prompt unchanged.
 fn reject_response(rej: PatchRejection) -> axum::response::Response {
+    if matches!(rej, PatchRejection::NeedsElevation { .. }) {
+        return super::api_error_with_code_header(
+            crate::daemon::ApiErrorCode::ElevationRequired,
+            rej.message(),
+        );
+    }
     let status = StatusCode::from_u16(rej.status_code()).unwrap_or(StatusCode::BAD_REQUEST);
     (
         status,
@@ -1427,22 +1520,23 @@ pub async fn get_settings_resolved(
     )
 }
 
-/// Body of `PATCH /api/theme`. Either field may be omitted to leave it
-/// unchanged.
+/// Body of `PATCH /api/theme`. An omitted field stays unchanged.
 #[derive(serde::Deserialize)]
 pub struct ThemePatch {
     #[serde(default)]
     pub name: Option<String>,
+    /// The dashboard's own theme; empty goes back to following `name`.
+    #[serde(default)]
+    pub web_name: Option<String>,
     #[serde(default)]
     pub color_mode: Option<crate::session::config::ColorMode>,
 }
 
-/// `PATCH /api/theme` sets the global theme name and/or color mode and returns
-/// the freshly resolved theme so the caller can repaint.
+/// `PATCH /api/theme` sets the global theme names and/or color mode and returns
+/// the theme the dashboard now paints, freshly resolved.
 ///
 /// The theme is a global preference (see `config::resolve_theme_name`): it
-/// lives in the global config, never a profile, so one theme paints every
-/// surface. This is a dedicated, non-elevated write (like the tip-seen flag)
+/// lives in the global config, never a profile. This is a dedicated, non-elevated write (like the tip-seen flag)
 /// rather than routing through `PATCH /api/settings`: a cosmetic theme change
 /// must not trip the passphrase wall that guards the general settings surface
 /// (`requires_elevation` keeps profile-settings preference writes off that wall
@@ -1459,13 +1553,13 @@ pub async fn update_theme(
         Ok(b) => b,
         Err(rej) => return rej.into_response(),
     };
-    // CityHall hides the color-mode control, so only the name is writable (#7).
+    // CityHall hides the color-mode control, so only the names are writable (#7).
     if state.cityhall_mode {
         patch.color_mode = None;
     }
     // Reject an unknown name so a typo cannot silently repaint to `default`.
     // Empty is allowed and clears back to the default builtin.
-    if let Some(name) = &patch.name {
+    for name in [&patch.name, &patch.web_name].into_iter().flatten() {
         if !name.is_empty()
             && !crate::tui::styles::available_themes()
                 .iter()
@@ -1485,6 +1579,9 @@ pub async fn update_theme(
     if let Some(name) = &patch.name {
         leaves.insert("name".into(), name.clone().into());
     }
+    if let Some(web_name) = &patch.web_name {
+        leaves.insert("web_name".into(), web_name.clone().into());
+    }
     if patch.color_mode.is_some() {
         leaves.insert("color_mode".into(), true.into());
     }
@@ -1497,11 +1594,18 @@ pub async fn update_theme(
         if kept.get("name").is_none() {
             patch.name = None;
         }
+        if kept.get("web_name").is_none() {
+            patch.web_name = None;
+        }
         if kept.get("color_mode").is_none() {
             patch.color_mode = None;
         }
     }
-    let (name, mode) = (patch.name.clone(), patch.color_mode.clone());
+    let (name, web_name, mode) = (
+        patch.name.clone(),
+        patch.web_name.clone(),
+        patch.color_mode.clone(),
+    );
     let result = tokio::task::spawn_blocking(move || {
         // `update_config` re-loads via `Config::load()`, so a corrupt
         // config.toml errors out instead of being replaced with defaults.
@@ -1509,10 +1613,13 @@ pub async fn update_theme(
             if let Some(name) = patch.name {
                 config.theme.name = name;
             }
+            if let Some(web_name) = patch.web_name {
+                config.theme.web_name = web_name;
+            }
             if let Some(mode) = patch.color_mode {
                 config.theme.color_mode = mode;
             }
-            config.effective_theme_name()
+            config.effective_web_theme_name()
         })?;
         Ok::<_, anyhow::Error>(crate::tui::styles::resolve_theme(&theme_name))
     })
@@ -1525,7 +1632,7 @@ pub async fn update_theme(
     match result {
         Ok(Ok(resolved)) => match serde_json::to_value(&resolved) {
             Ok(val) => {
-                tracing::info!(target: "http.api.system", ?name, ?mode, "theme set");
+                tracing::info!(target: "http.api.system", ?name, ?web_name, ?mode, "theme set");
                 (StatusCode::OK, Json(val)).into_response()
             }
             Err(e) => {
@@ -2016,17 +2123,15 @@ pub async fn get_resolved_theme(
     Json(resolved)
 }
 
-/// `GET /api/theme/current` returns the resolved theme to paint. Theme is a
-/// global preference, not profile-merged, so this reads the global config
-/// (see `config::resolve_theme_name`); every surface paints the same theme
-/// regardless of the active session profile. Sync work runs in
-/// `spawn_blocking`.
+/// `GET /api/theme/current` returns the resolved theme the dashboard paints.
+/// Theme is a global preference, not profile-merged, so this reads the global
+/// config. Sync work runs in `spawn_blocking`.
 pub async fn get_current_theme(
     State(state): State<Arc<AppState>>,
 ) -> Json<crate::tui::styles::ResolvedTheme> {
     tracing::debug!(target: "http.api.system", profile = %*state.served_profile(), "GET /api/theme/current");
     let resolved = tokio::task::spawn_blocking(move || {
-        let name = crate::session::config::resolve_theme_name();
+        let name = crate::session::Config::load_or_warn().effective_web_theme_name();
         crate::tui::styles::resolve_theme(&name)
     })
     .await
@@ -2453,6 +2558,9 @@ pub struct ServerAbout {
     /// Resolved `acp.wrap_tool_output`: the initial line-wrap state of tool
     /// output blocks in the web UI.
     pub acp_wrap_tool_output: bool,
+    /// Resolved `acp.show_message_times`: whether the Structured view shows
+    /// when each message was sent.
+    pub acp_show_message_times: bool,
     /// Resolved value of `acp.replay_events` from the active
     /// profile's config. Per-session retention cap on the acp
     /// event log; 0 means unlimited. The web client mirrors this on
@@ -2490,6 +2598,7 @@ pub struct ServerAbout {
     /// The Daemon's OS from its build target, as `std::env::consts::OS` names it
     /// (`"linux"`, `"macos"`), so a Client can offer settings that apply on one OS only.
     pub platform: &'static str,
+    pub replaced_binary: Option<super::replaced_binary::ReplacedBinaryStatus>,
 }
 
 pub async fn get_about(State(state): State<Arc<AppState>>) -> Json<ServerAbout> {
@@ -2497,11 +2606,13 @@ pub async fn get_about(State(state): State<Arc<AppState>>) -> Json<ServerAbout> 
     let passphrase_enabled = state.login_manager.is_enabled();
     let auth_mode =
         crate::server::resolve_auth_mode(&state.token_manager, &state.login_manager).await;
+    let replaced_binary = super::replaced_binary::replaced_binary_status(&state).await;
     let _namespace = state.profile_namespace.read().await;
     let profile = state.served_profile().to_string();
     let acp_cfg = crate::session::config::profile_config::resolve_config_or_warn(&profile).acp;
     let acp_show_tool_durations = acp_cfg.show_tool_durations;
     let acp_wrap_tool_output = acp_cfg.wrap_tool_output;
+    let acp_show_message_times = acp_cfg.show_message_times;
     let acp_replay_events = acp_cfg.replay_events;
     let acp_compaction_reminder = acp_cfg.compaction_reminder;
     let acp_compaction_reminder_percent = acp_cfg.compaction_reminder_percent;
@@ -2526,6 +2637,7 @@ pub async fn get_about(State(state): State<Arc<AppState>>) -> Json<ServerAbout> 
         profile,
         acp_show_tool_durations,
         acp_wrap_tool_output,
+        acp_show_message_times,
         acp_replay_events,
         acp_compaction_reminder,
         acp_compaction_reminder_percent,
@@ -2540,6 +2652,7 @@ pub async fn get_about(State(state): State<Arc<AppState>>) -> Json<ServerAbout> 
         sleep_inhibit,
         create_boot_id: state.create_progress.boot_id().to_string(),
         platform: std::env::consts::OS,
+        replaced_binary,
     })
 }
 
@@ -4062,6 +4175,40 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
+    async fn agents_list_a_missing_featured_agent_and_one_selectable_default() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let dir = tempfile::tempdir().unwrap();
+        let index = dir.path().join("featured.toml");
+        std::fs::write(
+            &index,
+            "[plugins.\"acme.zzmissing\"]\nsource = \"gh:acme/zzmissing\"\nversions = {}\nprovides_agents = [\"zzmissing\"]\n",
+        )
+        .unwrap();
+        let _featured =
+            crate::session::test_support::EnvGuard::set(&[("AOE_FEATURED_INDEX_PATH", &index)]);
+        crate::session::config::update_config(|config| {
+            config
+                .session
+                .custom_agents
+                .insert("wrapper".into(), "pi".into());
+            config.session.default_tool = Some("wrapper".into());
+        })
+        .unwrap();
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let Ok(Json(agents)) = list_agents(State(state), Default::default()).await else {
+            panic!("list_agents failed");
+        };
+        let missing: Vec<_> = agents.iter().filter(|a| a.name == "zzmissing").collect();
+        assert_eq!(missing.len(), 1);
+        assert!(missing[0].unavailable.is_some() && !missing[0].default);
+        let defaults: Vec<_> = agents.iter().filter(|a| a.default).collect();
+        assert_eq!(defaults.len(), 1);
+        assert_eq!(defaults[0].name, "wrapper");
+        assert!(defaults[0].unavailable.is_none());
+    }
+
+    #[tokio::test]
     async fn serve_sound_serves_events_and_refuses_anything_else() {
         let resp = serve_sound(axum::extract::Path("idle".to_string())).await;
         assert_eq!(resp.status(), StatusCode::OK);
@@ -4202,6 +4349,7 @@ mod tests {
                     headers,
                     Ok(Json(ThemePatch {
                         name,
+                        web_name: None,
                         color_mode: mode,
                     })),
                 )
@@ -4233,6 +4381,34 @@ mod tests {
         let theme = crate::session::Config::load().unwrap().theme;
         assert_eq!(theme.name, name);
         assert_eq!(theme.color_mode, ColorMode::Palette);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_web_theme_paints_the_dashboard_and_leaves_the_terminal_app_alone() {
+        let home = tempfile::TempDir::new().unwrap();
+        let _home = crate::session::test_support::isolate_home(home.path());
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        // (PATCH body, the dashboard's theme after it, the terminal app's)
+        for (body, web, terminal) in [
+            (serde_json::json!({"name": "dracula"}), "dracula", "dracula"),
+            (serde_json::json!({"web_name": "light"}), "light", "dracula"),
+            (serde_json::json!({"name": "empire"}), "light", "empire"),
+            (serde_json::json!({"web_name": ""}), "empire", "empire"),
+        ] {
+            let patch = serde_json::from_value(body.clone()).unwrap();
+            let saved = update_theme(State(state.clone()), HeaderMap::new(), Ok(Json(patch)))
+                .await
+                .into_response();
+            assert_eq!(saved.status(), StatusCode::OK, "{body}");
+            let Json(painted) = get_current_theme(State(state.clone())).await;
+            assert_eq!(painted.name, web, "{body}");
+            assert_eq!(
+                crate::session::config::resolve_theme_name(),
+                terminal,
+                "{body}"
+            );
+        }
     }
 
     async fn put_default_model(
@@ -4814,5 +4990,47 @@ mod tests {
         assert_eq!(got, StatusCode::NOT_FOUND, "{body}");
         assert_eq!(body["error"], "not_found");
         assert!(!profiles.join("fresh").exists());
+    }
+
+    #[cfg(unix)]
+    async fn browse(
+        state: &Arc<AppState>,
+        path: &std::path::Path,
+        limit: Option<usize>,
+        show_hidden: bool,
+    ) -> (StatusCode, serde_json::Value) {
+        let query = BrowseQuery {
+            path: path.to_string_lossy().into_owned(),
+            limit,
+            filter: None,
+            show_hidden,
+        };
+        let response = browse_filesystem(State(state.clone()), axum::extract::Query(query))
+            .await
+            .into_response();
+        let status = response.status();
+        let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn browse_filesystem_refuses_paths_that_resolve_outside_home() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let (home, outside) = (root.join("home"), root.join("outside"));
+        std::fs::create_dir(&home).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, home.join("escape")).unwrap();
+        let _home = crate::session::test_support::isolate_home(&home);
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        for path in [outside, home.join("escape")] {
+            let (status, body) = browse(&state, &path, None, false).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{}", path.display());
+            assert_eq!(body["message"], "Path is outside the home directory");
+        }
+        let (status, _) = browse(&state, &home, None, false).await;
+        assert_eq!(status, StatusCode::OK);
     }
 }

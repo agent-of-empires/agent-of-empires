@@ -62,16 +62,38 @@ export function PluginRowColumn({ sessionId }: { sessionId: string }) {
       {entries.map((e) => {
         const text = entryText(e);
         if (!text) return null;
+        const href = safeHref(payloadStr(e, "href"));
+        const className = `max-w-32 truncate font-mono text-[11px] md:text-meta ${toneTextClass(entryTone(e))}${href ? " hover:underline" : ""}`;
+        if (!href) {
+          return (
+            <span
+              key={entryKey(e)}
+              className={className}
+              title={payloadStr(e, "tooltip") || text}
+              data-plugin-slot="row-column"
+              data-plugin-id={e.plugin_id}
+            >
+              {text}
+            </span>
+          );
+        }
+        const linkProps = pluginLinkProps(href);
         return (
-          <span
+          <a
             key={entryKey(e)}
-            className={`max-w-32 truncate font-mono text-[11px] md:text-meta ${toneTextClass(entryTone(e))}`}
+            className={className}
             title={payloadStr(e, "tooltip") || text}
             data-plugin-slot="row-column"
             data-plugin-id={e.plugin_id}
+            data-testid="plugin-row-column-link"
+            {...linkProps}
+            onClick={(ev) => {
+              ev.stopPropagation();
+              linkProps.onClick(ev);
+            }}
           >
             {text}
-          </span>
+          </a>
         );
       })}
     </span>

@@ -1,7 +1,7 @@
 //! tmux session management
 
-use anyhow::{bail, Result};
-use std::io::Write;
+use anyhow::{bail, Context, Result};
+use std::io::{Seek, Write};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -22,6 +22,9 @@ use crate::util::truncate_id;
 pub struct Session {
     name: String,
 }
+#[derive(Debug, thiserror::Error)]
+#[error("aoe-input-refused: terminal input target changed")]
+pub struct InputTargetChanged;
 
 /// How [`Session::wait_until_ready_in_unless`] ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,15 +67,27 @@ impl PaneEnvMutation {
 const SIZE_OWNER_OPT: &str = "@aoe_size_owner";
 const SIZE_OWNER_HB_OPT: &str = "@aoe_size_owner_hb";
 
+pub(crate) enum VtPipeScope<'a> {
+    Grid,
+    Unpiped,
+    Bound(&'a crate::session::LegacyToolObservation),
+}
+
 enum SizeRestore<'a> {
     None,
     Current,
     Windows(&'a [u32]),
 }
 
-struct AgentResize<'a> {
+#[derive(Clone, Copy)]
+enum ResizePane<'a> {
+    Agent(&'a AgentPaneIdentity),
+    Bound(&'a crate::session::LegacyToolObservation),
+}
+
+struct PinnedResize<'a> {
     window: u32,
-    pane: &'a AgentPaneIdentity,
+    pane: ResizePane<'a>,
     resized_windows: &'a mut Vec<u32>,
 }
 
@@ -354,11 +369,11 @@ fn chrome_rows(window_height: u16, pane_height: u16) -> u16 {
 
 /// One live-view capture of a session's window.
 #[derive(Debug, Default)]
-pub(crate) struct WindowCapture {
-    pub(crate) content: String,
-    pub(crate) cursor: Option<PaneCursor>,
+pub struct WindowCapture {
+    pub content: String,
+    pub cursor: Option<PaneCursor>,
     /// Rows of `content` that soft-wrap onto the next row, ascending.
-    pub(crate) wrapped: Vec<u32>,
+    pub wrapped: Vec<u32>,
 }
 
 /// A `capture-pane` result: its output, or `None` when tmux reported failure.
@@ -467,7 +482,7 @@ impl Session {
     /// snapshot only, never refreshing. A stale snapshot yields the derived
     /// name until the background snapshot poller refreshes it; paint must
     /// never wait on tmux.
-    pub(crate) fn resolve_name_for_display(id: &str, title: &str) -> String {
+    pub fn resolve_name_for_display(id: &str, title: &str) -> String {
         crate::tmux::agent_session_name_for_display(id, &Self::generate_name(id, title))
     }
 
@@ -487,7 +502,7 @@ impl Session {
         crate::tmux::session_exists(&self.name)
     }
 
-    pub(crate) fn exists_live(&self) -> bool {
+    pub fn exists_live(&self) -> bool {
         crate::tmux::session_exists_live(&self.name)
     }
     pub(crate) fn exists_with_deadline(&self, deadline: &crate::tmux::TmuxCommandDeadline) -> bool {
@@ -1019,7 +1034,7 @@ impl Session {
     /// Capture a pane the caller already resolved, skipping the existence and pane-id probes.
     /// `None` when the capture failed or the pane no longer belongs to this session, so a stale
     /// or moved id never reads as a blank pane.
-    pub(crate) fn capture_pane_at(&self, pane_id: &str, lines: usize) -> Option<String> {
+    pub fn capture_pane_at(&self, pane_id: &str, lines: usize) -> Option<String> {
         capture_pane_in_session(pane_id, &self.name, lines)
             .ok()
             .flatten()
@@ -1180,12 +1195,12 @@ impl Session {
         self.capture_window_composited_with_cursor_with_deadline(lines, &deadline)
     }
 
-    pub(crate) fn capture_window_composited_with_cursor_with_deadline(
+    pub fn capture_window_composited_with_cursor_with_deadline(
         &self,
         lines: usize,
         deadline: &crate::tmux::TmuxCommandDeadline,
     ) -> Result<(String, Option<PaneCursor>)> {
-        self.capture_window(lines, false, None, deadline)
+        self.capture_window(lines, false, None, None, deadline)
             .map(|capture| (capture.content, capture.cursor))
     }
 
@@ -1196,7 +1211,7 @@ impl Session {
     /// panes on every call. A pane moved to another session is
     /// followed until the live loop's 1 s pane probe drops the cache, since a
     /// membership check per capture would cost the fork this avoids.
-    pub(crate) fn capture_window_with_wraps_cached(
+    pub fn capture_window_with_wraps_cached(
         &self,
         lines: usize,
         pane0: &mut Option<String>,
@@ -1205,11 +1220,11 @@ impl Session {
         if pane0.is_none() {
             *pane0 = super::utils::first_pane_id_with_deadline(&self.name, &deadline);
         }
-        let mut capture = self.capture_window(lines, true, pane0.as_deref(), &deadline);
+        let mut capture = self.capture_window(lines, true, pane0.as_deref(), None, &deadline);
         if capture.is_err() && pane0.is_some() {
             // The cached pane may have exited; retry once with a fresh pane 0.
             *pane0 = super::utils::first_pane_id_with_deadline(&self.name, &deadline);
-            capture = self.capture_window(lines, true, pane0.as_deref(), &deadline);
+            capture = self.capture_window(lines, true, pane0.as_deref(), None, &deadline);
         }
         if !matches!(&capture, Ok(c) if !c.content.is_empty()) {
             *pane0 = None;
@@ -1217,11 +1232,38 @@ impl Session {
         capture
     }
 
+    pub fn capture_bound_window_with_wraps(
+        &self,
+        lines: usize,
+        receipt: &crate::session::LegacyToolObservation,
+    ) -> Result<WindowCapture> {
+        let deadline = crate::tmux::TmuxCommandDeadline::new();
+        self.capture_bound_window_with_deadline(lines, receipt, true, &deadline)
+    }
+
+    pub fn capture_bound_window_with_deadline(
+        &self,
+        lines: usize,
+        receipt: &crate::session::LegacyToolObservation,
+        with_wraps: bool,
+        deadline: &crate::tmux::TmuxCommandDeadline,
+    ) -> Result<WindowCapture> {
+        let pane = &receipt.identity.pane_id;
+        let capture =
+            self.capture_window(lines, with_wraps, Some(pane), Some(receipt), deadline)?;
+        anyhow::ensure!(
+            super::utils::observe_input_pane(&self.name, pane, deadline)? == *receipt,
+            InputTargetChanged
+        );
+        Ok(capture)
+    }
+
     fn capture_window(
         &self,
         lines: usize,
         with_wraps: bool,
         known_pane0: Option<&str>,
+        bound: Option<&crate::session::LegacyToolObservation>,
         deadline: &crate::tmux::TmuxCommandDeadline,
     ) -> Result<WindowCapture> {
         /// Gates the window-dimensions line. A chained `display-message` can
@@ -1241,10 +1283,19 @@ impl Session {
             None => super::utils::first_pane_id_with_deadline(&self.name, deadline)
                 .ok_or_else(|| anyhow::anyhow!("No agent pane in session {}", self.name))?,
         };
-        let window = &pane0;
+        let scoped;
+        let window = match bound {
+            Some(receipt) => {
+                scoped = format!("{}:.{pane0}", receipt.identity.session_id);
+                scoped.as_str()
+            }
+            None => pane0.as_str(),
+        };
         let start = format!("-{}", lines);
         let joined_mark = with_wraps.then(crate::tmux::wraps::sentinel);
-        let mut command = crate::tmux::tmux_command();
+        let mut command = bound.map_or_else(crate::tmux::tmux_command, |receipt| {
+            crate::tmux::tmux_query_command_for_socket(&receipt.server.socket)
+        });
         command.args([
             "display-message",
             "-p",
@@ -1258,13 +1309,13 @@ impl Session {
             "display-message",
             "-p",
             "-t",
-            &pane0,
+            window,
             "-F",
             &format!("{CURSOR_SENTINEL} {CURSOR_FMT}"),
             ";",
             "capture-pane",
             "-t",
-            &pane0,
+            window,
             "-p",
             "-e",
             // Keep trailing bg fills, matching the VT path.
@@ -1279,12 +1330,12 @@ impl Session {
                 "display-message",
                 "-p",
                 "-t",
-                &pane0,
+                window,
                 mark,
                 ";",
                 "capture-pane",
                 "-t",
-                &pane0,
+                window,
                 "-p",
                 "-J",
                 "-S",
@@ -1296,7 +1347,7 @@ impl Session {
             "display-message",
             "-p",
             "-t",
-            &pane0,
+            window,
             "-F",
             &format!("{AFTER_CURSOR_SENTINEL} {CURSOR_FMT}"),
         ]);
@@ -1364,7 +1415,7 @@ impl Session {
                         let mut rows = rows.to_vec();
                         if let Some(cursor) = &cursor {
                             crate::tmux::wraps::relink_continuations(
-                                &pane0,
+                                window,
                                 &mut rows,
                                 &wrapped,
                                 cursor.pane_height,
@@ -1396,45 +1447,34 @@ impl Session {
             return Ok(single(pane0_content, cursor));
         }
 
-        // Any failure in the split path (fork error, unparseable layout) falls
-        // back to the pane-0 bytes already in hand, so a composite that cannot
-        // be built is never worse than the old single-pane preview.
-        let Some(layout) = self.capture_window_layout_with_deadline(count, deadline) else {
+        // Keep the captured pane visible when the layout cannot be sampled.
+        let Some(mut layout) =
+            self.capture_window_layout_at(count, bound.map(|receipt| (receipt, window)), deadline)
+        else {
             return Ok(single(pane0_content, cursor));
         };
-        if layout.first_pane_id() != Some(pane0.as_str()) {
+        if bound.is_none() && layout.first_pane_id() != Some(pane0.as_str()) {
             return Ok(WindowCapture {
                 content: layout.composite(),
                 ..WindowCapture::default()
             });
         }
-        // Reuse the pane-0 bytes bracketed by the cursor probes above. The
-        // layout capture happens in a second tmux invocation, so using its
-        // pane-0 copy could otherwise pair the cursor with a later screen and
-        // paint it one row high or low while the agent scrolls.
-        let pane0_rows = layout.first_pane().map(|first| {
-            crate::tmux::vt::capture_rows_padded(
-                pane0_content.as_bytes(),
-                first.width,
-                first.height,
-            )
-        });
+        let Some(target) = layout.panes.iter_mut().find(|pane| pane.id == pane0) else {
+            return Ok(single(pane0_content, cursor));
+        };
+        // Use the cells bracketed by the cursor probes, not the later layout sample.
+        let geom = target.geom;
+        target.rows =
+            crate::tmux::vt::capture_rows_padded(pane0_content.as_bytes(), geom.width, geom.height);
         let cursor = cursor.map(|mut c| {
             c.pane_height = layout.window_height;
             c.pane_width = layout.window_width;
             c.history_size = 0;
-            // Rebasing the frame onto the window is what the renderer needs, but
-            // it also erases where pane 0 sits in it, which cursor painting and
-            // mouse forwarding both need. Carry pane 0's rectangle alongside.
-            c.composite_pane0 = layout.first_pane();
+            c.composite_pane0 = Some(geom);
             c
         });
-        let content = pane0_rows.as_deref().map_or_else(
-            || layout.composite(),
-            |rows| layout.composite_with_first_pane_rows(&pane0, rows),
-        );
         Ok(WindowCapture {
-            content,
+            content: layout.composite(),
             cursor,
             wrapped: Vec::new(),
         })
@@ -1457,9 +1497,18 @@ impl Session {
             .collect()
     }
 
-    pub(crate) fn capture_window_layout_with_deadline(
+    pub fn capture_window_layout_with_deadline(
         &self,
         count: u16,
+        deadline: &crate::tmux::TmuxCommandDeadline,
+    ) -> Option<WindowLayout> {
+        self.capture_window_layout_at(count, None, deadline)
+    }
+
+    fn capture_window_layout_at(
+        &self,
+        count: u16,
+        bound: Option<(&crate::session::LegacyToolObservation, &str)>,
         deadline: &crate::tmux::TmuxCommandDeadline,
     ) -> Option<WindowLayout> {
         /// Marks the start of each pane's segment in the chained output. Pane
@@ -1471,7 +1520,29 @@ impl Session {
         /// layout is self-contained and needs no separate probe.
         const WINDOW_SENTINEL: &str = "@@aoe-win@@";
 
-        let ids = self.all_pane_ids(count as usize, deadline);
+        let command = || {
+            bound.map_or_else(crate::tmux::tmux_command, |(receipt, _)| {
+                crate::tmux::tmux_query_command_for_socket(&receipt.server.socket)
+            })
+        };
+        let ids = match bound {
+            None => self.all_pane_ids(count as usize, deadline),
+            Some((receipt, window)) => {
+                let mut cmd = command();
+                cmd.args(["list-panes", "-t", window, "-F", "#{pane_id}"]);
+                let output = deadline.run(&mut cmd).ok()?;
+                if !output.status.success() {
+                    return None;
+                }
+                std::str::from_utf8(&output.stdout)
+                    .ok()?
+                    .lines()
+                    .filter(|id| id.starts_with('%'))
+                    .take(count as usize)
+                    .map(|id| format!("{}:.{id}", receipt.identity.session_id))
+                    .collect()
+            }
+        };
         let first_id = ids.first()?;
         let mut args: Vec<String> = vec![
             "display-message".to_string(),
@@ -1502,7 +1573,7 @@ impl Session {
             ]);
         }
 
-        let mut command = crate::tmux::tmux_command();
+        let mut command = command();
         command.args(&args);
         let output = deadline.run(&mut command).ok()?;
         if !output.status.success() {
@@ -1553,7 +1624,7 @@ impl Session {
         self.capture_plain_for_preview(lines, None)
     }
 
-    pub(crate) fn capture_plain_for_preview(
+    pub fn capture_plain_for_preview(
         &self,
         lines: usize,
         pinned_pane: Option<&AgentPaneIdentity>,
@@ -1647,7 +1718,7 @@ impl Session {
         }
     }
 
-    pub(crate) fn live_pane_target_with_deadline(
+    pub fn live_pane_target_with_deadline(
         &self,
         deadline: &crate::tmux::TmuxCommandDeadline,
     ) -> Result<String> {
@@ -1659,7 +1730,7 @@ impl Session {
     }
 
     /// Sample the foreground identity of a pane while it belongs to this session.
-    pub(crate) fn agent_pane_identity(
+    pub fn agent_pane_identity(
         &self,
         pane: &str,
         deadline: &crate::tmux::TmuxCommandDeadline,
@@ -1669,7 +1740,7 @@ impl Session {
             .map(|(identity, _)| identity))
     }
 
-    pub(crate) fn matches_agent_pane(
+    pub fn matches_agent_pane(
         &self,
         expected: &AgentPaneIdentity,
         deadline: &crate::tmux::TmuxCommandDeadline,
@@ -1682,7 +1753,7 @@ impl Session {
 
     /// Whether the pane's own process is a shell. `None` while another process has the
     /// foreground: a shell its agent opened, or a command run from its shell.
-    pub(crate) fn pane_process_is_shell(
+    pub fn pane_process_is_shell(
         &self,
         pane: &str,
         deadline: &crate::tmux::TmuxCommandDeadline,
@@ -1810,7 +1881,7 @@ impl Session {
             })
     }
 
-    pub(crate) fn capture_pane_with_cursor_with_deadline(
+    pub fn capture_pane_with_cursor_with_deadline(
         &self,
         lines: usize,
         pinned_pane: Option<&AgentPaneIdentity>,
@@ -1988,46 +2059,127 @@ impl Session {
 
         let target =
             self.live_pane_target_with_deadline(&crate::tmux::TmuxCommandDeadline::new())?;
-        Self::send_keys_to(InputPane::Resolved(&target), text, enter_delay_ms, None)
+        Self::send_keys_to(InputPane::Resolved(&target), text, enter_delay_ms, || {})
     }
 
-    /// [`Self::send_keys_with_delay`] to exactly `pane`, a `#{pane_id}`: text and Enter
-    /// reach the pane that was checked while it is still in this session, or fail. A pane moved
-    /// out after its text was typed keeps the text unsubmitted, rather than submitting it to
-    /// another session's agent.
+    /// Send text and Enter to the selected physical pane, not a later replacement.
     pub fn send_keys_to_pane(&self, pane: &str, text: &str, enter_delay_ms: u64) -> Result<()> {
-        if !self.holds_pane(pane) {
-            bail!("tmux pane '{pane}' is no longer in session {}", self.name);
-        }
-        Self::send_keys_to(InputPane::Resolved(pane), text, enter_delay_ms, Some(self))
+        let receipt = self.observe_input_pane(pane)?;
+        Self::send_keys_to_observed_pane(&receipt, text, enter_delay_ms, || {})
     }
 
     /// Submit only while the receipt's pane still holds a live agent, including after the delay.
-    pub(crate) fn send_keys_to_agent_pane(
+    pub fn send_keys_to_agent_pane(
         &self,
         pane: &AgentPaneIdentity,
+        receipt: &crate::session::LegacyToolObservation,
         text: &str,
         enter_delay_ms: u64,
     ) -> Result<()> {
-        Self::send_keys_to(InputPane::Agent(self, pane), text, enter_delay_ms, None)
-    }
-
-    fn holds_pane(&self, pane: &str) -> bool {
-        super::utils::session_holds_pane(
-            &self.name,
-            None,
-            pane,
-            &crate::tmux::TmuxCommandDeadline::new(),
+        Self::send_keys_to(
+            InputPane::Agent(self, pane, receipt),
+            text,
+            enter_delay_ms,
+            || {},
         )
     }
 
-    /// `checked`, when set, is the session `target` must still be in for Enter.
+    pub fn observe_input_pane(&self, pane: &str) -> Result<crate::session::LegacyToolObservation> {
+        super::utils::observe_input_pane(&self.name, pane, &crate::tmux::TmuxCommandDeadline::new())
+    }
+
+    pub fn send_keys_to_observed_pane(
+        receipt: &crate::session::LegacyToolObservation,
+        text: &str,
+        enter_delay_ms: u64,
+        on_text: impl FnMut(),
+    ) -> Result<()> {
+        Self::send_keys_to(InputPane::Observed(receipt), text, enter_delay_ms, on_text)
+    }
+
     fn send_keys_to(
         input: InputPane<'_>,
         text: &str,
         enter_delay_ms: u64,
-        checked: Option<&Self>,
+        mut on_text: impl FnMut(),
     ) -> Result<()> {
+        let target = input.id();
+        Self::send_input_body(input, text, &mut on_text)?;
+        if enter_delay_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(enter_delay_ms));
+        }
+        #[cfg(any(test, debug_assertions))]
+        crate::tmux::test_helpers::after_text_typed(target);
+        let result = input.send_keys(&["Enter"]);
+        if matches!(input, InputPane::Agent(..)) {
+            result
+        } else {
+            result.with_context(|| format!("did not submit text in tmux pane '{target}'"))
+        }
+    }
+
+    pub fn send_observed_input_body(
+        receipt: &crate::session::LegacyToolObservation,
+        text: &str,
+        submit: bool,
+    ) -> Result<()> {
+        let input = InputPane::Observed(receipt);
+        if submit {
+            Self::send_input_body(input, text, || {})
+        } else {
+            input.paste(text)
+        }
+    }
+
+    pub fn submit_observed_input(receipt: &crate::session::LegacyToolObservation) -> Result<()> {
+        Self::guarded_input(receipt, "send-keys", &["Enter"])
+    }
+
+    pub fn send_observed_input_bytes(
+        receipt: &crate::session::LegacyToolObservation,
+        bytes: &[u8],
+        accepted: impl FnOnce(),
+    ) -> Result<()> {
+        let mut accepted = Some(accepted);
+        Self::send_guarded_raw_bytes(
+            receipt,
+            bytes,
+            || Ok(()),
+            || {
+                if let Some(accepted) = accepted.take() {
+                    accepted();
+                }
+            },
+        )
+    }
+
+    pub(crate) fn send_observed_input_bytes_while(
+        receipt: &crate::session::LegacyToolObservation,
+        bytes: &[u8],
+        before_chunk: impl FnMut() -> Result<()>,
+    ) -> Result<()> {
+        Self::send_guarded_raw_bytes(receipt, bytes, before_chunk, || {})
+    }
+
+    fn send_guarded_raw_bytes(
+        receipt: &crate::session::LegacyToolObservation,
+        bytes: &[u8],
+        mut before_chunk: impl FnMut() -> Result<()>,
+        mut on_chunk: impl FnMut(),
+    ) -> Result<()> {
+        for chunk in bytes.chunks(MAX_RAW_BYTES_PER_SEND) {
+            let hex: Vec<_> = chunk.iter().map(|b| format!("{b:02x}")).collect();
+            let mut args = Vec::with_capacity(hex.len() + 1);
+            args.push("-H");
+            args.extend(hex.iter().map(String::as_str));
+            before_chunk()?;
+            Self::guarded_input(receipt, "send-keys", &args)?;
+            on_chunk();
+        }
+        Ok(())
+    }
+
+    fn send_input_body(input: InputPane<'_>, text: &str, mut on_text: impl FnMut()) -> Result<()> {
         let target = input.id();
         let delivery = submit_text(text);
         tracing::debug!(target: "tmux.command",
@@ -2040,25 +2192,151 @@ impl Session {
 
         match delivery {
             SubmitText::Paste(text) => input.paste(text)?,
-            SubmitText::Literal(payload) => input.send_literal(&payload)?,
-        }
-
-        if enter_delay_ms > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(enter_delay_ms));
-        }
-        #[cfg(test)]
-        crate::tmux::test_helpers::after_text_typed(target);
-        if let Some(session) = checked {
-            if !session.holds_pane(target) {
-                bail!(
-                    "typed into tmux pane '{target}' but did not submit it: the pane is no longer \
-                     in session {}",
-                    session.name
-                );
+            SubmitText::Literal(payload) => {
+                if let InputPane::Observed(receipt) = input {
+                    return Self::send_guarded_raw_bytes(
+                        receipt,
+                        payload.as_bytes(),
+                        || Ok(()),
+                        on_text,
+                    );
+                }
+                input.send_literal(&payload)?;
             }
         }
+        on_text();
 
-        input.send_keys(&["Enter"])
+        Ok(())
+    }
+
+    fn guarded_input(
+        receipt: &crate::session::LegacyToolObservation,
+        verb: &str,
+        args: &[&str],
+    ) -> Result<()> {
+        Self::guarded_input_with_deadline(
+            receipt,
+            verb,
+            args,
+            &crate::tmux::TmuxCommandDeadline::new(),
+        )
+    }
+
+    fn input_scope(receipt: &crate::session::LegacyToolObservation) -> Result<(String, String)> {
+        let identity = &receipt.identity;
+        let server = &receipt.server;
+        anyhow::ensure!(
+            crate::process::process_birth_identity(server.pid)?.as_ref() == Some(&server.birth),
+            InputTargetChanged
+        );
+        let pane_pid = identity
+            .pane_pid
+            .context("terminal pane process is unknown")?;
+        let session = Self::tmux_format_literal(&identity.session_id);
+        let pane = Self::tmux_format_literal(&identity.pane_id);
+        let socket = Self::tmux_format_literal(&server.socket);
+        let ownership =
+            format!("#{{&&:#{{==:#{{session_id}},{session}}},#{{==:#{{pane_id}},{pane}}}}}");
+        let process = format!("#{{&&:#{{==:#{{pane_dead}},0}},#{{==:#{{pane_pid}},{pane_pid}}}}}");
+        let server_guard = format!(
+            "#{{&&:#{{==:#{{pid}},{}}},#{{==:#{{socket_path}},{socket}}}}}",
+            server.pid
+        );
+        let condition = format!("#{{&&:{ownership},#{{&&:{process},{server_guard}}}}}");
+        let target = format!("{}:.{}", identity.session_id, identity.pane_id);
+        Ok((target, condition))
+    }
+
+    fn guarded_input_with_deadline(
+        receipt: &crate::session::LegacyToolObservation,
+        verb: &str,
+        args: &[&str],
+        deadline: &crate::tmux::TmuxCommandDeadline,
+    ) -> Result<()> {
+        Self::write_to_receipt(receipt, None, verb, args.iter().copied(), deadline)
+    }
+
+    fn write_to_receipt<'a>(
+        receipt: &crate::session::LegacyToolObservation,
+        foreground: Option<&AgentPaneIdentity>,
+        verb: &str,
+        args: impl Iterator<Item = &'a str>,
+        deadline: &crate::tmux::TmuxCommandDeadline,
+    ) -> Result<()> {
+        let (target, mut condition) = Self::input_scope(receipt)?;
+        let target_word = InputPane::word(&target);
+        let refused = "display-message -p aoe-input-refused";
+        let mut effect = format!("{verb} -t {target_word}");
+        for arg in args {
+            effect.push(' ');
+            effect.push_str(&InputPane::word(arg));
+        }
+        effect.push_str(" ; display-message -p aoe-input-accepted");
+        if let Some(pane) = foreground {
+            anyhow::ensure!(
+                receipt.identity.pane_id == pane.pane_id
+                    && receipt.identity.pane_pid == Some(pane.pane_pid),
+                InputTargetChanged
+            );
+            condition = format!(
+                "#{{&&:{condition},#{{==:#{{pane_current_command}},{}}}}}",
+                Self::tmux_format_literal(&pane.foreground_command)
+            );
+        }
+        condition = format!("#{{&&:{condition},#{{==:#{{pane_input_off}},0}}}}");
+        if verb == "send-keys" {
+            condition = format!("#{{&&:{condition},#{{==:#{{synchronize-panes}},0}}}}");
+        }
+        if matches!(verb, "send-keys" | "paste-buffer") {
+            let post_mode = format!("#{{&&:{condition},#{{==:#{{pane_in_mode}},0}}}}");
+            let quit = InputPane::quoted(&format!("copy-mode -q -t {target_word}"));
+            // Mode-exit hooks can change the target or synchronization.
+            effect = format!(
+                "if-shell -t {target_word} -F '#{{!=:#{{pane_in_mode}},0}}' {quit} ; if-shell -t {target_word} -F {} {} {}",
+                InputPane::quoted(&post_mode),
+                InputPane::quoted(&effect),
+                InputPane::quoted(refused)
+            );
+        }
+        if let Some(pane) = foreground {
+            // Recheck the receipt in tmux's command queue after the foreground shell probe.
+            let guarded_effect = format!(
+                "if-shell -t {} -F {} {}",
+                InputPane::word(&target),
+                InputPane::quoted(&condition),
+                InputPane::quoted(&effect)
+            );
+            effect = format!(
+                "if-shell {} {}",
+                Self::tmux_command_string_literal(&InputPane::foreground_check(pane)),
+                InputPane::quoted(&guarded_effect)
+            );
+        }
+        let mut command = crate::tmux::tmux_query_command_for_socket(&receipt.server.socket);
+        command.args([
+            "if-shell", "-t", &target, "-F", &condition, &effect, refused,
+        ]);
+        let output = deadline.run(&mut command)?;
+        if foreground.is_some() {
+            anyhow::ensure!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout)
+                        .lines()
+                        .any(|line| line.trim() == "aoe-input-accepted"),
+                "The confirmed agent process changed before input could be delivered"
+            );
+            return Ok(());
+        }
+        if output.status.success() && output.stdout == b"aoe-input-refused\n" {
+            return Err(InputTargetChanged.into());
+        }
+        anyhow::ensure!(
+            output.status.success() && output.stdout == b"aoe-input-accepted\n",
+            "terminal input was not acknowledged: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
     }
 
     /// Send exactly these tokens, with no implicit Enter, to answer an agent's own
@@ -2105,7 +2383,7 @@ impl Session {
 
     /// Restore automatic sizing for `windows`, except the session's current
     /// window: a surface that took over sizes that one and must keep it.
-    pub(crate) fn restore_automatic_size_except(&self, windows: &[u32]) {
+    pub fn restore_automatic_size_except(&self, windows: &[u32]) {
         let deadline = crate::tmux::TmuxCommandDeadline::new();
         let mut probe = crate::tmux::tmux_command();
         probe.args([
@@ -2579,7 +2857,7 @@ impl Session {
     fn resize_window_if_format_with_deadline(
         &self,
         condition: &str,
-        pinned: Option<(u32, &AgentPaneIdentity)>,
+        pinned: Option<(u32, ResizePane<'_>)>,
         cols: u16,
         rows: u16,
         deadline: &crate::tmux::TmuxCommandDeadline,
@@ -2589,16 +2867,23 @@ impl Session {
         }
         let (pane_target, window_target, guard_target, condition) = match pinned {
             Some((window, pane)) => {
-                let window = format!("={}:@{window}", self.name);
-                let target = format!("{window}.{}", pane.pane_id);
-                let pane_matches = format!(
-                    "#{{&&:#{{==:#{{pane_id}},{}}},#{{==:#{{pane_pid}},{}}}}}",
-                    pane.pane_id, pane.pane_pid,
-                );
+                let window_target = format!("={}:@{window}", self.name);
+                let (target, pane_matches) = match pane {
+                    ResizePane::Agent(pane) => (
+                        format!("{window_target}.{}", pane.pane_id),
+                        format!(
+                            "#{{&&:#{{==:#{{pane_id}},{}}},#{{==:#{{pane_pid}},{}}}}}",
+                            pane.pane_id, pane.pane_pid,
+                        ),
+                    ),
+                    ResizePane::Bound(receipt) => Self::input_scope(receipt).ok()?,
+                };
+                let window_matches = format!("#{{==:#{{window_id}},@{window}}}");
+                let pane_matches = format!("#{{&&:{pane_matches},{window_matches}}}");
                 let guard = format!("#{{&&:{condition},{pane_matches}}}");
                 (
                     target.clone(),
-                    window,
+                    window_target,
                     target,
                     std::borrow::Cow::Owned(guard),
                 )
@@ -2679,22 +2964,31 @@ impl Session {
         pane_id: &str,
         flags: &str,
         pipe_command: &str,
-        require_unpiped: bool,
+        scope: VtPipeScope<'_>,
         deadline: &crate::tmux::TmuxCommandDeadline,
     ) -> bool {
         let owner_format = Self::tmux_format_literal(owner_id);
         let owner_condition = format!("#{{==:#{{{VT_OWNER_OPT}}},{owner_format}}}");
-        // `pane_pipe` resolves against the target, so the guard targets the
-        // pane. A user's own pipe-pane must not be replaced.
-        let (condition, if_target) = if require_unpiped {
-            (
-                format!("#{{&&:{owner_condition},#{{==:#{{pane_pipe}},0}}}}"),
-                pane_id.to_string(),
-            )
-        } else {
-            (owner_condition, format!("={}:", self.name))
+        let unpiped = || format!("#{{&&:{owner_condition},#{{==:#{{pane_pipe}},0}}}}");
+        let (condition, if_target, target) = match scope {
+            VtPipeScope::Grid => (
+                owner_condition,
+                format!("={}:", self.name),
+                pane_id.to_owned(),
+            ),
+            VtPipeScope::Unpiped => (unpiped(), pane_id.to_owned(), pane_id.to_owned()),
+            VtPipeScope::Bound(receipt) => {
+                let Ok((target, scope)) = Self::input_scope(receipt) else {
+                    return false;
+                };
+                (
+                    format!("#{{&&:{},{scope}}}", unpiped()),
+                    target.clone(),
+                    target,
+                )
+            }
         };
-        let target = Self::tmux_command_string_literal(pane_id);
+        let target = Self::tmux_command_string_literal(&target);
         let session_target = Self::tmux_command_string_literal(&format!("={}:", self.name));
         let pipe_command = Self::tmux_command_string_literal(pipe_command);
         let owner_command = Self::tmux_command_string_literal(owner_id);
@@ -2807,7 +3101,7 @@ impl Session {
         self.resize_at_if_owner_with_deadline(owner_id, cols, rows, None, deadline)
     }
 
-    pub(crate) fn resize_agent_window_if_owner(
+    pub fn resize_agent_window_if_owner(
         &self,
         pane: &AgentPaneIdentity,
         owner_id: &str,
@@ -2821,13 +3115,67 @@ impl Session {
             owner_id,
             cols,
             rows,
-            Some(AgentResize {
+            Some(PinnedResize {
                 window,
-                pane,
+                pane: ResizePane::Agent(pane),
                 resized_windows,
             }),
             &deadline,
         ))
+    }
+
+    pub fn resize_bound_window_if_owner(
+        &self,
+        receipt: &crate::session::LegacyToolObservation,
+        owner_id: &str,
+        cols: u16,
+        rows: u16,
+        resized_windows: &mut Vec<u32>,
+    ) -> Result<bool> {
+        self.resize_bound_window_with(receipt, owner_id, cols, rows, resized_windows, || {})
+    }
+
+    fn resize_bound_window_with(
+        &self,
+        receipt: &crate::session::LegacyToolObservation,
+        owner_id: &str,
+        cols: u16,
+        rows: u16,
+        resized_windows: &mut Vec<u32>,
+        after_lookup: impl FnOnce(),
+    ) -> Result<bool> {
+        let deadline = crate::tmux::TmuxCommandDeadline::new();
+        let window = Self::bound_window_id(receipt, &deadline)?;
+        after_lookup();
+        Ok(self.resize_at_if_owner_with_deadline(
+            owner_id,
+            cols,
+            rows,
+            Some(PinnedResize {
+                window,
+                pane: ResizePane::Bound(receipt),
+                resized_windows,
+            }),
+            &deadline,
+        ))
+    }
+
+    fn bound_window_id(
+        receipt: &crate::session::LegacyToolObservation,
+        deadline: &crate::tmux::TmuxCommandDeadline,
+    ) -> Result<u32> {
+        let (target, condition) = Self::input_scope(receipt)?;
+        let word = Self::tmux_command_string_literal(&target);
+        let show = format!("display-message -p -t {word} '#{{window_id}}'");
+        let mut query = crate::tmux::tmux_query_command_for_socket(&receipt.server.socket);
+        query.args(["if-shell", "-t", &target, "-F", &condition, &show]);
+        let output = deadline.run(&mut query)?;
+        Ok(std::str::from_utf8(&output.stdout)?
+            .trim()
+            .strip_prefix('@')
+            .filter(|_| output.status.success())
+            .ok_or(InputTargetChanged)?
+            .parse::<u32>()?)
     }
 
     fn resize_at_if_owner_with_deadline(
@@ -2835,7 +3183,7 @@ impl Session {
         owner_id: &str,
         cols: u16,
         rows: u16,
-        mut pinned: Option<AgentResize<'_>>,
+        mut pinned: Option<PinnedResize<'_>>,
         deadline: &crate::tmux::TmuxCommandDeadline,
     ) -> bool {
         loop {
@@ -2865,6 +3213,21 @@ impl Session {
                 .is_some()
             {
                 return true;
+            }
+
+            // A move invalidates the window, not this pane's size lease.
+            if pinned.as_mut().is_some_and(|resize| {
+                let ResizePane::Bound(receipt) = resize.pane else {
+                    return false;
+                };
+                let Ok(window) = Self::bound_window_id(receipt, deadline) else {
+                    return false;
+                };
+                let moved = resize.window != window;
+                resize.window = window;
+                moved
+            }) {
+                continue;
             }
 
             let restore = pinned.as_ref().map_or(SizeRestore::Current, |resize| {
@@ -3008,7 +3371,7 @@ impl Session {
         self.release_size_owner_and_restore(owner_id, SizeRestore::Current);
     }
 
-    pub(crate) fn release_size_owner_for_windows(&self, owner_id: &str, windows: &[u32]) {
+    pub fn release_size_owner_for_windows(&self, owner_id: &str, windows: &[u32]) {
         self.release_size_owner_and_restore(owner_id, SizeRestore::Windows(windows));
     }
 
@@ -3067,21 +3430,32 @@ impl Session {
 
 /// One physical destination for every write, including the parts of a split payload.
 #[derive(Clone, Copy)]
-pub(crate) enum InputPane<'a> {
+pub enum InputPane<'a> {
     Resolved(&'a str),
-    Agent(&'a Session, &'a AgentPaneIdentity),
+    Agent(
+        &'a Session,
+        &'a AgentPaneIdentity,
+        &'a crate::session::LegacyToolObservation,
+    ),
+    Observed(&'a crate::session::LegacyToolObservation),
 }
 
 impl<'a> InputPane<'a> {
     fn id(self) -> &'a str {
         match self {
             Self::Resolved(id) => id,
-            Self::Agent(_, pane) => &pane.pane_id,
+            Self::Agent(_, pane, _) => &pane.pane_id,
+            Self::Observed(receipt) => &receipt.identity.pane_id,
         }
     }
 
     pub(crate) fn checked_id(self) -> Result<&'a str> {
-        if let Self::Agent(session, pane) = self {
+        if let Self::Agent(session, pane, receipt) = self {
+            anyhow::ensure!(
+                receipt.identity.pane_id == pane.pane_id
+                    && receipt.identity.pane_pid == Some(pane.pane_pid),
+                InputTargetChanged
+            );
             anyhow::ensure!(
                 session.matches_agent_pane(pane, &crate::tmux::TmuxCommandDeadline::new())?,
                 "The confirmed agent process changed before input could be delivered"
@@ -3090,8 +3464,8 @@ impl<'a> InputPane<'a> {
         Ok(self.id())
     }
 
-    pub(crate) fn send_literal(self, text: &str) -> Result<()> {
-        if matches!(self, Self::Agent(_, _)) {
+    pub fn send_literal(self, text: &str) -> Result<()> {
+        if !matches!(self, Self::Resolved(_)) {
             // Hex bytes keep the payload out of tmux command parsing and carry
             // any `;` or newline verbatim through the guarded write.
             return self.send_raw_bytes(text.as_bytes());
@@ -3107,60 +3481,118 @@ impl<'a> InputPane<'a> {
     }
 
     pub(crate) fn send_raw_bytes(self, bytes: &[u8]) -> Result<()> {
+        self.send_raw_bytes_while(bytes, || Ok(()))
+    }
+
+    pub fn send_raw_bytes_while(
+        self,
+        bytes: &[u8],
+        mut before_chunk: impl FnMut() -> Result<()>,
+    ) -> Result<()> {
+        if let Self::Observed(receipt) = self {
+            return Session::send_observed_input_bytes_while(receipt, bytes, before_chunk);
+        }
         for batch in raw_byte_batches(bytes) {
             let mut argv: Vec<String> = ["send-keys", "-t", self.checked_id()?, "-H"]
                 .map(String::from)
                 .to_vec();
             argv.extend(batch);
-            self.apply(&argv)?;
+            before_chunk()?;
+            self.apply(&argv, &crate::tmux::TmuxCommandDeadline::new())?;
         }
         Ok(())
     }
 
-    /// The named buffer belongs to this paste; delete it even if the agent is lost after loading.
     pub(crate) fn paste(self, text: &str) -> Result<()> {
+        self.paste_while(text, || Ok(()))
+    }
+
+    /// The named buffer belongs to this paste; delete it even if authorization is lost after loading.
+    pub fn paste_while(self, text: &str, authorize: impl FnOnce() -> Result<()>) -> Result<()> {
         static SEND_COUNTER: AtomicU64 = AtomicU64::new(0);
         let seq = SEND_COUNTER.fetch_add(1, Ordering::Relaxed);
         let buf_name = format!("aoe-send-{}-{}", std::process::id(), seq);
+        let command = || match self {
+            Self::Observed(receipt) | Self::Agent(_, _, receipt) => {
+                crate::tmux::tmux_query_command_for_socket(&receipt.server.socket)
+            }
+            _ => crate::tmux::tmux_command(),
+        };
+        Self::paste_with_buffer(
+            text,
+            &buf_name,
+            &crate::tmux::TmuxCommandDeadline::new(),
+            command,
+            |deadline| {
+                let args = ["-d", "-p", "-b", &buf_name];
+                if let Self::Observed(receipt) = self {
+                    authorize()?;
+                    return Session::guarded_input_with_deadline(
+                        receipt,
+                        "paste-buffer",
+                        &args,
+                        deadline,
+                    );
+                }
+                let pane = self.checked_id()?;
+                let argv =
+                    ["paste-buffer", "-t", pane, "-d", "-p", "-b", &buf_name].map(String::from);
+                authorize()?;
+                if matches!(self, Self::Agent(..)) {
+                    return self.apply(&argv, deadline);
+                }
+                let output = deadline.run(command().args(argv))?;
+                anyhow::ensure!(
+                    output.status.success(),
+                    "tmux paste-buffer failed: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                Ok(())
+            },
+        )
+    }
 
-        let mut child = crate::tmux::tmux_command()
-            .args(["load-buffer", "-b", &buf_name, "-"])
-            .stdin(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(text.as_bytes())?;
-        }
-        let status = child.wait()?;
-        if !status.success() {
-            bail!("tmux load-buffer failed (status={:?})", status.code());
-        }
-
-        let result = self.checked_id().and_then(|pane| {
-            self.apply(&[
-                "paste-buffer".into(),
-                "-d".into(),
-                "-p".into(),
-                "-b".into(),
-                buf_name.clone(),
-                "-t".into(),
-                pane.to_owned(),
-            ])
-        });
+    fn paste_with_buffer(
+        text: &str,
+        buf_name: &str,
+        deadline: &crate::tmux::TmuxCommandDeadline,
+        command: impl Fn() -> std::process::Command,
+        effect: impl FnOnce(&crate::tmux::TmuxCommandDeadline) -> Result<()>,
+    ) -> Result<()> {
+        // A regular stdin file cannot block on pipe capacity if the client stops reading.
+        let mut input = tempfile::tempfile()?;
+        input.write_all(text.as_bytes())?;
+        input.rewind()?;
+        let result = (|| {
+            let output = deadline.run_with_stdin(
+                command().args(["load-buffer", "-b", buf_name, "-"]),
+                Stdio::from(input),
+            )?;
+            anyhow::ensure!(
+                output.status.success(),
+                "tmux load-buffer failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            effect(deadline)
+        })();
         if result.is_err() {
-            let _ = crate::tmux::tmux_command()
-                .args(["delete-buffer", "-b", &buf_name])
-                .output();
+            let cleanup = crate::tmux::TmuxCommandDeadline::until(
+                std::time::Instant::now() + std::time::Duration::from_secs(1),
+            );
+            let _ = cleanup.run(command().args(["delete-buffer", "-b", buf_name]));
         }
         result
     }
 
-    pub(crate) fn send_keys(self, args: &[&str]) -> Result<()> {
+    pub fn send_keys(self, args: &[&str]) -> Result<()> {
+        if let Self::Observed(receipt) = self {
+            return Session::guarded_input(receipt, "send-keys", args);
+        }
         let mut argv: Vec<String> = ["send-keys", "-t", self.checked_id()?]
             .map(String::from)
             .to_vec();
         argv.extend(args.iter().map(|arg| (*arg).to_owned()));
-        self.apply(&argv)
+        self.apply(&argv, &crate::tmux::TmuxCommandDeadline::new())
     }
 
     /// Run one tmux write. For a receipt pane a shell check re-reads the
@@ -3171,9 +3603,9 @@ impl<'a> InputPane<'a> {
     /// A pane cannot be written atomically with a process check: a handoff after
     /// that last comparison, or one during the shell check to a process with the
     /// same command name, still receives the write.
-    fn apply(self, argv: &[String]) -> Result<()> {
-        let Some(pane) = self.receipt_pane() else {
-            let output = crate::tmux::tmux_command().args(argv).output()?;
+    fn apply(self, argv: &[String], deadline: &crate::tmux::TmuxCommandDeadline) -> Result<()> {
+        let Self::Agent(_, pane, receipt) = self else {
+            let output = deadline.run(crate::tmux::tmux_command().args(argv))?;
             if !output.status.success() {
                 bail!(
                     "Failed to send keys: {}",
@@ -3182,51 +3614,13 @@ impl<'a> InputPane<'a> {
             }
             return Ok(());
         };
-        let mut send = String::new();
-        for (index, word) in argv.iter().enumerate() {
-            if index > 0 {
-                send.push(' ');
-            }
-            send.push_str(&Self::word(word));
-        }
-        send.push_str(" ; display-message -p aoe-input-applied");
-        let guard = format!(
-            "#{{&&:#{{==:#{{pane_id}},{}}},#{{&&:#{{==:#{{pane_pid}},{}}},#{{==:#{{pane_current_command}},{}}}}}}}",
-            pane.pane_id,
-            pane.pane_pid,
-            Session::tmux_format_literal(&pane.foreground_command)
-        );
-        // The shell check runs outside tmux's command queue, so a stopped agent can
-        // hand the terminal back to its shell meanwhile and still pass the check.
-        let guarded_send = format!(
-            "if-shell -t {} -F {} {}",
-            Self::word(self.id()),
-            Self::quoted(&guard),
-            Self::quoted(&send)
-        );
-        let branch = format!(
-            "if-shell {} {}",
-            Session::tmux_command_string_literal(&Self::foreground_check(pane)),
-            Self::quoted(&guarded_send)
-        );
-        let output = crate::tmux::tmux_command()
-            .args(["if-shell", "-t", self.id(), "-F", &guard, &branch])
-            .output()?;
-        if !output.status.success()
-            || !String::from_utf8_lossy(&output.stdout)
-                .lines()
-                .any(|line| line.trim() == "aoe-input-applied")
-        {
-            bail!("The confirmed agent process changed before input could be delivered");
-        }
-        Ok(())
-    }
-
-    fn receipt_pane(self) -> Option<&'a crate::daemon::AgentPaneIdentity> {
-        match self {
-            Self::Resolved(_) => None,
-            Self::Agent(_, pane) => Some(pane),
-        }
+        Session::write_to_receipt(
+            receipt,
+            Some(pane),
+            &argv[0],
+            argv[3..].iter().map(String::as_str),
+            deadline,
+        )
     }
 
     /// Shell check run by tmux before the write: the probed process must still
@@ -3275,7 +3669,7 @@ impl<'a> InputPane<'a> {
     pub(crate) fn send_guarded_for_test(self, args: &[&str]) -> Result<()> {
         let mut argv: Vec<String> = ["send-keys", "-t", self.id()].map(String::from).to_vec();
         argv.extend(args.iter().map(|arg| (*arg).to_owned()));
-        self.apply(&argv)
+        self.apply(&argv, &crate::tmux::TmuxCommandDeadline::new())
     }
 }
 
@@ -4086,6 +4480,7 @@ mod tests {
         wait_for_pane_command(&pane, "cat");
 
         let identity = super::super::test_helpers::observe_test_agent(fixture.name(), &pane);
+        let receipt = session.observe_input_pane(&pane).unwrap();
         let original_pid = pane_field(&pane, "#{pane_pid}");
         let target = pane.clone();
         let name = fixture.name().to_owned();
@@ -4102,7 +4497,7 @@ mod tests {
             assert_eq!(pane_field(&target, "#{pane_pid}"), original_pid);
         });
         let error = session
-            .send_keys_to_agent_pane(&identity, "marker", 0)
+            .send_keys_to_agent_pane(&identity, &receipt, "marker", 0)
             .unwrap_err();
         assert!(
             error
@@ -4126,11 +4521,12 @@ mod tests {
         let pane = only_pane_id(fixture.name());
         wait_for_pane_command(&pane, "cat");
         let identity = super::super::test_helpers::observe_test_agent(fixture.name(), &pane);
+        let receipt = session.observe_input_pane(&pane).unwrap();
 
         let mut sent = 0;
         // One full batch, then a payload split over two.
         for bytes in [super::MAX_RAW_BYTES_PER_SEND, 4500] {
-            super::InputPane::Agent(&session, &identity)
+            super::InputPane::Agent(&session, &identity, &receipt)
                 .send_literal(&"A".repeat(bytes))
                 .expect("a guarded batch must stay under tmux's command limit");
             sent += bytes;
@@ -4158,6 +4554,7 @@ mod tests {
         // The probe accepted this foreground `cat`; a second `cat` replaces it
         // under the same pane leader and command name.
         let identity = super::super::test_helpers::observe_test_agent(fixture.name(), &pane);
+        let receipt = session.observe_input_pane(&pane).unwrap();
         super::InputPane::Resolved(&pane)
             .send_keys(&["C-u"])
             .unwrap();
@@ -4167,7 +4564,7 @@ mod tests {
         wait_for_pane_text(&session, "SECOND_FOREGROUND");
         wait_for_pane_command(&pane, "cat");
 
-        let error = super::InputPane::Agent(&session, &identity)
+        let error = super::InputPane::Agent(&session, &identity, &receipt)
             .send_guarded_for_test(&["-l", "--", "stale"])
             .unwrap_err();
         assert!(
@@ -4221,6 +4618,7 @@ mod tests {
             shell.send_keys(&["Enter"]).unwrap();
             wait_for_pane_command(&pane, "cat");
             let identity = super::super::test_helpers::observe_test_agent(fixture.name(), &pane);
+            let receipt = session.observe_input_pane(&pane).unwrap();
 
             // Ends once the shell owns the terminal. A handoff that never comes
             // leaves the check passing, so the write goes through and the test fails.
@@ -4234,7 +4632,7 @@ mod tests {
                     leader = identity.pane_pid,
                 ),
             );
-            let result = write(InputPane::Agent(&session, &identity));
+            let result = write(InputPane::Agent(&session, &identity, &receipt));
 
             assert!(
                 crate::process::process_birth_is_live(
@@ -4274,6 +4672,61 @@ mod tests {
     #[test]
     #[serial_test::serial]
     #[cfg(unix)]
+    fn guarded_receipt_write_refuses_a_pane_moved_during_foreground_check() {
+        super::super::test_helpers::require_tmux!();
+        let original = TmuxTestSession::new("aoe_test_input_move");
+        let peer = TmuxTestSession::new("aoe_test_input_peer");
+        let session = start_composite_session(original.name(), 80, 24, "exec cat");
+        start_composite_session(peer.name(), 80, 24, "exec cat");
+        let pane = only_pane_id(original.name());
+        let peer_pane = only_pane_id(peer.name());
+        wait_for_pane_command(&pane, "cat");
+        let identity = super::super::test_helpers::observe_test_agent(original.name(), &pane);
+        let receipt = session.observe_input_pane(&pane).unwrap();
+        let output = crate::tmux::tmux_command()
+            .args(["split-window", "-d", "-t", &pane, "exec cat"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}", output.stderr);
+        super::super::test_helpers::on_foreground_checked(
+            &pane,
+            &format!(
+                "tmux -S {} join-pane -d -s {pane} -t {peer_pane}",
+                crate::session::environment::shell_escape(&receipt.server.socket)
+            ),
+        );
+        let result = InputPane::Agent(&session, &identity, &receipt)
+            .send_guarded_for_test(&["-l", "--", "STALE"]);
+        assert!(
+            result.is_err(),
+            "guard must refuse a pane moved to another session"
+        );
+        assert_eq!(pane_field(&pane, "#{session_name}"), peer.name());
+        assert_eq!(
+            pane_field(&pane, "#{pane_pid}"),
+            identity.pane_pid.to_string()
+        );
+
+        InputPane::Resolved(&pane).send_literal("FENCE").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let output = crate::tmux::tmux_command()
+                .args(["capture-pane", "-p", "-t", &pane])
+                .output()
+                .unwrap();
+            let screen = String::from_utf8_lossy(&output.stdout);
+            if screen.contains("FENCE") {
+                assert!(!screen.contains("STALE"), "{screen}");
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "{screen}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    #[cfg(unix)]
     fn guarded_receipt_write_refuses_a_pane_respawned_after_the_probe() {
         super::super::test_helpers::require_tmux!();
         super::super::test_helpers::settle_server();
@@ -4282,6 +4735,7 @@ mod tests {
         let pane = only_pane_id(fixture.name());
         wait_for_pane_command(&pane, "cat");
         let identity = super::super::test_helpers::observe_test_agent(fixture.name(), &pane);
+        let receipt = session.observe_input_pane(&pane).unwrap();
 
         // The probe already accepted `identity`; the replacement arrives before the write.
         assert!(crate::tmux::tmux_command()
@@ -4290,7 +4744,7 @@ mod tests {
             .unwrap()
             .success());
         wait_for_pane_command(&pane, "cat");
-        let error = super::InputPane::Agent(&session, &identity)
+        let error = super::InputPane::Agent(&session, &identity, &receipt)
             .send_guarded_for_test(&["-l", "--", "stale"])
             .unwrap_err();
         assert!(
@@ -4586,6 +5040,411 @@ mod tests {
             (5, 0),
             "cursor parks just past 'hello'"
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn observed_input_refuses_a_replacement_before_text_or_delayed_enter() -> Result<()> {
+        if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return Ok(());
+        }
+        let guard = TmuxTestSession::new("aoe_test_native_input");
+        let session = Session::from_name(guard.name());
+        let command = r#"sh -c 'printf "reader-ready\n"; while IFS= read -r line; do printf "got:<%s>\n" "$line"; done'"#;
+        session.create("/tmp", Some(command), "default")?;
+        let pane = only_pane_id(guard.name());
+        wait_for_text(&session, "reader-ready", "original reader", |s| {
+            s.capture_pane(20)
+        });
+        let original = session.observe_input_pane(&pane)?;
+
+        let target = pane.clone();
+        crate::tmux::test_helpers::on_text_typed(&pane, move || {
+            let output = crate::tmux::tmux_command()
+                .args(["respawn-pane", "-k", "-t", &target, command])
+                .output()
+                .expect("respawn the checked pane before Enter");
+            assert!(output.status.success(), "{:?}", output.stderr);
+        });
+        let mut accepted = false;
+        let error =
+            Session::send_keys_to_observed_pane(&original, "old-body", 0, || accepted = true)
+                .expect_err("the replacement must not receive the delayed Enter");
+        assert!(accepted, "the original pane accepted the body: {error:#}");
+        assert!(
+            format!("{error:#}").contains("aoe-input-refused"),
+            "{error:#}"
+        );
+
+        wait_for_text(&session, "reader-ready", "replacement reader", |s| {
+            s.capture_pane(20)
+        });
+        let replacement = session.observe_input_pane(&pane)?;
+        assert_eq!(replacement.identity.pane_id, original.identity.pane_id);
+        assert_ne!(replacement.identity.pane_pid, original.identity.pane_pid);
+
+        let mut replayed = false;
+        let error =
+            Session::send_keys_to_observed_pane(&original, "stale\npaste", 0, || replayed = true)
+                .expect_err("the stale paste must not reach the replacement");
+        assert!(!replayed);
+        assert!(error.to_string().contains("aoe-input-refused"), "{error:#}");
+        Session::send_keys_to_observed_pane(&replacement, "-fresh ü;\"", 0, || {})?;
+        wait_for_text(
+            &session,
+            "got:<-fresh ü;\">",
+            "fresh input reached the replacement",
+            |s| s.capture_pane(20),
+        );
+        let screen = session.capture_pane(20)?;
+        assert!(!screen.contains("got:<>"), "{screen}");
+        assert!(!screen.contains("old-body"), "{screen}");
+        assert!(!screen.contains("stale"), "{screen}");
+        Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn guarded_input_exits_copy_mode_without_broadcasting_to_synchronized_panes() -> Result<()> {
+        if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return Ok(());
+        }
+        let guard = TmuxTestSession::new("aoe_test_native_input_modes");
+        let session = Session::from_name(guard.name());
+        let reader = r#"sh -c 'stty -echo; printf "reader-ready\n"; IFS= read -r line; printf "received:<%s>\n" "$line"; exec sleep 30'"#;
+        session.create("/tmp", Some(reader), "default")?;
+        let pane = only_pane_id(guard.name());
+        let command = |args: &[&str]| -> Result<()> {
+            let output = crate::tmux::tmux_command().args(args).output()?;
+            anyhow::ensure!(output.status.success(), "{:?}", output.stderr);
+            Ok(())
+        };
+        let sibling = crate::tmux::test_helpers::split_pane(guard.name(), reader);
+        wait_for_text(&session, "reader-ready", "raw reader", |s| {
+            s.capture_pane(20)
+        });
+        wait_for_text(&session, "reader-ready", "sibling raw reader", |s| {
+            s.try_capture_pane_in(&sibling, 20)
+        });
+        let receipt = session.observe_input_pane(&pane)?;
+
+        command(&["set-window-option", "-t", &pane, "synchronize-panes", "on"])?;
+        assert!(
+            Session::send_observed_input_bytes(&receipt, b"wrong-pane", || {})
+                .unwrap_err()
+                .is::<InputTargetChanged>()
+        );
+        command(&["set-window-option", "-t", &pane, "synchronize-panes", "off"])?;
+        command(&["select-pane", "-d", "-t", &pane])?;
+        assert!(InputPane::Observed(&receipt)
+            .paste("disabled-paste")
+            .unwrap_err()
+            .is::<InputTargetChanged>());
+        assert!(
+            Session::send_observed_input_bytes(&receipt, b"disabled-key", || {})
+                .unwrap_err()
+                .is::<InputTargetChanged>()
+        );
+        command(&["select-pane", "-e", "-t", &pane])?;
+        let hook = format!("set-window-option -t {pane} synchronize-panes on");
+        command(&["copy-mode", "-t", &pane])?;
+        let sid = &receipt.identity.session_id;
+        command(&["set-hook", "-t", sid, "after-copy-mode", &hook])?;
+        assert!(
+            Session::send_observed_input_bytes(&receipt, b"hook-would-broadcast", || {})
+                .unwrap_err()
+                .is::<InputTargetChanged>()
+        );
+        command(&["set-hook", "-u", "-t", sid, "after-copy-mode"])?;
+        command(&["set-window-option", "-t", &pane, "synchronize-panes", "off"])?;
+        command(&["choose-tree", "-s", "-t", &pane])?;
+        Session::send_observed_input_bytes(&receipt, b"fresh\r", || {})?;
+        wait_for_text(&session, "received:<fresh>", "guarded receiver", |s| {
+            s.try_capture_pane_in(&pane, 20)
+        });
+        command(&["send-keys", "-t", &sibling, "sibling-only", "Enter"])?;
+        wait_for_text(&session, "received:<sibling-only>", "sibling reader", |s| {
+            s.try_capture_pane_in(&sibling, 20)
+        });
+        Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn bound_resize_retries_a_window_move_without_releasing_ownership() -> Result<()> {
+        if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return Ok(());
+        }
+        let _home = crate::session::test_support::isolate_app_dir();
+        let guard = TmuxTestSession::new("aoe_test_bound_resize_move");
+        let session = Session::from_name(guard.name());
+        session.create("/tmp", Some("exec cat"), "default")?;
+        let original = crate::tmux::test_helpers::only_pane_id(guard.name());
+        let other = crate::tmux::test_helpers::split_pane(guard.name(), "exec cat");
+        let field = crate::tmux::test_helpers::pane_field;
+        let old_width = field(&other, "#{window_width}");
+        let receipt = session.observe_input_pane(&original)?;
+        let new_window = format!("={}:7", guard.name());
+        let owner = "bound-web-resize";
+        assert!(session.claim_size_owner(owner, SIZE_OWNER_TTL));
+        let mut resized_windows = Vec::new();
+        assert!(session.resize_bound_window_with(
+            &receipt,
+            owner,
+            73,
+            14,
+            &mut resized_windows,
+            || {
+                let output = crate::tmux::tmux_command()
+                    .args(["break-pane", "-d", "-s", &original, "-t", &new_window])
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "{:?}", output.stderr);
+            },
+        )?);
+        assert_eq!(field(&original, "#{window_width}"), "73");
+        assert_eq!(field(&other, "#{window_width}"), old_width);
+        assert_eq!(session.size_owner().unwrap().0, owner);
+        session.release_size_owner_for_windows(owner, &resized_windows);
+        assert_eq!(field(&original, "#{window-size}"), "latest");
+        Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn guarded_multiline_paste_preserves_bracket_markers_in_copy_mode() -> Result<()> {
+        if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return Ok(());
+        }
+        let guard = TmuxTestSession::new("aoe_test_native_paste_copy_mode");
+        let session = Session::from_name(guard.name());
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("input");
+        let reader = format!(
+            "stty raw -echo; printf '\\033[?2004hreader-ready\\n'; head -c 19 > {}; printf 'reader-done\\n'; exec sleep 30",
+            crate::session::environment::shell_escape(&path.to_string_lossy())
+        );
+        session.create("/tmp", Some(&reader), "default")?;
+        wait_for_text(&session, "reader-ready", "paste receiver", |s| {
+            s.capture_pane(20)
+        });
+        let pane = only_pane_id(guard.name());
+        let receipt = session.observe_input_pane(&pane)?;
+        let output = crate::tmux::tmux_command()
+            .args(["copy-mode", "-t", &pane])
+            .output()?;
+        anyhow::ensure!(output.status.success(), "{:?}", output.stderr);
+        InputPane::Observed(&receipt).paste("one\ntwo")?;
+        wait_for_text(&session, "reader-done", "bracketed paste", |s| {
+            s.capture_pane(20)
+        });
+        assert_eq!(std::fs::read(path)?, b"\x1b[200~one\rtwo\x1b[201~");
+        Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn guarded_input_uses_the_admitted_session_for_a_linked_pane() -> Result<()> {
+        if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return Ok(());
+        }
+        let source = TmuxTestSession::new("aoe_test_native_link_source");
+        let peer = TmuxTestSession::new("aoe_test_native_link_peer");
+        let session = Session::from_name(source.name());
+        let reader = r#"sh -c 'printf "reader-ready\n"; while IFS= read -r line; do printf "got:<%s>\n" "$line"; done'"#;
+        session.create("/tmp", Some(reader), "default")?;
+        Session::from_name(peer.name()).create("/tmp", Some("cat"), "default")?;
+        let pane = only_pane_id(source.name());
+        wait_for_text(&session, "reader-ready", "linked reader", |s| {
+            s.capture_pane(20)
+        });
+        let original = session.observe_input_pane(&pane)?;
+        let command = |args: &[&str]| -> Result<String> {
+            let output = crate::tmux::tmux_command().args(args).output()?;
+            anyhow::ensure!(output.status.success(), "{args:?}: {:?}", output.stderr);
+            Ok(String::from_utf8(output.stdout)?)
+        };
+        Session::send_observed_input_body(&original, "linked body", true)?;
+        command(&[
+            "link-window",
+            "-s",
+            &format!("={}:", source.name()),
+            "-t",
+            &format!("={}:3", peer.name()),
+        ])?;
+        assert_eq!(session.observe_input_pane(&pane)?, original);
+        Session::submit_observed_input(&original)?;
+        wait_for_text(
+            &session,
+            "got:<linked body>",
+            "delayed Enter in linked reader",
+            |s| s.capture_pane(20),
+        );
+        command(&["kill-session", "-t", &format!("={}", source.name())])?;
+        assert!(Session::send_observed_input_bytes(&original, b"stale", || {}).is_err());
+        assert_eq!(
+            command(&["display-message", "-p", "-t", &pane, "#{pane_id}"])?.trim(),
+            pane
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn observed_input_rechecks_authorization_between_tmux_chunks() -> Result<()> {
+        if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let sink = dir.path().join("received");
+        let guard = TmuxTestSession::new("aoe_test_native_chunk_authority");
+        let session = Session::from_name(guard.name());
+        session.create("/tmp", Some(&format!(
+            "stty raw -echo; printf 'wire-ready'; head -c {} > {}; printf 'wire-done'; exec sleep 30",
+            MAX_RAW_BYTES_PER_SEND + 1,
+            crate::session::environment::shell_escape(&sink.to_string_lossy())
+        )), "default")?;
+        wait_for_text(&session, "wire-ready", "raw reader", |s| s.capture_pane(20));
+        let receipt = session.observe_input_pane(&only_pane_id(guard.name()))?;
+        let mut allowed = true;
+        let error = Session::send_observed_input_bytes_while(
+            &receipt,
+            &[b'x'; MAX_RAW_BYTES_PER_SEND + 1],
+            || {
+                anyhow::ensure!(std::mem::take(&mut allowed), "lease revoked");
+                Ok(())
+            },
+        )
+        .expect_err("second chunk requires a fresh authorization check");
+        assert_eq!(error.to_string(), "lease revoked");
+        Session::send_observed_input_bytes(&receipt, b"!", || {})?;
+        wait_for_text(&session, "wire-done", "raw reader completion", |s| {
+            s.capture_pane(20)
+        });
+        let expected = [vec![b'x'; MAX_RAW_BYTES_PER_SEND], vec![b'!']].concat();
+        assert_eq!(std::fs::read(sink)?, expected);
+        Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn receipt_paste_rechecks_authorization_after_loading_its_buffer() -> Result<()> {
+        if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return Ok(());
+        }
+        let guard = TmuxTestSession::new("aoe_test_native_paste_authority");
+        let session = Session::from_name(guard.name());
+        let reader = r#"sh -c 'stty -echo; printf "reader-ready\n"; IFS= read -r line; printf "received:<%s>\n" "$line"; exec sleep 30'"#;
+        session.create("/tmp", Some(reader), "default")?;
+        wait_for_text(&session, "reader-ready", "paste reader", |s| {
+            s.capture_pane(20)
+        });
+        let receipt = session.observe_input_pane(&only_pane_id(guard.name()))?;
+        let input = InputPane::Observed(&receipt);
+        let mut loaded = None;
+        let error = input
+            .paste_while("stale", || {
+                let buffers = crate::tmux::tmux_command()
+                    .args(["list-buffers", "-F", "#{buffer_name}|#{buffer_sample}"])
+                    .output()?;
+                anyhow::ensure!(buffers.status.success(), "list buffers failed");
+                loaded = String::from_utf8(buffers.stdout)?
+                    .lines()
+                    .find_map(|line| line.strip_suffix("|stale"))
+                    .map(str::to_owned);
+                anyhow::ensure!(loaded.is_some(), "guard did not run after buffer loading");
+                anyhow::bail!("lease revoked");
+            })
+            .unwrap_err();
+        assert_eq!(error.to_string(), "lease revoked");
+        let discarded = crate::tmux::tmux_command()
+            .args(["show-buffer", "-b", &loaded.expect("loaded buffer")])
+            .output()?;
+        assert!(
+            !discarded.status.success(),
+            "refused paste left its buffer behind"
+        );
+        input.paste("fresh")?;
+        input.send_keys(&["Enter"])?;
+        wait_for_text(
+            &session,
+            "received:<fresh>",
+            "only the authorized paste arrived",
+            |s| s.capture_pane(20),
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stalled_paste_load_times_out_without_attempting_the_effect() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let trace = directory.path().join("commands");
+        let text = "x".repeat(1024 * 1024);
+        let deadline =
+            crate::tmux::TmuxCommandDeadline::with_timeout(std::time::Duration::from_secs(2));
+        let error = InputPane::paste_with_buffer(&text, "test-buffer", &deadline, || {
+            let mut command = std::process::Command::new("/bin/sh");
+            command.args([
+                "-c",
+                "printf '%s\\n' \"$1\" >> \"$0\"; if [ \"$1\" = load-buffer ]; then exec sleep 4; fi",
+            ]);
+            command.arg(&trace);
+            command
+        }, |_| panic!("a failed load must not apply the paste"))
+        .expect_err("a load that never consumes stdin must time out");
+        assert_eq!(
+            error
+                .downcast_ref::<std::io::Error>()
+                .map(std::io::Error::kind),
+            Some(std::io::ErrorKind::TimedOut),
+            "{error:#}",
+        );
+        assert_eq!(
+            std::fs::read_to_string(trace)?,
+            "load-buffer\ndelete-buffer\n"
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn observed_input_delivers_long_bytes_and_alt_hash_exactly() -> Result<()> {
+        if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return Ok(());
+        }
+        let temp = tempfile::tempdir()?;
+        let file = temp.path().join("received");
+        let guard = TmuxTestSession::new("aoe_test_native_wire_input");
+        let session = Session::from_name(guard.name());
+        let command = format!(
+            "stty raw -echo; printf 'wire-ready\\n'; head -c 4098 > {}; printf 'wire-done\\n'; exec sleep 30",
+            crate::session::environment::shell_escape(&file.to_string_lossy())
+        );
+        session.create("/tmp", Some(&command), "default")?;
+        let pane = only_pane_id(guard.name());
+        wait_for_text(&session, "wire-ready", "raw reader", |s| s.capture_pane(20));
+        let receipt = session.observe_input_pane(&pane)?;
+        let payload = vec![b'x'; 4096];
+        Session::send_observed_input_bytes(&receipt, &payload, || {})?;
+        InputPane::Observed(&receipt).send_keys(&["M-#"])?;
+        wait_for_text(&session, "wire-done", "raw reader completion", |s| {
+            s.capture_pane(20)
+        });
+        let expected = [payload.as_slice(), b"\x1b#"].concat();
+        assert!(
+            std::fs::read(file)? == expected,
+            "input changed across the guarded wire"
+        );
+        Ok(())
     }
 
     #[test]
@@ -4893,6 +5752,33 @@ mod tests {
         assert!(
             seam_row.contains("BRAVO"),
             "panes should share a row, not stack:\n{seam_row:?}"
+        );
+
+        let receipt = session.observe_input_pane(&first_id).expect("bound pane");
+        let ids = session.all_pane_ids(2, &crate::tmux::TmuxCommandDeadline::new());
+        assert!(crate::tmux::tmux_command()
+            .args(["swap-pane", "-s", &first_id, "-t", &ids[1]])
+            .status()
+            .expect("swap panes")
+            .success());
+
+        let captured = session
+            .capture_bound_window_with_wraps(10, &receipt)
+            .expect("capture the same pane after the swap");
+        let geom = captured
+            .cursor
+            .and_then(|cursor| cursor.composite_pane0)
+            .expect("the bound pane's rectangle is preserved");
+        assert!(geom.left > 0, "bound pane is now on the right");
+        let seam_row = captured
+            .content
+            .lines()
+            .find(|row| row.contains("ALPHA"))
+            .expect("bound pane still visible");
+        assert!(
+            seam_row.find("BRAVO").expect("sibling still visible")
+                < seam_row.find("ALPHA").unwrap(),
+            "{seam_row}"
         );
     }
 

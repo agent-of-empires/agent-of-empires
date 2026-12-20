@@ -37,16 +37,16 @@ const STALE_TTL_SECS: i64 = 24 * 60 * 60;
 const MAX_CHECK_TEXT_BYTES: usize = 2048;
 /// The payload `api_version` a suggestion's `author` field needs.
 const AUTHOR_API_VERSION: u32 = 33;
-pub(crate) const MAX_MAPPING_PROJECTS: usize = 16;
+pub const MAX_MAPPING_PROJECTS: usize = 16;
 
 /// An active plugin that declares `[suggestions]` and has a worker.
-pub(crate) struct Provider {
+pub struct Provider {
     pub id: String,
     pub name: String,
     pub spec: SuggestionsSpec,
 }
 
-pub(crate) fn providers() -> Vec<Provider> {
+pub fn providers() -> Vec<Provider> {
     let registry = crate::plugin::registry();
     std::iter::once(agent::provider())
         .chain(
@@ -64,10 +64,21 @@ pub(crate) fn providers() -> Vec<Provider> {
         .collect()
 }
 
+/// Display name of the provider with `id`, or the built-in agent provider's name.
+pub fn provider_name(id: &str) -> Option<String> {
+    if id == AGENT_PROVIDER_ID {
+        return Some(agent::provider().name);
+    }
+    crate::plugin::registry()
+        .active()
+        .find(|p| p.id() == id)
+        .map(|p| p.manifest.name.clone())
+}
+
 /// Identifies the manifest spec a publication was validated against. Reads show
 /// only items stamped with the provider's current spec, so a worker that
 /// publishes late under an older manifest never surfaces under a newer one.
-pub(crate) fn spec_hash(spec: &SuggestionsSpec) -> String {
+pub fn spec_hash(spec: &SuggestionsSpec) -> String {
     use sha2::{Digest, Sha256};
     let bytes = serde_json::to_vec(spec).unwrap_or_default();
     Sha256::digest(bytes)
@@ -80,7 +91,7 @@ pub(crate) fn spec_hash(spec: &SuggestionsSpec) -> String {
 /// the provider publishes it with different content.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum DismissScope {
+pub enum DismissScope {
     #[default]
     Item,
     Trigger,
@@ -290,15 +301,17 @@ mod prefs;
 mod prepare;
 mod preset;
 mod store;
+#[cfg(any(test, debug_assertions))]
+pub mod test_support;
 
-pub(crate) use agent::{push as push_agent, Push as AgentPush, PROVIDER_ID as AGENT_PROVIDER_ID};
-pub(crate) use auto::*;
+pub use agent::{push as push_agent, Push as AgentPush, PROVIDER_ID as AGENT_PROVIDER_ID};
+pub use auto::*;
 pub(crate) use ingest::*;
-pub(crate) use links::*;
-pub(crate) use prefs::*;
-pub(crate) use prepare::*;
-pub(crate) use preset::*;
-pub(crate) use store::*;
+pub use links::*;
+pub use prefs::*;
+pub use prepare::*;
+pub use preset::*;
+pub use store::*;
 
 #[cfg(test)]
 mod fixtures {

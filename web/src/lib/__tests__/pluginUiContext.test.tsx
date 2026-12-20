@@ -8,7 +8,7 @@ import { PluginUiProvider, usePluginAttention } from "../pluginUiContext";
 const { stateRef } = vi.hoisted(() => ({
   stateRef: { current: [] as PluginUiEntry[] },
 }));
-// Each render hands back freshly copied entries, as every plugin poll does.
+// Each render hands back freshly copied entries, as a poll with any changed entry does.
 vi.mock("../../hooks/usePluginUiState", () => ({
   usePluginUiState: () => ({
     entries: structuredClone(stateRef.current),

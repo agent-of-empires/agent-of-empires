@@ -1,6 +1,6 @@
 # Terminal View
 
-For tmux-backed sessions the dashboard renders the agent's pane as a live terminal in the page, plus an optional paired shell. This page covers both terminals, how they are streamed, reconnect behavior, and the close codes you may see when a connection fails. For the structured-view rendering used by ACP sessions, see the [Structured view overview](../../structured-view.md).
+For tmux-backed sessions the dashboard renders the agent's pane as a live terminal in the page, plus an optional paired shell, unless this browser is set to read that Session as cards on the plugin-fed [structured surface](../../structured-view/interface.md#tui-versus-web-dashboard). This page covers both terminals, how they are streamed, reconnect behavior, and the close codes you may see when a connection fails. For the structured-view rendering used by ACP sessions, see the [Structured view overview](../../structured-view.md).
 
 ![The agent terminal rendered in the browser](../../assets/web/terminal.png)
 
@@ -8,7 +8,7 @@ For tmux-backed sessions the dashboard renders the agent's pane as a live termin
 
 The agent pane is streamed the same way on desktop and on a phone. The server renders the pane and pushes its rows over a WebSocket; the dashboard draws them as real text, so scrolling, selection and zoom are the browser's own. There is no xterm.js and no PTY attach.
 
-Where it can, the server renders from the [VT live transport](../live-mode.md#the-vt-live-transport): the pane's output streams through `tmux pipe-pane` into an in-process terminal grid, a frame is published the moment the grid changes, and on tmux 3.8 or newer keystrokes travel back over the same socket (older tmux keeps `send-keys`). Full-screen agents that bracket each repaint in synchronized output (Claude Code's fullscreen renderer, for example) are published only between brackets, so the page never paints a half-drawn screen. Only rows that changed are sent after the first frame. When the transport is unavailable (tmux older than 3.4, `[tmux] vt_live = false`, a split window, or a pane whose grid could not be seeded), the server falls back to `tmux capture-pane` snapshots on a 50 ms cadence (paired shells capture on pane output instead when their observer is armed) and delivers input with `tmux send-keys`. The fallback cannot withhold a half-drawn repaint. The terminal debug overlay shows which transport a session is using.
+The server uses the [VT live transport](../live-mode.md#the-vt-live-transport) for output where available. It sends changed rows and withholds partial repaints from agents that use synchronized output. Otherwise it sends `tmux capture-pane` snapshots, which cannot withhold a partial repaint. In either mode, managed keystrokes and paste use tmux commands that check the pane identity. The terminal debug overlay shows which output transport is in use.
 
 Scrolling up into history widens the window the server sends and surfaces a **Back to live** button; scrolling back to the bottom (or clicking it) returns to the live tail. The agent keeps running while you read.
 
@@ -51,6 +51,8 @@ For a sandboxed session, a **Host** / **Container** control on the dock's tab st
 
 If the WebSocket drops (network blip, tunnel re-auth, daemon restart), the terminal reconnects on a fast-start retry ladder (200ms, 400ms, 800ms, 1.5s, 3s, 6s, 10s) so transient warm-up failures recover in well under five seconds. A **Reconnecting…** banner shows only once a drop outlasts two seconds, so a phone resuming from the background redials quietly, and not while the dashboard's Daemon unreachable banner already says so. Once the ladder is spent, **Connection lost** offers **Retry**; an exited agent shows **Agent exited** with **Restart** instead of looping.
 
+Keystrokes typed during a redial are not queued for the new pane.
+
 ### Terminal WebSocket close codes
 
 When the browser fails to reach a working terminal, the disconnect banner shows the close code returned by the server:
@@ -59,7 +61,8 @@ When the browser fails to reach a working terminal, the disconnect banner shows 
 | ---- | ----------------- | ----------------------------------------------------------------------------------------- | -------------------------- |
 | 1001 | `server shutdown` | Daemon is shutting down (SIGINT/SIGTERM).                                                 | Retry with normal backoff. |
 | 1013 | `tmux_not_ready`  | Pane did not become capturable within 2s. Usually a benign warm-up on first session open. | Retry with normal backoff. |
-| 4001 | `pty_dead`        | The live view was running but the pane permanently exited.                                | Show "Click retry" banner. |
+| 1013 | `capture_lost`    | An established live view lost its pane while the Session lives on (for example a rename or a restart replaced the agent's tmux session). | Redial with normal backoff. |
+| 4001 | `pty_dead`        | The pane is gone for good: it exited, its shell was killed, or the Session is Stopped with no tmux session.   | Show "Agent exited" or "Click retry". |
 
 ## Read-only mode
 

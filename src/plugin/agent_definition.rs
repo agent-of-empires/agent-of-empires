@@ -18,6 +18,7 @@ pub(super) struct DefinitionData<'a> {
     aliases: Vec<&'a str>,
     ready_markers: Vec<&'a str>,
     environment: Vec<(&'a str, &'a str)>,
+    launch_env: Vec<(&'a str, &'a str)>,
     allow: Vec<KeyToken<'a>>,
     always: Option<Vec<KeyToken<'a>>>,
     deny: Vec<KeyToken<'a>>,
@@ -39,6 +40,7 @@ fn hook_event(event: &AgentHookEventDeclaration) -> HookEvent<'_> {
             AgentHookIdentityField::ConversationIdOrSessionId => {
                 HookIdentityField::ConversationIdOrSessionId
             }
+            AgentHookIdentityField::RootConversationId => HookIdentityField::RootConversationId,
         }),
         waiting_tools: ToolNames::Declared(&event.waiting_tools),
     }
@@ -69,6 +71,16 @@ impl<'a> DefinitionData<'a> {
                 .flat_map(|launch| {
                     launch
                         .container_env
+                        .iter()
+                        .map(|(key, value)| (key.as_str(), value.as_str()))
+                })
+                .collect(),
+            launch_env: entry
+                .launch
+                .iter()
+                .flat_map(|launch| {
+                    launch
+                        .env
                         .iter()
                         .map(|(key, value)| (key.as_str(), value.as_str()))
                 })
@@ -143,6 +155,7 @@ impl<'a> DefinitionData<'a> {
                     backend,
                     host: context(capture.host)?,
                     sandbox: context(capture.sandbox)?,
+                    preassign: capture.preassign,
                 })
             });
             SessionSupport { resume, capture }
@@ -170,6 +183,7 @@ impl<'a> DefinitionData<'a> {
                 crate::tmux::status_detection::detect_hook_only_status
             },
             container_env: &self.environment,
+            launch_env: &self.launch_env,
             hook_config: entry.hooks.as_ref().map(|hooks| AgentHookConfig {
                 settings_rel_path: &hooks.settings_rel_path,
                 config_dir_env_var: hooks.config_dir_env_var.as_deref(),
@@ -177,6 +191,7 @@ impl<'a> DefinitionData<'a> {
                 strict: true,
                 format: match hooks.format {
                     AgentHookFormat::JsonSettings => HookFormat::JsonSettings,
+                    AgentHookFormat::JsonNamedGroups => HookFormat::JsonNamedGroups,
                 },
             }),
             trust: entry.trust.as_ref(),
@@ -185,6 +200,7 @@ impl<'a> DefinitionData<'a> {
             fork_strategy: ForkStrategy::Unsupported,
             fork_host_only: false,
             host_only: launch.host_only,
+            mounts_hook_dir: false,
             send_keys_enter_delay_ms: launch.send_keys_enter_delay_ms.unwrap_or(0),
             ready_markers: &self.ready_markers,
             install_hint: launch.install_hint.as_deref().unwrap_or(&entry.tool),

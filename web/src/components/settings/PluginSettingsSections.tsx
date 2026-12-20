@@ -1,11 +1,10 @@
 import { useMemo, type ComponentProps } from "react";
-import { CAPTION } from "../../lib/surfaces";
 
 import type { SettingsFieldDescriptor } from "../../lib/types";
 import { SchemaSection } from "./SchemaSection";
 
 type FocusRequest = ComponentProps<typeof SchemaSection>["focusRequest"];
-import { SectionHeader } from "./suggestionsShared";
+import { SettingsGroup } from "./SettingsGroup";
 
 const PLUGIN_PREFIX = "plugin:";
 /** Plugin settings with this key prefix also show in Settings > Suggestions. */
@@ -35,42 +34,22 @@ function pluginValues(
   return Object.assign(values, plugins[id]?.settings);
 }
 
-/** One SchemaSection per active plugin; plugin settings are global, saved via `PATCH /api/settings`. */
-export function PluginSettingsSections({ schema, settings, onSaveField, focusRequest }: Props) {
-  const sections = useMemo(() => {
-    const seen = new Set<string>();
-    const ordered: string[] = [];
-    for (const d of schema) {
-      if (d.section.startsWith(PLUGIN_PREFIX) && !seen.has(d.section)) {
-        seen.add(d.section);
-        ordered.push(d.section);
-      }
-    }
-    return ordered;
-  }, [schema]);
-
-  if (sections.length === 0) return null;
-
+/** One active plugin's settings; they are global, saved via `PATCH /api/settings`. */
+export function PluginSettingsSection({
+  pluginId,
+  schema,
+  settings,
+  onSaveField,
+  focusRequest,
+}: Props & { pluginId: string }) {
   return (
-    <div className="space-y-6">
-      <h4 className={CAPTION}>Plugin settings</h4>
-      {sections.map((section) => {
-        const id = section.slice(PLUGIN_PREFIX.length);
-        const values = pluginValues(schema, settings, id);
-        return (
-          <div key={section} className="space-y-3">
-            <h5 className="text-xs md:text-meta font-mono text-text-secondary">{id}</h5>
-            <SchemaSection
-              section={section}
-              schema={schema}
-              values={values}
-              onSaveField={onSaveField}
-              focusRequest={focusRequest}
-            />
-          </div>
-        );
-      })}
-    </div>
+    <SchemaSection
+      section={PLUGIN_PREFIX + pluginId}
+      schema={schema}
+      values={pluginValues(schema, settings, pluginId)}
+      onSaveField={onSaveField}
+      focusRequest={focusRequest}
+    />
   );
 }
 
@@ -92,14 +71,13 @@ export function PluginSuggestionSettings({
   );
   if (fields.length === 0) return null;
   return (
-    <section aria-label={title}>
-      <SectionHeader>{title}</SectionHeader>
+    <SettingsGroup title={title} label={title}>
       <SchemaSection
         section={section}
         schema={fields}
         values={pluginValues(schema, settings, pluginId)}
         onSaveField={onSaveField}
       />
-    </section>
+    </SettingsGroup>
   );
 }

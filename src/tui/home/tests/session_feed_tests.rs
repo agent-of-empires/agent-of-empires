@@ -302,6 +302,7 @@ fn native_attachment_never_survives_a_cancelled_context() {
                     agent_process_confirmed: false,
                     agent_pane_id: None,
                     agent_pane_identity: None,
+                    input_pane: None,
                     lifecycle_generation: 0,
                     profile: "test".into(),
                 },
@@ -407,6 +408,7 @@ fn deferred_tool_preview_keeps_its_live_upgrade_and_cancellation_context() {
             agent_process_confirmed: false,
             agent_pane_id: None,
             agent_pane_identity: None,
+            input_pane: None,
             lifecycle_generation: 0,
             profile: "test".into(),
         };
@@ -504,6 +506,7 @@ fn auxiliary_receipt_never_outlives_its_row_generation_or_profile() {
                 agent_process_confirmed: false,
                 agent_pane_id: None,
                 agent_pane_identity: None,
+                input_pane: None,
                 lifecycle_generation: 0,
                 profile: receipt_profile.into(),
             },
@@ -613,6 +616,88 @@ fn disconnected_runtime_hides_session_content_until_a_fresh_snapshot() {
         .publish_for_test(daemon_snapshot(&env.view, &id, "Stopped"));
     env.view.apply_session_feed();
     assert!(render_home_to_string(&mut env.view, 120, 40).contains("offline-sensitive-session"));
+}
+
+#[test]
+#[serial]
+fn active_profile_disappearance_requires_reselection() {
+    use crate::tui::dialogs::test_render::{draw, find};
+    for rename in [true, false] {
+        let (_temp, _guard) = test_home();
+        seed_profile("keep", &[]);
+        seed_profile("work", &[]);
+        crate::session::set_default_profile("keep").unwrap();
+        let mut view = test_view(Some("work"));
+        let new_session = key(KeyCode::Char('n'));
+        view.handle_key(new_session, None);
+        assert!(view.new_dialog.is_some());
+        view.handle_key(
+            KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL),
+            None,
+        );
+
+        let path = crate::session::get_profile_dir_path("work").unwrap();
+        if rename {
+            std::fs::rename(
+                path,
+                crate::session::get_profile_dir_path("renamed").unwrap(),
+            )
+            .unwrap();
+        } else {
+            std::fs::remove_dir_all(path).unwrap();
+        }
+        let snapshot = fixture_snapshot(Vec::new(), "keep", "test", 1);
+        let cursor = snapshot.cursor.clone();
+        view.session_feed
+            .publish_for_test(SessionFeedResult::Snapshot(std::sync::Arc::new(snapshot)));
+        view.apply_session_feed();
+        assert!(view.session_feed.receipt_applied(&cursor));
+
+        view.handle_key(key(KeyCode::Enter), None);
+        let screen = draw(120, 42, |frame, theme| {
+            view.render(frame, frame.area(), theme, None)
+        });
+        find(&screen, "Profile Unavailable");
+        let (col, row) = find(&screen, "[OK]");
+        assert!(view.handle_dialog_click(col, row));
+        assert!(view.info_dialog.is_none());
+        assert!(view.new_dialog.is_some());
+        view.handle_key(key(KeyCode::Esc), None);
+
+        view.open_fork_from_selection();
+        assert!(view.new_dialog.is_none());
+        assert!(view.profile_picker_dialog.is_some());
+        view.handle_key(key(KeyCode::Esc), None);
+
+        view.suggestions_focused = true;
+        view.start_suggestion(crate::tui::suggestions::Start {
+            provider: "Issues".into(),
+            source_ref: "#1".into(),
+            reason: "Review requested".into(),
+            source_text: None,
+            path: None,
+            extra_paths: Vec::new(),
+            title: "Prepared suggestion".into(),
+            initial_prompt: "Review this".into(),
+            tool: None,
+            preset: Default::default(),
+            suggestion: None,
+        });
+        assert!(!view.suggestions_focused);
+        assert!(view.new_dialog.is_none());
+        assert!(view.profile_picker_dialog.is_some());
+        view.handle_key(key(KeyCode::Esc), None);
+
+        view.handle_key(new_session, None);
+        assert!(view.new_dialog.is_none());
+        assert!(view.profile_picker_dialog.is_some());
+
+        view.handle_key(key(KeyCode::Down), None);
+        view.handle_key(key(KeyCode::Enter), None);
+        assert_eq!(view.active_profile_display(), Some("keep"));
+        view.handle_key(new_session, None);
+        assert!(view.new_dialog.is_some());
+    }
 }
 
 #[test]
@@ -1058,6 +1143,7 @@ fn restart_attachment_waits_for_its_receipt_and_lifecycle_generation() {
                     agent_process_confirmed: false,
                     agent_pane_id: None,
                     agent_pane_identity: None,
+                    input_pane: None,
                     lifecycle_generation: 5,
                     profile: receipt_profile.into(),
                 }),
@@ -1169,6 +1255,7 @@ fn check_recovery_handoff(replacement: Option<&str>) {
                 agent_process_confirmed: true,
                 agent_pane_id: Some(pane.clone()),
                 agent_pane_identity: Some(identity),
+                input_pane: None,
                 lifecycle_generation: 4,
                 profile: "test".into(),
             }),
@@ -1714,6 +1801,7 @@ fn cancelled_attach_live_send_and_send_settle_without_a_continuation_in_either_r
                     agent_process_confirmed: false,
                     agent_pane_id: None,
                     agent_pane_identity: None,
+                    input_pane: None,
                     lifecycle_generation: 0,
                     profile: "test".into(),
                 },
@@ -2821,6 +2909,7 @@ fn retained_trash_context_menu_keeps_opening_epoch() {
                 op: LifecycleOperation::Trash,
                 generation: 4,
                 at: crate::time::Timestamp::now() - crate::time::Duration::hours(1),
+                owner: None,
             });
         });
         env.view.trashed_section_collapsed = false;

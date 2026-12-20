@@ -599,6 +599,24 @@ fn apply_agent_launch_env(cmd: &mut String, agent: Option<&crate::agents::AgentD
     );
 }
 
+/// Renders the agent's declared `launch.env`. A variable `resolve` has no value
+/// for refuses the launch, so the agent never starts without its environment.
+pub(super) fn render_declared_launch_env(
+    agent: Option<&crate::agents::AgentDef>,
+    resolve: impl Fn(&str) -> Option<String>,
+) -> Result<Vec<(String, String)>> {
+    agent
+        .map_or(&[][..], |agent| agent.launch_env)
+        .iter()
+        .map(|(key, template)| {
+            let value =
+                aoe_plugin_api::agent_integration::render_launch_template(template, &resolve)
+                    .map_err(|error| anyhow::anyhow!("launch.env {key}: {error}"))?;
+            Ok(((*key).to_owned(), value))
+        })
+        .collect()
+}
+
 /// Run a script through a dedicated descriptor so its size is not constrained
 /// by the per-argument exec limit and the launched agent retains the pane TTY
 /// on standard input. The delimiter grows until it cannot close a here-document
@@ -956,7 +974,7 @@ impl Instance {
     }
 
     /// As [`Self::expects_shell`], with the caller's declaration lookup.
-    pub(crate) fn expects_shell_with(
+    pub fn expects_shell_with(
         &self,
         declared: Option<&crate::plugin::agent_integration::DeclaredAgent>,
     ) -> bool {
@@ -1035,9 +1053,9 @@ impl Instance {
     }
 
     /// Whether a Terminal launch resolves a command of its own, rather than the bare-shell
-    /// fallback [`Self::get_launch_command`] takes when nothing names one. A blank command
+    /// fallback `Self::get_launch_command` takes when nothing names one. A blank command
     /// resolves nothing.
-    pub(crate) fn terminal_launch_resolves_command(&self) -> bool {
+    pub fn terminal_launch_resolves_command(&self) -> bool {
         self.resolved_launch_command()
             .is_some_and(|command| !command.trim().is_empty())
     }
@@ -1060,7 +1078,7 @@ impl Instance {
 
     /// Whether a Terminal launch can attest the conversation this row stores. The launch
     /// refuses to replace one it cannot, so a switch checks this before it retires anything.
-    pub(crate) fn terminal_resume_attested(&self) -> bool {
+    pub fn terminal_resume_attested(&self) -> bool {
         let Ok((execution, _)) = self.resolve_launch_routing() else {
             return false;
         };
@@ -1397,7 +1415,7 @@ impl Instance {
     /// Whether this launch follows OMP's argv contract, by the predicate
     /// `managed_argument_policy` is keyed on. Only such a launch reads a positional
     /// word as a turn, so only it strips one or owes a replacement.
-    pub(crate) fn launches_omp_argv(&self) -> bool {
+    pub fn launches_omp_argv(&self) -> bool {
         self.effective_agent(super::execution::follows_omp_argv_contract)
             .unwrap_or(false)
     }
@@ -1575,6 +1593,21 @@ impl Instance {
                 .is_none()
                 .then(|| uuid::Uuid::new_v4().to_string());
             let fallback_environment = if execution.is_none() {
+                let uses_instance_dir = agent.is_some_and(|agent| {
+                    agent
+                        .launch_env
+                        .iter()
+                        .any(|(_, template)| template.contains("{instance_dir}"))
+                });
+                let mounts = if uses_instance_dir {
+                    crate::containers::ContainerExecutionSnapshot::capture(
+                        runtime.clone(),
+                        container,
+                    )?
+                    .mounts
+                } else {
+                    Vec::new()
+                };
                 Some(self.sandbox_launch_environment(
                     agent,
                     identity_extension,
@@ -1584,6 +1617,7 @@ impl Instance {
                         &self.effective_profile(),
                         self.repo_config_path(),
                     )?,
+                    &mounts,
                 )?)
             } else {
                 None
@@ -1849,6 +1883,54 @@ impl Instance {
         )
     }
 
+    /// The host launch's declared `launch.env`, rendered for one launch.
+    pub(super) fn render_host_launch_env(
+        &self,
+        agent: Option<&crate::agents::AgentDef>,
+        launch_id: &str,
+        cwd: &Path,
+    ) -> Result<Vec<(String, String)>> {
+        render_declared_launch_env(agent, |name| match name {
+            "cwd" => cwd.to_str().map(str::to_owned),
+            "home" => super::hooks::host_home(&self.resolved_host_environment())
+                .and_then(|home| home.to_str().map(str::to_owned)),
+            "instance_dir" => crate::hooks::ensure_instance_dir_path(&self.id)
+                .ok()
+                .and_then(|dir| dir.to_str().map(str::to_owned)),
+            "instance_id" => Some(self.id.clone()),
+            "launch_id" => Some(launch_id.to_owned()),
+            _ => None,
+        })
+    }
+
+    /// The host launch's declared `launch.env` as `KEY='value' ` assignments.
+    /// Keys the frozen `routing` exports are dropped: the snapshot is
+    /// authoritative. Without an execution the launch id is minted for
+    /// `{launch_id}` only and is not exported as the session source.
+    fn host_declared_launch_env_prefix(
+        &self,
+        agent: Option<&crate::agents::AgentDef>,
+        execution: Option<&super::execution::NativeExecution>,
+        routing: &[(String, Option<String>)],
+    ) -> Result<String> {
+        let launch_id = execution.map_or_else(
+            || uuid::Uuid::new_v4().to_string(),
+            |execution| execution.inputs.launch_id.clone(),
+        );
+        let cwd = execution.map_or_else(
+            || crate::session::capture::canonicalize_or_raw(&self.project_path),
+            |execution| execution.inputs.cwd.clone(),
+        );
+        let declared = self.render_host_launch_env(agent, &launch_id, &cwd)?;
+        let mut prefix = String::new();
+        for (key, value) in &declared {
+            if !routing.iter().any(|(routed, _)| routed == key) {
+                prefix.push_str(&format!("{key}={} ", shell_escape(value)));
+            }
+        }
+        Ok(prefix)
+    }
+
     fn build_host_command_with_identity_extension_in(
         &mut self,
         stores: CaptureStorage<'_>,
@@ -1901,6 +1983,7 @@ impl Instance {
         let mut env_prefix = self.with_hook_agent(|this, agent| {
             host_launch_env_prefix(profile, &this.id, agent, program.as_deref())
         });
+        env_prefix.push_str(&self.host_declared_launch_env_prefix(agent, execution, routing)?);
         // The publisher is pane-scoped, including for safe Default wrappers.
         self.pi_extension_launched = false;
         if let Some((_, ref env)) = identity_extension {
@@ -3406,6 +3489,102 @@ mod tests {
             .clone();
         row.source_profile = profile.into();
         row
+    }
+
+    fn declared_env_agent<'a>(
+        launch_env: &'a [(&'a str, &'a str)],
+        container_env: &'a [(&'a str, &'a str)],
+    ) -> crate::agents::AgentDef<'a> {
+        crate::agents::AgentDef {
+            launch_env,
+            container_env,
+            ..crate::agents::agent("test", "test", "test")
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn host_launch_applies_declared_env_as_quoted_assignments() {
+        let temp = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_home(temp.path());
+        let _app = crate::session::test_support::isolate_app_dir_at(&temp.path().join("app"));
+        let inst = Instance::new("declared-env", temp.path().to_str().unwrap());
+        let agent = declared_env_agent(
+            &[
+                ("A_NOTE", "it's {instance_id} in {cwd}"),
+                ("B_ROUTED", "x"),
+                ("C_ID", "{launch_id}"),
+            ],
+            &[],
+        );
+        let routing = [("B_ROUTED".to_owned(), None)];
+        let prefix = inst
+            .host_declared_launch_env_prefix(Some(&agent), None, &routing)
+            .unwrap();
+        let cwd = crate::session::capture::canonicalize_or_raw(temp.path());
+        let note = shell_escape(&format!("it's {} in {}", inst.id, cwd.display()));
+        let rest = prefix
+            .strip_prefix(&format!("A_NOTE={note} C_ID='"))
+            .expect(&prefix);
+        assert!(
+            !prefix.contains(crate::hooks::SESSION_SOURCE_ENV),
+            "{prefix}"
+        );
+        assert!(
+            uuid::Uuid::parse_str(rest.trim_end().trim_end_matches('\'')).is_ok(),
+            "{prefix}"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn sandbox_exec_env_carries_declared_env_and_leaves_shared_keys_to_container_env() {
+        use super::super::test_helpers::test_sandbox;
+
+        let temp = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_home(temp.path());
+        let _app = crate::session::test_support::isolate_app_dir_at(&temp.path().join("app"));
+        let mut inst = Instance::new("declared-env", temp.path().to_str().unwrap());
+        inst.sandbox_info = Some(test_sandbox("declared-env", Some("/workspace/p")));
+        let agent = declared_env_agent(
+            &[("WORK", "{cwd}|{home}|{launch_id}"), ("SHARED", "launch")],
+            &[("SHARED", "container")],
+        );
+        let config = crate::session::config::Config::default();
+        let env = inst
+            .sandbox_launch_environment(Some(&agent), None, "default", Some("L1"), &config, &[])
+            .unwrap()
+            .env;
+        let get = |key: &str| env.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
+        assert_eq!(get("WORK"), Some("/workspace/p|/root|L1"));
+        assert_eq!(get("SHARED"), None);
+
+        let templates = [("DIR", "{instance_dir}")];
+        let agent = declared_env_agent(&templates, &[]);
+        let mounted_dir = format!(
+            "{}/{}",
+            crate::hooks::HOOK_STATUS_BASE_IN_CONTAINER,
+            inst.id
+        );
+        let bind = |container_path: &str, read_only| crate::containers::VolumeMount {
+            host_path: "/host/hooks".into(),
+            container_path: container_path.into(),
+            read_only,
+        };
+        let launch = |mounts: &[crate::containers::VolumeMount]| {
+            inst.sandbox_launch_environment(
+                Some(&agent),
+                None,
+                "default",
+                Some("L1"),
+                &config,
+                mounts,
+            )
+        };
+        assert!(launch(&[]).is_err(), "no mount behind {{instance_dir}}");
+        assert!(launch(&[bind(&mounted_dir, true)]).is_err());
+        let env = launch(&[bind(&mounted_dir, false)]).unwrap().env;
+        assert!(env.contains(&("DIR".to_owned(), mounted_dir)), "{env:?}");
     }
 
     fn prepared_launch(row: &Instance) -> PreparedLaunch {

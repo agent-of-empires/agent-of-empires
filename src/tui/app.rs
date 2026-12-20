@@ -666,7 +666,7 @@ impl App {
         draw_result?;
         end_result?;
         self.sync_host_title(terminal)?;
-        #[cfg(feature = "e2e-tests")]
+        #[cfg(debug_assertions)]
         e2e_report_runtime(self.home.runtime_settled());
         Ok(())
     }
@@ -727,7 +727,7 @@ impl App {
         // Recreated only after raw mode is back, so it isn't born on a cooked tty.
         self.event_stream = Some(EventStream::new());
         crate::tui::clear_terminal(terminal)?;
-        #[cfg(feature = "e2e-tests")]
+        #[cfg(debug_assertions)]
         if let Some(path) = std::env::var_os("AOE_E2E_INPUT_BARRIER") {
             let path = std::path::PathBuf::from(path).with_extension("resumed");
             let previous = match std::fs::read_to_string(&path) {
@@ -786,7 +786,7 @@ impl App {
         self.needs_redraw = false;
         self.sync_mouse_capture(terminal)?;
         self.draw(terminal)?;
-        #[cfg(feature = "e2e-tests")]
+        #[cfg(debug_assertions)]
         e2e_render_ack(true)?;
 
         self.spawn_tool_detection(false);
@@ -909,7 +909,7 @@ impl App {
                         match event {
                             Some(Ok(Event::Key(key)))
                                 if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
-                                #[cfg(feature = "e2e-tests")]
+                                #[cfg(debug_assertions)]
                                 if key.code == KeyCode::F(12) && std::env::var_os("AOE_E2E_INPUT_BARRIER").is_some() {
                                     self.draw(terminal)?;
                                     e2e_render_ack(false)?;
@@ -1009,10 +1009,11 @@ impl App {
                                                 match mouse.kind {
                                                     MouseEventKind::ScrollUp if hit_scroll_target => { self.home.handle_scroll_up(mouse.column, mouse.row); }
                                                     MouseEventKind::ScrollDown if hit_scroll_target => { self.home.handle_scroll_down(mouse.column, mouse.row); }
-                                                    // Clicks only select mid-burst:
-                                                    // activation would reattach the
-                                                    // terminal while draining keys.
+                                                    // Mid-burst a click selects and enters or
+                                                    // leaves live mode; opening a structured
+                                                    // view would race the draining keys.
                                                     MouseEventKind::Down(MouseButton::Left) => {
+                                                        let _ = self.home.leave_live_on_click_away(mouse.column, mouse.row);
                                                         if self.home.handle_context_menu_click(mouse.column, mouse.row)
                                                             || self.handle_home_overlay_click(mouse.column, mouse.row)
                                                         {
@@ -1021,9 +1022,10 @@ impl App {
                                                         {
                                                             let _ = self.home.clear_preview_selection();
                                                         } else if hit_list {
-                                                            let action = self.home.handle_click(mouse.column, mouse.row);
-                                                            if action.is_none() {
-                                                                let _ = self.home.handle_empty_list_click(mouse.column, mouse.row);
+                                                            if let Some(action @ Action::EnterLiveSend(_)) =
+                                                                self.home.handle_click(mouse.column, mouse.row)
+                                                            {
+                                                                self.execute_action(action, terminal)?;
                                                             }
                                                         }
                                                     }
@@ -1067,6 +1069,11 @@ impl App {
                         Some(Ok(Event::Mouse(mouse))) => {
                             if !matches!(mouse.kind, MouseEventKind::Moved) {
                                 crate::session::write_tui_activity();
+                            }
+                            if matches!(mouse.kind, MouseEventKind::Down(_))
+                                && self.home.end_hover_preview()
+                            {
+                                self.draw(terminal)?;
                             }
                             // Only the wheel and clicks that enter or leave the
                             // pane are claimed; drags and double-clicks go through
@@ -1125,6 +1132,13 @@ impl App {
                                     }
                                     continue;
                                 }
+                            // Not drawn before the press is routed: the Home footer would
+                            // put its buttons under the pointer.
+                            let left_live =
+                                matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+                                    && self
+                                        .home
+                                        .leave_live_on_click_away(mouse.column, mouse.row);
                             // Footer buttons replay their shortcut. Returns None
                             // while an overlay is open.
                             if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
@@ -1247,16 +1261,9 @@ impl App {
                                     let action = self
                                         .home
                                         .handle_click(mouse.column, mouse.row);
-                                    // Empty list space opens the new-session dialog, like `n`.
-                                    if action.is_none() {
-                                        let _ = self
-                                            .home
-                                            .handle_empty_list_click(mouse.column, mouse.row);
-                                    }
                                     self.draw(terminal)?;
                                     action
-
-                                } else if self.home.clear_preview_selection() {
+                                } else if self.home.clear_preview_selection() || left_live {
                                     self.draw(terminal)?;
                                     None
                                 } else {
@@ -1436,6 +1443,7 @@ impl App {
 
             // Drag scrolling uses diffed repaint, not a full terminal clear.
             needs_full_refresh |= self.home.tick_preview_autoscroll();
+            needs_full_refresh |= self.home.tick_hover_preview(std::time::Instant::now());
             if self.home.tick_unread_dwell(std::time::Instant::now()) {
                 refresh_needed = true;
             }
@@ -1482,6 +1490,7 @@ impl App {
                             target,
                             ready.lease,
                             ready.recovery.map(|target| target.identity),
+                            ready.input_pane,
                         ) {
                             Ok(()) => self.draw(terminal)?,
                             Err(()) => self.draw(terminal)?,
@@ -2381,7 +2390,7 @@ fn quit_intent(
 
 /// Writes `ready` or `busy` to `AOE_E2E_RUNTIME_STATE` when it changes, so e2e tests can wait
 /// for an applied receipt without a footer label.
-#[cfg(feature = "e2e-tests")]
+#[cfg(debug_assertions)]
 fn e2e_report_runtime(settled: bool) {
     use std::sync::atomic::{AtomicU8, Ordering};
     static LAST: AtomicU8 = AtomicU8::new(u8::MAX);
@@ -2396,7 +2405,7 @@ fn e2e_report_runtime(settled: bool) {
     }
 }
 
-#[cfg(feature = "e2e-tests")]
+#[cfg(debug_assertions)]
 pub(crate) fn e2e_render_ack(initial: bool) -> Result<()> {
     let Some(path) = std::env::var_os("AOE_E2E_INPUT_BARRIER") else {
         return Ok(());
@@ -2420,12 +2429,14 @@ impl App {
         key: KeyEvent,
         terminal: &mut Terminal<TuiBackend>,
     ) -> Result<()> {
-        #[cfg(feature = "e2e-tests")]
+        #[cfg(debug_assertions)]
         if key.code == KeyCode::F(12) && std::env::var_os("AOE_E2E_INPUT_BARRIER").is_some() {
             self.draw(terminal)?;
             e2e_render_ack(false)?;
             return Ok(());
         }
+        // Some keys never reach Home, which ends it too.
+        self.home.end_hover_preview();
         // Taken before any key is routed, so every key ends the cancel prompt; only the
         // confirming key, reaching the pull below, can still act on it.
         let cancel_armed = self.pull.take_cancel_arm();
@@ -3581,28 +3592,19 @@ impl App {
         session_id: &str,
         terminal: &mut Terminal<TuiBackend>,
     ) -> Result<()> {
-        if self
+        // The session can be deleted before its creation result lands.
+        let Some(structured) = self
             .home
             .get_instance(session_id)
-            .is_some_and(|inst| inst.is_structured())
-        {
+            .map(|inst| inst.is_structured())
+        else {
+            return Ok(());
+        };
+        if structured {
             self.pending_structured_view_open = Some(session_id.to_string());
             return Ok(());
         }
-        let mode = self.home.new_session_attach_mode(session_id);
-        tracing::debug!(target: "tui.input",
-            session_id = %session_id,
-            mode = ?mode,
-            "new session created; dispatching attach mode"
-        );
-        match mode {
-            Some(crate::session::AttachMode::LiveSend) => {
-                self.execute_action(Action::EnterLiveSend(session_id.to_string()), terminal)
-            }
-            Some(crate::session::AttachMode::Tmux) | None => {
-                self.attach_session(session_id, terminal)
-            }
-        }
+        self.execute_action(Action::EnterLiveSend(session_id.to_string()), terminal)
     }
 
     fn attach_session(
@@ -5217,6 +5219,28 @@ mod tests {
         assert_eq!(dismissed(), Some("1.1.0".into()));
     }
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_key_the_update_bar_takes_ends_the_pointer_preview() {
+        let (mut app, _guard, _) = app_on_two_structured_rows();
+        let (_, mut terminal) = key_app();
+        hold_dismiss_requests(&mut app);
+        app.update_info = Some(app_update());
+        draw(&mut app);
+        let rested = (0..30).any(|row| {
+            app.home.handle_hover(3, row);
+            app.home
+                .tick_hover_preview(std::time::Instant::now() + Duration::from_secs(1))
+        });
+        assert!(rested);
+        let shown = draw(&mut app);
+        assert!(shown.contains("pointer preview"), "{shown}");
+
+        app.handle_key(CTRL_X, &mut terminal).await.unwrap();
+        assert!(app.update_info.is_none(), "the bar took the key");
+        assert!(!draw(&mut app).contains("pointer preview"));
+    }
+
     /// Records each pull request instead of sending it.
     fn record_pull_requests(app: &mut App) -> std::sync::Arc<std::sync::Mutex<Vec<PullRequest>>> {
         let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -6075,8 +6099,8 @@ mod tests {
         crate::session::config::SettingNotice {
             key: "session.default_attach_mode".to_string(),
             from: "tmux".to_string(),
-            to: "live_send".to_string(),
-            version: "1.28.0".to_string(),
+            to: "fixed".to_string(),
+            version: "1.31.0".to_string(),
         }
     }
 
@@ -6091,18 +6115,18 @@ mod tests {
             "the changelog opens too"
         );
         let shown = draw_wide(&mut app);
-        assert!(shown.contains("Open a Session with"), "{shown}");
+        assert!(shown.contains("a click outside leaves"), "{shown}");
         app.home.handle_key(KeyEvent::from(KeyCode::Esc), None);
         assert!(app.home.changelog_dialog.is_none());
 
         app.home
             .handle_key(KeyEvent::from(KeyCode::Char('.')), None);
-        assert!(!draw_wide(&mut app).contains("Open a Session with"));
+        assert!(!draw_wide(&mut app).contains("a click outside leaves"));
         assert!(AppStateConfig::load().unwrap().setting_notices.is_empty());
 
         let mut relaunched = start_app_with_claude();
         assert!(relaunched.home.changelog_dialog.is_none());
-        assert!(!draw_wide(&mut relaunched).contains("Open a Session with"));
+        assert!(!draw_wide(&mut relaunched).contains("a click outside leaves"));
     }
 
     /// Read a signal's disposition; `sigaction` sets while reading, so restore it.

@@ -443,7 +443,7 @@ fn ctrl_k() -> KeyEvent {
 
 /// Runs `body` with `AOE_OPEN_URL_TO` pointing at a fresh file and returns the
 /// URLs recorded there.
-fn recorded_opens(body: impl FnOnce()) -> Vec<String> {
+pub(super) fn recorded_opens(body: impl FnOnce()) -> Vec<String> {
     let file = tempfile::NamedTempFile::new().unwrap();
     {
         let _env = crate::session::test_support::EnvGuard::set(&[("AOE_OPEN_URL_TO", file.path())]);
@@ -472,6 +472,178 @@ fn open_in_source_is_offered_for_an_http_source_only() {
     hostile["items"][0]["source_url"] = "javascript:alert(1)".into();
     env.view.suggestions_feed.set_snapshot_for_test(hostile);
     assert!(env.view.open_source_command(&key).is_none());
+}
+
+#[test]
+#[serial]
+fn open_in_source_is_offered_for_a_session_started_from_a_suggestion() {
+    let mut env = create_test_env_with_sessions(1);
+    let id = env.view.instances().next().expect("fixture row").id.clone();
+    env.view.selected_session = Some(id.clone());
+    env.view
+        .suggestions_feed
+        .set_snapshot_for_test(snapshot(1, &[]));
+    env.view.mutate_instance(&id, |inst| {
+        inst.suggestion = Some(crate::session::SuggestionOrigin {
+            provider_id: "gh".into(),
+            id: "i0".into(),
+            profile: None,
+            source_url: Some("https://example.test/record".into()),
+        });
+    });
+    let commands = env.view.selected_session_source_commands();
+    let command = commands.first().expect("an entry");
+    assert_eq!(command.title, "Open session0 in GitHub");
+    assert!(matches!(
+        command.payload,
+        crate::tui::dialogs::PaletteAction::OpenLink(ref url)
+            if url == "https://example.test/record"
+    ));
+    let opened = recorded_opens(|| {
+        env.view.context_menu = Some(
+            crate::tui::dialogs::ContextMenuDialog::for_session(
+                (0, 0),
+                false,
+                None,
+                None,
+                false,
+                None,
+            )
+            .with_source_links([(
+                "Open in GitHub".to_string(),
+                "https://example.test/record".to_string(),
+                None,
+            )]),
+        );
+        env.view
+            .dispatch_context_menu_action(crate::tui::dialogs::ContextMenuAction::OpenSource(0));
+    });
+    assert_eq!(opened, ["https://example.test/record"]);
+
+    env.view.mutate_instance(&id, |inst| {
+        inst.suggestion.as_mut().expect("origin").source_url = Some("javascript:alert(1)".into());
+    });
+    assert!(env.view.selected_session_source_commands().is_empty());
+}
+
+#[test]
+#[serial]
+fn open_in_source_is_offered_for_plugin_row_status_links() {
+    let loaded = |id: &str, name: &str| {
+        let manifest: aoe_plugin_api::PluginManifest = toml::from_str(&format!(
+            "id = \"{id}\"\nname = \"{name}\"\nversion = \"1.0.0\"\napi_version = 1\ncapabilities = [\"browser_open\"]\n"
+        ))
+        .unwrap();
+        crate::plugin::registry::LoadedPlugin {
+            manifest,
+            enabled: true,
+            trust: aoe_plugin_api::TrustLevel::Community,
+            validation: crate::plugin::registry::ValidationState::Local,
+            source: None,
+            dir: None,
+            manifest_hash: String::new(),
+            granted: true,
+        }
+    };
+    let mut no_open = loaded("no-open", "No Open");
+    no_open.manifest.capabilities.clear();
+    let _registry = crate::plugin::install_test_registry(vec![
+        loaded("gh", "GitHub"),
+        loaded("linear", "Linear"),
+        no_open,
+    ]);
+    let mut env = create_test_env_with_sessions(1);
+    let id = env.view.instances().next().expect("fixture row").id.clone();
+    env.view.selected_session = Some(id.clone());
+    env.view
+        .suggestions_feed
+        .set_snapshot_for_test(snapshot(1, &[]));
+    env.view.plugin_ui.snapshot = serde_json::from_value(serde_json::json!({
+        "entries": [
+            {"plugin_id":"no-open","plugin_name":"No Open","links_openable":false,"slot":"row-badge","id":"secret","session_id": id,
+             "payload":{"text":"x","href":"https://example.test/pr/42"}},
+            {"plugin_id":"gh","plugin_name":"GitHub","links_openable":true,"slot":"row-badge","id":"pr","session_id": id,
+             "payload":{"items":[{"text":"⇄","href":"https://example.test/pr/42","tooltip":"PR #42"}]}},
+            {"plugin_id":"linear","plugin_name":"Linear","links_openable":true,"slot":"row-column","id":"issue","session_id": id,
+             "payload":{"text":"In Progress","href":"https://example.test/issue/7","tooltip":"ENG-7"}},
+            {"plugin_id":"no-open","plugin_name":"No Open","links_openable":false,"slot":"row-badge","id":"secret-2","session_id": id,
+             "payload":{"text":"x","href":"https://example.test/no-open"}}
+        ],
+        "notifications": []
+    }))
+    .unwrap();
+
+    let commands = env.view.selected_session_source_commands();
+    assert_eq!(commands.len(), 2);
+    assert_eq!(commands[0].title, "Open PR #42 in GitHub");
+    assert!(matches!(
+        commands[0].payload,
+        crate::tui::dialogs::PaletteAction::OpenPluginLink { ref plugin_id, ref url }
+            if plugin_id == "gh" && url == "https://example.test/pr/42"
+    ));
+    assert_eq!(commands[1].title, "Open ENG-7 in Linear");
+    assert!(matches!(
+        commands[1].payload,
+        crate::tui::dialogs::PaletteAction::OpenPluginLink { ref plugin_id, ref url }
+            if plugin_id == "linear" && url == "https://example.test/issue/7"
+    ));
+
+    let opened = recorded_opens(|| {
+        env.view.context_menu = Some(
+            crate::tui::dialogs::ContextMenuDialog::for_session(
+                (0, 0),
+                false,
+                None,
+                None,
+                false,
+                None,
+            )
+            .with_source_links([
+                (
+                    "Open PR #42 in GitHub".to_string(),
+                    "https://example.test/pr/42".to_string(),
+                    Some("gh".to_string()),
+                ),
+                (
+                    "Open ENG-7 in Linear".to_string(),
+                    "https://example.test/issue/7".to_string(),
+                    Some("linear".to_string()),
+                ),
+            ]),
+        );
+        env.view
+            .dispatch_context_menu_action(crate::tui::dialogs::ContextMenuAction::OpenSource(1));
+    });
+    assert_eq!(opened, ["https://example.test/issue/7"]);
+
+    env.view.plugin_ui.snapshot = serde_json::from_value(serde_json::json!({
+        "entries": [],
+        "notifications": []
+    }))
+    .unwrap();
+    let opened = recorded_opens(|| {
+        env.view.context_menu = Some(
+            crate::tui::dialogs::ContextMenuDialog::for_session(
+                (0, 0),
+                false,
+                None,
+                None,
+                false,
+                None,
+            )
+            .with_source_links([(
+                "Open ENG-7 in Linear".to_string(),
+                "https://example.test/issue/7".to_string(),
+                Some("linear".to_string()),
+            )]),
+        );
+        env.view
+            .dispatch_context_menu_action(crate::tui::dialogs::ContextMenuAction::OpenSource(0));
+    });
+    assert!(
+        opened.is_empty(),
+        "a removed plugin publication must not open"
+    );
 }
 
 #[test]

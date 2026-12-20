@@ -83,6 +83,11 @@ fn rewrite_one(target: &HookTarget) -> Result<()> {
         HookTargetKind::JsonSettings => {
             install_hooks(&target.path, &target.events, HookInstallTarget::Host)
         }
+        HookTargetKind::JsonNamedGroups => crate::hooks::install_named_group_hooks(
+            &target.path,
+            &target.events,
+            HookInstallTarget::Host,
+        ),
         HookTargetKind::CodexJson => {
             install_codex_json_hooks(&target.path, &target.events, HookInstallTarget::Host)
                 .map(drop)

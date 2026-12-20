@@ -59,6 +59,7 @@ fn serve_unavailable_error(cli: &Cli) -> Option<clap::Error> {
 
 fn main() -> Result<()> {
     agent_of_empires::build_info::build_version();
+    agent_of_empires::register_builtins();
     let mut args = std::env::args();
     let _ = args.next();
     let helper = args.next();
@@ -121,6 +122,10 @@ fn main() -> Result<()> {
         unsafe { agent_of_empires::acp::client::discovery::export_daemon_url(url) };
     }
     agent_of_empires::cli::daemon_start::set_autostart_disabled(cli.no_autostart);
+    if let Some(Commands::Serve(args)) = &mut cli.command {
+        // SAFETY: no runtime or background work has started.
+        unsafe { args.take_env_secrets() };
+    }
     seed_cityhall_env(&cli);
     tokio::runtime::Runtime::new()?.block_on(run_cli(cli, read_source))
 }
@@ -416,7 +421,10 @@ async fn run(
                 command @ (cli::session::SessionCommands::Pin(_)
                 | cli::session::SessionCommands::Unpin(_)
                 | cli::session::SessionCommands::SetBase(_)
+                | cli::session::SessionCommands::AddProject(_)
+                | cli::session::SessionCommands::Rename(_)
                 | cli::session::SessionCommands::SetWorktreeName(_)
+                | cli::session::SessionCommands::Start(_)
                 | cli::session::SessionCommands::Stop(_)),
         }) => {
             return exit_zero(

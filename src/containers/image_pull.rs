@@ -86,7 +86,7 @@ pub enum PullState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) struct PullKey {
+pub struct PullKey {
     pub runtime: &'static str,
     pub image: String,
 }
@@ -104,7 +104,7 @@ struct Flight {
 
 /// What a running pull is handed: the token that kills it, where its progress goes, and where
 /// it says what it installed.
-pub(crate) struct PullContext<'a> {
+pub struct PullContext<'a> {
     pub kill: &'a CancellationToken,
     pub(crate) progress: &'a Mutex<Progress>,
     pub(crate) installed: &'a Mutex<Option<String>>,
@@ -116,7 +116,7 @@ impl PullContext<'_> {
     }
 
     /// The digest a successful pull installed, for its `Done`.
-    pub(crate) fn installed(&self, digest: Option<String>) {
+    pub fn installed(&self, digest: Option<String>) {
         *lock(self.installed) = digest;
     }
 }
@@ -166,7 +166,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// A caller's place in a running pull.
-pub(crate) struct Waiter {
+pub struct Waiter {
     flight: Arc<Flight>,
     image: String,
     /// Still counted in the flight's waiters.
@@ -174,7 +174,7 @@ pub(crate) struct Waiter {
 }
 
 /// Joins `key`'s running pull, or starts `pull` on its own thread when none is running.
-pub(crate) fn join_with<F>(key: PullKey, pull: F) -> Waiter
+pub fn join_with<F>(key: PullKey, pull: F) -> Waiter
 where
     F: FnOnce(&PullContext) -> Result<()> + Send + 'static,
 {
@@ -286,7 +286,7 @@ impl Waiter {
     /// Waits for the pull. A cancelled caller leaves it running for the other waiters. The last
     /// one kills it and waits for the outcome, so no runtime process outlives the caller and a
     /// pull that finishes inside the kill's grace still counts.
-    pub(crate) fn wait(mut self, cancel: &CancellationToken) -> Result<()> {
+    pub fn wait(mut self, cancel: &CancellationToken) -> Result<()> {
         let mut state = lock(&self.flight.state);
         loop {
             if let Some(outcome) = &state.outcome {
@@ -316,7 +316,7 @@ impl Waiter {
         }
     }
 
-    pub(crate) fn flight_id(&self) -> u64 {
+    pub fn flight_id(&self) -> u64 {
         self.flight.id
     }
 }
@@ -360,7 +360,7 @@ fn reissue(error: &DockerError) -> DockerError {
 }
 
 /// The running pull's state, or the last one's outcome.
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 pub(crate) fn state(key: &PullKey) -> PullState {
     state_and_flight(key).0
 }
@@ -379,9 +379,9 @@ pub(crate) fn state_and_flight(key: &PullKey) -> (PullState, Option<u64>) {
     }
 }
 
-/// [`cancel`] found another pull running than the one it was asked to cancel.
+/// `cancel` found another pull running than the one it was asked to cancel.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Replaced;
+pub struct Replaced;
 
 /// The id of `key`'s running pull, to match against [`Waiter::flight_id`]. A killed pull has
 /// none: [`join_with`] won't join it, so a match would stand for a pull nobody can join.
@@ -438,12 +438,12 @@ pub(crate) fn cancel(
 
 /// Holds a fake pull until its kill. After 10 s it fails the pull as timed out, so a kill that
 /// never comes fails the test's outcome instead of leaving the flight stuck for the whole process.
-#[cfg(test)]
-pub(crate) fn until_killed(kill: &CancellationToken) -> Result<()> {
+#[cfg(any(test, debug_assertions))]
+pub fn until_killed(kill: &CancellationToken) -> Result<()> {
     until_killed_within(kill, Duration::from_secs(10))
 }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 fn until_killed_within(kill: &CancellationToken, limit: Duration) -> Result<()> {
     let give_up = Instant::now() + limit;
     while !kill.is_cancelled() {
@@ -461,8 +461,8 @@ fn until_killed_within(kill: &CancellationToken, limit: Duration) -> Result<()> 
 }
 
 /// How many callers are waiting on `key`'s running pull; 0 when none is running.
-#[cfg(test)]
-pub(crate) fn waiters_for_test(key: &PullKey) -> usize {
+#[cfg(any(test, debug_assertions))]
+pub fn waiters_for_test(key: &PullKey) -> usize {
     match lock(&FLIGHTS).get(key) {
         Some(Entry::Running(flight)) => lock(&flight.state).waiters,
         _ => 0,

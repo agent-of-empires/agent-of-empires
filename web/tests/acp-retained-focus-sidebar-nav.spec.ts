@@ -42,7 +42,6 @@ test("sidebar A to B to A focuses retained A's composer and typing reaches only 
       status: "Running",
       view: "structured",
       acp_worker_state: "running",
-      claude_fullscreen: false,
     })),
   );
   await page.goto("/");

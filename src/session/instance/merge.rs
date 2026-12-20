@@ -4,7 +4,7 @@
 use super::*;
 
 impl Instance {
-    pub(crate) fn inherit_runtime(&mut self, mut prior: Self, preserve_errors: bool) {
+    pub fn inherit_runtime(&mut self, mut prior: Self, preserve_errors: bool) {
         if preserve_errors {
             self.last_error = prior.last_error.take();
             self.last_error_check = prior.last_error_check;
@@ -37,7 +37,7 @@ impl Instance {
     }
 
     /// A tmux status refresh is not a new launch: keep compatible repair pacing.
-    pub(crate) fn inherit_process_runtime_from_reload(&mut self, prior: Self) {
+    pub fn inherit_process_runtime_from_reload(&mut self, prior: Self) {
         self.capture_poller.adopt_reload(
             &prior.capture_poller,
             prior.held(),
@@ -48,7 +48,7 @@ impl Instance {
     }
 
     /// Keep launch-owned process state without replacing a fresh status observation.
-    pub(crate) fn inherit_process_runtime(&mut self, prior: Self) {
+    pub fn inherit_process_runtime(&mut self, prior: Self) {
         self.capture_poller.adopt_relaunch(
             &prior.capture_poller,
             prior.held(),
@@ -190,7 +190,7 @@ impl Instance {
 
     /// Preserve runtime observations; newer lifecycle state owns status and pane liveness.
     /// A purge reservation retains its in-memory Deleting overlay.
-    pub(crate) fn merge_runtime_from_reload(&mut self, previous: &Self) {
+    pub fn merge_runtime_from_reload(&mut self, previous: &Self) {
         self.agent_pane.clone_from(&previous.agent_pane);
         self.auxiliary.clone_from(&previous.auxiliary);
         let purge_in_flight = previous.status == Status::Deleting
@@ -235,7 +235,7 @@ impl Instance {
 
     /// Carry live launch and polling state across a committed profile move.
     /// Keep reload and move merging aligned when adding runtime-only fields.
-    pub(crate) fn merge_runtime_for_profile_move(&mut self, previous: &Self) {
+    pub fn merge_runtime_for_profile_move(&mut self, previous: &Self) {
         self.merge_runtime_from_reload(previous);
         self.live_status_baseline = previous.live_status_baseline;
         self.ever_confirmed_present = previous.ever_confirmed_present;
@@ -296,7 +296,7 @@ impl Instance {
 
     /// Rebind a row with a pending agent switch to its destination Terminal tool and launch
     /// configuration, as retirement does.
-    pub(crate) fn rebind_for_terminal_launch(&mut self) -> Result<(), LifecycleReservationError> {
+    pub fn rebind_for_terminal_launch(&mut self) -> Result<(), LifecycleReservationError> {
         let tool = self
             .agent_name
             .as_deref()
@@ -320,7 +320,7 @@ impl Instance {
 
     /// Switch tools, parking completed conversations per tool.
     /// Pending forks retain their target for launch-time namespace validation.
-    pub(crate) fn swap_tool(&mut self, new_tool: &str) {
+    pub fn swap_tool(&mut self, new_tool: &str) {
         if self.tool != new_tool {
             // A poller belongs to the agent that produced it. The row is about to drop the
             // execution, and nothing the old poller watches is the new agent's, so an execution
@@ -393,10 +393,10 @@ impl Instance {
         self.swap_account_from(new_tool, false);
     }
 
-    /// [`Self::swap_account`] for a row whose `agent_name` may still launch another account of
+    /// `Self::swap_account` for a row whose `agent_name` may still launch another account of
     /// the agent (`launched`, as [`crate::session::conversation_carry::launched_account`]
     /// decides from the configuration). That name goes, unless it is the incoming tool itself.
-    pub(crate) fn swap_account_from(&mut self, new_tool: &str, launched: bool) {
+    pub fn swap_account_from(&mut self, new_tool: &str, launched: bool) {
         if self.agent_name.as_deref() == Some(self.tool.as_str())
             || (launched && self.agent_name.as_deref() != Some(new_tool))
         {
@@ -461,7 +461,7 @@ impl Instance {
     /// while `status` and `idle_entered_at` still apply unconditionally.
     /// Callers relying on the observable `last_accessed_at` change must
     /// re-read the field after `merge_passive_status_patch` returns.
-    pub(crate) fn merge_passive_status_patch(&mut self, id: &str, patch: &PassiveStatusPatch) {
+    pub fn merge_passive_status_patch(&mut self, id: &str, patch: &PassiveStatusPatch) {
         if patch.lifecycle_generation < self.lifecycle_generation {
             tracing::debug!(
                 target: "session.store",
@@ -553,6 +553,9 @@ impl Instance {
         if pre.ignored_at != post.ignored_at {
             self.ignored_at = post.ignored_at;
         }
+        if pre.hidden_at != post.hidden_at {
+            self.hidden_at = post.hidden_at;
+        }
         if pre.snoozed_until != post.snoozed_until {
             self.snoozed_until = post.snoozed_until;
         }
@@ -607,6 +610,7 @@ impl Instance {
         let ignored_changed = pre.ignored_at != post.ignored_at;
         let snoozed_changed = pre.snoozed_until != post.snoozed_until;
         let pinned_changed = pre.pinned_at != post.pinned_at;
+        let hidden_changed = pre.hidden_at != post.hidden_at;
         // Touch is an event invariant: any advance of last_accessed_at
         // (TUI-side or peer-side) dethrones a concurrent archive.
         let touched = self.last_accessed_at > pre.last_accessed_at;
@@ -626,11 +630,16 @@ impl Instance {
         if ignored_changed && post.ignored_at.is_some() {
             self.pinned_at = None;
         }
-        // pin(): pinned=Some => archived=None, ignored=None, snoozed=None.
+        // hide(): hidden=Some => pinned=None.
+        if hidden_changed && post.hidden_at.is_some() {
+            self.pinned_at = None;
+        }
+        // pin(): pinned=Some => archived=None, ignored=None, snoozed=None, hidden=None.
         if pinned_changed && post.pinned_at.is_some() {
             self.archived_at = None;
             self.ignored_at = None;
             self.snoozed_until = None;
+            self.hidden_at = None;
         }
         // Viewing clears sink states, not an explicit pin.
         if touched {
@@ -883,6 +892,7 @@ mod tests {
                 op,
                 generation: 4,
                 at: Timestamp::now(),
+                owner: None,
             });
             reserved.merge_runtime_from_reload(&deleting);
             assert_eq!(reserved.lifecycle_generation, 4);

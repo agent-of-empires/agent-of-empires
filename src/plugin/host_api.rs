@@ -13,7 +13,9 @@ use crate::events::{self, Order, Schema, SeqBound};
 use crate::plugin::phone_push::{PhonePush, PhonePushes, PushTarget};
 use crate::plugin::protocol::codes;
 use crate::plugin::suggestions;
-use crate::plugin::ui_state::{NotifyTarget, Tone, UiError, UiSnapshot, UiStore};
+use crate::plugin::ui_state::{
+    check_notification_text, NotifyTarget, Tone, UiError, UiSnapshot, UiStore,
+};
 use crate::session::Storage;
 
 /// File name of the plugin database under the app directory.
@@ -22,7 +24,7 @@ pub(crate) const EVENTS_DB: &str = "plugin_events.db";
 const CAP_WORKER: &str = "runtime.worker";
 pub(crate) const CAP_SESSION_READ: &str = "session.read";
 const CAP_SESSION_WRITE: &str = "session.write";
-pub(crate) const CAP_NOTIFICATIONS: &str = "notifications";
+pub const CAP_NOTIFICATIONS: &str = "notifications";
 const CAP_COMPOSER_WRITE: &str = "composer.write";
 const CAP_BROWSER_OPEN: &str = "browser_open";
 
@@ -179,14 +181,14 @@ impl HostApiState {
     }
 
     /// The profile key suggestions are stored and read under.
-    pub(crate) fn suggestions_profile(&self) -> String {
+    pub fn suggestions_profile(&self) -> String {
         crate::session::config::effective_profile(&self.profile)
     }
 
     /// Run `f` on the plugin database with the profile key suggestions are
     /// stored and read under. The key is resolved before the shared lock is
     /// taken, and `f` must stay a short query: every worker RPC waits behind it.
-    pub(crate) fn with_suggestions_db<T>(&self, f: impl FnOnce(&Connection, &str) -> T) -> T {
+    pub fn with_suggestions_db<T>(&self, f: impl FnOnce(&Connection, &str) -> T) -> T {
         let profile = self.suggestions_profile();
         let conn = self.events.lock().unwrap_or_else(|p| p.into_inner());
         f(&conn, &profile)
@@ -241,7 +243,7 @@ impl HostApiState {
     }
 
     /// Publishes session-scoped UI entries as one live worker generation of the plugin would.
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     pub fn set_ui_entries_for_test(
         &self,
         plugin_id: &str,
@@ -281,7 +283,7 @@ pub struct PluginRpcContext {
 }
 
 impl PluginRpcContext {
-    pub(crate) fn require(&self, capability: &str) -> Result<(), DispatchError> {
+    pub fn require(&self, capability: &str) -> Result<(), DispatchError> {
         if self.granted_capabilities.iter().any(|c| c == capability) {
             Ok(())
         } else {
@@ -308,14 +310,14 @@ pub struct DispatchError {
 }
 
 impl DispatchError {
-    pub(crate) fn invalid_params(msg: impl Into<String>) -> Self {
+    pub fn invalid_params(msg: impl Into<String>) -> Self {
         Self {
             code: codes::INVALID_PARAMS,
             message: msg.into(),
             data: None,
         }
     }
-    pub(crate) fn internal(msg: impl Into<String>) -> Self {
+    pub fn internal(msg: impl Into<String>) -> Self {
         Self {
             code: codes::INTERNAL_ERROR,
             message: msg.into(),
@@ -330,7 +332,7 @@ impl DispatchError {
         }
     }
 
-    pub(crate) fn with_kind(code: i64, kind: &str, message: impl Into<String>) -> Self {
+    pub fn with_kind(code: i64, kind: &str, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
@@ -796,7 +798,7 @@ fn sessions_list(state: &HostApiState, params: &Value) -> Result<Value, Dispatch
 
 /// Per-session summary shared by `sessions.list` and any plugin event that
 /// describes a session, so the two payloads cannot drift.
-pub(crate) fn session_summary(i: &crate::session::Instance) -> Value {
+pub fn session_summary(i: &crate::session::Instance) -> Value {
     let mut row = json!({
         "id": i.id,
         "title": i.title,
@@ -1167,6 +1169,12 @@ fn ui_notify(
         Some(v) => serde_json::from_value::<Tone>(v.clone())
             .map_err(|_| DispatchError::invalid_params(format!("unknown tone {v}")))?,
     };
+    let toast = match params.get("toast") {
+        None | Some(Value::Null) => true,
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| DispatchError::invalid_params("toast must be a boolean"))?,
+    };
     let link = notify_link_path(ctx, params.get("link"))?;
     let push = push_tag(params.get("push"))?.map(|tag| {
         let target = match (&link, &session_id) {
@@ -1174,20 +1182,32 @@ fn ui_notify(
             (None, Some(id)) => PushTarget::Session(id.clone()),
             (None, None) => PushTarget::Dashboard,
         };
-        PhonePush::new(&ctx.plugin_id, tag, &title, body.as_deref(), target)
+        PhonePush {
+            toast,
+            ..PhonePush::new(&ctx.plugin_id, tag, &title, body.as_deref(), target)
+        }
     });
-    let seq = state
-        .ui
-        .notify(
-            &ctx.plugin_id,
-            tone,
-            title,
-            body,
-            session_id,
-            link.map(NotifyTarget::Link),
-        )
-        .map_err(ui_dispatch_error)?;
-    let mut reply = json!({ "seq": seq });
+    let mut reply = if toast {
+        let seq = state
+            .ui
+            .notify(
+                &ctx.plugin_id,
+                tone,
+                title,
+                body,
+                session_id,
+                link.map(NotifyTarget::Link),
+            )
+            .map_err(ui_dispatch_error)?;
+        json!({ "seq": seq })
+    } else if push.is_some() {
+        check_notification_text(&title, body.as_deref()).map_err(ui_dispatch_error)?;
+        json!({})
+    } else {
+        return Err(DispatchError::invalid_params(
+            "toast = false needs a push, or the message reaches nobody",
+        ));
+    };
     if let Some(push) = push {
         // This call may have outlived its worker, which must not reach a phone any more.
         if !state.ui.is_current(&ctx.plugin_id, ctx.ui_generation) {
@@ -1371,7 +1391,7 @@ mod tests {
     #[serial_test::serial]
     fn a_worker_launched_under_an_older_spec_cannot_publish_or_report() {
         let _guard = crate::session::test_support::isolate_app_dir();
-        let _reload = crate::server::api::suggestions_tests::register_provider();
+        let _reload = crate::plugin::suggestions::test_support::register_provider();
         let tmp = tempfile::tempdir().unwrap();
         let state = state(tmp.path());
         let generation = state.begin_ui_generation("acme.gh");
@@ -1409,7 +1429,7 @@ mod tests {
     #[serial_test::serial]
     fn an_error_report_ends_the_refresh() {
         let _guard = crate::session::test_support::isolate_app_dir();
-        let _reload = crate::server::api::suggestions_tests::register_provider();
+        let _reload = crate::plugin::suggestions::test_support::register_provider();
         let tmp = tempfile::tempdir().unwrap();
         let state = state(tmp.path());
         let worker = provider_ctx(state.begin_ui_generation("acme.gh"));
@@ -2135,6 +2155,46 @@ mod tests {
             last["seq"].as_u64().unwrap(),
             "over the cap the message still shows in aoe"
         );
+    }
+
+    #[test]
+    fn ui_notify_without_a_toast_only_reaches_the_devices() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = state(tmp.path());
+        let c = ui_ctx(&state, &[CAP_NOTIFICATIONS], UiSlot::Notification, "n");
+        let mut sent = state.phone_pushes();
+        let notify = |params: Value| dispatch(&state, &c, "ui.notify", &params);
+        let push = json!({"tag": "c-1"});
+
+        for (params, toast) in [
+            (json!({"title": "Ship it?", "push": push}), true),
+            (
+                json!({"title": "Ship it?", "push": push, "toast": true}),
+                true,
+            ),
+            (
+                json!({"title": "Ship it?", "push": push, "toast": false}),
+                false,
+            ),
+        ] {
+            let before = state.ui_snapshot().notifications.len();
+            let reply = notify(params.clone()).unwrap();
+            assert_eq!(reply["push"], json!("queued"), "{params}");
+            assert_eq!(reply.get("seq").is_some(), toast, "{params}");
+            let shown = state.ui_snapshot().notifications.len() - before;
+            assert_eq!(shown, usize::from(toast), "{params}");
+            assert_eq!(sent.try_recv().unwrap().toast, toast, "{params}");
+        }
+
+        for bad in [
+            json!({"title": "Ship it?", "toast": false}),
+            json!({"title": "Ship it?", "push": push, "toast": "no"}),
+            json!({"title": "", "push": push, "toast": false}),
+        ] {
+            let err = notify(bad.clone()).unwrap_err();
+            assert_eq!(err.code, codes::INVALID_PARAMS, "{bad}");
+            assert!(sent.try_recv().is_err(), "{bad}");
+        }
     }
 
     #[test]

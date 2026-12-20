@@ -6,6 +6,7 @@ use crate::acp::aoe_meta::lease::{derived_op, LeaseNamespace, LeaseTable, LeaseT
 use crate::acp::aoe_meta::ordering::{Arrival, ArrivalOrder};
 use crate::acp::aoe_meta::{self, Envelope};
 use crate::acp::state::{Event, IntegrationLostReason};
+use agent_client_protocol::v1::schema::SessionUpdate;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -26,6 +27,8 @@ pub(super) struct Lifecycle {
     pub(super) envelope: Envelope,
     pub(super) task_open: bool,
     pub(super) run_open: bool,
+    /// The call the update belongs to, which is the id a `monitor` on it ends by.
+    pub(super) tool_call_id: Option<String>,
 }
 
 pub(super) struct Delivered {
@@ -190,6 +193,12 @@ impl AoeIngress {
                             envelope,
                             task_open,
                             run_open,
+                            tool_call_id: match &frame.admitted.notification.update {
+                                SessionUpdate::ToolCall(call) => Some(&call.tool_call_id),
+                                SessionUpdate::ToolCallUpdate(call) => Some(&call.tool_call_id),
+                                _ => None,
+                            }
+                            .map(|id| id.0.to_string()),
                         });
                     }
                     Err(LeaseTableFull) if proxied => {
@@ -296,7 +305,7 @@ fn finish_events(open: Vec<(LeaseNamespace, String)>) -> Vec<Event> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_client_protocol::v1::schema::{SessionNotification, SessionUpdate, ToolCall};
+    use agent_client_protocol::v1::schema::{SessionNotification, ToolCall, ToolCallUpdate};
     use serde_json::json;
 
     fn frame(id: &str, aoe: serde_json::Value) -> Admitted {
@@ -350,6 +359,43 @@ mod tests {
         assert!(i.leases.working(3800), "a repeated started renews");
         ids(i.ingest(frame("d", task("k4", "ended", None)), true, 0, 3000));
         assert!(!i.leases.working(3001), "ended releases at once");
+    }
+
+    #[test]
+    fn a_typed_monitor_waits_until_its_own_call_is_ended() {
+        let i = ingress(true);
+        let tmp = tempfile::tempdir().unwrap();
+        let store =
+            crate::acp::event_store::EventStore::open(&tmp.path().join("acp.db"), 1000).unwrap();
+        let mut seq = 0;
+        let mut waits_after = |frame: Admitted| {
+            let Ingested::Deliver(frames) = i.ingest(frame, true, 0, 0) else {
+                panic!("expected delivery");
+            };
+            for lifecycle in frames.iter().flat_map(|f| &f.lifecycle) {
+                for event in super::super::update_events::lifecycle_events(lifecycle) {
+                    seq += 1;
+                    store.record("s", seq, &event).unwrap();
+                }
+            }
+            store.awaits_background_wake("s", 0)
+        };
+        let armed = |key: &str| json!({"v":3,"key":key,"monitor":{"description":"ci"}});
+        let stopped = |key: &str, call: &str| {
+            json!({"v":3,"key":key,
+                   "background_task":{"id":call,"state":"ended","status":"stopped"}})
+        };
+        let mut on_update = frame("unused", serde_json::Value::Null);
+        let mut update = ToolCallUpdate::new("call-b", Default::default());
+        update.meta = json!({"aoe": armed("k2")}).as_object().cloned();
+        on_update.notification.update = SessionUpdate::ToolCallUpdate(update);
+        let got = [
+            waits_after(frame("call-a", armed("k1"))),
+            waits_after(on_update),
+            waits_after(frame("stop-1", stopped("k3", "call-a"))),
+            waits_after(frame("stop-2", stopped("k4", "call-b"))),
+        ];
+        assert_eq!(got, [Some(true), Some(true), Some(true), Some(false)]);
     }
 
     #[test]

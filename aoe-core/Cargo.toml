@@ -1,0 +1,183 @@
+[package]
+name = "aoe-core"
+version = "1.30.0"
+edition = "2021"
+rust-version = "1.95"
+publish = false
+license = "MIT"
+description = "Session, agent and process code of Agent of Empires"
+
+# Splits the largest compile in two; belongs to the Daemon side (docs/adr/0007).
+# Its files stay in the root's `src/`; `src/core.rs` lists its modules.
+[lib]
+path = "../src/core.rs"
+
+[features]
+# Cargo compiles this crate once per feature set. So no feature here may change code, and there
+# is no `default`: it would count as a second set. The root crate's `vendored` turns this one on.
+vendored = ["git2/vendored-openssl", "rusqlite/bundled", "xz2/static"]
+
+[dependencies]
+# CLI
+clap = { version = "4.6", features = ["derive", "env", "string"] }
+
+# TUI
+ratatui = { version = "0.30", features = ["crossterm"] }
+crossterm = { version = "0.29", features = ["event-stream"] }
+# In-process VT emulator for the default live-preview path (`src/tmux/vt.rs`,
+# opt out with `AOE_VT_LIVE=0`): parse a pane's raw byte stream into an owned
+# grid instead of scraping `capture-pane` snapshots.
+vt100 = "0.18"
+# vt100's own escape parser, run beside it to place OSC 8 targets on cells
+# (`src/tmux/osc8.rs`).
+vte = "0.15"
+# Markdown parsing for the structured view transcript. We map events to ratatui
+# Lines ourselves (see src/tui/structured_view/render.rs) so raw markers are
+# stripped and styling tracks the app theme; default-features = false
+# drops the unused HTML renderer.
+pulldown-cmark = { version = "0.13", default-features = false }
+
+# Async runtime. `test-util` matches the test build so both share one tokio (#5797).
+tokio = { version = "1.52", features = ["full", "test-util"] }
+
+# Settings single-source-of-truth derive (#1692)
+aoe-settings-derive = { path = "../aoe-settings-derive" }
+
+# Plugin manifest and capability types (#268)
+aoe-plugin-api = { path = "../aoe-plugin-api" }
+aoe-daemon-client = { path = "../aoe-daemon-client" }
+
+# Serialization
+serde = { version = "1.0", features = ["derive", "rc"] }
+serde_ignored = "0.1"
+serde_json = { version = "1.0", features = ["float_roundtrip", "preserve_order"] }
+# Only debug builds use it (`cargo xtask gen-live-wire`). Not optional: a feature would compile core twice.
+ts-rs = "12"
+serde-saphyr = "2.1"
+granit-parser = { version = "1.3", features = ["std"] }
+toml = "1.1"
+toml_edit = "0.25"
+dotenv-ng-core = "1.0"
+
+# File watching
+notify = "8.2"
+
+# Shell-style splitting of custom-agent ACP command strings into argv
+shell-words = "1.1"
+
+# Insertion-ordered maps: HomeView.instances and prompt receipts (stored order needs serde_json's preserve_order).
+indexmap = { version = "2", features = ["serde"] }
+
+# Error handling
+thiserror = "2.0"
+anyhow = "1.0"
+
+# Resolves named zones from the bundled database, and the host's own zone for message times.
+jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-bundle-always"] }
+
+# UUID generation
+uuid = { version = "1.23", features = ["v4", "serde"] }
+zstd = "0.14"
+
+# Random
+rand = "0.10"
+
+# Directory utilities
+dirs = "7.0"
+
+# Glob expansion for sandbox volume_ignores patterns (e.g. `**/bin`, `**/obj`)
+glob = "0.3"
+
+# Logging
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# HTTP client (for updates)
+reqwest = { version = "0.13", features = ["json", "query", "rustls", "stream"], default-features = false }
+
+# Percent-encode path segments (release tags) for GitHub API URLs.
+percent-encoding = "2"
+
+# Unix sockets + futures-compat for ACP byte streams
+tokio-util = { version = "0.7", features = ["codec", "compat", "io-util"] }
+
+# Unicode width + normalization (NFKD used to fold accents in title-derived branch names)
+unicode-general-category = "1"
+unicode-normalization = "0.1"
+unicode-segmentation = "1"
+# 0.2.3 widens U+FF9E/U+FF9F to one cell, which ratatui-core 0.1.2's `CellWidth`
+# already adds, so every halfwidth dakuten counts twice. Lift once ratatui-core
+# stops compensating.
+unicode-width = "=0.2.2"
+
+# Regex
+regex = "1.10"
+
+# Pin test-only feature unification so tests reuse the build's artifacts (#5797).
+regex-automata = { version = "0.4", default-features = false, features = ["nfa", "perf"] }
+tokio-stream = { version = "0.1", default-features = false, features = ["sync"] }
+
+# Git operations
+git2 = "0.21"
+
+# Diff computation
+similar = "3.1"
+
+# Hashing
+sha2 = "0.11"
+hmac = "0.13"
+
+# Locking
+fs2 = "0.4"
+parking_lot = "0.13"
+
+# Stream utilities (for crossterm EventStream)
+futures-util = "0.3"
+
+# Temporary files and directories
+tempfile = "3.14"
+
+# PATH lookup for external viewers (lnav, bat, less) used by `aoe logs`.
+which = "8.0"
+
+# SQLite
+rusqlite = "0.43"
+
+axum = { version = "0.8", features = ["ws"] }
+# Cross-platform browser launcher: `aoe serve` startup, the plugin host's
+# `ui.open_url`, and structured-view link activation.
+webbrowser = "1"
+
+# TUI OSC 52 clipboard writes and Web Push payload encoding.
+base64 = "0.23"
+
+# Agent Client Protocol: drives the structured view surface.
+agent-client-protocol = { version = "5", features = ["unstable_end_turn_token_usage", "unstable_plan_operations", "unstable_session_fork", "unstable_subagents"] }
+
+# Semver parsing for ACP adapter compatibility checks (see src/acp/agent_compat.rs).
+semver = { version = "1", features = ["serde"] }
+
+# Tar stream handling: the structured view's bundled-Node fallback (with xz2
+# for tar.xz) and external plugin install (with flate2 for tar.gz). The
+# `vendored` feature builds liblzma from source and links it statically.
+tar = "0.4"
+flate2 = "1"
+xz2 = "0.1"
+
+# WebSockets for daemon clients and the daemon's local UDS transport.
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["rustls-tls-native-roots", "connect"] }
+
+rmcp = { version = "3.5.1", features = ["auth", "transport-streamable-http-server"] }
+schemars = "1"
+oauth2 = { version = "5.0.0", default-features = false }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+nix = { version = "0.32", features = ["signal", "process", "net", "fs", "resource", "dir", "user", "poll", "hostname"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10.1"
+core-foundation-sys = "0.8.7"
+
+[dev-dependencies]
+serial_test = "4.0"

@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useState } from "react";
 
 import { fetchLogs, type LogsSnapshot } from "../../lib/api";
-import { BUTTON_GHOST, BUTTON_PRIMARY, CARD } from "../../lib/surfaces";
+import { BUTTON_GHOST, BUTTON_PRIMARY, CARD, SECTION_DESCRIPTION, SECTION_HEADING } from "../../lib/surfaces";
 import { CODE_BLOCK } from "../../lib/surfaces";
-import { PanelMessage, SectionHeading } from "../panelParts";
+import { PanelMessage } from "../panelParts";
 
 const LINES = 500;
 
@@ -60,16 +60,15 @@ export function LogsSettings() {
 
   return (
     <div>
-      <SectionHeading
-        title="Server log"
-        description={
-          <>
-            The last {LINES} lines of the log file. Tokens, passphrases, API keys, and authorization headers are
-            redacted on the server.
-            {snapshot?.truncated && " Older lines are not shown."}
-          </>
-        }
-      />
+      {/* The section heading without the 1440px split: the log needs the page's full width. */}
+      <div className="mb-2.5 space-y-1">
+        <h3 className={SECTION_HEADING}>Server log</h3>
+        <p className={SECTION_DESCRIPTION}>
+          The last {LINES} lines of the log file. Tokens, passphrases, API keys, and authorization headers are redacted
+          on the server.
+          {snapshot?.truncated && " Older lines are not shown."}
+        </p>
+      </div>
 
       <div className={`${CARD} py-4 space-y-3`}>
         <div className="flex flex-wrap items-center gap-2">

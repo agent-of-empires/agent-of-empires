@@ -55,6 +55,9 @@ pub struct AcpBroadcastFrame {
     /// The sidebar status right after this frame's event was folded, when the
     /// control cache was warm at publish. Never serialized.
     pub sidebar_status: Option<crate::session::Status>,
+    /// When the event was recorded in the log, so a live fold stamps rows with
+    /// the time a later replay reads. Never serialized.
+    pub recorded_at: Option<crate::time::Timestamp>,
 }
 
 impl Serialize for AcpBroadcastFrame {
@@ -84,6 +87,7 @@ impl<'de> Deserialize<'de> for AcpBroadcastFrame {
             event: Arc::new(w.event),
             worker_generation: None,
             sidebar_status: None,
+            recorded_at: None,
         })
     }
 }
@@ -229,6 +233,10 @@ pub struct ReplayResponse {
     /// Content identity for `view=retained`, including empty histories.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history_identity: Option<String>,
+    /// When each of `frames` was recorded, by seq, so a client folding them
+    /// stamps rows with that time rather than its own clock.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub recorded_at: std::collections::BTreeMap<u64, crate::time::Timestamp>,
 }
 
 /// `GET /api/sessions/{id}/acp/files` response.
@@ -385,6 +393,7 @@ mod tests {
             event: Arc::new(event),
             worker_generation: None,
             sidebar_status: None,
+            recorded_at: None,
         };
         let agent = frame(Event::BackgroundAgentLaunched {
             agent_id: "a1".into(),

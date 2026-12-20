@@ -215,6 +215,7 @@ pub struct ProcessBirthIdentity {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum LifecycleOperation {
+    Attach,
     Launch,
     Capture,
     Stop,
@@ -228,6 +229,18 @@ pub struct LifecycleReservation {
     pub op: LifecycleOperation,
     pub generation: u64,
     pub at: Timestamp,
+    /// Absent while user hooks run, since those outlive the process that started them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<ReservationOwner>,
+}
+
+/// The process behind a reservation, with the scope its PID is valid in.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
+pub struct ReservationOwner {
+    pub pid: u32,
+    pub birth: ProcessBirthIdentity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid_namespace: Option<String>,
 }
 
 /// What the caller asked to keep or remove; the daemon fills the rest from config.
@@ -468,6 +481,9 @@ pub struct Group {
     pub collapsed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_at: Option<Timestamp>,
+    /// Hides the group and every session under it, later ones included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden_at: Option<Timestamp>,
     #[serde(skip)]
     pub children: Vec<Group>,
 }
@@ -479,6 +495,7 @@ impl Group {
             path: path.to_string(),
             collapsed: false,
             archived_at: None,
+            hidden_at: None,
             children: Vec::new(),
         }
     }

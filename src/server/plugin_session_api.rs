@@ -28,7 +28,7 @@ use crate::acp::control_cache::ControlStateCache;
 use crate::acp::option_catalog::{AgentOptionEntry, OptionCatalog};
 use crate::acp::state::{ConfigOptionCategory, Event, ToolCall};
 use crate::plugin::automation_policy::{
-    classify_mode, AutomationPolicy, ModeDecision, MAX_ACTIVE_PLUGIN_SESSIONS,
+    classify_mode, session_mode, AutomationPolicy, ModeDecision, MAX_ACTIVE_PLUGIN_SESSIONS,
 };
 use crate::plugin::host_api::{DispatchError, PluginRpcContext};
 use crate::plugin::message_keys::delivery_timeout;
@@ -49,7 +49,7 @@ use crate::server::session_spawn::StructuredSessionSpec;
 /// trigger an unbounded chain of blocking `canonicalize` calls.
 const MAX_EXTRA_PROJECT_PATHS: usize = 16;
 
-const CAP_SESSION_UNATTENDED: &str = "session.unattended";
+pub(crate) const CAP_SESSION_UNATTENDED: &str = "session.unattended";
 
 /// Bounds on one appended turn, so a plugin cannot fill the log in a single call. A tool
 /// entry emits two events and every call ends the turn with one more, so the entry cap keeps
@@ -598,7 +598,14 @@ async fn admit_and_create(
         }),
         parent_session_id: None,
         mcp_access: None,
-        acp_mode_id: req.mode_id.clone(),
+        acp_mode_id: session_mode(
+            &req.agent_id,
+            req.mode_id.as_deref(),
+            &registry,
+            &config.session,
+            config.acp.resolved_default_agent(),
+        ),
+        requested_mode_id: req.mode_id.clone(),
         view: crate::session::View::Structured,
         agent_name: None,
         agent_model: req.model_id.clone(),
@@ -611,6 +618,7 @@ async fn admit_and_create(
         fork_workspace: None,
         session_id: None,
         progress: None,
+        requested: None,
         cli: None,
     };
 
@@ -1113,6 +1121,7 @@ async fn append_transcript(
     let crate::acp::event_store::TurnAppend::Appended {
         first_seq,
         last_seq,
+        recorded_at,
     } = appended
     else {
         return Ok(TranscriptAppendResponse {
@@ -1134,6 +1143,7 @@ async fn append_transcript(
                 event: std::sync::Arc::new(event),
                 worker_generation: None,
                 sidebar_status: None,
+                recorded_at: Some(recorded_at),
             });
     }
     Ok(TranscriptAppendResponse {

@@ -1,12 +1,14 @@
 import { ChevronLeft } from "lucide-react";
+import { useEffect } from "react";
 import { createPortal } from "react-dom";
 import { useHeaderPageSlot } from "../../lib/headerSlot";
 import { pageBackRef } from "../../lib/pageBackFocus";
 import { SettingsSearch } from "./SettingsSearch";
+import { ErrorCount } from "../ErrorBar";
 import type { SettingsFieldDescriptor } from "../../lib/types";
 import type { SettingsSearchHit } from "./settingsSearchIndex";
 import type { SidebarItem } from "./settingsSidebar";
-import { SETTINGS_TITLE_ID } from "./settingsSubPage";
+import { SETTINGS_BACK_EVENT, SETTINGS_TITLE_ID } from "./settingsSubPage";
 
 interface Props {
   onClose: () => void;
@@ -14,6 +16,7 @@ interface Props {
   saveError: string | null;
   schema: SettingsFieldDescriptor[];
   sidebar: readonly SidebarItem[];
+  plugins?: readonly { id: string; name: string }[];
   schemaLoading: boolean;
   onSearchJump: (hit: SettingsSearchHit) => void;
   /** Set on a tab page: a phone's back returns to the section list instead of closing. */
@@ -51,6 +54,7 @@ export function SettingsHeader({
   saveError,
   schema,
   sidebar,
+  plugins,
   schemaLoading,
   onSearchJump,
   onBackToList,
@@ -58,12 +62,24 @@ export function SettingsHeader({
   backLabel,
 }: Props) {
   const slot = useHeaderPageSlot();
+  const goBack = onBackToList ?? onClose;
+  useEffect(() => {
+    if (slot) return;
+    window.addEventListener(SETTINGS_BACK_EVENT, goBack);
+    return () => window.removeEventListener(SETTINGS_BACK_EVENT, goBack);
+  }, [slot, goBack]);
   if (slot) {
     return createPortal(
       <>
         <SaveState saving={saving} saveError={saveError} />
         <div className="flex-1 min-w-0 max-w-sm">
-          <SettingsSearch schema={schema} sidebar={sidebar} loading={schemaLoading} onJump={onSearchJump} />
+          <SettingsSearch
+            schema={schema}
+            sidebar={sidebar}
+            plugins={plugins}
+            loading={schemaLoading}
+            onJump={onSearchJump}
+          />
         </div>
       </>,
       slot,
@@ -78,7 +94,7 @@ export function SettingsHeader({
         // Only the Back that closes Settings has a twin in the wide header.
         ref={onBackToList ? undefined : pageBackRef}
         type="button"
-        onClick={onBackToList ?? onClose}
+        onClick={goBack}
         aria-label={onBackToList ? (backLabel ?? "All settings") : "Back"}
         className="w-10 h-10 shrink-0 flex items-center justify-center rounded-full float-control text-text-secondary cursor-pointer active:scale-95 transition-transform"
       >
@@ -92,9 +108,18 @@ export function SettingsHeader({
         {onBackToList ? sectionLabel : "Settings"}
       </h1>
       <SaveState saving={saving} saveError={saveError} />
+      <div className="ml-auto empty:hidden">
+        <ErrorCount />
+      </div>
       {/* The list's search takes its own row under the title; a section page drops it. */}
       <div className={`basis-full ${onBackToList ? "hidden" : ""}`}>
-        <SettingsSearch schema={schema} sidebar={sidebar} loading={schemaLoading} onJump={onSearchJump} />
+        <SettingsSearch
+          schema={schema}
+          sidebar={sidebar}
+          plugins={plugins}
+          loading={schemaLoading}
+          onJump={onSearchJump}
+        />
       </div>
     </div>
   );

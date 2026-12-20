@@ -1005,6 +1005,7 @@ pub(super) async fn recover_missed_retry_assignment(state: &Arc<AppState>, id: &
         }),
         worker_generation: Some(lease.epoch()),
         sidebar_status: Some(projected),
+        recorded_at: None,
     };
     persist_assigned_observation(state, &frame, acp_session_id, true).await;
 }
@@ -1717,19 +1718,17 @@ fn report_failure_after_rollback(inst: &mut Instance, status_tx: &broadcast::Sen
     apply_status_intent(inst, StatusPolicy::Authoritative, Status::Error, status_tx);
 }
 
-impl RetryOrigin {
-    fn policy(self) -> StatusPolicy {
-        match self {
-            Self::Error => StatusPolicy::Launch,
-            Self::ResumedStop => StatusPolicy::ResumedLaunch,
-        }
+fn retry_policy(origin: RetryOrigin) -> StatusPolicy {
+    match origin {
+        RetryOrigin::Error => StatusPolicy::Launch,
+        RetryOrigin::ResumedStop => StatusPolicy::ResumedLaunch,
     }
+}
 
-    fn prior(self) -> Status {
-        match self {
-            Self::Error => Status::Error,
-            Self::ResumedStop => Status::Idle,
-        }
+fn status_before_retry(origin: RetryOrigin) -> Status {
+    match origin {
+        RetryOrigin::Error => Status::Error,
+        RetryOrigin::ResumedStop => Status::Idle,
     }
 }
 
@@ -1805,7 +1804,12 @@ impl RetryStartingGuard {
             (Status::Starting, Some(earlier)) if !earlier.rolled_back => earlier.origin,
             (Status::Starting, _) => return None,
             _ => {
-                apply_status_intent(inst, origin.policy(), Status::Starting, &state.status_tx);
+                apply_status_intent(
+                    inst,
+                    retry_policy(origin),
+                    Status::Starting,
+                    &state.status_tx,
+                );
                 if inst.status != Status::Starting {
                     return None;
                 }
@@ -2012,7 +2016,11 @@ async fn revert_retry_starting(
             }
             return;
         }
-        let restored = commit_status_intent(inst, StatusPolicy::Authoritative, origin.prior());
+        let restored = commit_status_intent(
+            inst,
+            StatusPolicy::Authoritative,
+            status_before_retry(origin),
+        );
         tracing::info!(
             target: "acp.retry_starting",
             session = %id,
@@ -2771,6 +2779,7 @@ mod tests {
                     }),
                     worker_generation: Some(generation),
                     sidebar_status: Some(Status::Idle),
+                    recorded_at: None,
                 })
                 .expect("listener is subscribed");
             let timeout = std::time::Duration::from_secs(5);
@@ -2867,6 +2876,7 @@ mod tests {
                 event: Arc::new(stopped),
                 worker_generation: None,
                 sidebar_status: None,
+                recorded_at: None,
             })
             .expect("listener is subscribed");
 
@@ -2931,6 +2941,7 @@ mod tests {
                 )),
                 worker_generation: None,
                 sidebar_status: None,
+                recorded_at: None,
             })
             .expect("listener is subscribed");
 
@@ -2984,6 +2995,7 @@ mod tests {
                 event: Arc::new(event),
                 worker_generation: None,
                 sidebar_status,
+                recorded_at: None,
             };
             let retired = Event::Stopped {
                 reason: "user_stopped".into(),
@@ -4110,6 +4122,7 @@ mod tests {
                         event: Arc::new(event),
                         worker_generation: tagged.then_some(epoch),
                         sidebar_status: None,
+                        recorded_at: None,
                     })
                     .expect("listener is subscribed");
                 let timeout = std::time::Duration::from_secs(5);
@@ -4123,6 +4136,7 @@ mod tests {
                         crate::server::api::sessions::rename_session(
                             axum::extract::State(state.clone()),
                             axum::extract::Path(id.clone()),
+                            Default::default(),
                             Ok(axum::Json(
                                 serde_json::from_value(
                                     serde_json::json!({"title": "renamed after native admission"}),
@@ -4341,6 +4355,7 @@ mod tests {
                     event: Arc::new(event),
                     worker_generation: Some(epoch),
                     sidebar_status: None,
+                    recorded_at: None,
                 })
                 .unwrap();
             let timeout = std::time::Duration::from_secs(5);
@@ -4701,6 +4716,7 @@ mod tests {
             }),
             worker_generation: None,
             sidebar_status: None,
+            recorded_at: None,
         };
         let out = test_support::capture_log(|| log_frame(&frame));
         assert!(out.contains("approval requested"), "{out}");

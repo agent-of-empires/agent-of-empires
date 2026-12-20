@@ -26,7 +26,7 @@ function loadSw() {
     clients: { matchAll, claim: vi.fn(), openWindow: vi.fn() },
     registration: { showNotification, getNotifications, pushManager: { getSubscription } },
   };
-  vm.runInNewContext(swSource, { self, URL, caches: { keys: vi.fn(), delete: vi.fn() } });
+  vm.runInNewContext(swSource, { self, URL, console, caches: { keys: vi.fn(), delete: vi.fn() } });
   return {
     handlers,
     showNotification,
@@ -85,6 +85,20 @@ describe("service worker push handler (#2491)", () => {
     expect(postMessage.mock.calls).toEqual(shows ? [] : [[{ type: "aoe-push", payload }]]);
   });
 
+  it.each<[string, boolean | undefined, boolean]>([
+    ["asks for no toast", false, true],
+    ["allows a toast", true, false],
+    ["says nothing about toasts", undefined, false],
+  ])("with a focused client, a push that %s", async (_label, toast, shows) => {
+    const { handlers, showNotification, matchAll } = loadSw();
+    const postMessage = vi.fn();
+    matchAll.mockResolvedValue([{ visibilityState: "visible", focused: true, postMessage }]);
+    const tag = "plugin:acme.desks:c-1";
+    await dispatchPush(handlers, { title: "Ship it?", tag, session_id: "", seq: 1, toast });
+    expect(showNotification).toHaveBeenCalledTimes(shows ? 1 : 0);
+    expect(postMessage).toHaveBeenCalledTimes(shows ? 0 : 1);
+  });
+
   it.each<[string, string, string, boolean]>([
     ["its own session", "/session/s1?focus=1", "s1", false],
     ["another session", "/session/s1?focus=1", "s2", true],
@@ -110,8 +124,13 @@ describe("service worker push handler (#2491)", () => {
     const { handlers, showNotification, getSubscription } = loadSw();
     getSubscription.mockResolvedValue(sub);
     const url = "https://aoe.test/plugins/acme.desks/desk?link=c-1";
-    await dispatchPush(handlers, { title: "Ship it?", url, tag: "plugin:acme.desks:c-1", seq: 1 });
-    expect(showNotification.mock.calls[0][1].navigate).toBe(opens ? url : undefined);
+    // Both about one item: the seq keeps the addresses apart.
+    for (const seq of [1, 2]) {
+      await dispatchPush(handlers, { title: "Ship it?", url, tag: "plugin:acme.desks:c-1", seq });
+      const { navigate, data } = showNotification.mock.lastCall![1];
+      expect(data.url).toBe(`${url}&push=${seq}`);
+      expect(navigate).toBe(opens ? data.url : undefined);
+    }
   });
 
   it("closes only notifications older than the clear's seq, for the cleared tag alone", async () => {
@@ -233,6 +252,52 @@ describe("service worker notification click with focus-mode windows", () => {
       expect(clients[expected]!.focus).toHaveBeenCalled();
       expect(openWindow).not.toHaveBeenCalled();
     }
+  });
+
+  it("logs and stops when focus rejects, leaving other windows and openWindow alone", async () => {
+    const { handlers, matchAll, openWindow } = loadSw();
+    const first = client("/");
+    first.focus.mockRejectedValue(new Error("focus failed"));
+    const second = client("/other");
+    matchAll.mockResolvedValue([first, second]);
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    await click(handlers, "https://aoe.test/session/s1");
+    expect(error).toHaveBeenCalledWith("aoe sw: notificationclick focus failed", expect.any(Error));
+    expect(second.navigate).not.toHaveBeenCalled();
+    expect(openWindow).not.toHaveBeenCalled();
+    error.mockRestore();
+  });
+
+  it("logs and opens a window when matchAll rejects", async () => {
+    const { handlers, matchAll, openWindow } = loadSw();
+    matchAll.mockRejectedValue(new Error("matchAll failed"));
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    await click(handlers, "https://aoe.test/session/s1");
+    expect(error).toHaveBeenCalledWith("aoe sw: notificationclick matchAll failed", expect.any(Error));
+    expect(openWindow).toHaveBeenCalledWith("https://aoe.test/session/s1");
+    error.mockRestore();
+  });
+
+  it("focuses the window navigate resolves with, not the stale one", async () => {
+    const { handlers, matchAll, openWindow } = loadSw();
+    const old = client("/");
+    const navigated = client("/session/s1");
+    old.navigate.mockResolvedValue(navigated);
+    old.focus.mockRejectedValue(new Error("stale"));
+    matchAll.mockResolvedValue([old]);
+    await click(handlers, "https://aoe.test/session/s1");
+    expect(navigated.focus).toHaveBeenCalled();
+    expect(openWindow).not.toHaveBeenCalled();
+  });
+
+  it("resolves and logs when openWindow rejects", async () => {
+    const { handlers, matchAll, openWindow } = loadSw();
+    matchAll.mockResolvedValue([]);
+    openWindow.mockRejectedValue(new Error("blocked"));
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    await click(handlers, "https://aoe.test/session/s1");
+    expect(error).toHaveBeenCalledWith("aoe sw: notificationclick openWindow failed", expect.any(Error));
+    error.mockRestore();
   });
 
   it("opens the plugin page a notification links to, also when the app is open elsewhere", async () => {

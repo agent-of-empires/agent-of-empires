@@ -37,6 +37,10 @@
 //!    crashed peer cannot wedge other aoe processes. Mirrors the pattern
 //!    already used by `recovery.rs` and `logging.rs`.
 //!
+//! The corrupt-row sidecars (`*.corrupt.jsonl`) are merged under a separate
+//! `.quarantine.lock`, taken after `.storage.lock` when both are held and
+//! never before it. Lock-free recovery reads take only this one.
+//!
 //! Title writers additionally hold an app-global, per-session title flock
 //! across persistence and the post-commit tmux rekey. It is independent of
 //! profile so a cross-profile move and writers using either profile still
@@ -104,16 +108,16 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 static WRITE_FAILURES_FOR_TEST: std::sync::LazyLock<Mutex<HashMap<PathBuf, usize>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
-#[cfg(test)]
-pub(crate) struct WriteFailureGuard {
+#[cfg(any(test, debug_assertions))]
+pub struct WriteFailureGuard {
     path: PathBuf,
 }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 impl Drop for WriteFailureGuard {
     fn drop(&mut self) {
         let mut failures = WRITE_FAILURES_FOR_TEST
@@ -138,7 +142,11 @@ use super::{
 /// `sessions.json` and `groups.json` and covers both: every code path that
 /// mutates them does so as a pair under the same in-process mutex, so a
 /// single sidecar is sufficient and avoids any sub-file lock-ordering rule.
-pub(crate) const STORAGE_LOCK_FILENAME: &str = ".storage.lock";
+pub const STORAGE_LOCK_FILENAME: &str = ".storage.lock";
+
+/// Serializes the read-merge-replace of the corrupt-row sidecars, which
+/// lock-free recovery reads and flock-holding writers both perform.
+const QUARANTINE_LOCK_FILENAME: &str = ".quarantine.lock";
 
 /// Sidecar lock file name for the global workspace-ordering file. Lives in
 /// `<app_dir>` next to `workspace-ordering.json`.
@@ -173,7 +181,7 @@ const FLOCK_WAIT_WARN_AFTER: Duration = Duration::from_secs(1);
 /// file and silently desync the dotfile tree (#2784, #3186). Nothing in AoE
 /// wants to clobber such a link, so this is the single write behavior rather
 /// than an opt-in helper the next caller can forget to reach for.
-pub(crate) fn atomic_write(path: &Path, content: &[u8]) -> Result<()> {
+pub fn atomic_write(path: &Path, content: &[u8]) -> Result<()> {
     let resolved = resolve_symlink_chain(path)?;
     atomic_write_resolved(&resolved, content)
 }
@@ -221,7 +229,7 @@ fn atomic_write_resolved(path: &Path, content: &[u8]) -> Result<()> {
 /// rename each other's half-written file, and the result is 0o644: the reader
 /// is a process in the container, which need not be the uid owning the bind.
 #[cfg(unix)]
-pub(crate) fn replace_file_no_follow(root: &Path, rel: &Path, content: &[u8]) -> Result<()> {
+pub fn replace_file_no_follow(root: &Path, rel: &Path, content: &[u8]) -> Result<()> {
     replace_file_no_follow_as(
         root,
         rel,
@@ -233,7 +241,7 @@ pub(crate) fn replace_file_no_follow(root: &Path, rel: &Path, content: &[u8]) ->
 /// Windows has no `O_NOFOLLOW` walk here; the sandbox this guards against is
 /// Linux and macOS only. Kept so the module compiles.
 #[cfg(not(unix))]
-pub(crate) fn replace_file_no_follow(root: &Path, rel: &Path, content: &[u8]) -> Result<()> {
+pub fn replace_file_no_follow(root: &Path, rel: &Path, content: &[u8]) -> Result<()> {
     let path = root.join(rel);
     let dir = path
         .parent()
@@ -370,14 +378,14 @@ fn split_no_follow_rel<'a>(
 /// included), or cannot be read: callers merge into what they read, so absent
 /// is the fail-closed answer.
 #[cfg(unix)]
-pub(crate) fn read_file_no_follow(root: &Path, rel: &Path) -> Result<Option<String>> {
+pub fn read_file_no_follow(root: &Path, rel: &Path) -> Result<Option<String>> {
     Ok(read_file_no_follow_impl(root, rel, || {})?.and_then(|bytes| String::from_utf8(bytes).ok()))
 }
 
 /// [`read_file_no_follow`] without the UTF-8 decode, for callers that verify a
 /// file's bytes rather than parse them.
 #[cfg(unix)]
-pub(crate) fn read_file_no_follow_bytes(root: &Path, rel: &Path) -> Result<Option<Vec<u8>>> {
+pub fn read_file_no_follow_bytes(root: &Path, rel: &Path) -> Result<Option<Vec<u8>>> {
     read_file_no_follow_impl(root, rel, || {})
 }
 
@@ -389,7 +397,7 @@ pub(crate) fn read_file_no_follow_bytes(root: &Path, rel: &Path) -> Result<Optio
 /// file. `false` when the entry is missing, is not a regular file, or its bytes
 /// no longer satisfy `matches`.
 #[cfg(unix)]
-pub(crate) fn remove_file_no_follow_if(
+pub fn remove_file_no_follow_if(
     root: &Path,
     rel: &Path,
     matches: impl Fn(&[u8]) -> bool,
@@ -540,12 +548,12 @@ fn open_no_follow(
 /// Windows keeps the check-then-open the unix arm closes; the sandbox this guards against
 /// is Linux and macOS only.
 #[cfg(not(unix))]
-pub(crate) fn read_file_no_follow(root: &Path, rel: &Path) -> Result<Option<String>> {
+pub fn read_file_no_follow(root: &Path, rel: &Path) -> Result<Option<String>> {
     Ok(read_file_no_follow_bytes(root, rel)?.and_then(|bytes| String::from_utf8(bytes).ok()))
 }
 
 #[cfg(not(unix))]
-pub(crate) fn read_file_no_follow_bytes(root: &Path, rel: &Path) -> Result<Option<Vec<u8>>> {
+pub fn read_file_no_follow_bytes(root: &Path, rel: &Path) -> Result<Option<Vec<u8>>> {
     split_no_follow_rel(rel, "read_file_no_follow")?;
     let path = root.join(rel);
     Ok(fs::symlink_metadata(&path)
@@ -555,7 +563,7 @@ pub(crate) fn read_file_no_follow_bytes(root: &Path, rel: &Path) -> Result<Optio
 }
 
 #[cfg(not(unix))]
-pub(crate) fn remove_file_no_follow_if(
+pub fn remove_file_no_follow_if(
     root: &Path,
     rel: &Path,
     matches: impl Fn(&[u8]) -> bool,
@@ -581,7 +589,7 @@ pub(crate) fn remove_file_no_follow_if(
 static NO_FOLLOW_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Longest symlink chain followed when resolving a config file.
-pub(crate) const MAX_SYMLINK_HOPS: usize = 32;
+pub const MAX_SYMLINK_HOPS: usize = 32;
 
 /// Resolve `path` through a symlink chain to the underlying target file. Used
 /// for user-facing config files where users symlink to a dotfiles repo:
@@ -593,7 +601,7 @@ pub(crate) const MAX_SYMLINK_HOPS: usize = 32;
 /// path so the caller materialises a regular file there. Caps recursion at
 /// 32 hops, well below typical kernel MAXSYMLINKS limits (40 on Linux, 32 on
 /// Darwin); deeper chains are almost certainly loops.
-pub(crate) fn resolve_symlink_chain(path: &Path) -> Result<PathBuf> {
+pub fn resolve_symlink_chain(path: &Path) -> Result<PathBuf> {
     let mut current = path.to_path_buf();
     let mut hops: usize = 0;
     loop {
@@ -702,13 +710,13 @@ fn read_registry_file(mut file: fs::File) -> Result<Option<String>> {
 
 /// A resolved data file protected by its sidecar flock.
 /// The sidecar survives atomic replacement; aliases lock the same target.
-pub(crate) struct LockedDataFile {
+pub struct LockedDataFile {
     target: super::anchored_fs::ResolvedDataFile,
     _flock: StorageFlock,
 }
 
 impl LockedDataFile {
-    pub(crate) fn open(path: &Path) -> Result<Self> {
+    pub fn open(path: &Path) -> Result<Self> {
         Self::lock(super::anchored_fs::ResolvedDataFile::open(path)?)
     }
 
@@ -721,7 +729,7 @@ impl LockedDataFile {
         })
     }
 
-    pub(crate) fn read(&self) -> Result<Option<String>> {
+    pub fn read(&self) -> Result<Option<String>> {
         self.target.read()
     }
     pub(crate) fn read_recovery_bytes(&self) -> Result<Option<Vec<u8>>> {
@@ -770,7 +778,7 @@ impl LockedDataFile {
     /// Return the closure result and complete committed value, without rereading.
     /// Missing/blank files start at T::default(). A mutator error writes nothing;
     /// the outer Result carries read, parse, serialization and write failures.
-    pub(crate) fn update<T, R, E>(
+    pub fn update<T, R, E>(
         &self,
         parse: impl FnOnce(&str) -> Result<T>,
         serialize: impl Fn(&T) -> Result<String>,
@@ -821,7 +829,7 @@ fn workspace_ordering_lock() -> &'static Mutex<()> {
 /// RAII guard for a held cross-process `flock`. Drops via `fs2::FileExt::unlock`,
 /// which is also performed by the kernel when the file descriptor is closed,
 /// so a panic during the critical section still releases the lock.
-pub(crate) struct StorageFlock {
+pub struct StorageFlock {
     file: fs::File,
 }
 
@@ -831,12 +839,12 @@ impl Drop for StorageFlock {
     }
 }
 
-pub(crate) struct StorageTransition {
+pub struct StorageTransition {
     flock: StorageFlock,
 }
 
 impl StorageTransition {
-    pub(crate) fn acquire() -> Result<Self> {
+    pub fn acquire() -> Result<Self> {
         let (file, path) = open_existing_storage_lock_file(
             &super::get_app_dir()?,
             crate::migrations::v027_isolate_sandbox_stores::LOCK,
@@ -855,7 +863,7 @@ impl StorageTransition {
         })
     }
 
-    pub(crate) fn update_with_snapshot<F, R>(
+    pub fn update_with_snapshot<F, R>(
         &self,
         storage: &Storage,
         f: F,
@@ -867,7 +875,7 @@ impl StorageTransition {
         storage.update_snapshot_under_transition(f)
     }
 
-    pub(crate) fn move_instances_with_effect_snapshot<F, B>(
+    pub fn move_instances_with_effect_snapshot<F, B>(
         &self,
         source: &Storage,
         target: &Storage,
@@ -932,14 +940,14 @@ fn acquire_transition_flocks_for_profile_dirs(profile_dirs: &[&Path]) -> Result<
 }
 
 #[cfg(unix)]
-fn same_filesystem_identity(left: &fs::Metadata, right: &fs::Metadata) -> bool {
+pub(super) fn same_filesystem_identity(left: &fs::Metadata, right: &fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
 
     left.dev() == right.dev() && left.ino() == right.ino()
 }
 
 #[cfg(not(unix))]
-fn same_filesystem_identity(_left: &fs::Metadata, _right: &fs::Metadata) -> bool {
+pub(super) fn same_filesystem_identity(_left: &fs::Metadata, _right: &fs::Metadata) -> bool {
     // Non-Unix alias checks use paths; reparse points lack portable stable identity.
     false
 }
@@ -991,6 +999,22 @@ fn open_existing_storage_lock_file(dir: &Path, name: &str) -> Result<(fs::File, 
     Ok((file, path))
 }
 #[cfg(test)]
+type QuarantineReadHook = Box<dyn FnOnce() + Send>;
+
+#[cfg(test)]
+static QUARANTINE_READ_HOOK: std::sync::Mutex<Option<QuarantineReadHook>> =
+    std::sync::Mutex::new(None);
+
+/// Runs and clears the test hook installed to pause a merge after its sidecar read.
+#[cfg(test)]
+fn run_quarantine_read_hook() {
+    let hook = QUARANTINE_READ_HOOK.lock().unwrap().take();
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+#[cfg(test)]
 thread_local! {
     static LOCK_CONTENTION_OBSERVER: std::cell::RefCell<Option<std::sync::mpsc::Sender<PathBuf>>> =
         const { std::cell::RefCell::new(None) };
@@ -1021,7 +1045,7 @@ fn report_lock_contention_for_test(path: &Path) {
     });
 }
 
-pub(crate) fn acquire_open_storage_flock(file: fs::File, path: &Path) -> Result<StorageFlock> {
+pub fn acquire_open_storage_flock(file: fs::File, path: &Path) -> Result<StorageFlock> {
     if let Err(e) = file.try_lock_exclusive() {
         if e.kind() != std::io::ErrorKind::WouldBlock {
             return Err(e.into());
@@ -1121,15 +1145,15 @@ fn acquire_open_storage_shared_flock(file: fs::File, path: &Path) -> Result<Stor
 /// Imports, restores, and other creation surfaces that do not use guarded add
 /// or rename paths remain outside this lock. The lock prevents participating
 /// writers from introducing a duplicate; it does not repair existing rows.
-pub(crate) fn acquire_session_identity_lock() -> Result<StorageFlock> {
+pub fn acquire_session_identity_lock() -> Result<StorageFlock> {
     acquire_storage_flock(&get_app_dir()?, SESSION_IDENTITY_LOCK_FILENAME)
 }
 
-pub(crate) fn try_acquire_session_identity_lock() -> Result<Option<StorageFlock>> {
+pub fn try_acquire_session_identity_lock() -> Result<Option<StorageFlock>> {
     try_acquire_storage_flock(&get_app_dir()?, SESSION_IDENTITY_LOCK_FILENAME)
 }
 
-pub(crate) fn acquire_migration_lifecycle_lock(
+pub fn acquire_migration_lifecycle_lock(
     profile_dir: &Path,
     instance_id: &str,
 ) -> Result<StorageFlock> {
@@ -1140,7 +1164,7 @@ pub(crate) fn acquire_migration_lifecycle_lock(
     )
 }
 
-pub(crate) fn acquire_recovery_storage_flock(dir: &Path, name: &str) -> Result<StorageFlock> {
+pub fn acquire_recovery_storage_flock(dir: &Path, name: &str) -> Result<StorageFlock> {
     let directory = super::AnchoredDir::open(dir)?;
     let (file, path) = directory.open_lock(name.as_ref())?;
     crate::process::validate_recovery_file(&file)?;
@@ -1155,7 +1179,7 @@ pub(crate) fn acquire_recovery_storage_flock(dir: &Path, name: &str) -> Result<S
     }
 }
 
-pub(crate) fn acquire_recovery_identity_lock() -> Result<StorageFlock> {
+pub fn acquire_recovery_identity_lock() -> Result<StorageFlock> {
     acquire_recovery_storage_flock(&get_app_dir()?, SESSION_IDENTITY_LOCK_FILENAME)
 }
 
@@ -1165,7 +1189,7 @@ pub(crate) fn acquire_recovery_identity_lock() -> Result<StorageFlock> {
 /// lifecycle flock and before any profile [`Storage`] lock, then hold it until
 /// rekeying finishes. Keeping it separate from lifecycle locks limits its
 /// scope to title writers while still covering cross-profile moves.
-pub(crate) fn acquire_session_title_lock(instance_id: &str) -> Result<StorageFlock> {
+pub fn acquire_session_title_lock(instance_id: &str) -> Result<StorageFlock> {
     super::validate_instance_id(instance_id)
         .context("refusing session title lock for invalid instance id")?;
     acquire_storage_flock(
@@ -1173,18 +1197,18 @@ pub(crate) fn acquire_session_title_lock(instance_id: &str) -> Result<StorageFlo
         &format!("{SESSION_TITLE_LOCK_PREFIX}{instance_id}.lock"),
     )
 }
-pub(crate) struct TerminalHandoffDriver {
+pub struct TerminalHandoffDriver {
     session_id: String,
     _flock: StorageFlock,
 }
 
 impl TerminalHandoffDriver {
-    pub(crate) fn session_id(&self) -> &str {
+    pub fn session_id(&self) -> &str {
         &self.session_id
     }
 }
 
-pub(crate) fn try_acquire_terminal_handoff_driver(
+pub fn try_acquire_terminal_handoff_driver(
     instance_id: &str,
 ) -> Result<Option<TerminalHandoffDriver>> {
     super::validate_instance_id(instance_id)
@@ -1231,7 +1255,7 @@ pub(crate) struct ArmedCrashPoint;
 
 #[cfg(test)]
 impl ArmedCrashPoint {
-    pub(crate) fn arm(name: &'static str) -> Self {
+    pub fn arm(name: &'static str) -> Self {
         arm_test_crash_point(name);
         Self
     }
@@ -1318,12 +1342,12 @@ fn atomic_write_verified_resolved(path: &Path, content: &[u8]) -> Result<PathBuf
 /// the rest of `<app_dir>` regardless of the caller's umask. The kernel
 /// releases the lock on process exit (including SIGKILL), so a crashed peer
 /// cannot wedge us forever.
-pub(crate) fn acquire_storage_flock(dir: &Path, name: &str) -> Result<StorageFlock> {
+pub fn acquire_storage_flock(dir: &Path, name: &str) -> Result<StorageFlock> {
     let (file, path) = open_storage_lock_file(dir, name)?;
     acquire_open_storage_flock(file, &path)
 }
 
-pub(crate) fn acquire_storage_shared_flock(dir: &Path, name: &str) -> Result<StorageFlock> {
+pub fn acquire_storage_shared_flock(dir: &Path, name: &str) -> Result<StorageFlock> {
     let (file, path) = open_storage_lock_file(dir, name)?;
     acquire_open_storage_shared_flock(file, &path)
 }
@@ -1331,7 +1355,7 @@ pub(crate) fn acquire_storage_shared_flock(dir: &Path, name: &str) -> Result<Sto
 /// [`acquire_storage_flock`] without the wait: `None` when another holder has
 /// the lock, for a caller that must not block while it holds a lock ordered
 /// before this one.
-pub(crate) fn try_acquire_storage_flock(dir: &Path, name: &str) -> Result<Option<StorageFlock>> {
+pub fn try_acquire_storage_flock(dir: &Path, name: &str) -> Result<Option<StorageFlock>> {
     let (file, _) = open_storage_lock_file(dir, name)?;
     try_acquire_open_storage_flock(file)
 }
@@ -1346,7 +1370,7 @@ fn try_acquire_open_storage_flock(file: fs::File) -> Result<Option<StorageFlock>
 
 /// Cached disk rows; callers apply live status only to the returned clones.
 #[derive(Default)]
-pub(crate) struct SessionsFileCache {
+pub struct SessionsFileCache {
     entry: Option<(super::anchored_fs::DataFileStamp, bool, Vec<Instance>)>,
     first_seen: Option<(super::anchored_fs::DataFileStamp, std::time::Instant)>,
     #[cfg(test)]
@@ -1379,38 +1403,52 @@ pub struct Storage {
     file_watch: Arc<FileWatchService>,
 }
 
-pub(crate) type SessionMutation<'a> =
-    dyn FnMut(&mut Vec<Instance>, &mut Vec<Group>) -> Result<()> + 'a;
+pub type SessionMutation<'a> = dyn FnMut(&mut Vec<Instance>, &mut Vec<Group>) -> Result<()> + 'a;
 
 #[derive(Debug, thiserror::Error)]
 #[error("runtime state is unavailable")]
-pub(crate) struct NativeStoreUnavailable;
+pub struct NativeStoreUnavailable;
 
 /// The durable write succeeded; only canonical adoption failed.
 #[derive(Debug, thiserror::Error)]
 #[error("session metadata was committed but canonical adoption failed")]
-pub(crate) struct SessionCommitApplied;
+pub struct SessionCommitApplied;
 
 #[derive(Debug, Clone)]
-pub(crate) enum LifecycleRelease {
+pub enum LifecycleRelease {
     Reservation(super::LifecycleOperation),
     IndeterminateLaunch(super::LaunchFinalizationPending),
+    RefusedLaunch(super::Status),
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("Refused launch is pending durable reservation release")]
+pub struct RefusedLaunchRelease {
+    pub generation: u64,
+    pub status: super::Status,
 }
 
 impl LifecycleRelease {
-    pub(crate) fn probe_birth(&self) -> Result<bool> {
+    pub fn retries(&self) -> bool {
+        !matches!(self, Self::Reservation(_))
+    }
+
+    pub fn probe_birth(&self) -> Result<bool> {
         match self {
-            Self::Reservation(_) => Ok(false),
+            Self::Reservation(_) | Self::RefusedLaunch(_) => Ok(false),
             Self::IndeterminateLaunch(pending) => pending.probe_birth(),
         }
     }
 
-    pub(crate) fn apply(&self, row: &mut Instance, generation: u64, birth_proven: bool) {
+    pub fn apply(&self, row: &mut Instance, generation: u64, birth_proven: bool) {
         match self {
             Self::Reservation(operation) => {
                 row.release_lifecycle_reservation_if_owned(*operation, generation);
             }
             Self::IndeterminateLaunch(pending) => pending.apply(row, birth_proven),
+            Self::RefusedLaunch(status) => {
+                row.finish_lifecycle_status(super::LifecycleOperation::Launch, generation, *status);
+            }
         }
     }
 }
@@ -1441,7 +1479,7 @@ pub(super) fn retry_deferred_lifecycle_release(
     unreachable!("the deferred release always attempts at least once")
 }
 
-pub(crate) trait SessionStore: Send + Sync {
+pub trait SessionStore: Send + Sync {
     fn storage(&self) -> &Storage;
     fn load(&self) -> Result<Vec<Instance>>;
     fn check_available(&self) -> Result<()>;
@@ -1457,6 +1495,10 @@ pub(crate) trait SessionStore: Send + Sync {
     /// Runs synchronously, at most once and exactly once on success.
     /// Mutation errors must prevent the write.
     fn commit(&self, mutation: &mut SessionMutation<'_>) -> Result<()>;
+    /// Attachment checks the bound row and compensates Git effects on a rejected write.
+    fn commit_attachment(&self, mutation: &mut SessionMutation<'_>) -> Result<()> {
+        self.commit(mutation)
+    }
     /// Finalize initial readiness without replacing newer runtime activity.
     fn commit_launch_ready(&self, mutation: &mut SessionMutation<'_>) -> Result<()> {
         self.commit(mutation)
@@ -1509,7 +1551,7 @@ pub(crate) trait SessionStore: Send + Sync {
         if let Err(error) = std::thread::Builder::new()
             .name("aoe-lifecycle-reservation-release".into())
             .spawn(move || {
-                let retry = matches!(release, LifecycleRelease::IndeterminateLaunch(_));
+                let retry = release.retries();
                 let mut lifecycle = lifecycle;
                 if let Err(error) = retry_deferred_lifecycle_release(
                     retry,
@@ -1551,7 +1593,7 @@ pub(crate) trait SessionStore: Send + Sync {
 }
 
 /// Repository overrides stay separate from trusted host hook settings.
-pub(crate) struct LaunchConfig {
+pub struct LaunchConfig {
     pub global: super::config::Config,
     pub profile: super::config::Config,
     sandbox: Option<super::config::SandboxConfig>,
@@ -1564,17 +1606,13 @@ impl LaunchConfig {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum CaptureStorage<'a> {
+pub enum CaptureStorage<'a> {
     Profiles(&'a Arc<FileWatchService>),
     Scoped(&'a dyn SessionStore),
 }
 
 impl CaptureStorage<'_> {
-    pub(crate) fn launch_configuration(
-        &self,
-        profile: &str,
-        project: &Path,
-    ) -> Result<LaunchConfig> {
+    pub fn launch_configuration(&self, profile: &str, project: &Path) -> Result<LaunchConfig> {
         match self {
             Self::Profiles(_) => Ok(local_launch_configuration(profile, project)),
             Self::Scoped(storage) => {
@@ -1609,7 +1647,7 @@ impl CaptureStorage<'_> {
 }
 
 impl dyn SessionStore + '_ {
-    pub(crate) fn launch_configuration(&self, project: &Path) -> Result<LaunchConfig> {
+    pub fn launch_configuration(&self, project: &Path) -> Result<LaunchConfig> {
         let global = self.configuration(None)?;
         let profile = self.configuration(Some(self.storage().profile()))?;
         let sandbox = self.sandbox_configuration(&profile.sandbox, project)?;
@@ -1620,7 +1658,7 @@ impl dyn SessionStore + '_ {
         })
     }
 
-    pub(crate) fn update<F, R>(&self, mutation: F) -> Result<R>
+    pub fn update<F, R>(&self, mutation: F) -> Result<R>
     where
         F: FnOnce(&mut Vec<Instance>, &mut Vec<Group>) -> Result<R>,
     {
@@ -1823,12 +1861,12 @@ pub struct WorkspaceOrdering {
 
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
-pub(crate) struct ProfileMoveRejected(&'static str);
+pub struct ProfileMoveRejected(&'static str);
 
 #[derive(Debug)]
-pub(crate) struct ProfileMoveCommit {
-    pub(crate) source: (Vec<Instance>, Vec<Group>),
-    pub(crate) target: (Vec<Instance>, Vec<Group>),
+pub struct ProfileMoveCommit {
+    pub source: (Vec<Instance>, Vec<Group>),
+    pub target: (Vec<Instance>, Vec<Group>),
 }
 
 struct MoveDataFile<'a> {
@@ -1876,14 +1914,14 @@ impl MoveDataFile<'_> {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct GroupMovePlan {
+pub struct GroupMovePlan {
     source_path: String,
     target_path: String,
     move_subtree: bool,
 }
 
 impl GroupMovePlan {
-    pub(crate) fn single(source_path: &str, target_path: &str) -> Self {
+    pub fn single(source_path: &str, target_path: &str) -> Self {
         Self {
             source_path: source_path.to_string(),
             target_path: target_path.to_string(),
@@ -1891,7 +1929,7 @@ impl GroupMovePlan {
         }
     }
 
-    pub(crate) fn subtree(source_path: &str, target_path: &str) -> Self {
+    pub fn subtree(source_path: &str, target_path: &str) -> Self {
         Self {
             source_path: source_path.to_string(),
             target_path: target_path.to_string(),
@@ -1900,11 +1938,11 @@ impl GroupMovePlan {
     }
 }
 
-pub(crate) struct ProfileMovePlan<'a> {
-    pub(crate) group_move: &'a GroupMovePlan,
-    pub(crate) merge_complete_post: bool,
+pub struct ProfileMovePlan<'a> {
+    pub group_move: &'a GroupMovePlan,
+    pub merge_complete_post: bool,
     /// Preserve the conversation for an account-only tool swap.
-    pub(crate) account_swap: bool,
+    pub account_swap: bool,
 }
 
 struct MoveTransactionPlan<'a> {
@@ -1948,6 +1986,10 @@ fn apply_group_move(
             group.name = path.rsplit('/').next().unwrap_or(&path).to_string();
             group.path = path;
             group.children.clear();
+            if !plan.move_subtree {
+                // One session's move must not hide others already at the target path.
+                group.hidden_at = None;
+            }
             target_groups.push(group);
         }
     }
@@ -1963,15 +2005,20 @@ fn apply_group_move(
             .iter()
             .any(|group| group.path.starts_with(&source_prefix));
         if !source_still_uses_path && !has_explicit_descendant {
-            source_groups.retain(|group| group.path != plan.source_path);
+            source_groups
+                .retain(|group| group.path != plan.source_path || group.hidden_at.is_some());
         }
     }
 
     // Preserve insertion order so unchanged group JSON is not rewritten.
     *source_groups =
         super::GroupTree::new_with_groups(source_instances, source_groups).get_all_groups();
-    *target_groups =
-        super::GroupTree::new_with_groups(target_instances, target_groups).get_all_groups();
+    let mut target = super::GroupTree::new_with_groups(target_instances, target_groups);
+    if plan.move_subtree && target.group_exists(&plan.target_path) {
+        // An empty group has no row to bring its parents.
+        target.create_group(&plan.target_path);
+    }
+    *target_groups = target.get_all_groups();
 }
 
 #[derive(Clone, Copy)]
@@ -2037,7 +2084,7 @@ impl Storage {
     }
 
     /// Read a catalog-admitted component without interpreting it as a profile selector.
-    pub(crate) fn open_inventory_reference(
+    pub fn open_inventory_reference(
         profile: &str,
         file_watch: Arc<FileWatchService>,
     ) -> Result<Self> {
@@ -2092,10 +2139,7 @@ impl Storage {
     /// callers hold it while invoking `Storage::update`, so reusing the storage
     /// flock would deadlock. Every lifecycle caller acquires this lock first,
     /// then takes short-lived storage flocks as needed.
-    pub(crate) fn acquire_instance_lifecycle_lock(
-        &self,
-        instance_id: &str,
-    ) -> Result<StorageFlock> {
+    pub fn acquire_instance_lifecycle_lock(&self, instance_id: &str) -> Result<StorageFlock> {
         super::validate_instance_id(instance_id)
             .context("refusing lifecycle lock for invalid instance id")?;
         if let Some(files) = &self.files {
@@ -2114,7 +2158,7 @@ impl Storage {
     }
 
     /// [`Self::acquire_instance_lifecycle_lock`] without the wait; `None` while another holder has it.
-    pub(crate) fn try_acquire_instance_lifecycle_lock(
+    pub fn try_acquire_instance_lifecycle_lock(
         &self,
         instance_id: &str,
     ) -> Result<Option<StorageFlock>> {
@@ -2142,8 +2186,8 @@ impl Storage {
     }
 
     /// Whether some holder currently has `instance_id`'s lifecycle lock.
-    #[cfg(test)]
-    pub(crate) fn instance_lifecycle_lock_is_held_for_test(&self, instance_id: &str) -> bool {
+    #[cfg(any(test, debug_assertions))]
+    pub fn instance_lifecycle_lock_is_held_for_test(&self, instance_id: &str) -> bool {
         let profile_dir = self.sessions_path.parent().expect("profile directory");
         try_acquire_storage_flock(
             profile_dir,
@@ -2154,8 +2198,8 @@ impl Storage {
     }
 
     /// Fail writes through any handle for this sessions path until the guard drops.
-    #[cfg(test)]
-    pub(crate) fn fail_writes_for_test(&self) -> crate::session::storage::WriteFailureGuard {
+    #[cfg(any(test, debug_assertions))]
+    pub fn fail_writes_for_test(&self) -> crate::session::storage::WriteFailureGuard {
         let path = self.sessions_path.clone();
         *WRITE_FAILURES_FOR_TEST
             .lock()
@@ -2171,7 +2215,7 @@ impl Storage {
 
     /// Absolute path of this profile's `sessions.json`. Recovery and the
     /// duplicate-detection surface report it so users can act on exact files.
-    pub(crate) fn sessions_path(&self) -> &Path {
+    pub fn sessions_path(&self) -> &Path {
         &self.sessions_path
     }
 
@@ -2182,7 +2226,7 @@ impl Storage {
         self.cleanup_protection_inner(std::slice::from_ref(current), false)
     }
 
-    pub(crate) fn cleanup_protection_excluding(
+    pub fn cleanup_protection_excluding(
         &self,
         excluded: &[Instance],
     ) -> Result<super::path_identity::CleanupProtection> {
@@ -2199,11 +2243,44 @@ impl Storage {
         )
     }
 
-    pub(crate) fn checkout_claimed_elsewhere(
+    pub fn checkout_claimed_elsewhere(
         selected: &Path,
         id: &str,
         checkout: &Path,
         include_descendants: bool,
+    ) -> Result<bool> {
+        Self::any_peer_claim(selected, id, |row| {
+            let paths = std::iter::once(row.project_path)
+                .chain(row.pre_trash_project_path)
+                .chain(row.workspace_info.into_iter().flat_map(|workspace| {
+                    std::iter::once(workspace.workspace_dir)
+                        .chain(workspace.repos.into_iter().map(|repo| repo.worktree_path))
+                }));
+            for claim in paths {
+                match Path::new(&claim).canonicalize() {
+                    Ok(path)
+                        if path == checkout
+                            || (include_descendants && path.starts_with(checkout)) =>
+                    {
+                        return Ok(true);
+                    }
+                    Ok(_) => {}
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                        ) => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            Ok(false)
+        })
+    }
+
+    pub fn any_peer_claim(
+        selected: &Path,
+        id: &str,
+        mut claimed_by: impl FnMut(Instance) -> Result<bool>,
     ) -> Result<bool> {
         let profile_dir = selected.parent().context("profile directory missing")?;
         let paths =
@@ -2226,31 +2303,8 @@ impl Storage {
                 .read()?
                 .with_context(|| format!("Registry disappeared: {}", path.display()))?;
             for row in serde_json::from_str::<Vec<Instance>>(&content)? {
-                if is_selected && row.id == id {
-                    continue;
-                }
-                let paths = std::iter::once(row.project_path)
-                    .chain(row.pre_trash_project_path)
-                    .chain(row.workspace_info.into_iter().flat_map(|workspace| {
-                        std::iter::once(workspace.workspace_dir)
-                            .chain(workspace.repos.into_iter().map(|repo| repo.worktree_path))
-                    }));
-                for claim in paths {
-                    match Path::new(&claim).canonicalize() {
-                        Ok(path)
-                            if path == checkout
-                                || (include_descendants && path.starts_with(checkout)) =>
-                        {
-                            return Ok(true)
-                        }
-                        Ok(_) => {}
-                        Err(error)
-                            if matches!(
-                                error.kind(),
-                                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                            ) => {}
-                        Err(error) => return Err(error.into()),
-                    }
+                if !(is_selected && row.id == id) && claimed_by(row)? {
+                    return Ok(true);
                 }
             }
             seen.push(bound);
@@ -2338,11 +2392,11 @@ impl Storage {
     }
 
     /// Read valid session rows without quarantine, repair, or writes.
-    pub(crate) fn load_instances_readonly(&self) -> Result<Vec<Instance>> {
+    pub fn load_instances_readonly(&self) -> Result<Vec<Instance>> {
         self.load_instances(ReadPolicy::ReadOnly)
     }
 
-    pub(crate) fn load_instances_readonly_cached(
+    pub fn load_instances_readonly_cached(
         &self,
         cache: &mut SessionsFileCache,
     ) -> Result<Vec<Instance>> {
@@ -2549,6 +2603,17 @@ impl Storage {
         row_kind: &str,
         directory: Option<&super::anchored_fs::AnchoredDir>,
     ) -> Result<()> {
+        let _quarantine_lock = match directory {
+            Some(directory) => {
+                let (file, lock_path) =
+                    directory.open_lock(std::ffi::OsStr::new(QUARANTINE_LOCK_FILENAME))?;
+                acquire_open_storage_flock(file, &lock_path)?
+            }
+            None => acquire_storage_flock(
+                path.parent().context("quarantine file has no parent")?,
+                QUARANTINE_LOCK_FILENAME,
+            )?,
+        };
         let mut lines: Vec<Vec<u8>> = Vec::new();
         let mut known = std::collections::HashSet::new();
         let mut keep = |line: &[u8]| {
@@ -2580,6 +2645,8 @@ impl Storage {
                 Ok(_) => fs::read(path).map(Some).map_err(anyhow::Error::from),
             },
         };
+        #[cfg(test)]
+        run_quarantine_read_hook();
         existing
             .with_context(|| format!("reading {row_kind} quarantine file {}", path.display()))?
             .iter()
@@ -2619,11 +2686,11 @@ impl Storage {
         self.load_bundle(ReadPolicy::RecoverRead)
     }
 
-    pub(crate) fn load_complete_with_groups(&self) -> Result<(Vec<Instance>, Vec<Group>)> {
+    pub fn load_complete_with_groups(&self) -> Result<(Vec<Instance>, Vec<Group>)> {
         self.load_complete_with_groups_inner(None)
     }
 
-    pub(crate) fn load_complete_with_groups_cached(
+    pub fn load_complete_with_groups_cached(
         &self,
         cache: &mut SessionsFileCache,
     ) -> Result<(Vec<Instance>, Vec<Group>)> {
@@ -2664,7 +2731,7 @@ impl Storage {
 
     /// Read every session row without taking the storage flock, failing on any
     /// row that cannot be decoded instead of skipping it.
-    pub(crate) fn load_instances_complete(&self) -> Result<Vec<Instance>> {
+    pub fn load_instances_complete(&self) -> Result<Vec<Instance>> {
         let opened;
         let files = match self.files.as_deref() {
             Some(files) => files,
@@ -2676,7 +2743,7 @@ impl Storage {
         self.load_instances(ReadPolicy::Complete(files))
     }
 
-    pub(crate) fn verify_bound_profile(&self) -> Result<()> {
+    pub fn verify_bound_profile(&self) -> Result<()> {
         self.files
             .as_deref()
             .context("profile store is not bound")?
@@ -2697,7 +2764,7 @@ impl Storage {
         clippy::unnecessary_cast,
         reason = "Darwin device IDs are signed; the bound identity is portable u64"
     )]
-    pub(crate) fn bound_profile_identity(&self) -> Result<(u64, u64)> {
+    pub fn bound_profile_identity(&self) -> Result<(u64, u64)> {
         let (device, inode) = self
             .files
             .as_deref()
@@ -2771,8 +2838,9 @@ impl Storage {
         Ok((instances, groups))
     }
 
-    /// Serialize both files before writing groups, then sessions, under the storage locks.
-    /// A second-file failure can leave a partial commit; notifications follow each write.
+    /// Serialize both files before writing groups, then sessions, under the storage locks. A
+    /// change to the groups alone leaves the sessions file alone, and a failed sessions write
+    /// restores the groups; notifications follow each write.
     pub fn update<F, R>(&self, f: F) -> Result<R>
     where
         F: FnOnce(&mut Vec<Instance>, &mut Vec<Group>) -> Result<R>,
@@ -2790,7 +2858,7 @@ impl Storage {
     }
 
     /// Return the committed rows and groups without rereading after releasing the flock.
-    pub(crate) fn update_with_snapshot<F, R>(&self, f: F) -> Result<(R, Vec<Instance>, Vec<Group>)>
+    pub fn update_with_snapshot<F, R>(&self, f: F) -> Result<(R, Vec<Instance>, Vec<Group>)>
     where
         F: FnOnce(&mut Vec<Instance>, &mut Vec<Group>) -> Result<R>,
     {
@@ -2798,7 +2866,7 @@ impl Storage {
             .update_with_snapshot(self, f)
     }
 
-    pub(crate) fn acquire_write_transition(&self) -> Result<StorageTransition> {
+    pub fn acquire_write_transition(&self) -> Result<StorageTransition> {
         let profile_dir = self
             .sessions_path
             .parent()
@@ -2890,6 +2958,7 @@ impl Storage {
     {
         let (mut instances, mut groups) = self.load_bundle(policy)?;
         let groups_before = groups.clone();
+        let instances_before = serde_json::to_vec_pretty(&instances)?;
         let observed = super::lifecycle::observing().then(|| {
             let profile = super::config::effective_profile(&self.profile);
             let before = super::lifecycle::rows_of(&instances, &profile);
@@ -2900,43 +2969,57 @@ impl Storage {
         // Serialization failure must leave both files untouched.
         let instances_buf = serde_json::to_vec_pretty(&instances)?;
         let groups_changed = groups != groups_before;
-        let groups_buf = if groups_changed {
-            Some(serde_json::to_vec_pretty(&groups)?)
-        } else {
-            None
-        };
-
-        // Groups first: partial commits leave orphan groups, not missing targets.
-        if let Some(buf) = groups_buf {
-            let groups_path = self.sessions_path.with_file_name("groups.json");
+        let instances_changed = instances_buf != instances_before;
+        let write_groups = |groups: &[Group]| -> Result<()> {
+            let buf = serde_json::to_vec_pretty(groups)?;
+            let path = self.sessions_path.with_file_name("groups.json");
             match self.profile_files(policy) {
                 Some(files) => {
                     files.groups.replace_preserving_permissions(&buf)?;
                     files.groups.sync_parent()?;
                 }
-                None => atomic_write(&groups_path, &buf)?,
+                None => atomic_write(&path, &buf)?,
             }
-            self.file_watch.notify_local_change(&groups_path);
-        }
-        #[cfg(test)]
-        if WRITE_FAILURES_FOR_TEST
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .contains_key(&self.sessions_path)
-        {
-            anyhow::bail!("injected sessions write failure");
-        }
+            self.file_watch.notify_local_change(&path);
+            Ok(())
+        };
 
-        match self.profile_files(policy) {
-            Some(files) => {
-                files
-                    .sessions
-                    .replace_preserving_permissions(&instances_buf)?;
+        // Groups first: partial commits leave orphan groups, not missing targets. A group the
+        // rows are leaving keeps its place and its hide until they are written.
+        let mut staged = groups.clone();
+        if instances_changed {
+            for old in &groups_before {
+                match staged.iter_mut().find(|group| group.path == old.path) {
+                    Some(group) => group.hidden_at = group.hidden_at.or(old.hidden_at),
+                    None => staged.push(old.clone()),
+                }
+            }
+        }
+        if groups_changed {
+            write_groups(&staged)?;
+            #[cfg(test)]
+            test_crash_point("update-groups");
+        }
+        if instances_changed || !groups_changed {
+            if let Err(error) = self.replace_sessions(policy, &instances_buf) {
+                if groups_changed {
+                    write_groups(&groups_before).with_context(|| {
+                        format!("sessions write failed ({error:#}); group rollback failed")
+                    })?;
+                }
+                return Err(error);
+            }
+            if let Some(files) = self.profile_files(policy) {
                 files.sessions.sync_parent()?;
             }
-            None => atomic_write(&self.sessions_path, &instances_buf)?,
+            self.file_watch.notify_local_change(&self.sessions_path);
         }
-        self.file_watch.notify_local_change(&self.sessions_path);
+        if staged != groups {
+            if let Err(error) = write_groups(&groups) {
+                tracing::warn!(target: "session.store", %error, "groups kept for the sessions write could not be cleaned up");
+                groups = staged;
+            }
+        }
         if let ReadPolicy::Complete(files) = policy {
             files.verify_current(&self.sessions_path)?;
         }
@@ -2945,6 +3028,21 @@ impl Storage {
             super::lifecycle::notify_commit(&profile, &before, &after);
         }
         Ok((result, instances, groups))
+    }
+
+    fn replace_sessions(&self, policy: ReadPolicy<'_>, content: &[u8]) -> Result<()> {
+        #[cfg(any(test, debug_assertions))]
+        if WRITE_FAILURES_FOR_TEST
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains_key(&self.sessions_path)
+        {
+            anyhow::bail!("injected sessions write failure");
+        }
+        match self.profile_files(policy) {
+            Some(files) => files.sessions.replace_preserving_permissions(content),
+            None => atomic_write(&self.sessions_path, content),
+        }
     }
 
     /// Move one session after validating its final identity under both store locks.
@@ -3185,6 +3283,10 @@ impl Storage {
 
         let source_instances_before = serde_json::to_vec_pretty(&source_instances)?;
         source_instances.retain(|instance| !ids.contains(instance.id.as_str()));
+        let target_paths_before: std::collections::HashSet<String> = target_groups
+            .iter()
+            .map(|group| group.path.clone())
+            .collect();
         apply_group_move(
             plan.profile.group_move,
             &source_instances,
@@ -3214,6 +3316,11 @@ impl Storage {
             group_move_source_path: plan.profile.group_move.source_path.clone(),
             group_move_target_path: plan.profile.group_move.target_path.clone(),
             group_move_subtree: plan.profile.group_move.move_subtree,
+            target_hidden_groups: target_groups
+                .iter()
+                .filter(|group| !target_paths_before.contains(&group.path))
+                .filter_map(|group| Some((group.path.clone(), group.hidden_at?)))
+                .collect(),
             created_at_epoch_ms: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis() as u64)
@@ -3235,6 +3342,8 @@ impl Storage {
         } else {
             None
         };
+        #[cfg(test)]
+        test_crash_point("profile-move-target-groups");
         let resolved_target_sessions_path = match target_sessions_file
             .write(&target_instances_after)
         {
@@ -3590,12 +3699,12 @@ fn save_recent_projects(store: &RecentProjects) -> Result<()> {
 
 /// Outcome of one reconciliation pass over the loaded profiles.
 #[derive(Debug, Default)]
-pub(crate) struct ReconciliationOutcome {
+pub struct ReconciliationOutcome {
     /// True when at least one journal-guided repair changed durable state, so
     /// the caller must reload from disk before publishing anything.
     pub(crate) repaired: bool,
     /// Duplicates that lack arbitration evidence and remain excluded.
-    pub(crate) reports: Vec<DuplicateIdReport>,
+    pub reports: Vec<DuplicateIdReport>,
 }
 
 /// One ambiguous copy of a duplicated session id.
@@ -3608,8 +3717,8 @@ pub(crate) struct DuplicateCopy {
 
 /// A duplicate id that could not be repaired automatically.
 #[derive(Debug, Clone)]
-pub(crate) struct DuplicateIdReport {
-    pub(crate) id: String,
+pub struct DuplicateIdReport {
+    pub id: String,
     pub(crate) copies: Vec<DuplicateCopy>,
 }
 
@@ -3617,7 +3726,7 @@ impl DuplicateIdReport {
     /// Single-line, user-actionable summary naming every copy's profile,
     /// store file, and mtime. Written to the log by the reconciliation
     /// layer; the TUI surfaces a count marker derived from these reports.
-    pub(crate) fn actionable_message(&self) -> String {
+    pub fn actionable_message(&self) -> String {
         let copies = self
             .copies
             .iter()
@@ -3739,7 +3848,7 @@ fn entry_age(entry: &super::move_journal::MoveJournalEntry) -> std::time::Durati
 /// remains ambiguous. Repairs happen under the app-global identity lock, the
 /// sorted per-session title/lifecycle locks, and each profile's own storage
 /// flock (`Storage::update`). `repaired` tells the caller to reload from disk.
-pub(crate) fn reconcile_profile_duplicates(
+pub fn reconcile_profile_duplicates(
     loaded: &[(&str, &[Instance])],
     storages: &[(&str, &Storage)],
 ) -> ReconciliationOutcome {
@@ -3910,7 +4019,7 @@ fn reports_after_repair(
 /// Build one report per duplicated id with per-copy profile, store path, and
 /// mtime. `loaded` must be sorted deterministically or first-seen order is
 /// used as-is; reports follow `detect_duplicate_ids` order.
-pub(crate) fn duplicate_reports(
+pub fn duplicate_reports(
     loaded: &[(&str, &[Instance])],
     storages: &[(&str, &Storage)],
 ) -> Vec<DuplicateIdReport> {
@@ -3989,7 +4098,7 @@ fn validate_recovery_journal(
 /// Run `f` while holding every store's save lock and storage flock, so no session row in any of
 /// them can change until it returns. Locks are taken in the canonical-directory order profile
 /// moves use.
-pub(crate) fn with_storages_locked<R>(storages: &[Storage], f: impl FnOnce() -> R) -> Result<R> {
+pub fn with_storages_locked<R>(storages: &[Storage], f: impl FnOnce() -> R) -> Result<R> {
     let mut sorted = storages
         .iter()
         .map(|storage| {
@@ -4166,7 +4275,7 @@ where
     }
 
     with_two_storage_locks(source_storage, target_storage, || {
-        let (source_instances, _source_groups) = source_storage.load_with_groups()?;
+        let (source_instances, source_groups) = source_storage.load_with_groups()?;
         let (target_instances, _) = target_storage.load_with_groups()?;
         let plan = crate::session::GroupMovePlan {
             source_path: entry.group_move_source_path.clone(),
@@ -4190,6 +4299,25 @@ where
             .cloned()
             .collect();
         if source_losers.is_empty() {
+            // The move stopped before its rows landed: its hidden groups at the target would
+            // hide sessions added there later.
+            let landed = target_instances
+                .iter()
+                .any(|row| entry.ids.contains(&row.id))
+                || source_groups
+                    .iter()
+                    .all(|group| group.path != plan.source_path);
+            if !landed && !entry.target_hidden_groups.is_empty() {
+                target_storage.update_under_lock(ReadPolicy::Recover, |_, groups| {
+                    for (path, mark) in &entry.target_hidden_groups {
+                        for group in groups.iter_mut().filter(|group| group.path == *path) {
+                            group.hidden_at = group.hidden_at.filter(|at| at != mark);
+                        }
+                    }
+                    Ok(())
+                })?;
+                sync_repaired_profile_durably(target_storage, &mut sync)?;
+            }
             sync_repaired_profile_durably(source_storage, &mut sync)?;
             super::move_journal::consume(journal_path)?;
             return Ok(true);
@@ -4318,7 +4446,7 @@ fn backup_before_repair(path: &Path) -> Result<()> {
 /// data half-migrated. A copy that landed without its directory entry made
 /// durable is logged rather than returned, for the same reason. Nothing at
 /// `path` is not a failure either: there is no rewrite to protect.
-pub(crate) fn backup_before_migration(path: &Path) -> Result<()> {
+pub fn backup_before_migration(path: &Path) -> Result<()> {
     let Some(backup) = backup_beside(path, MIGRATION_BACKUP_MARKER)? else {
         return Ok(());
     };
@@ -4501,7 +4629,8 @@ fn reconcile_groups_after_repair(
     groups.retain(|group| {
         !attributable(&group.path)
             || has_member(&group.path)
-            || (!plan.move_subtree && has_explicit_descendant(&group.path))
+            || (!plan.move_subtree
+                && (group.hidden_at.is_some() || has_explicit_descendant(&group.path)))
     });
     for winner in winners {
         if winner.group_path.is_empty() {
@@ -5263,7 +5392,7 @@ mod tests {
             let loaded = tracing::subscriber::with_default(subscriber, || storage.load())?;
             Ok((loaded, fs::read_to_string(output.path())?))
         };
-        let (loaded, logs) = load_with_filter("agent_of_empires=off,session.store=warn")?;
+        let (loaded, logs) = load_with_filter("aoe_core=off,session.store=warn")?;
         assert!(logs.contains("skipping corrupt stored row"));
         assert_eq!(loaded.len(), 2);
         assert_eq!(loaded[0].title, "alpha");
@@ -5289,7 +5418,7 @@ mod tests {
         // A second read-only load must not duplicate the row: load() runs on
         // refresh paths that never rewrite sessions.json, so the sidecar is
         // overwritten with the current corrupt set rather than appended to.
-        let (again, logs) = load_with_filter("agent_of_empires=off,session.store=off")?;
+        let (again, logs) = load_with_filter("aoe_core=off,session.store=off")?;
         assert_eq!(again.len(), 2);
         assert!(!logs.contains("skipping corrupt stored row"));
         let q = fs::read_to_string(&quarantine)?;
@@ -5439,6 +5568,71 @@ mod tests {
         assert_eq!(fs::read_to_string(&quarantine)?, merged, "no duplicates");
         assert_eq!(storage.load()?.len(), healthy.len());
 
+        Ok(())
+    }
+
+    #[test]
+    #[serial]
+    fn test_concurrent_load_does_not_drop_quarantined_rows() -> Result<()> {
+        use std::sync::mpsc::{channel, RecvTimeoutError};
+        let temp = tempdir()?;
+        let _guard = setup_test_home(temp.path());
+        let storage = Storage::new_unwatched("test-quarantine-race")?;
+        seed_storage_rows(&storage, &[Instance::new("alpha", "/tmp/alpha")])?;
+        let corrupt = |title: &str| serde_json::json!({ "title": title });
+        let write_rows = |extra: &[serde_json::Value]| -> Result<()> {
+            let mut rows: Vec<serde_json::Value> =
+                serde_json::from_str(&fs::read_to_string(&storage.sessions_path)?)?;
+            rows.extend_from_slice(extra);
+            Ok(fs::write(
+                &storage.sessions_path,
+                serde_json::to_vec(&rows)?,
+            )?)
+        };
+        write_rows(&[corrupt("a")])?;
+
+        let (paused_tx, paused_rx) = channel();
+        let (release_tx, release_rx) = channel::<()>();
+        struct ClearHook;
+        impl Drop for ClearHook {
+            fn drop(&mut self) {
+                *QUARANTINE_READ_HOOK.lock().unwrap() = None;
+            }
+        }
+        // Dropping the sender releases the paused loader on every exit path.
+        *QUARANTINE_READ_HOOK.lock().unwrap() = Some(Box::new(move || {
+            paused_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        }));
+        let _clear_hook = ClearHook;
+        let deadline = std::time::Duration::from_secs(30);
+        std::thread::scope(|scope| -> Result<()> {
+            let release_tx = release_tx;
+            let loader = scope.spawn(|| storage.load());
+            paused_rx.recv_timeout(deadline)?;
+            write_rows(&[corrupt("b")])?;
+            // The updater reports contention on the lock, or a marker once it is done.
+            let (event_tx, event_rx) = channel();
+            let storage = &storage;
+            let updater = scope.spawn(move || -> Result<()> {
+                let _observer = observe_lock_contention_for_test(event_tx.clone());
+                let result = storage.update(|_, _| Ok(()));
+                let _ = event_tx.send(PathBuf::new());
+                result
+            });
+            match event_rx.recv_timeout(deadline) {
+                Err(RecvTimeoutError::Timeout) => anyhow::bail!("update neither blocked nor ended"),
+                _ => drop(release_tx),
+            }
+            loader.join().unwrap()?;
+            updater.join().unwrap()
+        })?;
+
+        let quarantine = storage
+            .sessions_path
+            .with_file_name("sessions.corrupt.jsonl");
+        let sidecar = fs::read_to_string(quarantine)?;
+        assert_eq!(sidecar.lines().count(), 2, "both rows kept: {sidecar}");
         Ok(())
     }
 
@@ -6193,7 +6387,12 @@ mod tests {
         Ok((temp, guard, source, target, before, after))
     }
 
-    fn run_crashing_move(source: &Storage, target: &Storage, point: &'static str) {
+    fn run_crashing_move(
+        source: &Storage,
+        target: &Storage,
+        group_move: &GroupMovePlan,
+        point: &'static str,
+    ) {
         let _crash = ArmedCrashPoint::arm(point);
         // Panic output for the simulated crash is expected noise.
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -6205,7 +6404,7 @@ mod tests {
                 &[(before, after)],
                 MoveTransactionPlan {
                     profile: ProfileMovePlan {
-                        group_move: &GroupMovePlan::single("work", "moved"),
+                        group_move,
                         merge_complete_post: true,
                         account_swap: false,
                     },
@@ -6226,14 +6425,21 @@ mod tests {
         // three the target copy is already durable when the process dies,
         // so the journal arbitrates: target wins, source copy removed,
         // sidecars consistent, journal consumed, backups left behind.
-        for point in [
-            "profile-move-target",
-            "profile-move-source-groups",
-            "profile-move-source-sessions",
+        // A hidden source group stays, empty, and keeps its hide.
+        for (point, hidden) in [
+            ("profile-move-target", false),
+            ("profile-move-target", true),
+            ("profile-move-source-groups", false),
+            ("profile-move-source-sessions", false),
         ] {
             let (_temp, _guard, source, target, _before, _after) =
-                setup_recovery_env(point.replace('-', "_").as_str())?;
-            run_crashing_move(&source, &target, point);
+                setup_recovery_env(&format!("{}_{hidden}", point.replace('-', "_")))?;
+            source.update(|_, groups| {
+                groups[0].hidden_at = hidden.then(crate::time::Timestamp::now);
+                Ok(())
+            })?;
+            let plan = GroupMovePlan::single("work", "moved");
+            run_crashing_move(&source, &target, &plan, point);
 
             let (source_rows, target_rows) = (source.load()?, target.load()?);
             assert_eq!(source_rows.len(), 1, "{point}: source row remains");
@@ -6272,9 +6478,10 @@ mod tests {
                 "{point}: winning sidecar keeps the moved group"
             );
             let source_groups = source.load_with_groups()?.1;
-            assert!(
-                !source_groups.iter().any(|group| group.path == "work"),
-                "{point}: losing attributable group entry pruned"
+            assert_eq!(
+                source_groups.iter().any(|group| group.path == "work"),
+                hidden,
+                "{point}: losing attributable group entry pruned unless hidden"
             );
             assert_eq!(journal_entry_count(&source), 0, "{point}: journal consumed");
             let backup_count = count_recovery_backups(source.sessions_path());
@@ -6316,7 +6523,8 @@ mod tests {
         })?;
         let source_groups_before = source.load_with_groups()?.1;
         let target_groups_before = target.load_with_groups()?.1;
-        run_crashing_move(&source, &target, "profile-move-journal");
+        let plan = GroupMovePlan::single("work", "moved");
+        run_crashing_move(&source, &target, &plan, "profile-move-journal");
 
         assert_eq!(source.load()?.len(), 1, "source row untouched");
         assert!(target.load()?.is_empty(), "target never published");
@@ -6333,6 +6541,144 @@ mod tests {
         assert_eq!(source.load_with_groups()?.1, source_groups_before);
         assert_eq!(target.load_with_groups()?.1, target_groups_before);
         assert_eq!(journal_entry_count(&source), 0);
+        Ok(())
+    }
+
+    /// A group move cut short before its rows landed leaves no hidden group at the target, and
+    /// recovery keeps a hide made there since.
+    #[test]
+    #[serial]
+    fn profile_move_recovery_unhides_the_group_it_left_at_the_target() -> Result<()> {
+        recover_hidden_target(false)?;
+        recover_hidden_target(true)
+    }
+
+    fn recover_hidden_target(hidden_since: bool) -> Result<()> {
+        let (_temp, _guard, source, target, _before, _after) =
+            setup_recovery_env(&format!("hidden_{hidden_since}"))?;
+        source.update(|_, groups| {
+            groups[0].hidden_at = Some(crate::time::Timestamp::now());
+            Ok(())
+        })?;
+        let hidden = |storage: &Storage, path: &str| -> Result<bool> {
+            let (rows, groups) = storage.load_with_groups()?;
+            Ok(GroupTree::new_with_groups(&rows, &groups).hides_group(path))
+        };
+        let plan = GroupMovePlan::subtree("work", "moved");
+        run_crashing_move(&source, &target, &plan, "profile-move-target-groups");
+        assert!(target.load()?.is_empty());
+        assert!(
+            hidden(&target, "moved")?,
+            "the crash leaves the copied mark"
+        );
+        if hidden_since {
+            target.update(|_, groups| {
+                groups[0].hidden_at = Some(crate::time::Timestamp::now());
+                Ok(())
+            })?;
+        }
+
+        let view = [(source.profile(), &source), (target.profile(), &target)];
+        assert!(reconcile_loaded(&[&source, &target], &view).repaired);
+
+        assert_eq!(hidden(&target, "moved")?, hidden_since);
+        assert!(hidden(&source, "work")?);
+        assert_eq!(source.load()?[0].group_path, "work");
+        assert_eq!(journal_entry_count(&source), 0);
+        Ok(())
+    }
+
+    /// Moving one session must not hide those already at the same path in the target profile,
+    /// and its old group stays hidden there when it was the last.
+    #[test]
+    fn only_a_whole_group_move_carries_its_hide() {
+        for (plan, carried) in [
+            (GroupMovePlan::single("work", "work"), false),
+            (GroupMovePlan::subtree("work", "work"), true),
+        ] {
+            let mut group = Group::new("work", "work");
+            group.hidden_at = Some(crate::time::Timestamp::now());
+            let mut row = Instance::new("already there", "/tmp/there");
+            row.group_path = "work".into();
+            let (rows, mut source, mut target) = ([row], vec![group], Vec::new());
+            apply_group_move(&plan, &[], &mut source, &rows, &mut target);
+            let tree = GroupTree::new_with_groups(&rows, &target);
+            assert_eq!(tree.hides_group("work"), carried, "{plan:?}");
+            let stays = source.iter().any(|group| group.hidden_at.is_some());
+            assert_eq!(stays, !carried, "{plan:?}");
+        }
+    }
+
+    #[test]
+    fn an_empty_group_moved_under_a_missing_parent_brings_it() {
+        let (mut source, mut target) = (vec![Group::new("work", "work")], Vec::new());
+        let plan = GroupMovePlan::subtree("work", "team/work");
+        apply_group_move(&plan, &[], &mut source, &[], &mut target);
+        let mut paths: Vec<&str> = target.iter().map(|group| group.path.as_str()).collect();
+        paths.sort_unstable();
+        assert_eq!(paths, ["team", "team/work"]);
+    }
+
+    /// A hidden group's rows stay hidden when its rename fails or stops between the two files,
+    /// and the rename can then be done again.
+    #[test]
+    #[serial]
+    fn an_interrupted_group_rename_keeps_its_rows_hidden() -> Result<()> {
+        interrupt_rename_to("new", 1)?;
+        // Its old path stays as the parent of the new one.
+        interrupt_rename_to("old/nested", 2)
+    }
+
+    fn interrupt_rename_to(to: &str, group_count: usize) -> Result<()> {
+        let temp = tempdir()?;
+        let storage = Storage::new_for_test_path("rename", temp.path().join("sessions.json"));
+        storage.update(|rows, groups| {
+            let mut row = Instance::new("session", "/tmp/session");
+            row.group_path = "old".into();
+            rows.push(row);
+            let mut tree = GroupTree::new_with_groups(rows, groups);
+            tree.set_hidden("old", true);
+            *groups = tree.get_all_groups();
+            Ok(())
+        })?;
+        let rename = || {
+            storage.update(|rows, groups| {
+                let mut tree = GroupTree::new_with_groups(rows, groups);
+                tree.drop_unfinished_rename("old", to, rows);
+                assert!(!tree.group_exists(to));
+                tree.rename_group("old", to);
+                rows[0].group_path = to.into();
+                *groups = tree.get_all_groups();
+                Ok(())
+            })
+        };
+        let stored = || -> Result<(String, bool, Vec<Group>)> {
+            let (rows, groups) = storage.load_with_groups()?;
+            let path = rows[0].group_path.clone();
+            let hidden = groups
+                .iter()
+                .any(|group| group.path == path && group.hidden_at.is_some());
+            Ok((path, hidden, groups))
+        };
+        let before = stored()?;
+
+        let failure = storage.fail_writes_for_test();
+        assert!(rename().is_err());
+        drop(failure);
+        assert_eq!(stored()?, before, "a failed rename changes nothing");
+
+        let crash = ArmedCrashPoint::arm("update-groups");
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(rename)).is_err());
+        drop(crash);
+        let (path, hidden, _) = stored()?;
+        assert_eq!((path.as_str(), hidden), ("old", true));
+
+        rename()?;
+        let (path, hidden, groups) = stored()?;
+        assert_eq!(
+            (path.as_str(), hidden, groups.len()),
+            (to, true, group_count)
+        );
         Ok(())
     }
 
@@ -6866,6 +7212,7 @@ mod tests {
             group_move_source_path: "work".to_string(),
             group_move_target_path: "moved".to_string(),
             group_move_subtree: false,
+            target_hidden_groups: Vec::new(),
             created_at_epoch_ms: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis() as u64)

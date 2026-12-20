@@ -63,6 +63,10 @@ Add a repository without recreating the session:
 aoe session add-project <session> frontend
 ```
 
+With a local Daemon, an existing path in the current directory takes precedence over a registered project name. If both are named `frontend`, pass the registered repository's absolute path to select it. With a remote Daemon, use a registered name or an absolute path on its host. The Daemon resolves registered names in the session's profile.
+
+If the command reports an unconfirmed outcome, inspect `aoe session show --json <session>` on the same Daemon and profile before trying again.
+
 Web and TUI: choose **Add project** on the session's context menu, or use the command palette. The result is the same workspace shape as `--project`, reported in `aoe list --json` as `workspace_repos`.
 
 What that means for the session depends on the shape it started in:
@@ -77,11 +81,25 @@ That last row is why AoE never touches your own checkout: it creates a worktree 
 
 The session's branch name is a suggestion: if the added repo lacks that branch, AoE creates it from that repo's own base. If it already exists the attach is refused, since a same-named branch elsewhere can hold unrelated commits; pass `--attach-existing-branch` (or tick the box in the web modal) to check it out as-is, and AoE then leaves that branch alone when the session is deleted.
 
-Unless the session is already a workspace, its directory moves, so it is stopped for the move and restarted. A known conversation bound to the old directory blocks the move; other sessions may attempt to resume their stored ID, but continuity is not guaranteed. Attaching is refused mid-turn. Everything that can refuse the attach is checked before stopping; if conversion later fails, AoE attempts to restore the worker.
+AoE creates new branches only after the checkouts are ready. If a later step fails, AoE keeps any branch it has already published because another checkout may have started using it. Inspect the branch before opting to reuse it.
+
+On filesystems without exclusive rename, AoE places both checkouts inside a uniquely named private workspace. Moving an existing primary checkout preserves its files without duplicating them. The original checkout and workspace must be on the same filesystem. If exclusive rename is unavailable and the filesystem cannot provide an owner-only directory, AoE refuses before stopping the agent. This can affect some WSL2 and CIFS configurations.
+
+Before moving the primary checkout on the portable path, AoE records both paths and the checkout identity. If the attachment is refused after the move, AoE repairs the original single-repo session at the verified new path. It leaves the old name untouched and does not start the agent automatically at the changed path. If the store is unwritable, the Daemon retries that repair once it can write again. It does not retry the attachment or roll back an unconfirmed store write. Check the session and the Daemon log before retrying. Do not remove a retained checkout that contains work you need.
+
+If neither checkout can be verified and you no longer need the session record or transcript, use `aoe rm --purge --keep-container <session>` without `--delete-worktree` or `--delete-branch`. This abandons the pending attachment without running repository cleanup or hooks. It leaves the Git checkouts and branches in place and includes both recorded checkout paths in the removal result.
+
+To discard an unused checkout left by a failed attachment, inspect the reported path, unlock it if AoE locked it (`git -C <main-repo> worktree unlock <checkout>`), then remove it with `git -C <main-repo> worktree remove <checkout>` without force. If the branch was already published, inspect it before opting to reuse it.
+
+Unless the session is already a workspace, its directory moves, so it is stopped for the move and restarted. A known conversation bound to the old directory blocks the move; other sessions may attempt to resume their stored ID, but continuity is not guaranteed. Attaching is refused mid-turn. AoE checks the planned placement before stopping the worker. If conversion later fails, AoE attempts to restore the worker only when the original checkout is still verified at its old path.
 
 Scratch sessions cannot accept attached repositories; they have no repository of their own.
 
 A sandboxed session has its container recreated, since bind mounts are fixed at creation and the container mounts the common ancestor of the workspace and every repo. Build caches go with the container under the default [volume ignores strategy](sandbox.md#volume-ignores-strategy); under `"named"` they are keyed on their container path and survive an attach that leaves that path alone. Attaching a repo from outside the current common ancestor moves every mount, so those caches start cold and the volumes they leave behind need removing by hand.
+
+### Kept workspace directories
+
+Deleting a workspace session removes its worktrees and then the workspace directory. The directory stays when it still holds something AoE did not create (for example a file you wrote at the workspace root), or a worktree that purge preserved (a default branch, or one another session uses). The session is still purged. So the path is not lost, AoE writes `<app_dir>/kept-workspaces/<session-id>.json` with `version`, `session_id`, `workspace_dir` and `kept_at`. It is written only when the purge finishes without errors (a refused purge keeps the session, so nothing is recorded), and deleted when a later purge removes the directory. Nothing else reads it. The purge message names the file, but an automatic purge (the trash retention sweep) discards that message, so look in `kept-workspaces/` for leftovers. See [File Locations](configuration.md#file-locations) for `<app_dir>`.
 
 ## The project registry
 

@@ -110,10 +110,11 @@ pub enum DaemonClientError {
         truncated: bool,
     },
     /// Preparation failed after a mutation committed; retain this acknowledgment fence.
-    #[error("{}", committed_failure_message(*code))]
+    #[error("{}", message.as_deref().unwrap_or_else(|| committed_failure_message(*code)))]
     Committed {
         cursor: RuntimeCursor,
         code: ApiErrorCode,
+        message: Option<String>,
     },
     /// A successful response exceeded the bounded sessions-envelope limit.
     #[error("daemon response exceeded the {limit}-byte limit")]
@@ -145,12 +146,24 @@ fn committed_failure_message(code: ApiErrorCode) -> &'static str {
         ApiErrorCode::LaunchIndeterminate => {
             "Launch committed but readiness is unconfirmed; runtime preserved"
         }
+        ApiErrorCode::StartFailed => "Session start failed; check the Daemon logs for the cause",
         ApiErrorCode::PurgeFailed => "Purge failed; apply its committed state before retrying",
         ApiErrorCode::ResumeFailed => {
             "Resume failed after start committed; the conversation is preserved for explicit retry"
         }
         _ => "Start committed but pane preparation failed; apply canonical state before retrying",
     }
+}
+
+fn rejection_message(body: &str) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Refusal {
+        message: String,
+    }
+
+    serde_json::from_str::<Refusal>(body)
+        .ok()
+        .map(|refusal| refusal.message)
 }
 
 fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &str) -> String {
@@ -168,9 +181,20 @@ fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &
         Some(ApiErrorCode::WorktreeNotManaged) =>
             "This worktree is not managed by aoe; its workdir name cannot be edited".into(),
         Some(ApiErrorCode::WorktreeNameUnchanged) => "The workdir name is unchanged".into(),
+        Some(ApiErrorCode::RenameBranchExists) =>
+            "Target branch already exists. Choose a different branch name.".into(),
+        Some(ApiErrorCode::RenameBranchShared) =>
+            "Another session or Git checkout shares this branch. Resolve the shared checkout before renaming.".into(),
+        Some(ApiErrorCode::RenameBranchInvalid) => "Provide an exact valid Git branch name.".into(),
+        Some(ApiErrorCode::RenameBranchProtected) => "The default branch cannot be renamed as a task.".into(),
+        Some(ApiErrorCode::RenameBranchNotManaged) => "Branch-only rename requires an AoE-managed worktree.".into(),
+        Some(ApiErrorCode::RenameBranchNotTied) =>
+            "--rename-branch requires an AoE-managed worktree tied to the session title. Use --branch to give an exact branch name.".into(),
         Some(ApiErrorCode::WorktreeEditConflict) if body.is_empty() =>
             "The worktree directory or branch conflicts with the requested edit".into(),
         Some(ApiErrorCode::PinNamespaceBusy) => "Profile namespace is busy; no pin change was made.".into(),
+        Some(ApiErrorCode::RenameNotApplied) =>
+            "The Daemon could not verify the rename prerequisites. No rename was applied.".into(),
         Some(ApiErrorCode::OutcomeUnconfirmed) =>
             "The change committed, but runtime publication is unconfirmed. Check canonical state before retrying.".into(),
         Some(ApiErrorCode::ManagedResumeRefused(cause)) => cause.message().into(),
@@ -191,7 +215,18 @@ fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &
         Some(ApiErrorCode::ResumeFailed) => {
             "Resume failed; the conversation is preserved for explicit retry".into()
         }
-        Some(ApiErrorCode::StartFailed) => "Session start failed".into(),
+        Some(ApiErrorCode::StartFailed) => rejection_message(body)
+            .unwrap_or_else(|| committed_failure_message(ApiErrorCode::StartFailed).into()),
+        Some(ApiErrorCode::SandboxLoginRequired) => rejection_message(body)
+            .unwrap_or_else(|| "Sandbox login required; run `aoe sandbox login` on the Daemon host".into()),
+        Some(ApiErrorCode::SandboxLoginUnsupported) => rejection_message(body)
+            .unwrap_or_else(|| "Sandbox login is unsupported by this runtime; use host_seed or Docker/Podman".into()),
+        Some(ApiErrorCode::BeforeStartHookFailed) => rejection_message(body)
+            .unwrap_or_else(|| "The `host_hooks.before_start` hook failed; check the Daemon logs".into()),
+        Some(ApiErrorCode::AttachProjectRefused) => rejection_message(body)
+            .unwrap_or_else(|| "Project attachment refused; inspect the Daemon log".into()),
+        Some(ApiErrorCode::AttachBranchExists) => rejection_message(body)
+            .unwrap_or_else(|| "The branch already exists in the repo. Use --attach-existing-branch only if you intend to use that branch".into()),
         // The body names the path or branch when this client may read it.
         Some(ApiErrorCode::WorkingDirMissing) if body.is_empty() => {
             "A project or repository path does not exist where the Daemon runs".into()
@@ -255,6 +290,8 @@ fn public_creation_failure(body: &str, local_owner: bool) -> String {
             | "create_outcome_unknown"
             | "creation_cancelled"
             | "creation_trust_changed"
+            | "agent_unavailable"
+            | "default_agent_unresolved"
     );
     if !public && !local_owner {
         return "Session creation refused; inspect the Daemon log".to_owned();
@@ -412,6 +449,21 @@ impl DaemonClient {
             .map_err(|_| DaemonClientError::Transport)?;
         let mut response = self
             .request_response(self.http.patch(url).json(patch))
+            .await?;
+        discard_bounded_body(&mut response).await
+    }
+
+    /// `POST /api/daemon/replaced-binary`
+    pub async fn report_replaced_binary(
+        &self,
+        report: &serde_json::Value,
+    ) -> Result<(), DaemonClientError> {
+        let url = self
+            .sessions_url
+            .join("daemon/replaced-binary")
+            .map_err(|_| DaemonClientError::Transport)?;
+        let mut response = self
+            .request_response(self.http.post(url).json(report))
             .await?;
         discard_bounded_body(&mut response).await
     }
@@ -764,6 +816,51 @@ impl DaemonClient {
             .await
     }
 
+    pub async fn start_terminal_session(
+        &self,
+        session_id: &str,
+        start: StartSessionBody,
+        expected_profile: String,
+        epoch: &str,
+    ) -> Result<MutationReceipt<TerminalStartOutcome>, DaemonClientError> {
+        #[derive(serde::Deserialize)]
+        struct Body {
+            outcome: TerminalStartOutcome,
+        }
+
+        let request = StartSessionRequest {
+            start,
+            expected_terminal_profile: Some(expected_profile),
+        };
+        let request = self.preparation_request(session_id, "start", &request)?;
+        let receipt = self
+            .request_mutation_with_outcome::<Body>(request, epoch)
+            .await?;
+        Ok(MutationReceipt {
+            cursor: receipt.cursor,
+            outcome: receipt.outcome.outcome,
+        })
+    }
+
+    fn preparation_request(
+        &self,
+        session_id: &str,
+        route: &str,
+        body: &impl serde::Serialize,
+    ) -> Result<reqwest::RequestBuilder, DaemonClientError> {
+        let url = format!(
+            "{}/{}/{}",
+            self.sessions_url,
+            transport::path_segment(session_id)?,
+            route,
+        );
+        Ok(self
+            .http
+            .post(url)
+            .json(body)
+            .timeout(SANDBOX_PREPARATION_WINDOW))
+    }
+
     pub async fn move_session_group(
         &self,
         session_id: &str,
@@ -787,23 +884,23 @@ impl DaemonClient {
         session_id: &str,
         mutation: &SessionMutation,
     ) -> Result<reqwest::RequestBuilder, DaemonClientError> {
+        let route = mutation.route();
+        match mutation {
+            SessionMutation::Start(body) => {
+                return self.preparation_request(session_id, route, body)
+            }
+            SessionMutation::Restart(body) => {
+                return self.preparation_request(session_id, route, body)
+            }
+            _ => {}
+        }
         let url = format!(
             "{}/{}/{}",
             self.sessions_url,
             transport::path_segment(session_id)?,
-            mutation.route(),
+            route,
         );
         Ok(match mutation {
-            SessionMutation::Start(body) => self
-                .http
-                .post(url)
-                .json(body)
-                .timeout(SANDBOX_PREPARATION_WINDOW),
-            SessionMutation::Restart(body) => self
-                .http
-                .post(url)
-                .json(body)
-                .timeout(SANDBOX_PREPARATION_WINDOW),
             SessionMutation::AbandonPurge(body) => self.http.post(url).json(body),
             SessionMutation::StopAuxiliary(target) => self.http.post(url).json(target),
             SessionMutation::Stop => self.http.post(url),
@@ -913,18 +1010,13 @@ impl DaemonClient {
         body: &AttachProjectBody,
         epoch: &str,
     ) -> Result<MutationReceipt<AttachProjectOutcome>, DaemonClientError> {
-        let url = format!(
-            "{}/{}/projects",
-            self.sessions_url,
-            transport::path_segment(session_id)?
-        );
+        let request = self.preparation_request(session_id, "projects", body)?;
         #[derive(serde::Deserialize)]
         struct Body {
             outcome: AttachProjectOutcome,
         }
-        let receipt: MutationReceipt<Body> = self
-            .request_mutation_with_outcome(self.http.post(url).json(body), epoch)
-            .await?;
+        let receipt: MutationReceipt<Body> =
+            self.request_mutation_with_outcome(request, epoch).await?;
         Ok(MutationReceipt {
             cursor: receipt.cursor,
             outcome: receipt.outcome.outcome,
@@ -1077,6 +1169,20 @@ impl DaemonClient {
         let url = self
             .sessions_url
             .join("groups/collapse")
+            .map_err(|_| DaemonClientError::Transport)?;
+        self.request_mutation(self.http.patch(url).json(body), epoch)
+            .await
+    }
+
+    /// Hide or unhide a group and every session under it; repeating a value changes nothing.
+    pub async fn hide_group(
+        &self,
+        body: &HideGroupBody,
+        epoch: &str,
+    ) -> Result<RuntimeCursor, DaemonClientError> {
+        let url = self
+            .sessions_url
+            .join("groups/hide")
             .map_err(|_| DaemonClientError::Transport)?;
         self.request_mutation(self.http.patch(url).json(body), epoch)
             .await
@@ -1241,12 +1347,22 @@ impl DaemonClient {
     }
 
     fn should_read_error_body(&self, code: Option<ApiErrorCode>) -> bool {
+        if matches!(
+            code,
+            Some(ApiErrorCode::AttachProjectRefused | ApiErrorCode::AttachBranchExists)
+        ) {
+            return self.is_unix() && !self.authenticated();
+        }
         !self.authenticated()
             && (!self.is_unix()
                 || matches!(
                     code,
                     Some(
                         ApiErrorCode::CreateHookFailed
+                            | ApiErrorCode::StartFailed
+                            | ApiErrorCode::SandboxLoginRequired
+                            | ApiErrorCode::SandboxLoginUnsupported
+                            | ApiErrorCode::BeforeStartHookFailed
                             | ApiErrorCode::WorktreeRestoreFailed
                             | ApiErrorCode::AgentExtensionRefused
                     )
@@ -1318,9 +1434,22 @@ impl DaemonClient {
                         || response.headers().contains_key(RUNTIME_REVISION_HEADER)
                     {
                         let cursor = mutation_cursor(response.headers(), epoch)?;
+                        let code = code.unwrap();
+                        let message = if code == ApiErrorCode::StartFailed
+                            && self.is_unix()
+                            && self.should_read_error_body(Some(code))
+                        {
+                            self.read_error_body(&mut response)
+                                .await
+                                .ok()
+                                .and_then(|(body, _)| rejection_message(&body))
+                        } else {
+                            None
+                        };
                         return Err(DaemonClientError::Committed {
                             cursor,
-                            code: code.unwrap(),
+                            code,
+                            message,
                         });
                     }
                 } else if code == Some(ApiErrorCode::PurgeFailed)

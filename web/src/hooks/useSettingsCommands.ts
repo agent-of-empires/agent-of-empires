@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { fetchProfiles, fetchSettings, getSettingsSchema, updateSettings } from "../lib/api";
 import { reportError, reportInfo } from "../lib/toastBus";
 import type { CommandAction } from "../components/command-palette/types";
-import { fieldShownOn, pageForTabId, settingsPage, tabOf } from "../components/settings/settingsRoutes";
+import { fieldShownOn, pageForTabId, pluginIdOf, settingsPage, tabOf } from "../components/settings/settingsRoutes";
 import type { SettingsFieldDescriptor } from "../lib/types";
 
 interface Args {
@@ -10,7 +10,8 @@ interface Args {
   readOnly: boolean;
   /** The Daemon's OS from `/api/about`: fields in a section it doesn't apply to are left out. */
   daemonPlatform?: string;
-  onOpenSettingsTab: (tab: string) => void;
+  /** `field` is the setting to scroll to, as `section.field`. */
+  onOpenSettingsTab: (tab: string, field?: string) => void;
 }
 
 export function useSettingsCommands({ open, readOnly, daemonPlatform, onOpenSettingsTab }: Args): CommandAction[] {
@@ -99,7 +100,9 @@ export function useSettingsCommands({ open, readOnly, daemonPlatform, onOpenSett
         subtitle: `Opens settings · ${settingsPage(tab).label}`,
         group: "Settings",
         keywords,
-        perform: () => onOpenSettingsTab(tab),
+        // A plugin's settings are on a page of their own, which the field names.
+        perform: () =>
+          pluginIdOf(f.section) ? onOpenSettingsTab(tab, `${f.section}.${f.field}`) : onOpenSettingsTab(tab),
       });
     }
     return actions;

@@ -305,7 +305,7 @@ const requestCases: RequestCase[] = [
     () => api.editServerQueuedPrompt("s1", "q1", "edited"),
     { body: { text: "edited" }, result: "saved" },
   ],
-  ["DELETE /api/sessions/a%2Fb/queue/c%20d", () => api.removeServerQueuedPrompt("a/b", "c d"), { result: true }],
+  ["DELETE /api/sessions/a%2Fb/queue/c%20d", () => api.removeServerQueuedPrompt("a/b", "c d"), { result: "removed" }],
   ["GET /api/devices", () => api.fetchDevices()],
   ["DELETE /api/login/sessions/sess%2F1", () => api.revokeDevice("sess/1"), { result: true }],
   ["POST /api/login/logout-all", () => api.signOutAllDevices(), { result: true }],
@@ -1040,6 +1040,18 @@ it("callPluginWorker gives up on a reply whose body stalls, later than any decla
   } finally {
     timeout.mockRestore();
   }
+});
+
+describe("removeServerQueuedPrompt", () => {
+  it("tells a row that is gone from a removal that failed", async () => {
+    const remove = () => api.removeServerQueuedPrompt("s1", "q1");
+    fetchSpy.mockResolvedValueOnce(new Response("queued prompt not found", { status: 404 }));
+    expect(await remove()).toBe("gone");
+    fetchSpy.mockResolvedValueOnce(new Response("not saved", { status: 500 }));
+    expect(await remove()).toBe("failed");
+    fetchSpy.mockRejectedValueOnce(new TypeError("offline"));
+    expect(await remove()).toBe("failed");
+  });
 });
 
 describe("queue Clear receipts", () => {
@@ -1802,6 +1814,21 @@ describe("profile settings write guard", () => {
     expect([...writable].sort()).toEqual(["description", "session", "theme"]);
   });
 
+  it("a schema read overtaken by a refresh gives the refreshed schema", async () => {
+    let first!: (value: Response) => void;
+    fetchSpy.mockReturnValueOnce(new Promise<Response>((resolve) => (first = resolve)));
+    const before = api.getSettingsSchema();
+    const refreshed = [...schema, field("plugin:acme.kit")];
+    fetchSpy.mockResolvedValueOnce(new Response(JSON.stringify(refreshed)));
+    expect(await api.refreshSettingsSchema()).toEqual(refreshed);
+    // Even after a later refresh failed, which leaves nothing cached.
+    fetchSpy.mockRejectedValueOnce(new Error("offline"));
+    expect(await api.refreshSettingsSchema()).toBeNull();
+    fetchSpy.mockResolvedValueOnce(new Response(JSON.stringify(refreshed)));
+    first(new Response(JSON.stringify(schema)));
+    expect(await before).toEqual(refreshed);
+  });
+
   it("a stalled setup read or save times out as a failure", { timeout: 1000 }, async () => {
     const stalls = new AbortController();
     const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(stalls.signal);
@@ -1950,4 +1977,14 @@ describe("fetchTaskOutput", () => {
     expect(await api.fetchTaskOutput("s 1", "t/2")).toEqual({ exists: true, output: "hi", truncated: false });
     expect(lastCall().url).toBe("/api/sessions/s%201/acp/tasks/t%2F2/output");
   });
+});
+
+it.each([
+  ["token sign-in's one-time ticket", () => json({ ticket: "t" }), "/api/plugins/a/pages/b?ticket=t"],
+  ["a ticket in a cookie", () => new Response(null, { status: 204 }), "/api/plugins/a/pages/b"],
+  ["a refusal", () => json({}, 401), null],
+])("mintPluginPageTicket turns %s into the address to frame", async (_name, reply, address) => {
+  fetchSpy.mockResolvedValueOnce(reply());
+  expect(await api.mintPluginPageTicket("/api/plugins/a/pages/b")).toBe(address);
+  expect(lastCall().url).toBe("/api/plugins/a/pages/b/ticket");
 });

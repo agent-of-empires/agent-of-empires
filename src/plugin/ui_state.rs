@@ -37,7 +37,7 @@ pub enum BadgePresentation {
 }
 
 impl BadgePresentation {
-    pub(crate) fn separator_width(self) -> usize {
+    pub fn separator_width(self) -> usize {
         match self {
             Self::Text => 2,
             Self::Glyph => 1,
@@ -136,6 +136,8 @@ struct RowColumnPayload {
     tone: Option<Tone>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tooltip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    href: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sort_value: Option<SortValue>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -291,6 +293,14 @@ pub struct Notification {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UiEntry {
     pub plugin_id: String,
+    /// Set by the daemon response; the plugin's manifest name, or its id when
+    /// the plugin is unavailable.
+    #[serde(default, skip_serializing)]
+    pub plugin_name: Option<String>,
+    /// Set by the daemon response: the publisher is active and granted
+    /// `browser_open`, so clients may offer its row links.
+    #[serde(default, skip_serializing)]
+    pub links_openable: bool,
     pub slot: UiSlot,
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -304,6 +314,38 @@ pub struct UiSnapshot {
     pub notifications: Vec<Notification>,
     #[serde(default)]
     pub revisions: BTreeMap<String, BTreeMap<String, u64>>,
+    /// Set by the daemon response.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub terminal_pages: Vec<TerminalPage>,
+}
+
+/// A page with a terminal view, which the TUI lists above the sessions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalPage {
+    pub plugin_id: String,
+    pub id: String,
+    pub title: String,
+    pub state: TerminalPageState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalPageState {
+    Ready,
+    /// The plugin's worker gave up, or the view's program ended.
+    Stopped,
+    NeedsApproval,
+}
+
+impl UiSnapshot {
+    /// The count a page's pushed state carries under its reserved `aoe` key, 0 without one.
+    pub fn page_count(&self, page: &TerminalPage) -> u64 {
+        self.entries
+            .iter()
+            .find(|e| e.slot == UiSlot::Page && e.plugin_id == page.plugin_id && e.id == page.id)
+            .and_then(|e| e.payload.get("aoe")?.get("count")?.as_u64())
+            .unwrap_or(0)
+    }
 }
 
 fn push_link(
@@ -516,15 +558,7 @@ impl UiStore {
         session_id: Option<String>,
         target: Option<NotifyTarget>,
     ) -> Result<u64, UiError> {
-        if title.is_empty() {
-            return Err(UiError::BadRequest("notification title is required".into()));
-        }
-        if title.len() > MAX_TITLE_LEN {
-            return Err(UiError::BadRequest("notification title too long".into()));
-        }
-        if body.as_ref().is_some_and(|b| b.len() > MAX_BODY_LEN) {
-            return Err(UiError::BadRequest("notification body too long".into()));
-        }
+        check_notification_text(&title, body.as_deref())?;
         let (href, link) = match target {
             Some(NotifyTarget::Href(href)) => {
                 if !crate::util::is_allowed_href(&href) {
@@ -583,6 +617,8 @@ impl UiStore {
             .iter()
             .map(|(k, payload)| UiEntry {
                 plugin_id: k.plugin_id.clone(),
+                plugin_name: None,
+                links_openable: false,
                 slot: k.slot,
                 id: k.id.clone(),
                 session_id: k.session_id.clone(),
@@ -608,6 +644,7 @@ impl UiStore {
             entries,
             notifications: inner.notifications.iter().cloned().collect(),
             revisions,
+            terminal_pages: Vec::new(),
         }
     }
 
@@ -765,6 +802,20 @@ fn validate_payload(slot: UiSlot, raw: &Value) -> Result<Value, String> {
     }
 }
 
+/// The limits on a notification's text, whichever way it is shown.
+pub(crate) fn check_notification_text(title: &str, body: Option<&str>) -> Result<(), UiError> {
+    if title.is_empty() {
+        return Err(UiError::BadRequest("notification title is required".into()));
+    }
+    if title.len() > MAX_TITLE_LEN {
+        return Err(UiError::BadRequest("notification title too long".into()));
+    }
+    if body.is_some_and(|b| b.len() > MAX_BODY_LEN) {
+        return Err(UiError::BadRequest("notification body too long".into()));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -801,6 +852,8 @@ mod tests {
     fn entry(session_id: &str, payload: Value) -> UiEntry {
         UiEntry {
             plugin_id: "acme.gh".into(),
+            plugin_name: None,
+            links_openable: false,
             slot: UiSlot::DetailBadge,
             id: "pr".into(),
             session_id: Some(session_id.into()),
@@ -826,6 +879,7 @@ mod tests {
             )],
             notifications: vec![],
             revisions: BTreeMap::new(),
+            terminal_pages: Vec::new(),
         };
         assert_eq!(
             snap.links_for("acme.gh", UiSlot::DetailBadge, "pr", "s1"),
@@ -840,6 +894,7 @@ mod tests {
             entries: vec![entry("s1", json!({"href": "https://example.com/pr/9"}))],
             notifications: vec![],
             revisions: BTreeMap::new(),
+            terminal_pages: Vec::new(),
         };
         assert_eq!(
             snap.links_for("acme.gh", UiSlot::DetailBadge, "pr", "s1"),
@@ -856,6 +911,7 @@ mod tests {
             entries: vec![entry("s1", json!({"href": "file:///etc/passwd"}))],
             notifications: vec![],
             revisions: BTreeMap::new(),
+            terminal_pages: Vec::new(),
         };
         assert!(snap
             .links_for("acme.gh", UiSlot::DetailBadge, "pr", "s1")
@@ -1047,6 +1103,13 @@ mod tests {
                     {"icon": "git-pull-request-arrow", "tone": "success", "href": "https://x/pr/1", "tooltip": "PR #1"},
                     {"icon": "git-pull-request-draft", "tone": "warn"}
                 ]}),
+                true,
+            ),
+            (
+                "row column accepts an href",
+                UiSlot::RowColumn,
+                Some("s1"),
+                json!({"text": "In Progress", "href": "https://linear.app/issue/1"}),
                 true,
             ),
             (

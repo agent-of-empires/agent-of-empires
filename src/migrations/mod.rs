@@ -6,10 +6,10 @@ mod legacy_scope_recovery;
 #[cfg(test)]
 mod persisted_shapes;
 pub mod progress;
-pub(crate) mod recovery;
+pub mod recovery;
 mod sessions_file;
 pub(crate) mod setting_notices;
-mod store_fs;
+pub(crate) mod store_fs;
 #[cfg(test)]
 mod test_cases;
 mod v001_xdg_linux;
@@ -38,13 +38,13 @@ mod v023_clear_structured_container_error;
 mod v024_backfill_detect_as;
 mod v025_reenable_confirm_delete;
 mod v026_repoint_acp_default_agent;
-pub(crate) mod v027_isolate_sandbox_stores;
+pub mod v027_isolate_sandbox_stores;
 mod v028_clear_archived_live_status;
 mod v029_fold_pending_initial_turn;
 mod v030_global_only_profile_settings;
 mod v031_conversation_provenance;
 mod v032_bound_capture_exclusions;
-pub(crate) mod v033_isolate_sandbox_content;
+pub mod v033_isolate_sandbox_content;
 mod v034_trash_retention_minutes;
 mod v035_custom_sort_order;
 mod v036_session_creation_count;
@@ -94,7 +94,10 @@ mod v079_agent_hooks_setting;
 mod v080_projects_more_options;
 mod v081_cursor_agent_command;
 mod v082_transcript_grouping_column;
-mod v083_auto_start_retained;
+mod v083_acp_waits;
+mod v084_fixed_session_opening;
+mod v085_runtime_filter_core_target;
+mod v086_auto_start_retained;
 
 /// Fixtures shared by migrations that rewrite agent hook files.
 #[cfg(test)]
@@ -106,13 +109,7 @@ mod hook_fixtures {
     use tempfile::TempDir;
 
     pub(super) fn unset_agent_home_env() -> EnvGuard {
-        EnvGuard::unset(&[
-            "CODEX_HOME",
-            "CLAUDE_CONFIG_DIR",
-            "CURSOR_CONFIG_DIR",
-            "GEMINI_CONFIG_DIR",
-            "QWEN_CONFIG_DIR",
-        ])
+        EnvGuard::unset(crate::session::test_support::AGENT_CONFIG_DIR_VARS)
     }
 
     pub(super) fn setup_dirs() -> (TempDir, PathBuf, PathBuf) {
@@ -135,7 +132,7 @@ use anyhow::{Context, Result};
 use std::fs;
 use tracing::{debug, info};
 
-const CURRENT_VERSION: u32 = 83;
+const CURRENT_VERSION: u32 = 86;
 const VERSION_FILE: &str = ".schema_version";
 
 /// Version, log name, and the one-time transformation to run.
@@ -396,7 +393,14 @@ const MIGRATIONS: &[Migration] = &[
         "transcript_grouping_column",
         v082_transcript_grouping_column::run,
     ),
-    (83, "auto_start_retained", v083_auto_start_retained::run),
+    (83, "acp_waits", v083_acp_waits::run),
+    (84, "fixed_session_opening", v084_fixed_session_opening::run),
+    (
+        85,
+        "runtime_filter_core_target",
+        v085_runtime_filter_core_target::run,
+    ),
+    (86, "auto_start_retained", v086_auto_start_retained::run),
 ];
 
 /// The data-schema version this build targets, i.e. the version every install
@@ -413,7 +417,7 @@ pub fn has_pending_migrations() -> bool {
 }
 
 /// Check compatibility before changing or stopping a managed daemon.
-pub(crate) fn ensure_schema_supported() -> Result<u32> {
+pub fn ensure_schema_supported() -> Result<u32> {
     let current = get_current_version();
     if current > CURRENT_VERSION {
         anyhow::bail!(
@@ -435,7 +439,7 @@ pub fn assert_schema_current() -> Result<()> {
 }
 
 #[derive(Debug, Clone, Copy, thiserror::Error)]
-pub(crate) enum SandboxMigrationError {
+pub enum SandboxMigrationError {
     #[error("sandbox migration is pending")]
     Deferred,
     #[error("sandbox migration failed")]
@@ -443,7 +447,7 @@ pub(crate) enum SandboxMigrationError {
 }
 
 impl SandboxMigrationError {
-    pub(crate) fn api_code(self) -> crate::daemon::ApiErrorCode {
+    pub fn api_code(self) -> crate::daemon::ApiErrorCode {
         match self {
             Self::Deferred => crate::daemon::ApiErrorCode::SandboxMigrationDeferred,
             Self::Failed => crate::daemon::ApiErrorCode::SandboxMigrationFailed,
@@ -453,7 +457,7 @@ impl SandboxMigrationError {
 
 /// Move this session's shared sandbox store and isolate its native content,
 /// reporting copy progress to the caller. Unproven content remains pending.
-pub(crate) fn migrate_sandbox_store_for_with(
+pub fn migrate_sandbox_store_for_with(
     id: &str,
     reporter: Option<progress::Reporter>,
     store: &dyn crate::session::SessionStore,
@@ -471,7 +475,7 @@ pub(crate) fn migrate_sandbox_store_for_with(
 /// downcast to offer a restart.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}; schema migration refused. Run `aoe serve --restart` with the new binary, or stop the daemon through its manager")]
-pub struct DaemonBlocksMigration(pub(crate) &'static str);
+pub struct DaemonBlocksMigration(pub &'static str);
 
 pub fn run_migrations() -> Result<()> {
     run_migrations_with(None)
@@ -494,20 +498,20 @@ pub fn run_migrations_announced(reporter: Option<progress::Reporter>) -> Result<
     run_migrations_inner(reporter, true, None, None)
 }
 
-pub(crate) fn reconcile_serve_launch_under_transaction(
+pub fn reconcile_serve_launch_under_transaction(
     transaction: &crate::daemon::lifecycle::Transaction,
 ) -> Result<()> {
     v044_reconcile_serve_passphrase_policy::run_with_transaction(transaction)
 }
 
 /// Whether reconciliation accepts this `serve.launch` schema and shape.
-pub(crate) fn validate_serve_launch_schema(
+pub fn validate_serve_launch_schema(
     record: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<()> {
     v044_reconcile_serve_passphrase_policy::validate_record_schema(record)
 }
 
-pub(crate) fn run_migrations_under_exclusion(
+pub fn run_migrations_under_exclusion(
     reporter: Option<progress::Reporter>,
     announce: bool,
     transaction: &crate::daemon::lifecycle::Transaction,
@@ -579,11 +583,13 @@ fn run_migrations_inner(
             });
             match (*version, transaction) {
                 (44, Some(transaction)) => {
-                    v044_reconcile_serve_passphrase_policy::run_with_exclusion(transaction, serve)?
+                    v044_reconcile_serve_passphrase_policy::run_with_exclusion(transaction, serve)
                 }
-                _ => run()?,
+                _ => run(),
             }
-            set_version(*version)?;
+            .and_then(|()| set_version(*version))
+            // Names the step a user must look at; the cause stays in the chain.
+            .with_context(|| format!("migration v{version:03} ({name}) failed"))?;
             progress::report(progress::Event::Finished {
                 version: *version,
                 elapsed: start.elapsed(),

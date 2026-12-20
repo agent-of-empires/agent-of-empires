@@ -6,7 +6,7 @@ vi.mock("../../lib/api", () => ({ fetchSessions: vi.fn() }));
 
 import { useSessions } from "../useSessions";
 import { fetchSessions, type SessionsEnvelope, type RuntimeCursor } from "../../lib/api";
-import { isServerDown, setServerDown } from "../../lib/connectionState";
+import { isServerDown, onServerDownChange, setServerDown } from "../../lib/connectionState";
 import { RESUME_HIDDEN_MIN_MS } from "../domEvents";
 
 const GAP = 3000;
@@ -180,6 +180,92 @@ describe("useSessions polling", () => {
     window.dispatchEvent(new Event("pageshow"));
     expect(fetchSessions).toHaveBeenCalledTimes(2);
     expect(vi.mocked(fetchSessions).mock.calls[1]![0]!.aborted).toBe(false);
+  });
+
+  it("retries an unreachable read whose deadline expired while the page was hidden", async () => {
+    vi.mocked(fetchSessions)
+      .mockResolvedValueOnce(envelope(["initial"], 1n))
+      .mockImplementationOnce(() => new Promise(() => {}))
+      .mockResolvedValueOnce(envelope(["fresh"], 3n))
+      .mockImplementation(() => new Promise(() => {}));
+    const { result } = renderHook(() => useSessions());
+    await settle();
+    await settle(GAP);
+    expect(fetchSessions).toHaveBeenCalledTimes(2);
+
+    act(() => {
+      Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await settle(DEADLINE + 1);
+    expect(isServerDown()).toBe(true);
+
+    act(() => {
+      Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    expect(fetchSessions).toHaveBeenCalledTimes(3);
+    await settle();
+    expect(ids(result)).toEqual(["fresh"]);
+    expect(isServerDown()).toBe(false);
+  });
+
+  it("retries a hanging read on pageshow after pagehide without a visibilitychange", async () => {
+    vi.mocked(fetchSessions)
+      .mockResolvedValueOnce(envelope(["initial"], 1n))
+      .mockImplementationOnce(() => new Promise(() => {}))
+      .mockResolvedValue(envelope(["fresh"], 3n));
+    const { result } = renderHook(() => useSessions());
+    await settle();
+    await settle(GAP);
+
+    act(() => window.dispatchEvent(new Event("pagehide")));
+    await settle(RESUME_HIDDEN_MIN_MS);
+    act(() => window.dispatchEvent(new Event("pageshow")));
+
+    expect(fetchSessions).toHaveBeenCalledTimes(3);
+    expect(vi.mocked(fetchSessions).mock.calls[1]![0]!.aborted).toBe(true);
+    await settle();
+    expect(ids(result)).toEqual(["fresh"]);
+  });
+
+  it("reads once more at once when a read fails, and marks the Daemon down only when that fails too", async () => {
+    vi.mocked(fetchSessions)
+      .mockResolvedValueOnce(envelope(["initial"], 1n))
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(envelope(["fresh"], 2n))
+      .mockResolvedValue(null);
+    const { result } = renderHook(() => useSessions());
+    const downs: boolean[] = [];
+    const stop = onServerDownChange((down) => downs.push(down));
+    await settle();
+    await settle(GAP);
+    expect(ids(result)).toEqual(["fresh"]);
+    expect(downs).toEqual([]);
+
+    await settle(GAP);
+    expect(fetchSessions).toHaveBeenCalledTimes(5);
+    expect(downs).toEqual([true]);
+    stop();
+  });
+
+  it("marks the Daemon down at the first read's deadline when its repeat hangs", async () => {
+    vi.mocked(fetchSessions)
+      .mockImplementationOnce(() => new Promise((resolve) => setTimeout(() => resolve(null), DEADLINE - 1000)))
+      .mockImplementationOnce(
+        (signal) => new Promise((resolve) => signal!.addEventListener("abort", () => resolve(null), { once: true })),
+      )
+      .mockResolvedValue(envelope(["fresh"]));
+    const { result } = renderHook(() => useSessions());
+    await settle(DEADLINE - 1);
+    expect(fetchSessions).toHaveBeenCalledTimes(2);
+    expect(isServerDown()).toBe(false);
+    await settle(1);
+    expect(isServerDown()).toBe(true);
+    expect(fetchSessions).toHaveBeenCalledTimes(2);
+    await settle(GAP);
+    expect(ids(result)).toEqual(["fresh"]);
+    expect(isServerDown()).toBe(false);
   });
 
   it("a returning network drops a hanging read and reads now, before any banner shows", async () => {

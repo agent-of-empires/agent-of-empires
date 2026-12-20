@@ -75,7 +75,6 @@ test("a retained plan modal in a covered session ignores Escape meant for the ac
       status: "Waiting",
       view: "structured",
       acp_worker_state: "running",
-      claude_fullscreen: false,
     })),
   );
   await openStructuredSession(page, mock);

@@ -44,6 +44,7 @@ static CLAUDE: LazyLock<AgentDef<'static>> = LazyLock::new(|| {
             backend: SessionCaptureBackend::Claude,
             host: SessionCaptureContext::PaneScoped,
             sandbox: SessionCaptureContext::PaneScoped,
+            preassign: false,
         }),
     });
     definition
@@ -64,11 +65,30 @@ static OMP: LazyLock<AgentDef<'static>> = LazyLock::new(|| {
     definition
 });
 
-pub(crate) fn contains(tool: &str) -> bool {
+pub fn contains(tool: &str) -> bool {
     [&*CLAUDE_MANIFEST, &*OMP_MANIFEST]
         .iter()
         .flat_map(|manifest| &manifest.agent_integrations)
         .any(|entry| entry.tool == tool)
+}
+
+/// The sandbox mounts each fallback declares, with its tool. Registry-free, so
+/// store layout never depends on which plugins are loaded.
+pub(crate) fn sandbox_mounts() -> impl Iterator<
+    Item = (
+        &'static str,
+        &'static aoe_plugin_api::agent_integration::AgentSandboxMount,
+    ),
+> {
+    [&*CLAUDE_MANIFEST, &*OMP_MANIFEST]
+        .into_iter()
+        .flat_map(|manifest| &manifest.agent_integrations)
+        .flat_map(|entry| {
+            entry
+                .sandbox_mounts
+                .iter()
+                .map(|mount| (entry.tool.as_str(), mount))
+        })
 }
 
 /// Static fallback metadata; callers decide whether an approved declaration takes over.

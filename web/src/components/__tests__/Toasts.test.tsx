@@ -42,15 +42,27 @@ afterEach(() => {
 });
 
 describe("ToastProvider", () => {
+  it("keeps an info toast past its usual time only when asked to", () => {
+    renderProvider();
+    act(() => {
+      toastBus.handler?.info("Saved");
+      toastBus.handler?.info("Add the app again", true);
+    });
+    act(() => void vi.advanceTimersByTime(60_000));
+    expect(screen.getAllByRole("status").map((toast) => toast.textContent)).toEqual([
+      expect.stringContaining("Add the app again"),
+    ]);
+  });
+
   it("keeps an action toast usable when its action returns false", () => {
     renderProvider();
-    const reopen = vi.fn().mockReturnValueOnce(false).mockReturnValueOnce(true);
-    act(() => toastBus.handler?.action("Session was not created", "Reopen", reopen));
-    fireEvent.click(screen.getByRole("button", { name: "Reopen" }));
-    expect(screen.getByRole("alert").textContent).toContain("Session was not created");
-    fireEvent.click(screen.getByRole("button", { name: "Reopen" }));
-    expect(reopen).toHaveBeenCalledTimes(2);
-    expect(screen.queryByRole("alert")).toBeNull();
+    const undo = vi.fn().mockReturnValueOnce(false).mockReturnValueOnce(true);
+    act(() => void toastBus.handler?.infoAction("Session hidden", "Undo", undo));
+    fireEvent.click(screen.getByRole("button", { name: "Undo" }));
+    expect(screen.getByRole("status").textContent).toContain("Session hidden");
+    fireEvent.click(screen.getByRole("button", { name: "Undo" }));
+    expect(undo).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole("status")).toBeNull();
   });
 });
 

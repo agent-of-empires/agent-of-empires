@@ -352,10 +352,28 @@ fn plugin_agents<'a>(
 /// The plugin tool `command` names: a tool's own name wins over another tool's command or alias.
 /// `Err` carries the reason when that tool is held by remote exposure, and only when `command`
 /// would mean it with the hold lifted, so following the reason always selects it.
-pub(crate) fn resolve_declared_tool<'a>(
+pub fn resolve_declared_tool<'a>(
     registry: &super::PluginRegistry,
     command: &str,
     custom_names: impl IntoIterator<Item = &'a str> + Clone,
+) -> Result<String, Option<String>> {
+    resolve_declared(registry, command, custom_names, false)
+}
+
+/// As [`resolve_declared_tool`], but `name` must be a tool name or launch alias, not a command.
+pub fn resolve_declared_name<'a>(
+    registry: &super::PluginRegistry,
+    name: &str,
+    custom_names: impl IntoIterator<Item = &'a str> + Clone,
+) -> Result<String, Option<String>> {
+    resolve_declared(registry, name.trim(), custom_names, true)
+}
+
+fn resolve_declared<'a>(
+    registry: &super::PluginRegistry,
+    command: &str,
+    custom_names: impl IntoIterator<Item = &'a str> + Clone,
+    exact: bool,
 ) -> Result<String, Option<String>> {
     let builtins = crate::agents::builtin_tool_names;
     let active = catalog(registry, builtins(), custom_names.clone());
@@ -365,30 +383,47 @@ pub(crate) fn resolve_declared_tool<'a>(
         return Ok(command.to_owned());
     }
     if !named(&lifted) {
-        if let Some(agent) = resolve_among(registry, active, command) {
+        if let Some(agent) = resolve_among(registry, active, command, exact) {
             return Ok(agent.tool.to_owned());
         }
     }
-    Err(resolve_among(registry, lifted, command)
+    Err(resolve_among(registry, lifted, command, exact)
         .filter(|agent| held_by_remote(registry, agent))
         .map(|agent| remote_held_reason(&agent)))
+}
+
+/// The basename of the executable `command` runs, past any `NAME=value` words.
+pub fn command_executable(command: &str) -> Option<String> {
+    let words = shell_words::split(command).ok()?;
+    let executable = words.iter().find(|word| {
+        !word
+            .split_once('=')
+            .is_some_and(|(key, _)| crate::session::environment::is_valid_env_key(key))
+    })?;
+    Some(
+        std::path::Path::new(executable)
+            .file_name()?
+            .to_str()?
+            .to_owned(),
+    )
 }
 
 fn resolve_among<'r>(
     registry: &'r super::PluginRegistry,
     candidates: Vec<PluginAgent<'r>>,
     command: &str,
+    exact: bool,
 ) -> Option<PluginAgent<'r>> {
     if let Some(named) = candidates.iter().find(|agent| agent.tool == command) {
         return Some(*named);
     }
-    let words = shell_words::split(command).ok()?;
-    let prefix = aoe_plugin_api::agent_integration::launch_prefix(command);
-    let executable = prefix
-        .as_ref()
-        .and_then(|(words, _)| words.last().copied())
-        .or_else(|| words.first().map(String::as_str))?;
-    let basename = std::path::Path::new(executable).file_name()?.to_str()?;
+    let executable;
+    let basename = if exact {
+        command
+    } else {
+        executable = command_executable(command)?;
+        executable.as_str()
+    };
     let mut best: Option<(PluginAgent<'r>, usize)> = None;
     let mut ambiguous = false;
     for candidate in candidates {
@@ -408,7 +443,7 @@ fn resolve_among<'r>(
             .iter()
             .flat_map(|launch| launch.aliases.iter().map(String::as_str));
         for token in std::iter::once(candidate.tool)
-            .chain(declared_executable)
+            .chain(declared_executable.filter(|_| !exact))
             .chain(aliases)
         {
             if !basename.eq_ignore_ascii_case(token) {
@@ -439,16 +474,14 @@ fn resolve_among<'r>(
 
 /// An agent identity bound to one immutable registry snapshot.
 #[derive(Clone)]
-pub(crate) struct DeclaredAgent {
+pub struct DeclaredAgent {
     registry: std::sync::Arc<super::PluginRegistry>,
     plugin_index: usize,
     entry_index: usize,
 }
 
 impl DeclaredAgent {
-    pub(crate) fn contribution(
-        &self,
-    ) -> &aoe_plugin_api::agent_integration::AgentIntegrationContribution {
+    pub fn contribution(&self) -> &aoe_plugin_api::agent_integration::AgentIntegrationContribution {
         &self.registry.all()[self.plugin_index]
             .manifest
             .agent_integrations[self.entry_index]
@@ -471,16 +504,8 @@ impl DeclaredAgent {
     /// included, so the sandbox context has to be checked here: a host-only
     /// declaration writes nothing into a container.
     pub(crate) fn publishes_sandbox_sidecar(&self) -> bool {
-        self.with_definition(|definition| {
-            definition
-                .session_support
-                .and_then(|support| support.capture)
-                .is_some_and(|capture| {
-                    capture.backend == crate::agents::SessionCaptureBackend::ExtensionSidecar
-                        && capture.sandbox == crate::agents::SessionCaptureContext::PaneScoped
-                })
-        })
-        .unwrap_or(false)
+        self.with_definition(|definition| definition.publishes_sandbox_sidecar())
+            .unwrap_or(false)
     }
 
     /// Whether this declaration's provider writes into the session's hook
@@ -488,18 +513,17 @@ impl DeclaredAgent {
     /// publishes the conversation id from a sandbox. A launch-only declaration
     /// does none of these.
     pub(crate) fn writes_session_hook_dir(&self) -> bool {
-        self.reports_status()
-            || self.contribution().hooks.is_some()
-            || self.publishes_sandbox_sidecar()
+        self.with_definition(|definition| definition.mounts_hook_dir)
+            .unwrap_or(false)
     }
 
-    pub(crate) fn same_identity(&self, other: &Self) -> bool {
+    pub fn same_identity(&self, other: &Self) -> bool {
         std::sync::Arc::ptr_eq(&self.registry, &other.registry)
             && self.plugin_index == other.plugin_index
             && self.entry_index == other.entry_index
     }
 
-    pub(crate) fn while_current<R>(&self, operation: impl FnOnce() -> R) -> Option<R> {
+    pub fn while_current<R>(&self, operation: impl FnOnce() -> R) -> Option<R> {
         let registry = super::REGISTRY
             .read()
             .unwrap_or_else(|error| error.into_inner());
@@ -512,18 +536,16 @@ impl DeclaredAgent {
         Some(operation())
     }
 
-    pub(crate) fn with_definition<R>(
+    pub fn with_definition<R>(
         &self,
         use_agent: impl FnOnce(&crate::agents::AgentDef) -> R,
     ) -> Option<R> {
         let entry = self.contribution();
         let data = super::agent_definition::DefinitionData::new(entry);
-        let status = self.registry.all()[self.plugin_index]
-            .manifest
-            .capabilities
-            .iter()
-            .any(|capability| capability.as_str() == "session.integration");
+        let status = self.reports_status();
         let mut definition = data.definition(entry, status)?;
+        definition.mounts_hook_dir =
+            status || entry.hooks.is_some() || definition.publishes_sandbox_sidecar();
         // A manifest declares no fork mechanism, so a declaration that takes
         // over a bundled tool keeps that fallback's: without it AoE reads a
         // `--fork` launch as one that honours a reserved child id, and adopts a
@@ -535,7 +557,7 @@ impl DeclaredAgent {
         Some(use_agent(&definition))
     }
 
-    pub(crate) fn plugin_id(&self) -> &str {
+    pub fn plugin_id(&self) -> &str {
         self.registry.all()[self.plugin_index].id()
     }
 
@@ -566,7 +588,7 @@ pub(crate) fn registry_declares(registry: &super::PluginRegistry, tool: &str) ->
 /// A `custom_agents` entry launches another program and owns nothing, while an
 /// `agent_command_override` or a stored command override wraps the plugin's own program,
 /// so it keeps plugin ownership.
-pub(crate) fn transcript_provider(instance: &Instance) -> Option<DeclaredAgent> {
+pub fn transcript_provider(instance: &Instance) -> Option<DeclaredAgent> {
     if instance.is_structured()
         || custom_ownership(instance, &instance.tool) != CustomOwnership::Plugin
     {
@@ -588,7 +610,90 @@ pub(crate) fn owns_capture(instance: &Instance, plugin: &str) -> bool {
         .is_some_and(|agent| agent.contribution().session_id.is_some())
 }
 
-pub(crate) fn declared_agent<'a>(
+/// Whether `tool` can be launched, or only a featured plugin that is not installed provides it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentAvailability {
+    Available,
+    Unavailable { plugin_id: String, source: String },
+}
+
+impl AgentAvailability {
+    /// The command that installs the missing plugin.
+    pub fn install_hint(&self) -> Option<String> {
+        match self {
+            Self::Available => None,
+            Self::Unavailable { source, .. } => Some(format!("aoe plugin install {source}")),
+        }
+    }
+}
+
+/// `Unavailable` only when no native agent or bundled fallback has `tool`, no installed
+/// plugin declares it (a disabled or unapproved one is held, not missing), the featured
+/// index names a provider, and that provider plugin is not installed, loaded or skipped at
+/// load. Callers rule out a configured custom agent first.
+pub fn agent_availability(
+    registry: &super::PluginRegistry,
+    featured: &super::featured::FeaturedIndex,
+    tool: &str,
+) -> AgentAvailability {
+    if crate::agents::native_definition(tool).is_some() {
+        return AgentAvailability::Available;
+    }
+    let declared = registry.all().iter().any(|plugin| {
+        plugin
+            .manifest
+            .agent_integrations
+            .iter()
+            .any(|entry| entry.tool == tool)
+    });
+    match featured.provider_of_agent(tool) {
+        Some((plugin_id, entry))
+            if !declared && registry.get(plugin_id).is_none() && !installed_on_disk(plugin_id) =>
+        {
+            AgentAvailability::Unavailable {
+                plugin_id: plugin_id.to_owned(),
+                source: entry.source.clone(),
+            }
+        }
+        _ => AgentAvailability::Available,
+    }
+}
+
+/// Why an installed plugin that declares `tool` does not offer it: it is
+/// disabled, or awaits approval of its capabilities.
+pub fn inactive_provider_message(registry: &super::PluginRegistry, tool: &str) -> Option<String> {
+    registry.all().iter().find_map(|plugin| {
+        if !plugin
+            .manifest
+            .agent_integrations
+            .iter()
+            .any(|entry| entry.tool == tool)
+        {
+            return None;
+        }
+        let id = plugin.id();
+        if !plugin.enabled {
+            Some(format!(
+                "Agent '{tool}' comes from plugin {id}, which is disabled. \
+                 Enable it with: aoe plugin enable {id}"
+            ))
+        } else if plugin.needs_reapproval() {
+            Some(format!(
+                "Agent '{tool}' comes from plugin {id}, which awaits approval. \
+                 Approve it with: aoe plugin update {id}"
+            ))
+        } else {
+            None
+        }
+    })
+}
+
+/// A plugin directory the loader may have skipped (host_compat, reserved namespace, id collision).
+fn installed_on_disk(plugin_id: &str) -> bool {
+    super::plugins_dir().is_ok_and(|dir| dir.join(plugin_id).join("aoe-plugin.toml").is_file())
+}
+
+pub fn declared_agent<'a>(
     registry: std::sync::Arc<super::PluginRegistry>,
     tool: &str,
     custom_names: impl IntoIterator<Item = &'a str>,
@@ -637,7 +742,7 @@ pub(crate) fn declared_agent<'a>(
 /// or `None` when no active plugin declares the name or a configured custom
 /// agent claims it. Empty markers mean the input box cannot be told from a
 /// dialog.
-pub(crate) fn declared_launch<'a>(
+pub fn declared_launch<'a>(
     tool: &str,
     custom_names: impl IntoIterator<Item = &'a str>,
 ) -> Option<(String, Vec<String>)> {
@@ -684,7 +789,7 @@ pub fn display_command(command: &str) -> String {
 
 /// [`display_command`] of one argv element, single-quoted unless it is plain ASCII, so
 /// `["a b"]` and `["a", "b"]` disclose differently.
-fn display_arg(arg: &str) -> String {
+pub(super) fn display_arg(arg: &str) -> String {
     let shown = display_command(arg);
     if !shown.is_empty()
         && shown
@@ -703,6 +808,19 @@ pub(crate) fn takes_over(plugin_id: &str, integration: &AgentIntegrationContribu
     });
     (claims_bundled(integration) || acp_takeover)
         && aoe_plugin_api::PluginId::new(plugin_id).is_ok_and(|id| id.is_reserved_namespace())
+}
+
+/// Whether a launch applies `integration`'s `sandbox_mounts`, which is what
+/// consent may list as copied. Mirrors `launch_declaration_applies`: a
+/// reserved-namespace launch declaration (manifest validation gives it API 21),
+/// not an ACP-only takeover.
+pub(crate) fn applies_sandbox_mounts(
+    plugin_id: &str,
+    integration: &AgentIntegrationContribution,
+) -> bool {
+    claims_bundled(integration)
+        && takes_over(plugin_id, integration)
+        && crate::session::config::container_config::sandbox_mounts_apply(integration)
 }
 
 /// Digest of the bundled env every inheriting takeover in `integrations` keeps,
@@ -748,6 +866,41 @@ fn quoted(value: &str) -> String {
         "\"{}\"",
         display_command(&value.replace('\\', "\\\\").replace('"', "\\\""))
     )
+}
+
+/// Whether `tool` always runs in Yolo mode in `view`. A plugin agent's `launch`
+/// declaration decides a terminal launch itself; anything else follows
+/// [`crate::acp::runs_always_yolo`].
+pub fn runs_always_yolo(
+    launch: Option<&aoe_plugin_api::agent_integration::AgentLaunchDeclaration>,
+    tool: &str,
+    view: crate::session::View,
+    agent_acp_cmd: &std::collections::HashMap<String, String>,
+    agent_detect_as: &std::collections::HashMap<String, String>,
+) -> bool {
+    match launch.filter(|_| view == crate::session::View::Terminal) {
+        Some(launch) => matches!(launch.yolo, Some(AgentYoloDeclaration::Always)),
+        None => crate::acp::runs_always_yolo(tool, view, agent_acp_cmd, agent_detect_as),
+    }
+}
+
+/// The quoted `launch.env` map, or `None` when it is empty. The value is quoted
+/// as well as escaped: unquoted, one entry whose value holds `, KEY=` reads as
+/// two, and the approval prompt is the only place the user sees what they approve.
+pub fn launch_env_line(
+    launch: &aoe_plugin_api::agent_integration::AgentLaunchDeclaration,
+) -> Option<String> {
+    (!launch.env.is_empty()).then(|| {
+        format!(
+            "  launch environment: {}",
+            launch
+                .env
+                .iter()
+                .map(|(key, value)| format!("{}={value:?}", display_command(key)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    })
 }
 
 /// Display every declaration without interpreting its contents as terminal control sequences.
@@ -852,20 +1005,7 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
                     .join(", ")
             ));
         }
-        if !launch.env.is_empty() {
-            // The value is quoted as well as escaped: unquoted, one entry whose
-            // value holds `, KEY=` reads as two, and this prompt is the only
-            // place the user sees what they are approving.
-            lines.push(format!(
-                "  launch environment: {}",
-                launch
-                    .env
-                    .iter()
-                    .map(|(key, value)| format!("{}={value:?}", display_command(key)))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ));
-        }
+        lines.extend(launch_env_line(launch));
         if let Some(resume) = &launch.resume {
             let resume = match resume {
                 AgentResumeDeclaration::Flag { flag } => format!("flag {}", display_command(flag)),
@@ -1024,16 +1164,76 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
                 )
             })
             .unwrap_or_default();
+        let write = match aoe_plugin_api::agent_integration::parse_trust_pointer(&trust.pointer) {
+            Some(aoe_plugin_api::agent_integration::TrustPointer::Append(list)) => format!(
+                "appends the project path to /{} in",
+                display_command(&list.join("/"))
+            ),
+            _ => format!(
+                "writes {} = {} into",
+                display_command(&trust.pointer),
+                match &trust.value {
+                    AgentTrustValue::Bool(value) => value.to_string(),
+                    AgentTrustValue::String(value) => format!("{:?}", display_command(value)),
+                }
+            ),
+        };
         lines.push(format!(
-            "  trust: writes {} = {} into ~/{}{} (sandbox: {:?}); kept on uninstall",
-            display_command(&trust.pointer),
-            match &trust.value {
-                AgentTrustValue::Bool(value) => value.to_string(),
-                AgentTrustValue::String(value) => format!("{:?}", display_command(value)),
-            },
+            "  trust: {write} ~/{}{} (sandbox: {:?}); kept on uninstall",
             display_command(&trust.file),
             relocated,
             trust.sandbox
+        ));
+    }
+    let applied_mounts = if applies_sandbox_mounts(plugin_id, integration) {
+        &integration.sandbox_mounts[..]
+    } else {
+        &[]
+    };
+    for mount in applied_mounts {
+        let list = |label: &str, names: &[String]| {
+            (!names.is_empty()).then(|| {
+                format!(
+                    "{label}: {}",
+                    names
+                        .iter()
+                        .map(|name| display_command(name))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            })
+        };
+        let home: Vec<String> = mount
+            .home_seed_files
+            .iter()
+            .map(|file| file.name.clone())
+            .collect();
+        let refreshed: Vec<String> = mount
+            .copy_files
+            .iter()
+            .filter(|name| !mount.preserve_files.contains(name))
+            .cloned()
+            .collect();
+        let parts: Vec<String> = [
+            list("refreshed each launch", &refreshed),
+            list("seeded when absent", &mount.copy_dirs),
+            list("kept once present", &mount.preserve_files),
+            list("imports followed in", &mount.follow_imports_in),
+            list("home files", &home),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let detail = if parts.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", parts.join("; "))
+        };
+        lines.push(format!(
+            "  sandbox mount: copies ~/{} into the sandbox at /root/{}{detail}; new stores are also seeded from the bundled {} defaults",
+            display_command(&mount.host_dir),
+            display_command(&mount.container_dir),
+            display_command(&integration.tool)
         ));
     }
     if let Some(acp) = &integration.acp {
@@ -1162,6 +1362,12 @@ fn acp_consent_lines(acp: &AcpDeclaration, inherited: Option<AcpEnv>) -> Vec<Str
                 .join(", ")
         ));
     }
+    if let Some(initial) = &acp.profile.initial_mode {
+        lines.push(format!(
+            "    ACP initial mode: {}",
+            display_command(initial)
+        ));
+    }
     lines.push(format!(
         "    ACP failure policy: {}",
         match acp.failure_policy {
@@ -1245,11 +1451,38 @@ fn profile_consent_lines(profile: &AgentProfileDeclaration) -> Vec<String> {
                 .join(", ")
         ));
     }
+    if profile.declares_execution() {
+        lines.extend(execution_consent_lines(profile));
+    }
+    lines
+}
+
+/// The declared execution fields, which the host honors only for a featured or core plugin.
+fn execution_consent_lines(profile: &AgentProfileDeclaration) -> Vec<String> {
+    let on_off = |on: bool| if on { "on" } else { "off" };
+    let mut lines = vec!["    execution (applies only to a featured or core plugin):".to_string()];
+    for (label, aliases) in [
+        ("clear aliases", &profile.clear_aliases),
+        ("compact aliases", &profile.compact_aliases),
+    ] {
+        if !aliases.is_empty() {
+            lines.push(format!("      {label}: {}", aliases.join(", ")));
+        }
+    }
+    if let Some(driven) = profile.clear_requires_driven_reset {
+        lines.push(format!("      driven reset: {}", on_off(driven)));
+    }
+    if let Some(mode) = &profile.yolo_mode_id {
+        lines.push(format!("      YOLO mode id: {}", display_command(mode)));
+    }
+    if let Some(fallback) = profile.legacy_mode_fallback {
+        lines.push(format!("      legacy mode fallback: {}", on_off(fallback)));
+    }
     lines
 }
 
 /// Tools of active declarations that carry hooks or trust, in plugin order.
-pub(crate) fn hook_declaring_tools(registry: &super::PluginRegistry) -> Vec<String> {
+pub fn hook_declaring_tools(registry: &super::PluginRegistry) -> Vec<String> {
     registry
         .active()
         .flat_map(|plugin| &plugin.manifest.agent_integrations)
@@ -1463,62 +1696,6 @@ fn custom_ownership(instance: &Instance, tool: &str) -> CustomOwnership {
     }
 }
 
-/// Changes to these files invalidate the cached effective configuration.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum ConfigStamp {
-    /// No directory entry, which a reader resolves as no file at all.
-    Absent,
-    /// An entry whose target cannot be read: a dangling symlink or an
-    /// unreadable path. The reader attempts it and fails, so it must not share
-    /// `Absent`'s key with a deleted file.
-    Unreadable,
-    /// Target metadata of the file the reader opens.
-    Readable {
-        dev: u64,
-        ino: u64,
-        mtime: i64,
-        mtime_nsec: i64,
-        ctime: i64,
-        ctime_nsec: i64,
-        mode: u32,
-    },
-}
-
-fn stamp(path: &std::path::Path) -> ConfigStamp {
-    use std::os::unix::fs::MetadataExt;
-    // Entry presence is stamped separately from target metadata: `chmod 000`
-    // makes a fresh read fail while mtime can stay untouched, so mode and ctime
-    // are part of it, and a dangling symlink has no target metadata to stamp.
-    match std::fs::symlink_metadata(path) {
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return ConfigStamp::Absent;
-        }
-        // A denied directory hides whether the reader's file exists at all, so
-        // it must not share `Absent`'s key with a deleted file.
-        Err(_) => return ConfigStamp::Unreadable,
-    }
-    match std::fs::metadata(path) {
-        Ok(meta) => ConfigStamp::Readable {
-            dev: meta.dev(),
-            ino: meta.ino(),
-            mtime: meta.mtime(),
-            mtime_nsec: meta.mtime_nsec(),
-            ctime: meta.ctime(),
-            ctime_nsec: meta.ctime_nsec(),
-            mode: meta.mode(),
-        },
-        Err(_) => ConfigStamp::Unreadable,
-    }
-}
-
-/// Global, state and profile config, resolved once per file-state change.
-/// The status poll runs this per session per tick, so an uncached read would
-/// reparse every TOML file each time.
-///
-/// One entry per configuration identity: a stamp change replaces the previous
-/// snapshot rather than accumulating one full `Config` per historical edit.
-///
 /// The repo layer is deliberately absent. Repo `custom_agents` merges to empty,
 /// so it cannot change ownership, while reading it opens a git repository per
 /// call and would let a malformed repo file fail a proven decision closed.
@@ -1527,63 +1704,7 @@ fn effective_config(instance: &Instance) -> Result<std::sync::Arc<crate::session
 }
 
 fn config_for_profile(profile: &str) -> Result<std::sync::Arc<crate::session::Config>, ()> {
-    type Identity = (std::path::PathBuf, String);
-    type CacheKey = (Identity, Vec<ConfigStamp>);
-    static CACHE: std::sync::LazyLock<
-        std::sync::Mutex<
-            std::collections::HashMap<CacheKey, std::sync::Arc<crate::session::Config>>,
-        >,
-    > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-
-    let profile = profile.to_string();
-    let global_path = crate::session::config::config_path().map_err(|_| ())?;
-    let profile_dir = crate::session::get_profile_dir_path(&profile).map_err(|_| ())?;
-    let identity = (global_path.clone(), profile.clone());
-    let stamps = config_stamps(&global_path, &profile_dir);
-    let key = (identity.clone(), stamps.clone());
-
-    {
-        let cache = CACHE.lock().unwrap_or_else(|error| error.into_inner());
-        if let Some(config) = cache.get(&key) {
-            return Ok(config.clone());
-        }
-    }
-
-    let resolved = (|| {
-        let global = crate::session::Config::load().ok()?;
-        let overrides =
-            crate::session::config::profile_config::load_profile_config(&profile).ok()?;
-        Some(crate::session::config::profile_config::merge_configs(
-            global, &overrides,
-        ))
-    })()
-    .ok_or(())?;
-
-    let resolved = std::sync::Arc::new(resolved);
-    let mut cache = CACHE.lock().unwrap_or_else(|error| error.into_inner());
-    // A concurrent resolver may have cached this identity against different file
-    // stamps while this call was loading. Compare the stamps again now that the
-    // lock is held: if the files moved, this snapshot is stale, so serve it to
-    // this caller without displacing the newer entry.
-    if config_stamps(&global_path, &profile_dir) != stamps {
-        return Ok(resolved);
-    }
-    if let Some(existing) = cache.get(&key) {
-        return Ok(existing.clone());
-    }
-    cache.retain(|(cached, _), _| cached != &identity);
-    cache.insert(key, resolved.clone());
-    Ok(resolved)
-}
-
-/// The config files ownership actually reads: the global config, the state file
-/// and the profile override.
-fn config_stamps(global_path: &std::path::Path, profile_dir: &std::path::Path) -> Vec<ConfigStamp> {
-    vec![
-        stamp(global_path),
-        stamp(&crate::session::config::state_path().unwrap_or_default()),
-        stamp(&profile_dir.join("config.toml")),
-    ]
+    crate::session::config::profile_config::resolved_config(profile).map_err(|_| ())
 }
 
 /// Whether an approved integration owns replies. Only a readable configuration
@@ -2476,6 +2597,16 @@ deny = [{ kind = "literal", value = "n" }]
             resolve_declared_tool(&registry, "unrelated other-helper", std::iter::empty()),
             Err(None)
         );
+        for (name, by_command, by_name) in [
+            ("other-helper", true, true),
+            ("/tmp/example-helper --arg", true, false),
+        ] {
+            let resolved = |found: Result<String, _>| found == Ok("example-helper".to_string());
+            let tool = resolve_declared_tool(&registry, name, std::iter::empty());
+            let named = resolve_declared_name(&registry, name, std::iter::empty());
+            assert_eq!(resolved(tool), by_command, "{name}");
+            assert_eq!(resolved(named), by_name, "{name}");
+        }
         let models = [("example-helper".to_string(), "model x".to_string())]
             .into_iter()
             .collect();
@@ -3733,7 +3864,6 @@ oneshot_flag = "-p"
     #[test]
     #[serial_test::serial(hook_base)]
     fn a_plugin_whose_hooks_set_status_shows_its_own_idle_and_unknown() {
-        use crate::cli::runtime_read::dto::{SessionRead, WireStatus};
         use crate::session::Status;
 
         let temp = tempfile::tempdir().unwrap();
@@ -3793,10 +3923,7 @@ api_version = 36
             inst.command = tool.into();
             inst.view = view;
             inst.status = status;
-            (
-                inst.shown_status(),
-                SessionRead::from_instance(&inst).status,
-            )
+            inst.shown_status()
         };
         use crate::session::View::{Structured, Terminal};
         let cases = [
@@ -3809,24 +3936,26 @@ api_version = 36
             ("hook-override", Terminal, Status::Idle, Status::Running),
         ];
         for (tool, view, status, want) in cases {
-            let (shown_status, wire) = shown(tool, view, status);
-            assert_eq!(shown_status, want, "{tool} {view:?} {status:?}");
             assert_eq!(
-                wire,
-                WireStatus::from(want),
-                "{tool} {view:?} {status:?} wire"
+                shown(tool, view, status),
+                want,
+                "{tool} {view:?} {status:?}"
             );
         }
 
         crate::session::update_config(|config| config.session.agent_hooks = false).unwrap();
-        let (shown_status, wire) = shown("hook-status", Terminal, Status::Idle);
-        assert_eq!(shown_status, Status::Running, "agent hooks off");
-        assert_eq!(wire, WireStatus::Running, "agent hooks off wire");
+        assert_eq!(
+            shown("hook-status", Terminal, Status::Idle),
+            Status::Running,
+            "agent hooks off"
+        );
 
         std::fs::write(crate::session::config::config_path().unwrap(), "[session\n").unwrap();
-        let (shown_status, wire) = shown("hook-status", Terminal, Status::Idle);
-        assert_eq!(shown_status, Status::Running, "unreadable config");
-        assert_eq!(wire, WireStatus::Running, "unreadable config wire");
+        assert_eq!(
+            shown("hook-status", Terminal, Status::Idle),
+            Status::Running,
+            "unreadable config"
+        );
     }
 
     #[test]
@@ -4095,7 +4224,85 @@ api_version = 36
         assert!(lines.contains("\\u{202e}") && lines.contains("\\u{1b}"));
     }
 
-    /// #6062 applies `launch.env` at launch, so the prompt has to show that map.
+    /// The prompt lists only mounts a launch would apply: a takeover's rows
+    /// that pin to the bundled fallback's.
+    #[test]
+    fn consent_lines_disclose_the_sandbox_mounts_a_launch_applies() {
+        use aoe_plugin_api::agent_integration::{
+            AcpProxy, AgentHomeSeedFile, AgentLaunchDeclaration, AgentSandboxMount, HomeSeed,
+        };
+        let mount = |dir: &str| AgentSandboxMount {
+            host_dir: dir.into(),
+            container_dir: dir.into(),
+            config_dir_env_var: None,
+            copy_files: vec![
+                "settings.json".into(),
+                "a\u{1b}b".into(),
+                "CLAUDE.md".into(),
+            ],
+            copy_dirs: vec!["skills".into()],
+            preserve_files: vec!["settings.json".into()],
+            native_state: vec![],
+            host_process_markers: vec![],
+            follow_imports_in: vec!["CLAUDE.md".into()],
+            retains_native_resume: false,
+            home_seed_files: vec![AgentHomeSeedFile {
+                name: ".claude.json".into(),
+                seed: HomeSeed::ClaudeOnboarding,
+            }],
+        };
+        let integration = |tool: &str, dir: &str| AgentIntegrationContribution {
+            tool: tool.into(),
+            command: Some(format!("{tool}-next")),
+            launch: Some(AgentLaunchDeclaration::default()),
+            sandbox_mounts: vec![mount(dir)],
+            ..Default::default()
+        };
+        let shown = |id: &str, integration: &AgentIntegrationContribution| {
+            consent_lines(id, integration).join("\n")
+        };
+
+        let applied = shown("aoe.claude", &integration("claude", ".claude"));
+        assert!(
+            applied.contains(
+                "  sandbox mount: copies ~/.claude into the sandbox at /root/.claude (refreshed each launch: a\\u{1b}b, CLAUDE.md; seeded when absent: skills; kept once present: settings.json; imports followed in: CLAUDE.md; home files: .claude.json); new stores are also seeded from the bundled claude defaults"
+            ),
+            "{applied}"
+        );
+        let acp_only = AgentIntegrationContribution {
+            launch: None,
+            command: None,
+            acp: Some(AcpDeclaration {
+                id: "claude".into(),
+                aliases: Vec::new(),
+                display_name: "claude".into(),
+                proxy: AcpProxy {
+                    command: "bin/proxy".into(),
+                    protocol_version: 1,
+                    primitive_schema_version: 3,
+                },
+                adapter: None,
+                adapter_args: Vec::new(),
+                env: Default::default(),
+                compat: None,
+                profile: Default::default(),
+                failure_policy: AcpFailurePolicy::Refuse,
+            }),
+            ..integration("claude", ".claude")
+        };
+        for (id, integration) in [
+            ("acme.claude", integration("claude", ".claude")),
+            ("acme.helper", integration("helper", ".helper")),
+            ("aoe.claude", integration("claude", ".elsewhere")),
+            ("aoe.omp", integration("omp", ".omp")),
+            ("aoe.claude", acp_only),
+        ] {
+            let lines = shown(id, &integration);
+            assert!(!lines.contains("sandbox mount"), "{id}: {lines}");
+        }
+    }
+
+    /// A launch applies `launch.env`, so the prompt has to show that map.
     #[test]
     fn consent_lines_disclose_the_launch_environment() {
         use aoe_plugin_api::agent_integration::AgentLaunchDeclaration;
@@ -4185,6 +4392,7 @@ api_version = 36
                         id: "auto".into(),
                         approval_class: aoe_plugin_api::acp::ApprovalClass::Unattended,
                     }],
+                    initial_mode: None,
                 },
                 failure_policy: AcpFailurePolicy::Refuse,
             }),
@@ -4239,6 +4447,8 @@ api_version = 36
                     labels: vec!["No, and tell me".into(), r#"Say "stop""#.into()],
                 },
             ),
+            clear_aliases: vec!["/reset".into()],
+            yolo_mode_id: Some("bypass".into()),
             ..Default::default()
         });
         let lines = consent_lines("acme.helper", &integration);
@@ -4248,6 +4458,9 @@ api_version = 36
             "    memory path regex (runs in the browser):",
             r#"    mcp title separator: ": ""#,
             r#"    free-text options (highlighted by ">"): "No, and tell me", "Say \"stop\"""#,
+            "    execution (applies only to a featured or core plugin):",
+            "      clear aliases: /reset",
+            "      YOLO mode id: bypass",
         ] {
             assert!(
                 lines.iter().any(|line| line.contains(expected)),
@@ -4697,6 +4910,55 @@ api_version = 36
         std::sync::Arc::new(super::super::PluginRegistry::from_test_plugins(loaded))
     }
 
+    #[test]
+    #[serial_test::serial]
+    fn only_a_missing_featured_provider_makes_an_agent_unavailable() {
+        let temp = tempfile::tempdir().unwrap();
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            ("HOME", temp.path()),
+            ("XDG_CONFIG_HOME", temp.path()),
+            ("USERPROFILE", temp.path()),
+        ]);
+        let featured = super::super::featured::FeaturedIndex::from_toml_str(
+            "[plugins.\"acme.x\"]\nsource = \"gh:acme/x\"\nversions = {}\nprovides_agents = [\"xagent\", \"claude\"]\n",
+        )
+        .unwrap();
+        let declaration = bundled_manifest("acme.x", 28, "xagent", "launch command");
+        let cases = [
+            ("xagent", vec![], true),
+            // A bundled fallback keeps the agent launchable.
+            ("claude", vec![], false),
+            ("xagent", vec![(declaration.clone(), true)], false),
+            // Installed but disabled: held, not missing.
+            ("xagent", vec![(declaration, false)], false),
+            ("unlisted", vec![], false),
+            // The provider is installed but does not declare the agent: not missing.
+            (
+                "xagent",
+                vec![(
+                    bundled_manifest("acme.x", 28, "other", "launch command"),
+                    false,
+                )],
+                false,
+            ),
+        ];
+        for (tool, plugins, unavailable) in cases {
+            let got = agent_availability(&test_registry(&plugins), &featured, tool);
+            assert_eq!(got != AgentAvailability::Available, unavailable, "{tool}");
+        }
+        let missing = agent_availability(&test_registry(&[]), &featured, "xagent");
+        assert_eq!(
+            missing.install_hint().as_deref(),
+            Some("aoe plugin install gh:acme/x")
+        );
+        // Installed on disk but skipped at load: not missing.
+        let dir = crate::plugin::plugins_dir().unwrap().join("acme.x");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("aoe-plugin.toml"), "").unwrap();
+        let skipped = agent_availability(&test_registry(&[]), &featured, "xagent");
+        assert_eq!(skipped, AgentAvailability::Available);
+    }
+
     /// One predicate gates takeover for the catalog, declaration lookup, the
     /// declaration probe and the fallback listing, for both bundled tools.
     #[test]
@@ -4911,15 +5173,16 @@ api_version = 36
         assert_eq!(custom.source, ProfileSource::Default);
         assert!(custom.profile.subagent_tool_names.is_empty());
 
+        let agents = crate::acp::AgentRegistry::with_snapshot(&registry);
         let mut session = crate::session::config::SessionConfig::default();
         assert_eq!(
-            client_profile(registry.clone(), "fresh", &session).subagent_tool_names,
+            client_profile(registry.clone(), &agents, "fresh", &session).subagent_tool_names,
             ["Reset"]
         );
         session
             .custom_agents
             .insert("fresh".into(), "my-fresh".into());
-        assert!(client_profile(registry.clone(), "fresh", &session)
+        assert!(client_profile(registry.clone(), &agents, "fresh", &session)
             .subagent_tool_names
             .is_empty());
 
@@ -4928,8 +5191,9 @@ api_version = 36
         let wire = |session: &crate::session::config::SessionConfig| {
             crate::acp::agent_profiles::wire_for(
                 registry.clone(),
+                &agents,
                 "fresh",
-                crate::acp::agent_profiles::custom_agent_names(session),
+                session,
                 &probes,
             )
         };

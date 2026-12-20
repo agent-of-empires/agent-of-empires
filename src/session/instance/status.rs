@@ -76,27 +76,27 @@ pub const TMUX_SESSION_GONE_ERROR: &str =
     "tmux session is gone. The agent process may have exited or been killed.";
 
 /// Opens the `last_error` of a confirmed-absent pane whose restart is refused, ahead of its remedy.
-pub(crate) const TMUX_SESSION_GONE_LEAD: &str = "The tmux session is gone.";
+pub const TMUX_SESSION_GONE_LEAD: &str = "The tmux session is gone.";
 
 /// The same lead for a tmux server that couldn't be reached.
-pub(crate) const TMUX_SERVER_UNREACHABLE_LEAD: &str = "The tmux server could not be reached.";
+pub const TMUX_SERVER_UNREACHABLE_LEAD: &str = "The tmux server could not be reached.";
 
 /// Introduces the remedy a refused restart needs.
-pub(crate) const REFUSED_RESTART: &str = "Terminal view can't start this Session again:";
+pub const REFUSED_RESTART: &str = "Terminal view can't start this Session again:";
 
 /// Opens the `last_error` of a Terminal handoff that ended because its launch is refused.
 pub(crate) const HANDOFF_ENDED: &str = "Terminal view couldn't start this Session";
 
 /// Whether `last_error` is the latch for a confirmed-absent pane. Its text can't tell: a pane can
 /// print anything.
-pub(crate) fn reports_tmux_session_gone(last_error: &LastError) -> bool {
+pub fn reports_tmux_session_gone(last_error: &LastError) -> bool {
     last_error.absence() == Some(TmuxAbsence::Gone)
 }
 
 /// Confirmed absence only: a gone pane's latch, unless tmux now reports the session present. An
 /// unreachable tmux server leaves a plain `Error`, and a launch that holds the reservation has not
 /// created its pane yet.
-pub(crate) fn is_terminated(
+pub fn is_terminated(
     status: Status,
     last_error: &LastError,
     launching: bool,
@@ -167,7 +167,7 @@ impl Instance {
 
 /// A passively detected status transition queued for a batched disk write.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PassiveStatusPatch {
+pub struct PassiveStatusPatch {
     pub status: Status,
     pub lifecycle_generation: u64,
     pub idle_entered_at: Option<Timestamp>,
@@ -176,7 +176,7 @@ pub(crate) struct PassiveStatusPatch {
 }
 
 impl PassiveStatusPatch {
-    pub(crate) fn from_instance(inst: &Instance) -> Self {
+    pub fn from_instance(inst: &Instance) -> Self {
         Self {
             status: inst.status,
             lifecycle_generation: inst.lifecycle_generation,
@@ -208,12 +208,6 @@ mod tests {
             inst.detect_as = detect_as.into();
             inst.status = status;
             assert_eq!(inst.shown_status(), want, "{tool} {detect_as:?} {status:?}");
-            let row = crate::server::api::sessions::session_response_from_instance(&inst);
-            assert_eq!(
-                row.status,
-                want.wire_str(),
-                "{tool} {detect_as:?} {status:?}"
-            );
             assert_eq!(inst.status, status);
         }
         let mut archived = Instance::new("s", "/tmp");

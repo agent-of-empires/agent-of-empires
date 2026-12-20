@@ -435,6 +435,15 @@ Native clients classify errors from the status and one `AoE-Error-Code` response
 
 Opening `/sessions/{id}/acp/ws` requires `protocol=<runtime protocol version>`; a missing or different value gets `426 protocol_mismatch` before the upgrade, including from the web dashboard. The daemon opens every socket with a `{"kind":"protocol","version":N}` frame. The first data frame must be a valid hello with the matching version, otherwise the client closes. Each `transcript_snapshot` carries `base_seq`, the seq its rows start after, and `has_more_history`, true when that is not the requested `since` and older rows exist to page over `GET /api/sessions/{id}/acp/replay?view=rows&before=base_seq+1`. While `acp.replay_events` is 0, a `since` of 0 or one far behind the head starts at a recent `base_seq`, raw frames included; with a retention cap there are no rungs and the cursor is kept; `bounded=0` replays and forwards everything after `since` instead. A mismatched dashboard stays connecting until the update banner offers a reload.
 
+## Plugin terminal views
+
+`POST /api/plugins/{id}/pages/{page_id}/terminal` opens the [terminal view](plugin-api.md#terminal-view)
+of a plugin's page. The body is `{}` or `{"size": {"cols": 120, "rows": 40}}`; the answer is
+`{"tmux_session": "…", "status": "created"}`, or `"exists"` when it still runs. Errors, as
+`AoE-Error-Code` too: 403 `local_owner_required` for any caller but the Daemon's owner on its Unix
+socket, 403 `read_only` and `cityhall_mode`, 404 `plugin_terminal_not_found`, 409 `plugin_inactive` when the
+plugin is off or not approved, and 500 `terminal_failed`.
+
 ## Plugin lifecycle
 
 Install uses `POST /api/plugins/install/preview` with `source` and optional
@@ -532,9 +541,9 @@ After upgrading the CLI, a `protocol_mismatch` means the target daemon uses a di
 
 Without an HTTP endpoint, the CLI acquires the local Daemon through the [shared local auto-start policy](adr/0004-cli-writes-through-the-daemon.md), which starts one only when the API Unix socket is proven absent, then reads through that socket with peer-UID verification on Linux and macOS. A Client without a local backend requires a remote URL.
 
-An implicit local read can still refuse after acquisition if the Daemon does not serve runtime reads. Check its mode and version compatibility; CityHall intentionally disables these reads on both transports.
+An implicit local read can still refuse after acquisition if the Daemon does not serve runtime reads. Check its mode and version compatibility.
 
-A `403` carrying a valid `AoE-Error-Code: cityhall_mode` produces the CLI refusal code `cityhall_mode`, not `unauthorized`. This is a deployment-mode restriction; retrying authentication does not enable runtime reads. The refusal does not trigger login retries, a different target or local startup.
+A `403` carrying a valid `AoE-Error-Code: cityhall_mode` produces the CLI refusal code `cityhall_mode`, not `unauthorized`. CityHall refuses these reads over HTTP and answers them only from its own OS user on the Unix socket. This is a deployment-mode restriction; retrying authentication does not enable runtime reads. The refusal does not trigger login retries, a different target or local startup.
 
 Identity refusals such as `peer_identity` require checking the expected Daemon, app/build namespace, versions and socket ownership through its manager. Do not start another Daemon while ownership is uncertain.
 
@@ -696,7 +705,9 @@ The response is an object, not a bare array:
   "repository_order": ["/path/to/repo"],
   "sidebar_view": { "group_by": "project", "sort": "custom" },
   "group_order": { "default": ["work", "work/api"] },
-  "trashed_count": 0
+  "hidden_groups": { "default": ["old"] },
+  "trashed_count": 0,
+  "incomplete": false
 }
 ```
 
@@ -704,6 +715,9 @@ The response is an object, not a bare array:
 - `trashed_count`: the trashed rows in the whole snapshot, whatever `state`
   filtered out, so a client that lists without the trash can still show its
   size.
+- `incomplete`: `true` while the Daemon's last read of the stored Sessions
+  failed in part, so rows may be missing. Do not treat a missing Session as
+  deleted then.
 - `workspace_ordering`: the shared Custom order of workspaces, so a client can
   render them in place without a second request. Workspaces never moved come
   first, newest first, then the persisted order. Each row's `sort_index` is its
@@ -716,6 +730,9 @@ The response is an object, not a bare array:
   Custom order of its Group headers (its `groups.json` order). Siblings keep
   their relative order in the list; `POST /api/reorder` moves one a slot, after
   arranging its siblings as an optional `siblings` list gives them.
+- `hidden_groups`: each profile's hidden Groups with no hidden Group above them,
+  those without sessions included; a profile with none is absent. A row's
+  `hidden_group` names one of them.
 
 `PUT /api/workspace-ordering` takes `{"order": [...], "repositories": [...]}`;
 an omitted list keeps its value and an empty one clears it. An optional
@@ -773,8 +790,6 @@ capability gates, card aliases, the daemon-evaluated `fullscreen` setting).
 `agent_profile.v` is its shape version; a client must ignore a profile with a
 `v` it does not know. The top-level `clear_aliases` and `compact_aliases` are
 removed (read `agent_profile.clear_aliases` and `agent_profile.compact_aliases`).
-`claude_fullscreen` is deprecated in favor of `agent_profile.fullscreen` and is
-removed in the next minor release.
 
 Each row also carries `detect_as`, the session's persisted `detect_as` alias (empty
 when unset). A client that reads the session's prompt footer resolves the tool's
@@ -816,6 +831,18 @@ consuming both surfaces must not compare the two directly.
 | `Unknown` | Status could not be determined. |
 | `Deleting` | Session delete is in progress. |
 | `Creating` | Session create is in progress, before `Starting`. |
+
+## GET /api/agents
+
+Lists the agents a new session can use. At most one row carries
+`default: true`: the agent a create with no tool launches for the served
+profile and no project, and none when that agent is not installed or its plugin
+is missing. It is a picker hint. A client preselects that row and sends its
+`name` back as `tool`; `POST /api/sessions` without `cli` does not apply it.
+A featured agent declared in `provides_agents` whose plugin is not installed
+gets a row with an `unavailable` field (`plugin_id`, `install_hint`); clients
+must not select it. A create naming such an agent returns `400` with
+`aoe-error-code: agent_unavailable` and the install hint in its message.
 
 ## POST /api/sessions
 
@@ -878,6 +905,10 @@ CLI agent selection also resolves approved plugin agents on the Daemon host.
 Nonblank configured custom commands take precedence over plugin commands; blank
 custom commands allow built-in or plugin fallback. Plugin `--tool` selections
 reject command overrides, matching configured custom-agent selections.
+A configured default that names no agent this Daemon can launch is refused
+with `400 default_agent_unresolved`; its message names the setting and the fix.
+A `--tool` or `--cmd` naming an agent whose dev plugin `--remote` holds is
+refused with `400 agent_unavailable` and that cause.
 A terminal creation with `cli` runs creation hooks and finishes **Stopped**, without
 launching the agent. Launch is a separate epoch-checked request. The CLI client
 allows up to 30 minutes for creation and launch, including host hooks. Requests without
@@ -1064,6 +1095,8 @@ its one-time Bypass Permissions screen stop the wait within about a second;
 nothing is typed and neither screen is ever accepted for the user. The row
 then also carries `initial_prompt_error_code`: `agent_folder_not_trusted`
 (turn on `session.pre_trust_agent_folders`, or trust the folder once),
+`agent_folder_trust_refused` (the same dialog with pre-trust in effect: AoE could not
+write the trust record, and the Daemon log may say why; trust the folder in the session),
 `agent_bypass_not_accepted` (open the session once and accept it), or
 `agent_waiting` (a markerless agent is waiting on a dialog: answer it in the
 session). Text a
@@ -1274,6 +1307,46 @@ one shows again.
 It is refused in read-only mode (`403 read_only`) and CityHall mode
 (`403 cityhall_mode`), but not by `sandbox.allow_image_pull`. A failed save answers `500 save_failed`.
 
+## POST /api/daemon/restart
+
+Restart the Daemon through the newer aoe binary that a refused CLI reported. The
+Daemon runs `<reported binary> serve --restart` detached from itself and answers
+without waiting for it. The body is `{"report_id": <u64>}`, the `report_id` of
+the report the Client showed.
+
+The request needs an elevated session or a local peer. It is refused in
+read-only and CityHall mode.
+
+Each refusal carries its code in `AoE-Error-Code` and the body's `error`.
+
+- `202` with `{}`: the restart was started.
+- `409` with `report_changed`: another binary was reported, or the reported file
+  changed on disk, since the Client read `report_id`. Show the new report before
+  asking again. A changed file also clears the report.
+- `409` with `daemon_restart_unavailable`: no replaced binary was reported, a
+  restart is already running, the Daemon was not started by aoe, or the
+  reported binary is gone. A gone binary also clears the report.
+- `500` with `daemon_restart_failed`: the restart could not be spawned. The
+  report is kept.
+
+A restart that refuses before stopping the Daemon leaves it running with the
+report kept and `restart_failure` set.
+
+`GET /api/about` carries `replaced_binary` once a CLI reported a newer binary,
+and `null` before. It has:
+
+- `report_id`, which changes when a different binary is reported or the reported
+  file is rebuilt in place. Ids do not repeat across Daemon restarts.
+- `exe`, the reported binary's path, left out on a read-only Daemon.
+- The reported `app_version`, `build_version` and `schema_version`, and the
+  Daemon's `daemon_build_version` and `daemon_schema_version`.
+- `restarting`, true while a restart runs.
+- `restart_failure`, the exit status of the last restart that refused, or
+  `null`. The log file has its reason unless `[logging].output` is `"stdout"`.
+- `can_restart`, which is false on a read-only Daemon, on one aoe did not start,
+  while a restart runs, and once the reported binary is gone or changed on disk.
+  A Client offers the restart only when `can_restart` is true.
+
 ## POST /api/sessions/{id}/restart
 
 Explicitly relaunch a session, including a running agent. Unlike `/start`, which
@@ -1321,7 +1394,24 @@ PUT accepts `{ "path", "version", "content" }` for an existing project UTF-8 tex
 - A writer holding an old open file handle can still write after final verification. Path-level exchange does not cover that case.
 - A failure after publication, such as a directory-sync error, returns 500 with an uncertain-save message. The write may already be applied; check the disk file before retrying.
 
-Read-only and CityHall modes return 403. Escaping paths, binary files, and unverified or separate Sandbox volumes cannot be edited. The browser's opt-in setting and workflow are described in [Editing project files](guides/web/dashboard.md#editing-project-files).
+Read-only and CityHall modes return 403, and archived or trashed sessions return 409 `session_archived` or `session_trashed`. Escaping paths, binary files, and unverified or separate Sandbox volumes cannot be edited. The browser's opt-in setting and workflow are described in [Editing project files](guides/web/dashboard.md#editing-project-files).
+
+## /api/sessions/{id}/files
+
+The dashboard's Files tree. Every path is relative to the session's project directory, and none may be absolute or contain `..`. Unlike `/file`, the transcript never widens what these routes reach.
+
+- `GET ?path=<folder>` lists one folder (`""` for the root) as `{ "entries": [{ "name", "kind": "dir" | "file" | "symlink" }], "truncated" }`, folders first and capped at 5,000 entries. Hidden and ignored entries are included; names that are not valid UTF-8 are left out.
+- `POST { "path", "kind": "file" | "dir" }` creates an empty file or folder and returns 201. An existing entry returns 409.
+- `POST /files/move { "from", "to" }` renames or moves an entry without replacing an existing target (409) and returns 204. Moving a folder into itself returns 400.
+- `DELETE ?path=<entry>` deletes a file, a symlink (not its target) or a folder with its contents, and returns 204.
+
+An empty write path, which names the session root, returns 400. Writes return 403 for:
+
+- a workspace's repo folders and the folders holding them;
+- git data: a path with a `.git` component in any letter case, a path inside a git directory (any folder holding `HEAD`, `objects` and `refs`, such as a `.bare` layout), and a folder that is or holds a git directory or a `.git` file anywhere below it, such as a nested clone or another session's worktree;
+- Sandbox folders the container does not share, folders holding a separate Sandbox mount, and a new name the Sandbox mounts separately.
+
+Folders are opened without following symlinks and checked through the opened handles, and a write returns 409 when a folder on its path changed between the checks and the change. Archived and trashed sessions return 409 `session_archived` or `session_trashed`, as `PUT /file` does. Read-only and CityHall modes return 403; CityHall also refuses the listing.
 
 ## GET /api/sessions/{id}/diff/files and /diff/file
 
@@ -1672,6 +1762,14 @@ Answer a plugin prompt: what a plugin's MCP tool asked the session's user from i
 ## DELETE /api/sessions/{id}/mcp-links/{peer}
 
 End the link between two sessions, from either side. It only narrows reach, so it needs no passphrase.
+
+## PATCH /api/sessions/{id}
+
+Edit a Session's `title`, `group` (empty string to ungroup), or `profile`. Omitted fields are left unchanged. For a tied worktree, `rename_branch: true` also renames the branch to match the title. See [Worktree naming](guides/worktrees.md#naming).
+
+When `GET /api/runtime` advertises `cli_rename`, a CLI may send `cli: {"expected_profile":"work","branch":"team/task"}` with the runtime epoch header. `expected_profile` fences the edit to that Profile. Optional `branch` names the exact branch and suppresses a title-derived checkout move. `cli` cannot be combined with `profile`, nor `cli.branch` with `rename_branch`.
+
+A successful response includes the published Session, its runtime cursor headers, and `outcome.warnings`. For a CLI request `outcome.cli` records `old_title` and `title`. It includes `new_branch` if the request renamed the branch and `new_path` only if the request moved the directory. Use the published Session's `project_path` for the recorded path, including when the Daemon recovers a checkout moved outside AoE. Do not retry after an unconfirmed response without inspecting the Session and checkout.
 
 ## PATCH /api/sessions/{id}/diff-base
 

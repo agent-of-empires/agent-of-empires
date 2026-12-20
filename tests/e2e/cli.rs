@@ -948,15 +948,46 @@ fn cli_terminal_stop_never_falls_back_and_uses_the_selected_profile() {
 
     let default_path = app_dir_in(h.home_path()).join("profiles/default/sessions.json");
     let before = std::fs::read(&default_path).unwrap();
-    let mismatch = h
-        .cli_command(&["session", "stop", &default_id])
-        .env("AOE_TMUX_SOCKET", h.home_path().join("unrelated.sock"))
-        .output()
-        .unwrap();
-    assert_eq!(mismatch.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&mismatch.stderr).contains("different tmux sockets"));
+    for verb in ["start", "stop"] {
+        let mismatch = h
+            .cli_command(&["session", verb, &default_id])
+            .env("AOE_TMUX_SOCKET", h.home_path().join("unrelated.sock"))
+            .output()
+            .unwrap();
+        assert_eq!(mismatch.status.code(), Some(1), "{verb}");
+        assert!(
+            String::from_utf8_lossy(&mismatch.stderr).contains("different tmux sockets"),
+            "{verb}"
+        );
+    }
     assert_eq!(std::fs::read(&default_path).unwrap(), before);
     assert!(h.tmux_has_session(&other));
+}
+
+#[test]
+#[parallel]
+fn cli_terminal_start_shows_the_local_cause_of_a_committed_launch_failure() {
+    require_tmux!();
+    let mut h = TuiTestHarness::new_in_tmp("cli_start_failure");
+    h.use_claude_agent();
+    h.stop_daemon_on_drop();
+    let project = h.home_path().join("removed-start-project");
+    std::fs::create_dir(&project).unwrap();
+    let id = h.add_session(&[
+        project.to_str().unwrap(),
+        "-t",
+        "Missing directory",
+        "--tool",
+        "claude",
+        "--terminal-view",
+    ]);
+    std::fs::remove_dir(&project).unwrap();
+
+    let failed = h.run_cli_err(&["session", "start", &id]);
+    assert!(failed.contains("working directory"), "{failed}");
+    assert!(failed.contains("removed-start-project"), "{failed}");
+    assert!(!failed.contains("outcome unconfirmed"), "{failed}");
+    assert!(!h.tmux_has_session(&tmux_name(&id, "Missing directory")));
 }
 
 /// #3625: `aoe session capture` must run the profile's own
@@ -1092,9 +1123,9 @@ exec sleep 60\n",
         "--cmd-override",
         agent.to_str().unwrap(),
     ]);
+    h.run_cli_ok(&["session", "start", &session_id]);
     h.run_cli_ok(&["serve", "--stop"]);
     h.set_env("AOE_NO_AUTOSTART", "1");
-    h.run_cli_ok(&["session", "start", &session_id]);
     wait_until(Duration::from_secs(10), Duration::from_millis(200), || {
         let json = json_out(&h, &["session", "capture", &session_id, "--json"]);
         let content = json["content"].as_str().unwrap_or_default();
@@ -1126,26 +1157,112 @@ exec sleep 60\n",
 #[parallel]
 fn cli_rename_and_rm_move_the_agent_tmux_session() {
     require_tmux!();
-    let h = TuiTestHarness::new("cli_rename_tmux");
+    let mut h = TuiTestHarness::new("cli_rename_tmux");
+    h.stop_daemon_on_drop();
     let project = h.project_path();
     let session_id = h.add_session(&[project.to_str().unwrap(), "-t", "OldName"]);
 
-    let old_name = tmux_name(&session_id, "OldName");
-    h.tmux_new_detached(&old_name, "sleep 60");
+    let not_managed = h.run_cli_err(&["session", "rename", &session_id, "--branch", "topic"]);
+    assert!(
+        not_managed.contains("requires an AoE-managed worktree"),
+        "{not_managed}"
+    );
+    let not_tied = h.run_cli_err(&[
+        "session",
+        "rename",
+        &session_id,
+        "--title",
+        "NewName",
+        "--rename-branch",
+    ]);
+    assert!(not_tied.contains("tied to the session title"), "{not_tied}");
 
-    h.run_cli_ok(&["session", "rename", &session_id, "-t", "NewName"]);
+    let old_name = set_cli_tmux_context(&mut h, &session_id, "OldName");
+    h.run_cli_ok(&["session", "rename", "-t", "NewName", "-g", "next/group"]);
     let new_name = tmux_name(&session_id, "NewName");
     assert!(
         !h.tmux_has_session(&old_name),
         "{old_name} should be renamed away"
     );
     assert!(h.tmux_has_session(&new_name), "{new_name} should exist");
+    let rows = h.read_sessions();
+    assert_eq!(
+        crate::harness::session_by_title(&rows, "NewName")["group_path"],
+        "next/group"
+    );
+    h.run_cli_ok(&["session", "rename", &session_id, "-g", ""]);
+    assert_eq!(
+        crate::harness::session_by_title(&h.read_sessions(), "NewName")["group_path"],
+        ""
+    );
 
     h.run_cli_ok(&["rm", &session_id, "--force"]);
     assert!(
         !h.tmux_has_session(&new_name),
         "tmux session {new_name} should be gone after aoe rm"
     );
+}
+
+#[test]
+#[parallel]
+fn cli_rename_derives_worktree_path_and_opt_in_branch_from_title() {
+    require_tmux!();
+    let mut h = TuiTestHarness::new_in_tmp("cli_rename_tied_worktree");
+    h.use_claude_agent();
+    h.stop_daemon_on_drop();
+    let repo = h.project_path();
+    init_git_repo(&repo);
+    let id = h.add_session(&[
+        repo.to_str().unwrap(),
+        "-t",
+        "Original",
+        "-w",
+        "original",
+        "-b",
+    ]);
+    let stored = h.read_sessions();
+    let before = Path::new(stored[0]["project_path"].as_str().unwrap());
+    let refused = h.run_cli(&[
+        "session",
+        "rename",
+        &id,
+        "--branch",
+        "other",
+        "--rename-branch",
+    ]);
+    assert_eq!(refused.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("cannot be used with"),
+        "{refused:?}"
+    );
+    assert_eq!(h.read_sessions(), stored);
+    let out = h.run_cli_ok(&[
+        "session",
+        "rename",
+        &id,
+        "--title",
+        "New Title",
+        "--rename-branch",
+    ]);
+    let after = before.with_file_name("new-title");
+    assert!(
+        out.contains(&format!("✓ Worktree moved to: {}", after.display())),
+        "{out}"
+    );
+    assert!(out.contains("Branch renamed to: new-title"), "{out}");
+    assert!(!before.exists());
+    assert_eq!(
+        git2::Repository::open(&after)
+            .unwrap()
+            .head()
+            .unwrap()
+            .shorthand()
+            .unwrap(),
+        "new-title"
+    );
+    let rows = h.read_sessions();
+    assert_eq!(rows[0]["title"], "New Title");
+    assert_eq!(rows[0]["project_path"], after.to_str().unwrap());
 }
 
 /// #4060: a failing on_create names `--skip-on-create`, which keeps the session without running it.

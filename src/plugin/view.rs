@@ -1,9 +1,10 @@
 //! The shared plugin view-model: one Rust description of a plugin that both the
 
-use aoe_plugin_api::UiSlot;
+use aoe_plugin_api::{UiContribution, UiSlot};
 use serde::Serialize;
 
-use super::registry::LoadedPlugin;
+use super::registry::{LoadedPlugin, PluginRegistry};
+use super::ui_state::{TerminalPage, TerminalPageState};
 use crate::session::Config;
 
 #[derive(Debug, Clone, Serialize)]
@@ -55,6 +56,8 @@ pub struct PluginPageView {
     pub split_view: bool,
     /// The page's `visible_when` setting is off: the dashboard leaves the page out of its lists, and a direct link still opens it.
     pub hidden: bool,
+    /// Lets the dashboard tell an open page that another version of its file is installed.
+    pub revision: Option<String>,
 }
 
 pub fn page_url(plugin_id: &str, page_id: &str) -> String {
@@ -119,7 +122,11 @@ impl LoadedPlugin {
             .unwrap_or(false)
     }
 
-    pub fn pages<'a>(&'a self, config: &'a Config) -> impl Iterator<Item = PluginPageView> + 'a {
+    pub fn pages<'a>(
+        &'a self,
+        config: &'a Config,
+        registry: &'a PluginRegistry,
+    ) -> impl Iterator<Item = PluginPageView> + 'a {
         self.manifest
             .ui
             .iter()
@@ -134,10 +141,43 @@ impl LoadedPlugin {
                 deep_link: u.deep_link,
                 placement: u.placement.unwrap_or_default().as_str(),
                 split_view: u.split_view,
-                hidden: u
-                    .visible_when
-                    .as_deref()
-                    .is_some_and(|key| !self.bool_setting(config, key)),
+                hidden: self.hides(u, config),
+                revision: registry
+                    .page_revision(&page_url(self.id(), &u.id))
+                    .map(str::to_string),
             })
+    }
+
+    fn hides(&self, ui: &UiContribution, config: &Config) -> bool {
+        ui.visible_when
+            .as_deref()
+            .is_some_and(|key| !self.bool_setting(config, key))
+    }
+
+    /// The pages with a terminal view that the TUI lists: an unapproved plugin's too, so its row
+    /// can say why it doesn't open.
+    pub fn terminal_pages<'a>(
+        &'a self,
+        config: &'a Config,
+    ) -> impl Iterator<Item = TerminalPage> + 'a {
+        let state = if self.active() {
+            Some(TerminalPageState::Ready)
+        } else {
+            (self.enabled && self.needs_reapproval()).then_some(TerminalPageState::NeedsApproval)
+        };
+        state.into_iter().flat_map(move |state| {
+            self.manifest
+                .ui
+                .iter()
+                .filter(move |u| {
+                    u.slot == UiSlot::Page && !u.terminal.is_empty() && !self.hides(u, config)
+                })
+                .map(move |u| TerminalPage {
+                    plugin_id: self.id().to_string(),
+                    id: u.id.clone(),
+                    title: u.title.clone().unwrap_or_default(),
+                    state,
+                })
+        })
     }
 }

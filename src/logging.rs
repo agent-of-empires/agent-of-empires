@@ -122,6 +122,7 @@ impl From<&LoggingConfig> for RotationPolicy {
 
 pub const DEFAULT_TARGET_ROOTS: &[&str] = &[
     "agent_of_empires",
+    "aoe_core",
     "acp",
     "terminal",
     "auth",
@@ -498,7 +499,7 @@ pub fn init_subscriber(target: SubscriberTarget, filter: String) -> InitResult {
 
 /// Default Full output without the span chain prefix. The enclosing
 /// `acp_session` label is added unless the event declares its own `session`.
-pub(crate) struct NoSpanFormat;
+pub struct NoSpanFormat;
 
 impl<S, N> tracing_subscriber::fmt::FormatEvent<S, N> for NoSpanFormat
 where
@@ -1107,7 +1108,7 @@ mod tests {
         )
         .unwrap();
         let mut out = Vec::new();
-        let workspace = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let workspace = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/.."));
         for source in ["src", "aoe-daemon-client/src"] {
             walk(&workspace.join(source), &pattern, &mut out);
         }
@@ -1163,6 +1164,28 @@ mod tests {
                 n <= 2,
                 ".{n} with keep_count=2"
             );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn log_file_is_owner_only_whether_fresh_or_pre_existing() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let policy = RotationPolicy {
+            kind: RotationKind::Size,
+            max_size_bytes: 1 << 30,
+            keep_count: 2,
+        };
+        let fresh = tmp.path().join("fresh.log");
+        let existing = tmp.path().join("existing.log");
+        std::fs::write(&existing, b"old").unwrap();
+        std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        for path in [&fresh, &existing] {
+            let _w = SizeRotatingWriter::new(path.clone(), policy).unwrap();
+            let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{}", path.display());
         }
     }
 

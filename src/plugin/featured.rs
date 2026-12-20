@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 
 const EMBEDDED: &str = include_str!("../../plugins/featured.toml");
@@ -16,6 +16,9 @@ pub struct FeaturedEntry {
     /// without fetching the manifest.
     #[serde(default)]
     pub suggestions: bool,
+    /// Agent ids the plugin provides, so a missing plugin can be named for them.
+    #[serde(default)]
+    pub provides_agents: Vec<String>,
 }
 
 /// Why a fetched candidate is not a release this build vouches for.
@@ -65,7 +68,36 @@ impl FeaturedIndex {
     }
 
     pub fn from_toml_str(text: &str) -> Result<Self> {
-        toml::from_str(text).context("parsing featured plugin index")
+        let index: Self = toml::from_str(text).context("parsing featured plugin index")?;
+        index.validate_agent_providers()?;
+        Ok(index)
+    }
+
+    fn validate_agent_providers(&self) -> Result<()> {
+        let mut seen = BTreeMap::new();
+        for (id, entry) in &self.plugins {
+            for agent in &entry.provides_agents {
+                if let Some(first) = seen.insert(agent.as_str(), id.as_str()) {
+                    bail!("featured agent `{agent}` is provided by both `{first}` and `{id}`");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The featured plugin id and entry that provides agent `tool`.
+    pub fn provider_of_agent(&self, tool: &str) -> Option<(&str, &FeaturedEntry)> {
+        self.plugins
+            .iter()
+            .find(|(_, entry)| entry.provides_agents.iter().any(|agent| agent == tool))
+            .map(|(id, entry)| (id.as_str(), entry))
+    }
+
+    /// Every agent id a featured entry provides.
+    pub fn provided_agents(&self) -> impl Iterator<Item = &str> {
+        self.plugins
+            .values()
+            .flat_map(|entry| entry.provides_agents.iter().map(String::as_str))
     }
 
     pub fn get(&self, id: &str) -> Option<&FeaturedEntry> {
@@ -154,6 +186,30 @@ versions = { "1.0" = "sha256:aaa", "1.1" = "sha256:bbb" }
         );
     }
 
+    #[test]
+    fn an_agent_has_one_featured_provider() {
+        let entry = |id: &str, agents: &str| {
+            format!(
+                "[plugins.\"{id}\"]\nsource = \"gh:acme/{id}\"\nversions = {{}}\nprovides_agents = {agents}\n"
+            )
+        };
+        let index = FeaturedIndex::from_toml_str(
+            &(entry("a.one", r#"["x"]"#) + &entry("a.two", r#"["y"]"#)),
+        )
+        .unwrap();
+        assert_eq!(
+            index.provider_of_agent("y").map(|(id, _)| id),
+            Some("a.two")
+        );
+        assert!(index.provider_of_agent("z").is_none());
+        for text in [
+            entry("a.one", r#"["x"]"#) + &entry("a.two", r#"["x"]"#),
+            entry("a.one", r#"["x", "x"]"#),
+        ] {
+            assert!(FeaturedIndex::from_toml_str(&text).is_err(), "{text}");
+        }
+    }
+
     /// The shipped index is a maintainer attestation, so the ids and the sources they
     /// vouch for are asserted here: a copy-paste cannot silently vouch for the wrong repo.
     #[test]
@@ -178,6 +234,7 @@ versions = { "1.0" = "sha256:aaa", "1.1" = "sha256:bbb" }
                 "gh:agent-of-empires/plugin-freebuf",
             ),
             ("agent-of-empires.omp", "gh:agent-of-empires/plugin-omp"),
+            ("agent-of-empires.desks", "gh:agent-of-empires/plugin-desks"),
         ];
         for (id, source) in expected {
             let entry = index.get(id).unwrap_or_else(|| panic!("{id} is listed"));

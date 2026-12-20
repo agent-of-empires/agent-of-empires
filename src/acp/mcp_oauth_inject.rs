@@ -12,7 +12,7 @@ use crate::session::mcp::plugin_socket as socket;
 use crate::session::mcp::project_mcp::{ProjectMcpServer, ProjectMcpTransport};
 use crate::session::mcp::session_credential::McpSessionSecret;
 
-pub(crate) fn forwards_server_header(name: &str) -> bool {
+pub fn forwards_server_header(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     name.starts_with("x-")
         && !name.starts_with("x-aoe-")
@@ -312,8 +312,8 @@ pub fn dropped_notice(names: &[String], cause: NoRoute) -> Option<String> {
     })
 }
 
-#[cfg(test)]
-pub(crate) mod test_support {
+#[cfg(any(test, debug_assertions))]
+pub mod test_support {
     use std::path::Path;
 
     use crate::session::mcp::mcp_auth::McpAuthKey;
@@ -321,9 +321,9 @@ pub(crate) mod test_support {
         AuthServerMetadata, ClientRegistration, McpAuthStore, StoredLogin, TokenSet,
     };
 
-    pub(crate) const ACCESS_TOKEN: &str = "upstream-access-token-value";
+    pub const ACCESS_TOKEN: &str = "upstream-access-token-value";
 
-    pub(crate) fn log_in(store_dir: &Path, key: McpAuthKey) {
+    pub fn log_in(store_dir: &Path, key: McpAuthKey) {
         let resource = key.resource().to_string();
         McpAuthStore::open(store_dir)
             .unwrap()

@@ -27,7 +27,7 @@ pub(crate) fn lifecycle_busy_reason(operation: LifecycleOperation) -> String {
     format!("busy with lifecycle operation {operation:?}")
 }
 
-pub(crate) fn lifecycle_in_progress_reason(operation: LifecycleOperation) -> String {
+pub fn lifecycle_in_progress_reason(operation: LifecycleOperation) -> String {
     if operation == LifecycleOperation::Trash {
         return "Trash is in progress or unfinished; if interrupted, retry Trash before another lifecycle action".into();
     }
@@ -75,6 +75,25 @@ impl Instance {
         }
     }
 
+    /// Whether `reservation` still excludes peers: current, within its TTL, and not
+    /// a Launch whose owner provably died. A terminal handoff owns its own recovery.
+    fn lifecycle_reservation_holds(
+        &self,
+        reservation: &LifecycleReservation,
+        ttl: crate::time::Duration,
+        now: Timestamp,
+    ) -> bool {
+        reservation.generation == self.lifecycle_generation
+            && (reservation.op == LifecycleOperation::Attach && self.pending_attach_move.is_some()
+                || (now - reservation.at) < self.lifecycle_reservation_ttl(reservation.op, ttl))
+            && !(reservation.op == LifecycleOperation::Launch
+                && self.terminal_handoff.is_none()
+                && reservation
+                    .owner
+                    .as_ref()
+                    .is_some_and(crate::process::reservation_owner_is_gone))
+    }
+
     fn next_available_lifecycle_generation(
         &self,
         ttl: crate::time::Duration,
@@ -83,10 +102,14 @@ impl Instance {
         if self.terminal_handoff.is_some() {
             return Err(LifecycleReservationError::Busy(LifecycleOperation::Launch));
         }
-        if let Some(reservation) = self.lifecycle_reservation.as_ref().filter(|reservation| {
-            reservation.generation == self.lifecycle_generation
-                && (now - reservation.at) < self.lifecycle_reservation_ttl(reservation.op, ttl)
-        }) {
+        if self.pending_attach_move.is_some() {
+            return Err(LifecycleReservationError::Busy(LifecycleOperation::Attach));
+        }
+        if let Some(reservation) = self
+            .lifecycle_reservation
+            .as_ref()
+            .filter(|reservation| self.lifecycle_reservation_holds(reservation, ttl, now))
+        {
             return Err(LifecycleReservationError::Busy(reservation.op));
         }
         self.lifecycle_generation
@@ -116,6 +139,7 @@ impl Instance {
             op: operation,
             generation,
             at: now,
+            owner: None,
         });
         Ok(generation)
     }
@@ -147,7 +171,7 @@ impl Instance {
                 .is_none_or(|reservation| reservation.generation == generation)
     }
 
-    pub(crate) fn has_pending_trash(&self) -> bool {
+    pub fn has_pending_trash(&self) -> bool {
         self.is_trashed()
             && self.lifecycle_reservation_is_owned(
                 LifecycleOperation::Trash,
@@ -156,11 +180,7 @@ impl Instance {
     }
 
     /// A returned attempt no longer owns a live lease, but unconfirmed paths remain fenced.
-    pub(crate) fn retire_trash_reservation_if_owned(
-        &mut self,
-        generation: u64,
-        now: Timestamp,
-    ) -> bool {
+    pub fn retire_trash_reservation_if_owned(&mut self, generation: u64, now: Timestamp) -> bool {
         if !self.has_pending_trash()
             || !self.lifecycle_reservation_is_owned(LifecycleOperation::Trash, generation)
         {
@@ -173,16 +193,14 @@ impl Instance {
     }
 
     pub fn has_fresh_lifecycle_reservation(&self, now: Timestamp) -> bool {
-        matches!(
-            &self.lifecycle_reservation,
-            Some(reservation)
-                if reservation.generation == self.lifecycle_generation
-                    && (now - reservation.at)
-                        < self.lifecycle_reservation_ttl(reservation.op, Self::LIFECYCLE_RESERVATION_TTL)
-        )
+        self.lifecycle_reservation
+            .as_ref()
+            .is_some_and(|reservation| {
+                self.lifecycle_reservation_holds(reservation, Self::LIFECYCLE_RESERVATION_TTL, now)
+            })
     }
 
-    pub(crate) fn has_fresh_launch_reservation(&self, now: Timestamp) -> bool {
+    pub fn has_fresh_launch_reservation(&self, now: Timestamp) -> bool {
         self.has_fresh_lifecycle_reservation(now)
             && self
                 .lifecycle_reservation
@@ -205,7 +223,7 @@ impl Instance {
 
     /// Consume an exact native stop observation after original execution retirement.
     /// The caller validates the structured target and compares its observed registry stop token.
-    pub(crate) fn resume_structured_after_retirement(
+    pub fn resume_structured_after_retirement(
         &mut self,
         observed_generation: u64,
     ) -> Result<u64, LifecycleReservationError> {
@@ -240,7 +258,7 @@ impl Instance {
         Ok(generation)
     }
 
-    /// Clear a crashed owner's expired reservation. The generation is
+    /// Clear a crashed owner's reservation. The generation is
     /// deliberately retained as the monotonic cache/result revision.
     pub fn clear_expired_lifecycle_reservation(
         &mut self,
@@ -254,7 +272,7 @@ impl Instance {
             &self.lifecycle_reservation,
             Some(reservation)
                 if reservation.generation == self.lifecycle_generation
-                    && (now - reservation.at) >= self.lifecycle_reservation_ttl(reservation.op, ttl)
+                    && !self.lifecycle_reservation_holds(reservation, ttl, now)
         ) {
             self.lifecycle_reservation = None;
             true
@@ -337,7 +355,7 @@ impl Instance {
         Ok(())
     }
 
-    pub(crate) fn restore_refused_restart_fields(
+    pub fn restore_refused_restart_fields(
         &mut self,
         before: &Instance,
         admitted: &Instance,
@@ -437,7 +455,7 @@ impl Instance {
 
     /// Settle a created launch only while its generation remains current.
     /// Readiness must not replace runtime activity admitted during the handshake.
-    pub(crate) fn commit_created_launch(
+    pub fn commit_created_launch(
         &mut self,
         storage: &dyn crate::session::SessionStore,
         generation: u64,
@@ -507,7 +525,7 @@ impl Instance {
 
     /// Invalidate old auxiliary continuations without claiming whole-session ownership.
     /// The caller retains title and lifecycle flocks through the resource effect.
-    pub(crate) fn advance_auxiliary_generation_in(
+    pub fn advance_auxiliary_generation_in(
         &mut self,
         storage: &dyn crate::session::SessionStore,
     ) -> Result<u64> {
@@ -543,7 +561,7 @@ impl Instance {
         Ok(generation)
     }
 
-    pub(crate) fn acquire_lifecycle_reservation(
+    pub fn acquire_lifecycle_reservation(
         &mut self,
         storage: &dyn crate::session::SessionStore,
         operation: LifecycleOperation,
@@ -589,7 +607,7 @@ impl Instance {
         Ok(generation)
     }
 
-    pub(crate) fn finish_lifecycle_status(
+    pub fn finish_lifecycle_status(
         &mut self,
         operation: LifecycleOperation,
         generation: u64,
@@ -627,7 +645,7 @@ impl Instance {
         Ok(())
     }
 
-    pub(crate) fn release_lifecycle_reservation(
+    pub fn release_lifecycle_reservation(
         &mut self,
         storage: &dyn crate::session::SessionStore,
         operation: LifecycleOperation,
@@ -650,7 +668,7 @@ impl Instance {
 
     /// Reacquire launch locks after user hooks, preserving the global
     /// title-before-lifecycle order and failing the reservation consistently.
-    pub(crate) fn reacquire_launch_locks_after_hooks(
+    pub fn reacquire_launch_locks_after_hooks(
         &mut self,
         storage: &dyn crate::session::SessionStore,
         generation: u64,
@@ -686,15 +704,57 @@ impl Instance {
         // The hooks ran without the lifecycle lock, so a peer may have archived or trashed the
         // row meanwhile. The reconcile above reread it under the lock we just took back.
         if let Err(blocked) = self.ensure_startable() {
-            self.release_blocked_launch(storage, generation);
-            return Err(blocked.into());
+            return Err(self.release_blocked_launch(storage, generation, blocked.into()));
         }
         if let Err(error) = hook_result {
             self.fail_reserved_launch(storage, generation, &error, None, None);
             return Err(error);
         }
         self.ensure_reservation_current_or_fail(storage, generation)?;
+        // Without an owner the reservation only expires, so this never fails a launch.
+        if let Err(error) = crate::process::reservation_owner(std::process::id())
+            .and_then(|owner| self.set_launch_owner(storage, generation, Some(owner)))
+        {
+            tracing::debug!(target: "session.lifecycle", session = %self.id, %error,
+                "launch owner not recorded");
+        }
         Ok((title_lock, lifecycle_lock))
+    }
+
+    /// Name the process whose death frees this launch, or `None` before user hooks
+    /// run: they outlive a killed owner, so a peer must not start beside them.
+    pub(super) fn set_launch_owner(
+        &mut self,
+        storage: &dyn crate::session::SessionStore,
+        generation: u64,
+        owner: Option<crate::process::ReservationOwner>,
+    ) -> Result<()> {
+        // With nothing to clear, a store that refuses writes must not fail the hooks.
+        if owner.is_none()
+            && !storage.load()?.iter().any(|row| {
+                row.id == self.id
+                    && row
+                        .lifecycle_reservation
+                        .as_ref()
+                        .is_some_and(|reservation| reservation.owner.is_some())
+            })
+        {
+            return Ok(());
+        }
+        self.lifecycle_reservation = storage.update(|rows, _| {
+            let row = rows
+                .iter_mut()
+                .find(|row| row.id == self.id)
+                .filter(|row| {
+                    row.lifecycle_reservation_is_owned(LifecycleOperation::Launch, generation)
+                })
+                .ok_or(LifecycleReservationError::Superseded)?;
+            if let Some(reservation) = &mut row.lifecycle_reservation {
+                reservation.owner = owner;
+            }
+            Ok(row.lifecycle_reservation.clone())
+        })?;
+        Ok(())
     }
 
     /// Reacquire the launch locks after the ACP handshake, for a creation
@@ -707,7 +767,7 @@ impl Instance {
     /// this adds is the settle, which must not stamp a status onto a row a
     /// peer now owns, hence the generation the creation published in place of
     /// the reservation it gave up.
-    pub(crate) fn reacquire_created_launch_locks_after_handshake(
+    pub fn reacquire_created_launch_locks_after_handshake(
         &mut self,
         storage: &dyn crate::session::SessionStore,
         generation: u64,
@@ -754,13 +814,13 @@ impl Instance {
         Ok((title_lock, lifecycle_lock))
     }
 
-    /// A peer archived or trashed the row while hooks ran: drop the launch reservation
-    /// without stamping an error, since the refusal is not a launch failure.
-    fn release_blocked_launch(
+    /// Release a refused launch without stamping a launch error.
+    pub(super) fn release_blocked_launch(
         &mut self,
         storage: &dyn crate::session::SessionStore,
         generation: u64,
-    ) {
+        refusal: anyhow::Error,
+    ) -> anyhow::Error {
         let live_pane = self
             .tmux_session()
             .is_ok_and(|session| session.exists() && !session.is_pane_dead());
@@ -773,12 +833,17 @@ impl Instance {
         if let Err(error) =
             self.commit_lifecycle_status(storage, LifecycleOperation::Launch, generation, status)
         {
-            tracing::warn!(
-                target: "session.store",
-                session = %self.id,
-                "could not release the launch reservation of a refused start: {error:#}"
-            );
+            if !error.is::<LifecycleReservationError>() {
+                tracing::warn!(
+                    target: "session.store",
+                    session = %self.id,
+                    "could not release the launch reservation of a refused start: {error:#}"
+                );
+                return refusal
+                    .context(crate::session::storage::RefusedLaunchRelease { generation, status });
+            }
         }
+        refusal
     }
 
     fn lifecycle_reservation_is_current(
@@ -909,6 +974,67 @@ impl Instance {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[serial_test::serial]
+    fn refused_launch_release_retries_only_its_owned_reservation() -> Result<()> {
+        use crate::session::SessionStore;
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        let storage = crate::session::Storage::new_unwatched("default")?;
+        for superseded in [false, true] {
+            let mut row = Instance::new("refused send", "/tmp");
+            row.source_profile = "default".into();
+            let generation = row.try_acquire_lifecycle_reservation(
+                LifecycleOperation::Launch,
+                Instance::LIFECYCLE_RESERVATION_TTL,
+                Timestamp::now(),
+            )?;
+            storage.update(|rows, _| {
+                *rows = vec![row.clone()];
+                Ok(())
+            })?;
+            let refusal = {
+                let _fault = storage.fail_writes_for_test();
+                row.release_blocked_launch(&storage, generation, anyhow::anyhow!("input refused"))
+            };
+            let debt = refusal
+                .downcast_ref::<crate::session::storage::RefusedLaunchRelease>()
+                .expect("preserve release debt on write failure");
+            assert!(storage.load()?[0]
+                .lifecycle_reservation_is_owned(LifecycleOperation::Launch, generation));
+            if superseded {
+                storage.update(|rows, _| {
+                    let row = &mut rows[0];
+                    assert!(row.release_lifecycle_reservation_if_owned(
+                        LifecycleOperation::Launch,
+                        generation
+                    ));
+                    row.try_acquire_lifecycle_reservation(
+                        LifecycleOperation::Stop,
+                        Instance::LIFECYCLE_RESERVATION_TTL,
+                        Timestamp::now(),
+                    )?;
+                    Ok(())
+                })?;
+            }
+            storage.release_lifecycle_reservation(
+                &row.id,
+                crate::session::LifecycleRelease::RefusedLaunch(debt.status),
+                debt.generation,
+                None,
+            )?;
+            let current = &storage.load()?[0];
+            if superseded {
+                assert!(current
+                    .lifecycle_reservation_is_owned(LifecycleOperation::Stop, generation + 1));
+            } else {
+                assert!(current.lifecycle_reservation.is_none());
+                assert_eq!(current.status, Status::Stopped);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn sandbox_preparation_reservation_outlives_ordinary_recovery_without_blocking_it() {
@@ -1050,6 +1176,7 @@ mod tests {
                 },
                 generation: row.lifecycle_generation,
                 at: Timestamp::now(),
+                owner: None,
             });
             let before = serde_json::to_value(&row).unwrap();
             let observed = if case == "superseded" {
@@ -1091,6 +1218,7 @@ mod tests {
                         - Instance::LIFECYCLE_RESERVATION_TTL
                         - crate::time::Duration::seconds(1)
                 },
+                owner: None,
             });
             storage
                 .update(|rows, _| {
@@ -1694,8 +1822,105 @@ mod tests {
                 op: LifecycleOperation::Purge,
                 generation,
                 at: now,
+                owner: None,
             })
         );
+    }
+
+    /// #4275: only a Launch owner proven dead frees its session before the TTL.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn only_a_provably_dead_launch_owner_frees_its_reservation_early() {
+        use crate::process::{reservation_owner, ReservationOwner};
+        let mut child = std::process::Command::new("sleep")
+            .arg("600")
+            .spawn()
+            .unwrap();
+        let dead = reservation_owner(child.id()).unwrap();
+        let held = |op, owner: Option<ReservationOwner>| {
+            let now = Timestamp::now();
+            let ttl = Instance::LIFECYCLE_RESERVATION_TTL;
+            let mut row = Instance::new("owned", "/tmp/owned");
+            row.try_acquire_lifecycle_reservation(op, ttl, now).unwrap();
+            row.lifecycle_reservation.as_mut().unwrap().owner = owner;
+            let fresh = row.has_fresh_lifecycle_reservation(now);
+            assert_eq!(
+                row.clone().clear_expired_lifecycle_reservation(ttl, now),
+                !fresh
+            );
+            let next = row.try_acquire_lifecycle_reservation(LifecycleOperation::Launch, ttl, now);
+            assert_eq!(next.is_err(), fresh);
+            fresh
+        };
+        let launch = LifecycleOperation::Launch;
+        assert!(held(launch, Some(dead.clone())), "running");
+        child.kill().unwrap();
+        child.wait().unwrap();
+
+        let with = |edit: fn(&mut ReservationOwner)| {
+            let mut owner = dead.clone();
+            edit(&mut owner);
+            Some(owner)
+        };
+        assert!(!held(launch, Some(dead.clone())), "dead");
+        // Both processes can start in the same clock tick, so the birth is set too.
+        assert!(
+            !held(
+                launch,
+                with(|owner| {
+                    owner.pid = std::process::id();
+                    owner.birth.start_id = "other".into();
+                })
+            ),
+            "reused PID"
+        );
+        assert!(held(launch, None), "no owner");
+        assert!(
+            held(launch, with(|owner| owner.birth.boot_id = "other".into())),
+            "other boot or machine"
+        );
+        assert!(
+            held(
+                launch,
+                with(|owner| owner.pid_namespace = Some("pid:[1]".into()))
+            ),
+            "other PID namespace"
+        );
+        assert!(held(LifecycleOperation::Stop, Some(dead.clone())), "Stop");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn launch_names_its_owner_only_while_no_user_hook_runs() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let storage = crate::session::Storage::new_unwatched("launch-owner").unwrap();
+        let mut instance = Instance::new("launch-owner", "/tmp/test");
+        instance.tool = "bash".into();
+        instance.source_profile = storage.profile().into();
+        storage
+            .update(|rows, _| {
+                rows.push(instance.clone());
+                Ok(())
+            })
+            .unwrap();
+        let owner_pid = || {
+            let reservation = storage.load().unwrap().remove(0).lifecycle_reservation;
+            reservation.unwrap().owner.map(|owner| owner.pid)
+        };
+        let generation = instance
+            .acquire_lifecycle_reservation(&storage, LifecycleOperation::Launch, None)
+            .unwrap();
+        assert_eq!(owner_pid(), None);
+        drop(
+            instance
+                .reacquire_launch_locks_after_hooks(&storage, generation, Ok(()))
+                .unwrap(),
+        );
+        assert_eq!(owner_pid(), Some(std::process::id()));
+        instance
+            .run_agent_launch_hooks(true, &storage, None, Some(generation))
+            .unwrap();
+        assert_eq!(owner_pid(), None);
     }
 
     #[test]

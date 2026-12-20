@@ -2359,11 +2359,11 @@ pub(super) fn connect_systemd_socket(
     }
 }
 
-pub(crate) fn unix_peer_uid(stream: &tokio::net::UnixStream) -> std::io::Result<u32> {
+pub fn unix_peer_uid(stream: &tokio::net::UnixStream) -> std::io::Result<u32> {
     Ok(stream.peer_cred()?.uid())
 }
 
-pub(crate) fn unix_peer_pid(stream: &tokio::net::UnixStream) -> Option<u32> {
+pub fn unix_peer_pid(stream: &tokio::net::UnixStream) -> Option<u32> {
     stream
         .peer_cred()
         .ok()?
@@ -3116,6 +3116,17 @@ fn parse_psi_some_avg10(psi: &str) -> Option<f32> {
     None
 }
 
+/// Names the PID namespace, and refuses a `/proc` that describes another one.
+pub(super) fn pid_namespace() -> anyhow::Result<String> {
+    let listed = fs::read_link("/proc/self")?;
+    anyhow::ensure!(
+        listed.to_str() == Some(std::process::id().to_string().as_str()),
+        "/proc belongs to another PID namespace"
+    );
+    let namespace = fs::read_link("/proc/self/ns/pid")?;
+    Ok(namespace.to_string_lossy().into_owned())
+}
+
 /// Per-boot identity from `/proc/sys/kernel/random/boot_id`: constant for the
 /// boot's lifetime and immune to clock changes (the property the ledger needs).
 pub(super) fn boot_id() -> Option<String> {
@@ -3674,7 +3685,7 @@ mod tests {
     }
 }
 
-pub(super) fn metadata_identity(metadata: &std::fs::Metadata) -> (u64, u64) {
+pub fn metadata_identity(metadata: &std::fs::Metadata) -> (u64, u64) {
     use std::os::unix::fs::MetadataExt;
     (metadata.dev(), metadata.ino())
 }

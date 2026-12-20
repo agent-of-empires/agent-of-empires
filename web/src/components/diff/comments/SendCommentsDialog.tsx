@@ -131,7 +131,7 @@ export function SendCommentsDialog({
         onClose();
       } else if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
         e.preventDefault();
-        void send();
+        if (!e.repeat) void send();
       }
     };
     document.addEventListener("keydown", onKey);

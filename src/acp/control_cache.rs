@@ -13,7 +13,7 @@ pub const CHECKPOINT_INTERVAL: u64 = 1000;
 
 /// A session's folded control state and how far it has been folded.
 #[derive(Debug, Clone)]
-pub(crate) struct ControlFold {
+pub struct ControlFold {
     pub state: AcpState,
     /// Highest seq folded in.
     pub last_seq: u64,
@@ -336,7 +336,7 @@ impl ControlStateCache {
     /// Hydrate once per session and keep the replay boundary on cache hits, but
     /// report whether the log read succeeded. A failed read is not cached, so the next call retries instead
     /// of answering from a fold that never saw the session's events.
-    pub(crate) fn get_or_hydrate_checked(
+    pub fn get_or_hydrate_checked(
         &self,
         session_id: &str,
         hydrate: impl FnOnce(&CheckpointGate) -> ControlFold,
@@ -362,7 +362,7 @@ impl ControlStateCache {
     /// checkpoint and the tail after it, without caching it. Leaves a
     /// checkpoint behind as a hydrate does, one seed per session at a time. A
     /// failed log read is an error.
-    pub(crate) fn seed(
+    pub fn seed(
         &self,
         store: &EventStore,
         session_id: &str,
@@ -452,7 +452,7 @@ pub fn checkpoint_through(
 
 /// Fold from a usable checkpoint or the full log, returning the sidebar
 /// status at `mark` if reached. Checkpoint a full replay or a long tail.
-pub(crate) fn hydrate(
+pub fn hydrate(
     store: &EventStore,
     session_id: &str,
     agent: AgentName,

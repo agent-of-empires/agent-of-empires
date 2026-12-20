@@ -18,6 +18,16 @@ use crate::acp::runner_lifecycle::{
 use crate::acp::state::{BackgroundAgentStatus, Event};
 use crate::process::worker_registry;
 
+/// A worker as seen before the probes that decide to stop it: the stop is void once its epoch
+/// ended, it admitted a prompt, or, with `latest_seq`, its session published anything or its
+/// drain took an event.
+#[derive(Clone, Copy)]
+pub struct Observed<'a> {
+    pub lease: &'a Lease,
+    pub admissions: u64,
+    pub latest_seq: Option<u64>,
+}
+
 /// How a stop treats pending spawns and its closing `Stopped`.
 #[derive(Clone)]
 struct StopPolicy {
@@ -47,12 +57,15 @@ struct RetiringClient {
 }
 
 /// Original connections and their publisher stay owned across request cancellation.
-pub(crate) struct RetirementResources {
+pub struct RetirementResources {
     gate: tokio::sync::Mutex<()>,
     pub(super) detaching: std::sync::atomic::AtomicBool,
     pub(super) detach: tokio_util::sync::CancellationToken,
     pub(super) drain_event: tokio::sync::Mutex<()>,
-    pub(crate) assigned_seq: std::sync::atomic::AtomicU64,
+    /// Set from before the drain takes an event until it waits for the next: what it took may
+    /// have no seq yet.
+    pub(super) drain_busy: std::sync::atomic::AtomicBool,
+    pub assigned_seq: std::sync::atomic::AtomicU64,
     clients: std::sync::Mutex<[Option<Arc<RetiringClient>>; 2]>,
     drain: std::sync::Mutex<Option<RetiringDrain>>,
     emit_events: std::sync::atomic::AtomicBool,
@@ -65,6 +78,7 @@ impl Default for RetirementResources {
             detaching: std::sync::atomic::AtomicBool::new(false),
             detach: tokio_util::sync::CancellationToken::new(),
             drain_event: tokio::sync::Mutex::new(()),
+            drain_busy: std::sync::atomic::AtomicBool::new(false),
             assigned_seq: std::sync::atomic::AtomicU64::new(0),
             clients: std::sync::Mutex::new([None, None]),
             drain: std::sync::Mutex::new(None),
@@ -359,16 +373,16 @@ pub(super) fn retain_worker(lease: &Lease, handle: WorkerHandle, identity: Optio
 
 /// Frozen retirement authority, captured before committed removal releases exclusion.
 #[derive(Clone)]
-pub(crate) struct RetirementTarget {
-    pub(crate) lease: Option<Lease>,
-    pub(crate) identity: Option<RunnerIdentity>,
+pub struct RetirementTarget {
+    pub lease: Option<Lease>,
+    pub identity: Option<RunnerIdentity>,
     pub(crate) scopes: Vec<worker_registry::ScopeOwnership>,
-    pub(crate) prime: PrimeOwnership,
+    pub prime: PrimeOwnership,
     pub(crate) journalled: bool,
 }
 
 impl<S: BroadcastSink> Supervisor<S> {
-    pub(crate) fn capture_handoff_retirement(
+    pub fn capture_handoff_retirement(
         &self,
         session_id: &str,
         profile: &str,
@@ -408,7 +422,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         Ok((target, true))
     }
 
-    pub(crate) async fn complete_unowned_fenced_handoff(
+    pub async fn complete_unowned_fenced_handoff(
         &self,
         session_id: &str,
         stopped_already_persisted: bool,
@@ -500,8 +514,8 @@ impl<S: BroadcastSink> Supervisor<S> {
         Ok(())
     }
     /// A running lease for `session_id`, as a live worker would hold.
-    #[cfg(test)]
-    pub(crate) fn admit_running_for_test(&self, session_id: &str) -> Lease {
+    #[cfg(any(test, debug_assertions))]
+    pub fn admit_running_for_test(&self, session_id: &str) -> Lease {
         let mut lifecycle = lock_recover(&self.lifecycle);
         let lease = lifecycle
             .admit(session_id, crate::acp::runner_lifecycle::ResumeKind::Spawn)
@@ -512,7 +526,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         lease
     }
 
-    pub(crate) fn capture_retirement(
+    pub fn capture_retirement(
         &self,
         session_id: &str,
     ) -> Result<RetirementTarget, SupervisorError> {
@@ -574,10 +588,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         })
     }
 
-    pub(crate) fn acknowledge_retirement(
-        &self,
-        target: &RetirementTarget,
-    ) -> Result<(), SupervisorError> {
+    pub fn acknowledge_retirement(&self, target: &RetirementTarget) -> Result<(), SupervisorError> {
         if let Some(lease) = &target.lease {
             if !lock_recover(&self.lifecycle).acknowledge_retirement(lease) {
                 return Err(SupervisorError::TeardownPending(lease.session_id().into()));
@@ -586,7 +597,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         Ok(())
     }
 
-    pub(crate) async fn shutdown_captured_and_wait(
+    pub async fn shutdown_captured_and_wait(
         &self,
         session_id: &str,
         target: &RetirementTarget,
@@ -596,7 +607,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             .await
     }
 
-    pub(crate) async fn shutdown_captured_and_wait_with_initiator(
+    pub async fn shutdown_captured_and_wait_with_initiator(
         &self,
         session_id: &str,
         target: &RetirementTarget,
@@ -611,7 +622,7 @@ impl<S: BroadcastSink> Supervisor<S> {
     /// Settle the old runner as part of an explicit resume. The caller owns
     /// launch exclusion; this cleanup must preserve its pending spawn and
     /// restart claim while still fencing admission during retirement.
-    pub(crate) async fn retire_captured_for_resume_and_wait(
+    pub async fn retire_captured_for_resume_and_wait(
         &self,
         session_id: &str,
         target: &RetirementTarget,
@@ -632,7 +643,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         )
         .await
     }
-    pub(crate) async fn shutdown_captured_and_delete_and_wait(
+    pub async fn shutdown_captured_and_delete_and_wait(
         &self,
         session_id: &str,
         target: &RetirementTarget,
@@ -649,13 +660,11 @@ impl<S: BroadcastSink> Supervisor<S> {
             .await
     }
 
-    /// Stop a worker reclaimed for inactivity; with `observed` (the epoch and
-    /// its admission count when seen idle), only while that epoch is still
-    /// running and has admitted no prompt since.
-    pub(crate) async fn shutdown_idle(
+    /// Stop a worker reclaimed for inactivity; with `observed`, only while that still holds.
+    pub async fn shutdown_idle(
         &self,
         session_id: &str,
-        observed: Option<(&Lease, u64)>,
+        observed: Option<Observed<'_>>,
     ) -> Result<(), SupervisorError> {
         if observed.is_none() {
             self.cancel_restart_request(session_id).await;
@@ -666,11 +675,16 @@ impl<S: BroadcastSink> Supervisor<S> {
 
     /// Stop the observed epoch of a worker whose turn ended on a usage limit;
     /// its closing `Stopped` is `rate_limited`, so the park stands.
-    pub(crate) async fn shutdown_rate_limited(
+    pub async fn shutdown_rate_limited(
         &self,
         session_id: &str,
-        observed: (&Lease, u64),
+        (lease, admissions): (&Lease, u64),
     ) -> Result<(), SupervisorError> {
+        let observed = Observed {
+            lease,
+            admissions,
+            latest_seq: None,
+        };
         self.shutdown_with_reason(session_id, "rate_limited", false, None, Some(observed))
             .await
     }
@@ -708,7 +722,7 @@ impl<S: BroadcastSink> Supervisor<S> {
 
     /// [`Self::shutdown_and_wait`] for a session parked on a usage limit: the
     /// closing `Stopped` is `rate_limited`, so the park stands.
-    pub(crate) async fn shutdown_parked_and_wait(
+    pub async fn shutdown_parked_and_wait(
         &self,
         session_id: &str,
         deadline: Duration,
@@ -731,7 +745,7 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 
     /// Internal restart teardown preserves the claim that protects the stop/start sequence.
-    pub(crate) async fn shutdown_and_wait_for_restart(
+    pub async fn shutdown_and_wait_for_restart(
         &self,
         session_id: &str,
         deadline: Duration,
@@ -878,7 +892,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         stop_reason: &str,
         delete_adapter_state: bool,
         expected: Option<&RetirementTarget>,
-        observed: Option<(&Lease, u64)>,
+        observed: Option<Observed<'_>>,
     ) -> Result<(), SupervisorError> {
         self.shutdown_with_reason_and_pending_cancellation(
             session_id,
@@ -902,7 +916,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         stop_reason: &str,
         delete_adapter_state: bool,
         expected: Option<&RetirementTarget>,
-        observed: Option<(&Lease, u64)>,
+        observed: Option<Observed<'_>>,
         policy: StopPolicy,
     ) -> Result<(), SupervisorError> {
         let StopPolicy {
@@ -1014,10 +1028,19 @@ impl<S: BroadcastSink> Supervisor<S> {
         let mut workers = self.workers.lock().await;
         let decision = {
             let mut lifecycle = lock_recover(&self.lifecycle);
-            if observed.is_some_and(|(observed, admissions)| {
-                lifecycle
-                    .running(session_id)
-                    .is_none_or(|(lease, _)| &lease != observed || lease.admissions() != admissions)
+            // Worker events take their seq under this lock, so one the drain took either moved
+            // the counter or still keeps it busy.
+            if observed.is_some_and(|observed| {
+                lifecycle.running(session_id).is_none_or(|(lease, _)| {
+                    &lease != observed.lease || lease.admissions() != observed.admissions
+                }) || observed.latest_seq.is_some_and(|seq| {
+                    self.latest_seq(session_id) != seq
+                        || observed
+                            .lease
+                            .retirement()
+                            .drain_busy
+                            .load(std::sync::atomic::Ordering::Acquire)
+                })
             }) {
                 return Err(SupervisorError::Superseded(session_id.into()));
             }
@@ -1077,6 +1100,9 @@ impl<S: BroadcastSink> Supervisor<S> {
                 }
                 drop(workers);
                 worker_registry::clear_restart_marker(session_id);
+                if let Some(identity) = identity {
+                    self.process_control.capture_stop(identity);
+                }
                 retire_registered_clients(&self.lifecycle, &lease).await;
                 let settlement = tear_down_lease(&*self.process_control, &lease, false).await;
                 self.settle_sweeping_if_owed(&lease, settlement).await;
@@ -1144,6 +1170,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 drop(workers);
                 worker_registry::clear_restart_marker(session_id);
                 if let Some(lease) = lease {
+                    self.process_control.capture_stop(identity);
                     retire_registered_clients(&self.lifecycle, &lease).await;
                     let settlement = tear_down_lease(&*self.process_control, &lease, false).await;
                     self.settle_sweeping_if_owed(&lease, settlement).await;
@@ -1234,7 +1261,7 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 
     /// Settles the `Stopped` owed for one session. False while it stays owed.
-    pub(crate) async fn settle_owed_stop(&self, session_id: &str) -> bool {
+    pub async fn settle_owed_stop(&self, session_id: &str) -> bool {
         // The worker gate excludes admission between the lease check and the append.
         let _workers = self.workers.lock().await;
         self.settle_orphan_stop(session_id)
@@ -1517,7 +1544,7 @@ pub(super) async fn release_scope(control: &Arc<dyn ProcessControl>, lease: &Lea
 fn is_test_worker(handle: &WorkerHandle) -> bool {
     match handle.kind {
         WorkerKind::Runner { .. } | WorkerKind::Attached => false,
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         WorkerKind::Stdio => true,
     }
 }

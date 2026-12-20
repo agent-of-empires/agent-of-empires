@@ -95,16 +95,16 @@ pub struct WorkspaceInfo {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct SandboxStoreTransitionPath {
+pub struct SandboxStoreTransitionPath {
     pub(crate) source: PathBuf,
     pub(crate) destination: PathBuf,
 }
 
 /// The runtime endpoint and container ID a sandbox container was built or adopted on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct SandboxPin {
-    pub(crate) runtime: crate::containers::RuntimeExecutionSnapshot,
-    pub(crate) container_id: String,
+pub struct SandboxPin {
+    pub runtime: crate::containers::RuntimeExecutionSnapshot,
+    pub container_id: String,
 }
 
 /// A directory's device and inode, so a path later pointing at another directory is detectable.
@@ -203,7 +203,7 @@ where
 
 /// Session ids parked by an engine swap so swapping back resumes the old conversation.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct PriorToolSession {
+pub struct PriorToolSession {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) agent_session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -230,7 +230,7 @@ impl PriorToolSession {
 /// cannot silently break existing `sessions.json` deserialisation.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", content = "value")]
-pub(crate) enum ResumeIntent {
+pub enum ResumeIntent {
     /// Fall back to the poller's observed `agent_session_id`.
     #[default]
     #[serde(rename = "Default")]
@@ -258,7 +258,7 @@ impl ResumeIntent {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct PrimeAgentCapturePlan {
+pub struct PrimeAgentCapturePlan {
     pub(crate) store: PathBuf,
     pub(crate) session_dir: PathBuf,
     pub(crate) container_session_dir: PathBuf,
@@ -267,7 +267,7 @@ pub(crate) struct PrimeAgentCapturePlan {
 
 /// The exact directory from which a pane publishes its conversation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) enum SessionSidecarSource {
+pub enum SessionSidecarSource {
     HostHooks(PathBuf),
     SandboxDir(PathBuf),
 }

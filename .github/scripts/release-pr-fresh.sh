@@ -40,6 +40,12 @@ for record in sys.stdin.read().split("\x1e"):
 ' "$TOML"
 }
 
+# retry <command...>: a stalled github.com connection holds git for 300 s.
+retry() {
+  local limit="${TRY_SECONDS:-60}"
+  timeout "$limit" "$@" || timeout "$limit" "$@" || timeout "$limit" "$@"
+}
+
 # gate <branch> <same repo> <pr head> <group head>
 # Same rule as release-plz.yml's Tag release job.
 gate() {
@@ -48,7 +54,7 @@ gate() {
     return 0
   fi
   if [ "$(git rev-parse --is-shallow-repository)" = true ]; then
-    git fetch -q --no-tags --unshallow origin "$3" "$4" || return 2
+    retry git fetch -q --no-tags --unshallow origin "$3" "$4" || return 2
   fi
   local missed count
   # Explicit: callers in `||` context run this with errexit off.
@@ -68,7 +74,7 @@ run() {
   local pr branch same_repo head
   pr="$(pr_number "$HEAD_REF")"
   IFS=$'\t' read -r branch same_repo head < <(
-    gh pr view "$pr" -R "$GITHUB_REPOSITORY" --json headRefName,headRefOid,isCrossRepository \
+    retry gh pr view "$pr" -R "$GITHUB_REPOSITORY" --json headRefName,headRefOid,isCrossRepository \
       --jq '[.headRefName, (.isCrossRepository | not | tostring), .headRefOid] | @tsv'
   )
   gate "$branch" "$same_repo" "$head" "$GROUP_HEAD"
@@ -130,6 +136,17 @@ self_test() {
   gate feature/x true "$rel" "$stale" >/dev/null || fail "gated a non-release branch"
   gate release-plz-x false "$rel" "$stale" >/dev/null || fail "gated a fork PR"
   ok "skips non-release PRs"
+  # A git whose first fetch never answers.
+  git tag fresh "$fresh"
+  git clone -q --depth=1 --branch fresh "file://$dir" "$dir/shallow" 2>/dev/null
+  mkdir "$dir/bin"
+  printf '#!/bin/sh\nif [ "$1" = fetch ] && mkdir "%s/stalled" 2>/dev/null; then sleep 8; exit 1; fi\nexec "%s" "$@"\n' \
+    "$dir" "$(command -v git)" >"$dir/bin/git"
+  chmod +x "$dir/bin/git"
+  (cd "$dir/shallow" && git -C "$dir" config uploadpack.allowAnySHA1InWant true &&
+    PATH="$dir/bin:$PATH" TRY_SECONDS=2 gate release-plz-x true "$rel" "$fresh" >/dev/null 2>&1) ||
+    fail "gave up after one stalled fetch"
+  ok "retries a stalled fetch"
   trap - EXIT
   rm -rf "$dir"
   echo "self-test passed."

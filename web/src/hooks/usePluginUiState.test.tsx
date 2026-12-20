@@ -85,6 +85,46 @@ describe("usePluginUiState hung request", () => {
   });
 });
 
+describe("usePluginUiState capability revisions", () => {
+  it("publishes the registry and config revisions even when UI entries stay empty", async () => {
+    const { result } = mountPolling(
+      { ...snapshot(), registry_revision: 4, config_revision: 7 },
+      { ...snapshot(), registry_revision: 5, config_revision: 8 },
+    );
+    await tick(0);
+    expect(result.current.registryRevision).toBe(4);
+    expect(result.current.configRevision).toBe(7);
+    await tick(3000);
+    expect(result.current.registryRevision).toBe(5);
+    expect(result.current.configRevision).toBe(8);
+  });
+});
+
+describe("usePluginUiState identity", () => {
+  it("keeps each unchanged value across polls and replaces a changed one", async () => {
+    const badge = { plugin_id: "acme.kit", slot: "row-badge", id: "b", session_id: "s1", payload: { text: "1" } };
+    const page = { plugin_id: "acme.kit", id: "p", title: "Kit", icon: null, url: "/p", capabilities: [] };
+    const poll = (rev: number): PluginUiState => ({
+      ...snapshot(),
+      entries: [badge],
+      revisions: { "acme.kit": { s1: rev } },
+      pages: [page],
+    });
+    const { result } = mountPolling(poll(1), poll(1), poll(2));
+    await tick(0);
+    const first = result.current;
+
+    await tick(3000);
+    expect(result.current.entries).toBe(first.entries);
+    expect(result.current.revisions).toBe(first.revisions);
+    expect(result.current.pages).toBe(first.pages);
+
+    await tick(3000);
+    expect(result.current.revisions).toEqual({ "acme.kit": { s1: 2 } });
+    expect(result.current.entries).toBe(first.entries);
+  });
+});
+
 describe("usePluginUiState generation", () => {
   const revised = (revisions: Record<string, Record<string, number>>): PluginUiState => ({
     ...snapshot(),

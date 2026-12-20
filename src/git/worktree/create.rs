@@ -1,8 +1,9 @@
 //! `create_worktree`: fetching the base, resolving the branch, checkout and
 //! submodule initialisation.
 
-use std::path::Path;
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
 use regex::Regex;
@@ -11,6 +12,13 @@ use super::branch::DefaultBranchInfo;
 use super::{path_str, GitWorktree, FETCH_REMOTE};
 use crate::git::error::{GitError, Result};
 use crate::git::open_repo_at;
+
+#[derive(Clone, Copy)]
+enum BranchMode {
+    Reuse,
+    Create,
+    Attach { create_branch: bool, reserved: bool },
+}
 
 /// Redacts the userinfo of `scheme://user:token@host` URLs, which git echoes
 /// in fetch errors, before stderr is logged or shown.
@@ -41,6 +49,135 @@ enum FetchOutcome {
     Failed(String),
     Skipped(String),
     TimedOut,
+}
+
+type FetchKey = (PathBuf, String, String);
+
+/// One slot per key; each variant carries when its fetch started.
+enum FetchSlot {
+    InFlight(Instant, Arc<FetchFlight>),
+    Done(Instant, FetchOutcome),
+}
+
+impl FetchSlot {
+    fn started(&self) -> Instant {
+        match self {
+            FetchSlot::InFlight(started, _) | FetchSlot::Done(started, _) => *started,
+        }
+    }
+}
+
+struct FetchFlight {
+    outcome: Mutex<Option<FetchOutcome>>,
+    ready: Condvar,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The lock for one repo's shared `.git`. `git worktree add` and `git submodule
+/// init` write it, and git fails with `could not lock config file` instead of
+/// waiting, so concurrent creates in one repo take turns. Never held across a
+/// fetch or a clone.
+fn repo_lock(repo: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let key = std::fs::canonicalize(repo).unwrap_or_else(|_| repo.to_path_buf());
+    let mut locks = lock(LOCKS.get_or_init(Default::default));
+    locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+    locks.entry(key).or_default().clone()
+}
+
+/// Publishes the leader's outcome and wakes followers, also when the leader unwinds.
+struct FlightLeader<'a> {
+    slots: &'a Mutex<HashMap<FetchKey, FetchSlot>>,
+    key: FetchKey,
+    started: Instant,
+    flight: Arc<FetchFlight>,
+    outcome: Option<FetchOutcome>,
+}
+
+impl Drop for FlightLeader<'_> {
+    fn drop(&mut self) {
+        let outcome = self
+            .outcome
+            .take()
+            .unwrap_or_else(|| FetchOutcome::Failed("git fetch aborted".to_string()));
+        let mut slots = lock(self.slots);
+        match outcome {
+            FetchOutcome::Ok => {
+                if slots
+                    .get(&self.key)
+                    .is_none_or(|slot| slot.started() <= self.started)
+                {
+                    slots.insert(
+                        self.key.clone(),
+                        FetchSlot::Done(self.started, outcome.clone()),
+                    );
+                }
+            }
+            _ => {
+                if matches!(slots.get(&self.key),
+                    Some(FetchSlot::InFlight(_, flight)) if Arc::ptr_eq(flight, &self.flight))
+                {
+                    slots.remove(&self.key);
+                }
+            }
+        }
+        drop(slots);
+        *lock(&self.flight.outcome) = Some(outcome);
+        self.flight.ready.notify_all();
+    }
+}
+
+/// Runs `fetch` once per key across concurrent callers. A caller takes the outcome of
+/// a fetch in flight, or a successful finished one, only if it started at or after
+/// `requested`; otherwise it runs its own.
+fn single_flight_fetch(
+    slots: &Mutex<HashMap<FetchKey, FetchSlot>>,
+    key: FetchKey,
+    requested: Instant,
+    fetch: impl FnOnce() -> FetchOutcome,
+) -> FetchOutcome {
+    let mut guard = lock(slots);
+    match guard.get(&key) {
+        Some(FetchSlot::Done(started, outcome)) if *started >= requested => return outcome.clone(),
+        Some(FetchSlot::InFlight(started, flight)) if *started >= requested => {
+            let flight = Arc::clone(flight);
+            drop(guard);
+            let mut outcome = lock(&flight.outcome);
+            while outcome.is_none() {
+                outcome = flight
+                    .ready
+                    .wait(outcome)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            return outcome.clone().expect("loop exits once set");
+        }
+        _ => {}
+    }
+    let flight = Arc::new(FetchFlight {
+        outcome: Mutex::new(None),
+        ready: Condvar::new(),
+    });
+    let started = Instant::now();
+    guard.insert(
+        key.clone(),
+        FetchSlot::InFlight(started, Arc::clone(&flight)),
+    );
+    drop(guard);
+    let mut leader = FlightLeader {
+        slots,
+        key,
+        started,
+        flight,
+        outcome: None,
+    };
+    let outcome = fetch();
+    leader.outcome = Some(outcome.clone());
+    outcome
 }
 
 impl GitWorktree {
@@ -96,7 +233,13 @@ impl GitWorktree {
 
     /// Fetches `branch` and records a non-`Ok` outcome as a warning. A repo
     /// without `remote` has nothing to fetch, so that is not a warning.
-    fn fetch_with_warning(&self, warnings: &mut Vec<String>, remote: &str, branch: &str) {
+    fn fetch_with_warning(
+        &self,
+        warnings: &mut Vec<String>,
+        remote: &str,
+        branch: &str,
+        requested: Instant,
+    ) {
         let has_remote = open_repo_at(&self.repo_path).map_or(true, |repo| {
             !matches!(repo.find_remote(remote), Err(e) if e.code() == git2::ErrorCode::NotFound)
         });
@@ -104,7 +247,17 @@ impl GitWorktree {
             tracing::info!(target: "git.worktree", "git fetch skipped: no remote {remote}");
             return;
         }
-        let detail = match self.fetch_branch(remote, branch) {
+        static FETCHES: OnceLock<Mutex<HashMap<FetchKey, FetchSlot>>> = OnceLock::new();
+        let repo =
+            std::fs::canonicalize(&self.repo_path).unwrap_or_else(|_| self.repo_path.clone());
+        let key = (repo, remote.to_string(), branch.to_string());
+        let outcome = single_flight_fetch(
+            FETCHES.get_or_init(Default::default),
+            key,
+            requested,
+            || self.fetch_branch(remote, branch),
+        );
+        let detail = match outcome {
             FetchOutcome::Ok => return,
             FetchOutcome::Failed(msg) | FetchOutcome::Skipped(msg) => msg,
             FetchOutcome::TimedOut => "timed out after 10s".to_string(),
@@ -134,9 +287,12 @@ impl GitWorktree {
             create_branch,
             base_branch,
             &mut super::WorktreeCreation::default(),
+            None,
         )
     }
 
+    /// `requested` is when the caller asked for the create; a fetch that started
+    /// before it is never reused. `None` means when the fetch step starts.
     pub(crate) fn create_worktree_tracked(
         &self,
         branch: &str,
@@ -144,15 +300,55 @@ impl GitWorktree {
         create_branch: bool,
         base_branch: Option<&str>,
         created: &mut super::WorktreeCreation,
+        requested: Option<Instant>,
     ) -> Result<Vec<String>> {
+        let mode = if create_branch {
+            BranchMode::Create
+        } else {
+            BranchMode::Reuse
+        };
+        self.prepare_worktree(branch, path, mode, base_branch, created, requested)
+            .map(|(warnings, _)| warnings)
+    }
+
+    /// Set up a checkout without publishing a new branch until attachment is ready.
+    pub(crate) fn prepare_attachment_worktree(
+        &self,
+        branch: &str,
+        path: &Path,
+        create_branch: bool,
+        base_branch: Option<&str>,
+        created: &mut super::WorktreeCreation,
+        reserved: bool,
+    ) -> Result<(Vec<String>, Option<git2::Oid>)> {
+        let mode = BranchMode::Attach {
+            create_branch,
+            reserved,
+        };
+        self.prepare_worktree(branch, path, mode, base_branch, created, None)
+    }
+
+    fn prepare_worktree(
+        &self,
+        branch: &str,
+        path: &Path,
+        mode: BranchMode,
+        base_branch: Option<&str>,
+        created: &mut super::WorktreeCreation,
+        requested: Option<Instant>,
+    ) -> Result<(Vec<String>, Option<git2::Oid>)> {
         *created = super::WorktreeCreation::default();
-        let total_start = Instant::now();
+        let total_start = requested.unwrap_or_else(Instant::now);
         let mut warnings: Vec<String> = Vec::new();
         tracing::info!(target: "git.worktree",
             "worktree create: start branch={} path={}", branch, path.display());
 
-        if path.exists() {
-            return Err(GitError::WorktreeAlreadyExists(path.to_path_buf()));
+        let reserved = matches!(mode, BranchMode::Attach { reserved: true, .. });
+        match path.symlink_metadata() {
+            Ok(metadata) if reserved && metadata.is_dir() && path.read_dir()?.next().is_none() => {}
+            Ok(_) => return Err(GitError::WorktreeAlreadyExists(path.to_path_buf())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
         }
 
         // A stale entry at exactly this path may be one aoe locked, and prune
@@ -162,24 +358,53 @@ impl GitWorktree {
         self.prune_worktrees()?;
         tracing::info!(target: "git.worktree", "worktree create: prune done in {:?}", t.elapsed());
 
+        let create_branch = matches!(
+            mode,
+            BranchMode::Create
+                | BranchMode::Attach {
+                    create_branch: true,
+                    ..
+                }
+        );
+        let mut deferred_tip = None;
         let t = Instant::now();
+        let requested = requested.unwrap_or(t);
         if create_branch {
-            let base = self.fetch_base(&mut warnings, base_branch);
+            let base = self.fetch_base(&mut warnings, base_branch, requested);
             tracing::info!(target: "git.worktree", "worktree create: fetch step done in {:?}", t.elapsed());
             let t = Instant::now();
-            self.create_branch_from_base(branch, base)?;
-            created.branch_created = true;
+            let repo = open_repo_at(&self.repo_path)?;
+            let tip = Self::resolve_branch_base(&repo, base)?;
+            if matches!(mode, BranchMode::Create) {
+                repo.branch(branch, &repo.find_commit(tip)?, false)?;
+                created.branch_created = Some(tip);
+            } else {
+                deferred_tip = Some(tip);
+            }
             tracing::info!(target: "git.worktree", "worktree create: branch resolve done in {:?}", t.elapsed());
         } else {
-            self.fetch_with_warning(&mut warnings, FETCH_REMOTE, branch);
+            self.fetch_with_warning(&mut warnings, FETCH_REMOTE, branch, requested);
             tracing::info!(target: "git.worktree", "worktree create: fetch step done in {:?}", t.elapsed());
             let t = Instant::now();
             self.ensure_branch_exists(branch)?;
             tracing::info!(target: "git.worktree", "worktree create: branch resolve done in {:?}", t.elapsed());
         }
 
-        self.add_worktree(branch, path, &mut warnings)?;
+        // `^{commit}` cannot be a branch name; Git creates a detached checkout.
+        let detached_revision = deferred_tip.map(|tip| format!("{tip}^{{commit}}"));
+        let target = detached_revision.as_deref().unwrap_or(branch);
+        let confirmed = match self.add_worktree(target, path, &mut warnings) {
+            Ok(confirmed) => confirmed,
+            Err(error) => {
+                created.checkout_uncertain = path
+                    .read_dir()
+                    .map(|mut entries| entries.next().is_some() || !reserved)
+                    .unwrap_or_else(|probe| probe.kind() != std::io::ErrorKind::NotFound);
+                return Err(error);
+            }
+        };
         created.checkout_created = true;
+        created.checkout_uncertain = !confirmed;
 
         // Relative, so the checkout resolves when mounted elsewhere.
         let t = Instant::now();
@@ -213,7 +438,7 @@ impl GitWorktree {
             path.display(),
             warnings.len()
         );
-        Ok(warnings)
+        Ok((warnings, deferred_tip))
     }
 
     /// Fetches the base for a new branch. An explicit base uses the freshest
@@ -223,6 +448,7 @@ impl GitWorktree {
         &self,
         warnings: &mut Vec<String>,
         base_branch: Option<&str>,
+        requested: Instant,
     ) -> (String, Option<String>, bool) {
         let (base, remote, explicit) = match base_branch.map(str::trim) {
             Some(base) if !base.is_empty() => {
@@ -238,7 +464,8 @@ impl GitWorktree {
                 (info.name, info.remote, false)
             }
         };
-        self.fetch_with_warning(warnings, remote.as_deref().unwrap_or(FETCH_REMOTE), &base);
+        let remote_name = remote.as_deref().unwrap_or(FETCH_REMOTE);
+        self.fetch_with_warning(warnings, remote_name, &base, requested);
         (base, remote, explicit)
     }
 
@@ -246,12 +473,10 @@ impl GitWorktree {
     /// `<base>`. An explicit base that resolves to none of them is
     /// `BranchNotFound` so a typo cannot anchor a session to a bystander
     /// commit; an autodetected one falls back to HEAD, then any local branch.
-    fn create_branch_from_base(
-        &self,
-        branch: &str,
+    fn resolve_branch_base(
+        repo: &git2::Repository,
         (base, base_remote, explicit): (String, Option<String>, bool),
-    ) -> Result<()> {
-        let repo = open_repo_at(&self.repo_path)?;
+    ) -> Result<git2::Oid> {
         let branch_tip = |name: &str, kind| {
             repo.find_branch(name, kind)
                 .ok()
@@ -269,7 +494,7 @@ impl GitWorktree {
         })
         .or_else(|| branch_tip(&base, git2::BranchType::Local));
 
-        let commit_oid = match direct_match {
+        Ok(match direct_match {
             Some(oid) => oid,
             None if explicit => return Err(GitError::BranchNotFound(base)),
             None => repo
@@ -285,9 +510,7 @@ impl GitWorktree {
                 .ok_or_else(|| {
                     GitError::WorktreeCommandFailed("No commits found to branch from".to_string())
                 })?,
-        };
-        repo.branch(branch, &repo.find_commit(commit_oid)?, false)?;
-        Ok(())
+        })
     }
 
     /// An existing branch must be local or on some remote.
@@ -318,12 +541,16 @@ impl GitWorktree {
     /// `git worktree add`. Repo hooks never run: a sandbox could have written
     /// them. A failure after the checkout exists leaves a usable worktree, so
     /// it becomes a warning.
-    fn add_worktree(&self, branch: &str, path: &Path, warnings: &mut Vec<String>) -> Result<()> {
+    fn add_worktree(&self, branch: &str, path: &Path, warnings: &mut Vec<String>) -> Result<bool> {
         let t = Instant::now();
-        let output = crate::git::command::run_git(
-            &self.repo_path,
-            ["worktree", "add", path_str(path)?, branch],
-        )?;
+        let output = {
+            let repo = repo_lock(&self.repo_path);
+            let _held = lock(&repo);
+            crate::git::command::run_git(
+                &self.repo_path,
+                ["worktree", "add", path_str(path)?, branch],
+            )?
+        };
         let add_elapsed = t.elapsed();
 
         if !output.status.success() {
@@ -363,7 +590,7 @@ impl GitWorktree {
                 if stats.capped { ", walk capped" } else { "" }
             );
         }
-        Ok(())
+        Ok(output.status.success())
     }
 
     fn initialize_submodules(&self, worktree_path: &Path) -> Result<String> {
@@ -380,15 +607,28 @@ impl GitWorktree {
             .unwrap_or(0);
 
         // `-c` flags reach the child clones through `GIT_CONFIG_PARAMETERS`.
-        let mut args: Vec<String> = Vec::new();
-        #[cfg(test)]
-        for config in &self.submodule_config {
-            args.push("-c".to_string());
-            args.push(config.clone());
-        }
-        args.extend(["submodule", "update", "--init", "--recursive"].map(String::from));
-
-        let output = crate::git::command::run_git(worktree_path, &args)?;
+        let run = |subcommand: &[&str]| {
+            let mut args: Vec<String> = Vec::new();
+            #[cfg(test)]
+            for config in &self.submodule_config {
+                args.push("-c".to_string());
+                args.push(config.clone());
+            }
+            args.extend(subcommand.iter().map(|arg| arg.to_string()));
+            crate::git::command::run_git(worktree_path, &args)
+        };
+        // `init` registers each URL in the shared config, so it takes the repo
+        // lock; the clones in `update` do not. `--init` there only reaches nested ones.
+        let init = {
+            let repo = repo_lock(&self.repo_path);
+            let _held = lock(&repo);
+            run(&["submodule", "init"])?
+        };
+        let output = if init.status.success() {
+            run(&["submodule", "update", "--init", "--recursive"])?
+        } else {
+            init
+        };
         if output.status.success() {
             return Ok(format!("initialized count={}", submodule_count));
         }
@@ -398,6 +638,7 @@ impl GitWorktree {
         } else {
             stderr
         };
+        let message = sanitize_remote_credentials(&message);
         let lower = message.to_ascii_lowercase();
         if lower.contains("transport 'file' not allowed")
             || lower.contains("transport \"file\" not allowed")
@@ -471,7 +712,101 @@ pub(super) mod tests {
     use crate::git::test_support::{commit, init_repo, run_git};
     use git2::{BranchType, Oid, Repository};
     use std::path::PathBuf;
+    use std::time::Duration;
     use tempfile::TempDir;
+
+    #[test]
+    fn a_fetch_is_shared_only_with_creates_requested_before_it_started() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let slots = Mutex::new(HashMap::new());
+        let runs = AtomicUsize::new(0);
+        let key = || {
+            (
+                PathBuf::from("/repo"),
+                "origin".to_string(),
+                "main".to_string(),
+            )
+        };
+        let fetch = |outcome: FetchOutcome| {
+            runs.fetch_add(1, Ordering::SeqCst);
+            outcome
+        };
+        let requested = Instant::now();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (slots, fetch) = (&slots, &fetch);
+        std::thread::scope(|scope| {
+            let leader = scope.spawn(move || {
+                single_flight_fetch(slots, key(), requested, || {
+                    started_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                    fetch(FetchOutcome::Ok)
+                })
+            });
+            started_rx.recv().unwrap();
+            let follower = scope.spawn(|| {
+                single_flight_fetch(slots, key(), requested, || fetch(FetchOutcome::TimedOut))
+            });
+            let deadline = Instant::now() + Duration::from_secs(10);
+            // map + leader + follower: the follower holds the flight before the leader ends.
+            while !matches!(lock(slots).get(&key()),
+                Some(FetchSlot::InFlight(_, flight)) if Arc::strong_count(flight) >= 3)
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "follower never joined the flight"
+                );
+                std::thread::yield_now();
+            }
+            release_tx.send(()).unwrap();
+            assert_eq!(leader.join().unwrap(), FetchOutcome::Ok);
+            assert_eq!(follower.join().unwrap(), FetchOutcome::Ok);
+        });
+        assert_eq!(slots.lock().unwrap().len(), 1);
+        let call = |requested| {
+            single_flight_fetch(slots, key(), requested, || fetch(FetchOutcome::TimedOut))
+        };
+        assert_eq!(
+            call(requested),
+            FetchOutcome::Ok,
+            "requested before the fetch started"
+        );
+        let later = Instant::now()
+            .checked_add(Duration::from_millis(1))
+            .unwrap();
+        assert_eq!(
+            call(later),
+            FetchOutcome::TimedOut,
+            "requested after: runs its own"
+        );
+        // A create that arrives while an older fetch runs must not join it.
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            let older = Instant::now()
+                .checked_add(Duration::from_millis(1))
+                .unwrap();
+            let leader = scope.spawn(move || {
+                single_flight_fetch(slots, key(), older, || {
+                    started_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                    fetch(FetchOutcome::Ok)
+                })
+            });
+            started_rx.recv().unwrap();
+            let arrived = Instant::now()
+                .checked_add(Duration::from_millis(1))
+                .unwrap();
+            assert_eq!(
+                call(arrived),
+                FetchOutcome::TimedOut,
+                "arrived while an older fetch ran: runs its own"
+            );
+            release_tx.send(()).unwrap();
+            assert_eq!(leader.join().unwrap(), FetchOutcome::Ok);
+        });
+        assert_eq!(runs.load(Ordering::SeqCst), 4);
+    }
 
     fn branch_tip(repo: &Repository, name: &str) -> Oid {
         repo.find_branch(name, BranchType::Local)

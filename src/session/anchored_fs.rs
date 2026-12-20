@@ -21,7 +21,7 @@ static FILE_EXCHANGE_DEVICES: LazyLock<parking_lot::Mutex<HashSet<libc::dev_t>>>
     LazyLock::new(parking_lot::Mutex::default);
 
 #[derive(Debug)]
-pub(crate) struct AnchoredDir {
+pub struct AnchoredDir {
     root: PathBuf,
     fd: OwnedFd,
 }
@@ -31,21 +31,21 @@ pub(crate) struct FilePublication<'a> {
     pub(crate) validate: &'a dyn Fn() -> Result<()>,
 }
 
-pub(crate) struct FileExchange<'a> {
-    pub(crate) validate: &'a dyn Fn() -> Result<()>,
-    pub(crate) version: &'a dyn Fn(&mut File) -> Result<Option<String>>,
-    pub(crate) expected: &'a str,
+pub struct FileExchange<'a> {
+    pub validate: &'a dyn Fn() -> Result<()>,
+    pub version: &'a dyn Fn(&mut File) -> Result<Option<String>>,
+    pub expected: &'a str,
 }
 
 #[derive(Debug)]
-pub(crate) enum FileExchangeResult {
+pub enum FileExchangeResult {
     Saved,
     Conflict { preserved: Option<PathBuf> },
 }
 
 #[derive(Debug, thiserror::Error)]
 #[error("{0:#}")]
-pub(crate) struct FileExchangeUncertain(anyhow::Error);
+pub struct FileExchangeUncertain(anyhow::Error);
 
 struct FileStage<'a> {
     directory: &'a OwnedFd,
@@ -71,7 +71,6 @@ impl<'a> FileStage<'a> {
             cleanup: true,
         };
         std::io::copy(reader, &mut stage.file).context("copying anchored file stage")?;
-        stage.file.sync_all()?;
         Ok(stage)
     }
 }
@@ -103,9 +102,9 @@ fn same_inode(left: &FileStat, right: &FileStat) -> bool {
     left.st_dev == right.st_dev && left.st_ino == right.st_ino
 }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FileExchangePhase {
+pub enum FileExchangePhase {
     Staged,
     BeforeExchange,
     AfterExchange,
@@ -114,10 +113,10 @@ pub(crate) enum FileExchangePhase {
     Probe,
 }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 type FileExchangeHook = Box<dyn Fn(FileExchangePhase, &Path, &Path)>;
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 fn file_exchange_hook(phase: FileExchangePhase, target: &Path, staged: &Path) {
     FILE_EXCHANGE_HOOK.with(|hook| {
         if let Some(hook) = hook.borrow().as_ref() {
@@ -126,19 +125,22 @@ fn file_exchange_hook(phase: FileExchangePhase, target: &Path, staged: &Path) {
     });
 }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 thread_local! {
     pub(crate) static FILE_EXCHANGE_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    pub(crate) static FILE_EXCHANGE_HOOK: std::cell::RefCell<Option<FileExchangeHook>> = const { std::cell::RefCell::new(None) };
+    pub static FILE_EXCHANGE_HOOK: std::cell::RefCell<Option<FileExchangeHook>> = const { std::cell::RefCell::new(None) };
     /// Runs between the replace and its post-check in `publish_staged`.
     static AFTER_REPLACE: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
-    pub(crate) static FAIL_SYNC_ONCE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    pub static FAIL_SYNC_ONCE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    /// Full flushes `publish_file` issued, and barriers `AnchoredDir::barrier` issued.
+    pub(crate) static FILE_FLUSHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static BARRIERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-#[cfg(test)]
-pub(crate) struct ResetExchangeHooks;
+#[cfg(any(test, debug_assertions))]
+pub struct ResetExchangeHooks;
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 impl Drop for ResetExchangeHooks {
     fn drop(&mut self) {
         FILE_EXCHANGE_HOOK.set(None);
@@ -149,7 +151,7 @@ impl Drop for ResetExchangeHooks {
 
 /// A user-managed file link resolved once, without creating directories.
 #[derive(Debug)]
-pub(crate) struct ResolvedDataFile {
+pub struct ResolvedDataFile {
     parent: AnchoredDir,
     leaf: OsString,
     _source: Option<AnchoredDir>,
@@ -166,7 +168,7 @@ pub(crate) struct DataFileStamp {
 }
 
 impl ResolvedDataFile {
-    pub(crate) fn open(path: &Path) -> Result<Self> {
+    pub fn open(path: &Path) -> Result<Self> {
         let parent = path.parent().context("data file needs a parent")?;
         let parent = AnchoredDir::open(if parent.as_os_str().is_empty() {
             Path::new(".")
@@ -225,7 +227,7 @@ impl ResolvedDataFile {
         unreachable!()
     }
 
-    pub(crate) fn same_target(&self, other: &Self) -> Result<bool> {
+    pub fn same_target(&self, other: &Self) -> Result<bool> {
         if self.leaf != other.leaf {
             return Ok(false);
         }
@@ -318,7 +320,7 @@ impl ResolvedDataFile {
         Ok(Some((File::from(fd), length)))
     }
 
-    pub(crate) fn read(&self) -> Result<Option<String>> {
+    pub fn read(&self) -> Result<Option<String>> {
         let Some((mut file, _)) = self.open_read_snapshot()? else {
             return Ok(None);
         };
@@ -367,7 +369,7 @@ impl ResolvedDataFile {
         Ok(())
     }
 
-    pub(crate) fn replace(&self, content: &[u8]) -> Result<()> {
+    pub fn replace(&self, content: &[u8]) -> Result<()> {
         super::storage::replace_anchored_file(
             &self.parent.fd,
             &self.leaf,
@@ -377,7 +379,7 @@ impl ResolvedDataFile {
     }
 
     /// Remove this resolved regular-file slot without following its name.
-    pub(crate) fn remove(&self) -> Result<()> {
+    pub fn remove(&self) -> Result<()> {
         match unlinkat(
             &self.parent.fd,
             self.leaf.as_os_str(),
@@ -405,7 +407,7 @@ impl ResolvedDataFile {
         super::storage::replace_anchored_file(&self.parent.fd, &self.leaf, content, mode)
     }
 
-    pub(crate) fn sync_parent(&self) -> Result<()> {
+    pub fn sync_parent(&self) -> Result<()> {
         self.parent.sync()
     }
 }
@@ -438,13 +440,13 @@ impl AnchoredDir {
         )
     }
 
-    pub(crate) fn same_directory(&self, other: &Self) -> Result<bool> {
+    pub fn same_directory(&self, other: &Self) -> Result<bool> {
         let left = fstat(&self.fd)?;
         let right = fstat(&other.fd)?;
         Ok(left.st_dev == right.st_dev && left.st_ino == right.st_ino)
     }
 
-    pub(crate) fn directory_identity(&self) -> Result<crate::session::DirectoryIdentity> {
+    pub fn directory_identity(&self) -> Result<crate::session::DirectoryIdentity> {
         let (dev, ino) = self.identity()?;
         Ok(crate::session::DirectoryIdentity { dev, ino })
     }
@@ -489,13 +491,13 @@ impl AnchoredDir {
     }
 
     /// Follow ancestors, but never a symlink at the anchor leaf or below it.
-    pub(crate) fn open(path: &Path) -> Result<Self> {
+    pub fn open(path: &Path) -> Result<Self> {
         Self::open_with_root_links(path, false, false)
     }
 
     /// Like `open`, but on Linux a search-only root or parent yields an
     /// `O_PATH` descriptor, which cannot be fsynced.
-    pub(crate) fn open_traversal(path: &Path) -> Result<Self> {
+    pub fn open_traversal(path: &Path) -> Result<Self> {
         Self::open_with_root_links(path, false, true)
     }
 
@@ -570,7 +572,7 @@ impl AnchoredDir {
         Ok(self.root.join(relative))
     }
 
-    pub(crate) fn child(&self, relative: &Path) -> Result<Self> {
+    pub fn child(&self, relative: &Path) -> Result<Self> {
         Ok(Self {
             root: self.root.join(relative),
             fd: self.open_dir(relative)?,
@@ -597,7 +599,7 @@ impl AnchoredDir {
             .ok()
     }
 
-    pub(crate) fn descriptor(&self) -> std::os::fd::BorrowedFd<'_> {
+    pub fn descriptor(&self) -> std::os::fd::BorrowedFd<'_> {
         std::os::fd::AsFd::as_fd(&self.fd)
     }
 
@@ -610,8 +612,8 @@ impl AnchoredDir {
         Ok(())
     }
 
-    pub(crate) fn sync(&self) -> Result<()> {
-        #[cfg(test)]
+    pub fn sync(&self) -> Result<()> {
+        #[cfg(any(test, debug_assertions))]
         if FAIL_SYNC_ONCE.with(|path| {
             let mut path = path.borrow_mut();
             if path.as_deref() == Some(self.path()) {
@@ -624,6 +626,16 @@ impl AnchoredDir {
             bail!("injected anchored directory sync failure");
         }
         nix::unistd::fsync(&self.fd).context("syncing anchored directory")
+    }
+
+    /// Order every write already pushed to the drive beneath this directory
+    /// ahead of whatever follows, such as the rename that publishes a staged
+    /// tree. One call covers the whole tree; see `store_fs::barrier`.
+    pub(crate) fn barrier(&self) -> Result<()> {
+        #[cfg(any(test, debug_assertions))]
+        BARRIERS.set(BARRIERS.get() + 1);
+        crate::migrations::store_fs::barrier(&File::from(self.fd.try_clone()?))
+            .context("ordering anchored directory writes")
     }
 
     fn ensure_dir_fd(&self, relative: &Path) -> Result<OwnedFd> {
@@ -911,7 +923,7 @@ impl AnchoredDir {
                 to_leaf.as_os_str(),
             )
             .context("replacing anchored file")?;
-            #[cfg(test)]
+            #[cfg(any(test, debug_assertions))]
             AFTER_REPLACE.with(|hook| hook.borrow().as_ref().map(|hook| hook()));
             if self.regular_modified(&prev)? == Some(observed) {
                 self.remove_file(&prev)?;
@@ -975,6 +987,33 @@ impl AnchoredDir {
             .context("renaming anchored entry without replacement")
     }
 
+    pub(crate) fn check_owner_only(&self) -> Result<()> {
+        let stat = fstat(&self.fd)?;
+        anyhow::ensure!(
+            stat.st_uid == nix::unistd::geteuid().as_raw() && stat.st_mode & 0o077 == 0,
+            "filesystem did not reserve a private attachment directory at {}",
+            self.path().display()
+        );
+        Ok(())
+    }
+
+    /// The destination is an unpublished, owner-only directory reserved by the caller.
+    pub(crate) fn rename_into_private_dir(
+        &self,
+        from: &Path,
+        staging: &Self,
+        leaf: &std::ffi::OsStr,
+    ) -> Result<()> {
+        let (source, from) = self.open_parent(from)?;
+        staging.check_owner_only()?;
+        anyhow::ensure!(
+            staging.entry_stat(Path::new(leaf))?.is_none(),
+            "checkout destination already exists"
+        );
+        renameat(&source, from.as_os_str(), &staging.fd, leaf)
+            .context("moving checkout into the private workspace")
+    }
+
     pub(crate) fn remove_empty_dir(&self, relative: &Path) -> Result<()> {
         let (parent, leaf) = self.open_parent(relative)?;
         unlinkat(&parent, leaf.as_os_str(), UnlinkatFlags::RemoveDir)
@@ -1019,6 +1058,34 @@ impl AnchoredDir {
         replace: bool,
         publication: Option<FilePublication<'_>>,
     ) -> Result<bool> {
+        self.write_file(relative, reader, permissions, replace, publication, true)
+    }
+
+    /// Add a file to a private staged tree that is published later as a
+    /// whole. The file's bytes are pushed to the drive with plain `fsync`
+    /// rather than flushed to the media on their own, and its directory is
+    /// left unsynced: the caller syncs the tree's directories and issues one
+    /// [`Self::barrier`] before the publishing rename. A full flush per file
+    /// is `F_FULLFSYNC` on Apple platforms and made a tree copy cost a flush
+    /// per file (#7327).
+    pub(crate) fn stage_file(
+        &self,
+        relative: &Path,
+        reader: &mut impl Read,
+        permissions: std::fs::Permissions,
+    ) -> Result<bool> {
+        self.write_file(relative, reader, permissions, false, None, false)
+    }
+
+    fn write_file(
+        &self,
+        relative: &Path,
+        reader: &mut impl Read,
+        permissions: std::fs::Permissions,
+        replace: bool,
+        publication: Option<FilePublication<'_>>,
+        flush: bool,
+    ) -> Result<bool> {
         let (parent, leaf) = self.open_parent(relative)?;
         let staging = publication
             .as_ref()
@@ -1028,7 +1095,13 @@ impl AnchoredDir {
             (publication.validate)()?;
         }
         stage.file.set_permissions(permissions)?;
-        stage.file.sync_all()?;
+        if flush {
+            #[cfg(any(test, debug_assertions))]
+            FILE_FLUSHES.set(FILE_FLUSHES.get() + 1);
+            stage.file.sync_all()?;
+        } else {
+            nix::unistd::fsync(&stage.file)?;
+        }
         if replace {
             nix::fcntl::renameat(staging, stage.name.as_os_str(), &parent, leaf.as_os_str())?;
         } else {
@@ -1045,10 +1118,12 @@ impl AnchoredDir {
                 Err(error) => return Err(error).context("publishing anchored file seed"),
             }
         }
-        if publication.is_some() {
-            nix::unistd::fsync(staging)?;
+        if flush {
+            if publication.is_some() {
+                nix::unistd::fsync(staging)?;
+            }
+            nix::unistd::fsync(&parent)?;
         }
-        nix::unistd::fsync(&parent)?;
         Ok(true)
     }
 
@@ -1075,8 +1150,8 @@ impl AnchoredDir {
     }
 
     /// Cache supported devices; probe only scratch entries on a cache miss.
-    pub(crate) fn supports_file_exchange(&self) -> Result<bool> {
-        #[cfg(test)]
+    pub fn supports_file_exchange(&self) -> Result<bool> {
+        #[cfg(any(test, debug_assertions))]
         FILE_EXCHANGE_CHECKS.set(FILE_EXCHANGE_CHECKS.get() + 1);
         self.supports_file_exchange_cached(&FILE_EXCHANGE_DEVICES)
     }
@@ -1092,7 +1167,7 @@ impl AnchoredDir {
         }
         let mut first = FileStage::new(&self.fd, &mut std::io::empty())?;
         let mut second = FileStage::new(&self.fd, &mut std::io::empty())?;
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         file_exchange_hook(
             FileExchangePhase::Probe,
             &self.root,
@@ -1111,7 +1186,7 @@ impl AnchoredDir {
 
     /// Exchange first, verify the displaced version, and undo only our own publication.
     /// Unverified entries remain reachable, including when a writer races the undo.
-    pub(crate) fn exchange_file(
+    pub fn exchange_file(
         &self,
         relative: &Path,
         reader: &mut impl Read,
@@ -1120,11 +1195,11 @@ impl AnchoredDir {
     ) -> Result<FileExchangeResult> {
         let parent = self.child(relative.parent().unwrap_or(Path::new("")))?;
         let leaf = Path::new(relative.file_name().context("file exchange needs a leaf")?);
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         let target_path = parent.path().join(leaf);
         let mut stage = FileStage::new(&parent.fd, reader)?;
         let staged_path = parent.path().join(&stage.name);
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         file_exchange_hook(FileExchangePhase::Staged, &target_path, &staged_path);
         (check.validate)()?;
         stage.file.set_permissions(permissions)?;
@@ -1132,7 +1207,7 @@ impl AnchoredDir {
         let staged_stat = fstat(&stage.file)?;
         let staged_version =
             (check.version)(&mut stage.file)?.context("cannot verify staged file")?;
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         file_exchange_hook(
             FileExchangePhase::BeforeExchange,
             &target_path,
@@ -1150,7 +1225,7 @@ impl AnchoredDir {
             return Err(error).context("exchanging project file");
         }
         let finish = || -> Result<FileExchangeResult> {
-            #[cfg(test)]
+            #[cfg(any(test, debug_assertions))]
             file_exchange_hook(FileExchangePhase::AfterExchange, &target_path, &staged_path);
             let displaced_stat = parent.entry_stat(Path::new(&stage.name))?;
             let read_version = |name: &Path| -> Result<Option<String>> {
@@ -1178,13 +1253,13 @@ impl AnchoredDir {
                 return Ok(FileExchangeResult::Saved);
             }
             if target_is_ours && displaced_is_observed {
-                #[cfg(test)]
+                #[cfg(any(test, debug_assertions))]
                 file_exchange_hook(FileExchangePhase::BeforeUndo, &target_path, &staged_path);
                 let undo = || -> Result<bool> {
                     if !parent.entry_matches(leaf, &staged_stat)? {
                         return Ok(false);
                     }
-                    #[cfg(test)]
+                    #[cfg(any(test, debug_assertions))]
                     file_exchange_hook(FileExchangePhase::UndoExchange, &target_path, &staged_path);
                     Ok(crate::process::rename_exchange(
                         &parent.fd,

@@ -313,6 +313,33 @@ html[data-ios-standalone] {
   }
 }
 
+/* iOS 26 and later colour the strip behind an installed app's clock from the topmost full-width fixed box at the top
+   edge, if it is over 10px tall. #root fills the screen, and iOS keeps the first colour such a box had, so this one
+   declares the page's top surface, over everything. Clipped to text it has none of, it paints nothing. */
+#top-edge {
+  position: fixed;
+  inset: 0 0 auto;
+  z-index: 2147483647;
+  height: 12px;
+  pointer-events: none;
+  --top-surface: var(--color-surface-900);
+  background-color: var(--top-surface);
+  -webkit-background-clip: text;
+  background-clip: text;
+}
+html[data-page-surface="950"] #top-edge {
+  --top-surface: var(--color-surface-950);
+}
+/* Under a dialog's dim the page's top is darker too. */
+@media (width < 48rem) {
+  html:has(.page-dim:not(.invisible, .invisible *, [hidden] > *)) #top-edge {
+    background-color: color-mix(in srgb, #000 60%, var(--top-surface));
+  }
+  html:has(.page-dim-image) #top-edge {
+    background-color: color-mix(in srgb, #000 85%, var(--top-surface));
+  }
+}
+
 /* Structured view markdown — assistant-ui's MarkdownTextPrimitive renders
    raw <p>/<ul>/<ol>/<h*>/<blockquote>/<code> elements (no class
    names). Style them via descendant selectors so the prose looks

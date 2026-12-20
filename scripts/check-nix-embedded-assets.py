@@ -33,7 +33,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 # compile roots, not the repo root: scanning `.` as REPO_ROOT would rglob into
 # web/, target/, .git/ and the sibling crates, re-adding the deliberately
 # excluded xtask and double-counting the sub-crates.
-ROOT_PACKAGE_ROOTS = ["src", "build.rs", "build_git_watch.rs"]
+ROOT_PACKAGE_ROOTS = ["src", "build.rs", "build_git_watch.rs", "build_linker.rs"]
 
 # Extensions crane's `commonCargoSources` keeps anywhere in the tree. Kept in
 # sync with lib/fileset/{rust,toml,cargoTomlAndLock}.nix upstream; the flake
@@ -298,6 +298,7 @@ def self_test():
         "src",
         "build.rs",
         "build_git_watch.rs",
+        "build_linker.rs",
         "aoe-settings-derive",
         "aoe-plugin-api",
         "tests",

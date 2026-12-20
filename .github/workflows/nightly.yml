@@ -101,25 +101,17 @@ jobs:
         with:
           ref: ${{ needs.prepare.outputs.sha }}
           persist-credentials: false
-      - uses: actions/setup-node@v7.1.0
-        with:
-          node-version: '22'
-          cache: npm
-          cache-dependency-path: web/package-lock.json
-      - name: Build web frontend
-        working-directory: web
-        run: |
-          npm ci
-          npm run build
       - uses: $/.github/actions/rust-toolchain
       - uses: taiki-e/install-action@v2.90.11
         with:
           tool: cargo-nextest
       - name: Install tmux
         run: sudo apt-get update && sudo apt-get install -y tmux
+      # Only aoe-core: a release build of it has no test helpers, which the root
+      # crate's tests need.
       - name: Run release-profile tests
         run: >
-          cargo nextest run --lib --cargo-profile dev-release --features web --no-tests=fail
+          cargo nextest run -p aoe-core --features vendored --lib --cargo-profile dev-release --no-tests=fail
           -E 'test(resolve_socket) | test(control_protocol)'
 
   build:
@@ -297,10 +289,10 @@ jobs:
           echo "$RUNNER_TEMP/tmux/bin" >> "$GITHUB_PATH"
           test "$("$RUNNER_TEMP/tmux/bin/tmux" -V)" = "tmux ${{ matrix.tmux }}"
       - name: Cargo test (tmux module)
-        run: cargo nextest run --features e2e-tests --lib -E 'test(tmux::)' --no-tests=fail --no-fail-fast
+        run: cargo nextest run --lib -E 'test(tmux::)' --no-tests=fail --no-fail-fast
       - name: Cargo test (live input and hyperlink e2e)
         # A filter that matches nothing still exits 0, so require tests to have run.
         run: |
           set -o pipefail
-          cargo test --features e2e-tests --test e2e -- live_ ignore_direct_input preview_hyperlink tool_sessions::native_attach | tee e2e.log
+          cargo test --test e2e -- live_ ignore_direct_input preview_hyperlink tool_sessions::native_attach | tee e2e.log
           grep -Eq 'test result: ok\. [1-9][0-9]* passed' e2e.log

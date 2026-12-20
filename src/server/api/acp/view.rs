@@ -807,18 +807,12 @@ fn recorded_outcome(
     }
 }
 
-impl From<crate::session::TerminalHandoffOutcome> for TerminalConversation {
-    fn from(outcome: crate::session::TerminalHandoffOutcome) -> Self {
-        match outcome {
-            crate::session::TerminalHandoffOutcome::Continue => Self::Continue,
-            crate::session::TerminalHandoffOutcome::Fresh => Self::Fresh,
-        }
-    }
-}
-
 /// What a persisted handoff does with the conversation, as it recorded.
 fn handoff_outcome(intent: &HandoffIntent) -> TerminalConversation {
-    intent.outcome.into()
+    match intent.outcome {
+        crate::session::TerminalHandoffOutcome::Continue => TerminalConversation::Continue,
+        crate::session::TerminalHandoffOutcome::Fresh => TerminalConversation::Fresh,
+    }
 }
 
 /// Whether driving a persisted handoff gives the caller what it asked for. No choice drives any.
@@ -1178,6 +1172,7 @@ fn claim_handoff_in(
             op: LifecycleOperation::Launch,
             generation,
             at: crate::time::Timestamp::now(),
+            owner: None,
         });
         row.terminal_handoff
             .as_mut()

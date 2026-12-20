@@ -23,6 +23,7 @@ import { SessionLink } from "../SessionLink";
 import { CopyMarkdownButton } from "./CopyMarkdownButton";
 import { Markdown } from "./Markdown";
 import { MessageCopyMenu } from "./MessageCopyMenu";
+import { MessageTime } from "./MessageTime";
 import { AsyncSubagentCard, SubagentCard, ToolGroupCard } from "./GroupToolCards";
 import { TodoGroupCard } from "./TodoCards";
 import { ToolCard } from "./ToolCards";
@@ -58,7 +59,7 @@ export function SendResultStatus({ rows }: { rows: readonly ActivityRow[] }) {
 function labelsOf(rows: readonly ActivityRow[]): Map<string, string> {
   return new Map(
     rows.flatMap((r): [string, string][] =>
-      r.notSent ? [[r.id, "notSent"]] : r.unconfirmed ? [[r.id, "unconfirmed"]] : [],
+      r.restored ? [] : r.notSent ? [[r.id, "notSent"]] : r.unconfirmed ? [[r.id, "unconfirmed"]] : [],
     ),
   );
 }
@@ -101,6 +102,7 @@ export function UserMessage() {
   const parts = <MessagePrimitive.Parts components={{ Text: UserText, Image: UserImage, File: UserFile }} />;
   return (
     <MessagePrimitive.Root className="group mt-4 flex flex-col items-end gap-1">
+      <MessageTime />
       {(notSent === true || unconfirmed === true) && (
         // Reversed so the label stays flush right with Dismiss before it, and is read first. A label too wide to share
         // its line wraps Dismiss under it, still at the right.
@@ -239,6 +241,7 @@ function UserText({ text }: { text: string }) {
 export function AssistantMessage() {
   return (
     <MessagePrimitive.Root className="acp-copy-host group mt-4 mr-auto w-full">
+      <MessageTime />
       <div className="text-sm text-text-primary leading-relaxed">
         <MessagePrimitive.Parts
           components={{ Text: AssistantText, Reasoning: AssistantReasoning, tools: { Override: AssistantToolCall } }}

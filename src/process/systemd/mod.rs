@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::session::config::SystemdSettings;
 
 #[cfg(unix)]
-pub(crate) mod notify;
+pub mod notify;
 
 pub(crate) const DEFAULT_SLICE_TEMPLATE: &str = "background-aoe-{profile}-{session}.slice";
 const PROFILE_SLICE_TEMPLATE: &str = "background-aoe-{profile}.slice";
@@ -23,10 +23,13 @@ pub(crate) const INJECTED_VAR: &str = "INVOCATION_ID";
 /// systemd's limit for a unit name.
 const UNIT_NAME_MAX: usize = 255;
 /// How long a stopped scope may keep draining its last processes.
-#[cfg(not(test))]
-const SCOPE_DRAIN_WINDOW: Duration = Duration::from_secs(5);
-#[cfg(test)]
-const SCOPE_DRAIN_WINDOW: Duration = Duration::from_millis(500);
+fn scope_drain_window() -> Duration {
+    if crate::test_mode::on() {
+        Duration::from_millis(500)
+    } else {
+        Duration::from_secs(5)
+    }
+}
 
 /// Escapes every character outside `[A-Za-z0-9:.]` as `_xx` per byte. `-`
 /// and `_` are escaped too, so the encoding is injective, never nests a slice
@@ -66,7 +69,7 @@ pub(crate) fn unit_name(session_id: &str, start_ms: u64, namespace: &str) -> Str
     )
 }
 
-pub(crate) fn unit_glob(session_id: &str) -> String {
+pub fn unit_glob(session_id: &str) -> String {
     format!("{}-*.scope", escaped_id(session_id))
 }
 
@@ -128,7 +131,7 @@ fn user_manager_reachable(runtime_dir: Option<&Path>, bus_addr: Option<&str>) ->
 /// Cheap guess that scopes are in use, without calling systemd: Linux,
 /// `enabled` and a reachable user manager per the process environment. Exists
 /// for `aoe list`, which must not run the capability probe.
-pub(crate) fn scopes_expected(enabled: bool) -> bool {
+pub fn scopes_expected(enabled: bool) -> bool {
     let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
     let bus_addr = std::env::var("DBUS_SESSION_BUS_ADDRESS").ok();
     cfg!(target_os = "linux")
@@ -221,7 +224,7 @@ impl Limits {
 }
 
 /// Whether a session in `status` has a live process, and so may have a scope.
-pub(crate) fn has_process(status: crate::session::Status) -> bool {
+pub fn has_process(status: crate::session::Status) -> bool {
     use crate::session::Status;
     !matches!(
         status,
@@ -229,7 +232,7 @@ pub(crate) fn has_process(status: crate::session::Status) -> bool {
     )
 }
 
-pub(crate) fn status_line(running: usize, waiting: usize, idle: usize) -> String {
+pub fn status_line(running: usize, waiting: usize, idle: usize) -> String {
     format!("{running} running, {waiting} waiting, {idle} idle")
 }
 
@@ -247,7 +250,7 @@ static IS_DAEMON: AtomicBool = AtomicBool::new(false);
 /// to its own service with `PartOf=`; a CLI or TUI would bind them to whatever
 /// service happens to run it. Read only by the scope setup, which is inert
 /// outside Linux.
-pub(crate) fn mark_daemon() {
+pub fn mark_daemon() {
     IS_DAEMON.store(true, Ordering::Relaxed);
 }
 
@@ -443,17 +446,21 @@ fn log_probe_failure(limits: &Limits, failure: &ProbeFailure) {
     }
 }
 
-/// `None` outside Linux, under `cfg(test)`, when disabled, or when the probe
+/// `None` outside Linux, in test mode, when disabled, or when the probe
 /// fails. Blocks for up to `PROBE_ATTEMPTS` probes of 5 s each.
+/// Checks test mode on every call, since `test_mode::enable()` may follow the cached probe.
 fn capability() -> Option<&'static Capability> {
     static CAP: OnceLock<Option<Capability>> = OnceLock::new();
+    if crate::test_mode::on() {
+        return None;
+    }
     CAP.get_or_init(probe_capability).as_ref()
 }
 
 /// Retries a timed-out probe (a busy user manager) a few times, so one slow
 /// start does not disable scopes for the whole process.
 fn probe_capability() -> Option<Capability> {
-    if cfg!(test) || !cfg!(target_os = "linux") {
+    if !cfg!(target_os = "linux") {
         return None;
     }
     if !settings().enabled {
@@ -698,7 +705,7 @@ pub(crate) fn retire_scopes(
         .try_for_each(|scope| retire_scope(session_id, scope))
 }
 /// Prove a captured scope empty without selecting any replacement by SID.
-pub(crate) fn scope_stopped(
+pub fn scope_stopped(
     session_id: &str,
     scope: &crate::process::worker_registry::ScopeOwnership,
 ) -> anyhow::Result<bool> {
@@ -812,7 +819,7 @@ fn is_legacy_unit_name(prefix: &str, unit: &str) -> bool {
 /// Teardown scopes for a terminal row. Rows from before scope custody adopt the
 /// units earlier releases named for them, which those releases stopped by the
 /// same glob; any other unknown unit must be proven absent.
-pub(crate) fn resolve_unknown_scopes(
+pub fn resolve_unknown_scopes(
     session_id: &str,
     recorded: Option<&[crate::process::worker_registry::ScopeOwnership]>,
 ) -> anyhow::Result<Vec<crate::process::worker_registry::ScopeOwnership>> {
@@ -868,7 +875,7 @@ pub(crate) fn retire_scope(
         .ok_or_else(|| anyhow::anyhow!("scope stop timed out"))?;
     let mut proven_empty = scope_stopped(session_id, scope)?;
     if output.status.success() {
-        let deadline = std::time::Instant::now() + SCOPE_DRAIN_WINDOW;
+        let deadline = std::time::Instant::now() + scope_drain_window();
         while !proven_empty && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(50));
             proven_empty = scope_stopped(session_id, scope)?;

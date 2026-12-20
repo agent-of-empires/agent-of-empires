@@ -26,6 +26,8 @@ pub enum ContextMenuAction {
     NewFromSelection,
     /// Fork the session into an independent one resuming its conversation.
     Fork,
+    /// Open the Session's associated record at the given index in the browser.
+    OpenSource(usize),
     /// Flip the persisted view between structured (ACP) and tmux terminal.
     /// Confirmed first, since the swap destroys in-flight history.
     SwitchView,
@@ -35,6 +37,10 @@ pub enum ContextMenuAction {
     AddProject,
     /// Open the group-by mode picker (`'g'`).
     OpenGroupPicker,
+    /// Open the selected plugin row's page in the web dashboard.
+    OpenPluginPage,
+    /// Open the plugin manager on the selected row's plugin.
+    PluginSettings,
     /// Pin or unpin the project header (project view only, `'p'`).
     TogglePin,
     /// Purge every trashed session (`aoe session empty-trash`). Confirmed
@@ -44,6 +50,8 @@ pub enum ContextMenuAction {
     RestoreAll,
     /// Collapse or expand the section the menu was opened on.
     ToggleSectionCollapse,
+    /// Hide or unhide the session or group, or unhide the group hiding the session (`'w'`).
+    ToggleHidden,
     /// Restore a trashed session.
     Restore,
     RetryTrash,
@@ -69,6 +77,11 @@ impl ContextMenuAction {
     }
 }
 
+struct ContextSourceLink {
+    url: String,
+    plugin_id: Option<String>,
+}
+
 pub struct SessionMenuTarget {
     pub id: String,
     pub profile: String,
@@ -76,8 +89,15 @@ pub struct SessionMenuTarget {
     pub epoch: Option<String>,
 }
 
+/// The change the hide row names, kept from when the menu opened: another Client can move
+/// the session to a different group before the row is picked.
+pub enum HideTarget {
+    Session { id: String, hidden: bool },
+    Group(crate::daemon::HideGroupBody),
+}
+
 pub struct ContextMenuDialog {
-    items: Vec<(ContextMenuAction, &'static str)>,
+    items: Vec<(ContextMenuAction, String)>,
     /// The highlighted item. Opens at `Some(0)` so Enter submits the first
     /// item, but hover clears it to `None` once the cursor leaves every row.
     highlight: Option<usize>,
@@ -89,12 +109,23 @@ pub struct ContextMenuDialog {
     session_target: Option<SessionMenuTarget>,
     /// The session whose row opened the menu, which the reach row acts on.
     reach_target: Option<String>,
+    /// The associated records `OpenSource` can open, in menu order.
+    source_links: Vec<ContextSourceLink>,
+    /// First visible item, adjusted on render to keep the highlight visible.
+    scroll: usize,
+    hide_target: Option<HideTarget>,
 }
 
-/// The menu item at `(col, row)`, or `None` on any border, past the last item,
-/// or outside `area`. Every border direction is excluded, or a click on the
-/// right-hand border would dispatch the row it sits beside.
-fn row_to_item_idx(area: Rect, items_len: usize, col: u16, row: u16) -> Option<usize> {
+/// The menu item at `(col, row)`, or `None` on any border, past the visible
+/// items, or outside `area`. Every border direction is excluded, or a click on
+/// the right-hand border would dispatch the row it sits beside.
+fn row_to_item_idx(
+    area: Rect,
+    items_len: usize,
+    scroll: usize,
+    col: u16,
+    row: u16,
+) -> Option<usize> {
     if !area.contains(Position::from((col, row))) {
         return None;
     }
@@ -104,11 +135,12 @@ fn row_to_item_idx(area: Rect, items_len: usize, col: u16, row: u16) -> Option<u
         return None;
     }
     let inner_y = area.y.saturating_add(1);
-    let last_item_y = inner_y.saturating_add(items_len as u16);
-    if row < inner_y || row >= last_item_y {
+    let last_inner_y = area.bottom().saturating_sub(1);
+    if row < inner_y || row >= last_inner_y {
         return None;
     }
-    Some((row - inner_y) as usize)
+    let idx = scroll + (row - inner_y) as usize;
+    (idx < items_len).then_some(idx)
 }
 
 impl ContextMenuDialog {
@@ -127,7 +159,7 @@ impl ContextMenuDialog {
         switch_view: Option<bool>,
     ) -> Self {
         let archive_label = if is_archived { "Unarchive" } else { "Archive" };
-        let mut items = vec![
+        let mut items: Vec<(ContextMenuAction, &'static str)> = vec![
             (ContextMenuAction::NewFromSelection, "New Session"),
             (ContextMenuAction::Rename, "Rename"),
             (ContextMenuAction::ToggleArchive, archive_label),
@@ -160,6 +192,27 @@ impl ContextMenuDialog {
         Self::new(anchor, items)
     }
 
+    /// Adds the hide row: before Add project on a session's menu, last on a group's.
+    pub fn with_hide(mut self, target: HideTarget) -> Self {
+        let at = self
+            .items
+            .iter()
+            .position(|(action, _)| *action == ContextMenuAction::AddProject);
+        let label = match (&target, at) {
+            (HideTarget::Session { hidden: true, .. }, _) => "Hide",
+            (HideTarget::Session { hidden: false, .. }, _) => "Unhide",
+            (HideTarget::Group(body), _) if body.hidden => "Hide Group",
+            (HideTarget::Group(_), Some(_)) => "Unhide group",
+            (HideTarget::Group(_), None) => "Unhide Group",
+        };
+        self.items.insert(
+            at.unwrap_or(self.items.len()),
+            (ContextMenuAction::ToggleHidden, label.to_string()),
+        );
+        self.hide_target = Some(target);
+        self
+    }
+
     /// Adds the row that steps the session's own `mcp.access` layer, labelled with the level
     /// it lands on.
     pub fn with_mcp_access(
@@ -180,14 +233,16 @@ impl ContextMenuDialog {
             .iter()
             .position(|(action, _)| *action == ContextMenuAction::SwitchView)
             .unwrap_or(self.items.len());
-        self.items
-            .insert(at, (ContextMenuAction::SetMcpAccess(next), label));
+        self.items.insert(
+            at,
+            (ContextMenuAction::SetMcpAccess(next), label.to_string()),
+        );
         if matches!(level, McpAccess::Profile | McpAccess::Full) {
             self.items.insert(
                 at + 1,
                 (
                     ContextMenuAction::SetMcpAccess(McpAccess::Tree),
-                    "AoE tools reach: set to own tree",
+                    "AoE tools reach: set to own tree".to_string(),
                 ),
             );
         }
@@ -201,9 +256,24 @@ impl ContextMenuDialog {
                 at,
                 (
                     ContextMenuAction::SetMcpAccess(McpAccess::Inherit),
-                    "AoE tools reach: inherit",
+                    "AoE tools reach: inherit".to_string(),
                 ),
             );
+        }
+        self
+    }
+
+    /// Adds rows that open the Session's associated records. Each entry is
+    /// `(label, url, publisher plugin id)`.
+    pub fn with_source_links(
+        mut self,
+        links: impl IntoIterator<Item = (String, String, Option<String>)>,
+    ) -> Self {
+        for (label, url, plugin_id) in links {
+            let index = self.source_links.len();
+            self.source_links.push(ContextSourceLink { url, plugin_id });
+            self.items
+                .push((ContextMenuAction::OpenSource(index), label));
         }
         self
     }
@@ -246,6 +316,21 @@ impl ContextMenuDialog {
         self.reach_target.as_deref()
     }
 
+    pub fn source_url(&self, index: usize) -> Option<&str> {
+        self.source_links.get(index).map(|link| link.url.as_str())
+    }
+
+    /// The record at `index` and its plugin publisher, if any.
+    pub fn source_link(&self, index: usize) -> Option<(&str, Option<&str>)> {
+        self.source_links
+            .get(index)
+            .map(|link| (link.url.as_str(), link.plugin_id.as_deref()))
+    }
+
+    pub fn into_hide_target(self) -> Option<HideTarget> {
+        self.hide_target
+    }
+
     pub fn is_read_only_session_menu(&self) -> bool {
         self.items.iter().all(|(action, _)| {
             matches!(
@@ -254,6 +339,7 @@ impl ContextMenuDialog {
                     | ContextMenuAction::Delete
                     | ContextMenuAction::RetryTrash
                     | ContextMenuAction::NewSession
+                    | ContextMenuAction::OpenSource(_)
                     | ContextMenuAction::OpenSortPicker
                     | ContextMenuAction::OpenGroupPicker
             )
@@ -267,6 +353,17 @@ impl ContextMenuDialog {
                 (ContextMenuAction::NewFromSelection, "New Session"),
                 (ContextMenuAction::Rename, "Rename Group"),
                 (ContextMenuAction::Delete, "Delete Group"),
+            ],
+        )
+    }
+
+    /// Menu for a plugin page's row.
+    pub fn for_plugin_page(anchor: (u16, u16)) -> Self {
+        Self::new(
+            anchor,
+            vec![
+                (ContextMenuAction::OpenPluginPage, "Open in browser"),
+                (ContextMenuAction::PluginSettings, "Plugin settings"),
             ],
         )
     }
@@ -302,6 +399,15 @@ impl ContextMenuDialog {
         )
     }
 
+    /// Menu for the Hidden section header.
+    pub fn for_hidden_section(anchor: (u16, u16), collapsed: bool) -> Self {
+        let collapse_label = if collapsed { "Expand" } else { "Collapse" };
+        Self::new(
+            anchor,
+            vec![(ContextMenuAction::ToggleSectionCollapse, collapse_label)],
+        )
+    }
+
     /// Menu for the Archived section header. Archiving is reversible, so there
     /// is no destructive "empty" action.
     pub fn for_archived_section(anchor: (u16, u16), collapsed: bool) -> Self {
@@ -330,12 +436,18 @@ impl ContextMenuDialog {
 
     fn new(anchor: (u16, u16), items: Vec<(ContextMenuAction, &'static str)>) -> Self {
         Self {
-            items,
+            items: items
+                .into_iter()
+                .map(|(action, label)| (action, label.to_string()))
+                .collect(),
             highlight: Some(0),
             anchor,
             last_area: Rect::default(),
             session_target: None,
             reach_target: None,
+            source_links: Vec::new(),
+            scroll: 0,
+            hide_target: None,
         }
     }
 
@@ -352,7 +464,7 @@ impl ContextMenuDialog {
     /// (action, label) pairs, so a test can assert which menu opened without
     /// rendering.
     #[cfg(test)]
-    pub fn items_for_test(&self) -> &[(ContextMenuAction, &'static str)] {
+    pub fn items_for_test(&self) -> &[(ContextMenuAction, String)] {
         &self.items
     }
 
@@ -370,7 +482,7 @@ impl ContextMenuDialog {
         if !self.last_area.contains(Position::from((col, row))) {
             return None;
         }
-        match row_to_item_idx(self.last_area, self.items.len(), col, row) {
+        match row_to_item_idx(self.last_area, self.items.len(), self.scroll, col, row) {
             None => {
                 // A border or a gap: keep the menu open to try again.
                 Some(DialogResult::Continue)
@@ -397,7 +509,7 @@ impl ContextMenuDialog {
     /// and nothing is armed, so an accidental near-miss can't leave a
     /// misleading row lit for `Enter`.
     pub fn handle_hover(&mut self, col: u16, row: u16) -> bool {
-        let next = row_to_item_idx(self.last_area, self.items.len(), col, row);
+        let next = row_to_item_idx(self.last_area, self.items.len(), self.scroll, col, row);
         if self.highlight == next {
             return false;
         }
@@ -451,6 +563,7 @@ impl ContextMenuDialog {
                         }
                     }
                     'h' | 'H' => Some(ContextMenuAction::ToggleSnooze),
+                    'w' | 'W' => Some(ContextMenuAction::ToggleHidden),
                     'u' | 'U' => Some(ContextMenuAction::ToggleUnread),
                     // `n` opens a new session from whichever new-session entry
                     // the current menu carries: the session/group/project menu
@@ -519,10 +632,23 @@ impl ContextMenuDialog {
         let inner = block.inner(dialog_area);
         frame.render_widget(block, dialog_area);
 
+        let visible_rows = (inner.height as usize).min(self.items.len());
+        self.scroll = self
+            .scroll
+            .min(self.items.len().saturating_sub(visible_rows));
+        if let Some(highlight) = self.highlight.filter(|_| visible_rows > 0) {
+            if highlight < self.scroll {
+                self.scroll = highlight;
+            } else if highlight >= self.scroll + visible_rows {
+                self.scroll = highlight + 1 - visible_rows;
+            }
+        }
         let rows: Vec<Line> = self
             .items
             .iter()
             .enumerate()
+            .skip(self.scroll)
+            .take(visible_rows)
             .map(|(idx, (_, label))| {
                 let style = if Some(idx) == self.highlight {
                     Style::default()
@@ -560,8 +686,90 @@ mod tests {
         menu
     }
 
-    fn labels(menu: &ContextMenuDialog) -> Vec<&'static str> {
-        menu.items_for_test().iter().map(|(_, l)| *l).collect()
+    fn labels(menu: &ContextMenuDialog) -> Vec<String> {
+        menu.items_for_test()
+            .iter()
+            .map(|(_, l)| l.clone())
+            .collect()
+    }
+
+    #[test]
+    fn long_menus_scroll_to_the_highlight_and_click_only_visible_rows() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let links: Vec<_> = (0..8)
+            .map(|i| {
+                (
+                    format!("Open in Plugin: item {i}"),
+                    format!("https://example.test/{i}"),
+                    None,
+                )
+            })
+            .collect();
+        let mut menu = ContextMenuDialog::for_session((0, 0), false, None, None, false, None)
+            .with_source_links(links);
+        let mut terminal = Terminal::new(TestBackend::new(60, 8)).unwrap();
+        terminal
+            .draw(|frame| menu.render(frame, frame.area(), &Theme::default()))
+            .unwrap();
+        assert_eq!(menu.last_area.height, 8);
+        // The bottom border is not an item row, even when items overflow.
+        let bottom = menu.last_area.bottom() - 1;
+        assert!(matches!(
+            menu.handle_click(5, bottom),
+            Some(DialogResult::Continue)
+        ));
+
+        // Moving to the last item scrolls it into view; clicks map to the
+        // stored source URLs of the visible rows.
+        menu.handle_key(key(KeyCode::Up));
+        terminal
+            .draw(|frame| menu.render(frame, frame.area(), &Theme::default()))
+            .unwrap();
+        let inner_y = menu.last_area.y + 1;
+        let top = menu.handle_click(5, inner_y).unwrap();
+        assert!(matches!(top, DialogResult::Submit(A::OpenSource(2))));
+        assert_eq!(menu.source_url(2), Some("https://example.test/2"));
+        let bottom_row = menu.last_area.bottom() - 2;
+        let last = menu.handle_click(5, bottom_row).unwrap();
+        assert!(matches!(last, DialogResult::Submit(A::OpenSource(7))));
+        assert_eq!(menu.source_url(7), Some("https://example.test/7"));
+    }
+
+    #[test]
+    fn source_link_rows_append_open_in_provider() {
+        let menu = session().with_source_links([
+            (
+                "Open in GitHub".to_string(),
+                "https://example.test/record".to_string(),
+                None,
+            ),
+            (
+                "Open ENG-1 in Linear".to_string(),
+                "https://example.test/linear/1".to_string(),
+                Some("linear".to_string()),
+            ),
+        ]);
+        assert_eq!(menu.source_url(0), Some("https://example.test/record"));
+        assert_eq!(
+            menu.source_link(0),
+            Some(("https://example.test/record", None))
+        );
+        assert_eq!(menu.source_url(1), Some("https://example.test/linear/1"));
+        assert_eq!(
+            menu.source_link(1),
+            Some(("https://example.test/linear/1", Some("linear")))
+        );
+        assert_eq!(menu.source_url(2), None);
+        let items = menu.items_for_test();
+        assert_eq!(
+            &items[items.len() - 2..],
+            [
+                (A::OpenSource(0), "Open in GitHub".to_string()),
+                (A::OpenSource(1), "Open ENG-1 in Linear".to_string()),
+            ]
+        );
     }
 
     #[test]
@@ -581,12 +789,11 @@ mod tests {
     fn the_reach_row_names_the_level_it_steps_to() {
         use aoe_daemon_client::McpAccess;
         let reach_rows = |level| {
-            session()
-                .with_mcp_access("sess", level)
-                .items_for_test()
+            let menu = session().with_mcp_access("sess", level);
+            menu.items_for_test()
                 .iter()
                 .filter(|(action, _)| matches!(action, A::SetMcpAccess(_)))
-                .copied()
+                .map(|(action, label)| (*action, label.clone()))
                 .collect::<Vec<_>>()
         };
         for (level, next, label) in [
@@ -612,7 +819,7 @@ mod tests {
             ),
         ] {
             let rows = reach_rows(level);
-            assert_eq!(rows[0], (A::SetMcpAccess(next), label));
+            assert_eq!(rows[0], (A::SetMcpAccess(next), label.to_string()));
             let direct: Vec<_> = rows[1..].iter().map(|(action, _)| *action).collect();
             let expected: Vec<_> = match level {
                 McpAccess::Inherit => vec![],
@@ -639,7 +846,7 @@ mod tests {
                 None,
             ))
         };
-        let cases: &[(&str, Vec<&str>, Vec<&str>)] = &[
+        let cases: &[(&str, Vec<String>, Vec<&str>)] = &[
             (
                 "active session",
                 session_rows(Some(false), None, false),
@@ -734,7 +941,8 @@ mod tests {
             ),
         ];
         for (name, got, want) in cases {
-            assert_eq!(got, want, "{name}");
+            let got: Vec<&str> = got.iter().map(String::as_str).collect();
+            assert_eq!(got.as_slice(), want.as_slice(), "{name}");
         }
 
         // The group menu's actions differ from its labels; the session menu's
@@ -773,8 +981,10 @@ mod tests {
             ))
         };
         assert!(!rows(None).iter().any(|l| l.starts_with("Switch to")));
-        assert!(rows(Some(false)).contains(&"Switch to structured"));
-        assert!(rows(Some(true)).contains(&"Switch to terminal"));
+        assert!(rows(Some(false))
+            .iter()
+            .any(|l| l == "Switch to structured"));
+        assert!(rows(Some(true)).iter().any(|l| l == "Switch to terminal"));
     }
 
     #[test]

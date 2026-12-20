@@ -87,7 +87,7 @@ impl SourceRoot {
         })
     }
 
-    pub(super) fn path(&self) -> &Path {
+    pub fn path(&self) -> &Path {
         self.anchor.path()
     }
 

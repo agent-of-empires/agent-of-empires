@@ -26,3 +26,42 @@ export function keepUnshown(shown: readonly string[], saved: readonly string[]):
   }
   return out;
 }
+
+/** `saved` with each id of `shown` it lacks put just before the first one it lists, in their order on screen, so
+ *  every row keeps its place. */
+export function withShown(saved: readonly string[], shown: readonly string[]): string[] {
+  const missing = shown.filter((id) => !saved.includes(id));
+  if (missing.length === 0) return [...saved];
+  const at = saved.findIndex((id) => shown.includes(id));
+  const out = [...saved];
+  out.splice(at < 0 ? out.length : at, 0, ...missing);
+  return out;
+}
+
+/** A row of one header's list as the drag sees it. */
+export interface ListRow {
+  key: string;
+  workspaceId: string;
+  /** `key` of the row it nests under; absent at the top level. */
+  parentKey?: string;
+  pinned?: boolean;
+}
+
+/** The row among the siblings of the dragged row (those under `parentKey`) that holds the row `overKey`: that row
+ *  itself, or the ancestor of it that is such a sibling. A row dropped inside another row's children thus moves
+ *  before or after that whole family, since nesting would put the children back under their parent anyway.
+ *  Undefined when no such row holds it: a child dropped outside its parent's children. */
+export function dropTargetAmongSiblings(
+  rows: readonly ListRow[],
+  overKey: string,
+  parentKey: string | undefined,
+): ListRow | undefined {
+  const byKey = new Map(rows.map((r) => [r.key, r] as const));
+  const seen = new Set<string>();
+  let row = byKey.get(overKey);
+  while (row && row.parentKey !== parentKey && !seen.has(row.key)) {
+    seen.add(row.key);
+    row = row.parentKey === undefined ? undefined : byKey.get(row.parentKey);
+  }
+  return row?.parentKey === parentKey ? row : undefined;
+}

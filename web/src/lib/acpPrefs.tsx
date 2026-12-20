@@ -14,6 +14,8 @@ export interface AcpPrefs {
   /** How agent notices show: until dismissed, auto-dismissed, or never. Errors always persist. */
   noticeDisplay: "persistent" | "timeout" | "hidden";
   noticeTimeoutSecs: number;
+  /** Show when each message was sent. */
+  showMessageTimes: boolean;
 }
 
 const DEFAULT_PREFS: AcpPrefs = {
@@ -24,6 +26,7 @@ const DEFAULT_PREFS: AcpPrefs = {
   compactionReminderPercent: 75,
   noticeDisplay: "persistent",
   noticeTimeoutSecs: 10,
+  showMessageTimes: false,
 };
 
 const AcpPrefsContext = createContext<AcpPrefs>(DEFAULT_PREFS);
