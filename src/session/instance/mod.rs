@@ -1054,7 +1054,7 @@ pub struct Instance {
     pub(crate) sandbox_launch: Option<SandboxLaunch>,
     /// Set by a capture owner's absence report; consumed by the next launch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unwritten_pin: Option<UnwrittenPin>,
+    pub(crate) unwritten_pin: Option<UnwrittenPin>,
     /// Poller observations must carry this through the storage CAS to update the sid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub omp_capture_generation: Option<String>,

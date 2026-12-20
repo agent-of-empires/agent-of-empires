@@ -708,8 +708,9 @@ const CAPTURE_EXISTS_API_VERSION: u32 = 64;
 ///
 /// Presence promotes the row's reserved binding so the conversation can be forked and
 /// resumed as known. Absence, for the launch the row last ran while it is stopped, makes the
-/// next launch start that id fresh instead of resuming it. A report that no longer describes
-/// the row is refused with `applied = false` and the reason `stale`.
+/// next launch start that id fresh instead of resuming it. Both need the row's reserved
+/// binding and the `launch_id` it last ran; a report that does not fit is refused with
+/// `applied = false` and a reason.
 fn session_capture_exists(
     state: &HostApiState,
     ctx: &PluginRpcContext,
@@ -729,11 +730,11 @@ fn session_capture_exists(
             "\"agent_session_id\" is not a session id",
         ));
     }
-    if !exists && launch_id.is_none() {
+    let Some(launch_id) = launch_id else {
         return Err(DispatchError::invalid_params(
-            "an absence report needs \"launch_id\"",
+            "missing string param \"launch_id\"",
         ));
-    }
+    };
     let storage = state
         .storage()
         .map_err(|error| DispatchError::internal(error.to_string()))?;
@@ -759,19 +760,30 @@ fn session_capture_exists(
             if !expected.matches(row) || row.agent_session_id.as_deref() != Some(sid.as_str()) {
                 return Ok(Some("stale"));
             }
-            let known = row
-                .agent_session_binding
-                .as_ref()
-                .is_some_and(|binding| binding.is_known());
+            if exists
+                && row
+                    .agent_session_binding
+                    .as_ref()
+                    .is_some_and(|binding| binding.session_id == sid && binding.is_known())
+            {
+                return Ok(None);
+            }
+            let reserved = row.agent_session_binding.as_ref().is_some_and(|binding| {
+                binding.session_id == sid
+                    && binding.execution.is_some()
+                    && binding.provenance == ConversationProvenance::Preallocated
+            });
+            if !reserved {
+                return Ok(Some("unbound"));
+            }
+            if super::agent_integration::active_launch(row) != Some(launch_id.as_str()) {
+                return Ok(Some("stale"));
+            }
             if exists {
                 row.unwritten_pin = None;
-                let Some(binding) = row.agent_session_binding.as_mut().filter(|binding| {
-                    binding.execution.is_some()
-                        && binding.provenance == ConversationProvenance::Preallocated
-                }) else {
-                    return Ok((!known).then_some("unbound"));
-                };
-                binding.provenance = ConversationProvenance::Observed;
+                if let Some(binding) = row.agent_session_binding.as_mut() {
+                    binding.provenance = ConversationProvenance::Observed;
+                }
                 return Ok(None);
             }
             if !matches!(row.status, Status::Stopped | Status::Error) {
@@ -780,13 +792,9 @@ fn session_capture_exists(
             if !matches!(row.resume_intent, ResumeIntent::Default) {
                 return Ok(Some("pinned"));
             }
-            let launch = super::agent_integration::active_launch(row);
-            if known || launch.is_none() || launch != launch_id.as_deref() {
-                return Ok(Some("stale"));
-            }
             row.unwritten_pin = Some(UnwrittenPin {
                 session_id: sid.clone(),
-                launch_id: launch_id.clone().unwrap_or_default(),
+                launch_id: launch_id.clone(),
             });
             Ok(None)
         })
@@ -2661,6 +2669,10 @@ method = "{tool}.session_id"
             crate::session::Status::Running,
         );
         let other = seed_reserved(tmp.path(), "other-tool", crate::session::Status::Stopped);
+        let unbound = seed_row(tmp.path(), "capture-helper", &|inst| {
+            inst.status = crate::session::Status::Stopped;
+            inst.agent_session_id = Some("minted".into());
+        });
 
         let err = report(&state, &other, "launch-1", false).unwrap_err();
         assert_eq!(err.code, codes::FORBIDDEN, "not the tool's owner");
@@ -2679,9 +2691,18 @@ method = "{tool}.session_id"
             report(&state, &stopped, "launch-1", false).unwrap(),
             json!({ "applied": true })
         );
+        assert_eq!(
+            report(&state, &unbound, "launch-1", false).unwrap(),
+            json!({ "applied": false, "reason": "unbound" })
+        );
         assert_eq!(row(&stopped).unwritten_pin.unwrap().launch_id, "launch-1");
         assert_eq!(
-            report(&state, &stopped, "", true).unwrap(),
+            report(&state, &stopped, "launch-0", true).unwrap(),
+            json!({ "applied": false, "reason": "stale" }),
+            "a late presence report from an old launch"
+        );
+        assert_eq!(
+            report(&state, &stopped, "launch-1", true).unwrap(),
             json!({ "applied": true })
         );
         let promoted = row(&stopped);
@@ -2718,7 +2739,7 @@ method = "{tool}.session_id"
                 ..
             }
         ));
-        report(&state, &id, "", true).unwrap();
+        report(&state, &id, "launch-1", true).unwrap();
         // The reservation no longer refuses; a declared agent has no fork strategy yet.
         assert!(matches!(
             refusal(&row(&id)),
