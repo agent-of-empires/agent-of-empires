@@ -84,9 +84,9 @@ export async function launch(page: Page) {
     .click();
 }
 
-export const CLAUDE_AGENT = {
-  name: "claude",
-  binary: "claude",
+export const FAKE_AGENT = {
+  name: "fake-agent",
+  binary: "fake-agent",
   host_only: false,
   installed: true,
   install_hint: "",
@@ -167,7 +167,7 @@ export async function mockWizardApis(page: Page, opts: WizardMockOptions = {}) {
   await page.route("**/api/groups**", (r) => r.fulfill({ json: opts.groups ?? [] }));
   await page.route(
     (url) => url.pathname === "/api/agents",
-    (r) => r.fulfill({ json: opts.agents ?? [CLAUDE_AGENT] }),
+    (r) => r.fulfill({ json: opts.agents ?? [FAKE_AGENT] }),
   );
   await page.route("**/api/sessions/creation-trust", (r) =>
     r.fulfill({ json: opts.creationTrustReview ?? DEFAULT_CREATION_TRUST_REVIEW }),

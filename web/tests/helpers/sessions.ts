@@ -13,7 +13,7 @@ export interface SessionInput extends Record<string, unknown> {
 
 export function sessionResponse({ id, title, project_path, ...rest }: SessionInput) {
   const projectPath = project_path ?? `/tmp/${id}`;
-  const tool = typeof rest.tool === "string" ? rest.tool : "claude";
+  const tool = typeof rest.tool === "string" ? rest.tool : "fake-agent";
   return {
     id,
     title: title ?? id,
