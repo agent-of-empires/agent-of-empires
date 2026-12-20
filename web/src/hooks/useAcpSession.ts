@@ -81,9 +81,9 @@ export type PromptSendOutcome =
   | { kind: "accepted"; promptId: string; queued: boolean }
   /** Nothing ran and the caller has nothing to restore: a queue retry row holds the text, or it was removed. */
   | { kind: "refused"; message: string | null }
-  /** Refused, and nowhere but `rowId`'s transcript row, which looks sent until the caller restores the text (the
-   *  row stays as a hidden Not sent carrier, labelled once a server row exists) or marks it Not sent. The caller shows
-   *  `message` as an error when no label says why, or `reason` on the row it marks. */
+  /** Refused, and nowhere but `rowId`'s transcript row, which looks sent until the caller restores the text, which
+   *  removes the row, or marks it Not sent. The caller shows `message` as an error when no label says why, or `reason`
+   *  on the row it marks. */
   | {
       kind: "unsent";
       text: string;

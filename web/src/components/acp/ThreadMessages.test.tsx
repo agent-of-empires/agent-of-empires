@@ -126,12 +126,13 @@ describe("UserMessage send labels", () => {
 });
 
 describe("SendResultStatus", () => {
-  const sent = (id: string, label?: "notSent" | "unconfirmed"): ActivityRow => ({
+  const sent = (id: string, label?: "notSent" | "unconfirmed", promptSeq?: number): ActivityRow => ({
     id,
     kind: "user_prompt",
     text: id,
     at: "2026-10-06T00:00:00Z",
     ...(label && { [label]: true }),
+    ...(promptSeq !== undefined && { promptSeq }),
   });
 
   it("says nothing about rows marked before it mounted, then says when a message is marked", () => {
@@ -182,6 +183,23 @@ describe("SendResultStatus", () => {
     view.rerender(<SendResultStatus rows={[]} serverRows={[sent("old", "notSent"), refused]} />);
     expect(status.firstChild).not.toBe(said);
     expect(status.textContent).toBe("Your message was not sent. too long");
+  });
+
+  it("announces a refusal once when its server row came first, and a later failed attempt again", () => {
+    const error = { message: "Could not send prompt (400). too long", promptId: "a" };
+    const view = render(<SendResultStatus rows={[sent("a")]} serverRows={[]} />);
+    const status = screen.getByRole("status");
+    // The Daemon stores the message before it tries to hand it over.
+    view.rerender(<SendResultStatus rows={[sent("a")]} serverRows={[sent("a", undefined, 4)]} />);
+    view.rerender(<SendResultStatus rows={[]} serverRows={[sent("a", undefined, 4)]} error={error} />);
+    expect(status.textContent).toBe(error.message);
+    const said = status.firstChild;
+    view.rerender(<SendResultStatus rows={[]} serverRows={[sent("old", "notSent", 1), sent("a", "notSent", 4)]} />);
+    expect(status.firstChild).toBe(said);
+    // The queue sends it again under its id, and that attempt fails too.
+    view.rerender(<SendResultStatus rows={[]} serverRows={[sent("old", "notSent", 1), sent("a", "notSent", 9)]} />);
+    expect(status.firstChild).not.toBe(said);
+    expect(status.textContent).toBe("Your message was not sent.");
   });
 
   it("announces the label of a message sent here that a reconnect brings back", () => {

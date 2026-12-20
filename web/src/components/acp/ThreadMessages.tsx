@@ -60,9 +60,9 @@ export function SendResultStatus({
 }) {
   const [seen, setSeen] = useState(() => {
     const labels = labelsOf(rows, serverRows);
-    // What was said about each message sent here, null for nothing yet. It outlives the row, whose server row may come
-    // back late, after a refusal or a reconnect.
-    const said = new Map(rows.map((r) => [r.id, labels.get(r.id) ?? null]));
+    // What was said about each message sent here, label null for nothing yet. It outlives the row, whose server row may
+    // come back late, after a refusal or a reconnect.
+    const said = new Map(rows.map((r): [string, Said] => [r.id, labels.get(r.id) ?? { label: null }]));
     return { rows, serverRows, labels, said };
   });
   const [notice, setNotice] = useState({ text: "", count: 0 });
@@ -71,19 +71,20 @@ export function SendResultStatus({
     const said = new Map(seen.said);
     let next: string | null = null;
     const refused = error?.promptId;
-    if (refused && said.get(refused) === null && !labels.has(refused)) {
-      said.set(refused, "notSent");
+    if (refused && said.get(refused)?.label === null && !labels.get(refused)?.label) {
+      said.set(refused, { label: "notSent", seq: labels.get(refused)?.seq ?? said.get(refused)?.seq });
       next = error.message;
     }
-    for (const [id, label] of labels) {
+    for (const [id, { label, seq }] of labels) {
       const row = rows.find((r) => r.id === id);
-      if (label === null) {
-        if (row) said.set(id, null);
-        continue;
-      }
-      const before = said.has(id) ? said.get(id) : seen.labels.get(id);
-      if (before === label || (!row && before === undefined)) continue;
-      if (row || said.has(id)) said.set(id, label);
+      const known = said.get(id) ?? seen.labels.get(id);
+      // A later attempt under the same id is another send, as is the message put in again here.
+      const again = (known?.seq !== undefined && seq !== undefined && seq > known.seq) || (row && label === null);
+      const before = again ? null : known?.label;
+      const mine = row !== undefined || said.has(id);
+      const news = label !== null && before !== label && (mine || before !== undefined);
+      if (mine) said.set(id, { label: news || again ? label : (before ?? null), seq: seq ?? known?.seq });
+      if (!news) continue;
       const reason = (row ?? serverRows.find((r) => r.id === id))?.sendFailure;
       next = LABEL_NEWS[label];
       if (reason) next = `${next} ${reason}`;
@@ -100,12 +101,18 @@ export function SendResultStatus({
 }
 
 /** Each prompt's label, null for none. */
-function labelsOf(...lists: (readonly ActivityRow[])[]): Map<string, keyof typeof LABEL_NEWS | null> {
+/** A message's label, and the attempt it is about where a server row says. */
+type Said = { label: keyof typeof LABEL_NEWS | null; seq?: number };
+
+function labelsOf(...lists: (readonly ActivityRow[])[]): Map<string, Said> {
   const prompts = lists.flat().filter((r) => r.kind === "user_prompt");
   return new Map(
     prompts.map((r) => [
       r.id,
-      r.notSent ? "notSent" : r.unconfirmed ? "unconfirmed" : r.outcomeUnknown ? "outcomeUnknown" : null,
+      {
+        label: r.notSent ? "notSent" : r.unconfirmed ? "unconfirmed" : r.outcomeUnknown ? "outcomeUnknown" : null,
+        seq: r.promptSeq,
+      },
     ]),
   );
 }
