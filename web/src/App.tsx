@@ -22,6 +22,7 @@ import {
   PinOff,
   Puzzle,
   Sparkles,
+  SlidersHorizontal,
   Square,
   SquareTerminal,
   Trash2,
@@ -36,7 +37,8 @@ import {
 import type { NavigateOptions, To } from "react-router-dom";
 import { useLocation, useMatch, useNavigate, useNavigationType, useSearchParams } from "react-router-dom";
 import { SettingsRedirect } from "./components/settings/SettingsRedirect";
-import { SETTINGS_BACK_EVENT, settingsSubPageOf } from "./components/settings/settingsSubPage";
+import { pluginSettingsPath } from "./components/settings/settingsRoutes";
+import { SETTINGS_BACK_EVENT, settingsSubPageOf, type SettingsSubPage } from "./components/settings/settingsSubPage";
 import { IDLE_DECAY_WINDOW_MS } from "./lib/session";
 import { linkPeerAccess, linkPeerTitle } from "./lib/aoeTools";
 import { diffSelectionStale, selectedFileRevision } from "./lib/diffSelection";
@@ -582,6 +584,7 @@ function AppContent({
   const sessionMatch = useMatch("/session/:sessionId");
   const settingsRootMatch = useMatch("/settings");
   const settingsTabMatch = useMatch("/settings/:tab");
+  const settingsPluginMatch = useMatch("/settings/plugins/:pluginId");
   const profilesMatch = useMatch("/profiles");
   const pluginPageMatch = useMatch("/plugins/:pluginId/:pageId");
   // A focus-mode window shows one session only: no sidebar, no switching, and notifications for that session alone.
@@ -617,8 +620,9 @@ function AppContent({
     if (onPluginPage) selectPluginPageSession(null);
     else navigate("/");
   }, [focusMode, onPluginPage, selectPluginPageSession, navigate]);
-  const showSettings = settingsRootMatch !== null || settingsTabMatch !== null;
-  const settingsTab = settingsTabMatch?.params.tab ?? null;
+  const showSettings = settingsRootMatch !== null || settingsTabMatch !== null || settingsPluginMatch !== null;
+  const settingsPlugin = settingsPluginMatch?.params.pluginId ?? null;
+  const settingsTab = settingsPlugin !== null ? "plugins" : (settingsTabMatch?.params.tab ?? null);
 
   const {
     sessions,
@@ -2914,16 +2918,27 @@ function AppContent({
       );
     }
     if (showSettings) {
+      const profileParam = searchParams.get("profile");
+      const settingsProfileQuery = profileParam ? `?profile=${encodeURIComponent(profileParam)}` : "";
       return (
-        <SettingsRedirect tab={settingsTab} cityhall={caps.cityhall}>
+        <SettingsRedirect tab={settingsTab} plugin={settingsPlugin} cityhall={caps.cityhall}>
           <SettingsView
             banner={singlePane ? bannerStack : undefined}
             tab={settingsTab}
+            plugin={settingsPlugin}
+            onOpenPlugin={(id, name) =>
+              navigate(`${pluginSettingsPath(id)}${settingsProfileQuery}`, {
+                state: { settingsSubPage: { label: name, back: "Plugins" } satisfies SettingsSubPage },
+              })
+            }
+            onClosePlugin={() => {
+              if (settingsSubPageOf(location.state)) navigate(-1);
+              else navigate(`/settings/plugins${settingsProfileQuery}`, { replace: true });
+            }}
             onClose={handleCloseSettings}
-            onSelectTab={(t) => {
-              const p = searchParams.get("profile");
+            onSelectTab={(t, plugin) => {
               // Marks a tab opened from the mobile section list, so its Back pops to it.
-              navigate(`/settings/${t}${p ? `?profile=${encodeURIComponent(p)}` : ""}`, {
+              navigate(`${plugin ? pluginSettingsPath(plugin) : `/settings/${t}`}${settingsProfileQuery}`, {
                 state: { fromSettingsList: settingsTab === null },
               });
             }}
@@ -2937,8 +2952,7 @@ function AppContent({
                 navigate(-1);
                 return;
               }
-              const p = searchParams.get("profile");
-              navigate(`/settings${p ? `?profile=${encodeURIComponent(p)}` : ""}`, { replace: true });
+              navigate(`/settings${settingsProfileQuery}`, { replace: true });
             }}
             onServerAboutRefresh={async () => {
               await refreshServerAbout();
@@ -3159,6 +3173,18 @@ function AppContent({
     setLegend({ anchor: { x: r ? r.right - 340 : 8, y: r ? r.bottom + 6 : 56 }, opener });
   }, []);
   const closeLegend = useCallback(() => setLegend(null), []);
+  const openPageSettings = openPluginPage && openPluginPage.plugin_id;
+  // On a plugin's page the header's ⋯ leads to that plugin's settings.
+  const headerMenuItems = useMemo<OverflowItem[]>(() => {
+    const items = [...(phoneSessionItems ?? [])];
+    if (openPageSettings)
+      items.push({
+        label: "Plugin settings",
+        icon: SlidersHorizontal,
+        onClick: () => requestNavigate(pluginSettingsPath(openPageSettings)),
+      });
+    return items;
+  }, [phoneSessionItems, openPageSettings]);
   const appMenu = useMemo(
     () =>
       appMenuItems({
@@ -3253,7 +3279,7 @@ function AppContent({
       page={headerPage}
       pageSlot={isMdUp && sidebarPluginPage}
       phonePageTitle={sidebarPluginPage ? openPluginPage?.title : undefined}
-      sessionItems={phoneSessionItems}
+      sessionItems={headerMenuItems}
       onOpenSessionMenu={
         singlePane && activeSession
           ? (x, y) =>

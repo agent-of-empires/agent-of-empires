@@ -1,15 +1,17 @@
-import { useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import {
   applyPluginUpdate,
   discoverPlugins,
   dismissPluginUpdate,
   fetchPluginUpdates,
+  fetchPlugins,
   previewPluginInstall,
   previewPluginUpdate,
   startPluginInstall,
   type PluginDiscoveryResult,
   type PluginInstallConsent,
+  type PluginListResponse,
   type PluginUpdateChangelog,
   type PluginUpdateConsent,
   type PluginUpdateStatus,
@@ -31,6 +33,31 @@ interface UpdateReview {
   consent: PluginUpdateConsent | null;
   fingerprint: string;
 }
+
+/** The installed plugins; `data` is null until they load. */
+export function usePluginList() {
+  const [data, setData] = useState<PluginListResponse | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const reload = useCallback(async () => {
+    const next = await fetchPlugins();
+    if (next) setData(next);
+    setError(next ? null : "Failed to load plugins.");
+    return next;
+  }, []);
+
+  useEffect(() => {
+    // Deferred so the effect body does not set state synchronously.
+    const timer = setTimeout(() => {
+      void reload();
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [reload]);
+
+  return { data, setData, error, setError, reload };
+}
+
+export type PluginList = ReturnType<typeof usePluginList>;
 
 /** On-demand update checks and the preview, review and apply flow. */
 export function usePluginUpdates(setError: (e: string | null) => void, startJob: (job: PluginJobRef) => void) {
