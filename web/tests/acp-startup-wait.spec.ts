@@ -28,6 +28,7 @@ test("a running Session assigned only before the replay tail shows no startup li
     stopped(),
   ]).flat();
   const mock = await mockAcpSession(page, {
+    agent: "claude",
     title: "story-assigned-before-tail",
     workerState: "running",
     unassigned: true,
