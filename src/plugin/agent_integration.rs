@@ -5838,6 +5838,31 @@ api_version = 36
         }
     }
 
+    /// Only a reserved takeover of a bundled tool keeps the host secrets a provider pulls in.
+    #[test]
+    fn only_a_reserved_takeover_keeps_provider_forward_and_mounts() {
+        let manifest = |id: &str, tool: &str| {
+            format!(
+                "id = \"{id}\"\nname = \"P\"\nversion = \"1.0.0\"\napi_version = 64\n\n\
+                 [[agent_integrations]]\ntool = \"{tool}\"\ncommand = \"{tool}-next\"\n\
+                 [agent_integrations.launch]\noneshot_flag = \"-p\"\n\
+                 [[agent_integrations.providers]]\nid = \"cloud\"\nlabel = \"Cloud\"\n\
+                 env = {{ USE_CLOUD = \"1\" }}\nforward = [\"CLOUD_REGION\"]\n\
+                 mounts = [{{ host_path = \".cloud/creds.json\", container_path = \".cloud/creds.json\" }}]\n"
+            )
+        };
+        for (id, tool, secrets) in [("acme.x", "xagent", false), ("aoe.claude", "claude", true)] {
+            let registry = test_registry(&[(manifest(id, tool), true)]);
+            let providers = registry_agent_providers(registry, tool);
+            let [provider] = providers.as_slice() else {
+                panic!("{id}: {providers:?}");
+            };
+            assert_eq!(provider.env["USE_CLOUD"], "1", "{id}");
+            assert_eq!(provider.forward.is_empty(), !secrets, "{id}");
+            assert_eq!(provider.mounts.is_empty(), !secrets, "{id}");
+        }
+    }
+
     #[test]
     fn a_custom_agent_named_like_a_plugin_tool_gets_no_plugin_profile() {
         use crate::acp::agent_profiles::{client_profile, resolve_for, ProfileSource};
