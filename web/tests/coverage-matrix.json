@@ -6540,7 +6540,7 @@
         "web/src/components/acp/SignInPopover.tsx",
         "web/src/lib/acpTypes.ts"
       ],
-      "notes": "A signed-out label is a button opening the Agent's sign-in steps; Open Terminal and Restart Agent follow the server's terminal and mutation gates."
+      "notes": "A signed-out label is a button opening the Agent's sign-in steps; Open Terminal and Restart Agent follow the server's terminal and mutation gates. The steps also open by themselves, without taking the focus, once for each message the signed-out Agent left unanswered."
     },
     {
       "id": "acp.sign-in-steps",
