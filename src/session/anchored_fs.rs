@@ -987,6 +987,33 @@ impl AnchoredDir {
             .context("renaming anchored entry without replacement")
     }
 
+    pub(crate) fn check_owner_only(&self) -> Result<()> {
+        let stat = fstat(&self.fd)?;
+        anyhow::ensure!(
+            stat.st_uid == nix::unistd::geteuid().as_raw() && stat.st_mode & 0o077 == 0,
+            "filesystem did not reserve a private attachment directory at {}",
+            self.path().display()
+        );
+        Ok(())
+    }
+
+    /// The destination is an unpublished, owner-only directory reserved by the caller.
+    pub(crate) fn rename_into_private_dir(
+        &self,
+        from: &Path,
+        staging: &Self,
+        leaf: &std::ffi::OsStr,
+    ) -> Result<()> {
+        let (source, from) = self.open_parent(from)?;
+        staging.check_owner_only()?;
+        anyhow::ensure!(
+            staging.entry_stat(Path::new(leaf))?.is_none(),
+            "checkout destination already exists"
+        );
+        renameat(&source, from.as_os_str(), &staging.fd, leaf)
+            .context("moving checkout into the private workspace")
+    }
+
     pub(crate) fn remove_empty_dir(&self, relative: &Path) -> Result<()> {
         let (parent, leaf) = self.open_parent(relative)?;
         unlinkat(&parent, leaf.as_os_str(), UnlinkatFlags::RemoveDir)

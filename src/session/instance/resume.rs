@@ -3007,6 +3007,7 @@ mod tests {
                 pane_was_live: true,
                 ..Default::default()
             },
+            None,
         );
         assert!(
             failure.as_ref().is_some_and(

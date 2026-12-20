@@ -818,6 +818,60 @@
       "notify_on_waiting": "boolean",
       "omp_capture_generation": "string",
       "parent_session_id": "string",
+      "pending_attach_move": {
+        "from": "string",
+        "main_repo": "string",
+        "primary": {
+          "dev": "number",
+          "ino": "number"
+        },
+        "repair": {
+          "admin": "string",
+          "admin_identity": {
+            "dev": "number",
+            "ino": "number"
+          },
+          "backlink": [
+            "number"
+          ],
+          "gitfile": [
+            "number"
+          ],
+          "relative": "boolean",
+          "submodules": [
+            {
+              "admin_identity": {
+                "dev": "number",
+                "ino": "number"
+              },
+              "checkout": {
+                "gitdir": [
+                  "number"
+                ],
+                "relative": [
+                  "number"
+                ]
+              },
+              "gitfile": [
+                "number"
+              ],
+              "worktree_identity": {
+                "dev": "number",
+                "ino": "number"
+              }
+            }
+          ]
+        },
+        "source_parent": {
+          "dev": "number",
+          "ino": "number"
+        },
+        "to": "string",
+        "workspace": {
+          "dev": "number",
+          "ino": "number"
+        }
+      },
       "pending_initial_turn": {
         "attachments": [
           {

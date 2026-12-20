@@ -105,7 +105,11 @@ pub(crate) fn inspect_worktree_path(
     let Some(info) = inst.worktree_info.as_ref() else {
         return Ok(WorktreePathResolution::Current);
     };
-    if inst.is_trashed() || !info.managed_by_aoe || Path::new(&inst.project_path).exists() {
+    if inst.pending_attach_move.is_some()
+        || inst.is_trashed()
+        || !info.managed_by_aoe
+        || Path::new(&inst.project_path).exists()
+    {
         return Ok(WorktreePathResolution::Current);
     }
     Ok(resolve_worktree_path(

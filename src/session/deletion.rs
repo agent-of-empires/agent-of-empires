@@ -340,6 +340,12 @@ impl<S: SessionStore + 'static> PurgeTransaction<S> {
         &self.request().instance
     }
 
+    pub(crate) fn retained_worktree_path(&self) -> Option<&str> {
+        let request = self.request();
+        (!request.delete_worktree && request.instance.has_managed_worktree_or_workspace())
+            .then_some(request.instance.project_path.as_str())
+    }
+
     fn adopt_row(&mut self, mut row: Instance) {
         let request = self
             .request
@@ -1286,7 +1292,7 @@ fn is_protected_default_branch(main_repo: &Path, branch: &str) -> bool {
 }
 
 /// Finish runtime cleanup after the session row is durably absent.
-pub(crate) fn cleanup_abandoned_session(instance: Instance) {
+pub(crate) fn cleanup_abandoned_session(instance: Instance, keep_container: bool) {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         instance.kill_all_tmux_sessions_without_lifecycle_row()
     })) {
@@ -1298,10 +1304,11 @@ pub(crate) fn cleanup_abandoned_session(instance: Instance) {
             tracing::error!(target: "session.delete", session_id = %instance.id, ?panic, "abandoned purge tmux teardown panicked")
         }
     }
-    if instance
-        .sandbox_info
-        .as_ref()
-        .is_some_and(|sandbox| sandbox.enabled)
+    if !keep_container
+        && instance
+            .sandbox_info
+            .as_ref()
+            .is_some_and(|sandbox| sandbox.enabled)
     {
         let container = DockerContainer::from_session_id(&instance.id);
         if let crate::containers::Teardown::Failed(error) = container.teardown(&instance.id) {

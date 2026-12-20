@@ -2451,7 +2451,7 @@ fn add_project_error(error: DaemonClientError, id: &str) -> anyhow::Error {
 fn unknown_add_project_outcome(id: &str) -> anyhow::Error {
     let id = super::terminal_text(id);
     anyhow::anyhow!(
-        "Project attachment outcome unconfirmed for session '{id}'; inspect it with `aoe session show --json {}` on the same Daemon and profile before retrying",
+        "Project attachment outcome unconfirmed for session '{id}'; inspect it with `aoe session show --json {}` on the same Daemon and profile before retrying. Check the Daemon log for any retained checkout path",
         shell_words::quote(&id),
     )
 }

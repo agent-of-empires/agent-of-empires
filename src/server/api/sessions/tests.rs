@@ -6297,6 +6297,101 @@ async fn start_session_notifies_plugins() {
     assert_eq!(feed.next().await, ("Stopped".into(), "Idle".into()));
 }
 
+#[tokio::test]
+#[serial_test::serial]
+async fn ordinary_purge_reports_the_kept_worktree_after_an_expired_attach_reservation(
+) -> anyhow::Result<()> {
+    let _home = crate::session::test_support::isolate_app_dir();
+    crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir()?)?;
+    let (main, _) = crate::git::test_support::init_repo();
+    let holder = tempfile::tempdir()?;
+    let path = holder.path().join("checkout");
+    crate::git::GitWorktree::new(main.path().into())?
+        .create_worktree("feature", &path, true, None)?;
+    let mut row = Instance::new("Kept checkout", path.to_str().unwrap());
+    row.source_profile = "default".into();
+    row.worktree_info = Some(crate::session::WorktreeInfo {
+        branch: "feature".into(),
+        main_repo_path: main.path().to_str().unwrap().into(),
+        managed_by_aoe: true,
+        created_at: crate::time::Timestamp::now(),
+        base_branch: None,
+    });
+    row.try_acquire_lifecycle_reservation(
+        crate::session::LifecycleOperation::Attach,
+        Instance::LIFECYCLE_RESERVATION_TTL,
+        crate::time::Timestamp::now() - crate::time::Duration::days(1),
+    )?;
+    let id = row.id.clone();
+    let state = crate::server::test_support::build_native_test_app_state(vec![row]).await;
+    let response = assert_response_status(
+        delete_session(State(state), Path(id), None)
+            .await
+            .into_response(),
+        StatusCode::OK,
+        "ordinary purge",
+    )
+    .await;
+    let bytes = axum::body::to_bytes(response.into_body(), 8192).await?;
+    let PurgeOutcome::Deleted { messages, .. } = serde_json::from_slice(&bytes)? else {
+        anyhow::bail!("ordinary purge did not return a deletion receipt");
+    };
+    assert!(messages
+        .iter()
+        .any(|message| message.ends_with(path.to_str().unwrap())));
+    assert!(path.join(".git").exists());
+    Ok(())
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn abandon_receipt_reports_both_paths_without_touching_either_checkout() -> anyhow::Result<()>
+{
+    let _home = crate::session::test_support::isolate_app_dir();
+    let root = tempfile::tempdir()?;
+    let row = crate::session::attach_project::prepare_unverifiable_attachment(root.path());
+    let (old, moved) = row.pending_attach_move.as_ref().unwrap().paths();
+    let occupant = crate::session::AnchoredDir::open_traversal(old)?;
+    let id = row.id.clone();
+    let expected = [old.to_path_buf(), moved.to_path_buf()];
+    let state = crate::server::test_support::build_native_test_app_state(vec![row]).await;
+    let response = assert_response_status(
+        delete_session(
+            State(state),
+            Path(id),
+            Some(Json(DeleteSessionBody {
+                cleanup_intent: Some(crate::daemon::CleanupIntent {
+                    keep_container: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+        )
+        .await
+        .into_response(),
+        StatusCode::OK,
+        "abandon pending attachment",
+    )
+    .await;
+    let bytes = axum::body::to_bytes(response.into_body(), 8192).await?;
+    let PurgeOutcome::Deleted { messages, .. } = serde_json::from_slice(&bytes)? else {
+        anyhow::bail!("abandon did not return a deletion receipt");
+    };
+    for path in &expected {
+        assert!(messages
+            .iter()
+            .any(|message| message.ends_with(path.to_str().unwrap())));
+    }
+    assert!(Storage::open_unwatched("default")?.load()?.is_empty());
+    assert!(occupant.same_directory(&crate::session::AnchoredDir::open_traversal(&expected[0])?)?);
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("manually-moved/work"))?,
+        "keep"
+    );
+    assert!(crate::git::GitWorktree::new(root.path().join("incoming"))?.branch_exists("feature")?);
+    Ok(())
+}
+
 /// A canonical purge reservation publishes its transition before removal.
 #[tokio::test]
 async fn delete_session_notifies_plugins_that_the_session_is_deleting() {

@@ -297,5 +297,29 @@ pub(crate) fn instance() -> Value {
             .unwrap()
             .extend(part.as_object().unwrap().clone());
     }
+    row.as_object_mut().unwrap().insert(
+        "pending_attach_move".to_owned(),
+        json!({
+            "from": "/work/primary",
+            "to": "/workspace/primary",
+            "primary": {"dev": 1, "ino": 2},
+            "source_parent": {"dev": 1, "ino": 3},
+            "workspace": {"dev": 1, "ino": 4},
+            "main_repo": "/repo",
+            "repair": {
+                "admin": "/repo/.git/worktrees/primary",
+                "admin_identity": {"dev": 1, "ino": 5},
+                "gitfile": [1],
+                "backlink": [2],
+                "relative": false,
+                "submodules": [{
+                    "checkout": {"relative": [1], "gitdir": [2]},
+                    "worktree_identity": {"dev": 1, "ino": 6},
+                    "admin_identity": {"dev": 1, "ino": 7},
+                    "gitfile": [3]
+                }]
+            }
+        }),
+    );
     round_trip_sample::<Instance>(row)
 }
