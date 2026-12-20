@@ -325,6 +325,9 @@ impl Shared {
                 .insert(subagent.session_id.clone());
             if new {
                 subagent.settle_without_adapter();
+                if subagent.state == SubagentState::Unknown {
+                    subagent.state = SubagentState::Idle;
+                }
                 self.emit(Event::SubagentUpdated {
                     subagent,
                     at: crate::time::Timestamp::now(),
@@ -846,6 +849,7 @@ mod tests {
             child("working", SubagentState::Running),
             child("logged", SubagentState::Idle),
             child("working", SubagentState::Idle),
+            child("unknown", SubagentState::Unknown),
         ];
         shared.publish_fork_children(children).await;
         let rows: Vec<_> = drain_all(shared, events)
@@ -863,12 +867,15 @@ mod tests {
             .collect();
         assert_eq!(
             rows,
-            [(
-                "working".into(),
-                SubagentState::Idle,
-                Some("cancelled".into()),
-                false
-            )]
+            [
+                (
+                    "working".into(),
+                    SubagentState::Idle,
+                    Some("cancelled".into()),
+                    false
+                ),
+                ("unknown".into(), SubagentState::Idle, None, false),
+            ]
         );
     }
 
