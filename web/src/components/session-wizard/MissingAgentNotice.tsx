@@ -42,7 +42,7 @@ function InstallHint({ hint }: { hint: string }) {
   if (url)
     return (
       <a href={url} target="_blank" rel="noreferrer" className="mt-1 block break-all underline hover:text-text-primary">
-        {url}
+        {url} <span className="sr-only">(opens in a new tab)</span>
       </a>
     );
   if (!hint) return null;

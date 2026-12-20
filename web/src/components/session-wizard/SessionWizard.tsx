@@ -1677,8 +1677,10 @@ export function SessionWizard({
   const viewPending = !nameOnly && (agentsStatus === "loading" || agentsStatus === "failed");
   const structuredOn = acpCapable && !adapterMissing && d.useStructuredView;
   const structuredBlocked = viewPending ? null : structuredBlock(selectedAgent, acpCapable, adapterMissing);
+  // Launch works with the form's own values when the Settings can't be read; the notice needs the real ones.
+  const settingsRead = defaultsReady && commandMaps !== EMPTY_COMMAND_MAPS;
   const missingAgent =
-    defaultsReady &&
+    settingsRead &&
     !viewPending &&
     agentMissing(selectedAgent, agents, {
       sandboxEnabled: d.sandboxEnabled,

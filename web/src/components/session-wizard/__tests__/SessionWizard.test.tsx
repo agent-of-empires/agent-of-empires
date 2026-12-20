@@ -535,7 +535,7 @@ describe("SessionWizard rows", () => {
       expect(await screen.findByText("npm install -g codex")).toBeTruthy();
     });
 
-    it("is not called missing before the Settings are there", async () => {
+    it("is not called missing without the Settings", async () => {
       let settle = (_: object) => {};
       vi.mocked(fetchSettings).mockImplementation(() => new Promise((done) => (settle = done)) as never);
       onTestFinished(() => void vi.mocked(fetchSettings).mockResolvedValue({} as never));
@@ -545,6 +545,14 @@ describe("SessionWizard rows", () => {
       expect(screen.queryByTestId("wizard-agent-missing")).toBeNull();
       await act(async () => settle({}));
       expect(await screen.findByTestId("wizard-agent-missing")).toBeTruthy();
+
+      cleanup();
+      vi.mocked(fetchSettings).mockRejectedValue(new Error("offline"));
+      vi.mocked(fetchProfileAgents).mockResolvedValueOnce([gone()]);
+      renderWizard({ path: "/tmp/proj", tool: "claude" });
+      await launch();
+      await waitFor(() => expect(createSession).toHaveBeenCalled());
+      expect(screen.queryByTestId("wizard-agent-missing")).toBeNull();
     });
 
     it("offers no copy for a hint that isn't a command", async () => {
@@ -552,7 +560,7 @@ describe("SessionWizard rows", () => {
       const fromPlugin = agent("acme", { ...gone(), name: "acme", install_hint: "Install acme from its vendor" });
       vi.mocked(fetchProfileAgents).mockResolvedValueOnce([cursor, fromPlugin]);
       renderWizard({ path: "/tmp/proj", tool: "claude" });
-      const link = await screen.findByRole("link", { name: "https://docs.cursor.com/cli" });
+      const link = await screen.findByRole("link", { name: "https://docs.cursor.com/cli (opens in a new tab)" });
       expect(link.getAttribute("href")).toBe("https://docs.cursor.com/cli");
       cleanup();
       vi.mocked(fetchProfileAgents).mockResolvedValueOnce([cursor, fromPlugin]);
