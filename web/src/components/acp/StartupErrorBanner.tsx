@@ -246,13 +246,7 @@ export function StartupErrorBanner({
     ) : null;
   const specific = loginCase
     ? null
-    : (pinned ??
-      specificRemediation(
-        message,
-        profile,
-        name,
-        info ? info.sandboxed === true : undefined,
-      ));
+    : (pinned ?? specificRemediation(message, profile, name, info ? info.sandboxed === true : undefined));
   const notFound = ADAPTER_NOT_FOUND.test(message);
   const canInstall = !loginCase && !specific && info?.install_allowed === true && info.npm_installable;
   const busy = retryState === "retrying" || install.state === "installing";
