@@ -610,7 +610,7 @@ async fn apply_ws_message(
             refresh_queue(state).await;
         }
         Err(e) => {
-            // WS dropped; show a banner and reconnect from the last seq with
+            // WS dropped; show a banner and reconnect from the held rows with
             // bounded backoff, so a brief daemon bounce survives without paging
             // the user and a dead daemon doesn't pin a worker retrying.
             tracing::warn!(target: "acp.tui.ws", "ws disconnect: {e}");
@@ -626,7 +626,7 @@ async fn apply_ws_message(
             // the lock so a stuck send doesn't wedge the composer, and queue new
             // prompts (is_busy() is true while ws is None).
             state.in_flight = false;
-            let since = state.transcript.last_seq;
+            let since = state.transcript.rows_seq;
             match reconnect_with_backoff(&state.endpoint, &state.session_id, since).await {
                 Ok(handle) => {
                     state.ws = Some(handle);
@@ -3632,6 +3632,104 @@ mod tests {
         apply_ws_message(&mut state, &mut None, Ok(snapshot)).await;
         assert_eq!(row_ids(&state), ["user-seq-1", "msg-92"]);
         assert!(labelled(&state));
+        server.abort();
+    }
+
+    /// The Daemon sends an event's control state before its row.
+    #[tokio::test]
+    async fn a_socket_lost_between_a_retrys_control_state_and_its_row_still_shows_the_retry() {
+        use crate::acp::state::{test_support, Event};
+        use crate::acp::transcript::TranscriptModel;
+        use axum::extract::{
+            ws::{Message, WebSocketUpgrade},
+            RawQuery,
+        };
+        let mut prompt = test_support::prompt("lost");
+        if let Event::UserPromptSent { prompt_id, .. } = &mut prompt {
+            *prompt_id = Some("p1".into());
+        }
+        let mut failed = test_support::handoff_failed(1);
+        if let Event::PromptHandoffFailed { row_id, .. } = &mut failed {
+            *row_id = "p1".into();
+        }
+        let log = [prompt.clone(), failed, prompt];
+        let served = log.clone();
+        let app = axum::Router::new().route(
+            "/sessions/{id}/acp/ws",
+            axum::routing::get(move |RawQuery(query): RawQuery, ws: WebSocketUpgrade| {
+                let since = query
+                    .unwrap()
+                    .split('&')
+                    .find_map(|kv| kv.strip_prefix("since=")?.parse::<u64>().ok())
+                    .unwrap();
+                let mut model = TranscriptModel::new();
+                for (seq, event) in (1..).zip(&served) {
+                    if seq <= since {
+                        model.observe_prior(seq, event);
+                    } else {
+                        model.apply_event(seq, event);
+                    }
+                }
+                let hello = serde_json::json!({
+                    "kind": "protocol",
+                    "version": crate::daemon::RUNTIME_PROTOCOL_VERSION,
+                });
+                let snapshot = serde_json::json!({
+                    "kind": "transcript_snapshot",
+                    "rows": model.rows(),
+                    "seq": 3,
+                    "base_seq": since,
+                    "has_more_history": false,
+                });
+                async move {
+                    ws.on_upgrade(move |mut socket| async move {
+                        for frame in [hello, snapshot] {
+                            let _ = socket.send(Message::Text(frame.to_string().into())).await;
+                        }
+                        let _ = socket.recv().await;
+                    })
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = DaemonEndpoint::new(
+            format!("http://{}", listener.local_addr().unwrap()),
+            None,
+            Source::Env,
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = HttpClient::new(endpoint.clone()).unwrap();
+        let mut state = StructuredViewState::new("s-1".into(), endpoint, http, None);
+        state.transcript.oldest_seq = 1;
+
+        let mut model = TranscriptModel::new();
+        for (seq, event) in (1..).zip(&log[..2]) {
+            for delta in model.apply_event(seq, event) {
+                let delta = Box::new(delta);
+                let frame = Ok(WsMessage::TranscriptDelta { seq, delta });
+                apply_ws_message(&mut state, &mut None, frame).await;
+            }
+        }
+        assert!(state.transcript.rows()[0].handoff_failure.is_some());
+
+        let mut control = reduced_state_frame();
+        if let Ok(WsMessage::ReducedState { seq, .. }) = &mut control {
+            *seq = 3;
+        }
+        apply_ws_message(&mut state, &mut None, control).await;
+        apply_ws_message(&mut state, &mut None, Err(WsError::Transport)).await;
+        let snapshot = state
+            .ws
+            .as_mut()
+            .expect("reconnected")
+            .recv()
+            .await
+            .unwrap();
+        apply_ws_message(&mut state, &mut None, snapshot).await;
+
+        assert_eq!(row_ids(&state), ["p1"]);
+        assert_eq!(state.transcript.rows()[0].prompt_seq, Some(3));
+        assert_eq!(state.transcript.rows()[0].handoff_failure, None);
         server.abort();
     }
 

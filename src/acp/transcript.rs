@@ -1542,7 +1542,8 @@ fn placeholder_start(row: &TranscriptRow) -> Option<TranscriptRow> {
 /// when it has that start time already or a held row that stays before it also
 /// precedes it in the older page, as in a page overlapping the held rows;
 /// otherwise it is a placeholder the newer page synthesized, and moves to its
-/// older page position. Any other repeat keeps the held row where it is.
+/// older page position. Any other repeat stays where it is held, taking the
+/// older page's row only if that shows a later attempt.
 pub fn prepend_transcript_rows(rows: &mut Vec<TranscriptRow>, older: Vec<TranscriptRow>) {
     use std::collections::{HashMap, HashSet};
 
@@ -1572,6 +1573,9 @@ pub fn prepend_transcript_rows(rows: &mut Vec<TranscriptRow>, older: Vec<Transcr
             (&prev.kind, prev.tool.as_ref(), older[pos].tool.as_ref())
         else {
             anchor = anchor.min(pos);
+            if shows_later_attempt(&older[pos], prev) {
+                merged_in_place.push((idx, older[pos].clone()));
+            }
             continue;
         };
         let stays = anchor < pos
@@ -1629,7 +1633,17 @@ fn merge_into(prev: &TranscriptRow, incoming: TranscriptRow) -> TranscriptRow {
             return row;
         }
     }
+    if shows_later_attempt(prev, &incoming) {
+        return prev.clone();
+    }
     incoming
+}
+
+/// Whether `a` shows a later attempt of its prompt than `b`, or the same one
+/// with its failure. A page and the live updates can cross.
+fn shows_later_attempt(a: &TranscriptRow, b: &TranscriptRow) -> bool {
+    let attempt = |r: &TranscriptRow| (r.prompt_seq, r.handoff_failure.is_some());
+    attempt(a) > attempt(b)
 }
 
 /// Label the prompt if its row still shows the attempt that failed.
@@ -1647,8 +1661,10 @@ pub fn label_handoff<'a>(
 }
 
 /// Replace the row with `row.id` by the server's full row, appending when absent.
+/// A later attempt already held stays.
 pub fn patch_transcript_row(rows: &mut Vec<TranscriptRow>, row: TranscriptRow) {
     match rows.iter().position(|r| r.id == row.id) {
+        Some(idx) if shows_later_attempt(&rows[idx], &row) => {}
         Some(idx) => rows[idx] = row,
         None => rows.push(row),
     }
@@ -3035,6 +3051,43 @@ mod tests {
 
         prepend_transcript_rows(&mut rows, Vec::new());
         assert_eq!(rows.len(), 5);
+    }
+
+    /// A page and the live updates can cross, so either copy may come last.
+    #[test]
+    fn a_prompt_sent_again_keeps_its_later_attempt_whichever_copy_comes_last() {
+        let attempt = |seq| {
+            let mut event = prompt("again");
+            if let Event::UserPromptSent { prompt_id, .. } = &mut event {
+                *prompt_id = Some("p1".into());
+            }
+            page([(seq, event)]).remove(0)
+        };
+        let first = attempt(4);
+        let mut failed = first.clone();
+        failed.handoff_failure = Some(PromptHandoffFailure {
+            outcome: crate::acp::state::PromptHandoffOutcome::Refused,
+            reason: "worker gone".into(),
+            attempt: 4,
+        });
+        type Write = fn(&mut Vec<TranscriptRow>, TranscriptRow);
+        let writes: [(&str, Write); 4] = [
+            ("upsert", upsert_transcript_row),
+            ("patch", patch_transcript_row),
+            ("merge", |rows, row| merge_transcript_rows(rows, [row])),
+            ("prepend", |rows, row| {
+                prepend_transcript_rows(rows, vec![row])
+            }),
+        ];
+        for (earlier, later) in [(&first, &failed), (&failed, &attempt(9))] {
+            for (name, write) in writes {
+                for (held, incoming) in [(earlier, later), (later, earlier)] {
+                    let mut rows = vec![held.clone()];
+                    write(&mut rows, incoming.clone());
+                    assert_eq!(rows, std::slice::from_ref(later), "{name}");
+                }
+            }
+        }
     }
 
     #[test]
