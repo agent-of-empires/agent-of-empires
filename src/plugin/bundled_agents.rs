@@ -34,6 +34,7 @@ static CLAUDE: LazyLock<AgentDef<'static>> = LazyLock::new(|| {
         .definition(&CLAUDE_MANIFEST.agent_integrations[0], false)
         .expect("bundled Claude fallback must declare a command");
     definition.detect_status = crate::tmux::status_detection::detect_claude_status;
+    definition.pane_detection = crate::agents::PaneDetection::Manifest;
     definition.fork_strategy = ForkStrategy::ClaudeFork;
     if let Some(hooks) = definition.hook_config.as_mut() {
         hooks.strict = false;
@@ -61,6 +62,7 @@ static OMP: LazyLock<AgentDef<'static>> = LazyLock::new(|| {
         .definition(&OMP_MANIFEST.agent_integrations[0], false)
         .expect("bundled OMP fallback must declare a command");
     definition.display_name = "Oh My Pi";
+    definition.pane_detection = crate::agents::PaneDetection::Retired;
     definition.fork_strategy = ForkStrategy::ValueFlag("--fork");
     definition.fork_host_only = true;
     definition

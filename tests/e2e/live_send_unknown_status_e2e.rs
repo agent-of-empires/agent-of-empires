@@ -75,7 +75,10 @@ exec cat -v
 default_attach_mode = "live_send"
 default_tool = "offline-probe"
 custom_agents = { offline-probe = "omp" }
-agent_detect_as = { offline-probe = "omp" }"#,
+
+[[agents.offline-probe.status_rules]]
+status = "error"
+contains = "Offline request failed""#,
     );
     let project = h.project_path();
     let id = h.add_session(&[project.to_str().unwrap(), "-t", TITLE, "--launch"]);

@@ -181,6 +181,11 @@ impl<'a> DefinitionData<'a> {
             } else {
                 crate::tmux::status_detection::detect_hook_only_status
             },
+            pane_detection: if status || entry.detection.is_some() {
+                crate::agents::PaneDetection::NativeOnly
+            } else {
+                crate::agents::PaneDetection::HookOnly
+            },
             container_env: &self.environment,
             launch_env: &self.launch_env,
             hook_config: entry.hooks.as_ref().map(|hooks| AgentHookConfig {

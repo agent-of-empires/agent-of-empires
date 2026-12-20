@@ -7,13 +7,10 @@ use super::detect::{
 };
 use super::utils::strip_ansi;
 
-/// Whether a native definition actually reads the pane. A bundled launch fallback
-/// whose detector is the hook-only default reads no pane-derived status.
-fn has_builtin_pane_detector(agent: &crate::agents::AgentDef) -> bool {
-    !std::ptr::fn_addr_eq(
-        agent.detect_status,
-        detect_hook_only_status as fn(&str) -> Status,
-    )
+/// Whether a native definition actually reads the pane. Hook-only, native-only
+/// and retired definitions report no pane-derived status.
+pub(crate) fn has_builtin_pane_detector(agent: &crate::agents::AgentDef) -> bool {
+    agent.pane_detection == crate::agents::PaneDetection::Manifest
 }
 
 /// Whether `tool` is a bundled launch fallback with no pane parser of its own.
@@ -34,13 +31,16 @@ pub fn detect_status_from_content_in(profile: &str, content: &str, tool: &str) -
     if let Some(agent) = native.filter(|agent| has_builtin_pane_detector(agent)) {
         return (agent.detect_status)(&clean);
     }
-    // A plugin-declared agent, or a launch-only fallback without a pane adapter,
-    // reads through its declared rules while no custom command of that name
-    // replaces the program they describe.
+    // A plugin-declared agent, or a native-only tool whose rules a plugin supplies,
+    // reads through its declared rules while no custom command of that name replaces
+    // the program they describe.
     if detector_applies(profile, tool) {
         return super::detect::declared_detection(tool, &clean)
             .and_then(|detection| detection.status)
             .unwrap_or(Status::Idle);
+    }
+    if let Some(agent) = native {
+        return (agent.detect_status)(&clean);
     }
     Status::Idle
 }
@@ -3664,12 +3664,9 @@ Final prose line.\n";
         let quoted = "Also: \u{2191}/\u{2193} Navigate \u{b7} enter Confirm, approval required, ctrl+k approve, esc to cancel, (y/n)";
         let detect_agy = |screen: &str| {
             let clean = strip_ansi(screen);
-            let d = super::super::detect::detect(
-                "antigravity",
-                &clean,
-                &Observation::new("", None, true),
-            )
-            .expect("antigravity has a manifest");
+            let d =
+                super::super::detect::detect("antigravity", &clean, &Observation::new("", None))
+                    .expect("antigravity has a manifest");
             (d.rule, d.status, d.mode.map(str::to_owned))
         };
         let composer = |footer: &str| {
