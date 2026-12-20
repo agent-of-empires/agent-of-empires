@@ -343,9 +343,12 @@ async fn each_cloud_provider_gets_the_request_it_documents() {
         );
         assert_eq!(sent.contains("five six"), provider != Provider::Elevenlabs);
     }
-    let Err(refused) = speech::transcribe(&connection(Provider::Xai, "wrong"), vec![], &[]).await
-    else {
-        panic!("a wrong key was accepted");
-    };
-    assert!(refused.code == ApiErrorCode::SpeechSignInRefused);
+    // Only xAI says with a 400 that the key is wrong.
+    for (provider, code) in [
+        (Provider::Xai, ApiErrorCode::SpeechSignInRefused),
+        (Provider::Own, ApiErrorCode::SpeechFailed),
+    ] {
+        let refused = speech::transcribe(&connection(provider, "wrong"), vec![], &[]).await;
+        assert!(refused.is_err_and(|e| e.code == code));
+    }
 }

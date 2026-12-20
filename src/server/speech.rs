@@ -421,7 +421,7 @@ async fn answer<T: serde::de::DeserializeOwned>(
         }
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => true,
         // xAI answers a wrong key with "Incorrect API key provided".
-        StatusCode::BAD_REQUEST => body_of(response)
+        StatusCode::BAD_REQUEST if connection.provider == Provider::Xai => body_of(response)
             .await
             .is_ok_and(|body| String::from_utf8_lossy(&body).contains("API key")),
         _ => false,
