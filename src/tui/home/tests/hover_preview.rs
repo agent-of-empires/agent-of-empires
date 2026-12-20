@@ -56,6 +56,9 @@ fn the_pointer_must_rest_and_a_key_or_leaving_brings_the_selected_back() {
     view.show_help = true;
     assert!(!rest_on(view, &ids[1]), "dialog");
     view.show_help = false;
+    view.system_health_open = true;
+    assert!(!rest_on(view, &ids[1]), "System health");
+    view.system_health_open = false;
     view.live_send = Some(live_send_state(&ids[0], "live", "aoe_test_hover"));
     assert!(!rest_on(view, &ids[1]), "live mode");
     assert_eq!(view.selected_session, row(0));
