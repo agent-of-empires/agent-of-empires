@@ -922,6 +922,38 @@ fn remove_unused_versions(parent: &Path, current: &Path) {
     }
 }
 
+/// Remove every version of `plugin_id`'s adapters that no runner leases, and the dirs that
+/// empty out.
+pub fn remove_plugin_adapters(app_dir: &Path, plugin_id: &str) {
+    let Some(root) = plugin_adapters_dir(app_dir, plugin_id) else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let parent = entry.path();
+        let Ok(install_lock) = std::fs::OpenOptions::new()
+            .write(true)
+            .open(parent.join(".install.lock"))
+        else {
+            continue;
+        };
+        if install_lock.lock().is_err() {
+            continue;
+        }
+        sweep_stale(&parent);
+        remove_unused_versions(&parent, Path::new(""));
+        // Only the lock left: the binary has no version, so the dir goes with it.
+        let empty = std::fs::read_dir(&parent)
+            .is_ok_and(|rest| rest.flatten().all(|e| e.file_name() == ".install.lock"));
+        if empty {
+            let _ = std::fs::remove_dir_all(&parent);
+        }
+    }
+    let _ = std::fs::remove_dir(&root);
+}
+
 /// Remove the unversioned copy of `binary`, once no worker runs that adapter.
 fn remove_legacy_install(app_dir: &Path, binary: &str) {
     let dir = legacy_adapters_dir(app_dir).join(binary);
@@ -1256,6 +1288,33 @@ mod tests {
             hold_version_lease(&leased).is_err(),
             "a removed version must not start"
         );
+    }
+
+    /// Uninstalling a plugin keeps a version a runner leases and removes the rest.
+    #[test]
+    #[serial_test::serial]
+    fn uninstall_sweep_keeps_a_leased_plugin_version() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        let app_dir = crate::session::get_app_dir().unwrap();
+        let root = plugin_adapters_dir(&app_dir, "acme").unwrap();
+        let parent = root.join("zeta-acp");
+        let version = |name: &str| {
+            let dir = parent.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(DIGEST_FILE), name).unwrap();
+            std::fs::write(dir.join(LEASE_FILE), b"").unwrap();
+            dir
+        };
+        let (leased, unused) = (version("leased"), version("unused"));
+        std::fs::write(parent.join(".install.lock"), b"").unwrap();
+        let lease = hold_version_lease(&leased).unwrap();
+
+        remove_plugin_adapters(&app_dir, "acme");
+        assert!(leased.exists() && !unused.exists());
+
+        drop(lease);
+        remove_plugin_adapters(&app_dir, "acme");
+        assert!(!root.exists());
     }
 
     /// Every relative import reachable from an in-tree adapter's entry must be
