@@ -62,6 +62,31 @@ test("resume re-issues the interrupted prompt so the agent continues", async ({ 
   await waitForReplayContains(serve.baseUrl, sessionId, "Resumed and continued the task.", { timeoutMs: 30_000 });
 });
 
+test("a rate_limit primitive from a proxied agent parks the turn with its reset", async ({ page, spawnServe }) => {
+  const reset = resetIn(3, 11);
+  const limited = {
+    ...chunk("Starting the task."),
+    _meta: {
+      aoe: {
+        v: 4,
+        rate_limit: {
+          status: "rejected",
+          resets_at: new Date(reset * 1000).toISOString(),
+          window: "5h",
+          overage: "rejected",
+        },
+      },
+    },
+  };
+  const { serve, sessionId } = await startAcpSession(spawnServe, {
+    title: "rl-primitive",
+    fakeAcpScript: { ...script(endTurn(limited)), proxy: { handles: ["rate_limit"] } },
+  });
+  await openStructuredView(page, serve, sessionId, "keep working on the task");
+  await expect(page.getByTestId("usage-limit-banner")).toBeVisible({ timeout: 15_000 });
+  await expectResetBanner(page, reset, 15_000);
+});
+
 const planItems = (planId: string, ...titles: string[]) => ({
   sessionUpdate: "plan_update",
   plan: {

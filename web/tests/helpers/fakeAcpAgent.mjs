@@ -5,6 +5,8 @@
 // Each session/prompt consumes one turn; afterwards prompts get a default one-chunk turn. Pseudo
 // updates: wait_for_release (waits for `<script>.release`), wait_ms, permission_request and
 // elicitation_request (real client requests; waitForResponse:false leaves them pending).
+// `_meta.aoe` primitives go on an update's own `_meta`. `proxy: {handles}` makes initialize send a
+// proxy hello, so core reads the primitives it handles instead of the agent's own limit data.
 
 import { createInterface } from "node:readline";
 import { readFileSync, existsSync, appendFileSync, writeFileSync } from "node:fs";
@@ -465,6 +467,19 @@ async function handleRequest(msg) {
         : { ...INITIALIZE_RESULT, agentInfo: resolveAgentInfo() };
       if (STEERING_ENABLED) {
         result._meta = { steering: { supported: true } };
+      }
+      if (script.proxy) {
+        result._meta = {
+          ...result._meta,
+          aoe: {
+            proxy: {
+              plugin_id: "fake-proxy",
+              protocol_version: 1,
+              primitive_schema_version: 4,
+              handles: script.proxy.handles ?? [],
+            },
+          },
+        };
       }
       sendResult(id, result);
       return;
