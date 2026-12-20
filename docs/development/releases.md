@@ -99,8 +99,8 @@ These three path patches are experimental, not approved forks or supported-relea
 commitments. Their scope remains under review in [PR #5493](https://github.com/agent-of-empires/agent-of-empires/pull/5493).
 The Crossterm candidate in [draft PR #5593](https://github.com/agent-of-empires/agent-of-empires/pull/5593)
 tracks [Crossterm #1179 at `e409fa05`](https://github.com/crossterm-rs/crossterm/pull/1179/commits/e409fa05aa9e7d446d773a1ad3f78f2c8db319c2)
-for its Unix Mio reader and wake socket. The deferred wake and macOS stdin
-hangup fixes track [Crossterm #1196 at `0aea779`](https://github.com/crossterm-rs/crossterm/pull/1196/commits/0aea779dcef33fffa9187dca051c0ffde81219a3).
+for its Unix Mio reader and wake socket. The deferred wake and Unix terminal
+hangup fixes track [Crossterm #1196 at `6b6bcf8`](https://github.com/crossterm-rs/crossterm/pull/1196/commits/6b6bcf8b63a179d5bba9cfb477bae654eaf958d0).
 The 0.29 import layout and the draft's test probes are local adaptations.
 The local delta also preserves filtered events and wakes the latest
 `EventStream` task. EOF ends the stream after one error; other I/O errors leave

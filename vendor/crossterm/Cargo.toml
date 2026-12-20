@@ -62,6 +62,8 @@ events = [
     "dep:mio",
     "dep:signal-hook",
     "dep:signal-hook-mio",
+    "rustix/event",
+    "rustix/fs",
 ]
 osc52 = ["dep:base64"]
 serde = [
