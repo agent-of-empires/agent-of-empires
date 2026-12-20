@@ -709,7 +709,7 @@ describe("Not sent and Not confirmed rows", () => {
       flushPersist();
       const reloaded = await reload();
       reloaded.sweepExpiredStorage();
-      expect(localStorage.getItem("aoe:acp-unsent:v1:dismissed-used:p1@4")).toBeNull();
+      expect(localStorage.getItem("aoe:acp-unsent:v1:dismissed-used:p1%404")).toBeNull();
       expect(reloaded.loadPersistedState("dismissed-used")?.dismissedLabels).toEqual(["p1@4"]);
     } finally {
       vi.useRealTimers();
@@ -726,6 +726,23 @@ describe("Not sent and Not confirmed rows", () => {
     otherTab.cacheSet("two-tabs", landed);
     expect((await reload()).loadPersistedState("two-tabs")?.dismissedLabels).toEqual(["p1@4"]);
     otherTab.clearAcpCache();
+  });
+
+  it("keeps a dismissal of a prompt id with a colon through the sweep, and removes it only with its own Session", async () => {
+    for (const sid of ["colon", "colon:b"]) {
+      const before = withOptimistic([], [{ ...server("api:p:1", "user_prompt"), promptSeq: 4, notSent: true }]);
+      cacheSet(sid, reducer(before, { kind: "dismiss_labelled_prompt", id: "api:p:1" }));
+      flushPersist();
+      localStorage.removeItem(`aoe:acp-state:v1:${sid}`);
+    }
+    const swept = async (listed: string[]) => {
+      (await reload()).sweepOrphanAcpState(new Set(listed));
+      const cache = await reload();
+      return ["colon", "colon:b"].map((sid) => cache.loadPersistedState(sid)?.dismissedLabels ?? []);
+    };
+    expect(await swept(["colon", "colon:b"])).toEqual([["api:p:1@4"], ["api:p:1@4"]]);
+    expect(await swept(["colon:b"])).toEqual([[], ["api:p:1@4"]]);
+    expect(await swept([])).toEqual([[], []]);
   });
 
   it("sweeps a gone Session's keys of each kind, alone or together, and keeps a listed one's", async () => {
