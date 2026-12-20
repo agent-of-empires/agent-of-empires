@@ -38,6 +38,8 @@ pub(super) struct Delivered {
     /// Set when its lifecycle primitives may be applied: live, not replayed
     /// history, and the lease they derive was taken.
     pub(super) lifecycle: Option<Lifecycle>,
+    /// `ephemeral: true`: only its signals are read, the update never reaches the reducer.
+    pub(super) ephemeral: bool,
 }
 
 pub(super) enum Ingested {
@@ -158,6 +160,7 @@ impl AoeIngress {
                     local_prompt_signals,
                     epoch,
                     lifecycle: None,
+                    ephemeral: false,
                 }]);
             }
             Err(_) => None,
@@ -199,6 +202,7 @@ impl AoeIngress {
                 local_prompt_signals,
                 epoch,
                 lifecycle: None,
+                ephemeral: false,
             }]);
         }
         let released = order.arrive(arrival, frame);
@@ -241,14 +245,12 @@ impl AoeIngress {
                     Err(LeaseTableFull) => {}
                 }
             }
-            if frame.envelope.as_ref().and_then(|e| e.ephemeral) == Some(true) {
-                continue;
-            }
             deliver.push(Delivered {
                 admitted: frame.admitted,
                 local_prompt_signals: frame.local_prompt_signals,
                 epoch: frame.epoch,
                 lifecycle,
+                ephemeral: frame.envelope.as_ref().and_then(|e| e.ephemeral) == Some(true),
             });
         }
         Ingested::Deliver(deliver)

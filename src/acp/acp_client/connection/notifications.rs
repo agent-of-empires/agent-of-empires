@@ -437,8 +437,15 @@ impl Shared {
             }
         };
         for frame in frames {
-            if let Some(lifecycle) = &frame.lifecycle {
+            if let Some(lifecycle) = frame
+                .lifecycle
+                .as_ref()
+                .filter(|_| !frame.admitted.from_child)
+            {
                 self.capture_limits(&lifecycle.envelope);
+            }
+            if frame.ephemeral {
+                continue;
             }
             // Straight to the log: the `BackgroundTask*` interception in
             // `handle_adapter_notification` is for Claude's tool results. An end goes last, or
@@ -1022,39 +1029,67 @@ mod tests {
         }
     }
 
-    /// A `turn_error` decides a missing login; without one, only an unhandled proxy reads the text.
-    #[test]
-    fn a_turn_error_decides_auth_required() {
-        let mut claude_text = agent_client_protocol::Error::internal_error();
-        claude_text.message = "Authentication required".into();
-        claude_text.code = agent_client_protocol::ErrorCode::AUTH_REQUIRED;
+    /// A `turn_error` decides a missing login and a limit; without one, only a proxy that does
+    /// not handle turn errors has core read the error itself.
+    #[tokio::test]
+    async fn a_turn_error_decides_auth_and_limits() {
+        let mut claude_auth = agent_client_protocol::Error::internal_error();
+        claude_auth.message = "Authentication required".into();
+        claude_auth.code = agent_client_protocol::ErrorCode::AUTH_REQUIRED;
+        let mut claude_limit = agent_client_protocol::Error::internal_error();
+        claude_limit.data = Some(serde_json::json!({ "errorKind": "rate_limit" }));
         let plain = agent_client_protocol::Error::internal_error();
-        let auth = |kind| TurnError {
-            kind,
-            message: None,
+        let sent = |kind| {
+            Some(TurnError {
+                kind,
+                message: None,
+            })
         };
-        // (handles turn_error, sent turn error, error, needs auth)
+        // (handles turn_error, sent turn error, error, needs auth, parks)
         let cases = [
-            (false, None, &claude_text, true),
-            (true, None, &claude_text, false),
-            (true, Some(auth(TurnErrorKind::AuthRequired)), &plain, true),
-            (false, Some(auth(TurnErrorKind::AuthRequired)), &plain, true),
+            (false, None, &claude_auth, true, false),
+            (true, None, &claude_auth, false, false),
+            (true, sent(TurnErrorKind::AuthRequired), &plain, true, false),
             (
                 false,
-                Some(auth(TurnErrorKind::Overloaded)),
-                &claude_text,
+                sent(TurnErrorKind::AuthRequired),
+                &plain,
+                true,
+                false,
+            ),
+            (
+                false,
+                sent(TurnErrorKind::Overloaded),
+                &claude_auth,
+                false,
+                false,
+            ),
+            (false, None, &claude_limit, false, true),
+            (true, None, &claude_limit, false, false),
+            (true, sent(TurnErrorKind::RateLimit), &plain, false, true),
+            (
+                false,
+                sent(TurnErrorKind::Overloaded),
+                &claude_limit,
+                false,
                 false,
             ),
         ];
-        for (handled, turn_error, error, want) in cases {
+        for (handled, turn_error, error, auth, parks) in cases {
             let (shared, _event_rx) = echo_shared(false);
             let handles: &[Handled] = if handled { &[Handled::TurnError] } else { &[] };
             shared.aoe.begin_connection(true, handles);
             *shared.turn_error.lock().unwrap() = turn_error.clone();
-            assert_eq!(
+            let now = crate::time::Timestamp::now();
+            let got = (
                 shared.prompt_needs_auth(error),
-                want,
-                "{handled} {turn_error:?}"
+                shared.prompt_error_limit(error, now).is_some(),
+            );
+            assert_eq!(
+                got,
+                (auth, parks),
+                "{handled} {turn_error:?} {}",
+                error.message
             );
         }
     }

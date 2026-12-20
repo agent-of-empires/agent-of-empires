@@ -57,10 +57,10 @@ Without one, core builds the header from the agent profile's `tool_presentations
 
 ## Limits and turn errors
 
-Read on any update kind, on live frames only, and forbidden together with `ephemeral: true`. A plain ACP agent may send them too.
+Read on any update kind and on live frames only. They are read on an `ephemeral: true` frame too, so a proxy can send them on a frame of its own that never reaches the transcript. Frames from a subagent's session are not read. A plain ACP agent may send them too.
 
 - `rate_limit: {status: allowed|warning|rejected, resets_at, window, overage: allowed|rejected}`: one quota window's state. `resets_at` is an RFC 3339 time. A `rejected` window with a future `resets_at` and no `overage: allowed` is kept until the turn ends; any other status, or `overage: allowed`, drops the window again. Windows are kept by `window` (absent is its own window), so each has one reset. A turn that ends while one is kept parks the session until the latest reset, as a prompt error of kind `rate_limit` does.
-- `turn_error: {kind: rate_limit|billing|auth_required|overloaded|server_error|other, message}`: why the current turn is about to fail. Send it on a `session/update` before the `session/prompt` error response; it applies to that error and is cleared at the next prompt. `rate_limit` and `billing` park the session (`billing` with no reset), using `message` as the status when set. `auth_required` ends the turn as a missing login, so the respawn shows the sign-in steps. The other kinds end the turn as a plain error. When a turn error is present, core does not read the error's `errorKind` or text.
+- `turn_error: {kind: rate_limit|billing|auth_required|overloaded|server_error|other, message}`: why the current turn is about to fail. Send it on a `session/update`, usually an `ephemeral` one, before the `session/prompt` error response; it applies to that error and is cleared at the next prompt. `rate_limit` and `billing` park the session (`billing` with no reset), using `message` as the status when set. `auth_required` ends the turn as a missing login: the prompt error ends the connection rather than only the turn, as Claude's `Authentication required` does. Surfaces that classify the resulting startup error still read its message text. The other kinds end the turn as a plain error. When a turn error is present, core does not read the error's `errorKind` or text.
 
 ## Leases
 

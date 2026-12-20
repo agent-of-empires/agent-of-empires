@@ -492,7 +492,7 @@ pub struct Envelope {
     pub wakeup: Option<Wakeup>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub monitor: Option<Monitor>,
-    /// Read on any update kind, live only, and forbidden with `ephemeral: true`.
+    /// Read on any update kind, live only, and also on an `ephemeral` frame.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate_limit: Option<RateLimit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -523,7 +523,7 @@ pub enum EnvelopeError {
     BadWakeupAt(String),
     #[error("rate_limit.resets_at {0:?} is not an RFC 3339 time")]
     BadResetsAt(String),
-    #[error("background_task, workflow_run, wakeup, monitor, rate_limit and turn_error are not allowed with ephemeral")]
+    #[error("background_task, workflow_run, wakeup and monitor are not allowed with ephemeral")]
     EphemeralLifecycle,
     #[error("tool_presentation.{0} is over its limit")]
     ToolPresentationTooLong(&'static str),
@@ -647,9 +647,7 @@ impl Envelope {
             && (self.background_task.is_some()
                 || self.workflow_run.is_some()
                 || self.wakeup.is_some()
-                || self.monitor.is_some()
-                || self.rate_limit.is_some()
-                || self.turn_error.is_some())
+                || self.monitor.is_some())
         {
             return Err(EnvelopeError::EphemeralLifecycle);
         }
