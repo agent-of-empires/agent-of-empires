@@ -1526,6 +1526,80 @@ fn validate_agent_profile(
             );
         }
     }
+    validate_agent_help(i, profile, check);
+}
+
+/// The sign-in steps and startup error hints the dashboard shows the user.
+fn validate_agent_help(
+    i: usize,
+    profile: &crate::agent_integration::AgentProfileDeclaration,
+    check: &mut impl FnMut(bool, String),
+) {
+    use crate::agent_integration::{
+        valid_env_key, AGENT_PROFILE_COMMAND_MAX, AGENT_PROFILE_STRING_MAX,
+        AGENT_STARTUP_ERROR_HINTS_MAX, AGENT_STARTUP_ERROR_HINT_BODY_MAX,
+    };
+    let text_ok = |value: &str, max: usize| {
+        !value.trim().is_empty()
+            && value.len() <= max
+            && value.chars().all(declaration_character_ok)
+    };
+    if let Some(sign_in) = &profile.sign_in {
+        for (field, command) in [
+            ("command", Some(&sign_in.command)),
+            ("sandbox_command", sign_in.sandbox_command.as_ref()),
+        ] {
+            if let Some(command) = command {
+                check(
+                    text_ok(command, AGENT_PROFILE_COMMAND_MAX),
+                    format!(
+                        "agent_integrations[{i}].profile.sign_in.{field} must be 1..={AGENT_PROFILE_COMMAND_MAX} \
+                         printable bytes"
+                    ),
+                );
+            }
+        }
+        check(
+            sign_in.api_key_env.len() <= AGENT_PROFILE_STRING_MAX
+                && valid_env_key(&sign_in.api_key_env),
+            format!(
+                "agent_integrations[{i}].profile.sign_in.api_key_env must be an environment \
+                 variable name of at most {AGENT_PROFILE_STRING_MAX} bytes"
+            ),
+        );
+    }
+    let hints = &profile.startup_error_hints;
+    check(
+        hints.len() <= AGENT_STARTUP_ERROR_HINTS_MAX,
+        format!(
+            "agent_integrations[{i}].profile.startup_error_hints must hold at most \
+             {AGENT_STARTUP_ERROR_HINTS_MAX} hints"
+        ),
+    );
+    for (h, hint) in hints.iter().enumerate() {
+        let at = format!("agent_integrations[{i}].profile.startup_error_hints[{h}]");
+        check(
+            text_ok(&hint.pattern, AGENT_PROFILE_STRING_MAX)
+                && text_ok(&hint.title, AGENT_PROFILE_STRING_MAX),
+            format!("{at}.match and title must be 1..={AGENT_PROFILE_STRING_MAX} printable bytes"),
+        );
+        check(
+            text_ok(&hint.body, AGENT_STARTUP_ERROR_HINT_BODY_MAX),
+            format!("{at}.body must be 1..={AGENT_STARTUP_ERROR_HINT_BODY_MAX} printable bytes"),
+        );
+        if let Some(url) = &hint.docs_url {
+            check(
+                url.len() <= AGENT_PROFILE_COMMAND_MAX
+                    && url.strip_prefix("https://").is_some_and(|rest| {
+                        !rest.is_empty() && !rest.chars().any(|c| c.is_whitespace() || c.is_control())
+                    }),
+                format!(
+                    "{at}.docs_url must be an https:// URL of at most {AGENT_PROFILE_COMMAND_MAX} bytes \
+                     without whitespace"
+                ),
+            );
+        }
+    }
 }
 
 fn declaration_text_ok(value: &str) -> bool {
@@ -2969,6 +3043,16 @@ impl PluginManifest {
                     self.api_version >= 49 || profile.mcp_title_separator.is_none(),
                     format!(
                         "agent_integrations[{i}].profile.mcp_title_separator requires api_version >= 49"
+                    ),
+                );
+                check(
+                    self.api_version >= 63
+                        || (profile.use_agent_wording.is_none()
+                            && profile.sign_in.is_none()
+                            && profile.startup_error_hints.is_empty()),
+                    format!(
+                        "agent_integrations[{i}].profile.use_agent_wording, sign_in and \
+                         startup_error_hints require api_version >= 63"
                     ),
                 );
                 if profile.declares_execution() {

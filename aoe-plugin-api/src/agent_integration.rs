@@ -286,6 +286,11 @@ pub const AGENT_PROFILE_ALIASES_MAX: usize = 8;
 /// Bytes in a reset or compact alias, its leading `/` included.
 pub const AGENT_PROFILE_ALIAS_MAX: usize = 32;
 pub const AGENT_PROFILE_MODE_ID_MAX: usize = 64;
+pub const AGENT_STARTUP_ERROR_HINTS_MAX: usize = 8;
+/// Bytes in a startup error hint's body.
+pub const AGENT_STARTUP_ERROR_HINT_BODY_MAX: usize = 1024;
+/// Bytes in a sign-in command or a hint's `docs_url`.
+pub const AGENT_PROFILE_COMMAND_MAX: usize = 256;
 
 /// Structured-view behavior of an agent; field names mirror the host's agent profile.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -323,6 +328,42 @@ pub struct AgentProfileDeclaration {
     pub yolo_mode_id: Option<String>,
     /// Clients may offer Claude's mode taxonomy when the agent advertises no modes.
     pub legacy_mode_fallback: Option<bool>,
+    /// Requires API 63, as do the two fields after it: without a reset time, the usage-limit
+    /// banner quotes the agent's own status. Omitted means on.
+    pub use_agent_wording: Option<bool>,
+    /// How a user signs the agent in, shown when it reports a missing login.
+    pub sign_in: Option<AgentSignInDeclaration>,
+    /// Hints shown for a startup error whose message contains `match`, ignoring case.
+    pub startup_error_hints: Vec<AgentStartupErrorHint>,
+}
+
+/// How a user signs an agent in.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentSignInDeclaration {
+    /// Run in a terminal where the agent runs, such as `claude auth login`.
+    pub command: String,
+    /// The API key alternative, read from the environment that runs `aoe serve`.
+    pub api_key_env: String,
+    /// Replaces `command` in a sandboxed session, whose container cannot take a browser
+    /// callback on localhost.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_command: Option<String>,
+}
+
+/// A hint for a startup error.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentStartupErrorHint {
+    /// A literal substring of the error message, matched ignoring case.
+    #[serde(rename = "match")]
+    pub pattern: String,
+    pub title: String,
+    /// Plain text.
+    pub body: String,
+    /// An `https://` link to more help.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docs_url: Option<String>,
 }
 
 impl AgentProfileDeclaration {

@@ -1673,6 +1673,23 @@ fn profile_consent_lines(profile: &AgentProfileDeclaration) -> Vec<String> {
                 .join(", ")
         ));
     }
+    if let Some(sign_in) = &profile.sign_in {
+        let sandbox = sign_in
+            .sandbox_command
+            .as_deref()
+            .map(|command| format!(" (sandboxed: {})", display_command(command)))
+            .unwrap_or_default();
+        lines.push(format!(
+            "    sign-in command shown to the user: {}{sandbox}",
+            display_command(&sign_in.command)
+        ));
+    }
+    if !profile.startup_error_hints.is_empty() {
+        lines.push(format!(
+            "    startup error hints: {}",
+            profile.startup_error_hints.len()
+        ));
+    }
     if profile.declares_execution() {
         lines.extend(execution_consent_lines(profile));
     }
