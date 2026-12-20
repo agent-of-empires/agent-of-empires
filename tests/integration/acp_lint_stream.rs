@@ -18,6 +18,10 @@ const INVALID: &str = r####"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":
 {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call","toolCallId":"t1","title":"Task","_meta":{"aoe":{"v":3}}}}}
 "####;
 
+const UNCLAIMED: &str = r####"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"_meta":{"aoe":{"proxy":{"plugin_id":"example.plugin","protocol_version":2,"primitive_schema_version":3,"handles":["ephemeral"]}}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call","toolCallId":"t1","title":"Task","_meta":{"aoe":{"v":3,"key":"call-t1","parent_tool_call":"t0"}}}}}
+"####;
+
 fn lint(stream: &str, flags: &[&str]) -> (Option<i32>, String) {
     let home = tempfile::tempdir().expect("temp home");
     let mut child = Command::new(env!("CARGO_BIN_EXE_aoe"))
@@ -58,4 +62,11 @@ fn exit_code_follows_the_findings() {
     assert_eq!(code, Some(1));
     assert!(stdout.contains("invalid_hello"), "{stdout}");
     assert!(stdout.contains("bad_envelope"), "{stdout}");
+
+    let (code, stdout) = lint(UNCLAIMED, &[]);
+    assert_eq!(code, Some(1));
+    assert!(
+        stdout.contains("parent_tool_call, which the hello does not handle"),
+        "{stdout}"
+    );
 }
