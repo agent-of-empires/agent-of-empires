@@ -642,8 +642,8 @@ export function useSidebarModel({
     ],
   );
 
-  /** Moves a row next to `overId`, after it when the drag went down. `shown` lists the rows on screen in the dragged
-   *  row's list, in the order the drop was made in. */
+  /** Moves a row next to `overId`, after it when the drag went down. `shown` lists the unpinned rows on screen in the
+   *  dragged row's list, in the order the drop was made in. */
   const moveWorkspace = useCallback(
     (activeId: string, overId: string, after: boolean, shown?: readonly string[]) => {
       if (refuseWhileSaving()) return;
@@ -654,22 +654,17 @@ export function useSidebarModel({
         switchToCustom({ ...onScreen, order: moveId(onScreen.order, activeId, overId, after) });
         return;
       }
-      const listed = workspaceOrdering.includes(activeId) && workspaceOrdering.includes(overId);
-      if (!listed) {
-        commit({ order: moveId(onScreenOrder().order, activeId, overId, after) });
+      // Nesting a child under its parent can show the list in another order than the saved one, and `after` is the
+      // direction on screen: move the row there, then give the rows back their saved places.
+      const ids = [...new Set(shown ?? [])];
+      if (ids.includes(activeId) && ids.includes(overId)) {
+        // A row the saved order does not list yet takes its place on screen.
+        const base = ids.every((id) => workspaceOrdering.includes(id)) ? workspaceOrdering : onScreenOrder().order;
+        commit({ order: moveInShown(base, ids, activeId, overId, after) });
         return;
       }
-      // Nesting a child under its parent, or the pinned tier, can show the list in another order than the saved one,
-      // and `after` is the direction on screen: move the row there, then give the rows back their saved places.
-      const ids = [...new Set(shown ?? [])];
-      const inShown = new Set(ids);
-      const savedShown = workspaceOrdering.filter((id) => inShown.has(id));
-      const reordered = savedShown.length === ids.length && savedShown.some((id, i) => id !== ids[i]);
-      commit({
-        order: reordered
-          ? moveInShown(workspaceOrdering, ids, activeId, overId, after)
-          : moveId(workspaceOrdering, activeId, overId, after),
-      });
+      const listed = workspaceOrdering.includes(activeId) && workspaceOrdering.includes(overId);
+      commit({ order: moveId(listed ? workspaceOrdering : onScreenOrder().order, activeId, overId, after) });
     },
     [refuseWhileSaving, frozen, workspaceOrdering, onScreenOrder, switchToCustom, commit],
   );

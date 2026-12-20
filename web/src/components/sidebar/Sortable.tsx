@@ -2,6 +2,7 @@ import { type ComponentProps, type ReactNode } from "react";
 import { useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import { useSidebarCompact } from "../../lib/sidebarCompact";
+import type { ListRow } from "../../lib/sidebarReorder";
 import { SessionRow } from "./SessionRow";
 import type { DragHandleProps } from "./types";
 
@@ -15,7 +16,7 @@ export function SortableSessionRow({
   dragDisabled,
   depth = 0,
   parentKey,
-  shown,
+  rows,
   ...props
 }: Omit<ComponentProps<typeof SessionRow>, "indented" | "rowKey"> & {
   rowKey?: string;
@@ -24,14 +25,14 @@ export function SortableSessionRow({
   depth?: number;
   /** `key` of the parent row; a drop moves a child only among the rows that share it. */
   parentKey?: string;
-  /** Workspace ids of the rows on screen in this list, in order, so a drop is read where it was made. */
-  shown?: readonly string[];
+  /** The rows on screen in this list, in order, so a drop is read where it was made. */
+  rows?: readonly ListRow[];
 }) {
   const dragOff = !!props.readOnly || !!dragDisabled;
   const { listeners, setNodeRef, transform, transition, isDragging } = useSortable({
     id: rowKey ?? props.workspace.id,
     disabled: dragOff,
-    data: { type: "workspace", workspaceId: props.workspace.id, parentKey, shown },
+    data: { type: "workspace", workspaceId: props.workspace.id, parentKey, rows },
   });
   // The compact rail is 88px wide: a narrow step keeps the glyph of a deep child inside it.
   const step = useSidebarCompact() ? 4 : 18;

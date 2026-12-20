@@ -160,8 +160,34 @@ test.describe("nested child rows", () => {
     await page.mouse.up();
     await expect
       .poll(() => handle.puts.map((p) => p.order), { timeout: 8_000 })
-      .toEqual([[sessions[2]!, sessions[0]!, sessions[1]!].map(workspaceId)]);
+      .toEqual([[sessions[2]!, sessions[1]!, sessions[0]!].map(workspaceId)]);
     await expect.poll(() => readVisibleSessionTitles(page), { timeout: 4_000 }).toEqual(["parent", "child", "other"]);
+  });
+
+  test("a row dropped up inside a parent's children moves above the whole family", async ({ page }) => {
+    const sessions: MockSessionInput[] = [
+      { id: "s-p", title: "parent", project_path: "/tmp/repo", branch: "p" },
+      { id: "s-c1", title: "first", project_path: "/tmp/repo", branch: "c1", fields: { parent_session_id: "s-p" } },
+      { id: "s-c2", title: "second", project_path: "/tmp/repo", branch: "c2", fields: { parent_session_id: "s-p" } },
+      { id: "s-b", title: "other", project_path: "/tmp/repo", branch: "b" },
+    ];
+    const handle = await openDesktop(page, sessions, { persistPutOrdering: true });
+    await expect
+      .poll(() => readVisibleSessionTitles(page), { timeout: 8_000 })
+      .toEqual(["parent", "first", "second", "other"]);
+    const wrappers = page.locator(WRAPPERS);
+    const from = (await wrappers.nth(3).boundingBox())!;
+    const to = (await wrappers.nth(2).boundingBox())!;
+    const x = to.x + to.width - 4;
+    await page.mouse.move(x, from.y + from.height / 2);
+    await page.mouse.down();
+    await page.waitForTimeout(250);
+    await page.mouse.move(x, to.y + to.height / 2, { steps: 12 });
+    await page.mouse.up();
+    await expect.poll(() => handle.puts.length, { timeout: 8_000 }).toBe(1);
+    await expect
+      .poll(() => readVisibleSessionTitles(page), { timeout: 4_000 })
+      .toEqual(["other", "parent", "first", "second"]);
   });
 
   test("a child dropped beside a row that is not its sibling stays put and says why", async ({ page }) => {

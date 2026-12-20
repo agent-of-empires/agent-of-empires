@@ -461,6 +461,42 @@ describe("the shared Custom order", () => {
     expect(shown()).toEqual(["/r/beta::p", "/r/beta::c", "/r/beta::o"]);
   });
 
+  it("reads a drop on screen when a row of the list is not saved yet", async () => {
+    const parent = row("p", "/r/beta", "parent");
+    const child = { ...row("c", "/r/beta", "child"), parent_session_id: "p" };
+    const other = row("o", "/r/beta", "other");
+    const fresh = row("n", "/r/beta", "new");
+    daemon.sessions = [child, other, parent, fresh];
+    daemon.workspace_ordering = [child, other, parent].map(wsId);
+    daemon.sidebar_view = { group_by: "group", sort: "custom" };
+    // A row the saved order does not list yet shows first.
+    const { result } = mount();
+    const shown = () => result.current.model.groups.flatMap((g) => g.workspaces.map((v) => v.workspace.id));
+    await waitFor(() => expect(shown()).toEqual(["/r/beta::n", "/r/beta::o", "/r/beta::p", "/r/beta::c"]));
+    await act(async () => result.current.model.moveWorkspace("/r/beta::o", "/r/beta::c", true, shown()));
+    expect(writes).toEqual([
+      { method: "PUT", body: { order: ["/r/beta::n", "/r/beta::p", "/r/beta::c", "/r/beta::o"] } },
+    ]);
+    expect(shown()).toEqual(["/r/beta::n", "/r/beta::p", "/r/beta::c", "/r/beta::o"]);
+  });
+
+  it("leaves the saved place of a pinned row alone when a row moves past it on screen", async () => {
+    const x = row("x", "/r/beta", "x");
+    const y = row("y", "/r/beta", "y");
+    const pin = { ...row("pin", "/r/beta", "pin"), pinned_at: "2026-12-17T00:00:00Z" };
+    daemon.sessions = [x, y, pin];
+    daemon.workspace_ordering = daemon.sessions.map(wsId);
+    daemon.sidebar_view = { group_by: "group", sort: "custom" };
+    const { result } = mount();
+    const shown = () => result.current.model.groups.flatMap((g) => g.workspaces.map((v) => v.workspace.id));
+    await waitFor(() => expect(shown()).toEqual(["/r/beta::pin", "/r/beta::x", "/r/beta::y"]));
+    // The sidebar leaves pinned rows out of what it passes.
+    await act(async () =>
+      result.current.model.moveWorkspace("/r/beta::y", "/r/beta::x", false, ["/r/beta::x", "/r/beta::y"]),
+    );
+    expect(writes).toEqual([{ method: "PUT", body: { order: ["/r/beta::y", "/r/beta::x", "/r/beta::pin"] } }]);
+  });
+
   it("a header drag keeps the place of a saved repository with no header", async () => {
     daemon.repository_order = ["/r/beta", "/r/gone", "/r/Alpha"];
     const { result } = mount();
