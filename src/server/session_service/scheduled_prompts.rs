@@ -11,7 +11,7 @@ use super::{
 use crate::session::{Instance, ScheduledPrompt};
 use crate::time::Timestamp;
 
-pub(super) const DEFERRED_RATE_LIMIT_REPLAY: &str = "rate_limit_replay_deferred";
+pub(crate) const DEFERRED_RATE_LIMIT_REPLAY: &str = "rate_limit_replay_deferred";
 
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
@@ -27,6 +27,8 @@ pub(crate) enum ScheduledPromptAction {
         id: String,
         text: String,
         due_at: Option<Timestamp>,
+        expected_text: String,
+        expected_due_at: Option<Timestamp>,
     },
     /// Releases a prompt whose delivery has not started.
     SendNow {
@@ -382,9 +384,15 @@ fn apply_action(
                 delivery_attempt: None,
             });
         }
-        ScheduledPromptAction::Edit { id, text, due_at } => {
+        ScheduledPromptAction::Edit {
+            id,
+            text,
+            due_at,
+            expected_text,
+            expected_due_at,
+        } => {
             validate_text(&text)?;
-            let entry = find_with_delivery(prompts, &id, false)?;
+            let entry = find_unchanged_prompt(prompts, &id, &expected_text, expected_due_at)?;
             entry.text = text;
             entry.due_at = due_at;
         }
@@ -393,10 +401,7 @@ fn apply_action(
             expected_text,
             expected_due_at,
         } => {
-            let entry = find_with_delivery(prompts, &id, false)?;
-            if entry.text != expected_text || entry.due_at != expected_due_at {
-                return Err(ScheduledPromptError::Stale);
-            }
+            let entry = find_unchanged_prompt(prompts, &id, &expected_text, expected_due_at)?;
             let now = Timestamp::now();
             entry.due_at = Some(entry.due_at.map_or(now, |due| due.min(now)));
         }
@@ -425,6 +430,20 @@ fn apply_action(
 
 pub(crate) fn has_due_prompt(inst: &Instance, now: Timestamp) -> bool {
     next_due(&inst.scheduled_prompts, now).is_some()
+}
+
+fn find_unchanged_prompt<'a>(
+    prompts: &'a mut [ScheduledPrompt],
+    id: &str,
+    text: &str,
+    due_at: Option<Timestamp>,
+) -> Result<&'a mut ScheduledPrompt, ScheduledPromptError> {
+    let entry = find_with_delivery(prompts, id, false)?;
+    if entry.text == text && entry.due_at == due_at {
+        Ok(entry)
+    } else {
+        Err(ScheduledPromptError::Stale)
+    }
 }
 
 #[cfg(test)]
@@ -559,6 +578,8 @@ mod tests {
             id: "p".into(),
             text: "changed".into(),
             due_at: None,
+            expected_text: "check".into(),
+            expected_due_at: None,
         };
         let cases = [
             (false, retry(None), Err(ScheduledPromptError::Stale)),
@@ -591,17 +612,26 @@ mod tests {
                 id: "p".into(),
                 text: "changed".into(),
                 due_at: None,
+                expected_text: "check".into(),
+                expected_due_at: None,
             },
             ScheduledPromptAction::Edit {
                 id: "p".into(),
                 text: "check".into(),
                 due_at: Some(Timestamp::now()),
+                expected_text: "changed".into(),
+                expected_due_at: None,
             },
         ] {
             apply_action(&mut inst, edited).unwrap();
             let before = inst.scheduled_prompts.clone();
             assert_eq!(
                 apply_action(&mut inst, send_now()),
+                Err(ScheduledPromptError::Stale)
+            );
+            assert_eq!(inst.scheduled_prompts, before);
+            assert_eq!(
+                apply_action(&mut inst, edit()),
                 Err(ScheduledPromptError::Stale)
             );
             assert_eq!(inst.scheduled_prompts, before);

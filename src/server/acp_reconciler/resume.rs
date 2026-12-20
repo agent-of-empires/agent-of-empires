@@ -554,6 +554,12 @@ async fn build_spawn_request(
                 supervisor.publish_login_required(&target.id, blocked);
                 return Err(PrepFailure::Reported);
             }
+            if target.scheduled_wake
+                && (e.is::<crate::session::LifecycleReservationError>()
+                    || e.is::<crate::session::SessionGone>())
+            {
+                return Err(PrepFailure::Raced);
+            }
             let message = format!("sandbox container ensure failed: {e}");
             tracing::warn!(target: "acp.supervisor", session = %target.id, "reconciler container ensure failed: {message}");
             let published = crate::server::api::publish_startup_error_with_cause_if_current(
@@ -562,7 +568,10 @@ async fn build_spawn_request(
                 &target.source_profile,
                 target.lifecycle_generation,
                 message,
-                crate::session::SandboxLoginUnsupported::cause_of(&e),
+                target
+                    .scheduled_wake
+                    .then_some(crate::acp::state::StartupCause::ScheduledWakeFailed)
+                    .or_else(|| crate::session::SandboxLoginUnsupported::cause_of(&e)),
             )
             .await;
             return Err(if published {

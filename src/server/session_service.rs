@@ -20,7 +20,9 @@ use crate::server::session_spawn::{spawn_structured_session, SpawnOutcome, Struc
 use crate::session::{Instance, PluginCreateIdempotency, ScheduledPrompt};
 
 mod scheduled_prompts;
-pub(crate) use scheduled_prompts::{has_due_prompt, ScheduledPromptAction, ScheduledPromptError};
+pub(crate) use scheduled_prompts::{
+    has_due_prompt, ScheduledPromptAction, ScheduledPromptError, DEFERRED_RATE_LIMIT_REPLAY,
+};
 
 /// A create currently being built for a `(plugin_id, idempotency_key)` scope.
 /// Present only between the idempotency claim and the end of the build, so a
@@ -2492,8 +2494,7 @@ impl SessionService {
             match instances.iter_mut().find(|i| i.id == id) {
                 Some(inst)
                     if inst.pending_initial_turn.as_ref().is_none_or(|turn| {
-                        turn.error_code.as_deref()
-                            == Some(scheduled_prompts::DEFERRED_RATE_LIMIT_REPLAY)
+                        turn.error_code.as_deref() == Some(DEFERRED_RATE_LIMIT_REPLAY)
                     }) =>
                 {
                     inst.pending_initial_turn = Some(turn.clone());

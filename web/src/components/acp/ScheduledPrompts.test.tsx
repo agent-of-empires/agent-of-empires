@@ -99,6 +99,36 @@ describe("ScheduledPromptRows", () => {
     expect(screen.getByText("Due · waiting for usage limit reset")).toBeTruthy();
   });
 
+  it("saves an edit against the text and deadline seen when editing began", () => {
+    const update = vi.fn(async () => "refused" as const);
+    const rows = (text: string, due_at: string | null) => (
+      <ScheduledPromptRows
+        prompts={[{ id: "p", text, due_at }]}
+        update={update}
+        readAt={START}
+        pending={false}
+        error=""
+        turnActive={false}
+        readOnly={false}
+        rateLimitParked={false}
+        sendingPaused={false}
+      />
+    );
+    const view = render(rows("original", null));
+    fireEvent.click(screen.getByRole("button", { name: "Edit or reschedule" }));
+    fireEvent.change(screen.getByLabelText("Saved message"), { target: { value: "my edit" } });
+    view.rerender(rows("edited elsewhere", new Date(START + MINUTE).toISOString()));
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    expect(update).toHaveBeenCalledWith({
+      action: "edit",
+      id: "p",
+      text: "my edit",
+      due_at: null,
+      expected_text: "original",
+      expected_due_at: null,
+    });
+  });
+
   it("shows that Start is needed when the automatic wake budget is exhausted", () => {
     renderRows(false, true, false, true);
     expect(screen.getByText("Automatic starts paused. Start the session to send.")).toBeTruthy();

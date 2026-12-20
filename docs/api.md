@@ -1886,8 +1886,9 @@ retrying a save with no confirmed response, send the original fields with
 no longer find the original row or a receipt.
 
 `edit` takes the same fields as the original `create`. `cancel` and
-`send_now` take `action` and `id`. Send `expected_text` and `expected_due_at`
-with `send_now` to release the row you saw. `retry_send` also takes the row's
+`send_now` take `action` and `id`. Both `edit` and `send_now` require
+`expected_text` and the original `expected_due_at` (`null` for a held
+message) to act on the row you saw. `retry_send` also takes the row's
 `delivery_attempt`, when present. Both send actions make the prompt eligible
 for immediate delivery, wait for an idle session and respect a durable Stop.
 `send_now` preserves the priority of an already-due prompt. A send or edit
@@ -1895,8 +1896,8 @@ that conflicts with the current delivery state or attempt answers `409` with
 `aoe-error-code: stale_target`.
 A due message can resume a session after a usage-limit reset even when
 automatic replay of interrupted turns is off. After five failed launches for a
-scheduled prompt during the same park, the API sets `automatic_wake_paused`.
-The dashboard asks the user to start the session. With automatic replay
+scheduled prompt during the same park, the API sets `automatic_wake_paused`
+when the session needs a manual start. With automatic replay
 enabled, the interrupted turn goes first unless an ordinary prompt queued
 after the rate limit supersedes it. Saved text goes to the session's active
 agent and provider at delivery time.

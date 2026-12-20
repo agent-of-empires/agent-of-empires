@@ -225,17 +225,13 @@ pub(crate) async fn install_rate_limit_continuation(
     ContinuationOutcome::Installed
 }
 
-/// Releases rate-limit parks whose window elapsed: install the interrupted
-/// prompt unless a queued one took the session, publish the breadcrumb for a
-/// delivered continuation, and free the `attempted` slot so this tick
-/// respawns. The park and its times come from the durable event store (#3514).
-/// Returns the released ids so the resume loop does not re-hold them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ParkRelease {
     Ordinary,
     Scheduled,
 }
 
+/// Releases elapsed rate-limit parks and identifies launches made solely for a scheduled message.
 pub(crate) async fn reap_rate_limit_resumes(
     state: &Arc<AppState>,
     attempted: &mut HashSet<String>,
@@ -917,6 +913,37 @@ mod tests {
             .unwrap();
         assert!(state.session_service.turn_is_deliverable(id, &restored));
         assert_eq!(restored.text, turn.text);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_failed_container_start_charges_the_scheduled_wake_budget() {
+        use crate::session::test_support::{
+            existing_container_runtime, sandbox_needing_login, unset_claude_auth_routes,
+            write_fake_shared_credential,
+        };
+
+        let id = "scheduled-container-start";
+        let (home, state, _project) = parked(id, 0).await;
+        let _auth = unset_claude_auth_routes();
+        enable_auto_resume(false);
+        {
+            let mut rows = state.instances.write().await;
+            let shared = sandbox_needing_login(home.path(), &mut rows[0]);
+            write_fake_shared_credential(&shared);
+        }
+        save_due_schedule(&state).await;
+        crate::server::test_support::seed_native_rows_for_test(&state).await;
+        let (_runtime, calls) = existing_container_runtime(home.path(), "claude", false);
+        let mut tick = Tick::default();
+        tick.attempted.insert(id.into());
+        tick.run_with_rate_limit_pass_due(&state).await;
+        let log = std::fs::read_to_string(calls).unwrap_or_default();
+        assert!(log.lines().any(|line| line.starts_with("start ")), "{log}");
+        let park = state.acp_event_store.rate_limit_park(id).unwrap();
+        assert_eq!(park.scheduled_wake_failures, 1, "{log}");
+        assert!(park.last_scheduled_wake_failure_ms.is_some());
     }
 
     #[tokio::test]

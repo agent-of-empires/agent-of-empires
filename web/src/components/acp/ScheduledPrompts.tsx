@@ -220,7 +220,14 @@ export function ScheduledPromptRows({
   rateLimitParked: boolean;
   sendingPaused: boolean;
 }) {
-  const [edit, setEdit] = useState<{ id: string; text: string; when: string; invalid?: string }>();
+  const [edit, setEdit] = useState<{
+    id: string;
+    text: string;
+    when: string;
+    expectedText: string;
+    expectedDueAt: string | null;
+    invalid?: string;
+  }>();
   if (!error && prompts.length === 0) return null;
   return (
     <div className={TRANSCRIPT_COLUMN}>
@@ -291,7 +298,13 @@ export function ScheduledPromptRows({
                           className={BUTTON_GHOST_SM}
                           disabled={pending}
                           onClick={() =>
-                            setEdit({ id: prompt.id, text: prompt.text, when: localDateTime(prompt.due_at) })
+                            setEdit({
+                              id: prompt.id,
+                              text: prompt.text,
+                              when: localDateTime(prompt.due_at),
+                              expectedText: prompt.text,
+                              expectedDueAt: prompt.due_at,
+                            })
                           }
                         >
                           Edit or reschedule
@@ -337,8 +350,8 @@ export function ScheduledPromptRows({
                         className={BUTTON_PRIMARY_SM}
                         disabled={pending || !edit.text.trim()}
                         onClick={async () => {
-                          let due_at = prompt.due_at;
-                          if (edit.when !== localDateTime(prompt.due_at)) {
+                          let due_at = edit.expectedDueAt;
+                          if (edit.when !== localDateTime(edit.expectedDueAt)) {
                             const deadline = edit.when ? futureDeadline(edit.when, Date.now()) : { dueAt: null };
                             if ("error" in deadline) {
                               setEdit({ ...edit, invalid: deadline.error });
@@ -346,7 +359,16 @@ export function ScheduledPromptRows({
                             }
                             due_at = deadline.dueAt;
                           }
-                          if ((await update({ action: "edit", id: prompt.id, text: edit.text, due_at })) === "saved")
+                          if (
+                            (await update({
+                              action: "edit",
+                              id: prompt.id,
+                              text: edit.text,
+                              due_at,
+                              expected_text: edit.expectedText,
+                              expected_due_at: edit.expectedDueAt,
+                            })) === "saved"
+                          )
                             setEdit(undefined);
                         }}
                       >

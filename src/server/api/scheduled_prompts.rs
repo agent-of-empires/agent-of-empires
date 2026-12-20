@@ -26,20 +26,37 @@ async fn scheduled_response(
     if prompts.is_empty() {
         return Json(Vec::<ScheduledPromptView>::new()).into_response();
     }
-    let automatic_wake_paused = !state.acp_supervisor.is_running(id).await
-        && crate::server::acp_reconciler::query_store(
-            &state.acp_event_store,
-            id,
-            "scheduled wake budget",
-            |store, id| {
-                store.rate_limit_park(id).is_some_and(|park| {
-                    park.scheduled_wake_failures
-                        >= crate::server::acp_reconciler::MAX_SCHEDULED_WAKE_FAILURES
-                })
-            },
-        )
+    let profile = state
+        .instances
+        .read()
         .await
-        .unwrap_or(false);
+        .iter()
+        .find(|row| row.id == id)
+        .map(|row| row.source_profile.clone());
+    let automatic_wake_paused = if let Some(profile) = profile {
+        !state.acp_supervisor.is_running(id).await
+            && crate::server::acp_reconciler::query_store(
+                &state.acp_event_store,
+                id,
+                "scheduled wake budget",
+                move |store, id| {
+                    store.rate_limit_park(id).is_some_and(|park| {
+                        park.scheduled_wake_failures
+                            >= crate::server::acp_reconciler::MAX_SCHEDULED_WAKE_FAILURES
+                            && (park.cap_reached
+                                || !crate::session::config::profile_config::resolve_config_or_warn(
+                                    &profile,
+                                )
+                                .acp
+                                .rate_limit_auto_resume)
+                    })
+                },
+            )
+            .await
+            .unwrap_or(false)
+    } else {
+        false
+    };
     Json(
         prompts
             .into_iter()

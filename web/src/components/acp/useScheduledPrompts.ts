@@ -13,7 +13,14 @@ type UpdateResult = "saved" | "refused" | "unknown";
 
 type ScheduledPromptAction =
   | { action: "create"; id: string; text: string; due_at: string | null; retry?: boolean }
-  | { action: "edit"; id: string; text: string; due_at: string | null }
+  | {
+      action: "edit";
+      id: string;
+      text: string;
+      due_at: string | null;
+      expected_text: string;
+      expected_due_at: string | null;
+    }
   | { action: "retry_send"; id: string; delivery_attempt?: string }
   | { action: "send_now"; id: string; expected_text: string; expected_due_at: string | null }
   | { action: "cancel"; id: string };
