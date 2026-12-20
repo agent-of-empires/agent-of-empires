@@ -21,7 +21,7 @@ const CONTROL_CLASS: Record<ControlPlacement, string> = {
 // button reachable by Tab. Where less is left than the button and its gap (1.875rem: min-w-6 and gap-1.5), it reaches
 // back over the line's end to fit them; clicks there still reach the label, except on the button itself.
 const KEY_SLOT =
-  "order-2 basis-full sm:pointer-fine:order-none sm:pointer-fine:ml-1 sm:pointer-fine:relative sm:pointer-fine:basis-0 sm:pointer-fine:flex-1 sm:pointer-fine:self-stretch sm:pointer-fine:min-w-0";
+  "order-2 basis-full min-w-0 sm:pointer-fine:order-none sm:pointer-fine:ml-1 sm:pointer-fine:relative sm:pointer-fine:basis-0 sm:pointer-fine:flex-1 sm:pointer-fine:self-stretch";
 const KEY_OVER =
   "sm:pointer-fine:absolute sm:pointer-fine:inset-y-0 sm:pointer-fine:right-0 sm:pointer-fine:w-full sm:pointer-fine:min-w-[1.875rem] sm:pointer-fine:pointer-events-none sm:pointer-fine:opacity-0 sm:pointer-fine:group-hover:opacity-100 sm:pointer-fine:group-focus-within:opacity-100";
 

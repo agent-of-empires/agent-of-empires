@@ -395,6 +395,7 @@ pub(super) async fn maintenance_loop(
         }
         if last_purge_recovery.elapsed() >= std::time::Duration::from_secs(30) {
             super::api::sessions::recover_pending_purges(&state).await;
+            super::attach_project::recover_pending_moves(&state).await;
             last_purge_recovery = std::time::Instant::now();
         }
         if last_credential_refresh.elapsed() >= std::time::Duration::from_secs(1800) {

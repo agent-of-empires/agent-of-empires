@@ -44,6 +44,7 @@ function Harness({ showRows = true, readOnly = false }: { showRows?: boolean; re
             onSnooze={() => {}}
             onUnreadToggle={() => {}}
             onIgnoreToggle={() => {}}
+            onHideToggle={() => {}}
             onReclaimOwnership={() => {}}
             bulkApi={{ prepareScope: () => ({ kind: "single" }), pin: () => {}, archive: () => {}, snooze: () => {} }}
           />

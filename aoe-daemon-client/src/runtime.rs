@@ -145,9 +145,15 @@ pub struct RuntimeInfo {
     /// Supports strict, epoch-fenced CLI diff-base writes with selector revalidation.
     #[serde(default)]
     pub cli_set_base_selection: bool,
+    /// Supports profile-fenced CLI renames, including an exact branch name.
+    #[serde(default)]
+    pub cli_rename: bool,
     /// Supports profile-fenced worktree name edits with a committed outcome.
     #[serde(default)]
     pub cli_set_worktree_name: bool,
+    /// Supports CLI project attachment with a selected-profile fence.
+    #[serde(default)]
+    pub cli_attach_project: bool,
     /// Honours `cli.no_sandbox`.
     #[serde(default)]
     pub cli_no_sandbox: bool,

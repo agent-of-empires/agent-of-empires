@@ -285,8 +285,6 @@ fn test_a_failing_on_create_hook_offers_create_without_setup() {
     )
     .expect("write fake-agent stub");
     write_config_with_hooks(&h, "exit 3");
-    // Live mode keeps the home view, and so the new row, on screen after the create.
-    h.append_config("[session]\nnew_session_mode = \"live_send\"");
     let project = h.project_path();
     h.spawn_tui();
     h.wait_for(" aoe ");

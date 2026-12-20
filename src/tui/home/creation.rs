@@ -5,6 +5,17 @@ use super::*;
 use crate::tui::dialogs::{CreateHookFailedAction, DialogResult};
 
 impl HomeView {
+    /// `tool`, or the profile's first available tool when the dialog chose none (it ignores
+    /// `session.default_tool`). The first listed agent when none is available.
+    pub(super) fn tool_or_default(&self, tool: &str, profile: &str) -> String {
+        let available = self.available_tools.for_profile(profile);
+        crate::agents::resolve_default_tool(
+            (!tool.is_empty()).then(|| tool.to_owned()),
+            available.available_list(),
+        )
+        .unwrap_or_default()
+    }
+
     /// Request session creation from the daemon. The stub is a display-only
     /// placeholder: the daemon provisions, runs the hooks, and commits the row,
     /// which then lands through the canonical feed.
@@ -22,6 +33,17 @@ impl HomeView {
             trust_review,
             skip_on_create,
         });
+    }
+
+    pub(super) fn refuse_missing_creation_profile(&mut self, profile: &str) -> bool {
+        if !self.session_feed.applied_profile_missing(profile) {
+            return false;
+        }
+        self.info_dialog = Some(InfoDialog::sized_to_fit(
+            "Profile Unavailable",
+            &format!("Profile '{profile}' is no longer available. Choose another profile to create a session."),
+        ));
+        true
     }
 
     /// Sends `request` under a new stub, whose id is also the idempotency key, so a resubmit
@@ -49,6 +71,9 @@ impl HomeView {
             self.flash_status("Wait for the canonical runtime before creating a session");
             return Err(Box::new(request));
         };
+        if self.refuse_missing_creation_profile(&data.profile) {
+            return Err(Box::new(request));
+        }
         // Pre-resolve the title with the same logic the daemon's builder runs,
         // so the placeholder and the committed row agree (otherwise an empty
         // title shows as the path basename here and a civilization name there).
@@ -83,11 +108,7 @@ impl HomeView {
         }
         let stub_title = data.title.clone();
         let mut stub = Instance::new(&stub_title, &data.path);
-        stub.tool = if data.tool.is_empty() {
-            "claude".to_string()
-        } else {
-            data.tool.clone()
-        };
+        stub.tool = self.tool_or_default(&data.tool, &data.profile);
         stub.group_path = data.group.clone();
         stub.status = crate::session::Status::Creating;
         stub.yolo_mode = data.yolo_mode;

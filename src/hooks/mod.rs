@@ -15,8 +15,8 @@ mod status_file;
 mod targets;
 mod trust;
 
-#[cfg(test)]
-pub(crate) mod test_support;
+#[cfg(any(test, debug_assertions))]
+pub mod test_support;
 
 use std::path::{Path, PathBuf};
 
@@ -25,28 +25,29 @@ pub(crate) use codex::{
     codex_hooks_disabled_at, install_codex_hooks_with_preserved_state, install_codex_json_hooks,
     restore_codex_hooks_state, snapshot_codex_hooks_state,
 };
-pub(crate) use command::HOOK_STATUS_BASE_IN_CONTAINER;
+pub use command::HOOK_STATUS_BASE_IN_CONTAINER;
 #[cfg(test)]
 pub(crate) use command::{hook_command, hook_command_session_id, status_command_for_event};
 pub(crate) use command::{identity_field_name, identity_publisher_arg};
 pub(crate) use config_io::with_config_lock_policy;
 pub use config_io::SymlinkPolicy;
-pub(crate) use dir_guard::{
+pub use dir_guard::{
     ensure_instance_dir_path, hook_base_path, session_id_leaf, unlink_session_id_via_guard,
     unlink_status_via_guard, write_session_id_via_guard,
 };
-pub(crate) use status_file::{
+pub use status_file::{
     parse_status, read_hook_session_id_within, read_hook_sidecar_at, read_hook_status_for_launch,
     SESSION_ID_SIDECAR_MAX_AGE,
 };
 /// A launch's id, exported only to that launch's Agent exec and inherited by everything it starts.
 /// It names the launch's `session_id` sidecar and, in a sandbox, picks the processes a restart
-/// stops in the container ([`crate::containers::launch_stop`]); a change must keep both.
-pub(crate) const SESSION_SOURCE_ENV: &str = "AOE_SESSION_SOURCE";
+/// stops in the container (`crate::containers::launch_stop`); a change must keep both.
+pub const SESSION_SOURCE_ENV: &str = "AOE_SESSION_SOURCE";
 pub use hermes::{install_hermes_hooks_with_events, uninstall_hermes_hooks, HERMES_ALLOWLIST_FILE};
 pub use json_settings::{
     install_cursor_hooks_with_events, install_declared_hooks, install_hooks,
-    uninstall_cursor_hooks, uninstall_hooks,
+    install_named_group_hooks, uninstall_cursor_hooks, uninstall_hooks,
+    uninstall_named_group_hooks,
 };
 pub use kimi::{install_kimi_hooks_with_events, uninstall_kimi_hooks};
 pub use kiro::KIRO_DEFAULT_AGENT_NOTE;
@@ -81,14 +82,16 @@ pub enum HookInstallTarget {
     Sandbox,
 }
 
-/// Installs JSON settings hooks, strictly for a plugin-declared file.
+/// Installs JSON settings or named-group hooks, strictly for a plugin-declared file.
 pub(crate) fn install_json_hooks(
     hook_cfg: &crate::agents::AgentHookConfig<'_>,
     settings_path: &Path,
     events: &[crate::agents::ResolvedHookEvent],
     target: HookInstallTarget,
 ) -> anyhow::Result<()> {
-    if hook_cfg.strict {
+    if hook_cfg.format == crate::agents::HookFormat::JsonNamedGroups {
+        install_named_group_hooks(settings_path, events, target)
+    } else if hook_cfg.strict {
         install_declared_hooks(settings_path, events, target)
     } else {
         install_hooks(settings_path, events, target)
@@ -145,6 +148,7 @@ pub fn uninstall_all_hooks() {
             HookTargetKind::JsonSettings | HookTargetKind::CodexJson => {
                 uninstall_hooks(&target.path)
             }
+            HookTargetKind::JsonNamedGroups => uninstall_named_group_hooks(&target.path),
             HookTargetKind::CodexToml => uninstall_codex_hooks(&target.path),
             HookTargetKind::Sidecar(sidecar) => (sidecar.uninstall)(&target.path),
         };

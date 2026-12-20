@@ -104,6 +104,7 @@ export function useSessions() {
   // What the Daemon last served, apart from this browser's own picks shown ahead of it.
   const [polledSidebarView, setPolledSidebarView] = useState<SidebarView | null>(null);
   const [groupOrder, setGroupOrder] = useState<GroupOrder>({});
+  const [hiddenGroups, setHiddenGroups] = useState<Record<string, string[]>>({});
   // This Client's own writes of each shared value, so a poll that predates one cannot undo it.
   const orderHold = useRef(newWriteHold());
   const repositoryHold = useRef(newWriteHold());
@@ -338,6 +339,7 @@ export function useSessions() {
           read.groups = data.group_order ?? {};
           setGroupOrder(keepIfSameOrder(read.groups));
         }
+        setHiddenGroups(keepIfSameOrder(data.hidden_groups ?? {}));
         const polledView = data.sidebar_view ?? DEFAULT_SIDEBAR_VIEW;
         setPolledSidebarView((prev) => (prev && sameView(prev, polledView) ? prev : polledView));
         if (pollMayReplace(viewHold.current, cursor)) {
@@ -462,7 +464,10 @@ export function useSessions() {
         applyResult(null);
         scheduleNext();
       }, POLL_DEADLINE_MS);
-      const data = await fetchSessions(request.signal);
+      let data = await fetchSessions(request.signal);
+      // Firefox reports a read whose connection was cut, where Chromium resends it: read once more, within the
+      // same deadline, before saying down.
+      if (data === null && controller === request) data = await fetchSessions(request.signal);
       if (controller !== request) return;
       clearTimeout(deadline);
       applyResult(data);
@@ -630,6 +635,7 @@ export function useSessions() {
     sidebarView,
     polledSidebarView,
     groupOrder,
+    hiddenGroups,
     moveGroup,
     changeOrdering,
     orderingSaving,

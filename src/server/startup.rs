@@ -1191,6 +1191,7 @@ pub(crate) async fn start_server(
         reload_lane: tokio::sync::Mutex::new(()),
         sidebar_view_lane: Arc::new(tokio::sync::Mutex::new(())),
         web_plugin_sort: std::sync::Mutex::new(None),
+        replaced_binary: Default::default(),
         canonical_metadata: RwLock::new(canonical_metadata),
         canonical_health: RwLock::new(canonical_health),
         canonical_diagnostics: std::sync::RwLock::new(canonical_diagnostics),
@@ -1311,6 +1312,7 @@ pub(crate) async fn start_server(
         if pending_tool_retirements.is_some() {
             crate::server::api::sessions::recover_pending_purges(&state).await;
             failed_repairs.extend(crate::server::api::reconcile_trashed_worktrees(&state).await);
+            super::attach_project::recover_pending_moves(&state).await;
             failed_repairs.extend(crate::server::api::reconcile_worktree_paths(&state).await);
             crate::server::api::recover_pending_terminal_handoffs(
                 &state,

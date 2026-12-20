@@ -15,7 +15,7 @@ const agent = (name: string) => ({
   display_name: { claude: "Claude Code", codex: "Codex" }[name] ?? name,
 });
 
-test("a limited Session switches account in the background and toasts a refusal", async ({ page }) => {
+test("a limited Session switches account in the background and reports a refusal", async ({ page }) => {
   const resetsAt = new Date(Date.now() + 2 * 3600_000 + 30_000).toISOString();
   const mock = await mockAcpSession(page, {
     title: "story-switch-account",
@@ -58,7 +58,7 @@ test("a limited Session switches account in the background and toasts a refusal"
   await expect(composer).toHaveValue("still typing");
 
   release();
-  await expect(page.getByTestId("toast-list")).toContainText("Cannot switch to 'claude-b'. Nothing changed.");
+  await expect(page.getByTestId("error-line")).toContainText("Cannot switch to 'claude-b'. Nothing changed.");
   await expect(page.getByTestId("usage-limit-failover")).toBeHidden();
   await expect(page.getByTestId("usage-limit-switch-account")).toBeVisible();
   expect(restarts).toEqual([{ tool: "claude-b", require_account_carry: true }]);

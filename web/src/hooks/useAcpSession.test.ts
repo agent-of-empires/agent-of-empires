@@ -3242,6 +3242,38 @@ describe("server queue", () => {
     hook.unmount();
   });
 
+  // The caller would otherwise follow an id whose turn never comes.
+  it.each(["before its POST starts", "and its POST reply is lost", "by the retry after its POST"])(
+    "reports a queued send as refused when it is removed %s",
+    async (when) => {
+      const id = `sess-removed-send-${when.replaceAll(" ", "-")}`;
+      const gate = Promise.withResolvers<void>();
+      const started = Promise.withResolvers<void>();
+      queuePostUncommitted = gate.promise;
+      queuePostStarted = started.resolve;
+      dropQueuePostReply = when === "and its POST reply is lost";
+      workerDown = true;
+      if (when === "before its POST starts") {
+        const queuedPrompts = [{ id: "old", text: "old", queuedAt: "2026-01-01T00:00:00.000Z", pending: true }];
+        const state = { ...emptyAcpState(), queuedPrompts };
+        localStorage.setItem(`${STORAGE_KEY_PREFIX}${id}`, JSON.stringify({ savedAt: Date.now(), state }));
+      }
+      const hook = await openSession(id);
+      let sending!: Promise<PromptSendOutcome>;
+      act(() => void (sending = hook.result.current.sendPrompt("run the tests")));
+      await started.promise;
+      const sent = () => hook.result.current.state.queuedPrompts.find((q) => q.text === "run the tests");
+      await waitFor(() => expect(sent()).toBeDefined());
+
+      act(() => hook.result.current.removeQueuedPrompt(sent()!.id));
+      await waitFor(() => expect(calls.some((call) => call.method === "DELETE")).toBe(true));
+      await act(async () => gate.resolve());
+
+      expect(await sending).toEqual({ kind: "refused", message: "This message was removed before it was sent." });
+      hook.unmount();
+    },
+  );
+
   it("re-POSTs only unconfirmed cached rows; a confirmed row the server drained stays gone", async () => {
     const queuedAt = "2026-01-01T00:00:00.000Z";
     const state = {

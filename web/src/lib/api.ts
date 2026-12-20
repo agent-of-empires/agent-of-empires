@@ -254,6 +254,8 @@ export interface SessionsEnvelope {
   sidebar_view?: SidebarView;
   /** Each profile's Group paths in the Custom order of its Group headers. */
   group_order?: Record<string, string[]>;
+  /** Each profile's hidden Groups with no hidden Group above them, those without Sessions included. */
+  hidden_groups?: Record<string, string[]>;
   /** Trashed rows in the whole snapshot; the list itself omits them. */
   trashed_count?: number;
   /** The Daemon couldn't read everything, so a Session missing here may still exist. */
@@ -800,13 +802,17 @@ const SETUP_REQUEST_TIMEOUT_MS = 15_000;
  *  hand-written per-field JSX. */
 export function getSettingsSchema(): Promise<SettingsFieldDescriptor[] | null> {
   if (!schemaPromise) {
-    schemaPromise = fetchJson<SettingsFieldDescriptor[]>("/api/settings/schema", {
-      signal: AbortSignal.timeout(SETUP_REQUEST_TIMEOUT_MS),
-    }).then((s) => {
+    const read: Promise<SettingsFieldDescriptor[] | null> = fetchJson<SettingsFieldDescriptor[]>(
+      "/api/settings/schema",
+      { signal: AbortSignal.timeout(SETUP_REQUEST_TIMEOUT_MS) },
+    ).then((s) => {
+      // A refresh overtook this read, so its schema may be out of date.
+      if (schemaPromise !== read) return getSettingsSchema();
       if (!s) schemaPromise = null;
       else for (const listener of schemaListeners) listener(s);
       return s;
     });
+    schemaPromise = read;
   }
   return schemaPromise;
 }
@@ -818,6 +824,12 @@ const schemaListeners = new Set<(schema: SettingsFieldDescriptor[]) => void>();
 export function onSettingsSchemaLoaded(listener: (schema: SettingsFieldDescriptor[]) => void): () => void {
   schemaListeners.add(listener);
   return () => schemaListeners.delete(listener);
+}
+
+/** Reads the schema again: turning a plugin on, off or to another version changes the settings it holds. */
+export function refreshSettingsSchema(): Promise<SettingsFieldDescriptor[] | null> {
+  schemaPromise = null;
+  return getSettingsSchema();
 }
 
 /** Test-only seam: drop the cached schema so each test starts cold. */
@@ -1006,6 +1018,8 @@ export async function fetchPluginDetails(source: string): Promise<PluginDetailRe
 export interface PluginUpdateUiView {
   slot: string;
   id: string;
+  /** The command a page's terminal view runs on the host. */
+  terminal?: string;
 }
 
 /** One changelog item between the installed and target version: a release's
@@ -1076,6 +1090,11 @@ export interface PluginAgentProfile {
   memory_path_regex?: string | null;
   mobile_monitor_only?: boolean;
   free_text_options?: FreeTextOptions | null;
+  clear_aliases?: string[];
+  compact_aliases?: string[];
+  clear_requires_driven_reset?: boolean | null;
+  yolo_mode_id?: string | null;
+  legacy_mode_fallback?: boolean | null;
 }
 
 export interface PluginAcpDeclaration {
@@ -1092,7 +1111,7 @@ export interface PluginAcpDeclaration {
   adapter_args?: string[];
   env?: { allowlist?: string[]; host_only?: string[]; defaults?: Record<string, string> };
   compat?: { expected_agent_name?: string; min_version?: string; capability_min_versions?: Record<string, string> };
-  profile?: { modes?: { id: string; approval_class: string }[] };
+  profile?: { modes?: { id: string; approval_class: string }[]; initial_mode?: string };
   failure_policy: "neutral_boot" | "refuse";
 }
 
@@ -3800,6 +3819,28 @@ export async function setSessionIgnored(id: string, ignored: boolean): Promise<S
     return await sessionUpdate(id, "ignored", jsonInit("PATCH", { ignored }));
   } catch {
     return null;
+  }
+}
+
+/** Hide or unhide a Session in the Hidden section. Placement only: it still runs, notifies and takes sends. */
+export async function setSessionHidden(id: string, hidden: boolean): Promise<SessionResponse | null> {
+  try {
+    return await sessionUpdate(id, "hidden", jsonInit("PATCH", { hidden }));
+  } catch {
+    return null;
+  }
+}
+
+/** Hides or unhides the Group `path` in `profile`, with every Session under it. */
+export async function setGroupHidden(profile: string, path: string, hidden: boolean): Promise<boolean> {
+  try {
+    const res = await fetch("/api/groups/hide", {
+      ...jsonInit("PATCH", { group: { profile, path }, hidden }),
+      signal: AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS),
+    });
+    return res.ok;
+  } catch {
+    return false;
   }
 }
 

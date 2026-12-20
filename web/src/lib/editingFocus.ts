@@ -11,6 +11,17 @@ export function raisesKeyboard(el: Element | null): boolean {
   return el instanceof HTMLElement && el.isContentEditable === true;
 }
 
+/** Whether focus can return to `el`. On a touch screen a text field would bring the keyboard up, so it stays out. */
+export function canTakeFocusBack(el: Element | null): el is HTMLElement {
+  return (
+    el instanceof HTMLElement &&
+    el.isConnected &&
+    !el.closest("[inert]") &&
+    !(el as HTMLButtonElement).disabled &&
+    !(window.matchMedia?.("(pointer: coarse)").matches && raisesKeyboard(el))
+  );
+}
+
 /** The same typing test `useKeyboardShortcuts` uses for bare keys. */
 export function isShortcutInput(target: EventTarget | null): boolean {
   return (

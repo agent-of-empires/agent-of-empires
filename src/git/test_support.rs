@@ -7,7 +7,7 @@ use git2::{Oid, Repository, Signature, Time};
 use tempfile::TempDir;
 
 /// Runs Git without inherited repository state or user configuration, asserting success.
-pub(crate) fn run_git(path: &Path, args: &[&str]) -> String {
+pub fn run_git(path: &Path, args: &[&str]) -> String {
     run_git_os(path, args)
 }
 
@@ -53,7 +53,7 @@ where
 
 /// Commits `files` (path, content) on top of `parents` to `refname`, at
 /// `time` seconds when given so tests can order commits deterministically.
-pub(crate) fn commit(
+pub fn commit(
     repo: &Repository,
     refname: Option<&str>,
     files: &[(&str, &[u8])],
@@ -83,7 +83,7 @@ pub(crate) fn commit(
 }
 
 /// A non-bare repository with one empty commit on `HEAD`.
-pub(crate) fn init_repo() -> (TempDir, Repository) {
+pub fn init_repo() -> (TempDir, Repository) {
     let dir = TempDir::new().unwrap();
     let repo = Repository::init(dir.path()).unwrap();
     commit(&repo, Some("HEAD"), &[], &[], None);
@@ -93,6 +93,7 @@ pub(crate) fn init_repo() -> (TempDir, Repository) {
 /// `main -> .claude -> .claude/nested`, each served from a bare `file://`
 /// clone, with `branch` on the main repo's HEAD. Two levels, since the
 /// moved pointers sit at different depths.
+#[cfg(test)]
 pub(crate) fn repo_with_nested_submodules(branch: &str, outer_path: &Path) -> Vec<TempDir> {
     fn commit_all(dir: &Path, message: &str) {
         run_git(dir, &["add", "-A"]);

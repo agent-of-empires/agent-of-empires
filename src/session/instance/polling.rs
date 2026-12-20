@@ -629,7 +629,7 @@ impl Instance {
         self.tool == tool && self.active_execution.as_ref() == execution
     }
 
-    pub(crate) fn held(&self) -> capture_slot::Held<'_> {
+    pub fn held(&self) -> capture_slot::Held<'_> {
         capture_slot::Held {
             tool: &self.tool,
             execution: self.active_execution.as_ref(),
@@ -640,7 +640,7 @@ impl Instance {
     ///
     /// OMP pollers reload pane metadata on every tick, so a replacement binds
     /// to the durable generation that won any concurrent restart race.
-    pub(crate) fn reconcile_capture_poller(
+    pub fn reconcile_capture_poller(
         &mut self,
         snapshot: &crate::tmux::LiveSessionSnapshot,
     ) -> bool {
@@ -729,7 +729,7 @@ impl Instance {
 
     /// Join the old poller and persist its final capture as a lifecycle
     /// transition.
-    pub(crate) fn stop_and_flush_poller(&mut self) {
+    pub fn stop_and_flush_poller(&mut self) {
         let profile = self.effective_profile();
         let storage = match crate::session::storage::Storage::new(
             &profile,

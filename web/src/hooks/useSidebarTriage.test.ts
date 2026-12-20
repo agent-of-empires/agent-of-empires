@@ -5,11 +5,12 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { SessionResponse, Workspace } from "../lib/types";
 import { useSidebarTriage } from "./useSidebarTriage";
-import { setSessionArchive, setSessionUnread } from "../lib/api";
+import { setSessionArchive, setSessionHidden, setSessionPin, setSessionUnread } from "../lib/api";
 import { reportFeatureUse } from "../lib/featureUse";
 
 vi.mock("../lib/api", () => ({
   setSessionArchive: vi.fn(),
+  setSessionHidden: vi.fn(),
   setSessionPin: vi.fn(),
   setSessionSnooze: vi.fn(),
   setSessionUnread: vi.fn(),
@@ -53,5 +54,41 @@ describe("useSidebarTriage pending actions", () => {
     expect(result.current.optimisticFor(archivedSlice).archived).toBeNull();
     expect(result.current.optimisticFor(unreadSlice).unread).toBe(true);
     expect(result.current.optimisticFor(unreadSlice).archived).toBeNull();
+  });
+
+  it.each([
+    ["drops a pending pin once Hide, which unpins, succeeds", accepted, false, null],
+    ["keeps a pending pin when Hide fails", null, false, true],
+    ["keeps a pin made while Hide was in flight", accepted, true, true],
+  ])("%s", async (_name, row, pinAgain, expected) => {
+    vi.mocked(setSessionPin).mockResolvedValue(accepted);
+    let answerHide!: (row: SessionResponse | null) => void;
+    vi.mocked(setSessionHidden).mockReturnValue(new Promise((resolve) => (answerHide = resolve)));
+    const { result } = renderHook(() => useSidebarTriage(slices));
+
+    await act(async () => result.current.pinToggle(archivedSlice, true));
+    await act(async () => result.current.hideToggle(archivedSlice.sessions[0]!));
+    if (pinAgain) await act(async () => result.current.pinToggle(archivedSlice, true));
+    await act(async () => answerHide(row));
+
+    expect(result.current.optimisticFor(archivedSlice).pinned).toBe(expected);
+  });
+
+  it.each([
+    ["first", [null, accepted]],
+    ["second", [accepted, null]],
+  ])("drops a pending pin when the %s of two overlapping Hides fails", async (_name, rows) => {
+    vi.mocked(setSessionPin).mockResolvedValue(accepted);
+    const answers: ((row: SessionResponse | null) => void)[] = [];
+    vi.mocked(setSessionHidden).mockImplementation(() => new Promise((resolve) => answers.push(resolve)));
+    const { result } = renderHook(() => useSidebarTriage(slices));
+
+    await act(async () => result.current.pinToggle(archivedSlice, true));
+    await act(async () => {
+      for (const _ of rows) result.current.hideToggle(archivedSlice.sessions[0]!);
+    });
+    for (const [i, row] of rows.entries()) await act(async () => answers[i]!(row));
+
+    expect(result.current.optimisticFor(archivedSlice).pinned).toBeNull();
   });
 });

@@ -56,7 +56,7 @@ enum ReplayKind {
 }
 
 #[derive(Debug)]
-pub(crate) struct RetainedReplay {
+pub struct RetainedReplay {
     pub transcript: crate::acp::transcript::RetainedTranscript,
     /// The first page's cap, not a later page's maximum.
     pub highest_seq: u64,
@@ -77,7 +77,7 @@ pub struct PromptDispatchWire {
     /// The queue row's id, present only on `queued`.
     #[serde(default)]
     pub queued_id: Option<String>,
-    pub(crate) outcome: Option<PromptReplayOutcome>,
+    pub outcome: Option<PromptReplayOutcome>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
@@ -92,7 +92,7 @@ pub enum PromptDispositionWire {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum PromptReplayOutcome {
+pub enum PromptReplayOutcome {
     Queued,
     Delivered,
     Cleared,
@@ -313,7 +313,7 @@ impl HttpClient {
         decode_replay(res).await
     }
 
-    pub(crate) async fn replay_retained_page(
+    pub async fn replay_retained_page(
         &self,
         session_id: &str,
         since: u64,
@@ -447,7 +447,7 @@ impl HttpClient {
     }
 
     /// Fold retained raw events once, preserving reducer state across pages.
-    pub(crate) async fn replay_retained_paged(
+    pub async fn replay_retained_paged(
         &self,
         session_id: &str,
         page_size: u64,
@@ -458,7 +458,7 @@ impl HttpClient {
 
     /// Snapshot of events after `since`, bounded by the first page's high-water
     /// mark. Unlike [`Self::replay_retained_paged`], live appends do not abort it.
-    pub(crate) async fn replay_retained_snapshot_since(
+    pub async fn replay_retained_snapshot_since(
         &self,
         session_id: &str,
         since: u64,
@@ -1185,11 +1185,11 @@ impl HttpClient {
         }
     }
 
-    pub(crate) async fn daemon_client(&self) -> Result<crate::daemon::DaemonClient, HttpError> {
+    pub async fn daemon_client(&self) -> Result<crate::daemon::DaemonClient, HttpError> {
         self.daemon_client_with(false).await
     }
 
-    pub(crate) async fn runtime_mutation_client(
+    pub async fn runtime_mutation_client(
         &self,
     ) -> Result<
         (

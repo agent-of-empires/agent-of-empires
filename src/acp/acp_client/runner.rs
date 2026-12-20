@@ -448,6 +448,11 @@ pub(super) async fn spawn_runner_detached(
             .map_err(|e| AcpError::Spawn(format!("encode adapter compat: {e}")))?;
         cmd.arg("--adapter-compat").arg(encoded);
     }
+    if let Some(execution) = &config.execution {
+        let encoded = serde_json::to_string(execution)
+            .map_err(|e| AcpError::Spawn(format!("encode execution: {e}")))?;
+        cmd.arg("--execution").arg(encoded);
+    }
     if let Some(path) = &launch_config {
         cmd.arg("--proxy-launch-config").arg(path);
     }
@@ -566,6 +571,8 @@ pub(super) async fn spawn_runner_detached(
                 Ok(())
             });
         }
+        // Before the env file below, which the runner does inherit.
+        crate::process::close_descriptors_on_exec(cmd.as_std_mut());
     }
 
     // Outlives the runner's exec, so the `docker` it spawns inherits it too.

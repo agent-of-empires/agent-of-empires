@@ -416,6 +416,11 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
         // The CityHall config bundle an admin hands to CityHall.
         .route("/api/cityhall/bundle", get(api::get_cityhall_bundle))
         .route("/api/cityhall/apply", post(api::apply_cityhall_bundle))
+        .route(
+            "/api/daemon/replaced-binary",
+            post(api::report_replaced_binary),
+        )
+        .route("/api/daemon/restart", post(api::restart_daemon))
         .route("/api/tips", get(api::get_tips))
         .route(
             "/api/tips/show",
@@ -436,6 +441,10 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/plugins/{id}/pages/{page_id}/ticket",
             post(api::mint_plugin_page_ticket),
+        )
+        .route(
+            "/api/plugins/{id}/pages/{page_id}/terminal",
+            post(api::open_plugin_page_terminal).layer(read_only.clone()),
         )
         .route("/api/suggestions", get(api::get_suggestions))
         .route(

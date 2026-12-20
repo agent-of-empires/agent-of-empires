@@ -14,7 +14,7 @@ use crate::acp::state::{
 use crate::events;
 
 /// A background agent silent this long without completing no longer holds a turn open.
-const BACKGROUND_AGENT_STALE_AFTER_MS: i64 = 6 * 60 * 1000;
+pub(super) const BACKGROUND_AGENT_STALE_AFTER_MS: i64 = 6 * 60 * 1000;
 
 const IN_FLIGHT_BACKGROUND_AGENT_SQL: &str = "SELECT COUNT(*) FROM (
      SELECT aid, MAX(created_at) AS last_at FROM (
@@ -794,7 +794,7 @@ impl EventStore {
     /// (a Monitor or background finish woke it), which opens with no
     /// `UserPromptSent`. The between-prompt watchdog ends such a turn with a
     /// `Stopped` once it goes quiet.
-    pub(crate) fn has_open_agent_turn(&self, session_id: &str) -> Option<bool> {
+    pub fn has_open_agent_turn(&self, session_id: &str) -> Option<bool> {
         logged(
             self.conn().query_row(
                 "SELECT EXISTS (
@@ -894,7 +894,7 @@ impl EventStore {
     }
 
     /// [`Self::has_in_flight_turn`], or `None` when any constituent query failed.
-    pub(crate) fn try_in_flight_turn(&self, session_id: &str) -> Option<bool> {
+    pub fn try_in_flight_turn(&self, session_id: &str) -> Option<bool> {
         if self.try_has_unresolved_background_tasks(session_id)?
             || self.try_has_unresolved_workflow_runs(session_id)?
         {

@@ -69,7 +69,7 @@ pub(super) struct PendingNativeAttachment {
     source_profile: String,
     view_mode: ViewMode,
     terminal_mode: TerminalMode,
-    intent: PaneIntent,
+    pub(super) intent: PaneIntent,
     preparation: crate::tui::session_feed::NativePreparation,
     checking_recovery: bool,
 }
@@ -90,10 +90,13 @@ impl HomeView {
         if let Some(pending) = self.pending_native_attachment.as_mut() {
             if pending.id == id
                 && pending.pane == pane
-                && matches!(pending.intent, PaneIntent::Preview)
+                && matches!(
+                    (&pending.intent, &intent),
+                    (PaneIntent::Preview, _) | (PaneIntent::LiveSend(_), PaneIntent::LiveSend(_))
+                )
             {
-                // Enter upgrades the same daemon preparation rather than cancelling its
-                // lease and trying to submit a second command into the row fence.
+                // Enter or the second click of a double-click continues the same daemon
+                // preparation; the row fence would refuse a second command.
                 pending.intent = intent;
                 return Ok(());
             }

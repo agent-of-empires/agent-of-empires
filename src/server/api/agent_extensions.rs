@@ -71,11 +71,13 @@ pub async fn agent_extension_offer(
                 }
             }
         }
-        let tool = crate::server::api::sessions::resolve_offer_tool(
+        let Ok(tool) = crate::server::api::sessions::resolve_offer_tool(
             &query.tool,
             query.inherited_tool.as_deref(),
             &config,
-        );
+        ) else {
+            return Ok(None);
+        };
         let sandboxed = match query.sandbox {
             Some(sandboxed) => sandboxed,
             None => {

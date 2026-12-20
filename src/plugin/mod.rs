@@ -2,9 +2,9 @@
 
 mod agent_definition;
 pub mod agent_integration;
-pub(crate) mod ask_user;
+pub mod ask_user;
 pub mod auto_update;
-pub(crate) mod bundled_agents;
+pub mod bundled_agents;
 pub mod changelog;
 pub mod companion_extension;
 pub mod contributions;
@@ -23,21 +23,22 @@ pub mod update_check;
 pub mod view;
 pub mod worker_logs;
 
-pub(crate) mod automation_policy;
+pub mod automation_policy;
 pub mod host;
 pub mod host_api;
 pub mod mcp_rewrite;
 pub mod mcp_serve;
-pub(crate) mod message_keys;
-pub(crate) mod phone_push;
+pub mod message_keys;
+pub mod page_terminal;
+pub mod phone_push;
 pub mod protocol;
 pub mod provider_call;
 pub mod sandbox;
-pub(crate) mod session_rpc;
+pub mod session_rpc;
 pub mod suggestions;
 pub mod ui_state;
 pub mod worker_call;
-pub(crate) mod worker_requests;
+pub mod worker_requests;
 
 pub mod launch;
 
@@ -60,18 +61,25 @@ pub(crate) fn remote_exposure() -> bool {
 }
 
 /// Remote exposure on until drop; hold it inside a serial test.
-#[cfg(test)]
-pub(crate) struct RemoteExposureGuard;
+#[cfg(any(test, debug_assertions))]
+pub struct RemoteExposureGuard;
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 impl RemoteExposureGuard {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         set_remote_exposure();
         Self
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
+impl Default for RemoteExposureGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(any(test, debug_assertions))]
 impl Drop for RemoteExposureGuard {
     fn drop(&mut self) {
         REMOTE_EXPOSURE.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -225,13 +233,13 @@ pub fn reload_registry() -> Arc<PluginRegistry> {
 ///
 /// Holds the reload lock so a concurrent reload cannot swap the registry
 /// between a test's setup and its assertions.
-#[cfg(test)]
-pub(crate) struct TestRegistryGuard {
+#[cfg(any(test, debug_assertions))]
+pub struct TestRegistryGuard {
     previous: Option<Arc<PluginRegistry>>,
     _reload: std::sync::MutexGuard<'static, ()>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 impl Drop for TestRegistryGuard {
     fn drop(&mut self) {
         let previous = self.previous.take();
@@ -244,8 +252,8 @@ impl Drop for TestRegistryGuard {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn install_test_registry(plugins: Vec<LoadedPlugin>) -> TestRegistryGuard {
+#[cfg(any(test, debug_assertions))]
+pub fn install_test_registry(plugins: Vec<LoadedPlugin>) -> TestRegistryGuard {
     let reload = REGISTRY_RELOAD
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -259,10 +267,10 @@ pub(crate) fn install_test_registry(plugins: Vec<LoadedPlugin>) -> TestRegistryG
     }
 }
 
-#[cfg(test)]
-pub(crate) struct ReloadRegistryOnDrop;
+#[cfg(any(test, debug_assertions))]
+pub struct ReloadRegistryOnDrop;
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 impl Drop for ReloadRegistryOnDrop {
     fn drop(&mut self) {
         let _lock = crate::session::test_support::EnvGuard::unset(&[]);
@@ -271,8 +279,8 @@ impl Drop for ReloadRegistryOnDrop {
 }
 
 /// A `node` script that reports the pinned version, for `AOE_ACP_NODE`.
-#[cfg(all(test, unix))]
-pub(crate) fn write_fake_node(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+#[cfg(all(any(test, debug_assertions), unix))]
+pub fn write_fake_node(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let node = dir.join(name);
     std::fs::write(
@@ -289,8 +297,8 @@ pub(crate) fn write_fake_node(dir: &std::path::Path, name: &str) -> std::path::P
 
 /// Installs a granted, enabled command-worker plugin into the current app dir. `command` is a
 /// TOML array literal.
-#[cfg(test)]
-pub(crate) fn install_test_plugin(
+#[cfg(any(test, debug_assertions))]
+pub fn install_test_plugin(
     plugin_id: &str,
     api_version: u32,
     capabilities: &[&str],

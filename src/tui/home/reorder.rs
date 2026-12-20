@@ -1027,7 +1027,7 @@ impl HomeView {
                     }
                     _ => continue,
                 },
-                Item::Suggested { .. } => continue,
+                Item::Suggested { .. } | Item::PluginPage { .. } => continue,
             };
             if !order.contains(&path) {
                 order.push(path);

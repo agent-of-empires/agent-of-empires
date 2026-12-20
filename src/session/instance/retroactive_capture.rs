@@ -95,7 +95,7 @@ impl Instance {
     }
 
     /// Canonical `(tool, project_path)` keys shared by two or more id-less sessions.
-    pub(crate) fn contended_capture_cwds(instances: &[Instance]) -> HashSet<(String, String)> {
+    pub fn contended_capture_cwds(instances: &[Instance]) -> HashSet<(String, String)> {
         let mut seen: HashSet<(String, String)> = HashSet::new();
         let mut contended: HashSet<(String, String)> = HashSet::new();
         for inst in instances {

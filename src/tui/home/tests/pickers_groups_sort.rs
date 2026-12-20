@@ -279,6 +279,7 @@ pub(super) async fn settle_rename(
             group: group.map(str::to_owned),
             profile: profile.map(str::to_owned),
             rename_branch: branch,
+            cli: None,
         });
     settle_row_command(state, view, &id, expected, |view| {
         view.rename_selected(title, group, profile, branch)
@@ -646,8 +647,8 @@ fn switching_profile_changes_the_agents_new_session_and_the_project_form_offer()
 }
 
 /// `t` toggles Structured/Terminal view. Shift+T attaches the paired terminal from either
-/// view without changing the view mode, so it stays the one-key path to the shell; in
-/// Terminal view Enter attaches the terminal and `d` explains instead of deleting.
+/// view without changing the view mode, so it stays the one-key path to the shell. In
+/// Terminal view `d` explains instead of deleting.
 #[test]
 #[serial]
 fn test_terminal_view_keys() {
@@ -663,11 +664,8 @@ fn test_terminal_view_keys() {
     }
 
     let env = create_test_env_with_sessions(1);
-    pin_tmux_attach();
     let mut view = env.view;
     assert_eq!(view.view_mode, ViewMode::Structured);
-    let action = view.handle_key(key(KeyCode::Enter), None);
-    assert!(matches!(action, Some(Action::AttachSession(_))));
     let action = view.handle_key(key(KeyCode::Char('T')), None);
     assert!(matches!(action, Some(Action::AttachTerminal(_, _))));
     assert_eq!(view.view_mode, ViewMode::Structured);
@@ -677,8 +675,6 @@ fn test_terminal_view_keys() {
     let action = view.handle_key(key(KeyCode::Char('T')), None);
     assert!(matches!(action, Some(Action::AttachTerminal(_, _))));
     assert_eq!(view.view_mode, ViewMode::Terminal);
-    let action = view.handle_key(key(KeyCode::Enter), None);
-    assert!(matches!(action, Some(Action::AttachTerminal(_, _))));
 
     assert!(view.info_dialog.is_none());
     view.handle_key(key(KeyCode::Char('d')), None);
@@ -1423,6 +1419,7 @@ async fn add_project_admission_refuses_second_attach_until_canonical_completion(
             crate::daemon::AttachProjectBody {
                 project: project.to_string_lossy().into_owned(),
                 attach_existing_branch: false,
+                expected_profile: None,
             },
         );
         let result = super::pickers_groups_sort::settle_row_command(
@@ -2148,7 +2145,7 @@ fn repository_mode_orders_and_moves_nested_groups_by_the_group_order() {
             .into_iter()
             .filter_map(|item| match item {
                 Item::Group { path, .. } => Some(path),
-                Item::Session { .. } | Item::Suggested { .. } => None,
+                Item::Session { .. } | Item::Suggested { .. } | Item::PluginPage { .. } => None,
             })
             .collect();
         assert_eq!(headers, expected, "{sort:?}");

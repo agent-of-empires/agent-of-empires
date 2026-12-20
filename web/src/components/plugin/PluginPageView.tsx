@@ -15,6 +15,7 @@ import {
   type BridgeId,
   type PageTabs as PageTabList,
 } from "../../lib/pluginBridge";
+import { ErrorCount } from "../ErrorBar";
 import { PageTabs } from "./PageTabs";
 import { runCall, type MenuArgs, type PageHost } from "./pageBridgeCalls";
 import { pageBackRef } from "../../lib/pageBackFocus";
@@ -595,6 +596,9 @@ function PageHeader({
         <ChevronLeft className="size-5" strokeWidth={1.75} aria-hidden />
       </button>
       {bar ?? <h1 className="min-w-0 truncate text-[22px] font-semibold text-text-primary">{title}</h1>}
+      <div className="ml-auto empty:hidden">
+        <ErrorCount />
+      </div>
     </div>
   );
 }

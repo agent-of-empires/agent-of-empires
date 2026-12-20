@@ -6,7 +6,7 @@ use anyhow::bail;
 
 #[derive(Debug, thiserror::Error)]
 #[error("agent hook paths have not been approved; run `aoe hooks approve` on the Daemon host before launching this host session")]
-pub(crate) struct HostHookApprovalRequired;
+pub struct HostHookApprovalRequired;
 
 /// `program` is the basename of the executable the launch runs. A bare-token wrapper such as
 /// `company-codex` can be the agent itself under another name (a symlink or copy), so the identity
@@ -58,13 +58,13 @@ pub(crate) fn generic_host_config_path_for(
         crate::agents::HookFormat::CodexJson => {
             crate::hooks::codex_hooks_json_path_in(home, host_environment)
         }
-        crate::agents::HookFormat::JsonSettings => {
+        crate::agents::HookFormat::JsonSettings | crate::agents::HookFormat::JsonNamedGroups => {
             crate::hooks::agent_settings_path_in(home, hook_cfg, host_environment)
         }
     }
 }
 
-pub(crate) fn sidecar_host_config_path_for(
+pub fn sidecar_host_config_path_for(
     tool_name: &str,
     agent: &crate::agents::AgentDef,
     sidecar: &crate::agents::SidecarHooks,
@@ -95,7 +95,7 @@ pub(crate) fn sidecar_host_config_path_for(
 /// What a launch would write into one agent's own host config, and what each
 /// hook does. Shared by the TUI approval dialog and `aoe hooks approve`, so
 /// both describe the same install from the same resolution.
-pub(crate) struct HostHookDisclosure {
+pub struct HostHookDisclosure {
     pub settings_paths: Vec<String>,
     /// Plugin-declared trust files a launch may write when
     /// `session.pre_trust_agent_folders` is on.
@@ -123,7 +123,7 @@ pub(crate) struct HostHookDisclosure {
 /// misses that. The fallbacks are `Instance::status_agent`'s, and the last of
 /// them reads the session's stored alias, which can have drifted from the
 /// config this reads.
-pub(crate) fn host_hook_agent(
+pub fn host_hook_agent(
     tool_name: &str,
     command: &str,
     session: &crate::session::config::SessionConfig,
@@ -142,7 +142,7 @@ pub(crate) fn host_hook_agent(
 /// The active plugin declaration that runs `tool` as `command`. It outranks the
 /// built-in a command's first word names, as at launch (`Instance::resolved_agent`),
 /// so what is disclosed is what is installed.
-pub(crate) fn host_hook_declared_agent(
+pub fn host_hook_declared_agent(
     tool_name: &str,
     command: &str,
     session: &crate::session::config::SessionConfig,
@@ -171,7 +171,7 @@ pub(crate) fn host_hook_declared_agent(
 /// can move `agent_detect_as`, which is where the launcher's agent comes from;
 /// the other fields the disclosure reads are repo-denied, so merging costs
 /// the paths nothing. `aoe hooks status` has no project and cannot use this.
-pub(crate) fn host_hook_disclosure_config_with_repo(
+pub fn host_hook_disclosure_config_with_repo(
     profile: &str,
     project_path: &Path,
 ) -> crate::session::config::Config {
@@ -233,7 +233,7 @@ fn routed_settings_path(
 /// Resolve the disclosure for `tool_name`, which a launch runs as `agent`.
 /// `config` is the profile-merged config whose environment and session config
 /// decide the paths.
-pub(crate) fn host_hook_disclosure(
+pub fn host_hook_disclosure(
     tool_name: &str,
     agent: &crate::agents::AgentDef,
     config: &crate::session::config::Config,
@@ -351,7 +351,7 @@ pub(crate) fn host_hook_disclosure(
 /// later Kiro one. Reads no agent config and runs no process, because the binary
 /// and the current setting can change between the approval and that launch, so
 /// the surfaces state what is permitted rather than what happened today.
-pub(crate) fn host_hook_post_install_notes() -> Vec<(String, &'static str)> {
+pub fn host_hook_post_install_notes() -> Vec<(String, &'static str)> {
     crate::agents::native_agents()
         .filter_map(|agent| {
             let note = agent.sidecar_hooks.as_ref()?.post_install_note?;
@@ -366,7 +366,7 @@ impl Instance {
     /// keep their terminal attached and their output captured, so a CLI user
     /// can still answer an interactive prompt. `cancel` stops the sandbox's
     /// container setup, and kills its image pull.
-    pub(crate) fn run_pre_launch_hooks(
+    pub fn run_pre_launch_hooks(
         &mut self,
         skip_on_launch: bool,
         store: &dyn SessionStore,
@@ -383,7 +383,7 @@ impl Instance {
     /// needs its sandbox login (see [`Self::ensure_sandbox_launchable`]), refused before any
     /// hook runs or any container comes up. The creation of a session runs the hooks without
     /// that admission: it launches no agent, and its first launch is admitted on its own.
-    pub(crate) fn run_agent_launch_hooks(
+    pub fn run_agent_launch_hooks(
         &mut self,
         skip_on_launch: bool,
         store: &dyn SessionStore,
@@ -515,14 +515,14 @@ impl Instance {
 
     /// A workspace directory holds no repo config, so a workspace reads it from the
     /// launch repo's checkout, which stays first as projects are added.
-    pub(crate) fn repo_config_path(&self) -> &Path {
+    pub fn repo_config_path(&self) -> &Path {
         let launch_repo = self.workspace_info.as_ref().and_then(|w| w.repos.first());
         Path::new(launch_repo.map_or(&self.project_path, |repo| &repo.worktree_path))
     }
 
     /// The path a registered Project is keyed by: the launch repo's main checkout for a
     /// workspace, else [`Self::repo_path`].
-    pub(crate) fn project_registry_path(&self) -> &str {
+    pub fn project_registry_path(&self) -> &str {
         match self.workspace_info.as_ref().and_then(|w| w.repos.first()) {
             Some(repo) => &repo.main_repo_path,
             None => self.repo_path(),
@@ -531,7 +531,7 @@ impl Instance {
 
     /// Repo hooks run where their config lives; global and profile hooks run in the
     /// session directory.
-    pub(crate) fn hook_workdir(&self, from_repo: bool) -> &Path {
+    pub fn hook_workdir(&self, from_repo: bool) -> &Path {
         if from_repo {
             self.repo_config_path()
         } else {
@@ -539,7 +539,7 @@ impl Instance {
         }
     }
 
-    pub(crate) fn hook_container_workdir(&self, from_repo: bool) -> String {
+    pub fn hook_container_workdir(&self, from_repo: bool) -> String {
         let workdir = self.container_workdir();
         let relative = self
             .workspace_info
@@ -638,7 +638,7 @@ impl Instance {
 
     /// The approval half of `ensure_disclosed_host_hook_path`, which a create checks before
     /// it persists the row so the refusal reaches the form instead of the Session.
-    pub(crate) fn require_host_hook_approval(&mut self) -> Result<()> {
+    pub fn require_host_hook_approval(&mut self) -> Result<()> {
         self.with_hook_agent(|this, agent| {
             let Some(agent) = agent else {
                 return Ok(());
@@ -842,7 +842,8 @@ impl Instance {
                     }
                 }
             }
-            crate::agents::HookFormat::JsonSettings => {
+            crate::agents::HookFormat::JsonSettings
+            | crate::agents::HookFormat::JsonNamedGroups => {
                 // An install replaces every AoE entry in the file, so a plugin
                 // must not share a built-in agent's file and strip its hooks.
                 if hook_cfg.strict
@@ -922,15 +923,23 @@ impl Instance {
                     project_path, agent.name, path.display());
                 return;
             }
+            // A `home` trust file may name folders, so it could also reach a settings file.
+            let session = &config.session;
             if crate::hooks::is_other_builtin_trust_file(
                 &path,
                 agent.name,
                 &home,
                 &environment,
-                &config.session,
+                session,
+            ) || crate::hooks::is_other_builtin_hook_path(
+                &path,
+                agent.name,
+                &home,
+                &environment,
+                session,
             ) {
                 tracing::warn!(target: "session.store",
-                    "Not pre-trusting {} for {}: {} is another agent's trust file",
+                    "Not pre-trusting {} for {}: {} is another agent's trust or settings file",
                     project_path, agent.name, path.display());
                 return;
             }
@@ -1357,7 +1366,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let _home_guard = crate::session::test_support::isolate_home(tmp.path());
         let _app = crate::session::test_support::isolate_app_dir_at(tmp.path());
-        let _env = EnvGuard::unset(&["EXAMPLE_CONFIG_DIR"]);
+        let _env = EnvGuard::unset(&["EXAMPLE_CONFIG_DIR", "CLAUDE_CONFIG_DIR"]);
         let manifest = |settings: &str, trust_file: &str| {
             format!(
                 "id = \"acme.declared-launch\"\nname = \"Declared launch\"\nversion = \"1.0.0\"\n\
@@ -1420,6 +1429,23 @@ mod tests {
         launch(&mut inst);
         assert_eq!(std::fs::read_to_string(&settings).unwrap(), "{not json");
 
+        // A named-group declaration gets AoE's `aoe` group through the same launch.
+        crate::session::test_support::install_agent_plugin(
+            "acme.declared-launch",
+            &manifest(".example/hooks.json", ".example.json")
+                .replace("api_version = 28", "api_version = 58")
+                .replace("json_settings", "json_named_groups"),
+        );
+        launch(&mut inst);
+        let named: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(tmp.path().join(".example/hooks.json")).unwrap(),
+        )
+        .unwrap();
+        let stop = named["aoe"]["Stop"][0]["command"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(stop.contains("aoe-hooks"), "{named}");
+
         // Another agent's settings file is never taken over.
         crate::session::test_support::install_agent_plugin(
             "acme.declared-launch",
@@ -1430,6 +1456,33 @@ mod tests {
         assert!(
             !tmp.path().join(".claude.json").exists(),
             "another agent's trust file is never written"
+        );
+
+        // A `home` trust file may sit in folders, but is never another agent's settings file.
+        let home_list = |file: &str| {
+            manifest(".example/settings.json", file)
+                .replace("api_version = 28", "api_version = 59")
+                .replace("config_dir_or_home", "home")
+                .replace(
+                    "/projects/{path}/trusted\"\nvalue = true",
+                    "/trustedWorkspaces/-\"\nvalue = \"{path}\"",
+                )
+        };
+        for (file, written) in [
+            (".agy/cli/settings.json", true),
+            (".claude/settings.json", false),
+        ] {
+            crate::session::test_support::install_agent_plugin(
+                "acme.declared-launch",
+                &home_list(file),
+            );
+            launch(&mut inst);
+            assert_eq!(tmp.path().join(file).exists(), written, "{file}");
+        }
+        let listed = std::fs::read_to_string(tmp.path().join(".agy/cli/settings.json")).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&listed).unwrap()["trustedWorkspaces"],
+            serde_json::json!([project.to_str().unwrap()])
         );
     }
 

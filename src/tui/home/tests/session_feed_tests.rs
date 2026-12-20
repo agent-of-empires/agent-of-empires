@@ -620,6 +620,88 @@ fn disconnected_runtime_hides_session_content_until_a_fresh_snapshot() {
 
 #[test]
 #[serial]
+fn active_profile_disappearance_requires_reselection() {
+    use crate::tui::dialogs::test_render::{draw, find};
+    for rename in [true, false] {
+        let (_temp, _guard) = test_home();
+        seed_profile("keep", &[]);
+        seed_profile("work", &[]);
+        crate::session::set_default_profile("keep").unwrap();
+        let mut view = test_view(Some("work"));
+        let new_session = key(KeyCode::Char('n'));
+        view.handle_key(new_session, None);
+        assert!(view.new_dialog.is_some());
+        view.handle_key(
+            KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL),
+            None,
+        );
+
+        let path = crate::session::get_profile_dir_path("work").unwrap();
+        if rename {
+            std::fs::rename(
+                path,
+                crate::session::get_profile_dir_path("renamed").unwrap(),
+            )
+            .unwrap();
+        } else {
+            std::fs::remove_dir_all(path).unwrap();
+        }
+        let snapshot = fixture_snapshot(Vec::new(), "keep", "test", 1);
+        let cursor = snapshot.cursor.clone();
+        view.session_feed
+            .publish_for_test(SessionFeedResult::Snapshot(std::sync::Arc::new(snapshot)));
+        view.apply_session_feed();
+        assert!(view.session_feed.receipt_applied(&cursor));
+
+        view.handle_key(key(KeyCode::Enter), None);
+        let screen = draw(120, 42, |frame, theme| {
+            view.render(frame, frame.area(), theme, None)
+        });
+        find(&screen, "Profile Unavailable");
+        let (col, row) = find(&screen, "[OK]");
+        assert!(view.handle_dialog_click(col, row));
+        assert!(view.info_dialog.is_none());
+        assert!(view.new_dialog.is_some());
+        view.handle_key(key(KeyCode::Esc), None);
+
+        view.open_fork_from_selection();
+        assert!(view.new_dialog.is_none());
+        assert!(view.profile_picker_dialog.is_some());
+        view.handle_key(key(KeyCode::Esc), None);
+
+        view.suggestions_focused = true;
+        view.start_suggestion(crate::tui::suggestions::Start {
+            provider: "Issues".into(),
+            source_ref: "#1".into(),
+            reason: "Review requested".into(),
+            source_text: None,
+            path: None,
+            extra_paths: Vec::new(),
+            title: "Prepared suggestion".into(),
+            initial_prompt: "Review this".into(),
+            tool: None,
+            preset: Default::default(),
+            suggestion: None,
+        });
+        assert!(!view.suggestions_focused);
+        assert!(view.new_dialog.is_none());
+        assert!(view.profile_picker_dialog.is_some());
+        view.handle_key(key(KeyCode::Esc), None);
+
+        view.handle_key(new_session, None);
+        assert!(view.new_dialog.is_none());
+        assert!(view.profile_picker_dialog.is_some());
+
+        view.handle_key(key(KeyCode::Down), None);
+        view.handle_key(key(KeyCode::Enter), None);
+        assert_eq!(view.active_profile_display(), Some("keep"));
+        view.handle_key(new_session, None);
+        assert!(view.new_dialog.is_some());
+    }
+}
+
+#[test]
+#[serial]
 fn canonical_pin_reorder_keeps_cursor_on_selected_session() {
     let mut env = create_test_env_with_sessions(2);
     env.view.sort_order = crate::session::config::SortOrder::Name;

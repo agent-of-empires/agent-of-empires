@@ -177,8 +177,8 @@ impl PollerRepairBackoff {
     }
 
     /// The delay before the next re-probe of a session that had nothing to poll, if any.
-    #[cfg(test)]
-    pub(crate) fn current_reprobe_delay(&self) -> Option<Duration> {
+    #[cfg(any(test, debug_assertions))]
+    pub fn current_reprobe_delay(&self) -> Option<Duration> {
         self.reprobe_delay
     }
 
@@ -315,7 +315,7 @@ pub(crate) enum ConversationClaim {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct SessionIdObservation {
+pub struct SessionIdObservation {
     pub(crate) sid: String,
     pub(crate) guard: SessionIdGuard,
     pub(crate) execution: Option<crate::session::instance::ActiveExecution>,
@@ -492,7 +492,7 @@ impl SessionPoller {
     /// Build a poller for `tool` on `execution`, the agent and the execution whose capture files
     /// it will read. `None` is a real answer for the execution: a row can hold a poller while it
     /// has none of its own.
-    pub(crate) fn new(
+    pub fn new(
         session_name: String,
         tool: String,
         execution: Option<crate::session::instance::ActiveExecution>,

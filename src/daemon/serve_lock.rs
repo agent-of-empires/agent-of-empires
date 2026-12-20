@@ -15,7 +15,7 @@ pub fn try_lock_serve() -> Result<Option<ServeLock>> {
     try_lock_serve_at(&crate::session::get_app_dir()?.join("serve.lock"))
 }
 
-pub(crate) fn try_lock_serve_at(path: &std::path::Path) -> Result<Option<ServeLock>> {
+pub fn try_lock_serve_at(path: &std::path::Path) -> Result<Option<ServeLock>> {
     use fs2::FileExt as _;
     let directory =
         crate::session::AnchoredDir::open(path.parent().context("Serve lock has no parent")?)?;
@@ -28,7 +28,7 @@ pub(crate) fn try_lock_serve_at(path: &std::path::Path) -> Result<Option<ServeLo
     }
 }
 
-pub(crate) fn with_inactive_serve_state<T>(
+pub fn with_inactive_serve_state<T>(
     transaction: &crate::daemon::lifecycle::Transaction,
     serve: Option<&ServeLock>,
     operation: impl FnOnce(&ServeLock) -> Result<T>,
@@ -56,7 +56,7 @@ pub(crate) fn with_inactive_serve_state<T>(
 /// Separate from the lifetime lock a running server holds, which this state is
 /// published and cleared under. Publishers hold it from before spawning until the pid
 /// and launch files are written; cleanup holds it across its ownership check and deletion.
-pub(crate) fn lock_serve_state() -> Result<std::fs::File> {
+pub fn lock_serve_state() -> Result<std::fs::File> {
     use fs2::FileExt as _;
     let root = crate::session::AnchoredDir::open(&crate::session::get_app_dir()?)?;
     let (file, path) = root.open_lock("serve.state.lock".as_ref())?;

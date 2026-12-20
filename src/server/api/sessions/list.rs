@@ -173,6 +173,16 @@ pub(crate) async fn project_sessions(
                 .collect(),
         )
         .await;
+    let pinned_executions = state
+        .acp_supervisor
+        .pinned_executions(
+            scoped_instances
+                .iter()
+                .filter(|inst| inst.is_structured())
+                .map(|inst| inst.id.clone())
+                .collect(),
+        )
+        .await;
 
     // Overlay custom-agent ACP and fork capability; built-ins were resolved in
     // the constructor. Distinct `(profile, project_path)` pairs resolve once via
@@ -211,7 +221,7 @@ pub(crate) async fn project_sessions(
                 },
             };
             let undeclared = match &agent {
-                SessionAgent::Worker(key) if crate::acp::agent_profiles::is_builtin(key) => {
+                SessionAgent::Worker(key) if acp_registry.builtin_row(key).is_some() => {
                     crate::acp::agent_profiles::resolve_undeclared(key)
                 }
                 _ => None,
@@ -226,26 +236,45 @@ pub(crate) async fn project_sessions(
                         .agent;
                     crate::acp::agent_profiles::client_profile(
                         crate::plugin::registry(),
+                        &acp_registry,
                         &key,
                         session_cfg,
                     )
                 }
             };
+            // A live worker executes what it was pinned with, under a custom agent's live alias.
+            let profile = match pinned_executions.get(&inst.id) {
+                Some(pin) => {
+                    let mut pinned = (*profile).clone();
+                    pinned.execution = if crate::acp::agent_profiles::is_builtin(&pin.agent) {
+                        pin.execution.clone()
+                    } else {
+                        let (session_cfg, _) = session_cfg_cache
+                            .profile_config(&inst.source_profile, &inst.project_path);
+                        crate::acp::agent_profiles::live_execution(
+                            pin.execution.clone(),
+                            session_cfg,
+                            &pin.agent,
+                        )
+                    };
+                    std::sync::Arc::new(pinned)
+                }
+                None => profile,
+            };
             resp.agent_profile =
                 crate::acp::agent_profiles::to_wire(&profile, profile.probe_fullscreen(&probes));
-            resp.claude_fullscreen = inst.tool == "claude" && resp.agent_profile.fullscreen;
         } else if crate::acp::agent_profiles::resolve_undeclared(agent_key).is_none() {
             // A terminal row's tool a plugin declares: a custom agent of that name shadows it.
             let (session_cfg, _) =
                 session_cfg_cache.profile_config(&inst.source_profile, &inst.project_path);
             let profile = crate::acp::agent_profiles::client_profile(
                 crate::plugin::registry(),
+                &acp_registry,
                 agent_key,
                 session_cfg,
             );
             resp.agent_profile =
                 crate::acp::agent_profiles::to_wire(&profile, profile.probe_fullscreen(&probes));
-            resp.claude_fullscreen = inst.tool == "claude" && resp.agent_profile.fullscreen;
         }
         // Only a terminal session that could switch needs the setting resolved.
         if resp.acp_capable && !inst.is_structured() {
@@ -402,18 +431,16 @@ pub(crate) async fn project_sessions(
     );
 
     // Sessions whose daemon queue holds messages, with what decides why it waits.
-    let queue_probes: Vec<(usize, String, String, String, bool)> = scoped_instances
+    let queue_probes: Vec<(usize, String, String, bool)> = scoped_instances
         .iter()
         .enumerate()
         .filter(|(_, inst)| inst.is_structured() && !inst.is_archived() && !inst.is_trashed())
         .filter_map(|(i, inst)| {
             let first = inst.queued_prompts.first()?;
-            let agent_key = inst.agent_name.clone().unwrap_or_else(|| inst.tool.clone());
             Some((
                 i,
                 inst.id.clone(),
                 first.text.clone(),
-                agent_key,
                 inst.is_idle_dormant(),
             ))
         })
@@ -480,7 +507,7 @@ pub(crate) async fn project_sessions(
 
     // After the park overlay, which is one of its inputs, and unlocked, because the fold
     // takes the registry lock itself.
-    for (i, id, first, agent_key, idle_dormant) in queue_probes {
+    for (i, id, first, idle_dormant) in queue_probes {
         use crate::daemon::AcpWorkerState::{Resuming, Running};
         let worker = crate::acp::dispatch::WorkerLiveness {
             running: matches!(sessions[i].acp_worker_state, Resuming | Running),
@@ -488,7 +515,8 @@ pub(crate) async fn project_sessions(
             rate_limit_parked: sessions[i].rate_limit.is_some(),
         };
         let control = state.session_service.fold_control_state(&id).await;
-        let solo = crate::acp::agent_profiles::resolve(&agent_key).is_solo_command(&first);
+        // The structured row's profile carries the aliases its prompts execute with.
+        let solo = crate::acp::agent_profiles::wire_is_solo(&sessions[i].agent_profile, &first);
         sessions[i].queue_reason = crate::acp::dispatch::queue_hold(&control, worker, solo);
     }
 
@@ -1552,7 +1580,6 @@ mod workspace_ordering_tests {
             structured_view_off: false,
             keeps_context: false,
             agent_profile: Default::default(),
-            claude_fullscreen: false,
             workspace_repos: Vec::new(),
             workspace_dir: None,
             workspace_branch: None,

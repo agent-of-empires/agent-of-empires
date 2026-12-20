@@ -10,17 +10,17 @@ use crate::acp::control_cache::ControlStateCache;
 use crate::plugin::ask_user::AskUser;
 use crate::plugin::host_api::{DispatchError, PluginRpcContext};
 
-pub(crate) const CAP_ACP_CAPABILITIES_READ: &str = "acp.capabilities.read";
-pub(crate) const CAP_ACP_CAPABILITIES_PROBE: &str = "acp.capabilities.probe";
-pub(crate) const CAP_SESSION_CREATE: &str = "session.create";
-pub(crate) const CAP_SESSION_PROMPT: &str = "session.prompt";
-pub(crate) const CAP_SESSION_MESSAGE: &str = "session.message";
-pub(crate) const CAP_SESSION_TRANSCRIPT_READ: &str = "session.transcript.read";
-pub(crate) const CAP_SESSION_TRANSCRIPT_PROVIDE: &str = "session.transcript.provide";
+pub const CAP_ACP_CAPABILITIES_READ: &str = "acp.capabilities.read";
+pub const CAP_ACP_CAPABILITIES_PROBE: &str = "acp.capabilities.probe";
+pub const CAP_SESSION_CREATE: &str = "session.create";
+pub const CAP_SESSION_PROMPT: &str = "session.prompt";
+pub const CAP_SESSION_MESSAGE: &str = "session.message";
+pub const CAP_SESSION_TRANSCRIPT_READ: &str = "session.transcript.read";
+pub const CAP_SESSION_TRANSCRIPT_PROVIDE: &str = "session.transcript.provide";
 
 /// What the plugin host needs from whoever owns the sessions.
-pub(crate) trait SessionRpc: Send + Sync {
-    /// Answers one call for which [`handles`] is true, capability check included.
+pub trait SessionRpc: Send + Sync {
+    /// Answers one call for which `handles` is true, capability check included.
     fn call<'a>(
         self: Arc<Self>,
         ctx: &'a PluginRpcContext,

@@ -215,6 +215,7 @@ pub struct ProcessBirthIdentity {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum LifecycleOperation {
+    Attach,
     Launch,
     Capture,
     Stop,

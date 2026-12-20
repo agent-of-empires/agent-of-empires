@@ -181,9 +181,20 @@ fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &
         Some(ApiErrorCode::WorktreeNotManaged) =>
             "This worktree is not managed by aoe; its workdir name cannot be edited".into(),
         Some(ApiErrorCode::WorktreeNameUnchanged) => "The workdir name is unchanged".into(),
+        Some(ApiErrorCode::RenameBranchExists) =>
+            "Target branch already exists. Choose a different branch name.".into(),
+        Some(ApiErrorCode::RenameBranchShared) =>
+            "Another session or Git checkout shares this branch. Resolve the shared checkout before renaming.".into(),
+        Some(ApiErrorCode::RenameBranchInvalid) => "Provide an exact valid Git branch name.".into(),
+        Some(ApiErrorCode::RenameBranchProtected) => "The default branch cannot be renamed as a task.".into(),
+        Some(ApiErrorCode::RenameBranchNotManaged) => "Branch-only rename requires an AoE-managed worktree.".into(),
+        Some(ApiErrorCode::RenameBranchNotTied) =>
+            "--rename-branch requires an AoE-managed worktree tied to the session title. Use --branch to give an exact branch name.".into(),
         Some(ApiErrorCode::WorktreeEditConflict) if body.is_empty() =>
             "The worktree directory or branch conflicts with the requested edit".into(),
         Some(ApiErrorCode::PinNamespaceBusy) => "Profile namespace is busy; no pin change was made.".into(),
+        Some(ApiErrorCode::RenameNotApplied) =>
+            "The Daemon could not verify the rename prerequisites. No rename was applied.".into(),
         Some(ApiErrorCode::OutcomeUnconfirmed) =>
             "The change committed, but runtime publication is unconfirmed. Check canonical state before retrying.".into(),
         Some(ApiErrorCode::ManagedResumeRefused(cause)) => cause.message().into(),
@@ -214,6 +225,10 @@ fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &
             .unwrap_or_else(|| "Sandbox login is unsupported by this runtime; use host_seed or Docker/Podman".into()),
         Some(ApiErrorCode::BeforeStartHookFailed) => rejection_message(body)
             .unwrap_or_else(|| "The `host_hooks.before_start` hook failed; check the Daemon logs".into()),
+        Some(ApiErrorCode::AttachProjectRefused) => rejection_message(body)
+            .unwrap_or_else(|| "Project attachment refused; inspect the Daemon log".into()),
+        Some(ApiErrorCode::AttachBranchExists) => rejection_message(body)
+            .unwrap_or_else(|| "The branch already exists in the repo. Use --attach-existing-branch only if you intend to use that branch".into()),
         // The body names the path or branch when this client may read it.
         Some(ApiErrorCode::WorkingDirMissing) if body.is_empty() => {
             "A project or repository path does not exist where the Daemon runs".into()
@@ -277,6 +292,8 @@ fn public_creation_failure(body: &str, local_owner: bool) -> String {
             | "create_outcome_unknown"
             | "creation_cancelled"
             | "creation_trust_changed"
+            | "agent_unavailable"
+            | "default_agent_unresolved"
     );
     if !public && !local_owner {
         return "Session creation refused; inspect the Daemon log".to_owned();
@@ -434,6 +451,21 @@ impl DaemonClient {
             .map_err(|_| DaemonClientError::Transport)?;
         let mut response = self
             .request_response(self.http.patch(url).json(patch))
+            .await?;
+        discard_bounded_body(&mut response).await
+    }
+
+    /// `POST /api/daemon/replaced-binary`
+    pub async fn report_replaced_binary(
+        &self,
+        report: &serde_json::Value,
+    ) -> Result<(), DaemonClientError> {
+        let url = self
+            .sessions_url
+            .join("daemon/replaced-binary")
+            .map_err(|_| DaemonClientError::Transport)?;
+        let mut response = self
+            .request_response(self.http.post(url).json(report))
             .await?;
         discard_bounded_body(&mut response).await
     }
@@ -995,18 +1027,13 @@ impl DaemonClient {
         body: &AttachProjectBody,
         epoch: &str,
     ) -> Result<MutationReceipt<AttachProjectOutcome>, DaemonClientError> {
-        let url = format!(
-            "{}/{}/projects",
-            self.sessions_url,
-            transport::path_segment(session_id)?
-        );
+        let request = self.preparation_request(session_id, "projects", body)?;
         #[derive(serde::Deserialize)]
         struct Body {
             outcome: AttachProjectOutcome,
         }
-        let receipt: MutationReceipt<Body> = self
-            .request_mutation_with_outcome(self.http.post(url).json(body), epoch)
-            .await?;
+        let receipt: MutationReceipt<Body> =
+            self.request_mutation_with_outcome(request, epoch).await?;
         Ok(MutationReceipt {
             cursor: receipt.cursor,
             outcome: receipt.outcome.outcome,
@@ -1337,6 +1364,12 @@ impl DaemonClient {
     }
 
     fn should_read_error_body(&self, code: Option<ApiErrorCode>) -> bool {
+        if matches!(
+            code,
+            Some(ApiErrorCode::AttachProjectRefused | ApiErrorCode::AttachBranchExists)
+        ) {
+            return self.is_unix() && !self.authenticated();
+        }
         !self.authenticated()
             && (!self.is_unix()
                 || matches!(
