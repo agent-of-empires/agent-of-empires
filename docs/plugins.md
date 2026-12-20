@@ -10,7 +10,7 @@ Manage plugins through these surfaces:
 
 - **CLI**: `aoe plugin list | info <id> | logs <id> | enable <id> | disable <id> | install <source> | update <id> | uninstall <id>`.
 - **TUI**: "Manage plugins" in the command palette applies Space toggles immediately. In the Plugins settings tab, Space stages a change and Ctrl-S saves it.
-- **Web**: the Plugins settings tab. Enabling or disabling needs an elevated (passphrase) session when login is enabled and is blocked in read-only mode.
+- **Web**: the Plugins settings tab; pick a plugin there to open its page, which holds its settings. Enabling or disabling needs an elevated (passphrase) session when login is enabled and is blocked in read-only mode.
 
 A plugin's enable-state lives under `[plugins."<id>"]` in `config.toml`.
 

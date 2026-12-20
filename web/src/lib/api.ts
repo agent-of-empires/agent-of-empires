@@ -822,6 +822,12 @@ export function onSettingsSchemaLoaded(listener: (schema: SettingsFieldDescripto
   return () => schemaListeners.delete(listener);
 }
 
+/** Reads the schema again: turning a plugin on, off or to another version changes the settings it holds. */
+export function refreshSettingsSchema(): Promise<SettingsFieldDescriptor[] | null> {
+  schemaPromise = null;
+  return getSettingsSchema();
+}
+
 /** Test-only seam: drop the cached schema so each test starts cold. */
 export function resetSettingsSchemaCache(): void {
   schemaPromise = null;

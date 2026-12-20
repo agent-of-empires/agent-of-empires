@@ -1006,6 +1006,20 @@
       ]
     },
     {
+      "id": "settings.plugin-pages",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": ["tests/plugin-settings.spec.ts", "src/components/settings/__tests__/PluginsSettings.test.tsx"],
+      "components": [
+        "web/src/App.tsx",
+        "web/src/components/settings/PluginsSettings.tsx",
+        "web/src/components/settings/PluginRow.tsx",
+        "web/src/components/settings/PluginPage.tsx",
+        "web/src/components/settings/PluginBadges.tsx"
+      ],
+      "notes": "Browser: a plugin's own address, the way back on a wide screen and a phone, and a ?field= link."
+    },
+    {
       "id": "settings.structured-widgets",
       "kind": "vitest",
       "risk": "medium",

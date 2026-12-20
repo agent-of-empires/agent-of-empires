@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { useState } from "react";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 
 import type {
@@ -32,6 +33,7 @@ vi.mock("../../../lib/api", () => api);
 vi.mock("../../../lib/toastBus", () => ({ reportInfo }));
 
 import { PluginsSettings } from "../PluginsSettings";
+import { usePluginList } from "../pluginFlows";
 
 const changelog = (over: Partial<PluginUpdateChangelog> = {}): PluginUpdateChangelog => ({
   entries: [],
@@ -136,23 +138,65 @@ beforeEach(() => {
 
 const click = async (testId: string) => fireEvent.click(await screen.findByTestId(testId));
 
-function renderWith(plugins?: PluginView[]) {
+const onPluginsChanged = vi.fn();
+
+/** The Plugins page as Settings hosts it, with the open plugin in state in place of the URL. */
+function Host({ initial, settings }: { initial: string | null; settings?: string }) {
+  const [open, setOpen] = useState(initial);
+  return (
+    <PluginsSettings
+      list={usePluginList()}
+      pluginId={open}
+      onOpenPlugin={(p) => setOpen(p.id)}
+      onClosePlugin={() => setOpen(null)}
+      onPluginsChanged={onPluginsChanged}
+      renderSettings={(id) => (settings ? <p>{`${settings} of ${id}`}</p> : null)}
+    />
+  );
+}
+
+function renderWith(plugins?: PluginView[], open: string | null = null, settings?: string) {
   if (plugins) api.fetchPlugins.mockResolvedValue(list(plugins));
-  return render(<PluginsSettings />);
+  return render(<Host initial={open} settings={settings} />);
 }
 
 describe("installed plugins", () => {
   it("shows a needs-approval state for an ungranted plugin", async () => {
-    renderWith([{ ...EXAMPLE, capabilities: ["net", "fs.read"], granted: false, needs_reapproval: true }]);
+    renderWith([{ ...EXAMPLE, capabilities: ["net", "fs.read"], granted: false, needs_reapproval: true }], EXAMPLE.id);
     await screen.findByTestId("plugin-needs-approval-example.plugin");
     expect(screen.getByText(/net, fs\.read/)).toBeTruthy();
     expect(screen.getByText(/not granted/)).toBeTruthy();
+    expect(screen.getByText("Approve Example to see its settings.")).toBeTruthy();
+  });
+
+  it("a row opens the plugin's own page with only its settings", async () => {
+    renderWith([STATUS, { ...EXAMPLE, enabled: true }], null, "Settings");
+    await click("plugin-open-example.plugin");
+    expect(screen.getByText("Settings of example.plugin")).toBeTruthy();
+    expect(screen.queryByTestId("plugin-aoe.status")).toBeNull();
+  });
+
+  it("turning a plugin on from its page asks for the settings it brings", async () => {
+    onPluginsChanged.mockReset();
+    renderWith([EXAMPLE], EXAMPLE.id);
+    await screen.findByText("Turn Example on to see its settings.");
+    api.setPluginEnabled.mockResolvedValue({ kind: "ok", data: list([{ ...EXAMPLE, enabled: true }]) });
+    fireEvent.click(screen.getByLabelText("Enable Example"));
+    await screen.findByText("Example has no settings.");
+    expect(onPluginsChanged).toHaveBeenCalledTimes(1);
+  });
+
+  it("says so when the address names a plugin that isn't installed", async () => {
+    renderWith([STATUS], "acme.gone");
+    fireEvent.click(await screen.findByRole("button", { name: "All plugins" }));
+    expect(screen.getByTestId("plugin-aoe.status")).toBeTruthy();
   });
 
   it("disabling the Web dashboard plugin asks first; only Turn off sends the request", async () => {
     const web = { ...STATUS, id: "aoe.web", name: "Web Dashboard" };
     renderWith([web]);
-    const toggle = (await screen.findByLabelText("Enable Web Dashboard")) as HTMLInputElement;
+    const toggle = await screen.findByLabelText("Enable Web Dashboard");
+    const on = () => toggle.getAttribute("aria-checked") === "true";
     const dismissals: Array<[string, () => void]> = [
       ["Cancel", () => fireEvent.click(screen.getByRole("button", { name: "Cancel" }))],
       ["Escape", () => fireEvent.keyDown(document, { key: "Escape" })],
@@ -164,14 +208,14 @@ describe("installed plugins", () => {
       expect(dialog.textContent, how).toContain("won't start until you turn it back on");
       dismiss();
       await waitFor(() => expect(screen.queryByTestId("web-dashboard-off-dialog"), how).toBeNull());
-      expect(toggle.checked, how).toBe(true);
+      expect(on(), how).toBe(true);
     }
     expect(api.setPluginEnabled).not.toHaveBeenCalled();
 
     api.setPluginEnabled.mockResolvedValue({ kind: "ok", data: list([{ ...web, enabled: false }]) });
     fireEvent.click(toggle);
     fireEvent.click(await screen.findByTestId("web-dashboard-off-confirm"));
-    await waitFor(() => expect(toggle.checked).toBe(false));
+    await waitFor(() => expect(on()).toBe(false));
     expect(api.setPluginEnabled).toHaveBeenCalledTimes(1);
     expect(api.setPluginEnabled).toHaveBeenLastCalledWith("aoe.web", false);
     expect(screen.queryByTestId("web-dashboard-off-dialog")).toBeNull();
@@ -180,7 +224,7 @@ describe("installed plugins", () => {
     // Turning it back on needs no confirm.
     api.setPluginEnabled.mockResolvedValue({ kind: "ok", data: list([web]) });
     fireEvent.click(toggle);
-    await waitFor(() => expect(toggle.checked).toBe(true));
+    await waitFor(() => expect(on()).toBe(true));
     expect(api.setPluginEnabled).toHaveBeenLastCalledWith("aoe.web", true);
   });
 });
@@ -420,7 +464,7 @@ describe("marketplace", () => {
 
 describe("uninstall and job progress", () => {
   async function uninstall() {
-    renderWith();
+    renderWith(undefined, EXAMPLE.id);
     await click("plugin-uninstall-example.plugin");
     await screen.findByTestId("plugin-uninstall-confirm");
   }
@@ -436,9 +480,10 @@ describe("uninstall and job progress", () => {
     await waitFor(() => expect(api.startPluginUninstall).toHaveBeenCalledWith("example.plugin"));
     const log = await screen.findByTestId("plugin-job-log");
     await waitFor(() => expect(log.textContent).toContain("uninstalled example.plugin"));
-    const before = api.fetchPlugins.mock.calls.length;
+    api.fetchPlugins.mockResolvedValue(list([STATUS]));
     await click("plugin-job-close");
     await waitFor(() => expect(screen.queryByTestId("plugin-job-modal")).toBeNull());
-    await waitFor(() => expect(api.fetchPlugins.mock.calls.length).toBeGreaterThan(before));
+    // The page of a plugin that is gone gives way to the list.
+    await screen.findByTestId("plugin-aoe.status");
   });
 });
