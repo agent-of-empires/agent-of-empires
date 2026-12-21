@@ -3,8 +3,8 @@
 //! A refusal sent before its request body arrives, such as `elevation_required` from the auth
 //! middleware or `ElevatedMutationGuard`, would otherwise close the connection. The body that
 //! lands after the close resets it, and the reset can discard the answer before the browser
-//! reads it. Only a small body with a declared length is drained, and only so many at once;
-//! any other closes its connection as before.
+//! reads it. Only a body with a declared length up to the largest a route accepts is drained,
+//! and only so many at once; any other closes its connection as before.
 
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -19,9 +19,10 @@ use futures_util::StreamExt;
 use http_body::{Frame, SizeHint};
 use tokio::sync::Semaphore;
 
-/// Lower than some routes accept (file saves take 32 MiB), so their refusals still close.
-const MAX_BYTES: u64 = 1024 * 1024;
-const MAX_WAIT: Duration = Duration::from_secs(5);
+/// The largest body a route accepts: file saves and plugin provider calls take 32 MiB.
+const MAX_BYTES: u64 = 32 * 1024 * 1024;
+/// Long enough for such an upload over a slow link to arrive.
+const MAX_WAIT: Duration = Duration::from_secs(30);
 /// Drains running at once, so refused callers cannot pile up background work.
 static DRAINS: Semaphore = Semaphore::const_new(32);
 
@@ -104,11 +105,16 @@ mod tests {
     use crate::server::test_support;
 
     #[test]
-    fn only_a_small_body_of_declared_length_is_drained() {
+    fn a_body_is_drained_only_with_a_declared_length_within_the_cap() {
         let chunk = || futures_util::stream::iter([Ok::<_, std::io::Error>(Bytes::from("{}"))]);
         let too_big = vec![0; usize::try_from(MAX_BYTES).unwrap() + 1];
         for (name, body, want) in [
             ("a short JSON body", Body::from("{}"), true),
+            (
+                "a prompt upload",
+                Body::from(vec![0; 28 * 1024 * 1024]),
+                true,
+            ),
             ("no body", Body::empty(), false),
             ("over the cap", Body::from(too_big), false),
             ("no declared length", Body::from_stream(chunk()), false),
