@@ -18,6 +18,7 @@ import { useWebSettings } from "../hooks/useWebSettings";
 import { useSidebarCountsShown } from "../lib/sidebarCounts";
 import { StrokeIcon } from "./icons";
 import { StatusGlyph } from "./StatusGlyph";
+import { usePrefersReducedMotion } from "../hooks/usePrefersReducedMotion";
 import { Tooltip } from "./Tooltip";
 import { LiveSlowNotice } from "./LiveSlowNotice";
 import { LiveUpdatesStatus, type LiveUpdatesStatusProps } from "./LiveUpdatesStatus";
@@ -138,6 +139,7 @@ export function TopBar({
   }, [phoneViews, sessionItems, appMenu]);
   const phoneFloat = phoneFloating && !onExitFocusMode;
   const idleDecayWindowMs = useIdleDecayWindowMs();
+  const reducedMotion = usePrefersReducedMotion();
 
   // The left zone only borrows the sidebar's width while that column is visible, so the compact rail only crowds
   // the wordmark in that combination.
@@ -350,6 +352,7 @@ export function TopBar({
                       createdAt={activeSession.created_at}
                       idleEnteredAt={activeSession.idle_entered_at}
                       dormant={activeSession.dormant}
+                      animate={!reducedMotion}
                     />
                   </span>
                 )}

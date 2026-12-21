@@ -12,13 +12,13 @@ async function expectBelowHeader(page: Page, pane: Locator) {
   const header = (await page.locator("header").boundingBox())!;
   await expect(pane).toBeVisible();
   expect((await pane.boundingBox())!.y).toBeGreaterThanOrEqual(header.y + header.height);
-  // A tap at the pane's top lands in it, not on the header.
+  // A tap at the pane's top lands in it, not on the header or anything over it.
   const box = (await pane.boundingBox())!;
-  const hit = await page.evaluate(
-    ([x, y]) => document.elementFromPoint(x!, y!)?.closest("header") !== null,
+  const landsInPane = await pane.evaluate(
+    (node, [x, y]) => node.contains(document.elementFromPoint(x!, y!)),
     [box.x + 8, box.y + 2],
   );
-  expect(hit).toBe(false);
+  expect(landsInPane).toBe(true);
 }
 
 test("Structured view scrolls its transcript under the header, which names the branch", async ({ page }) => {
