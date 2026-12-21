@@ -1331,6 +1331,10 @@ fn disclosure_integrations(
                 out.sandbox_mounts.clear();
                 out.credential = None;
             }
+            for mount in &mut out.sandbox_mounts {
+                mount.rewrite_home_paths =
+                    super::agent_integration::effective_rewrite_home_paths(&out.tool, mount);
+            }
             if let Some(acp) = &mut out.acp {
                 if acp.env == AcpEnv::default()
                     && super::agent_integration::takes_over(plugin_id, integration)
@@ -4732,6 +4736,9 @@ mod tests {
         };
         assert_eq!(mounts("aoe.claude", &launch), 1);
         assert_eq!(mounts("acme.claude", &launch), 0);
+        let disclosed = disclosure_integrations("aoe.claude", std::slice::from_ref(&launch));
+        let files = &disclosed[0].sandbox_mounts[0].rewrite_home_paths;
+        assert!(files.as_ref().is_some_and(|r| !r.files.is_empty()));
     }
 
     fn acp_integration() -> AgentIntegrationContribution {

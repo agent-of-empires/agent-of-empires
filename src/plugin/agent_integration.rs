@@ -956,6 +956,23 @@ pub(crate) fn takes_over(plugin_id: &str, integration: &AgentIntegrationContribu
         && aoe_plugin_api::PluginId::new(plugin_id).is_ok_and(|id| id.is_reserved_namespace())
 }
 
+/// The rewrite table a launch applies for `mount`: its own, or the one a
+/// takeover that omits it inherits from the bundled fallback mount.
+pub(crate) fn effective_rewrite_home_paths(
+    tool: &str,
+    mount: &aoe_plugin_api::agent_integration::AgentSandboxMount,
+) -> Option<aoe_plugin_api::agent_integration::AgentRewriteHomePaths> {
+    mount.rewrite_home_paths.clone().or_else(|| {
+        crate::plugin::bundled_agents::sandbox_mounts()
+            .find(|(fallback_tool, fallback)| {
+                *fallback_tool == tool
+                    && fallback.host_dir == mount.host_dir
+                    && fallback.container_dir == mount.container_dir
+            })
+            .and_then(|(_, fallback)| fallback.rewrite_home_paths.clone())
+    })
+}
+
 /// Whether a launch applies `integration`'s `sandbox_mounts`, which is what
 /// consent may list as copied. Mirrors `launch_declaration_applies`: a
 /// reserved-namespace launch declaration (manifest validation gives it API 21),
@@ -1436,20 +1453,8 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
             .filter(|name| !mount.preserve_files.contains(name))
             .cloned()
             .collect();
-        // A takeover that omits the table inherits the fallback's, as the host applies it.
-        let rewrite_files = mount.rewrite_home_paths.as_ref().map_or_else(
-            || {
-                crate::plugin::bundled_agents::sandbox_mounts()
-                    .find(|(tool, fallback)| {
-                        *tool == integration.tool
-                            && fallback.host_dir == mount.host_dir
-                            && fallback.container_dir == mount.container_dir
-                    })
-                    .and_then(|(_, fallback)| fallback.rewrite_home_paths.as_ref())
-                    .map_or_else(Vec::new, |rewrite| rewrite.files.clone())
-            },
-            |rewrite| rewrite.files.clone(),
-        );
+        let rewrite_files = effective_rewrite_home_paths(&integration.tool, mount)
+            .map_or_else(Vec::new, |rewrite| rewrite.files);
         let parts: Vec<String> = [
             list("refreshed each launch", &refreshed),
             list("seeded when absent", &mount.copy_dirs),
