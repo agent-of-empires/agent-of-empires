@@ -169,13 +169,13 @@ jobs:
           # Generation runs outside the per-plugin group, so a run that read an
           # older release list can reach the push last. Publishing it would drop
           # or revert pins and rewrite the review surface from stale input.
-          # `carried` answers the other question, whether this plugin's pins on
-          # the branch already match the ones about to be pushed. It looks at
+          # `carried` answers the other question, whether this plugin's entry on
+          # the branch already matches the one about to be pushed. It looks at
           # this plugin alone: the branch was cut from an older `main`, so another
           # plugin's pins merged since then also differ from the local copy, and
           # a push for them would restart this PR's CI and dismiss its approval.
           python3 - "$RUNNER_TEMP" "$PIN/$ID.toml" "$ID" "$BRANCH_READ" "$READ" <<'PY'
-          import os, sys
+          import importlib.util, os, sys
 
           try:
               import tomllib
@@ -184,6 +184,9 @@ jobs:
               raise SystemExit(0)
 
           temp, local_path, plugin, branch_read, read = sys.argv[1:6]
+          spec = importlib.util.spec_from_file_location("check_pin_pr", ".github/scripts/check-pin-pr.py")
+          check = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(check)
           branch_is_later = int(branch_read) > int(read)
 
           def entry(path):
@@ -197,8 +200,15 @@ jobs:
               with open(os.environ["GITHUB_OUTPUT"], "a") as out:
                   out.write(line + "\n")
 
+          def text(path):
+              try:
+                  with open(path) as file:
+                      return file.read()
+              except OSError:
+                  return ""
+
           # The push that changed the entry started a run that pins from there.
-          if entry(f"{temp}/main.toml") != entry("plugins/featured.toml"):
+          if check.table(text(f"{temp}/main.toml"), plugin) != check.table(text("plugins/featured.toml"), plugin):
               output("superseded=true")
               print(f"::notice title=Featured pins::{plugin} changed on main since this run started; a later run pins its new releases.")
               raise SystemExit(0)
@@ -207,9 +217,9 @@ jobs:
               entry(path).get("versions", {})
               for path in (f"{temp}/branch.toml", f"{temp}/base.toml", local_path)
           )
-          # `carried` compares the versions with their hashes, so a tag that moved
-          # refreshes the branch under the PR body that already names its new tree.
-          if branch_map and branch_map == local_map:
+          # A tag that moved refreshes the branch under the PR body that already
+          # names its new tree.
+          if check.carries(text(f"{temp}/branch.toml"), text(local_path), plugin):
               output("carried=true")
           # `newer` looks at the pins the branch gained on top of its base. A pin
           # this snapshot lacks means the snapshot is older. A different hash for
@@ -282,8 +292,8 @@ jobs:
             echo "nightly carries a new pin without waiting for the next stable release."
             echo
             echo "Each line names the tagged source tree that was hashed. This PR merges"
-            echo "itself once its required checks pass (featured-pin-merge.yml); mark it draft"
-            echo "or request changes to hold it and read those trees first:"
+            echo "itself once its required checks pass (featured-pin-merge.yml); to hold it and"
+            echo "read those trees first, mark it draft or request changes before they finish:"
             echo
             cat "$PIN/$ID.md"
             echo

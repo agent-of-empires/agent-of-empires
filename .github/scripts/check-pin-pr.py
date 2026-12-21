@@ -34,7 +34,8 @@ from pathlib import Path
 INDEX = "plugins/featured.toml"
 BRANCH = "featured-pin/"
 SOURCE = "gh:agent-of-empires/"
-VERSION = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
+# SemVer without a prerelease; build metadata stays in the key, as aoe-featured-pins writes it.
+VERSION = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$")
 HASH = re.compile(r"^sha256:[0-9a-f]{64}$")
 PASSING = {"success", "skipped", "neutral"}
 
@@ -63,6 +64,15 @@ def table(text, plugin):
     while lines and (not lines[-1].strip() or lines[-1].startswith("#")):
         lines.pop()
     return lines
+
+
+def carries(branch, local, plugin):
+    """Whether the pin branch's index already holds `local`'s `<plugin>` entry, so publishing it needs no push.
+
+    The whole entry counts, as it does for the merge: an entry edited on main
+    since the branch was cut refreshes the branch, or it could never merge.
+    """
+    return bool(table(branch, plugin)) and table(branch, plugin) == table(local, plugin)
 
 
 def index_changes(base, head, plugin):
@@ -218,6 +228,7 @@ def self_test():
         ("changes the source", added.replace("plugin-a", "plugin-x"), "acme.a", [], ["changes more"]),
         ("moves a pin", added.replace("a" * 64, "c" * 64), "acme.a", [], ["1.0.0 changed"]),
         ("adds a prerelease", added.replace("1.1.0", "1.1.0-rc.1"), "acme.a", [], ["not a stable"]),
+        ("adds build metadata", added.replace("1.1.0", "1.1.0+build.1"), "acme.a", ["1.1.0+build.1"], []),
         ("adds a bad hash", added.replace("b" * 64, "z" * 64), "acme.a", [], ["no sha256"]),
         ("a plugin from elsewhere", base.replace("versions = {}", "versions = {" + pin + "}"), "acme.b", [], ["not an gh:"]),
         ("another plugin's line", added, "acme.b", [], ["not an gh:"]),
@@ -267,23 +278,26 @@ def self_test():
           "head": {"ref": "featured-pin/acme.a", "sha": "s1", "repo": {"full_name": "o/r"}}}
     checks = [{"type": "required_status_checks", "parameters": {"required_status_checks": [ok]}}]
     # Each branch was cut from `base`; main is where it is now.
+    metadata = added.replace("1.1.0", "1.1.0+build.1")
     prs = [
-        ("main is where the branch started", base, 0),
-        ("main pinned another plugin since the branch", base.replace("versions = {}", "versions = {" + pin + "}"), 0),
-        ("main changed the source since the branch", base.replace("plugin-a", "plugin-new"), 1),
-        ("main pinned this plugin since the branch", base.replace('"}\n\n', '", ' + pin.replace("1.1.0", "1.0.1") + '}\n\n', 1), 1),
+        ("main is where the branch started", base, added, "v1.1.0", 0),
+        ("a generated pin with build metadata", base, metadata, "v1.1.0+build.1", 0),
+        ("build metadata the release lacks", base, metadata, "v1.1.0", 1),
+        ("main pinned another plugin since the branch", base.replace("versions = {}", "versions = {" + pin + "}"), added, "v1.1.0", 0),
+        ("main changed the source since the branch", base.replace("plugin-a", "plugin-new"), added, "v1.1.0", 1),
+        ("main pinned this plugin since the branch", base.replace('"}\n\n', '", ' + pin.replace("1.1.0", "1.0.1") + '}\n\n', 1), added, "v1.1.0", 1),
     ]
     real = api, raw
-    for name, main_text, want in prs:
+    for name, main_text, head_text, tag, want in prs:
         responses = {
             "repos/o/r/pulls/1": pr, "repos/o/r/pulls/1/files": [{"filename": INDEX}],
             "repos/o/r/compare/main...s1": {"merge_base_commit": {"sha": "b1"}, "base_commit": {"sha": "m1"}},
-            "repos/agent-of-empires/plugin-a/releases": [{"tag_name": "v1.1.0", "draft": False, "prerelease": False}],
-            "repos/agent-of-empires/plugin-new/releases": [{"tag_name": "v1.1.0", "draft": False, "prerelease": False}],
+            "repos/agent-of-empires/plugin-a/releases": [{"tag_name": tag, "draft": False, "prerelease": False}],
+            "repos/agent-of-empires/plugin-new/releases": [{"tag_name": tag, "draft": False, "prerelease": False}],
             "repos/o/r/pulls/1/reviews": [], "repos/o/r/rules/branches/main": checks,
             "repos/o/r/commits/s1/check-runs?per_page=100": {"check_runs": [run("Clippy")]},
         }
-        texts = {"b1": base, "m1": main_text, "s1": added}
+        texts = {"b1": base, "m1": main_text, "s1": head_text}
         globals()["api"] = lambda path, paginate=True: (lambda v: v if isinstance(v, list) else [v])(responses[path])
         globals()["raw"] = lambda repo, ref: texts[ref]
         try:
@@ -292,9 +306,20 @@ def self_test():
             globals()["api"], globals()["raw"] = real
         if got[0] != want:
             bad.append(f"{name}: {got}")
+    # The branch was cut from `base` with `added`; `local` is a later run's pin set on main.
+    edited = added.replace('source = "gh:agent-of-empires/plugin-a"\n', 'source = "gh:agent-of-empires/plugin-a"\nsuggestions = ["x"]\n')
+    carry = [
+        ("the same pin set", added, added, True),
+        ("another plugin pinned on main", added, added.replace("versions = {}", "versions = {" + pin + "}"), True),
+        ("the entry edited on main", added, edited, False),
+        ("a tag that moved", added, added.replace("b" * 64, "d" * 64), False),
+        ("no branch", "", added, False),
+    ]
+    bad += [f"{name}: {carries(branch, local, 'acme.a')}" for name, branch, local, want in carry
+            if carries(branch, local, "acme.a") != want]
     for line in bad:
         print(f"FAIL {line}")
-    total = len(cases) + len(states) + len(pushes) + len(hashes) + len(prs)
+    total = len(cases) + len(states) + len(pushes) + len(hashes) + len(prs) + len(carry)
     print(f"{total - len(bad)} of {total} cases pass")
     return 1 if bad else 0
 
