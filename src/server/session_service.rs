@@ -363,8 +363,8 @@ pub(crate) enum EditQueuedOutcome {
 /// Pick the leading drain batch from a session's queue and its combined text,
 /// matching the client's `useAcpSession` split exactly: a clear-command row at
 /// the head fires as its own turn; otherwise the leading run of non-clear rows
-/// combines with blank-line separators (empty-text rows skipped). An agent with
-/// no clear aliases combines the whole queue. Pure, so the boundary logic is
+/// combines with blank-line separators (empty-text rows skipped), up to the
+/// attachments one prompt may carry. An agent with no clear aliases has no solo rows. Pure, so the boundary logic is
 /// unit-tested without a live worker.
 fn queue_drain_batch<'a>(
     queue: &'a [crate::daemon::QueuedPromptEntry],
@@ -393,7 +393,18 @@ fn queue_drain_batch<'a>(
                 )
         })
         .unwrap_or(batch_end);
-    let sub = &queue[..batch_end];
+    // A refused turn is retried as one prompt, which may carry no more files than one row.
+    let (mut files, mut bytes) = (0usize, 0u64);
+    let fits = queue[..batch_end]
+        .iter()
+        .take_while(|e| {
+            files += e.attachments.len();
+            bytes += e.attachments.iter().map(|a| a.size).sum::<u64>();
+            files <= super::api::MAX_ATTACHMENTS
+                && bytes <= super::api::MAX_TOTAL_ATTACHMENT_BYTES as u64
+        })
+        .count();
+    let sub = &queue[..fits.max(1)];
     let combined = sub
         .iter()
         .map(|e| e.text.as_str())
@@ -8903,6 +8914,45 @@ blocked_markers = ["reached the concurrent session limit"]
         let (sub, combined) = queue_drain_batch(&q, claude);
         assert_eq!(sub.len(), 3);
         assert_eq!(combined, "one\n\nthree");
+    }
+
+    #[test]
+    fn queue_drain_batch_carries_no_more_files_than_a_retry_may_send() {
+        use crate::daemon::{PromptAttachmentKind, PromptAttachmentRef, QueuedPromptEntry};
+        const MIB: u64 = 1024 * 1024;
+        let claude = &crate::acp::agent_profiles::resolve("claude").execution;
+        // (files per row, size of each, rows in the first batch)
+        for (rows, size, taken) in [
+            (vec![4, 4, 1], 1, 2),
+            (vec![5, 5], 1, 1),
+            (vec![9, 0], 1, 1),
+            (vec![2, 1], 10 * MIB, 1),
+        ] {
+            let queue: Vec<_> = (0u64..)
+                .zip(&rows)
+                .map(|(seq, files)| QueuedPromptEntry {
+                    id: seq.to_string(),
+                    seq,
+                    text: "look".into(),
+                    attachments: vec![
+                        PromptAttachmentRef {
+                            id: "file".into(),
+                            kind: PromptAttachmentKind::Image,
+                            mime_type: "image/png".into(),
+                            name: None,
+                            size,
+                        };
+                        *files
+                    ],
+                    created_at: "t".into(),
+                    origin_device: None,
+                    origin_plugin: None,
+                    origin_session: None,
+                    origin: crate::daemon::PromptOrigin::Unknown,
+                })
+                .collect();
+            assert_eq!(queue_drain_batch(&queue, claude).0.len(), taken, "{rows:?}");
+        }
     }
 
     #[test]
