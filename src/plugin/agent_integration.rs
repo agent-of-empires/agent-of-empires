@@ -590,13 +590,21 @@ impl DeclaredAgent {
         } else {
             definition.native_store = None;
         }
-        // An undeclared table stays the bundled one; a declared table replaces it wholesale.
+        // An undeclared table stays the bundled one. A declared table replaces the
+        // switches, value options and refused subcommands; the bundled selector and
+        // hook-disabling rules describe the binary, so declared ones only add to them.
         let grammar = definition.argv_grammar();
-        definition.managed_argv = definition.managed_argv.or_else(|| {
-            super::bundled_agents::definitions()
-                .find(|bundled| grammar.is_some() && bundled.argv_grammar() == grammar)
-                .and_then(|bundled| bundled.managed_argv)
-        });
+        let bundled = super::bundled_agents::definitions()
+            .find(|bundled| grammar.is_some() && bundled.argv_grammar() == grammar)
+            .and_then(|bundled| bundled.managed_argv);
+        let merged = definition
+            .managed_argv
+            .zip(bundled)
+            .map(|(declared, bundled)| MergedArgv::new(declared, bundled));
+        definition.managed_argv = match &merged {
+            Some(merged) => Some(merged.table(definition.managed_argv.as_ref())),
+            None => definition.managed_argv.or(bundled),
+        };
         Some(use_agent(&definition))
     }
 
@@ -610,6 +618,66 @@ impl DeclaredAgent {
             .capabilities
             .iter()
             .any(|c| c.as_str() == capability)
+    }
+}
+
+/// A declared `managed_argv` joined with the bundled table's selector and hook-disabling
+/// rules. A bundled selector is never a switch or value option, so a launch that picks
+/// its own conversation stays unmanaged.
+struct MergedArgv<'a> {
+    value_options: Vec<&'a str>,
+    switches: Vec<&'a str>,
+    selector_flags: Vec<&'a str>,
+    hook_disabling: Vec<&'a str>,
+    hook_disabling_unless: Vec<(&'a str, &'a str)>,
+}
+
+fn union<'a, T: PartialEq + Copy>(first: &'a [T], second: &'a [T]) -> Vec<T> {
+    let mut out = first.to_vec();
+    for item in second {
+        if !out.contains(item) {
+            out.push(*item);
+        }
+    }
+    out
+}
+
+impl<'a> MergedArgv<'a> {
+    fn new(
+        declared: crate::agents::ManagedArgv<'a>,
+        bundled: crate::agents::ManagedArgv<'a>,
+    ) -> Self {
+        let selector_flags = union(bundled.selector_flags, declared.selector_flags);
+        let unselected = |list: &[&'a str]| {
+            list.iter()
+                .copied()
+                .filter(|flag| !selector_flags.contains(flag))
+                .collect()
+        };
+        Self {
+            value_options: unselected(declared.value_options),
+            switches: unselected(declared.switches),
+            hook_disabling: union(bundled.hook_disabling, declared.hook_disabling),
+            hook_disabling_unless: union(
+                bundled.hook_disabling_unless,
+                declared.hook_disabling_unless,
+            ),
+            selector_flags,
+        }
+    }
+
+    fn table<'b>(
+        &'b self,
+        declared: Option<&crate::agents::ManagedArgv<'b>>,
+    ) -> crate::agents::ManagedArgv<'b> {
+        crate::agents::ManagedArgv {
+            value_options: &self.value_options,
+            switches: &self.switches,
+            forbidden_subcommands: declared.map_or(&[], |argv| argv.forbidden_subcommands),
+            selector_flags: &self.selector_flags,
+            hook_disabling: &self.hook_disabling,
+            hook_disabling_unless: &self.hook_disabling_unless,
+        }
     }
 }
 
