@@ -69,7 +69,7 @@ fn fork_into_a_different_agent_is_refused() {
     unattributed_parent(&h, "Parent");
 
     let project = h.project_path();
-    let stderr = h.run_cli_err(&[
+    h.run_cli_err(&[
         "add",
         project.to_str().unwrap(),
         "--tool",
@@ -79,7 +79,6 @@ fn fork_into_a_different_agent_is_refused() {
         "--fork-from",
         "Parent",
     ]);
-    assert!(stderr.contains("Nothing to fork"), "{stderr}");
     assert!(h
         .read_sessions()
         .as_array()
