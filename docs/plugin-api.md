@@ -1285,7 +1285,7 @@ Put `<script src="/plugin-page-bridge.js"></script>` before the page's own scrip
 
 ##### Dictation
 
-A page whose plugin declares `speech.input` (`api_version >= 73`) can let the user dictate. The dashboard records and sends the sound to the user's Speech server; the page gets the text and never the sound. Offer it while `context` has `speech: true`. Call `speech.start` right when the user presses your button: iPhones start a recording only from a tap, and the dashboard asks nothing more. The dashboard shows nothing of the recording: draw it in your text field, with Cancel and Stop. Without a Speech server, `speech.start` opens the dashboard's form for one and the recording ends as `cancelled`.
+A page whose plugin declares `speech.input` (`api_version >= 73`) can let the user dictate. The dashboard records and sends the sound to the user's Speech server; the page gets the text and never the sound. Offer it while `context` has `speech: true`. Call `speech.start` right when the user presses your button: iPhones start a recording only from a tap, and the dashboard asks nothing more. The dashboard shows nothing of the recording: draw it in your text field, with Cancel and Stop. Without a Speech server, `speech.start` opens the dashboard's form for one and the recording ends as `cancelled`; if the dashboard finds out only at the end, the recording ends as `failed` and can be retried.
 
 After `speech.start`, `speech` pushes `{ "id", "state", "text", "settled", "silent"?, "message"?, "retry"? }`:
 
@@ -1300,7 +1300,7 @@ Closing or reloading the page ends the recording.
 
 ##### Page updates
 
-An open page keeps running its old code when its plugin is updated. The exception is an update that drops `browser_open` or [web images](#web-images): the dashboard then opens the page anew at once. One that adds either is announced like any other, also when the page's file is unchanged, and the page's [web links](#web-links) or images load after its `reload`. Within a few seconds the dashboard pushes `context` with `pageUpdated: true`. The page then picks a moment, for example when no text is unsent, saves what it needs through its worker, and sends `reload`:
+An open page keeps running its old code when its plugin is updated. The exception is an update that drops `browser_open` or [web images](#web-images): the dashboard then opens the page anew at once. One that adds either, or `speech.input`, is announced like any other, also when the page's file is unchanged, and the page's [web links](#web-links), images or [dictation](#dictation) work after its `reload`. Within a few seconds the dashboard pushes `context` with `pageUpdated: true`. The page then picks a moment, for example when no text is unsent, saves what it needs through its worker, and sends `reload`:
 
 ```ts
 let updated = false;

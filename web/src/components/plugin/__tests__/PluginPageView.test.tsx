@@ -703,7 +703,8 @@ describe("PluginPageView", () => {
       const opened = await readyFrame();
       const ask = (method: string, params = {}) =>
         opened.request({ aoeBridge: 1, id: method, method: `speech.${method}`, params });
-      await ask("start", { hints: ["Desks"] });
+      // The second one arrives before the first has rendered.
+      await act(async () => void (await Promise.all([ask("start", { hints: ["Desks"] }), ask("start")])));
       const last = () => pushes(opened.port, "speech").at(-1);
       await waitFor(() => expect(last()).toMatchObject({ state: "recording" }));
       act(() => draft("run clipy", 4));
@@ -715,7 +716,6 @@ describe("PluginPageView", () => {
       expect(vi.mocked(startRecorder).mock.lastCall![0].hints).toContain("Desks");
       expect(last()).toEqual({ id: 1, state: "recording", text: "run clipy", settled: 4 });
       await waitFor(() => expect(pushes(port, "speechLevel")).toEqual([{ id: 1, level: 1 }]));
-      await ask("start");
       expect(port.postMessage).toHaveBeenCalledWith(
         expect.objectContaining({ id: "start", error: expect.objectContaining({ code: "busy" }) }),
       );
@@ -736,6 +736,33 @@ describe("PluginPageView", () => {
       expect(last()).toMatchObject({ state: "finishing" });
       await ask("cancel", { id: 1 });
       expect(last()).toEqual({ id: 1, state: "cancelled", text: "", settled: 0 });
+    });
+
+    it.each([
+      ["finishing", [], { state: "cancelled", text: "" }],
+      ["failed", [{ ok: false, text: "", message: "Busy." }], { state: "done", text: "run clipy" }],
+    ])(
+      "turning read-only while %s leaves the page only a draft it already had to keep",
+      async (state, answer, left) => {
+        const { ask, answers, last, rerender } = await record();
+        answers.push(...answer);
+        await ask("stop", { id: 1 });
+        await waitFor(() => expect(last()).toMatchObject({ state }));
+        rerender(<Host readOnly />);
+        expect(last()).toMatchObject(left);
+      },
+    );
+
+    it("waits for the reload when an update brings the permission to an open page", async () => {
+      h.pages = [board];
+      const { port, request, rerender } = await readyFrame();
+      h.pages = [{ ...board, capabilities: ["speech.input"] }];
+      rerender(<Host />);
+      expect(pushes(port, "context").at(-1)).toMatchObject({ pageUpdated: true, speech: false });
+      await request({ aoeBridge: 1, id: "s", method: "speech.start", params: {} });
+      expect(port.postMessage).toHaveBeenLastCalledWith(
+        expect.objectContaining({ id: "s", error: expect.objectContaining({ code: "capability_denied" }) }),
+      );
     });
 
     it.each([

@@ -235,6 +235,8 @@ export function PluginPageView({
     webLinks: boolean;
     /** Read with the revision: an open document keeps the policy it loaded with. */
     webImages: boolean;
+    /** Whether the plugin had `speech.input` then: an older document does not gain it. */
+    speech: boolean;
     refused?: boolean;
   } | null>(null);
   const [lost, setLost] = useState(false);
@@ -246,15 +248,6 @@ export function PluginPageView({
   const loads = useRef(0);
   // Transferred by the page with `ready`; a later document can never reach it, so nothing crosses a navigation.
   const port = useRef<MessagePort | null>(null);
-  const {
-    calls: speechCalls,
-    dictation,
-    offered: speech,
-  } = usePageSpeech({
-    enabled: (page?.capabilities.includes("speech.input") ?? false) && !readOnly && !cityhall,
-    push: (data) => port.current?.postMessage(bridgePush("speech", data)),
-    pushLevel: (data) => port.current?.postMessage(bridgePush("speechLevel", data)),
-  });
   // The modes the page last heard in `context`, so a re-render with the same ones sends nothing.
   const pushedModes = useRef<string | null>(null);
   // Rides the frame URL's fragment, which never reaches the server; `ready` must echo it, so a document the page navigates to cannot take its identity.
@@ -268,6 +261,16 @@ export function PluginPageView({
   const webLinks = ticket?.webLinks ?? false;
   const loadsImages = page?.web_images ?? false;
   const webImages = ticket?.webImages ?? false;
+  const mayDictate = page?.capabilities.includes("speech.input") ?? false;
+  const {
+    calls: speechCalls,
+    dictation,
+    offered: speech,
+  } = usePageSpeech({
+    enabled: mayDictate && !!ticket?.speech && !readOnly && !cityhall,
+    push: (data) => port.current?.postMessage(bridgePush("speech", data)),
+    pushLevel: (data) => port.current?.postMessage(bridgePush("speechLevel", data)),
+  });
   // A withdrawn permission ends with its document; a new one waits for the page's own reload.
   if ((webLinks && !opensLinks) || (webImages && !loadsImages)) setAttempt(attempt + 1);
   const frameNonce = ticket?.nonce ?? null;
@@ -276,7 +279,9 @@ export function PluginPageView({
   const revision = page?.revision;
   // Without a revision the file could not be read, or the Daemon is an older one.
   const newFile = !!ticket?.revision && !!revision && ticket.revision !== revision;
-  const pageUpdated = newFile || (!!ticket && ((opensLinks && !webLinks) || (loadsImages && !webImages)));
+  const pageUpdated =
+    newFile ||
+    (!!ticket && ((opensLinks && !webLinks) || (loadsImages && !webImages) || (mayDictate && !ticket.speech)));
   // The split lives inside the framed page; an error in its place takes the session pane with it.
   const framed = !lost && !stalled && !(pages !== null && !page) && ticket?.src !== null && !ticket?.refused;
   const framing = framed && !!ticket?.src;
@@ -398,10 +403,10 @@ export function PluginPageView({
     [speechCalls],
   );
 
-  const installed = useRef({ revision, webLinks: opensLinks, webImages: loadsImages });
+  const installed = useRef({ revision, webLinks: opensLinks, webImages: loadsImages, speech: mayDictate });
   useEffect(() => {
-    installed.current = { revision, webLinks: opensLinks, webImages: loadsImages };
-  }, [revision, opensLinks, loadsImages]);
+    installed.current = { revision, webLinks: opensLinks, webImages: loadsImages, speech: mayDictate };
+  }, [revision, opensLinks, loadsImages, mayDictate]);
   const reloadRef = useRef<(channel: MessagePort) => Promise<void>>(() => Promise.resolve());
   useEffect(() => {
     reloadRef.current = async (channel) => {
@@ -417,9 +422,10 @@ export function PluginPageView({
         revision,
         webLinks: opensLinks,
         webImages: loadsImages,
+        speech: mayDictate,
       });
     };
-  }, [pageUrl, attempt, revision, opensLinks, loadsImages]);
+  }, [pageUrl, attempt, revision, opensLinks, loadsImages, mayDictate]);
   // The frame load authenticates with this ticket, so mint before rendering it.
   useEffect(() => {
     if (!pageUrl) return;
