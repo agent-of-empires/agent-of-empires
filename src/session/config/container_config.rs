@@ -163,15 +163,48 @@ struct CredentialResidue {
     /// Keychain credentials seed the existing shared OAuth-token mount.
     keychain_credential: Option<(&'static str, &'static str)>,
     shared_credential_files: &'static [&'static str],
+    private_seed_files: &'static [&'static str],
     login: Option<&'static AgentLogin>,
 }
 
-const CREDENTIAL_RESIDUE: &[CredentialResidue] = &[CredentialResidue {
-    tool_name: "claude",
-    keychain_credential: Some(("Claude Code-credentials", ".credentials.json")),
-    shared_credential_files: &[".credentials.json"],
-    login: Some(&claude::LOGIN),
-}];
+impl CredentialResidue {
+    fn for_tool(tool: &str) -> Option<&'static Self> {
+        CREDENTIAL_RESIDUE.iter().find(|row| row.tool_name == tool)
+    }
+
+    fn apply(&self, mount: &mut AgentConfigMount) {
+        mount.keychain_credential = self.keychain_credential;
+        mount.shared_credential_files = self.shared_credential_files;
+        mount.login = self.login;
+        mount.copy_files.extend(
+            self.private_seed_files
+                .iter()
+                .map(|file| (*file).to_owned()),
+        );
+        mount.preserve_files.extend(
+            self.private_seed_files
+                .iter()
+                .map(|file| (*file).to_owned()),
+        );
+    }
+}
+
+const CREDENTIAL_RESIDUE: &[CredentialResidue] = &[
+    CredentialResidue {
+        tool_name: "claude",
+        keychain_credential: Some(("Claude Code-credentials", ".credentials.json")),
+        shared_credential_files: &[".credentials.json"],
+        private_seed_files: &[],
+        login: Some(&claude::LOGIN),
+    },
+    CredentialResidue {
+        tool_name: "antigravity",
+        keychain_credential: None,
+        shared_credential_files: &[],
+        private_seed_files: &["antigravity-oauth-token"],
+        login: None,
+    },
+];
 
 static MOUNT_REGISTRY: LazyLock<Vec<AgentConfigMount>> = LazyLock::new(|| {
     let mut rows: Vec<AgentConfigMount> = crate::plugin::bundled_agents::sandbox_mounts()
@@ -179,13 +212,8 @@ static MOUNT_REGISTRY: LazyLock<Vec<AgentConfigMount>> = LazyLock::new(|| {
         .chain(BUILTIN_MOUNTS.iter().map(AgentConfigMount::from))
         .collect();
     for row in &mut rows {
-        if let Some(residue) = CREDENTIAL_RESIDUE
-            .iter()
-            .find(|residue| residue.tool_name == row.tool_name)
-        {
-            row.keychain_credential = residue.keychain_credential;
-            row.shared_credential_files = residue.shared_credential_files;
-            row.login = residue.login;
+        if let Some(residue) = CredentialResidue::for_tool(row.tool_name) {
+            residue.apply(row);
         }
     }
     rows
@@ -245,9 +273,11 @@ fn pinned_declared_rows(entry: &Declaration) -> Option<Vec<AgentConfigMount>> {
         {
             return None;
         }
+        let residue = CredentialResidue::for_tool(pinned.tool_name);
         let owned_name = |name: &str| {
             let is = |owned: &str| owned.eq_ignore_ascii_case(name);
-            pinned.shared_credential_files.iter().any(|f| is(f))
+            residue.is_some_and(|row| row.private_seed_files.iter().any(|file| is(file)))
+                || pinned.shared_credential_files.iter().any(|f| is(f))
                 || pinned.keychain_credential.is_some_and(|(_, file)| is(file))
                 || pinned.credential_pairs.iter().any(|(a, b)| is(a) || is(b))
                 || pinned.sqlite_seed_files.iter().any(|f| is(f))
@@ -273,10 +303,10 @@ fn pinned_declared_rows(entry: &Declaration) -> Option<Vec<AgentConfigMount>> {
                 mount.host_process_markers.push(marker.clone());
             }
         }
+        if let Some(residue) = residue {
+            residue.apply(&mut mount);
+        }
         declared_rows.push(AgentConfigMount {
-            keychain_credential: pinned.keychain_credential,
-            shared_credential_files: pinned.shared_credential_files,
-            login: pinned.login,
             seed_files: pinned.seed_files,
             credential_pairs: pinned.credential_pairs,
             sqlite_seed_files: pinned.sqlite_seed_files,
@@ -7674,6 +7704,31 @@ sandbox = "pane_scoped"
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn antigravity_takeover_keeps_the_private_credential_seed() {
+        let manifest = aoe_plugin_api::PluginManifest::from_toml_str(include_str!(
+            "../../../assets/agents/antigravity.toml"
+        ))
+        .unwrap();
+        let mut entry = manifest.agent_integrations.into_iter().next().unwrap();
+        let token = "antigravity-oauth-token".to_owned();
+        entry.sandbox_mounts[0].copy_files = vec!["settings.json".to_owned()];
+        assert!(sandbox_mounts_apply(&entry));
+        for declaration in [None, Some(&entry)] {
+            let mounts = launch_config_mounts(declaration);
+            let row = mounts
+                .iter()
+                .find(|row| row.tool_name == "antigravity")
+                .unwrap();
+            assert!(row.copy_files.contains(&token));
+            assert!(row.preserve_files.contains(&token));
+            assert!(!row.shared_credential_files.contains(&token.as_str()));
+        }
+
+        entry.sandbox_mounts[0].copy_files.push(token);
+        assert!(!sandbox_mounts_apply(&entry));
     }
 
     /// A takeover cannot pin to a core row: OMP's fallback declares none, so a

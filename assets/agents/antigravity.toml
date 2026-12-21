@@ -21,7 +21,6 @@ flag = "--dangerously-skip-permissions"
 host_dir = ".gemini/antigravity-cli"
 container_dir = ".gemini/antigravity-cli"
 copy_files = [
-    "antigravity-oauth-token",
     "settings.json",
     "keybindings.json",
     "hooks.json",
@@ -30,7 +29,6 @@ copy_files = [
     "plugins.json",
 ]
 copy_dirs = ["plugins"]
-preserve_files = ["antigravity-oauth-token"]
 native_state = [
     "conversation_summaries.db*",
     "jetbox_summaries.pb",

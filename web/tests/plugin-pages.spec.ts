@@ -4,7 +4,7 @@
 import { readFileSync } from "node:fs";
 import { test, expect } from "./helpers/mockedTest";
 import { mockStaticApis, mockSessionShellApis, openPanelsByDefault } from "./helpers/apiMocks";
-import { PLUGIN_PAGE_CSP as PAGE_CSP } from "./helpers/pluginPageCsp";
+import { PLUGIN_IMAGE_PAGE_CSP, PLUGIN_PAGE_CSP as PAGE_CSP } from "./helpers/pluginPageCsp";
 import { mockSessionsList, sessionResponse } from "./helpers/sessions";
 import { installTerminalSpies, mockTerminalApis } from "./helpers/terminal-mocks";
 import { lastResizeCols } from "./helpers/liveTerminal";
@@ -576,6 +576,7 @@ test.describe("Plugin pages (#4460)", () => {
           bridgeVersion: 1,
           link: null,
           webLinks: false,
+          webImages: false,
           inputBridge: true,
           headerTabs: true,
           inlineMedia: true,
@@ -688,6 +689,41 @@ test.describe("Plugin pages (#4460)", () => {
     await page.getByTestId("toast-list").getByRole("button", { name: "Open link" }).click();
     expect((await fallback).url()).toBe("http://example.org/docs");
     await expect(page).toHaveURL("/plugins/acme.kit/board");
+  });
+
+  test("a featured plugin's page loads an https image without naming the dashboard, another page none", async ({
+    page,
+  }) => {
+    await mockApis(page, [PAGE]);
+    const asked: (string | undefined)[] = [];
+    await page.route("https://pictures.example/**", (r) => {
+      asked.push(r.request().headers().referer);
+      return r.fulfill({
+        contentType: "image/svg+xml",
+        body: '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"/>',
+      });
+    });
+    const body = `<!doctype html><script>
+      const load = (src) => new Promise((resolve) => {
+        const i = new Image();
+        i.onload = () => resolve("loaded");
+        i.onerror = () => resolve("refused");
+        i.src = src;
+      });
+      Promise.all(["https", "http"].map((s) => load(s + "://pictures.example/a.svg")))
+        .then((r) => parent.postMessage({ kind: "images", r }, "*"));
+    </script>`;
+    for (const [csp, https] of [
+      [PLUGIN_IMAGE_PAGE_CSP, "loaded"],
+      [PAGE_CSP, "refused"],
+    ]) {
+      await page.route(`**${PAGE.url}`, (r) =>
+        r.fulfill({ contentType: "text/html", headers: { "content-security-policy": csp! }, body }),
+      );
+      await page.goto("/plugins/acme.kit/board");
+      await expect.poll(() => latestReport(page, "images")).toMatchObject({ r: [https, "refused"] });
+    }
+    expect(asked).toEqual([undefined]);
   });
 
   test("a click on the page can write to the clipboard", async ({ page, context }) => {

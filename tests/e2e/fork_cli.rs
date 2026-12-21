@@ -136,7 +136,7 @@ fn fork_from_seeds_child_with_fork_intent() {
 fn restarting_a_never_launched_claude_session_dispatches_fresh() {
     crate::harness::require_tmux!();
     let mut h = TuiTestHarness::new("restart_unlaunched_claude");
-    install_dispatch_marker(&mut h, "claude");
+    install_dispatch_marker(&mut h, "claude", "exec sleep 60");
     let project = h.project_path();
     h.run_cli_ok(&[
         "add",
@@ -156,13 +156,13 @@ fn restarting_a_never_launched_claude_session_dispatches_fresh() {
     let _ = h.run_cli(&["session", "stop", "FreshRestart"]);
 }
 
-fn install_dispatch_marker(h: &mut TuiTestHarness, agent: &str) {
+fn install_dispatch_marker(h: &mut TuiTestHarness, agent: &str, after_dispatch: &str) {
     let bin = h.install_path_command(agent);
     let marker = h.home_path().join("native-spawn");
     std::fs::write(
         bin.join(agent),
         format!(
-            "#!/bin/sh\n[ \"$1\" = --version ] && exit 0\nprintf dispatched > {}\n",
+            "#!/bin/sh\n[ \"$1\" = --version ] && exit 0\nprintf dispatched > {}\n{after_dispatch}\n",
             shell_words::quote(&marker.to_string_lossy()),
         ),
     )
@@ -199,7 +199,7 @@ fn fork_from_mismatched_tool_is_refused_at_launch() {
     let mut h = TuiTestHarness::new("fork_cli_tool_match");
     h.use_claude_agent();
     let project = h.project_path();
-    install_dispatch_marker(&mut h, "gemini");
+    install_dispatch_marker(&mut h, "gemini", "");
     seed_parent(&h, &project, "MatchParent", "claude");
     h.run_cli_ok(&[
         "add",

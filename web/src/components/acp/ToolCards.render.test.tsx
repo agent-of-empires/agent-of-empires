@@ -195,88 +195,120 @@ describe("ToolCard headers", () => {
       [],
     ],
     ["claude skill", fixtures.skill, undefined, { toolKey: "claude" }, ["skill", "investigate"], []],
-    ["wakeup", fixtures.scheduleWakeup, undefined, { toolKey: "claude" }, ["checking deploy", "in 5m"], []],
+    ["presentation header", fixtures.monitor, undefined, {}, ["monitor", "errors in deploy.log", "persistent"], []],
     [
-      "wakeup with humanised delay",
+      "presentation header without a profile",
+      fixtures.scheduleWakeup,
+      undefined,
+      { toolKey: "codex" },
+      ["scheduled wakeup", "in 5m: checking deploy"],
+      [],
+    ],
+    [
+      "presentation summary",
+      fixtures.sendMessage,
+      undefined,
+      {},
+      ["send message", "ace246fde7e3ac073: Fix graph diff bug"],
+      ["Follow-up fix details"],
+    ],
+    [
+      "presentation fallback",
       makeToolCall({
-        name: "ScheduleWakeup",
-        args_preview: args({ delaySeconds: 194, reason: "check CI", prompt: "x" }),
+        name: "CronList",
+        kind: "other",
+        tool_presentation: { icon: "calendar", label: "cron schedules", primary: "list active schedules" },
       }),
-      makeCompletion(),
-      { toolKey: "claude" },
-      ["scheduled wakeup", "in 3m 14s", "check CI"],
-      [],
-    ],
-    [
-      "cron create",
-      makeToolCall({ name: "CronCreate", args_preview: args({ _aoe_title: "CronCreate", schedule: "0 9 * * *" }) }),
-      makeCompletion(),
-      { toolKey: "claude" },
-      ["cron schedule created", "0 9 * * *"],
-      [],
-    ],
-    [
-      "cron list",
-      makeToolCall({ name: "CronList" }),
-      makeCompletion({ text: "schedule A" }),
-      { toolKey: "claude" },
+      undefined,
+      {},
       ["cron schedules", "list active schedules"],
       [],
     ],
+    // Only an "other" call draws a header; dedicated kinds keep their cards.
     [
-      "cron delete",
-      makeToolCall({ name: "CronDelete", args_preview: args({ id: "job-7" }) }),
-      makeCompletion(),
-      { toolKey: "claude" },
-      ["cron schedule deleted", "job-7"],
-      [],
-    ],
-    ["tool search", fixtures.toolSearch, undefined, { toolKey: "claude" }, ["tool search", "select:Read,Edit"], []],
-    [
-      "monitor",
-      fixtures.monitor,
+      "presentation header on an execute call",
+      makeToolCall({ name: "Run", kind: "execute", tool_presentation: { label: "deploy", primary: "prod" } }),
       undefined,
-      { toolKey: "claude" },
-      ["monitor", "errors in deploy.log", "persistent"],
+      {},
       [],
+      ["deploy"],
     ],
-    ["task stop", fixtures.taskStop, undefined, { toolKey: "claude" }, ["task stop", "task-abc123"], []],
     [
-      "send message",
-      fixtures.sendMessage,
+      "presentation header on an edit call",
+      makeToolCall({ name: "Edit", kind: "edit", tool_presentation: { label: "deploy", primary: "prod" } }),
       undefined,
-      { toolKey: "claude" },
-      ["send message", "ace246fde7e3ac073", "Fix graph diff bug"],
-      ["Follow-up fix details"],
-    ],
-    ["empty tool search", makeToolCall({ name: "ToolSearch" }), undefined, { toolKey: "claude" }, ["search tools"], []],
-    ["empty monitor", makeToolCall({ name: "Monitor" }), undefined, { toolKey: "claude" }, ["background watch"], []],
-    ["empty task stop", makeToolCall({ name: "TaskStop" }), undefined, { toolKey: "claude" }, ["stop task"], []],
-    [
-      "empty send message",
-      makeToolCall({ name: "SendMessage" }),
-      undefined,
-      { toolKey: "claude" },
-      ["send message", "agent"],
+      {},
       [],
+      ["deploy"],
     ],
     [
-      "send message error",
+      "workflow role on an edit call",
+      makeToolCall({ name: "Edit", kind: "edit", tool_presentation: { role: "workflow" } }),
+      undefined,
+      {},
+      [],
+      ["Preparing workflow script"],
+    ],
+    [
+      "presentation error",
       fixtures.sendMessage,
       makeError({ text: "agent not found" }),
-      { toolKey: "claude" },
+      {},
       ["send message", "tool failed", "agent not found"],
       [],
     ],
-    // Harness names are Claude-only; a coincidental Monitor elsewhere is generic.
-    ["codex Monitor", fixtures.monitor, undefined, { toolKey: "codex" }, ["Monitor"], ["errors in deploy.log"]],
+    // No hint, no special card: a tool with a familiar name is just a generic card.
     [
-      "codex SendMessage",
-      fixtures.sendMessage,
+      "no presentation",
+      makeToolCall({ name: "Monitor", kind: "other" }),
       undefined,
-      { toolKey: "codex" },
-      ["SendMessage"],
-      ["Fix graph diff bug"],
+      { toolKey: "claude" },
+      ["Monitor"],
+      ["monitor", "background watch"],
+    ],
+    [
+      "todo_list role",
+      makeToolCall({
+        name: "Anything",
+        kind: "other",
+        args_preview: args({ todos: [{ content: "Step one", status: "pending" }] }),
+        tool_presentation: { role: "todo_list" },
+      }),
+      undefined,
+      {},
+      ["todos", "Step one"],
+      [],
+    ],
+    // A start frame with no todos yet is not a clear.
+    [
+      "todo_list role without todos",
+      makeToolCall({ name: "Anything", kind: "other", tool_presentation: { role: "todo_list" } }),
+      undefined,
+      {},
+      ["Anything"],
+      ["todos cleared"],
+    ],
+    [
+      "workflow role",
+      makeToolCall({ name: "Anything", kind: "other", tool_presentation: { role: "workflow" } }),
+      undefined,
+      {},
+      ["workflow", "Preparing workflow script"],
+      [],
+    ],
+    // An explicit role outranks the profile's todo opt-in.
+    [
+      "workflow role with a todos array under a todos profile",
+      makeToolCall({
+        name: "Anything",
+        kind: "other",
+        args_preview: args({ todos: [{ content: "Step one", status: "pending" }] }),
+        tool_presentation: { role: "workflow" },
+      }),
+      undefined,
+      { toolKey: "claude" },
+      ["workflow"],
+      ["Step one"],
     ],
   ])("%s", (_label, tool, result, opts, contains, excludes) => {
     const { text } = renderCard(tool, result, opts);
@@ -285,14 +317,33 @@ describe("ToolCard headers", () => {
   });
 });
 
+describe("presentation icon", () => {
+  it.each([
+    ["clock", "lucide-clock"],
+    ["no-such-icon", "lucide-wrench"],
+  ])("renders %s as %s", (icon, cls) => {
+    const { container } = renderCard(makeToolCall({ kind: "other", tool_presentation: { icon, label: "x" } }));
+    expect(container.querySelector(`svg.${cls}`)).not.toBeNull();
+  });
+});
+
 describe("ToolCard expanded bodies", () => {
   it.each<[string, ToolCall, ActivityRow | undefined, RenderOpts, string[], string[]]>([
     ["bash output", fixtures.bash, makeCompletion({ text: "hello world\n" }), {}, ["hello world"], []],
+    [
+      "omitted input args",
+      fixtures.scheduleWakeup,
+      makeCompletion(),
+      {},
+      ["checking deploy", "300"],
+      ["autonomous-loop"],
+    ],
     [
       "monitor timeout chip and body",
       makeToolCall({
         name: "Monitor",
         args_preview: args({ description: "watch", command: "npm run build", timeout_ms: 90000 }),
+        tool_presentation: { label: "monitor", primary: "watch", chips: ["1m 30s"] },
       }),
       makeCompletion({ text: "build ok" }),
       { toolKey: "claude" },

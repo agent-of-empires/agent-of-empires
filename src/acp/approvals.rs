@@ -65,6 +65,9 @@ pub struct ApprovalOption {
     pub option_id: String,
     pub name: String,
     pub kind: ApprovalOptionKind,
+    /// Markdown from the request's `_meta.aoe.option_preview`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
 }
 
 /// Mirror of ACP `PermissionOptionKind`, owned here so the wire type the
@@ -195,6 +198,7 @@ mod tests {
             option_id: id.into(),
             name: id.into(),
             kind,
+            preview: None,
         };
         let cases = [
             ("empty", vec![], false),

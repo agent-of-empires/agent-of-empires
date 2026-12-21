@@ -410,6 +410,79 @@ pub enum SidecarFormat {
     KimiToml,
 }
 
+/// The native argv a managed conversation may carry. Backend rules in
+/// `validate_managed_arguments` still constrain what these lists admit.
+#[derive(Clone, Copy, Debug)]
+pub struct ManagedArgv<'a> {
+    pub value_options: &'a [&'a str],
+    pub switches: &'a [&'a str],
+    /// Refused as the final word where the backend reads that word as a prompt.
+    pub forbidden_subcommands: &'a [&'a str],
+    /// Flags that pick a native conversation, in match order.
+    pub selector_flags: &'a [&'a str],
+    /// Flags whose presence disables the agent's user hooks.
+    pub hook_disabling: &'a [&'a str],
+    /// `(option, member)`: the option disables user hooks unless its comma list holds `member`.
+    pub hook_disabling_unless: &'a [(&'a str, &'a str)],
+}
+
+impl ManagedArgv<'static> {
+    pub const EMPTY: Self = Self {
+        value_options: &[],
+        switches: &[],
+        forbidden_subcommands: &[],
+        selector_flags: &[],
+        hook_disabling: &[],
+        hook_disabling_unless: &[],
+    };
+}
+
+/// Prime Agent options that take a value; its launch parser reads the same list.
+pub(crate) const PRIME_VALUE_OPTIONS: &[&str] = &[
+    "--model",
+    "--provider",
+    "--api-key",
+    "--models",
+    "--thinking",
+    "--system-prompt",
+    "--append-system-prompt",
+    "--goal",
+    "--goal-token-budget",
+    "--autonomous-gate",
+    "--autonomous-gate-retries",
+    "--autonomous-gate-timeout-ms",
+    "--autonomous-max-continuations",
+    "--autonomous-max-turns",
+    "--autonomous-max-tokens",
+    "--autonomous-timeout-ms",
+    "--skill",
+    "--prompt-template",
+    "--theme",
+    "--session-dir",
+    "--cwd",
+    "--mode",
+];
+
+/// What an agent that declares no `managed_argv` may carry.
+pub const GENERIC_MANAGED_ARGV: ManagedArgv<'static> = ManagedArgv {
+    value_options: &[
+        "--model",
+        "-m",
+        "--system-prompt",
+        "--append-system-prompt",
+        "--agent",
+        "--session-dir",
+    ],
+    switches: &[
+        "--yolo",
+        "--dangerously-skip-permissions",
+        "--allow-all-tools",
+        "--trust-all-tools",
+        "--verbose",
+    ],
+    ..ManagedArgv::EMPTY
+};
+
 pub struct AgentDef<'a> {
     pub name: &'a str,
     /// How copy names the agent; `name` is the tool id.
@@ -435,6 +508,13 @@ pub struct AgentDef<'a> {
     pub model_flag: Option<&'a str>,
     pub session_name_flag: Option<&'a str>,
     pub oneshot_cheap_model: Option<&'a str>,
+    /// In-session command template reopening a prior conversation, with one `{id}`.
+    pub resume_command: Option<&'a str>,
+    /// The native argv a managed conversation may carry; `None` means [`GENERIC_MANAGED_ARGV`].
+    pub managed_argv: Option<ManagedArgv<'a>>,
+    /// The capture backend whose argv rules managed validation applies; `None` means this
+    /// agent's own. A takeover carries its bundled fallback's.
+    pub argv_grammar: Option<SessionCaptureBackend>,
     pub set_default_command: bool,
     pub detect_status: fn(&str) -> Status,
     pub container_env: &'a [(&'a str, &'a str)],
@@ -443,6 +523,8 @@ pub struct AgentDef<'a> {
     pub hook_config: Option<AgentHookConfig<'a>>,
     /// Declared folder trust table, written by `ensure_host_folder_trust`.
     pub trust: Option<&'a aoe_plugin_api::agent_integration::AgentTrustDeclaration>,
+    /// Declared native conversation store a launch routes.
+    pub native_store: Option<&'a aoe_plugin_api::agent_integration::AgentStoreDeclaration>,
     pub sidecar_hooks: Option<SidecarHooks>,
     pub session_support: Option<SessionSupport<'a>>,
     pub fork_strategy: ForkStrategy,
@@ -639,12 +721,16 @@ pub(crate) const fn agent(
         model_flag: None,
         session_name_flag: None,
         oneshot_cheap_model: None,
+        resume_command: None,
+        managed_argv: None,
+        argv_grammar: None,
         set_default_command: false,
         detect_status: status_detection::detect_hook_only_status,
         container_env: &[],
         launch_env: &[],
         hook_config: None,
         trust: None,
+        native_store: None,
         sidecar_hooks: None,
         session_support: None,
         fork_strategy: ForkStrategy::Unsupported,
@@ -698,6 +784,16 @@ static AGENTS: &[AgentDef<'static>] = &[
                 KeyToken::Named("Enter"),
             ],
         }),
+        managed_argv: Some(ManagedArgv {
+            value_options: &["--model", "-m", "--agent", "--prompt"],
+            switches: &[
+                "--auto",
+                "--yolo",
+                "--dangerously-skip-permissions",
+                "--verbose",
+            ],
+            ..ManagedArgv::EMPTY
+        }),
         display_name: "OpenCode",
         ..agent(
             "opencode",
@@ -744,7 +840,46 @@ static AGENTS: &[AgentDef<'static>] = &[
             allow_always: Some(&[KeyToken::Literal("a")]),
             deny: &[KeyToken::Literal("d")],
         }),
+        managed_argv: Some(ManagedArgv {
+            value_options: &[
+                "--model",
+                "-m",
+                "--sandbox",
+                "-s",
+                "--ask-for-approval",
+                "-a",
+                "--config",
+                "-c",
+            ],
+            switches: &[
+                "--full-auto",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "--yolo",
+                "--search",
+                "--no-alt-screen",
+                "--no-daemon",
+                "--verbose",
+            ],
+            forbidden_subcommands: &[
+                "resume",
+                "fork",
+                "exec",
+                "cloud",
+                "app-server",
+                "login",
+                "logout",
+                "mcp",
+                "mcp-server",
+                "completion",
+                "debug",
+                "apply",
+                "sandbox",
+                "review",
+            ],
+            ..ManagedArgv::EMPTY
+        }),
         display_name: "Codex",
+        resume_command: Some("/resume {id}"),
         ..agent("codex", "codex", "npm install -g @openai/codex")
     },
     AgentDef {
@@ -827,6 +962,25 @@ static AGENTS: &[AgentDef<'static>] = &[
             SessionCaptureContext::PaneScoped,
         ),
         fork_strategy: ForkStrategy::PiFork,
+        managed_argv: Some(ManagedArgv {
+            value_options: &[
+                "--model",
+                "--thinking",
+                "-m",
+                "--system-prompt",
+                "--append-system-prompt",
+                "--agent",
+                "--session-dir",
+            ],
+            switches: &[
+                "--yolo",
+                "--dangerously-skip-permissions",
+                "--allow-all-tools",
+                "--trust-all-tools",
+                "--verbose",
+            ],
+            ..ManagedArgv::EMPTY
+        }),
         display_name: "Pi",
         ..agent(
             "pi",
@@ -958,6 +1112,24 @@ static AGENTS: &[AgentDef<'static>] = &[
             SessionCaptureContext::ManagedExclusiveStore,
         ),
         fork_strategy: ForkStrategy::ValueFlag("--fork"),
+        managed_argv: Some(ManagedArgv {
+            value_options: PRIME_VALUE_OPTIONS,
+            switches: &[
+                "--offline",
+                "--verbose",
+                "--print",
+                "-p",
+                "--autonomous",
+                "--no-skills",
+                "-ns",
+                "--no-prompt-templates",
+                "-np",
+                "--no-themes",
+                "--no-context-files",
+                "-nc",
+            ],
+            ..ManagedArgv::EMPTY
+        }),
         display_name: "Prime Agent",
         ..agent(
             "prime-agent",
@@ -1052,6 +1224,32 @@ impl AgentDef<'_> {
     /// Stable, non-dated aliases only: AoE pins no CLI version.
     pub fn oneshot_cheap_model(&self) -> Option<&str> {
         self.oneshot_cheap_model
+    }
+
+    /// The declared managed argv, or the generic table.
+    pub fn managed_argv_table(&self) -> ManagedArgv<'_> {
+        self.managed_argv.unwrap_or(GENERIC_MANAGED_ARGV)
+    }
+
+    /// The backend whose argv rules managed validation applies.
+    pub fn argv_grammar(&self) -> Option<SessionCaptureBackend> {
+        self.argv_grammar.or_else(|| {
+            self.session_support
+                .and_then(|support| support.capture)
+                .map(|capture| capture.backend)
+        })
+    }
+
+    /// The declared resume command for `prior_session_id`, or `None` when the agent declares
+    /// none or the id is not safe to show as a command.
+    pub fn resume_command_for(&self, prior_session_id: &str) -> Option<String> {
+        let safe = !prior_session_id.is_empty()
+            && prior_session_id.len() <= 128
+            && prior_session_id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-'));
+        let template = self.resume_command.filter(|_| safe)?;
+        Some(template.replacen("{id}", prior_session_id, 1))
     }
 
     /// Value-binding `-p` (copilot, gemini, kimi, vibe, or as a plugin declares) takes the prompt as its
@@ -1866,49 +2064,147 @@ fn named_agent(word: &str) -> Option<&'static str> {
 }
 
 /// The agent `cmd` launches. In a list such as `cd dir && agent`, the last command that
-/// names one decides.
+/// names one decides. An unterminated quote, which `shell_words` refuses, names none, so the
+/// longest agent name decides.
 fn launched_agent(cmd: &str) -> Option<&'static str> {
-    command_list(cmd)
-        .into_iter()
+    let tokens = command_tokens(cmd)?;
+    tokens
+        .split(|token| token.operator)
         .rev()
-        .find_map(|command| command_agent(&shell_words::split(command).ok()?))
+        .find_map(|command| {
+            command_agent(
+                &command
+                    .iter()
+                    .map(|token| token.text.clone())
+                    .collect::<Vec<_>>(),
+            )
+        })
         .flatten()
 }
 
-/// `cmd` split at the list operators `&&`, `||`, `;`, `|` and `&` that are neither quoted
-/// nor escaped, up to a `#` comment. An `&` or `|` beside a redirection (`2>&1`, `&>`, `>|`)
-/// is not an operator. Substitutions, groups and here-documents are not parsed.
-fn command_list(cmd: &str) -> Vec<&str> {
-    let (mut commands, mut start, mut quote, mut escaped) = (Vec::new(), 0, None, false);
-    let mut prev = ' ';
-    let mut chars = cmd.char_indices().peekable();
-    while let Some((at, c)) = chars.next() {
-        if escaped {
-            // A literal: never a word start nor a redirection.
-            (escaped, prev) = (false, '\\');
-            continue;
-        }
-        match (quote, c) {
-            (None | Some('"'), '\\') => escaped = true,
-            (None, '\'' | '"') => quote = Some(c),
-            (Some(open), _) if c == open => quote = None,
-            (None, '#') if prev.is_whitespace() || matches!(prev, '&' | '|' | ';') => {
-                commands.push(&cmd[start..at]);
-                return commands;
-            }
-            (None, '&' | '|') if matches!(prev, '>' | '<') => {}
-            (None, '&') if chars.peek().is_some_and(|&(_, next)| next == '>') => {}
-            (None, '&' | '|' | ';') => {
-                commands.push(&cmd[start..at]);
-                let doubled = c != ';' && chars.next_if(|&(_, next)| next == c).is_some();
-                start = at + if doubled { 2 } else { 1 };
-            }
-            _ => {}
-        }
-        prev = c;
+#[derive(Debug)]
+struct Token {
+    text: String,
+    operator: bool,
+}
+
+fn word_token(text: String) -> Token {
+    Token {
+        text,
+        operator: false,
     }
-    commands.push(&cmd[start..]);
-    commands
+}
+
+/// `shell_words::split`'s words, with each unquoted `&&`, `||`, `;`, `|` or `&` cut out as an
+/// operator, also when glued to a word. An `&` or `|` beside a redirection (`2>&1`, `&>`,
+/// `>|`) is not an operator, and nothing splits inside `( )`.
+fn command_tokens(cmd: &str) -> Option<Vec<Token>> {
+    enum State {
+        Delimiter,
+        Backslash,
+        Unquoted,
+        UnquotedBackslash,
+        Single,
+        Double,
+        DoubleBackslash,
+        Comment,
+    }
+    use State::*;
+    let (mut tokens, mut word, mut state) = (Vec::new(), String::new(), Delimiter);
+    // `redirect`: the last character added was an unquoted `>` or `<`.
+    let (mut depth, mut redirect) = (0usize, false);
+    let mut chars = cmd.chars().peekable();
+    loop {
+        let after_redirect = std::mem::take(&mut redirect);
+        state = match (state, chars.next()) {
+            (Delimiter | Comment, None) => break,
+            (Unquoted, None) => {
+                tokens.push(word_token(word));
+                break;
+            }
+            (Backslash | UnquotedBackslash, None) => {
+                word.push('\\');
+                tokens.push(word_token(word));
+                break;
+            }
+            (Single | Double | DoubleBackslash, None) => return None,
+            (Delimiter | Unquoted, Some('\'')) => Single,
+            (Delimiter | Unquoted, Some('"')) => Double,
+            (Delimiter, Some('\\')) => Backslash,
+            (Unquoted, Some('\\')) => {
+                redirect = after_redirect;
+                UnquotedBackslash
+            }
+            (Delimiter, Some(' ' | '\t' | '\n')) => Delimiter,
+            (Unquoted, Some(' ' | '\t' | '\n')) => {
+                tokens.push(word_token(std::mem::take(&mut word)));
+                Delimiter
+            }
+            (Delimiter, Some('#')) => Comment,
+            (Backslash, Some('\n')) => Delimiter,
+            (UnquotedBackslash, Some('\n')) => {
+                redirect = after_redirect;
+                Unquoted
+            }
+            (Backslash | UnquotedBackslash, Some(c)) => {
+                word.push(c);
+                Unquoted
+            }
+            (current @ (Delimiter | Unquoted), Some(c @ (';' | '&' | '|')))
+                if depth == 0
+                    && !(c != ';' && after_redirect)
+                    && !(c == '&' && chars.peek() == Some(&'>')) =>
+            {
+                if matches!(current, Unquoted) {
+                    tokens.push(word_token(std::mem::take(&mut word)));
+                }
+                let doubled = c != ';' && chars.next_if_eq(&c).is_some();
+                let operator = match (c, doubled) {
+                    ('&', true) => "&&",
+                    ('|', true) => "||",
+                    ('&', false) => "&",
+                    ('|', false) => "|",
+                    _ => ";",
+                };
+                tokens.push(Token {
+                    text: operator.into(),
+                    operator: true,
+                });
+                Delimiter
+            }
+            (Delimiter | Unquoted, Some(c)) => {
+                match c {
+                    '(' => depth += 1,
+                    ')' => depth = depth.saturating_sub(1),
+                    '>' | '<' => redirect = true,
+                    _ => {}
+                }
+                word.push(c);
+                Unquoted
+            }
+            (Single, Some('\'')) | (Double, Some('"')) => Unquoted,
+            (Single, Some(c)) => {
+                word.push(c);
+                Single
+            }
+            (Double, Some('\\')) => DoubleBackslash,
+            (Double, Some(c)) => {
+                word.push(c);
+                Double
+            }
+            (DoubleBackslash, Some('\n')) => Double,
+            (DoubleBackslash, Some(c)) => {
+                if !matches!(c, '$' | '`' | '"' | '\\') {
+                    word.push('\\');
+                }
+                word.push(c);
+                Double
+            }
+            (Comment, Some('\n')) => Delimiter,
+            (Comment, Some(_)) => Comment,
+        };
+    }
+    Some(tokens)
 }
 
 /// One command's agent: its program, after any variable assignments, when that names an
@@ -2631,14 +2927,58 @@ mod tests {
             (r"claude --append-system-prompt \| opencode", Some("claude")),
             ("claude # note ; opencode", Some("claude")),
             (r"claude a\ #b ; opencode", Some("opencode")),
+            ("claude $(x; opencode)", Some("claude")),
+            ("claude 2>\\\n&1 opencode", Some("claude")),
+            ("claude path\u{00a0}#name ; opencode", Some("opencode")),
+            ("claude # note\ntrue && opencode", Some("opencode")),
+            ("claude # note\nopencode && codex", Some("codex")),
             ("claude 2>&1 opencode", Some("claude")),
             ("claude &>log opencode", Some("claude")),
+            ("claude >|f opencode", Some("claude")),
+            // An unquoted operator splits also when glued to a word.
+            ("opencode; claude", Some("claude")),
+            ("opencode ;claude", Some("claude")),
+            ("opencode;claude", Some("claude")),
+            ("claude;opencode", Some("opencode")),
+            ("a;claude", Some("claude")),
+            ("a&&claude", Some("claude")),
+            ("cd dir&&claude", Some("claude")),
+            ("cd /tmp/opencode;claude", Some("claude")),
+            ("opencode&&claude", Some("claude")),
+            ("opencode|claude", Some("claude")),
+            ("opencode 2>&1|claude", Some("claude")),
+            ("opencode ';'claude", Some("opencode")),
+            // A group is one command whose program is `(cd`, so the search finds its one agent.
+            ("(cd x; opencode)", Some("opencode")),
             // An agent named after an option may be its value, so the search decides.
             ("caffeinate -i opencode ~/src/codex", Some("opencode")),
             // An assignment's value is never the program.
             ("env X=/opt/claude omp", Some("omp")),
         ];
         for (cmd, expected) in cases {
+            // The tokens are shell_words' words, cut further only beside an operator.
+            match (command_tokens(cmd), shell_words::split(cmd).ok()) {
+                (None, None) => {}
+                (Some(tokens), Some(words)) => {
+                    let mut tokens = tokens.iter();
+                    for word in words {
+                        let mut parts: Vec<&Token> = tokens.next().into_iter().collect();
+                        while parts.iter().map(|t| t.text.len()).sum::<usize>() < word.len() {
+                            let Some(token) = tokens.next() else { break };
+                            parts.push(token);
+                        }
+                        let joined: String = parts.iter().map(|t| t.text.as_str()).collect();
+                        let cut_at_operator =
+                            parts.windows(2).all(|pair| pair.iter().any(|t| t.operator));
+                        assert!(
+                            joined == word && cut_at_operator,
+                            "words differ from shell_words for {cmd:?} at {word:?}"
+                        );
+                    }
+                    assert!(tokens.next().is_none(), "extra tokens for {cmd:?}");
+                }
+                (tokens, words) => panic!("{cmd:?}: {tokens:?} against {words:?}"),
+            }
             assert_eq!(resolve_tool_name(cmd), expected, "{cmd:?}");
         }
     }

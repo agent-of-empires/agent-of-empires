@@ -115,6 +115,10 @@ impl<'a> Observation<'a> {
             live_owned,
         }
     }
+
+    pub fn hook(&self) -> Option<HookObservation> {
+        self.hook
+    }
 }
 
 /// The detector and adapter-defined identity of non-screen evidence, which a cached
@@ -202,22 +206,36 @@ static MANIFESTS: LazyLock<HashMap<&'static str, Detector>> = LazyLock::new(|| {
     map
 });
 
-/// A built-in manifest outranks a plugin's declared rules, so a fallback the
-/// host still ships keeps reading as it always did.
+/// A built-in manifest outranks a plugin's declared rules, unless the Session's launch owner
+/// says otherwise: see [`declared_detector_of`].
 pub(super) fn detector(agent: &str) -> Option<&'static Detector> {
     MANIFESTS.get(agent).or_else(|| declared::detector(agent))
 }
 
+/// The rules `owner` declared for `agent`, which outrank the built-in manifest for a Session
+/// whose launch owner names that plugin id (ADR 0008).
+pub(super) fn declared_detector_of(agent: &str, owner: &str) -> Option<&'static Detector> {
+    declared::detector_of(agent, owner)
+}
+
 /// Replaces the pane rules plugins declared for their agents. An agent left out
 /// stops being read from its pane.
-pub fn install_declared_pane_rules(declarations: Vec<(String, Vec<DeclaredRule>)>) {
+pub fn install_declared_pane_rules(declarations: Vec<(String, String, Vec<DeclaredRule>)>) {
     declared::install(declarations);
 }
 
 /// Detection from an agent's declared pane rules alone, `None` when it declares
-/// none, so a caller can keep its own detector for every other agent.
-pub fn declared_detection<'a>(agent: &str, screen: &'a str) -> Option<Detection<'a>> {
-    let detector = declared::detector(agent)?;
+/// none, so a caller can keep its own detector for every other agent. With `owner`, only
+/// the rules that plugin declared count.
+pub fn declared_detection<'a>(
+    agent: &str,
+    owner: Option<&str>,
+    screen: &'a str,
+) -> Option<Detection<'a>> {
+    let detector = match owner {
+        Some(plugin) => declared::detector_of(agent, plugin)?,
+        None => declared::detector(agent)?,
+    };
     Some(detector.detect(screen, &Observation::new("", None, true)))
 }
 
@@ -229,6 +247,11 @@ pub(super) fn plain_capture_policy() -> CapturePolicy {
 /// reading surface needs; [`has_detector`] also covers a plugin's declared rules.
 pub fn has_manifest(agent: &str) -> bool {
     MANIFESTS.contains_key(agent)
+}
+
+/// Whether `plugin` has pane rules installed for `agent`.
+pub fn declares_pane_rules(agent: &str, plugin: &str) -> bool {
+    declared::detector_of(agent, plugin).is_some()
 }
 
 /// Whether any pane detector reads `agent`, built-in or declared.
