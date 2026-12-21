@@ -79,7 +79,12 @@ pub struct AgentStoreDeclaration {
     #[serde(default)]
     pub export_default: bool,
     /// A recorded conversation keeps its store when config later moves it.
+    #[serde(default = "pin_per_conversation_default")]
     pub pin_per_conversation: bool,
+}
+
+fn pin_per_conversation_default() -> bool {
+    true
 }
 
 /// Proxy wire versions the host speaks; `AcpProxy` must declare exactly these.
