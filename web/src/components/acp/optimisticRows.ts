@@ -27,7 +27,7 @@ export function withOptimisticRows(
   if (refused.size > 0)
     windowed = windowed.map((r) => {
       const label = refused.get(r.id);
-      return label ? { ...r, notSent: true, sendFailure: label.sendFailure } : r;
+      return label ? { ...r, notSent: true, sendFailure: label.sendFailure, browserLabel: label.promptSeq ?? null } : r;
     });
   if (pending.length === 0) return windowed;
   const placed = new Map<string | null, ActivityRow[]>();

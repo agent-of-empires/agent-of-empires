@@ -146,6 +146,7 @@ export function activityToThreadMessages(
                   attachmentsNotKept: row.attachmentsNotKept,
                   sendFailure: row.sendFailure,
                   promptSeq: row.promptSeq,
+                  browserLabel: row.browserLabel,
                 },
               }
             : undefined,

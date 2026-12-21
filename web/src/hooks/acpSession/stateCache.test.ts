@@ -29,6 +29,7 @@ import {
   persistState,
   useBackgroundAgents,
 } from "./stateCache";
+import { withOptimisticRows } from "../../components/acp/optimisticRows";
 import { reducer } from "./reducer";
 
 const key = (id: string) => STORAGE_KEY_PREFIX + id;
@@ -609,6 +610,27 @@ describe("Not sent and Not confirmed rows", () => {
     expect(JSON.parse(localStorage.getItem(entry)!).savedAt).toBe(savedAt);
     upgraded.cacheSet(id, landedAgain(refetched, 12));
     expect(localStorage.getItem(entry)).toBeNull();
+
+    // Dismiss on the shown row names the browser's label, whose attempt is the cached cursor, not the replayed one.
+    write();
+    const reopened = await reload();
+    const replayed = landedAgain(reopened.loadPersistedState(id)!, 5);
+    const shown = withOptimisticRows(replayed.activity, replayed.activity, replayed.optimisticRows).find(
+      (r) => r.id === "p1",
+    )!;
+    expect(shown).toMatchObject({ notSent: true, promptSeq: 5, browserLabel: 9 });
+    const dismissed = reducer(replayed, {
+      kind: "dismiss_labelled_prompt",
+      id: "p1",
+      attempt: shown.promptSeq,
+      browserLabel: shown.browserLabel,
+    });
+    expect(dismissed.optimisticRows).toEqual([]);
+    reopened.cacheSet(id, dismissed);
+    reopened.flushPersist();
+    expect(localStorage.getItem(entry)).toBeNull();
+    expect((await reload()).loadPersistedState(id)?.optimisticRows).toEqual([]);
+    reopened.clearAcpCache();
 
     write();
     vi.useFakeTimers({ now: savedAt + 7 * DAY_MS + 1 });

@@ -97,6 +97,7 @@ describe("UserMessage send labels", () => {
         text: "Bump the changelog",
         at: "2026-10-06T00:00:01Z",
         promptSeq: 7,
+        browserLabel: 3,
         [label]: true,
       },
     ];
@@ -107,7 +108,7 @@ describe("UserMessage send labels", () => {
     );
     expect(screen.getAllByRole("button", { name: /^Dismiss this/ })).toHaveLength(1);
     fireEvent.click(screen.getByRole("button", { name }));
-    expect(dismiss).toHaveBeenCalledWith("p1", 7);
+    expect(dismiss).toHaveBeenCalledWith("p1", 7, 3);
   });
 
   it.each([
