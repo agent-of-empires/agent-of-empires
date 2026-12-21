@@ -1048,6 +1048,54 @@ pub struct RestartOutcome {
     pub resume_command: Option<String>,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestartAllBody {
+    pub profile: Option<String>,
+    pub parallel: usize,
+    pub size: Option<TerminalSize>,
+    pub caller: Option<RestartAllCaller>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestartAllCaller {
+    pub context: String,
+    pub pane: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RestartAllOutcome {
+    pub profile: String,
+    pub skipped_caller: Option<String>,
+    pub targets: Vec<RestartAllTarget>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RestartAllTarget {
+    pub id: String,
+    pub title: String,
+    pub outcome: RestartAllTargetOutcome,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum RestartAllTargetOutcome {
+    Restarted {
+        generation: u64,
+        prior_session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume_command: Option<String>,
+    },
+    Skipped,
+    Failed {
+        code: String,
+        resume_session_id: Option<String>,
+    },
+    NotAttempted,
+    Unconfirmed,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct StopAuxiliaryBody {
     #[serde(flatten)]

@@ -269,6 +269,8 @@ fn run_cli(
         .env_remove("AOE_DAEMON_URL")
         .env_remove("DO_NOT_TRACK")
         .env_remove("AGENT_OF_EMPIRES_PROFILE")
+        .env_remove("TMUX")
+        .env_remove("TMUX_PANE")
         .arg(format!("--daemon-url=http://{address}"))
         .args(args)
         .output()
@@ -278,6 +280,165 @@ fn run_cli(
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
     }
+}
+
+#[tokio::test]
+#[serial_test::parallel]
+async fn restart_all_router_refuses_unauthorized_epoch_and_remote_caller() -> anyhow::Result<()> {
+    use agent_of_empires::daemon::{ERROR_CODE_HEADER, RUNTIME_EPOCH_HEADER};
+    use reqwest::StatusCode;
+    use serde_json::{json, Value};
+
+    let _home = TempAppDir::new();
+    let state = build_test_app_state_with_policy(vec![], hosts(), vec![], Some(TOKEN.into()));
+    let address = serve(state).await;
+    let client = reqwest::Client::new();
+    let url = format!("http://{address}/api");
+    let info: Value = client
+        .get(format!("{url}/runtime"))
+        .bearer_auth(TOKEN)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let epoch = info["epoch"].as_str().unwrap();
+    for (token, epoch, status, code) in [
+        ("other-token", epoch, StatusCode::UNAUTHORIZED, None),
+        (
+            TOKEN,
+            "replaced",
+            StatusCode::CONFLICT,
+            Some("runtime_epoch_mismatch"),
+        ),
+        (
+            TOKEN,
+            epoch,
+            StatusCode::FORBIDDEN,
+            Some("access_policy_denied"),
+        ),
+    ] {
+        let response = client
+            .post(format!("{url}/sessions/restart-all"))
+            .bearer_auth(token)
+            .header(RUNTIME_EPOCH_HEADER, epoch)
+            .json(&json!({"parallel":1, "caller":{"context":"/tmp/unused,42,0","pane":"%1"}}))
+            .send()
+            .await?;
+        assert_eq!(response.status(), status);
+        if let Some(code) = code {
+            assert_eq!(response.headers()[ERROR_CODE_HEADER], code);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[serial_test::parallel]
+async fn cli_restart_all_reports_each_target_without_replaying() -> anyhow::Result<()> {
+    use agent_of_empires::daemon::{RUNTIME_EPOCH_HEADER, RUNTIME_REVISION_HEADER};
+    use axum::{
+        routing::{get, post},
+        Json,
+    };
+    use serde_json::{json, Value};
+
+    let home = tempfile::tempdir()?;
+    let xdg = home.path().join(".config");
+    let store = xdg
+        .join(agent_of_empires::session::APP_DIR_NAME_XDG)
+        .join("profiles/work/sessions.json");
+    std::fs::create_dir_all(store.parent().unwrap())?;
+    std::fs::write(&store, "not a local store")?;
+
+    for mode in ["mixed", "lost", "old"] {
+        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let requests = captured.clone();
+        let server = axum::Router::new()
+            .route("/api/sessions", get(|| async { axum::http::StatusCode::OK }))
+            .route("/api/runtime", get(move || async move {
+                Json(json!({
+                    "protocol_version": agent_of_empires::daemon::RUNTIME_PROTOCOL_VERSION,
+                    "epoch": "epoch", "namespace": "fixture", "local_owner": false,
+                    "profiles": ["work"], "read_only": false, "cityhall_mode": false,
+                    "health": {"state": "healthy"},
+                    "cli_terminal_restart_all": mode != "old",
+                    "interaction_capabilities": {"mutations": true, "native_interaction": false},
+                }))
+            }))
+            .route("/api/sessions/restart-all", post(move |headers: axum::http::HeaderMap, Json(body): Json<Value>| async move {
+                requests.lock().unwrap().push((headers[RUNTIME_EPOCH_HEADER].clone(), body));
+                let receipt = [
+                    (RUNTIME_EPOCH_HEADER, "epoch"),
+                    (RUNTIME_REVISION_HEADER, "2"),
+                ];
+                let outcome = if mode == "lost" { json!({}) } else { json!({
+                    "profile": "work",
+                    "targets": [
+                        {"id":"a","title":"Fresh","outcome":{"status":"restarted","generation":2,"prior_session_id":"sid-a"}},
+                        {"id":"e","title":"Declared","outcome":{"status":"restarted","generation":2,"prior_session_id":"sid-e","resume_command":"/resume sid-e"}},
+                        {"id":"b","title":"Refused","outcome":{"status":"failed","code":"resume_failed","resume_session_id":"sid-b"}},
+                        {"id":"c","title":"Changed","outcome":{"status":"skipped"}},
+                        {"id":"d","title":"Unknown","outcome":{"status":"unconfirmed"}}
+                    ]
+                })};
+                (receipt, Json(outcome))
+            }));
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let task = tokio::spawn(async move { axum::serve(listener, server).await });
+        let path = home.path().to_owned();
+        let child_xdg = xdg.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            run_cli(
+                &path,
+                &child_xdg,
+                address,
+                &[
+                    "--profile",
+                    "work",
+                    "session",
+                    "restart",
+                    "--all",
+                    "--parallel",
+                    "1",
+                ],
+            )
+        })
+        .await?;
+        task.abort();
+        assert_eq!(result.exit, 1, "{mode}: {}", result.stderr);
+        match mode {
+            "mixed" => {
+                for text in [
+                    "Restarted 2/5",
+                    "failed for sid sid-a; the old conversation remains in the agent's history",
+                    "failed for sid sid-e; reopen the old conversation in the agent with `/resume sid-e`",
+                    "sid sid-b; preserved",
+                    "Changed: skipped",
+                    "Unknown: restart outcome unconfirmed",
+                ] {
+                    assert!(result.stdout.contains(text), "{text}: {}", result.stdout);
+                }
+            }
+            "lost" => assert!(
+                result.stderr.contains("Restart batch outcome unconfirmed"),
+                "{}",
+                result.stderr
+            ),
+            _ => assert!(result.stderr.contains("upgrade it"), "{}", result.stderr),
+        }
+        let posts = captured.lock().unwrap();
+        assert_eq!(posts.len(), usize::from(mode != "old"));
+        if let Some((epoch, body)) = posts.first() {
+            assert_eq!(epoch, "epoch");
+            assert_eq!(body["profile"], "work");
+            assert_eq!(body["parallel"], 1);
+            assert!(body["caller"].is_null());
+        }
+        assert_eq!(std::fs::read_to_string(&store)?, "not a local store");
+    }
+    Ok(())
 }
 
 #[tokio::test]

@@ -1378,6 +1378,24 @@ and `null` before. It has:
   while a restart runs, and once the reported binary is gone or changed on disk.
   A Client offers the restart only when `can_restart` is true.
 
+## POST /api/sessions/restart-all
+
+Restarts the eligible Terminal sessions in one profile. Omit `profile` to use
+the Daemon default. The request requires `aoe-runtime-epoch`. It accepts a
+`parallel` cap clamped to 1–16 and an optional terminal `size`. An optional
+`caller` with `context` (`TMUX`) and `pane` (`TMUX_PANE`) is accepted only from
+a local Unix socket peer and validated on the Daemon's tmux server. The
+calling agent session is excluded. Read-only and CityHall Daemons refuse the
+lot.
+
+The Daemon admits one lot at a time and returns a receipt with one outcome
+per selected target. A confirmed restart refers to the published launch
+generation and a live pane. If it started fresh after a failed resume, the
+receipt reports the prior session ID and the agent's declared recovery
+command when available. A session changed before admission is skipped.
+A lost receipt is not evidence that no sessions restarted. Inspect the same
+Daemon and profile before issuing another restart.
+
 ## POST /api/sessions/{id}/restart
 
 Explicitly relaunch a session, including a running agent. Unlike `/start`, which

@@ -121,6 +121,7 @@ fn cli_restart_all_keeps_the_calling_session_and_restarts_others() {
     h.tmux_new_detached(&other_name, "sleep 600");
     let caller_pid = tmux_pane_pid(&h, &caller_name);
     let other_pid = tmux_pane_pid(&h, &other_name);
+    h.run_cli_ok(&["session", "snooze", &other_id, "--minutes", "30"]);
 
     let output = h.run_cli_ok(&["session", "restart", "--all", "--parallel", "1"]);
 
@@ -142,6 +143,8 @@ fn cli_restart_all_keeps_the_calling_session_and_restarts_others() {
         other_pid,
         "the other restartable session was not restarted"
     );
+    let other = json_out(&h, &["session", "show", &other_id, "--json"]);
+    assert!(other["snoozed_until"].is_string(), "{other}");
 }
 
 #[test]

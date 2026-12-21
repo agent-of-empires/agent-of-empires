@@ -751,6 +751,25 @@ impl DaemonClient {
         })
     }
 
+    pub async fn restart_all(
+        &self,
+        body: &RestartAllBody,
+        epoch: &str,
+    ) -> Result<MutationReceipt<RestartAllOutcome>, DaemonClientError> {
+        let url = format!(
+            "{}/restart-all",
+            self.sessions_url.as_str().trim_end_matches('/')
+        );
+        self.request_mutation_with_outcome(
+            self.http
+                .post(url)
+                .json(body)
+                .timeout(SANDBOX_PREPARATION_WINDOW),
+            epoch,
+        )
+        .await
+    }
+
     pub async fn set_pin_by_selector(
         &self,
         body: &UpdatePinBody,

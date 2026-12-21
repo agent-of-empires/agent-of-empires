@@ -2901,7 +2901,15 @@ pub fn current_session_for_current_pane_on(
         .ok_or_else(|| anyhow::anyhow!("TMUX_PANE is not a valid pane id"))?;
     let tmux_context = std::env::var("TMUX")
         .map_err(|_| anyhow::anyhow!("TMUX is missing from the caller's tmux environment"))?;
-    let (expected_socket, expected_pid) = tmux_server_context(&tmux_context)
+    session_for_pane_context(&tmux_context, pane_id, required_socket)
+}
+
+pub fn session_for_pane_context(
+    tmux_context: &str,
+    pane_id: &str,
+    required_socket: Option<&str>,
+) -> anyhow::Result<Option<CurrentTmuxSession>> {
+    let (expected_socket, expected_pid) = tmux_server_context(tmux_context)
         .ok_or_else(|| anyhow::anyhow!("TMUX does not contain a valid server context"))?;
     anyhow::ensure!(
         required_socket.is_none_or(|socket| socket == expected_socket),
