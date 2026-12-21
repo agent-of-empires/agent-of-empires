@@ -27,21 +27,61 @@
         "protocol_version": {
           "type": "integer",
           "format": "uint32",
-          "minimum": 1,
-          "maximum": 1
+          "minimum": 2,
+          "maximum": 2
         },
         "primitive_schema_version": {
           "type": "integer",
           "format": "uint32",
           "minimum": 3,
           "maximum": 4
+        },
+        "handles": {
+          "description": "The primitives the proxy owns for this connection: core skips its own\nagent-specific parsing for each. Empty hands every one to core.\nRepeats are tolerated.",
+          "type": "array",
+          "uniqueItems": false,
+          "items": {
+            "$ref": "#/$defs/Primitive"
+          }
         }
       },
       "additionalProperties": false,
       "required": [
         "plugin_id",
         "protocol_version",
-        "primitive_schema_version"
+        "primitive_schema_version",
+        "handles"
+      ],
+      "if": {
+        "properties": {
+          "handles": {
+            "contains": {
+              "const": "monitor"
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "handles": {
+            "contains": {
+              "const": "background_task"
+            }
+          }
+        }
+      }
+    },
+    "Primitive": {
+      "description": "A primitive a proxy may claim in its hello.",
+      "type": "string",
+      "enum": [
+        "parent_tool_call",
+        "memory_recall",
+        "ephemeral",
+        "wakeup",
+        "monitor",
+        "background_task",
+        "workflow_run"
       ]
     },
     "Envelope": {
