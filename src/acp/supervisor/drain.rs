@@ -308,6 +308,9 @@ impl<S: BroadcastSink> Drain<S> {
                         if let WorkerKind::Runner { spawn_config } = &mut handle.kind {
                             spawn_config.stored_acp_session_id = Some(acp_session_id.clone());
                             spawn_config.seed_history_replay = false;
+                            // A replacement resumes the assigned conversation instead of forking again.
+                            spawn_config.fork_from = None;
+                            spawn_config.fork_children.clear();
                         }
                         if self.clear_pending_context_reset() {
                             self.notify.notify_waiters();
@@ -2830,6 +2833,36 @@ mod tests {
             self.publish(id, seq, event);
             !matches!(event, Event::SubagentUpdated { .. })
         }
+    }
+
+    /// The assignment turns a fork's worker config into a resume of the assigned conversation.
+    #[tokio::test]
+    async fn the_assignment_consumes_the_fork_intent() {
+        let id = "s-fork-assigned";
+        let sup = Supervisor::new(VecSink::new());
+        let mut config = runner_config(std::path::PathBuf::from("/tmp/unused.sock"));
+        config.fork_from = Some("parent".into());
+        config.fork_children = vec![serde_json::from_value(serde_json::json!({
+            "session_id": "c1", "parent_session_id": "parent", "state": "idle"
+        }))
+        .unwrap()];
+        let lease = sup.test_install_runner(id, config, None).await;
+        let mut assigned = Event::AcpSessionAssigned {
+            acp_session_id: "forked".into(),
+        };
+        let _ = recovery_test_drain(&sup, id)
+            .publish_owned(&lease, &mut assigned, false)
+            .await
+            .unwrap();
+        let workers = sup.workers.lock().await;
+        let WorkerKind::Runner { spawn_config } = &workers[id].kind else {
+            panic!("runner worker");
+        };
+        assert_eq!(
+            spawn_config.stored_acp_session_id.as_deref(),
+            Some("forked")
+        );
+        assert!(spawn_config.fork_from.is_none() && spawn_config.fork_children.is_empty());
     }
 
     /// A fork child that is not stored withholds the assignment, which would clear the fork's markers.
