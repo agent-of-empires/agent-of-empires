@@ -2108,7 +2108,7 @@ fn word_token(text: String) -> Token {
 
 /// `shell_words::split`'s words, with each unquoted `&&`, `||`, `;`, `|` or `&` cut out as an
 /// operator, also when glued to a word. An `&` or `|` beside a redirection (`2>&1`, `&>`,
-/// `>|`) is not an operator, and nothing splits inside `( )`.
+/// `>|`) is not an operator, and nothing splits inside `( )`, `$( )` or backticks.
 fn command_tokens(cmd: &str) -> Option<Vec<Token>> {
     enum State {
         Delimiter,
@@ -2122,11 +2122,11 @@ fn command_tokens(cmd: &str) -> Option<Vec<Token>> {
     }
     use State::*;
     let (mut tokens, mut word, mut state) = (Vec::new(), String::new(), Delimiter);
-    // `redirect`: the last character added was an unquoted `>` or `<`.
-    let (mut depth, mut redirect) = (0usize, false);
+    // `prev`: the last character added, if it was unquoted.
+    let (mut depth, mut prev, mut backtick) = (0usize, None, false);
     let mut chars = cmd.chars().peekable();
     loop {
-        let after_redirect = std::mem::take(&mut redirect);
+        let last = prev.take();
         state = match (state, chars.next()) {
             (Delimiter | Comment, None) => break,
             (Unquoted, None) => {
@@ -2143,7 +2143,7 @@ fn command_tokens(cmd: &str) -> Option<Vec<Token>> {
             (Delimiter | Unquoted, Some('"')) => Double,
             (Delimiter, Some('\\')) => Backslash,
             (Unquoted, Some('\\')) => {
-                redirect = after_redirect;
+                prev = last;
                 UnquotedBackslash
             }
             (Delimiter, Some(' ' | '\t' | '\n')) => Delimiter,
@@ -2154,7 +2154,7 @@ fn command_tokens(cmd: &str) -> Option<Vec<Token>> {
             (Delimiter, Some('#')) => Comment,
             (Backslash, Some('\n')) => Delimiter,
             (UnquotedBackslash, Some('\n')) => {
-                redirect = after_redirect;
+                prev = last;
                 Unquoted
             }
             (Backslash | UnquotedBackslash, Some(c)) => {
@@ -2163,7 +2163,8 @@ fn command_tokens(cmd: &str) -> Option<Vec<Token>> {
             }
             (current @ (Delimiter | Unquoted), Some(c @ (';' | '&' | '|')))
                 if depth == 0
-                    && !(c != ';' && after_redirect)
+                    && !backtick
+                    && !(c != ';' && matches!(last, Some('>' | '<')))
                     && !(c == '&' && chars.peek() == Some(&'>')) =>
             {
                 if matches!(current, Unquoted) {
@@ -2183,13 +2184,19 @@ fn command_tokens(cmd: &str) -> Option<Vec<Token>> {
                 });
                 Delimiter
             }
-            (Delimiter | Unquoted, Some(c)) => {
+            (current @ (Delimiter | Unquoted), Some(c)) => {
                 match c {
-                    '(' => depth += 1,
+                    // Only where it opens a group or a substitution, not inside `${X:-(}`.
+                    '(' if matches!(current, Delimiter)
+                        || matches!(last, Some('$' | '<' | '>')) =>
+                    {
+                        depth += 1
+                    }
                     ')' => depth = depth.saturating_sub(1),
-                    '>' | '<' => redirect = true,
+                    '`' => backtick = !backtick,
                     _ => {}
                 }
+                prev = Some(c);
                 word.push(c);
                 Unquoted
             }
@@ -2939,6 +2946,11 @@ mod tests {
             ("claude # note ; opencode", Some("claude")),
             (r"claude a\ #b ; opencode", Some("opencode")),
             ("claude $(x; opencode)", Some("claude")),
+            ("claude `echo; opencode`", Some("claude")),
+            (
+                "opencode --prompt ${PROMPT:-hello(}; claude",
+                Some("claude"),
+            ),
             ("claude 2>\\\n&1 opencode", Some("claude")),
             ("claude path\u{00a0}#name ; opencode", Some("opencode")),
             ("claude # note\ntrue && opencode", Some("opencode")),
