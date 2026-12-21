@@ -1644,8 +1644,9 @@ pub async fn switch_acp_provider(
         Err(e) => return launch_error_response("sandbox container ensure", &e),
     };
 
+    // A session that never started a conversation has none to lose.
     let context_reset =
-        updated.acp_session_id.is_none() || updated.acp_load_session_capable == Some(false);
+        updated.acp_session_id.is_some() && updated.acp_load_session_capable == Some(false);
     let request = SpawnRequest {
         launch_admission: Some(crate::acp::supervisor::LaunchAdmission {
             store: native,
