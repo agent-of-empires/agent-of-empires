@@ -2938,7 +2938,8 @@ impl<'a> ContainerAgentSelection<'a> {
             home,
             crate::containers::get_container_runtime().supports_read_only_volumes(),
         );
-        let binding = provider_binding(self.provider_agent.unwrap_or(self.tool), effective);
+        let binding =
+            provider_binding(self.provider_agent.unwrap_or(self.tool), effective, &mounts);
         ProviderGrant {
             providers,
             mounts,
@@ -2967,17 +2968,32 @@ pub(crate) fn container_provider_binding(
 }
 
 /// What a container built for `agent` takes from the provider in effect: empty with none,
-/// else a digest of the agent and the provider, so another agent's container is not reused.
+/// else a digest of the agent, the provider, the routing flags a pick writes, the forwarded
+/// keys and the `mounts` it grants. A container whose grants a plugin update changed, or
+/// that another agent's provider built, is then not reused.
 fn provider_binding(
     agent: &str,
     provider: Option<(&aoe_plugin_api::agent_integration::AgentProvider, bool)>,
+    mounts: &[VolumeMount],
 ) -> String {
     use sha2::{Digest, Sha256};
-    let Some((provider, _)) = provider else {
+    let Some((provider, picked)) = provider else {
         return String::new();
     };
+    let routing = provider.env.iter().filter(|_| picked);
+    let values = [agent, provider.id.as_str()]
+        .into_iter()
+        .chain(routing.flat_map(|(key, value)| [key.as_str(), value.as_str()]))
+        .chain([""])
+        .chain(provider.forward.iter().map(String::as_str))
+        .chain([""])
+        .chain(
+            mounts
+                .iter()
+                .flat_map(|mount| [mount.host_path.as_str(), mount.container_path.as_str()]),
+        );
     let mut digest = Sha256::new();
-    for value in [agent, provider.id.as_str()] {
+    for value in values {
         digest.update((value.len() as u64).to_le_bytes());
         digest.update(value.as_bytes());
     }
@@ -8685,6 +8701,18 @@ volume_ignores = ["target", "node_modules"]
             let mounts = provider_mounts(vertex, temp_home.path(), read_only_volumes);
             assert_eq!(mounts.iter().any(|v| v.container_path == TARGET), mounted);
         }
+
+        // An update that withdraws a provider's mount changes the binding a reuse compares.
+        let vertex = vertex.unwrap();
+        let mounts = provider_mounts(Some(vertex), temp_home.path(), true);
+        let bound = provider_binding("claude", Some((vertex, true)), &mounts);
+        let mut withdrawn = vertex.clone();
+        withdrawn.mounts.clear();
+        let unmounted = provider_mounts(Some(&withdrawn), temp_home.path(), true);
+        assert_ne!(
+            bound,
+            provider_binding("claude", Some((&withdrawn, true)), &unmounted)
+        );
     }
 
     // --- named_volume_for tests ---
