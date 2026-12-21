@@ -2,12 +2,14 @@
 //! on Codex. Parents are seeded as unattributed conversations (what a
 //! migration leaves), so no agent store has to be attested.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::json;
 use serial_test::parallel;
 
-use crate::harness::{require_tmux, session_by_title, write_executable, TuiTestHarness};
+use crate::harness::{
+    require_tmux, session_by_title, wait_until, write_executable, TuiTestHarness,
+};
 
 const PARENT_ID: &str = "11111111-2222-3333-4444-555555555555";
 
@@ -85,8 +87,36 @@ fn fork_into_a_different_agent_is_refused() {
         .is_some_and(|rows| rows.iter().all(|s| s["title"] != "Child")));
 }
 
+/// Install a `codex` shim that records `CODEX_HOME` and its arguments on a
+/// launch, ignoring capability probes, then runs `tail`.
+fn recording_codex(h: &TuiTestHarness, record: &std::path::Path, tail: &str) {
+    write_executable(
+        &h.home_path().join("path-bin/codex"),
+        &format!(
+            "#!/bin/sh\nfor a; do case \"$a\" in --help|--version) exit 0;; esac; done\n\
+             printf '%s\\n' \"$CODEX_HOME\" \"$@\" > {}\n{tail}\n",
+            shell_words::quote(&record.to_string_lossy()),
+        ),
+    );
+}
+
+/// The recorded launch once `done` accepts its lines.
+fn launch_record(record: &std::path::Path, done: impl Fn(&[&str]) -> bool) -> String {
+    wait_until(Duration::from_secs(10), Duration::from_millis(20), || {
+        let recorded = std::fs::read_to_string(record).map_err(|e| e.to_string())?;
+        let lines: Vec<_> = recorded.lines().collect();
+        if done(&lines) {
+            Ok(recorded)
+        } else {
+            Err(recorded)
+        }
+    })
+}
+
 /// A fork of an unattributed parent is admitted, and its child runs the native
-/// fork command against the store the configuration resolves.
+/// fork command against the store the configuration resolves. Linux only: on
+/// macOS managed Codex preferences leave the host unattested and Child is refused.
+#[cfg(target_os = "linux")]
 #[test]
 #[parallel]
 fn fork_from_an_unattributed_parent_dispatches_against_the_configured_store() {
@@ -94,13 +124,7 @@ fn fork_from_an_unattributed_parent_dispatches_against_the_configured_store() {
     let mut h = TuiTestHarness::new_in_tmp("fork_neutral_store");
     h.use_codex_agent();
     let record = h.home_path().join("codex.record");
-    write_executable(
-        &h.home_path().join("path-bin/codex"),
-        &format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$CODEX_HOME\" \"$@\" > {}\nexec sleep 60\n",
-            shell_words::quote(&record.to_string_lossy()),
-        ),
-    );
+    recording_codex(&h, &record, "exec sleep 60");
     let store = h.home_path().join("codex-store");
     std::fs::create_dir_all(&store).unwrap();
     std::fs::write(store.join("auth.json"), r#"{"OPENAI_API_KEY":"sk-test"}"#).unwrap();
@@ -117,45 +141,29 @@ fn fork_from_an_unattributed_parent_dispatches_against_the_configured_store() {
         "Parent",
     ]);
     h.run_cli_ok(&["session", "start", "Child"]);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !record.exists() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    let recorded = launch_record(&record, |lines| {
+        lines.windows(2).any(|pair| pair == ["fork", PARENT_ID])
+    });
     let _ = h.run_cli(&["session", "stop", "Child"]);
-    let recorded = std::fs::read_to_string(&record).expect("the child dispatched no codex");
-    let lines: Vec<_> = recorded.lines().collect();
     assert_eq!(
-        lines[0],
+        recorded.lines().next().unwrap(),
         std::fs::canonicalize(&store).unwrap().to_str().unwrap()
-    );
-    assert!(
-        lines.windows(2).any(|pair| pair == ["fork", PARENT_ID]),
-        "{recorded}"
     );
 }
 
-/// Restarting a session that never launched dispatches a fresh launch.
+/// Restarting a session that never launched dispatches a fresh launch, not a resume.
 #[test]
 #[parallel]
 fn restarting_a_never_launched_session_dispatches_fresh() {
     require_tmux!();
     let mut h = TuiTestHarness::new_in_tmp("restart_unlaunched_codex");
     h.use_codex_agent();
-    let marker = h.home_path().join("native-spawn");
-    write_executable(
-        &h.home_path().join("path-bin/codex"),
-        &format!(
-            "#!/bin/sh\n[ \"$1\" = --version ] && exit 0\nprintf dispatched > {}\n",
-            shell_words::quote(&marker.to_string_lossy()),
-        ),
-    );
+    let record = h.home_path().join("codex.record");
+    recording_codex(&h, &record, "");
     let project = h.project_path();
     h.run_cli_ok(&["add", project.to_str().unwrap(), "-t", "FreshRestart"]);
     h.run_cli_ok(&["session", "restart", "FreshRestart"]);
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !marker.exists() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    assert_eq!(std::fs::read_to_string(marker).unwrap(), "dispatched");
+    let recorded = launch_record(&record, |_| true);
     let _ = h.run_cli(&["session", "stop", "FreshRestart"]);
+    assert!(!recorded.lines().any(|l| l == "resume"), "{recorded}");
 }
