@@ -2493,10 +2493,13 @@ async fn approval_applies_an_unclaimed_parent_on_a_proxied_stream() {
         crate::acp::state::AgentName("claude".into()),
         None,
     );
+    let (mut starts, mut updates) = (0, 0);
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let event = fake.event_rx.recv().await.expect("connection remains open");
             let done = matches!(event, Event::ApprovalRequested { .. });
+            starts += usize::from(matches!(event, Event::ToolCallStarted { .. }));
+            updates += usize::from(matches!(event, Event::ToolCallUpdated { .. }));
             state.apply_event(state.last_seq + 1, event).unwrap();
             if done {
                 break;
@@ -2507,6 +2510,7 @@ async fn approval_applies_an_unclaimed_parent_on_a_proxied_stream() {
     .expect("approval requested");
     let tool = state.in_flight_tool.expect("tool in flight");
     assert_eq!(tool.parent_tool_call_id.as_deref(), Some("req-parent"));
+    assert_eq!((starts, updates), (1, 1));
     fake.agent.abort();
     fake.connection.abort();
 }

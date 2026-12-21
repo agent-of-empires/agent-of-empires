@@ -807,14 +807,20 @@ impl TranscriptModel {
                 prompt,
                 started_at,
                 diffs,
-            } => self.on_tool_updated(
-                tool_call_id,
-                title.as_deref(),
-                args_preview.as_deref(),
-                prompt.as_deref(),
-                *started_at,
-                diffs.as_deref(),
-            ),
+                parent_tool_call_id,
+            } => {
+                if let Some(parent) = parent_tool_call_id {
+                    self.adopt_tool_parent(tool_call_id, parent);
+                }
+                self.on_tool_updated(
+                    tool_call_id,
+                    title.as_deref(),
+                    args_preview.as_deref(),
+                    prompt.as_deref(),
+                    *started_at,
+                    diffs.as_deref(),
+                )
+            }
             Event::ElicitationRequested { elicitation } => {
                 let (Some(tool_call_id), ElicitationKind::Form { .. }) =
                     (elicitation.tool_call_id.as_ref(), &elicitation.kind)
@@ -1352,6 +1358,17 @@ impl TranscriptModel {
         }
     }
 
+    /// Sets the parent of a started tool that has none; a claimed parent stays.
+    fn adopt_tool_parent(&mut self, tool_call_id: &str, parent: &str) {
+        if let Some(idx) = self.find_tool_start(tool_call_id) {
+            if let Some(tool) = self.rows[idx].tool.as_mut() {
+                if tool.parent_tool_call_id.is_none() {
+                    tool.parent_tool_call_id = Some(parent.to_string());
+                }
+            }
+        }
+    }
+
     fn find_tool_start(&self, tool_call_id: &str) -> Option<usize> {
         self.rows.iter().position(|r| {
             r.kind == TranscriptRowKind::ToolStart
@@ -1861,6 +1878,7 @@ mod tests {
             args_preview: args.map(Into::into),
             started_at: None,
             diffs,
+            parent_tool_call_id: None,
         }
     }
 
@@ -2073,6 +2091,7 @@ mod tests {
                 prompt: None,
                 started_at: None,
                 diffs: None,
+                parent_tool_call_id: None,
             }),
             vec![
                 caps.clone(),

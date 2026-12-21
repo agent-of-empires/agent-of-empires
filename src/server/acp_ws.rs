@@ -3126,6 +3126,7 @@ mod tests {
                 prompt: None,
                 started_at: None,
                 diffs: None,
+                parent_tool_call_id: None,
             });
             events.push(Event::ToolCallCompleted {
                 tool_call_id: format!("t-{t}"),

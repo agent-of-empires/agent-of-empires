@@ -668,6 +668,7 @@ pub(super) fn map_update_to_events(
                     prompt: new_prompt,
                     started_at: in_progress.then(crate::time::Timestamp::now),
                     diffs: new_diffs,
+                    parent_tool_call_id: None,
                 });
             }
             if completed {

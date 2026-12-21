@@ -1120,6 +1120,9 @@ pub enum Event {
         /// Replaces the call's diffs when present (Codex sends them on updates).
         #[serde(default)]
         diffs: Option<Vec<DiffPreview>>,
+        /// Adopted only while the call has no parent yet.
+        #[serde(default)]
+        parent_tool_call_id: Option<String>,
     },
     ApprovalRequested {
         approval: Approval,
@@ -1594,6 +1597,7 @@ impl AcpState {
                 prompt,
                 started_at,
                 diffs,
+                parent_tool_call_id,
             } => {
                 if let Some(tool) = self
                     .in_flight_tool
@@ -1616,6 +1620,9 @@ impl AcpState {
                     }
                     if let Some(diffs) = diffs {
                         tool.diffs = diffs;
+                    }
+                    if tool.parent_tool_call_id.is_none() {
+                        tool.parent_tool_call_id = parent_tool_call_id;
                     }
                 }
             }
@@ -3280,6 +3287,7 @@ mod tests {
             args_preview: None,
             started_at: None,
             diffs: None,
+            parent_tool_call_id: None,
         };
         assert!(
             !applied([compact_tool(), retitle, tool_done("tc-compact", false)]).compacting,

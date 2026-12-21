@@ -220,10 +220,8 @@ pub(super) async fn handle_permission_request(
     // Gemini sends no standalone `tool_call` start frame, so without this the
     // approved tool would have no transcript card (#1713). On a proxied stream a
     // call the adapter already started keeps its own start and takes only what
-    // this request adds; elsewhere the reducer merges a repeated start. An
-    // unclaimed parent only the request carries needs that start to reach the reducer.
+    // this request adds; elsewhere the reducer merges a repeated start.
     let already_started = proxied
-        && tool_call.parent_tool_call_id.is_none()
         && tool_context_cache
             .lock()
             .expect("tool context cache mutex poisoned")
@@ -231,13 +229,17 @@ pub(super) async fn handle_permission_request(
     let start_event = if already_started {
         let title = request.tool_call.fields.title.clone();
         let args_preview = Some(tool_call.args_preview.clone()).filter(|a| !a.trim().is_empty());
-        (title.is_some() || args_preview.is_some()).then(|| Event::ToolCallUpdated {
-            tool_call_id: tool_call_id.clone(),
-            title,
-            args_preview,
-            prompt: tool_call.prompt.clone(),
-            started_at: None,
-            diffs: None,
+        let parent_tool_call_id = tool_call.parent_tool_call_id.clone();
+        (title.is_some() || args_preview.is_some() || parent_tool_call_id.is_some()).then(|| {
+            Event::ToolCallUpdated {
+                tool_call_id: tool_call_id.clone(),
+                title,
+                args_preview,
+                prompt: tool_call.prompt.clone(),
+                started_at: None,
+                diffs: None,
+                parent_tool_call_id,
+            }
         })
     } else {
         Some(Event::ToolCallStarted {
