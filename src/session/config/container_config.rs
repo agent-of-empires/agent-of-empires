@@ -875,7 +875,7 @@ fn rewrite_home_paths(
                         sandbox_dir,
                         rel,
                         &bytes,
-                        nix::sys::stat::Mode::from_bits_truncate(mode),
+                        nix::sys::stat::Mode::from_bits_truncate(mode as _),
                     )
                 });
             if let Err(e) = written {
