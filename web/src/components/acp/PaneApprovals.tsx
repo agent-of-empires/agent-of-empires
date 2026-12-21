@@ -71,7 +71,9 @@ export function PaneApprovals({ sessionId, approvals, readOnly, focusFallback }:
     setFailed(null);
     try {
       await resolvePaneApproval(sessionId, nonce, decision);
-      setAnswered((seen) => [...seen, nonce]);
+      // A 204 only confirms broker delivery; the provider can still publish the
+      // nonce with the accepted decision, so keep the choice retryable.
+      setAccepted((seen) => ({ ...seen, [nonce]: decision }));
     } catch (error) {
       // A prompt the Daemon no longer holds cannot be answered here, so the card goes
       // with it; a wake failure keeps only the accepted choice retryable.
