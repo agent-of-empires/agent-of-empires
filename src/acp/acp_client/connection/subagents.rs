@@ -316,8 +316,16 @@ impl Shared {
     }
 
     /// Show a fork the parent's children, idle and once each, after `session/fork` succeeds.
-    pub(super) async fn publish_fork_children(&self, children: Vec<SubagentRecord>) {
+    pub(super) async fn publish_fork_children(
+        &self,
+        parent_acp: &str,
+        new_id: &str,
+        children: Vec<SubagentRecord>,
+    ) {
         for mut subagent in children {
+            if subagent.parent_session_id == parent_acp {
+                subagent.parent_session_id = new_id.to_string();
+            }
             let new = self
                 .logged_subagents
                 .lock()
@@ -853,9 +861,12 @@ mod tests {
             child("working", SubagentState::Running),
             child("logged", SubagentState::Idle),
             child("working", SubagentState::Idle),
-            child("unknown", SubagentState::Unknown),
+            SubagentRecord {
+                parent_session_id: "working".into(),
+                ..child("unknown", SubagentState::Unknown)
+            },
         ];
-        shared.publish_fork_children(children).await;
+        shared.publish_fork_children("root", "fork", children).await;
         let mut roster: Vec<_> = shared.subagents.lock().unwrap().keys().cloned().collect();
         roster.sort();
         assert_eq!(roster, ["unknown", "working"]);
@@ -865,6 +876,7 @@ mod tests {
             .filter_map(|event| match event {
                 Event::SubagentUpdated { subagent, .. } => Some((
                     subagent.session_id,
+                    subagent.parent_session_id,
                     subagent.state,
                     subagent.stop_reason,
                     subagent.cancel_capable,
@@ -877,11 +889,18 @@ mod tests {
             [
                 (
                     "working".into(),
+                    "fork".into(),
                     SubagentState::Idle,
                     Some("cancelled".into()),
                     false
                 ),
-                ("unknown".into(), SubagentState::Idle, None, false),
+                (
+                    "unknown".into(),
+                    "working".into(),
+                    SubagentState::Idle,
+                    None,
+                    false
+                ),
             ]
         );
     }
