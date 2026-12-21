@@ -1644,6 +1644,8 @@ pub async fn switch_acp_provider(
         Err(e) => return launch_error_response("sandbox container ensure", &e),
     };
 
+    let context_reset =
+        updated.acp_session_id.is_none() || updated.acp_load_session_capable == Some(false);
     let request = SpawnRequest {
         launch_admission: Some(crate::acp::supervisor::LaunchAdmission {
             store: native,
@@ -1676,6 +1678,7 @@ pub async fn switch_acp_provider(
         session = %id,
         provider = %provider,
         model_cleared,
+        context_reset,
         "provider switched"
     );
 
@@ -1684,6 +1687,7 @@ pub async fn switch_acp_provider(
         provider,
         model_cleared,
         status: "running".to_string(),
+        context_reset,
     })
     .into_response()
 }

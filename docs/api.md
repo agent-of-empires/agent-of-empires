@@ -880,7 +880,13 @@ must not select it. A create naming such an agent returns `400` with
 A row's `providers` lists the `id`, `label` and optional `description` of each
 LLM provider the agent declares; `POST /api/sessions/{id}/acp/switch-provider`
 accepts only those ids (`400 unknown_provider`), and refuses an agent that
-declares none (`409 provider_switch_unsupported`). A plugin row's `acp_names`
+declares none (`409 provider_switch_unsupported`). Its response carries
+`provider`, `model_cleared`, `status` and `context_reset`, which is `true` when
+the new provider starts a fresh conversation because the session has none
+stored or its adapter cannot load one; `aoe acp switch-provider` then prints a
+warning. `false` is not proof of a resume: the provider loads the conversation
+after the response, and a load it refuses also starts a fresh one, which the
+transcript shows as a context reset. A plugin row's `acp_names`
 lists the ACP agent id and aliases its structured sessions run under, which
 share its `providers`.
 

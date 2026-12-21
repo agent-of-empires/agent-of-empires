@@ -238,7 +238,9 @@ pub enum AcpCommands {
     /// Re-route a session to another LLM provider its agent declares, such
     /// as Claude's api, bedrock or vertex, keeping the transcript. Refused
     /// mid-turn; once idle the worker restarts and resumes the same
-    /// conversation. Credentials are not provisioned by
+    /// conversation, with a warning when it starts a new one because the
+    /// session has none stored or its adapter cannot load one. Credentials
+    /// are not provisioned by
     /// this: the target provider's own variables must already be set on the
     /// host (for example `ANTHROPIC_VERTEX_PROJECT_ID` and `CLOUD_ML_REGION`
     /// for vertex). The model resets to the new provider's default, because
@@ -1251,6 +1253,12 @@ async fn switch_provider(session: &str, provider: &str) -> Result<()> {
     println!("switched provider for {session} -> {}", resp.provider);
     if resp.model_cleared {
         println!("model pick replaced by the provider's default; model ids are provider-specific");
+    }
+    if resp.context_reset {
+        eprintln!(
+            "warning: the conversation did not carry over; the agent starts a new one on {}",
+            resp.provider
+        );
     }
     Ok(())
 }
