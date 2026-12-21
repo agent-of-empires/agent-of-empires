@@ -22,7 +22,7 @@ import { openTranscript } from "../../lib/sendFailure";
 import { ChromeCollapseHandle, CollapsibleRegion } from "../CollapsibleChrome";
 import { AcpFileRefContext } from "./AcpFileRefContext";
 import { AcpRuntime, type AcpContext } from "./AcpRuntime";
-import type { AccessRequest, McpAccessChoice, PluginPrompt } from "../../lib/types";
+import type { AccessRequest, McpAccessChoice, PoolExhausted, PluginPrompt } from "../../lib/types";
 import type { SessionMutation } from "../../lib/api";
 import { AccessRequestCard } from "./AccessRequestCard";
 import { PluginPromptCard } from "./PluginPromptCard";
@@ -80,6 +80,8 @@ interface Props {
   rateLimitAutoResume?: boolean;
   /** `SessionResponse.rate_limit_failover_to`: the account the daemon is moving this limited session to. */
   rateLimitFailoverTo?: string;
+  /** `SessionResponse.rate_limit_pool_exhausted`: set while no other account is free. */
+  rateLimitPoolExhausted?: PoolExhausted;
   /** `SessionResponse.access_request`: what the session asked its user for. */
   accessRequest?: AccessRequest;
   /** Title of the session `accessRequest` links to. */
@@ -686,6 +688,7 @@ function ComposerDock({
         rateLimit={state.rateLimit}
         autoResume={view.rateLimitAutoResume}
         failoverTo={view.rateLimitFailoverTo}
+        poolExhausted={view.rateLimitPoolExhausted}
         retriesExhausted={state.rateLimitRetriesExhausted}
         settingsHref={view.settingsHref ?? null}
         onPrefill={(text) => setPrimerPrefill({ id: `rate-limit-recovery-${Date.now()}`, text })}

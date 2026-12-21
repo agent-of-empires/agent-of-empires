@@ -1507,6 +1507,14 @@ pub(crate) fn lifecycle_rejection(
     state: &AppState,
     error: &anyhow::Error,
 ) -> Option<axum::response::Response> {
+    if let Some(&busy) = error.downcast_ref::<super::restart_all::TargetBusy>() {
+        let mut response = crate::server::api::api_error_with_code_header(
+            ApiErrorCode::LifecycleLocked,
+            busy.to_string(),
+        );
+        response.extensions_mut().insert(busy);
+        return Some(response);
+    }
     match error.downcast_ref::<LifecycleTargetError>() {
         Some(LifecycleTargetError::Missing) => {
             return Some(if state.cityhall_mode {
@@ -2627,7 +2635,7 @@ async fn restart_on_account(
 
 /// A user restart. One that requires the conversation to move with the account and fails puts
 /// the account it found back, so the session never sits on an account without its transcript.
-async fn explicit_restart(
+pub(super) async fn explicit_restart(
     state: Arc<AppState>,
     id: String,
     body: crate::daemon::RestartSessionBody,
@@ -3317,6 +3325,7 @@ fn admit_restart(
     body: &crate::daemon::RestartSessionBody,
     account_swap: bool,
     launched: bool,
+    preserve_triage: bool,
 ) -> anyhow::Result<()> {
     let now = crate::time::Timestamp::now();
     if let Err(blocked) = row.ensure_startable() {
@@ -3351,7 +3360,9 @@ fn admit_restart(
     if body.unsnooze {
         row.unsnooze();
     }
-    row.touch_last_accessed();
+    if !preserve_triage {
+        row.touch_last_accessed();
+    }
     row.idle_dormant_since = None;
     row.set_idle_entry(None);
     row.last_error.clear();
@@ -3457,6 +3468,7 @@ async fn admit_restart_sandbox_login(
     state: &Arc<AppState>,
     id: &str,
     body: &crate::daemon::RestartSessionBody,
+    batch_generation: Option<u64>,
 ) -> Option<axum::response::Response> {
     let mut row = state
         .instances
@@ -3516,6 +3528,7 @@ async fn admit_restart_sandbox_login(
             };
         }
         check_terminal_launch_target(&row, &row.source_profile, expected_profile.as_deref())?;
+        check_restart_batch_admission(&row, batch_generation)?;
         apply_restart_settings(
             &mut row,
             target.as_deref(),
@@ -3532,7 +3545,12 @@ async fn admit_restart_sandbox_login(
     .await;
     match checked {
         Ok(Ok(())) => None,
-        Ok(Err(error)) => launch_rejection(state, &error, body.expected_terminal_profile.is_some()),
+        Ok(Err(error)) => {
+            if batch_generation.is_some() && error.is::<LifecycleTargetError>() {
+                return lifecycle_rejection(state, &error);
+            }
+            launch_rejection(state, &error, body.expected_terminal_profile.is_some())
+        }
         Err(_) => Some(StatusCode::INTERNAL_SERVER_ERROR.into_response()),
     }
 }
@@ -3600,7 +3618,7 @@ fn reserve_structured_restart(
             .filter(|target| *target != instance.source_profile),
         body.tool.as_deref(),
     );
-    admit_restart(&mut probe, body, account_swap, launched)?;
+    admit_restart(&mut probe, body, account_swap, launched, false)?;
     if probe.is_sandboxed() {
         // Strictly, under the locks, before the caller stops the worker; the target
         // profile's store when the restart moves the session.
@@ -4298,6 +4316,26 @@ fn check_terminal_launch_target(
     Ok(())
 }
 
+fn check_restart_batch_target(
+    row: &Instance,
+    generation: Option<u64>,
+) -> Result<(), LifecycleTargetError> {
+    if generation.is_some_and(|generation| {
+        generation != row.lifecycle_generation || !super::restart_all::eligible(row)
+    }) {
+        return Err(LifecycleTargetError::TerminalTargetStale);
+    }
+    Ok(())
+}
+
+fn check_restart_batch_admission(row: &Instance, generation: Option<u64>) -> anyhow::Result<()> {
+    check_restart_batch_target(row, generation)?;
+    if generation.is_some() && row.has_fresh_lifecycle_reservation(crate::time::Timestamp::now()) {
+        return Err(super::restart_all::TargetBusy.into());
+    }
+    Ok(())
+}
+
 struct GuardedStart {
     profile: String,
     local_owner: bool,
@@ -4340,6 +4378,7 @@ async fn prepare_agent_session_inner(
         .as_ref()
         .and_then(|body| body.expected_terminal_profile.as_ref());
     let report_restart = guarded_restart.is_some();
+    let batch_generation = expected_generation.filter(|_| report_restart);
     let expected_terminal_profile = guarded_start
         .map(|start| start.profile)
         .or_else(|| guarded_restart.cloned());
@@ -4354,13 +4393,21 @@ async fn prepare_agent_session_inner(
             .iter()
             .find(|row| row.id == id)
             .cloned();
+        if batch_generation.is_some() && row.is_none() {
+            return lifecycle_rejection(&state, &LifecycleTargetError::TerminalTargetStale.into())
+                .unwrap_or_else(|| StatusCode::CONFLICT.into_response());
+        }
         if let Some(error) = row.as_ref().and_then(|row| {
-            check_terminal_launch_target(
-                row,
-                &row.source_profile,
-                guarded_restart.map(String::as_str),
-            )
-            .err()
+            check_restart_batch_target(row, batch_generation)
+                .err()
+                .or_else(|| {
+                    check_terminal_launch_target(
+                        row,
+                        &row.source_profile,
+                        guarded_restart.map(String::as_str),
+                    )
+                    .err()
+                })
         }) {
             return lifecycle_rejection(&state, &error.into())
                 .unwrap_or_else(|| StatusCode::CONFLICT.into_response());
@@ -4377,7 +4424,9 @@ async fn prepare_agent_session_inner(
                 format!("{message} Nothing changed."),
             );
         }
-        if let Some(response) = admit_restart_sandbox_login(&state, &id, body).await {
+        if let Some(response) =
+            admit_restart_sandbox_login(&state, &id, body, batch_generation).await
+        {
             return response;
         }
     }
@@ -4660,6 +4709,7 @@ async fn prepare_agent_session_inner(
                 }
                 return Err(error);
             }
+            check_restart_batch_admission(&outgoing, batch_generation)?;
             if let Some(expected) = expected_restart_generation {
                 anyhow::ensure!(
                     outgoing.lifecycle_generation == expected,
@@ -4742,7 +4792,13 @@ async fn prepare_agent_session_inner(
                     .into());
                 }
             }
-            admit_restart(&mut probe, body, account_swap, launched)?;
+            admit_restart(
+                &mut probe,
+                body,
+                account_swap,
+                launched,
+                batch_generation.is_some(),
+            )?;
             // A restart that substitutes a startup turn supplies one the conversation has not
             // received, so this launch must still deliver it. An edit that keeps the same turn
             // and changes only flags (`--model haiku 'fix it'` to `--model sonnet 'fix it'`)
@@ -4827,7 +4883,7 @@ async fn prepare_agent_session_inner(
                     }
                     restart_before =
                         (!candidate.is_structured()).then(|| Box::new(candidate.clone()));
-                    admit_restart(candidate, body, account_swap, launched)?;
+                    admit_restart(candidate, body, account_swap, launched, false)?;
                     moved = Some(candidate.clone());
                     Ok(())
                 },
@@ -4959,6 +5015,7 @@ async fn prepare_agent_session_inner(
                     admission.check(&native, row)?;
                 }
                 if let Some(body) = &worker_restart {
+                    check_restart_batch_admission(row, batch_generation)?;
                     check_terminal_launch_target(
                         row,
                         &profile,
@@ -4966,7 +5023,13 @@ async fn prepare_agent_session_inner(
                     )?;
                     restart_before = (!row.is_structured()).then(|| Box::new(row.clone()));
                     row.source_profile.clone_from(&profile);
-                    admit_restart(row, body, account_swap, launched)?;
+                    admit_restart(
+                        row,
+                        body,
+                        account_swap,
+                        launched,
+                        batch_generation.is_some(),
+                    )?;
                     return Ok(Some(row.clone()));
                 }
                 let now = crate::time::Timestamp::now();
@@ -5711,7 +5774,7 @@ mod restart_reason_tests {
             require_account_carry: true,
             ..Default::default()
         };
-        admit_restart(&mut row, &body, true, true).unwrap();
+        admit_restart(&mut row, &body, true, true, false).unwrap();
         assert_eq!(row.agent_name, None);
     }
 }

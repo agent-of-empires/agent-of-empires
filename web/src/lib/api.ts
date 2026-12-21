@@ -4820,6 +4820,8 @@ export interface SpeechConnection {
   address: string;
   model: string;
   signed_in: boolean;
+  /** Whether to send the words still being said about every second; a cloud provider hears each second once. */
+  live_drafts: boolean;
 }
 
 export interface SpeechCloudProvider {
@@ -4827,6 +4829,8 @@ export interface SpeechCloudProvider {
   name: string;
   /** Where the user gets a key. */
   keys_at: string;
+  /** What it costs beyond other providers. */
+  note?: string;
 }
 
 export interface SpeechStatus {
