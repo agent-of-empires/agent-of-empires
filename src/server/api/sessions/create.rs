@@ -2337,6 +2337,13 @@ pub(crate) async fn create_session_with(
                         } = &mut seed
                         {
                             *parent_session_id = parent.map(|row| row.id.clone());
+                            if parent.is_none() {
+                                tracing::warn!(
+                                    target: "session.create",
+                                    parent_acp_session_id = %parent_id,
+                                    "structured fork found no parent session row; it gets no copied subagent children"
+                                );
+                            }
                         }
                         parent.map(inherited)
                     } else {
