@@ -3223,6 +3223,44 @@ fn mount_hook_status_dir(
     }
 }
 
+/// The files `provider` mounts read-only. A set variable naming a missing file mounts
+/// nothing rather than the home fallback. A runtime that mounts read-only volumes
+/// writable (`read_only_volumes` false) gets none, so the agent cannot rewrite them.
+pub(crate) fn provider_mounts(
+    provider: Option<&aoe_plugin_api::agent_integration::AgentProvider>,
+    home: &Path,
+    read_only_volumes: bool,
+) -> Vec<VolumeMount> {
+    let mut volumes = Vec::new();
+    for mount in provider.map_or(&[][..], |provider| &provider.mounts) {
+        if !read_only_volumes {
+            tracing::warn!(target: "session.profile", container_path = %mount.container_path, "the container runtime cannot mount the provider's file read-only; not mounting it");
+            continue;
+        }
+        let from_env = mount
+            .host_path_env
+            .as_deref()
+            .and_then(|key| Some((key, std::env::var(key).ok()?)));
+        let host_path = match from_env {
+            Some((_, path)) if Path::new(&path).is_file() => PathBuf::from(path),
+            Some((key, _)) => {
+                tracing::warn!(target: "session.profile", key, "credential file named by the variable does not exist; not mounting it");
+                continue;
+            }
+            None => match mount.host_path.as_deref().map(|rel| home.join(rel)) {
+                Some(path) if path.is_file() => path,
+                _ => continue,
+            },
+        };
+        volumes.push(VolumeMount {
+            host_path: host_path.to_string_lossy().to_string(),
+            container_path: format!("{CONTAINER_HOME}/{}", mount.container_path),
+            read_only: true,
+        });
+    }
+    volumes
+}
+
 /// The active plugin declaration that runs `tool` in a sandbox when no built-in or
 /// bundled agent covers it.
 pub(crate) fn declared_sandbox_agent(
@@ -3727,34 +3765,15 @@ pub(crate) fn build_container_config(
         }
     }
 
-    // The provider in effect mounts its declared files read-only. A set variable
-    // naming a missing file mounts nothing rather than the home fallback.
     let provider = crate::session::environment::effective_provider(
         &providers,
         sandbox_info.provider.as_deref(),
     );
-    for mount in provider.map_or(&[][..], |(provider, _)| &provider.mounts) {
-        let from_env = mount
-            .host_path_env
-            .as_deref()
-            .and_then(|key| Some((key, std::env::var(key).ok()?)));
-        let host_path = match from_env {
-            Some((_, path)) if Path::new(&path).is_file() => PathBuf::from(path),
-            Some((key, _)) => {
-                tracing::warn!(target: "session.profile", key, "credential file named by the variable does not exist; not mounting it");
-                continue;
-            }
-            None => match mount.host_path.as_deref().map(|rel| home.join(rel)) {
-                Some(path) if path.is_file() => path,
-                _ => continue,
-            },
-        };
-        volumes.push(VolumeMount {
-            host_path: host_path.to_string_lossy().to_string(),
-            container_path: format!("{CONTAINER_HOME}/{}", mount.container_path),
-            read_only: true,
-        });
-    }
+    volumes.extend(provider_mounts(
+        provider.map(|(provider, _)| provider),
+        &home,
+        crate::containers::get_container_runtime().supports_read_only_volumes(),
+    ));
 
     // Bind only the resolved agent's config, including declared custom roots.
     let declared_config_dir =
@@ -8597,6 +8616,14 @@ volume_ignores = ["target", "node_modules"]
             );
             let mount = config.volumes.iter().any(|v| v.container_path == TARGET);
             assert_eq!(mount, mounted, "{agent}");
+        }
+
+        // A runtime that would mount the file writable gets none of it.
+        let providers = crate::plugin::bundled_agents::providers("claude");
+        let vertex = providers.iter().find(|p| p.id == "vertex");
+        for (read_only_volumes, mounted) in [(true, true), (false, false)] {
+            let mounts = provider_mounts(vertex, temp_home.path(), read_only_volumes);
+            assert_eq!(mounts.iter().any(|v| v.container_path == TARGET), mounted);
         }
     }
 
