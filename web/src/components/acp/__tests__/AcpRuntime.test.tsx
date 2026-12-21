@@ -312,6 +312,15 @@ describe("AcpRuntime", () => {
       ["files read back after a reload stay behind, and a toast says so", "", "reloaded", "put", "", 2],
       ["a landed server row takes the files this browser still holds", "", "landed", "put", "staged.png", 0],
       ["a draft storage refuses leaves the message to retry from", "", "refused", "put", "staged.png", 0],
+      ["files another tab stored after this box loaded keep it in use", "", "elsewhere", "busy", "", 0],
+      [
+        "a Send that takes the files before they're stored still retires the message",
+        "",
+        "sent",
+        "put",
+        "staged.png",
+        0,
+      ],
     ] as const)("Put back: %s", async (_label, text, shape, result, files, notKept, savedHere?: string) => {
       const file = (url: string) => [
         { id: "a", kind: "image" as const, mimeType: "image/png", name: "staged.png", size: 6, url },
@@ -341,7 +350,10 @@ describe("AcpRuntime", () => {
       if (savedHere) setDraft(id, savedHere);
       const view = mount(id, field);
       await flush();
+      if (shape === "elsewhere") await setDraftAttachments(id, [stored]);
       await click(view, "put back");
+      // Send's clear queues behind Put back's write, so a read of storage afterwards finds nothing.
+      if (shape === "sent") void setDraftAttachments(id, []);
       expect(view.getByText("put back").dataset.result).toBe(result);
       expect(names(view)).toBe(files);
       await flush();

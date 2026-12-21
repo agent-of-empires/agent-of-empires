@@ -144,7 +144,7 @@ function usePendingAttachments(sessionId: string) {
       const next = typeof action === "function" ? action(pendingAttachmentsRef.current) : action;
       pendingAttachmentsRef.current = next;
       setState(next);
-      if (hydratedRef.current) void setDraftAttachments(sessionId, next);
+      return hydratedRef.current ? setDraftAttachments(sessionId, next) : Promise.resolve(false);
     },
     [sessionId],
   );
@@ -262,7 +262,7 @@ export function AcpRuntime({
         if (outcome.rowId) restoreUnsentPrompt(outcome.rowId, outcome.message ?? undefined);
         else if (outcome.message) showSendFailure(outcome.message);
         owner.field.current!.load(outcome.text);
-        if (outcome.attachments?.length) owner.setAttachments(outcome.attachments);
+        if (outcome.attachments?.length) void owner.setAttachments(outcome.attachments);
         return outcome;
       }
       if (outcome.rowId) markPromptNotSent(outcome.rowId, outcome.text, outcome.attachments, outcome.reason);
@@ -286,12 +286,12 @@ export function AcpRuntime({
       });
       const notKept = (from.attachments?.length ?? 0) - files.length + (from.attachmentsNotKept ?? 0);
       owner.field.current!.load(row.text);
-      if (files.length > 0) owner.setAttachments(files);
-      // The row stays as the copy to retry from until the draft and its files are stored. Storing the text now also
-      // makes another tab's Put back find the box taken.
+      const filesStored = files.length > 0 ? owner.setAttachments(files) : Promise.resolve(true);
+      // The row stays as the copy to retry from until the text and files are stored. A Send meanwhile takes them, so
+      // only this write's own result counts. Storing the text now also makes another tab's Put back find the box taken.
       const textStored = setDraft(sessionId, row.text);
-      void (files.length > 0 ? getDraftAttachments(sessionId) : Promise.resolve([])).then((stored) => {
-        if (textStored && (stored?.length ?? 0) >= files.length) removeLabelledPrompt(id, attempt, browserLabel);
+      void filesStored.then((stored) => {
+        if (stored && textStored) removeLabelledPrompt(id, attempt, browserLabel);
       });
       // Timed: on a phone a toast sits over Send, and the text just put back is ready to send.
       if (notKept > 0)
