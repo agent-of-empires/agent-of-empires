@@ -627,3 +627,38 @@ fn an_omp_takeover_cannot_admit_a_resume_style_flag() {
         })
         .unwrap();
 }
+
+#[test]
+fn a_partial_claude_takeover_keeps_the_bundled_selectors_and_hook_rules() {
+    let plugin = crate::plugin::LoadedPlugin {
+        manifest: toml::from_str(
+            "id = \"aoe.claude\"\nname = \"P\"\nversion = \"1.0.0\"\napi_version = 72\n\
+             [[agent_integrations]]\ntool = \"claude\"\ncommand = \"claude\"\n\
+             [agent_integrations.launch.managed_argv]\n\
+             value_options = [\"--model\"]\nswitches = [\"--continue\"]\n\
+             [agent_integrations.launch.capture]\nbackend = \"extension_sidecar\"\n\
+             host = \"pane_scoped\"\nsandbox = \"unsupported\"\n",
+        )
+        .unwrap(),
+        enabled: true,
+        trust: aoe_plugin_api::TrustLevel::Community,
+        validation: crate::plugin::registry::ValidationState::Local,
+        source: None,
+        dir: None,
+        manifest_hash: String::new(),
+        granted: true,
+    };
+    let registry = std::sync::Arc::new(crate::plugin::PluginRegistry::from_test_plugins(vec![
+        plugin,
+    ]));
+    crate::plugin::agent_integration::declared_agent(registry, "claude", std::iter::empty())
+        .unwrap()
+        .with_definition(|agent| {
+            let argv = agent.managed_argv.unwrap();
+            assert_eq!(argv.value_options, ["--model"]);
+            assert!(!argv.switches.contains(&"--continue"));
+            assert!(argv.selector_flags.contains(&"--continue"));
+            assert!(argv.hook_disabling.contains(&"--bare"));
+        })
+        .unwrap();
+}
