@@ -324,6 +324,14 @@ async fn terminal_restart_uses_the_selected_daemon_once() -> anyhow::Result<()> 
             1,
         ),
         ("terminal", "lost", "Restart outcome unconfirmed", false, 1),
+        (
+            "terminal",
+            "outcome_unconfirmed",
+            "Restart outcome unconfirmed",
+            false,
+            1,
+        ),
+        ("terminal", "not_found", "404 Not Found", false, 1),
         ("terminal", "old_daemon", "upgrade it", false, 1),
         (
             "terminal",
@@ -381,6 +389,16 @@ async fn terminal_restart_uses_the_selected_daemon_once() -> anyhow::Result<()> 
                     .header(RUNTIME_REVISION_HEADER, "2");
                 let body = match mode {
                     "lost" => "{}".to_owned(),
+                    "outcome_unconfirmed" | "not_found" => {
+                        let status = if mode == "not_found" {
+                            StatusCode::NOT_FOUND
+                        } else {
+                            StatusCode::SERVICE_UNAVAILABLE
+                        };
+                        return axum::response::Response::builder().status(status)
+                            .header(agent_of_empires::daemon::ERROR_CODE_HEADER, mode)
+                            .body(axum::body::Body::empty()).unwrap();
+                    }
                     "old_daemon" => {
                         receipt = receipt.status(StatusCode::UNPROCESSABLE_ENTITY);
                         "{}".to_owned()
@@ -426,7 +444,19 @@ async fn terminal_restart_uses_the_selected_daemon_once() -> anyhow::Result<()> 
             &result.stderr
         };
         assert!(output.contains(text), "{mode}: {output}");
-        assert!(!output.contains("never print this"), "{mode}: {output}");
+        for stream in [&result.stdout, &result.stderr] {
+            assert!(!stream.contains("never print this"), "{mode}: {stream}");
+        }
+        if !success {
+            assert!(result.stdout.is_empty(), "{mode}: {}", result.stdout);
+        }
+        if mode == "not_found" {
+            assert!(
+                !result.stderr.contains("outcome unconfirmed"),
+                "{}",
+                result.stderr
+            );
+        }
         let requests = captured.lock().unwrap();
         assert_eq!(requests.len(), posts, "{mode}");
         if let Some((id, epoch, body)) = requests.first() {

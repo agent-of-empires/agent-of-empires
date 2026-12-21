@@ -5468,7 +5468,7 @@ async fn prepare_agent_session_inner(
         };
         drop(rows);
         tracing::info!(target: "session.restart", session = %id, view = "terminal", reason, "session restarted");
-        return crate::server::runtime::session_mutation_response(
+        let response = crate::server::runtime::session_mutation_response(
             &state,
             &id,
             Some(crate::daemon::RestartOutcome {
@@ -5486,6 +5486,13 @@ async fn prepare_agent_session_inner(
             }),
         )
         .await;
+        if report_restart && response.status() == StatusCode::NOT_FOUND {
+            return crate::server::api::api_error_with_code_header(
+                ApiErrorCode::OutcomeUnconfirmed,
+                "The session disappeared before the restart receipt could be published",
+            );
+        }
+        return response;
     }
     if preparation == AgentPreparation::Ensure {
         let mut response = super::ensure::agent_target_response(&state, &id, outcome).await;
