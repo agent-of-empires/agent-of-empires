@@ -1120,6 +1120,25 @@ mod tests {
         }
     }
 
+    /// A missing login that also carries a limit's `errorKind` ends as the sign-in startup error.
+    #[tokio::test]
+    async fn a_sign_in_failure_is_not_reported_as_a_limit() {
+        let (shared, mut event_rx) = echo_shared(false);
+        shared.aoe.begin_connection(true, &[Handled::TurnError]);
+        *shared.turn_error.lock().unwrap() = Some(TurnError {
+            kind: TurnErrorKind::AuthRequired,
+            message: None,
+        });
+        let mut error = agent_client_protocol::Error::internal_error();
+        error.data = Some(serde_json::json!({ "errorKind": "rate_limit" }));
+        assert!(shared.mark_sign_in_failure(&mut error));
+        super::super::report_connection_error(&error, &shared, &Default::default(), false).await;
+        assert!(matches!(
+            event_rx.try_recv().unwrap(),
+            Event::AgentStartupError { .. }
+        ));
+    }
+
     /// A `turn_error` decides a missing login and a limit; without one, only a proxy that does
     /// not handle turn errors has core read the error itself.
     #[tokio::test]
