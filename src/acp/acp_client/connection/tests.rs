@@ -688,7 +688,7 @@ async fn spawn_fake_connection_for(
             let id = &msg["id"];
             let replies = match msg["method"].as_str() {
                 Some("initialize") => vec![format!(
-                    r#"{{"jsonrpc":"2.0","id":{id},"result":{{"protocolVersion":1,"agentCapabilities":{{}}{init_extra}}}}}"#
+                    r#"{{"jsonrpc":"2.0","id":{id},"result":{{"protocolVersion":1,"agentCapabilities":{{"sessionCapabilities":{{"fork":{{}}}}}}{init_extra}}}}}"#
                 )],
                 Some("session/new") => {
                     let native = if new_sessions == 0 {
@@ -701,6 +701,12 @@ async fn spawn_fake_connection_for(
                         r#"{{"jsonrpc":"2.0","id":{id},"result":{{"sessionId":"{native}","configOptions":{options_json}{modes_json}}}}}"#
                     )]
                 }
+                Some("session/fork") if msg["params"]["sessionId"] == "refuse" => vec![format!(
+                    r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":-32603,"message":"refused"}}}}"#
+                )],
+                Some("session/fork") => vec![format!(
+                    r#"{{"jsonrpc":"2.0","id":{id},"result":{{"sessionId":"{session_id}-fork"}}}}"#
+                )],
                 // "plan" is accepted, "reject" refused, anything else never answered.
                 Some("session/set_mode") => match msg["params"]["modeId"].as_str() {
                     Some("plan") => vec![format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{}}}}"#)],
@@ -761,6 +767,73 @@ async fn spawn_fake_connection_for(
         _cwd: temp,
     };
     (ready, fake)
+}
+
+/// A fork's copied children are published before its session is assigned, and
+/// a refused `session/fork` publishes neither.
+#[tokio::test]
+async fn fork_children_precede_the_assignment_and_a_refused_fork_has_none() {
+    use crate::acp::state::{SubagentRecord, SubagentState};
+    for (parent, accepted) in [("parent", true), ("refuse", false)] {
+        let child: SubagentRecord = serde_json::from_value(
+            serde_json::json!({"session_id": "c1", "parent_session_id": parent, "state": "running"}),
+        )
+        .unwrap();
+        let mode = ConnectMode::Fresh {
+            stored_acp_session_id: None,
+            seed_history_replay: false,
+            prior_conversation: false,
+            logged_subagents: Default::default(),
+            fork_children: vec![child],
+            fork_from: Some(parent.into()),
+        };
+        let (ready, mut fake) = spawn_fake_connection_raw(
+            "s-fork",
+            Some(mode),
+            false,
+            "",
+            None,
+            None,
+            None,
+            None,
+            |_| vec![],
+        )
+        .await;
+        let mut events = Vec::new();
+        while let Ok(event) = fake.event_rx.try_recv() {
+            events.push(event);
+        }
+        let methods: Vec<_> = fake
+            .received
+            .lock()
+            .await
+            .iter()
+            .map(|m| m["method"].clone())
+            .collect();
+        assert!(
+            methods.contains(&"session/fork".into()) && !methods.contains(&"session/new".into())
+        );
+        let kinds: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::SubagentUpdated { subagent, .. } => Some(("child", subagent.state)),
+                Event::AcpSessionAssigned { .. } => Some(("assigned", SubagentState::Unknown)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ready.is_ok(), accepted);
+        if accepted {
+            assert_eq!(
+                kinds,
+                [
+                    ("child", SubagentState::Idle),
+                    ("assigned", SubagentState::Unknown)
+                ]
+            );
+        } else {
+            assert!(kinds.is_empty(), "{kinds:?}");
+        }
+    }
 }
 
 const ADVERTISED_MODES: &str = r#"{"currentModeId":"plan","availableModes":[{"id":"plan","name":"Plan"},{"id":"reject","name":"Reject"},{"id":"slow","name":"Slow"},{"id":"drop","name":"Drop"}]}"#;

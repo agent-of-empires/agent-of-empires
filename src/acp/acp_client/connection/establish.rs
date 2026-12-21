@@ -590,8 +590,8 @@ impl Session {
             {
                 Ok(resp) => {
                     let new_id = resp.session_id.clone();
-                    self.shared.commit_session(new_id.clone()).await?;
                     self.shared.publish_fork_children(fork_children).await;
+                    self.shared.commit_session(new_id.clone()).await?;
                     info!(
                         target: "acp.protocol",
                         session = %label,
