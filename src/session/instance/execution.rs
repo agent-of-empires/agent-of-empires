@@ -2583,7 +2583,7 @@ impl Instance {
             } else {
                 self.selected_agent_args()
             };
-            let options = super::OmpCliCaptureOptions::parse(&args)?;
+            let options = super::OmpCliCaptureOptions::parse(&args, &self.declared_options())?;
             if let Some(declared) = &declared {
                 let directory = inputs.canonical_path(declared)?;
                 inputs.environment.insert(

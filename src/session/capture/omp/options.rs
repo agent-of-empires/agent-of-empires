@@ -12,8 +12,9 @@ pub struct OmpCliCaptureOptions {
 
 impl OmpCliCaptureOptions {
     /// Parses shell words, refusing constructs that could obscure store-affecting
-    /// argv. Store flags are last-wins like OMP.
-    pub(crate) fn parse(extra_args: &str) -> Result<Self> {
+    /// argv. Store flags are last-wins like OMP. A declared value option consumes its next word,
+    /// so a flag-shaped value is not read as a store or capture flag.
+    pub(crate) fn parse(extra_args: &str, declared: &DeclaredOptions) -> Result<Self> {
         const STORE_FLAGS: [(&str, &str); 3] = [
             ("--cwd", "a directory"),
             ("--profile", "a profile name"),
@@ -72,7 +73,7 @@ impl OmpCliCaptureOptions {
                 continue;
             }
             let consumes_next =
-                omp_flag_consumes_next(arg, argv.get(index + 1).map(String::as_str));
+                omp_flag_takes_value(arg, argv.get(index + 1).map(String::as_str), declared);
             if consumes_next
                 && shell_words
                     .get(index + 1)
@@ -988,5 +989,20 @@ mod tests {
             &swapped,
         );
         assert_eq!(extra, Some(Vec::new()));
+    }
+
+    /// A declared value option owns its next word, so a capture flag shape there is a value,
+    /// while the same words with no declaration still refuse.
+    #[test]
+    fn a_declared_value_option_keeps_a_flag_shaped_value_out_of_capture_flags() {
+        let declared = DeclaredOptions {
+            switches: Vec::new(),
+            value_options: vec!["-t".into()],
+        };
+        assert!(OmpCliCaptureOptions::parse("-t --no-session hi", &declared).is_ok());
+        assert!(
+            OmpCliCaptureOptions::parse("-t --no-session hi", &DeclaredOptions::default()).is_err()
+        );
+        assert!(OmpCliCaptureOptions::parse("-t x --no-session", &declared).is_err());
     }
 }
