@@ -441,8 +441,7 @@ pub fn remove_proxy_launch_configs(session_id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Written by `aoe acp restart` before the delete and SIGTERM so the daemon treats the
-/// teardown as a pending restart. Holds the restarted runner's generation.
+/// A pending restart marker names the runner generation the reconciler may replace.
 pub fn restart_marker_path(session_id: &str) -> Result<PathBuf> {
     crate::process::worker::restart_marker_path(&workers_dir()?, session_id)
 }

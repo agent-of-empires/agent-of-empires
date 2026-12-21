@@ -33,6 +33,7 @@ pub(super) struct ResumeTarget {
     pub(super) agent_turn_open: bool,
     /// In-flight work, or a background finish the agent has not yet answered.
     pub(super) holds_live_work: bool,
+    pub(super) scheduled_wake: bool,
     yolo_mode: bool,
     /// The resolved launch command, honored like tmux does (#1766).
     command: String,
@@ -51,6 +52,7 @@ impl ResumeTarget {
             in_flight_turn: false,
             agent_turn_open: false,
             holds_live_work: false,
+            scheduled_wake: false,
             yolo_mode: inst.yolo_mode,
             command: inst.command.clone(),
         }
@@ -434,12 +436,14 @@ async fn report_spawn_failure(
     let Ok(state) = service.native_state() else {
         return;
     };
-    crate::server::api::publish_startup_error_if_current(
+    crate::server::api::publish_startup_error_with_cause_if_current(
         &state,
         &target.id,
         &target.source_profile,
         target.lifecycle_generation,
         message,
+        None,
+        target.scheduled_wake,
     )
     .await;
 }
@@ -549,6 +553,13 @@ async fn build_spawn_request(
                 supervisor.publish_login_required(&target.id, blocked);
                 return Err(PrepFailure::Reported);
             }
+            if target.scheduled_wake
+                && (e.is::<crate::session::LifecycleReservationError>()
+                    || e.is::<crate::session::SessionGone>()
+                    || e.is::<crate::session::StartBlocked>())
+            {
+                return Err(PrepFailure::Raced);
+            }
             let message = format!("sandbox container ensure failed: {e}");
             tracing::warn!(target: "acp.supervisor", session = %target.id, "reconciler container ensure failed: {message}");
             let published = crate::server::api::publish_startup_error_with_cause_if_current(
@@ -558,6 +569,7 @@ async fn build_spawn_request(
                 target.lifecycle_generation,
                 message,
                 crate::session::SandboxLoginUnsupported::cause_of(&e),
+                target.scheduled_wake,
             )
             .await;
             return Err(if published {
@@ -715,8 +727,7 @@ pub(crate) async fn trigger_resume_observing(
     Ok(ResumeTrigger::Started)
 }
 
-/// Respawns adopted build-stale workers once their turn drains (#1754), like
-/// `aoe acp restart`: restart marker, then terminate the stale runner.
+/// Mark adopted, build-stale workers for respawn before retiring them once their turn drains.
 pub(super) async fn respawn_drained_stale_workers(state: &Arc<AppState>) {
     for id in state.acp_supervisor.respawn_pending_ids() {
         if state

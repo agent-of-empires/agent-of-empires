@@ -246,6 +246,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         Ok(ResumeReservationOutcome::Reserved(ResumeReservation {
             lease,
             expected_lifecycle_generation: None,
+            manual_rate_limit_resume: None,
             attach_record,
             lifecycle: Arc::clone(&self.lifecycle),
             notify: Arc::clone(&self.worker_notify),
@@ -333,6 +334,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 });
                 return Err(SupervisorError::Acp(error));
             }
+            let connector = crate::acp::adapters::connector_label(adapter);
             let notice = |severity: &str, title: String| Event::SessionNotice {
                 severity: severity.into(),
                 title,
@@ -341,17 +343,20 @@ impl<S: BroadcastSink> Supervisor<S> {
             };
             self.publish_next(
                 session_id,
-                &notice("info", format!("Installing {adapter}…")),
+                &notice("info", format!("Installing {connector}…")),
             );
             // Dropping the install on Stop is safe: the blocking npm run finishes on its own
             // timeout, and the install lock serializes whatever starts next.
             let install = crate::acp::acp_client::install_pinned_adapter(adapter);
             match await_resume(reservation.cancellation(), install).await {
                 Ok(Ok(())) => {
-                    self.publish_next(session_id, &notice("info", format!("Installed {adapter}.")));
+                    self.publish_next(
+                        session_id,
+                        &notice("info", format!("Installed {connector}.")),
+                    );
                 }
                 Ok(Err(error)) => {
-                    let failed = notice("error", format!("Couldn't install {adapter}."));
+                    let failed = notice("error", format!("Couldn't install {connector}."));
                     self.publish_next(session_id, &failed);
                     publish_rejection(&error, |event| {
                         self.publish_next(session_id, &event);
@@ -359,7 +364,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                     return Err(SupervisorError::Acp(error));
                 }
                 Err(()) => {
-                    let stopped = notice("info", format!("Stopped installing {adapter}."));
+                    let stopped = notice("info", format!("Stopped installing {connector}."));
                     self.publish_next(session_id, &stopped);
                     drop(warmup_guard);
                     return Err(self.cancelled_spawn(&lease).await);
@@ -889,6 +894,11 @@ impl<S: BroadcastSink> Supervisor<S> {
         if context_reset.is_some() {
             lock_recover(&self.pending_context_resets).insert(session_id.to_string());
         }
+        if let Some(resets_at) = reservation.manual_rate_limit_resume.filter(|_| {
+            !lease.cancellation().is_cancelled() && !worker_registry::stop_requested(session_id)
+        }) {
+            self.publish_rate_limit_auto_resumed(session_id, resets_at, true);
+        }
         let drain_task = self.start_drain_task(
             session_id.to_string(),
             lease.clone(),
@@ -1365,6 +1375,7 @@ pub(super) fn publish_rejection(err: &AcpError, mut publish: impl FnMut(Event)) 
             cause: Some(crate::acp::state::StartupCause::AgentCliMissing {
                 agent: agent.clone(),
             }),
+            scheduled_wake: false,
         }),
         AcpError::AdapterUnavailable {
             adapter, reason, ..
@@ -1374,12 +1385,14 @@ pub(super) fn publish_rejection(err: &AcpError, mut publish: impl FnMut(Event)) 
                 adapter: adapter.clone(),
                 reason: *reason,
             }),
+            scheduled_wake: false,
         }),
         AcpError::AdapterSetup { adapter, .. } => publish(Event::AgentStartupError {
             message: err.to_string(),
             cause: Some(crate::acp::state::StartupCause::AdapterSetupFailed {
                 adapter: adapter.clone(),
             }),
+            scheduled_wake: false,
         }),
         // The provider limit parks the session rather than reporting a crash.
         AcpError::RateLimited(info) => {

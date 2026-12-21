@@ -326,6 +326,9 @@ pub struct TerminalPage {
     pub id: String,
     pub title: String,
     pub state: TerminalPageState,
+    /// Set while the view's program runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tmux_session: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

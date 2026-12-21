@@ -367,7 +367,9 @@ export function SettingsView({
     setRevealView(shownView);
     if (anchorRequest && anchorRequest.tab !== shownView) setAnchorRequest(null);
   }
-  const pluginList = usePluginList();
+  const wideViewport = useIsWideViewport();
+  // Under the phone's section list a wide screen still shows the last page.
+  const pluginList = usePluginList(activeTab === "plugins" && (!showList || wideViewport));
   const plugins = pluginList.data?.plugins;
   const pluginId = activeTab === "plugins" ? routePlugin : null;
   const openPlugin = pluginId === null ? undefined : plugins?.find((p) => p.id === pluginId);
@@ -375,7 +377,6 @@ export function SettingsView({
   const pluginName = openPlugin?.name ?? subPage?.label ?? (plugins ? pluginId : "");
   const [profiles, setProfiles] = useState<ProfileInfo[]>([]);
   // The phone's section list shows a short value on some rows; each loads only while that list is on screen.
-  const wideViewport = useIsWideViewport();
   const phoneList = showList && !wideViewport;
   const lastFocused = useRef<Element | null>(null);
   const sidebarRef = useRef<HTMLElement>(null);
@@ -763,7 +764,7 @@ export function SettingsView({
                 />
                 <SettingsGroup
                   title="Structured view"
-                  description="Defaults for structured-view (ACP) sessions: which agent starts, how many workers run at once, how much history is replayed on reconnect, and the per-agent model, mode, and thinking defaults below. These apply when a session renders in the structured view instead of a raw terminal."
+                  description="Defaults for Structured view sessions: which agent starts, how many workers run at once, how much history is replayed on reconnect, and the per-agent model, mode, and thinking defaults below. These apply when a session renders in the structured view instead of a raw terminal."
                 >
                   <StructuredViewDisplaySettings />
                   <SchemaSection

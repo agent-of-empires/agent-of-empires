@@ -60,7 +60,7 @@ import { createToasts, focusNavigation, noticedSessions, withFocusMode } from ".
 import { FocusModeNote } from "./components/FocusModeNote";
 import { FocusSessionGone } from "./components/FocusSessionGone";
 import { clearAcpCache } from "./hooks/useAcpSession";
-import { clearDraft } from "./lib/acpDrafts";
+import { clearSessionDraft } from "./lib/acpDrafts";
 import { clearMobileOptionBaseline } from "./components/acp/mobileComposerOptions";
 import { useOrphanSweep } from "./hooks/useOrphanSweep";
 import { AcpPrefsProvider } from "./lib/acpPrefs";
@@ -415,6 +415,8 @@ export default function App() {
   useEffect(() => {
     const onTokenExpired = () => setTokenExpired(true);
     window.addEventListener(TOKEN_EXPIRED_EVENT, onTokenExpired);
+    // Re-arm a 401 handled before this listener attached, so boot or resume cannot swallow it.
+    resetTokenExpired();
     return () => window.removeEventListener(TOKEN_EXPIRED_EVENT, onTokenExpired);
   }, []);
 
@@ -1606,7 +1608,7 @@ function AppContent({
       // Clear local state only after the daemon confirms deletion.
       purgeLocal: (id) => {
         clearAcpCache(id);
-        clearDraft(id);
+        clearSessionDraft(id);
         clearStoredComments(id);
         clearMobileOptionBaseline(id);
       },
@@ -1640,7 +1642,7 @@ function AppContent({
               clearDeleting: clearDeletingStatus,
               purgeLocal: (id) => {
                 clearAcpCache(id);
-                clearDraft(id);
+                clearSessionDraft(id);
                 clearStoredComments(id);
                 clearMobileOptionBaseline(id);
               },

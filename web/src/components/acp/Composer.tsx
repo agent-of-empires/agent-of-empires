@@ -12,7 +12,15 @@ import { useIsWideViewport } from "../../hooks/useIsWideViewport";
 import { useMobileKeyboard } from "../../hooks/useMobileKeyboard";
 import { useSkillIndex } from "../../hooks/useSkillIndex";
 import { consumeComposerPrefill, subscribeComposerPrefill } from "../../lib/composerPrefill";
-import { clearDraft } from "../../lib/acpDrafts";
+import {
+  clearDraft,
+  clearScheduleAttempt,
+  getDraft,
+  getScheduleAttempt,
+  saveScheduleAttempt,
+  useScheduleAttempt,
+} from "../../lib/acpDrafts";
+import { newRandomId } from "../../lib/randomId";
 import type { ComposerField } from "./composerField";
 import type { AcpState, PromptAttachmentInput, PromptCapabilities, QueuedPrompt } from "../../lib/acpTypes";
 import { isImeComposing } from "../../lib/ime";
@@ -40,6 +48,8 @@ import {
 } from "./ComposerControls";
 import { savesRecalled } from "./recallNav";
 import type { SignInContext } from "./SignInPopover";
+import { SendLaterMenu } from "./ScheduledPrompts";
+import type { useScheduledPrompts } from "./useScheduledPrompts";
 import {
   acceptForCaps,
   composerWrapperLayout,
@@ -125,6 +135,7 @@ interface Props {
   editQueuedPrompt: (id: string, text: string) => Promise<boolean>;
   /** Opens the hands-free voice loop over this session. */
   onOpenVoice?: () => void;
+  scheduled?: ReturnType<typeof useScheduledPrompts>;
 }
 
 const POPOVER_CLASS = `absolute bottom-full left-0 right-0 mb-2 z-30 overflow-hidden ${MENU} !py-0`;
@@ -160,14 +171,24 @@ export function Composer(props: Props) {
   };
   // The strip above the field says why Send is off while a Clear stays unconfirmed or settles over a recalled message.
   const offForClear = clearUnconfirmed || (clearing && !!recall.recallInfo);
-  const canSend =
+  const scheduled = props.scheduled;
+  const scheduleAttempt = useScheduleAttempt(sessionId);
+  const awaitingSave = scheduleAttempt?.text.trim() === composerText.trim();
+  const scheduleSendBlocked = !!scheduled?.pending || awaitingSave;
+  const canSubmitDraft =
     !props.blockedReason && !offForClear && (composerText.trim().length > 0 || attachments.supported.length > 0);
+  const canSend = canSubmitDraft && !scheduleSendBlocked;
   // Send's name says what it will do, and the field keeps the line as its description. A save of a recalled queued
   // message needs no line: the strip above the field says Enter saves.
   // While a Clear settles, submitting keeps a recalled message as it is, so Send saves nothing.
   const saves = !clearing && savesRecalled(queuedPrompts, recall.recallId, composerText);
   const sendReason = offForClear ? null : saves ? "Save queued message" : props.sendReason;
-  const line = offForClear || saves ? null : props.sendReason;
+  const line =
+    offForClear || saves
+      ? null
+      : awaitingSave && !scheduled?.pending
+        ? "Retry the scheduled save before sending this draft."
+        : props.sendReason;
   const reasonId = line ? `composer-reason-${sessionId}` : undefined;
   // Send's own fallbacks promise a send on resume or reconnect, which neither an unreachable Daemon nor a Clear that
   // holds Send off can keep.
@@ -176,6 +197,36 @@ export function Composer(props: Props) {
     (canSend ? (sendReason ?? (props.serverDown ? "Can't reach the Daemon right now." : null)) : null);
   const sendLabel = props.blockedReason ?? sendReason ?? (props.serverDown || offForClear ? "Send message" : null);
   const provider = useProviderSwitch(sessionId, props.currentAgent, props.currentProvider);
+  const scheduleLifetime = useRef<AbortSignal | null>(null);
+  useEffect(() => {
+    const lifetime = new AbortController();
+    scheduleLifetime.current = lifetime.signal;
+    return () => lifetime.abort();
+  }, [sessionId]);
+  const saveForLater = async (dueAt: string | null) => {
+    if (!scheduled || scheduled.pending || props.blockedReason || offForClear || recall.recallRef.current) return false;
+    const prior = getScheduleAttempt(sessionId);
+    const text = client.getState().text;
+    if (!prior && (!text.trim() || props.pendingAttachments.length > 0)) return false;
+    const attempt = prior ?? { id: newRandomId(), text, dueAt, sessionId };
+    if (!prior && !saveScheduleAttempt(attempt)) return false;
+    const lifetime = scheduleLifetime.current;
+    const result = await scheduled.update({
+      action: "create",
+      id: attempt.id,
+      text: attempt.text,
+      due_at: attempt.dueAt,
+      ...(prior ? { retry: true } : {}),
+    });
+    // A replacement Composer may already have restored this draft. Let it resolve
+    // the attempt with the same ID instead of clearing text from the old mount.
+    if (lifetime?.aborted || result === "unknown" || !clearScheduleAttempt(attempt)) return result === "saved";
+    if (result === "saved" && client.getState().text === attempt.text && getDraft(sessionId) === attempt.text) {
+      loadText("");
+      clearDraft(sessionId);
+    }
+    return result === "saved";
+  };
   const [addSheetOpen, setAddSheetOpen] = useState(false);
   const phoneOptionsSheet =
     phoneLayout &&
@@ -186,7 +237,13 @@ export function Composer(props: Props) {
     }).length > 0;
 
   const submitComposer = useCallback(() => {
-    if (props.blockedReason || clearUnconfirmed) return;
+    if (
+      props.blockedReason ||
+      clearUnconfirmed ||
+      props.scheduled?.pending ||
+      getScheduleAttempt(sessionId)?.text.trim() === client.getState().text.trim()
+    )
+      return;
     const cur = recall.recallRef.current;
     if (cur) {
       if (clearing) return;
@@ -315,7 +372,12 @@ export function Composer(props: Props) {
       return;
     }
     const attachmentOnly = composerText.trim().length === 0 && attachments.supported.length > 0;
-    if (decideEnterAction(keys, { isMobile, intercept: turnActive || browsing || attachmentOnly }) === "default")
+    if (
+      decideEnterAction(keys, {
+        isMobile,
+        intercept: turnActive || browsing || attachmentOnly || scheduleSendBlocked,
+      }) === "default"
+    )
       return;
     e.preventDefault();
     e.stopPropagation();
@@ -557,8 +619,9 @@ export function Composer(props: Props) {
                       authStatus={props.authStatus}
                       signIn={props.signIn}
                     />
-                    {(!phoneOptionsSheet || props.authStatus?.kind === "none") && (
-                      <AuthStatusHint authStatus={props.authStatus} signIn={props.signIn} />
+                    {/* Kept while an Agent restart empties the status: it holds which steps were closed. */}
+                    {(!phoneOptionsSheet || (props.authStatus?.kind ?? "none") === "none") && (
+                      <AuthStatusHint authStatus={props.authStatus} signIn={props.signIn} signInPlacement="composer" />
                     )}
                   </>
                 ) : (
@@ -622,6 +685,20 @@ export function Composer(props: Props) {
                     title={sendTitle}
                     label={sendLabel}
                     onSend={submitComposer}
+                  />
+                )}
+                {scheduled && (
+                  <SendLaterMenu
+                    disabled={
+                      !!props.blockedReason ||
+                      offForClear ||
+                      !!recall.recallInfo ||
+                      (!scheduleAttempt && (!canSubmitDraft || props.pendingAttachments.length > 0))
+                    }
+                    pending={scheduled.pending}
+                    attachments={props.pendingAttachments.length > 0}
+                    save={saveForLater}
+                    retry={scheduleAttempt ? { dueAt: scheduleAttempt.dueAt } : undefined}
                   />
                 )}
               </div>

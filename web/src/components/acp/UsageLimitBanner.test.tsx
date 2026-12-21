@@ -109,13 +109,13 @@ describe("UsageLimitBanner", () => {
       {
         agent: "codex",
         rateLimit: {
-          status: `ACP connection failed: ${PARIS}: {\n  "errorKind":"rate_limit"\n}`,
+          status: `Agent connection failed: ${PARIS}: {\n  "errorKind":"rate_limit"\n}`,
           resets_at: "not-a-timestamp",
           kind: "usage",
         },
       },
       ["Codex usage limit reached", "Codex said: You've hit your weekly limit · resets 4am (Europe/Paris)"],
-      [/Invalid Date|errorKind|ACP connection failed|Internal error/],
+      [/Invalid Date|errorKind|connection failed|Internal error/],
       "Try again",
     ],
     [

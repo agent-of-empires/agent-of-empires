@@ -67,7 +67,11 @@ pub async fn agent_extension_offer(
                 Path::new(&query.path),
             ) {
                 if let Some(tool) = project.overrides.default_tool {
-                    config.session.default_tool = Some(tool);
+                    let retired = tool.trim() == crate::acp::agent_registry::RETIRED_BUNDLED_AGENT;
+                    if !retired || crate::server::api::sessions::custom_agent_named_retired(&config)
+                    {
+                        config.session.default_tool = Some(tool);
+                    }
                 }
             }
         }

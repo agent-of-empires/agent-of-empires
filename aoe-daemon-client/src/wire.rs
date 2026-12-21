@@ -1189,12 +1189,18 @@ pub struct AgentPaneIdentity {
 pub struct PluginPageTerminalBody {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<TerminalSize>,
+    /// Ends a running program first.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub restart: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct PluginPageTerminal {
     pub tmux_session: String,
     pub status: TerminalTargetStatus,
+    /// The pane to type into; input is refused once another one replaced it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_pane: Option<crate::LegacyToolObservation>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

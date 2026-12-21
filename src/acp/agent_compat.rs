@@ -32,7 +32,6 @@ pub enum ExpectedAgent {
     ClaudeAgentAcp,
     CodexAcp,
     OpenCode,
-    AoeAgent,
     Gemini,
     PiAcp,
     /// Unknown / user-configured agent.
@@ -62,7 +61,6 @@ impl ExpectedAgent {
                     "claude-agent-acp" => Some(Self::ClaudeAgentAcp),
                     "codex-acp" => Some(Self::CodexAcp),
                     "opencode" => Some(Self::OpenCode),
-                    "aoe-agent" => Some(Self::AoeAgent),
                     "gemini" => Some(Self::Gemini),
                     "pi-acp" => Some(Self::PiAcp),
                     _ => None,
@@ -119,7 +117,7 @@ impl ExpectedAgent {
                 fail_on_missing_agent_info: false,
             },
             // Other adapters: protocol check only.
-            Self::AoeAgent | Self::Gemini | Self::PiAcp | Self::Other => CompatibilityPolicy {
+            Self::Gemini | Self::PiAcp | Self::Other => CompatibilityPolicy {
                 expected_name: None,
                 min_version: None,
                 required_protocol: ProtocolVersion::V1,
@@ -270,7 +268,7 @@ impl StartupErrorDetail {
                 install_command,
                 ..
             } => format!(
-                "Adapter did not report its package version. aoe requires {expected_package} >={CLAUDE_AGENT_ACP_MIN_VERSION}. Run: {install_command}",
+                "The connector did not report its package version. aoe requires {expected_package} >={CLAUDE_AGENT_ACP_MIN_VERSION}. Run: {install_command}",
             ),
             Self::MismatchedAgentName {
                 expected,
@@ -278,7 +276,7 @@ impl StartupErrorDetail {
                 install_command,
                 ..
             } => format!(
-                "Adapter reported package name `{received}` but aoe expected `{expected}`. Run: {install_command}",
+                "The connector reported package name `{received}` but aoe expected `{expected}`. Run: {install_command}",
             ),
             Self::UnparseableAgentVersion {
                 package_name,
@@ -295,9 +293,9 @@ impl StartupErrorDetail {
                 install_command,
             } => match install_command {
                 Some(install_command) => format!(
-                    "Adapter speaks ACP protocol {received}; aoe requires {expected}. Run: {install_command}",
+                    "The connector speaks protocol {received}; aoe requires {expected}. Run: {install_command}",
                 ),
-                None => format!("Adapter speaks ACP protocol {received}; aoe requires {expected}."),
+                None => format!("The connector speaks protocol {received}; aoe requires {expected}."),
             },
             Self::InvalidProxyHello { reason } => {
                 format!("The agent proxy's hello was rejected: {reason}")
@@ -510,7 +508,7 @@ pub fn supports_steering(expected: ExpectedAgent, init: &InitializeResponse) -> 
 }
 
 /// The ACP binary name aoe expects for this agent, or `None` for agents
-/// with no fixed binary (`AoeAgent`, `Other`).
+/// with no fixed binary (`Other`).
 fn binary_for(expected: ExpectedAgent) -> Option<&'static str> {
     Some(match expected {
         ExpectedAgent::ClaudeAgentAcp => "claude-agent-acp",
@@ -518,7 +516,7 @@ fn binary_for(expected: ExpectedAgent) -> Option<&'static str> {
         ExpectedAgent::OpenCode => "opencode",
         ExpectedAgent::Gemini => "gemini",
         ExpectedAgent::PiAcp => "pi-acp",
-        ExpectedAgent::AoeAgent | ExpectedAgent::Other => return None,
+        ExpectedAgent::Other => return None,
     })
 }
 
@@ -709,7 +707,6 @@ mod tests {
                 Some("mismatched_agent_name"),
             ),
             (CodexAcp, None, None),
-            (AoeAgent, None, None),
             (Other, None, None),
             (
                 OpenCode,
@@ -810,15 +807,7 @@ mod tests {
         use ExpectedAgent::*;
         let future: ProtocolVersion = serde_json::from_value(serde_json::json!(2)).unwrap();
         assert!(future > ProtocolVersion::V1);
-        for agent in [
-            ClaudeAgentAcp,
-            CodexAcp,
-            OpenCode,
-            AoeAgent,
-            Gemini,
-            PiAcp,
-            Other,
-        ] {
+        for agent in [ClaudeAgentAcp, CodexAcp, OpenCode, Gemini, PiAcp, Other] {
             for protocol in [ProtocolVersion::V0, future] {
                 let err = validate(agent, &init_with(protocol, None)).unwrap_err();
                 assert_eq!(

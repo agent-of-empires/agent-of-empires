@@ -448,6 +448,37 @@ describe("PluginPageView", () => {
     }
   });
 
+  it("gives the frame of a page's own reload the full time to load", async () => {
+    vi.useFakeTimers();
+    try {
+      h.mint.mockResolvedValue(board.url);
+      h.pages = [{ ...board, revision: "one" }];
+      const { rerender } = view();
+      await act(async () => {});
+      const frame = screen.getByTestId("plugin-page-frame") as HTMLIFrameElement;
+      const { port, request } = fakePort();
+      const ready = new MessageEvent("message", {
+        data: { aoeBridge: 1, id: "r", method: "ready", params: { nonce: new URL(frame.src).hash.slice(1) } },
+        source: frame.contentWindow,
+      });
+      Object.defineProperty(ready, "ports", { value: [port] });
+      act(() => void window.dispatchEvent(ready));
+      act(() => vi.advanceTimersByTime(14_000));
+      h.pages = [{ ...board, revision: "two" }];
+      rerender(<Host />);
+      await request({ aoeBridge: 1, id: "n", method: "reload" });
+      await act(async () => {});
+      const next = screen.getByTestId("plugin-page-frame");
+      expect(next).not.toBe(frame);
+      act(() => vi.advanceTimersByTime(14_999));
+      expect(screen.getByTestId("plugin-page-frame")).toBe(next);
+      act(() => vi.advanceTimersByTime(1));
+      expect(screen.getByText("This page did not load")).toBeTruthy();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("says so when the frame could not sign in, and Retry opens it with a new ticket", async () => {
     const { send } = await openFrame();
     await send({ aoeBridge: 1, id: 0, method: "signInFailed" });

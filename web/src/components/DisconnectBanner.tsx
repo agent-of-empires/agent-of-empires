@@ -2,6 +2,7 @@ import type { ConnectionBannerState } from "../hooks/useConnectionBanner";
 import { useOnline } from "../hooks/useOnline";
 import { StrokeIcon } from "./icons";
 import { BUTTON_INLINE } from "../lib/surfaces";
+import type { AuthLockout } from "../lib/connectionState";
 
 type DisconnectBannerProps =
   | { state: Extract<ConnectionBannerState, "reconnected"> }
@@ -24,6 +25,19 @@ export function DisconnectBanner(props: DisconnectBannerProps) {
     );
   }
   return <DownBanner onRetry={props.onRetry} />;
+}
+
+/** The Daemon is up but refusing auth attempts after too many failures. */
+export function AuthLockoutBanner({ lockout }: { lockout: AuthLockout }) {
+  return (
+    <div
+      role="alert"
+      className="bg-status-error/10 border-b border-status-error/30 px-4 py-2 flex items-center justify-center gap-2 text-[13px] md:text-body text-status-error animate-fade-in"
+    >
+      <span className="w-1.5 h-1.5 rounded-full bg-status-error shrink-0" />
+      <span>{lockout.message}</span>
+    </div>
+  );
 }
 
 function DownBanner({ onRetry }: { onRetry: () => void }) {

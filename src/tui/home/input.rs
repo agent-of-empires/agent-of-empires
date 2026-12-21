@@ -6,10 +6,12 @@ use tui_input::backend::crossterm::EventHandler;
 use tui_input::Input;
 
 use super::bindings::{self, ActionId};
+use super::plugin_pages::{PageIntent, PageKey, PAGE_ENDED};
 use super::{
     live_send, DragKind, HomeView, NamespaceIntent, PendingExtensionDecision,
     PendingExtensionOffer, PermissionResponseTarget, PreviewSelection, TerminalMode, ViewMode,
 };
+use crate::plugin::ui_state::TerminalPageState;
 use crate::session::config::repo_config;
 use crate::session::config::{
     load_config, update_app_state, update_config, GroupByMode, SidebarPosition, SortOrder,
@@ -57,35 +59,9 @@ pub(super) fn web_plugin_disabled() -> bool {
 }
 
 impl HomeView {
-    /// Tools the new-session dialog and the project form offer. A runnable bundled adapter is
-    /// offered alongside the terminal agents, so a machine with none still gets
-    /// a dialog rather than the no-agents pointer, and the wizard's choice stays
-    /// selectable where native tools exist.
+    /// Tools the new-session dialog and the project form offer.
     pub(super) fn dialog_tools(&self) -> crate::tmux::AvailableTools {
-        self.dialog_tools_with_bundle(self.bundle_ready())
-    }
-
-    /// Whether the dialog offers the bundled adapter, by the rule the web form
-    /// uses. The readiness itself comes from the detection worker: probing node
-    /// here would spawn a process on the UI thread every time the dialog opens.
-    fn bundle_ready(&self) -> bool {
-        let config = load_config().ok().flatten().unwrap_or_default();
-        crate::acp::quickstart::bundled_offered(
-            &config,
-            &crate::acp::agent_policy::AgentPolicy::load(),
-            || self.bundled_ready,
-        )
-    }
-
-    pub(super) fn dialog_tools_with_bundle(
-        &self,
-        bundle_ready: bool,
-    ) -> crate::tmux::AvailableTools {
-        if !bundle_ready {
-            return self.available_tools.clone();
-        }
-        self.available_tools
-            .with_tool(crate::acp::quickstart::BUNDLED_AGENT)
+        self.available_tools.clone()
     }
 }
 
@@ -1588,6 +1564,13 @@ impl HomeView {
                         "Legacy Tool Adoption Failed",
                         &error.to_string(),
                     ));
+                }
+                None
+            }
+            "restart_plugin_view" => {
+                if let Some(page) = self.pending_page_restart.take() {
+                    self.exit_live_send_if_active();
+                    self.open_plugin_view(&page, PageIntent::Live, true);
                 }
                 None
             }
@@ -3807,7 +3790,7 @@ impl HomeView {
         match id {
             ActionId::Quit => return Some(Action::Quit),
             ActionId::Activate => {
-                if self.focus_suggestions_pane() || self.activate_plugin_page() {
+                if self.focus_suggestions_pane() || self.activate_plugin_page(PageIntent::Live) {
                     return None;
                 }
                 if self.selected_session.is_some() {
@@ -3818,7 +3801,7 @@ impl HomeView {
                 }
             }
             ActionId::ActivateAlt => {
-                if self.focus_suggestions_pane() || self.activate_plugin_page() {
+                if self.focus_suggestions_pane() || self.activate_plugin_page(PageIntent::Attach) {
                     return None;
                 }
                 // A structured view has no pane to attach, so the press opens it the way
@@ -4255,7 +4238,11 @@ impl HomeView {
         let entering = self
             .pending_native_attachment
             .as_ref()
-            .is_some_and(|pending| matches!(pending.intent, super::panes::PaneIntent::LiveSend(_)));
+            .is_some_and(|pending| matches!(pending.intent, super::panes::PaneIntent::LiveSend(_)))
+            || self
+                .pending_plugin_page
+                .as_ref()
+                .is_some_and(|pending| pending.intent == PageIntent::Live);
         if entering {
             self.cancel_native_attachment();
         }
@@ -5239,7 +5226,10 @@ impl HomeView {
         }
         self.sync_needs_you_kept();
         self.sync_sessions_filter_kept();
-        if self.selected_is_trashed() {
+        let left_live_page = self.live_page().is_some_and(|live| {
+            self.plugin_page_at_cursor().map(PageKey::of).as_ref() != Some(live)
+        });
+        if self.selected_is_trashed() || left_live_page {
             self.exit_live_send_if_active();
         }
     }
@@ -5566,17 +5556,14 @@ impl HomeView {
     }
 
     fn preview_accepts_input(&self) -> bool {
-        self.session_feed.native_interaction_available()
-            && self
-                .selected_session
-                .as_deref()
-                .and_then(|id| self.get_instance(id))
-                .is_some_and(|instance| {
-                    !instance.is_trashed()
-                        && self.active_preview_cache().session_id.as_deref()
-                            == Some(instance.id.as_str())
-                        && self.active_preview_cursor().is_some()
-                })
+        let shown = match self.selected_session.as_deref() {
+            Some(id) => self.get_instance(id).is_some_and(|i| !i.is_trashed()),
+            None => self.plugin_page_at_cursor().is_some(),
+        };
+        shown
+            && self.session_feed.native_interaction_available()
+            && self.active_preview_cache().session_id == self.preview_owner()
+            && self.active_preview_cursor().is_some()
     }
 
     /// Keep forwarded input on the current preview owner's pane.
@@ -5777,7 +5764,7 @@ impl HomeView {
             }
             return false;
         }
-        if self.selected_session.is_none() {
+        if self.preview_owner().is_none() {
             return false;
         }
         if self.selected_is_trashed() {
@@ -5790,29 +5777,7 @@ impl HomeView {
             return true;
         }
 
-        let active_cache = match self.view_mode {
-            ViewMode::Structured => &self.preview_cache,
-            ViewMode::Terminal => {
-                let terminal_mode = self
-                    .selected_session
-                    .as_ref()
-                    .and_then(|id| self.get_instance(id))
-                    .map(|inst| {
-                        if inst.is_sandboxed() {
-                            self.get_terminal_mode(&inst.id)
-                        } else {
-                            TerminalMode::Host
-                        }
-                    })
-                    .unwrap_or(TerminalMode::Host);
-                match terminal_mode {
-                    TerminalMode::Container => &self.container_terminal_preview_cache,
-                    TerminalMode::Host => &self.terminal_preview_cache,
-                }
-            }
-            ViewMode::Tool(_) => &self.tool_preview_cache,
-        };
-
+        let active_cache = self.active_preview_cache();
         let visible_height = active_cache.dimensions.1.saturating_sub(1) as usize;
         let real_max = active_cache.captured_lines.saturating_sub(visible_height) as u16;
         self.seed_preview_scroll_from_view();
@@ -5965,9 +5930,10 @@ impl HomeView {
                     return true;
                 }
             }
-            if let super::Item::PluginPage { .. } = &self.flat_items[idx] {
+            if let super::Item::PluginPage { page, .. } = &self.flat_items[idx] {
+                let approved = page.state != TerminalPageState::NeedsApproval;
                 self.exit_live_send_if_active();
-                self.context_menu = Some(ContextMenuDialog::for_plugin_page(anchor));
+                self.context_menu = Some(ContextMenuDialog::for_plugin_page(anchor, approved));
                 return true;
             }
             // The Suggested row has no session or group actions to offer.
@@ -6210,6 +6176,10 @@ impl HomeView {
             ContextMenuAction::OpenSortPicker => self.show_sort_picker(),
             ContextMenuAction::AddProject => self.open_add_project_for_selected(),
             ContextMenuAction::OpenGroupPicker => self.show_group_picker(),
+            ContextMenuAction::OpenPluginView => {
+                self.activate_plugin_page(PageIntent::Live);
+            }
+            ContextMenuAction::RestartPluginView => self.restart_plugin_view(),
             ContextMenuAction::OpenPluginPage => self.open_plugin_page_in_browser(),
             ContextMenuAction::PluginSettings => self.open_plugin_settings_at_cursor(),
             ContextMenuAction::TogglePin => {
@@ -6270,8 +6240,7 @@ impl HomeView {
         self.open_new_session_dialog_with(self.dialog_tools());
     }
 
-    /// The dialog itself, for a toolset already resolved: the gate has to see
-    /// the bundled adapter the dialog can offer, not only the native tools.
+    /// The dialog itself, for a toolset already resolved.
     pub(super) fn open_new_session_dialog_with(&mut self, tools: crate::tmux::AvailableTools) {
         if self.creating_stub_id.is_some() {
             self.info_dialog = Some(InfoDialog::new(
@@ -6863,12 +6832,19 @@ impl HomeView {
                     self.activate_selected_session()
                 }
                 Item::Group { .. } => None,
-                Item::Suggested { .. } | Item::PluginPage { .. } => {
+                Item::Suggested { .. } => {
                     self.leave_live();
                     self.cursor = abs_idx;
                     self.update_selected();
-                    if !self.activate_plugin_page() {
-                        self.focus_suggestions_pane();
+                    self.focus_suggestions_pane();
+                    None
+                }
+                // The first click opened the view; only a missing approval is left to open.
+                Item::PluginPage { page, .. } => {
+                    if page.state == TerminalPageState::NeedsApproval {
+                        self.cursor = abs_idx;
+                        self.update_selected();
+                        self.open_plugin_manager_at_cursor();
                     }
                     None
                 }
@@ -6881,10 +6857,21 @@ impl HomeView {
                 self.leave_live();
                 None
             }
-            Item::Suggested { .. } | Item::PluginPage { .. } => {
+            Item::Suggested { .. } => {
                 self.leave_live();
                 self.cursor = abs_idx;
                 self.update_selected();
+                None
+            }
+            Item::PluginPage { page, .. } => {
+                // A click on the live row leaves live mode.
+                let was_live = self.live_page() == Some(&PageKey::of(&page));
+                self.exit_live_send_if_active();
+                self.cursor = abs_idx;
+                self.update_selected();
+                if !was_live && page.state != TerminalPageState::NeedsApproval {
+                    self.activate_plugin_page(PageIntent::Live);
+                }
                 None
             }
             Item::Session { id, .. } => {
@@ -7254,7 +7241,7 @@ impl HomeView {
             }
             return false;
         }
-        if self.selected_session.is_none() {
+        if self.preview_owner().is_none() {
             return false;
         }
         if self.selected_is_trashed() {
@@ -7511,6 +7498,7 @@ impl HomeView {
             live_send::LiveSendTarget::Agent | live_send::LiveSendTarget::Tool(_) => {
                 self.paired_terminal_target(inst)
             }
+            live_send::LiveSendTarget::Page(_) => return None,
         };
         self.pending_live_send_target = target;
         Some(Action::EnterLiveSend(id))
@@ -7577,7 +7565,9 @@ impl HomeView {
                 KeyCode::Char('t') | KeyCode::Char('T') if plain => {
                     return self.swap_live_send_target(&state)
                 }
-                KeyCode::Char('|') if plain => self.toggle_split_terminal(),
+                KeyCode::Char('|') if plain && self.live_page().is_none() => {
+                    self.toggle_split_terminal()
+                }
                 // Esc, or any unbound or modified key, cancels the menu without
                 // forwarding: the leader already swallowed the keystroke, as tmux's
                 // prefix does for unknown keys.
@@ -7649,18 +7639,25 @@ impl HomeView {
         };
         let id = state.session_id.as_deref();
         let instance = id.and_then(|id| self.get_instance(id));
-        let Some(message) = instance.and_then(|inst| {
-            if self.hidden_by_filter(inst) {
-                Some(if self.hidden_as_stopped(inst) {
-                    "Live mode ended: its session is hidden (y to show)"
+        let page_gone = self.live_page().is_some_and(|live| {
+            let is_live = |item: &Item| matches!(item, Item::PluginPage { page, .. } if PageKey::of(page) == *live);
+            !self.flat_items.iter().any(is_live)
+        });
+        let page_message = page_gone.then_some("Live mode ended: the plugin page is gone");
+        let Some(message) = page_message.or_else(|| {
+            instance.and_then(|inst| {
+                if self.hidden_by_filter(inst) {
+                    Some(if self.hidden_as_stopped(inst) {
+                        "Live mode ended: its session is hidden (y to show)"
+                    } else {
+                        "Live mode ended: its session is hidden"
+                    })
                 } else {
-                    "Live mode ended: its session is hidden"
-                })
-            } else {
-                self.session_row(&inst.id)
-                    .is_none()
-                    .then_some("Live mode ended: its session is under a collapsed header")
-            }
+                    self.session_row(&inst.id)
+                        .is_none()
+                        .then_some("Live mode ended: its session is under a collapsed header")
+                }
+            })
         }) else {
             return;
         };
@@ -7693,7 +7690,10 @@ impl HomeView {
     /// because the surface that took over has already sized the window and re-asserting
     /// `window-size latest` would stomp it.
     pub(in crate::tui) fn teardown_live_send(&mut self) {
-        let live_session_id = self.live_send.take().and_then(|state| state.session_id);
+        let live_pane = self
+            .live_send
+            .take()
+            .map(|state| state.session_id.unwrap_or(state.tmux_name));
         self.live_send_worker = None;
         // Leave the capture worker running: the same pane is still previewed, just at the
         // idle cadence, which the render reconcile retunes.
@@ -7708,8 +7708,8 @@ impl HomeView {
         self.live_send_ctrl_c_flash_until = None;
         // Live mode just owned the pane's size, so the non-live preview must re-assert its
         // geometry on the next render now that the header is visible again.
-        if let Some(id) = &live_session_id {
-            self.clear_preview_pane_sync(id);
+        if let Some(key) = &live_pane {
+            self.clear_preview_pane_sync(key);
         }
         self.reseat_cursor_after_rebuild();
         // A live-mode highlight pins to the live-resized pane coords, and exiting reflows
@@ -7742,6 +7742,7 @@ impl HomeView {
                     .session_name()
                     .to_string()
             }
+            live_send::LiveSendTarget::Page(_) => return None,
         };
         if current_name != state.tmux_name {
             return Some("Session was renamed while live mode was active.");
@@ -7759,6 +7760,17 @@ impl HomeView {
     ///
     /// The caller shows the message verbatim, so phrase it as a user-facing sentence.
     fn live_send_drift_reason(&self, state: &live_send::LiveSendState) -> Option<&'static str> {
+        // The daemon may have created the pane after this process's last scan, so a
+        // cached miss is not evidence of death (the asymmetry documented on
+        // `session_exists`). Confirm with a live probe; Unknown stays put.
+        let pane_gone = || {
+            !crate::tmux::session_exists(&state.tmux_name)
+                && crate::tmux::probe_session_existence(&state.tmux_name)
+                    == crate::tmux::SessionExistence::Absent
+        };
+        if matches!(state.target, live_send::LiveSendTarget::Page(_)) {
+            return pane_gone().then_some(PAGE_ENDED);
+        }
         let instance = self.get_instance(state.session_id.as_deref()?);
         if let Some(reason) = Self::live_send_projection_drift_reason(instance, state) {
             return Some(reason);
@@ -7766,14 +7778,8 @@ impl HomeView {
         let inst = instance?;
         use crate::session::{AuxiliaryTarget, PanePresence};
         let gone = match &state.target {
-            live_send::LiveSendTarget::Agent => {
-                // The daemon may have created the pane after this process's last scan, so a
-                // cached miss is not evidence of death (the asymmetry documented on
-                // `session_exists`). Confirm with a live probe; Unknown stays put.
-                !crate::tmux::session_exists(&state.tmux_name)
-                    && crate::tmux::probe_session_existence(&state.tmux_name)
-                        == crate::tmux::SessionExistence::Absent
-            }
+            live_send::LiveSendTarget::Agent => pane_gone(),
+            live_send::LiveSendTarget::Page(_) => return None,
             live_send::LiveSendTarget::Terminal => matches!(
                 inst.auxiliary_presence(&AuxiliaryTarget::Host { index: 0 }),
                 PanePresence::Absent | PanePresence::Dead
@@ -7846,7 +7852,9 @@ impl HomeView {
             self.teardown_live_send();
             self.info_dialog = Some(InfoDialog::new(
                 "Live mode ended",
-                if shell_took_over {
+                if matches!(state.target, live_send::LiveSendTarget::Page(_)) {
+                    PAGE_ENDED
+                } else if shell_took_over {
                     "The agent is gone. Its pane now runs a shell."
                 } else {
                     "Can no longer confirm the agent in the original pane."
@@ -8106,6 +8114,7 @@ impl HomeView {
                 true
             }
             live_send::LiveSendTarget::Tool(_) => true,
+            live_send::LiveSendTarget::Page(_) => false,
         };
         if !ready {
             return None;
