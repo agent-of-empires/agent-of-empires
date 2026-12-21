@@ -205,11 +205,11 @@ impl Session {
                     outcome = async {
                         completion.wait_for(Option::is_some).await.expect("shared owns the completion sender").clone().unwrap()
                     } => {
-                        let parked = self.finish_adopted_turn(outcome).await;
+                        let finished = self.finish_adopted_turn(outcome).await;
                         shared.adopted_completion_tx.send_replace(None);
                         shared.runner_completion_pending.store(false, Ordering::Release);
                         shared.local_prompt_settled.notify_waiters();
-                        if parked {
+                        if finished? {
                             break;
                         }
                         continue;
@@ -384,11 +384,12 @@ impl Session {
         }
     }
 
-    /// Finish the adopted turn, returning whether it must park for a rate limit.
+    /// Finish the adopted turn, returning whether it must park for a rate limit,
+    /// or the error that ends the connection on a missing login.
     pub(super) async fn finish_adopted_turn(
         &self,
         outcome: crate::acp::control_protocol::PromptOutcome,
-    ) -> bool {
+    ) -> Result<bool, agent_client_protocol::Error> {
         let shared = &self.shared;
         // A live notification can open the next turn only after this terminal is queued.
         let _admission = shared.aoe.lifecycle_gate.lock().await;
@@ -396,13 +397,20 @@ impl Session {
         if !shared.adopted_turn_active.swap(false, Ordering::Relaxed)
             || !shared.prompt_in_flight.load(Ordering::Relaxed)
         {
-            return false;
+            return Ok(false);
         }
         let completion_reason = control_outcome_reason(&outcome);
-        let result = prompt_outcome_to_response(outcome);
+        let mut result = prompt_outcome_to_response(outcome);
         let cancelled = shared.cancel_deadline.lock().unwrap().is_some();
         let rate_limit = self.shared.completion_rate_limit(&result, cancelled);
         let parked = rate_limit.is_some();
+        // As for a local prompt, a login needs a fresh adapter.
+        if let (Err(error), false) = (&mut result, parked) {
+            if shared.mark_sign_in_failure(error) {
+                shared.prompt_in_flight.store(false, Ordering::Release);
+                return Err(error.clone());
+            }
+        }
         let prompt_failed = !parked && result.is_err();
         let claimed = if prompt_failed {
             shared.terminal_claim.claim_failed()
@@ -410,7 +418,7 @@ impl Session {
             shared.terminal_claim.claim()
         };
         if !claimed {
-            return false;
+            return Ok(false);
         }
         shared.between_prompt.deactivate();
         *shared.cancel_deadline.lock().unwrap() = None;
@@ -431,7 +439,7 @@ impl Session {
         shared.prompt_in_flight.store(false, Ordering::Release);
         shared.reset_message_dedup();
         shared.publish_terminal(owner, reason, preceding).await;
-        parked
+        Ok(parked)
     }
 
     /// Claim an idle terminal without overriding an already-completed turn.

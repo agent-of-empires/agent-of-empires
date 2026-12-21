@@ -1376,6 +1376,26 @@ mod tests {
         .expect("adopted completion must settle under event backpressure");
     }
 
+    /// An adopted turn that fails on a missing login ends the connection, as a local one does.
+    #[tokio::test]
+    async fn an_adopted_sign_in_failure_ends_the_connection() {
+        let mut peer = PromptControlPeer::new().await;
+        let consumer = peer.take_consumer().await;
+        consumer.queue(PromptOutcome::Error {
+            code: -32000,
+            message: "Authentication required".into(),
+            data: None,
+        });
+        let error = tokio::time::timeout(Duration::from_secs(5), consumer.run())
+            .await
+            .expect("the connection ends")
+            .unwrap_err();
+        assert!(crate::acp::acp_client::is_authentication_failure(
+            &error.message
+        ));
+        assert!(!peer.terminal.claimed());
+    }
+
     #[tokio::test]
     async fn an_oversized_local_prompt_is_not_sent_and_the_same_control_accepts_the_next_prompt() {
         let mut peer = PromptControlPeer::new().await;

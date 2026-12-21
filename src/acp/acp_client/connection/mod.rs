@@ -210,6 +210,7 @@ impl PromptTestSession {
             .unwrap()
             .finish_adopted_turn(outcome)
             .await
+            .expect("adopted turn ends without a missing login")
     }
 
     pub(super) async fn remote_message(&self, notification: serde_json::Value) {

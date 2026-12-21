@@ -921,6 +921,15 @@ impl Shared {
         }
     }
 
+    /// Whether a failed prompt reports a missing login, naming it as one for text consumers.
+    pub(super) fn mark_sign_in_failure(&self, error: &mut agent_client_protocol::Error) -> bool {
+        let auth_required = self.prompt_needs_auth(error);
+        if auth_required && !crate::acp::acp_client::is_authentication_failure(&error.message) {
+            error.message = format!("Authentication required: {}", error.message);
+        }
+        auth_required
+    }
+
     /// Only rejections are retained (#3152); every observation is logged as
     /// the breadcrumb for a wrong reset time.
     fn capture_rate_limit(&self, update: &SessionUpdate) {
