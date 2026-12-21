@@ -36,6 +36,7 @@ const isGitPath = (path: string) => path.split("/").some((part) => part.toLowerC
 const ROW =
   "w-full flex items-center gap-1.5 pr-3 py-1 max-md:py-2.5 text-left font-mono md:text-meta max-md:text-[13px]";
 const indent = (depth: number) => ({ paddingLeft: `${depth * 16 + 12}px` });
+const MAX_MATCHES = 500;
 /** The filter per Session for this page load, kept like the open folders when a phone switches views. */
 const filterBySession = new Map<string, string>();
 
@@ -57,7 +58,7 @@ function ProjectTree({
 }: Props & { sessionId: string }) {
   const { settings } = useWebSettings();
   const canEdit = settings.fileEditing && !readOnly;
-  const { root, rows, loaded, isLoaded, status, setOpen, reveal, load, refresh, relocate } = useFileTree(sessionId);
+  const { root, rows, loaded, status, setOpen, reveal, load, refresh, relocate } = useFileTree(sessionId);
   // Unopened folders are searched through the project index, which skips hidden and ignored files.
   const index = useFilesIndex(sessionId);
   const [filter, setFilterState] = useState(() => filterBySession.get(sessionId) ?? "");
@@ -76,14 +77,17 @@ function ProjectTree({
   const rowRefs = useRef<(HTMLButtonElement | null)[]>([]);
 
   const query = filter.trim().toLowerCase();
-  const shown: TreeRow[] = useMemo(() => {
-    if (!query) return rows;
-    // The index is read once, so a file moved or deleted since stays in it.
-    const unopened = index.files.filter((path) => !isLoaded(parentOf(path)));
-    return [...loaded, ...unopened.map((path) => ({ path, kind: "file" as const }))]
+  const matches: TreeRow[] = useMemo(() => {
+    if (!query) return [];
+    const known = new Set(loaded.map((entry) => entry.path));
+    return [
+      ...loaded,
+      ...index.files.filter((path) => !known.has(path)).map((path) => ({ path, kind: "file" as const })),
+    ]
       .filter((entry) => entry.path.toLowerCase().includes(query))
       .map((entry) => ({ ...entry, name: entry.path, depth: 0, expanded: false }));
-  }, [query, loaded, isLoaded, index.files, rows]);
+  }, [query, loaded, index.files]);
+  const shown = query ? matches.slice(0, MAX_MATCHES) : rows;
 
   const fail = (action: string, error?: string) =>
     toastBus.handler?.error(`Couldn't ${action}${error ? `: ${error}` : ""}`);
@@ -108,8 +112,13 @@ function ProjectTree({
     const edits = unsavedEdits(from);
     if (edits === "saving" || (edits && !window.confirm(`Discard unsaved file changes in ${from}?`))) return;
     const result = await moveSessionEntry(sessionId, from, to);
-    if (!result.ok) return fail(`move ${from}`, result.error);
+    if (!result.ok) {
+      // A lost response may hide a move that happened.
+      refresh();
+      return fail(`move ${from}`, result.error);
+    }
     discardFileEditsWithin(sessionId, from);
+    index.reload();
     relocate(from, to);
     load(parentOf(from));
     load(parentOf(to));
@@ -147,6 +156,7 @@ function ProjectTree({
       return fail(`delete ${row.path}`, result.error);
     }
     discardFileEditsWithin(sessionId, row.path);
+    index.reload();
     relocate(row.path, null);
     load(parentOf(row.path));
     onEntryDeleted?.(row.path);
@@ -351,6 +361,11 @@ function ProjectTree({
           </div>
         ))}
         {!query && status("") === "truncated" && folderNote("", 0)}
+        {matches.length > MAX_MATCHES && (
+          <div className={`${ROW} text-text-dim`} style={indent(0)}>
+            Showing the first {MAX_MATCHES} of {matches.length.toLocaleString()} matches
+          </div>
+        )}
       </>
     );
   };

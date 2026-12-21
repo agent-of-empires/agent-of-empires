@@ -8,8 +8,9 @@ import { toastBus, type ToastApi } from "../../lib/toastBus";
 import { fileDraftKey, getFileDraft, setFileDraft } from "../../lib/fileEditGuard";
 
 const listing = (entries: api.DirEntry[]): api.DirListing => ({ entries, truncated: false });
-/** The project index the filter searches for folders not opened yet. */
-const indexResponse = () => new Response(JSON.stringify({ files: ["docs/guide.md"] }));
+/** The project index the filter searches for folders not opened yet; a test may change it, as the agent would. */
+let indexed: string[] = [];
+const indexResponse = () => new Response(JSON.stringify({ files: indexed }));
 /** An unsaved edit of `path`, as the editor leaves it, open or not. */
 const draft = (session: string, path: string) => {
   const key = fileDraftKey(session, path);
@@ -31,6 +32,7 @@ beforeEach(() => {
         ])
       : listing([{ name: "main.rs", kind: "file" }]),
   );
+  indexed = ["docs/guide.md", "src/new.rs"];
   vi.spyOn(globalThis, "fetch").mockImplementation(async () => indexResponse());
 });
 afterEach(() => {
@@ -51,9 +53,12 @@ describe("FilesPane", () => {
     expect(api.listSessionDir).toHaveBeenCalledWith("s1", "src");
     expect(onOpenFile).toHaveBeenCalledWith("src/main.rs");
 
-    // The filter also finds files in folders not opened yet.
+    // The filter also finds files in folders not opened yet, and ones added to a folder opened and closed before.
+    fireEvent.click(screen.getByRole("button", { name: "src" }));
     fireEvent.change(screen.getByRole("textbox", { name: "Filter files" }), { target: { value: "guide" } });
     expect(await screen.findByRole("button", { name: "docs/guide.md" })).toBeTruthy();
+    fireEvent.change(screen.getByRole("textbox", { name: "Filter files" }), { target: { value: "new" } });
+    expect(await screen.findByRole("button", { name: "src/new.rs" })).toBeTruthy();
   });
 
   it("offers changes only with editing on, and renames through the Daemon", async () => {
@@ -115,6 +120,7 @@ describe("FilesPane", () => {
     // A file found through the index goes once deleted, though the index itself is not refetched.
     fireEvent.change(screen.getByRole("textbox", { name: "Filter files" }), { target: { value: "guide" } });
     fireEvent.keyDown(await screen.findByRole("button", { name: "docs/guide.md" }), { key: "Delete" });
+    indexed = [];
     fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Delete" }));
     await waitFor(() => expect(del).toHaveBeenCalledWith("s4", "docs/guide.md"));
     await waitFor(() => expect(screen.queryByRole("button", { name: "docs/guide.md" })).toBeNull());

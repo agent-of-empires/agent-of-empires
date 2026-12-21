@@ -56,8 +56,11 @@ export function useFileTree(sessionId: string) {
     [fetchFolder],
   );
 
+  // Collapsed folders drop their listings, so neither they nor the filter show what changed since; expanding reloads them.
   const refresh = useCallback(() => {
-    for (const path of ["", ...expanded]) load(path);
+    const open = new Set(["", ...expanded]);
+    setFolders((prev) => new Map([...prev].filter(([path]) => open.has(path))));
+    for (const path of open) load(path);
   }, [expanded, load]);
 
   useEffect(() => {
@@ -139,9 +142,6 @@ export function useFileTree(sessionId: string) {
     [folders],
   );
 
-  /** Whether `dir` has a listing; it then answers for its entries over the project index. */
-  const isLoaded = useCallback((dir: string) => typeof folders.get(dir) === "object", [folders]);
-
   /** What an open folder shows besides its entries. */
   const status = useCallback(
     (path: string): "loading" | "error" | "truncated" | null => {
@@ -158,7 +158,6 @@ export function useFileTree(sessionId: string) {
     root: root === undefined ? "loading" : typeof root === "object" ? "ready" : root,
     rows,
     loaded,
-    isLoaded,
     status,
     setOpen,
     reveal,
