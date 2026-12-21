@@ -2518,15 +2518,38 @@ export async function editServerQueuedPrompt(
   }
 }
 
-/** Remove one queued prompt (DELETE /queue/{id}). */
+/** Remove one queued prompt (DELETE /queue/{id}); `removal` names it for `keepServerQueuedPrompt`. */
 export async function removeServerQueuedPrompt(
   sessionId: string,
   promptId: string,
-): Promise<"removed" | "gone" | "failed"> {
+  removal?: string,
+): Promise<"removed" | "gone" | "withdrawn" | "failed"> {
+  const query = removal === undefined ? "" : `?removal=${encodeURIComponent(removal)}`;
   try {
-    const response = await fetch(queuePath(sessionId, promptId), { method: "DELETE" });
+    const response = await fetch(`${queuePath(sessionId, promptId)}${query}`, { method: "DELETE" });
     if (response.ok) return "removed";
+    if (response.status === 409 && response.headers.get("AoE-Error-Code") === "queue_removal_withdrawn") {
+      return "withdrawn";
+    }
     return response.status === 404 ? "gone" : "failed";
+  } catch {
+    return "failed";
+  }
+}
+
+/**
+ * Withdraw unanswered removals of one row (POST /queue/{id}/keep). Once it answers, none of
+ * them can change the row; the answer says whether the row is still queued.
+ */
+export async function keepServerQueuedPrompt(
+  sessionId: string,
+  promptId: string,
+  removals: readonly string[],
+): Promise<boolean | "failed"> {
+  try {
+    const response = await fetch(`${queuePath(sessionId, promptId)}/keep`, jsonInit("POST", { removals }));
+    if (response.ok) return ((await response.json()) as { queued?: unknown }).queued === true;
+    return response.status === 404 ? false : "failed";
   } catch {
     return "failed";
   }

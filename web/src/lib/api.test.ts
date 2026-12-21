@@ -306,6 +306,16 @@ const requestCases: RequestCase[] = [
     { body: { text: "edited" }, result: "saved" },
   ],
   ["DELETE /api/sessions/a%2Fb/queue/c%20d", () => api.removeServerQueuedPrompt("a/b", "c d"), { result: "removed" }],
+  [
+    "DELETE /api/sessions/s1/queue/q1?removal=t%2F1",
+    () => api.removeServerQueuedPrompt("s1", "q1", "t/1"),
+    { result: "removed" },
+  ],
+  [
+    "POST /api/sessions/s1/queue/q1/keep",
+    () => api.keepServerQueuedPrompt("s1", "q1", ["t1"]),
+    { body: { removals: ["t1"] }, respond: json({ queued: true }), result: true },
+  ],
   ["GET /api/devices", () => api.fetchDevices()],
   ["DELETE /api/login/sessions/sess%2F1", () => api.revokeDevice("sess/1"), { result: true }],
   ["POST /api/login/logout-all", () => api.signOutAllDevices(), { result: true }],
@@ -1051,6 +1061,22 @@ describe("removeServerQueuedPrompt", () => {
     expect(await remove()).toBe("failed");
     fetchSpy.mockRejectedValueOnce(new TypeError("offline"));
     expect(await remove()).toBe("failed");
+    fetchSpy.mockResolvedValueOnce(
+      new Response(null, { status: 409, headers: { "AoE-Error-Code": "queue_removal_withdrawn" } }),
+    );
+    expect(await remove()).toBe("withdrawn");
+  });
+
+  it("reads keep's answer, and a missing row as not queued", async () => {
+    const keep = () => api.keepServerQueuedPrompt("s1", "q1", ["t1"]);
+    fetchSpy.mockResolvedValueOnce(json({ queued: false }));
+    expect(await keep()).toBe(false);
+    fetchSpy.mockResolvedValueOnce(new Response("not found", { status: 404 }));
+    expect(await keep()).toBe(false);
+    fetchSpy.mockResolvedValueOnce(new Response("busy", { status: 503 }));
+    expect(await keep()).toBe("failed");
+    fetchSpy.mockRejectedValueOnce(new TypeError("offline"));
+    expect(await keep()).toBe("failed");
   });
 });
 

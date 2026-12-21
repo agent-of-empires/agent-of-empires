@@ -1630,6 +1630,9 @@ describe("server queue", () => {
   // One per request, then "ok". "lost" removes the row and loses the reply, "stalled" never
   // answers; a status or "network" leaves the row queued.
   let queueRemovalReplies: ("ok" | "lost" | "stalled" | "network" | number)[];
+  // Removal tokens a keep withdrew; a keep waits for queueKeepHeld when set.
+  let withdrawnRemovals: Set<string>;
+  let queueKeepHeld: Promise<void> | null;
   let clearReply: "ok" | "refused" | "lost" | "network" | number;
   let promptReplyHeld: Promise<void> | null;
   // Holds a PATCH before it is applied.
@@ -1661,6 +1664,8 @@ describe("server queue", () => {
     dropQueuePostReply = false;
     queueRemovalHeld = null;
     queueRemovalReplies = [];
+    withdrawnRemovals = new Set();
+    queueKeepHeld = null;
     clearReply = "ok";
     promptReplyHeld = null;
     queuePatchHeld = null;
@@ -1678,6 +1683,14 @@ describe("server queue", () => {
           if (queueListFails) return new Response("unavailable", { status: 503 });
           const list = () => json([...queue.values()].sort((a, b) => a.seq - b.seq));
           return queueListHeld ? queueListHeld.then(list) : list();
+        }
+        if (method === "POST" && url.endsWith("/keep")) {
+          const { removals } = JSON.parse(body!) as { removals: string[] };
+          const answer = () => {
+            for (const token of removals) withdrawnRemovals.add(token);
+            return json({ queued: queue.has(decodeURIComponent(item!)) });
+          };
+          return queueKeepHeld ? queueKeepHeld.then(answer) : answer();
         }
         if (method === "POST" && queuePostUncommitted) {
           const parsed = JSON.parse(body!) as { id: string; text: string };
@@ -1714,6 +1727,10 @@ describe("server queue", () => {
         if ((method === "DELETE" && item) || (method === "PATCH" && !item)) {
           const apply = () => {
             if (item) {
+              const token = new URL(url, "http://dashboard").searchParams.get("removal");
+              if (token && withdrawnRemovals.has(token)) {
+                return new Response(null, { status: 409, headers: { "AoE-Error-Code": "queue_removal_withdrawn" } });
+              }
               const reply = queueRemovalReplies.shift() ?? "ok";
               if (reply === "stalled") return new Promise<Response>(() => {});
               if (reply === "network") throw new TypeError("connection lost");
@@ -3615,13 +3632,20 @@ describe("server queue", () => {
     hook.unmount();
   });
 
-  it("reports a removal that gets no answer, holds edits until it settles, and drops the row if it comes late", async () => {
+  it("withdraws a removal that gets no answer, then saves an edit the late DELETE cannot remove", async () => {
     vi.useFakeTimers();
     serverQueue.set("q1", row("q1", "first"));
     const hook = await openSession("sess-remove-late");
     const release = Promise.withResolvers<void>();
     queueRemovalHeld = release.promise;
+    const keep = Promise.withResolvers<void>();
+    queueKeepHeld = keep.promise;
     const shown = () => hook.result.current.state.queuedPrompts.map((q) => q.id);
+    const edit = async (text: string) => {
+      let saved: boolean | undefined;
+      await act(async () => void (saved = await hook.result.current.editQueuedPrompt("q1", text)));
+      return saved;
+    };
     await act(async () => hook.result.current.removeQueuedPrompt("q1"));
     // Another tab queues a row; the re-list after the deadline must not wait for the DELETE.
     serverQueue.set("q2", row("q2", "second"));
@@ -3630,52 +3654,53 @@ describe("server queue", () => {
     expect(hook.result.current.state.interactionError?.message).toBe(REMOVE_FAILED);
     expect(shown()).toEqual(["q1", "q2"]);
     expect(hook.result.current.state.unresolvedRemovals).toEqual(["q1"]);
-    expect(calls.filter((c) => c.method === "DELETE")).toHaveLength(1);
-    let saved: boolean | undefined;
-    await act(async () => void (saved = await hook.result.current.editQueuedPrompt("q1", "first, edited")));
-    expect(saved).toBe(false);
+    expect(await edit("refused")).toBe(false);
     expect(calls.filter((c) => c.method === "PATCH")).toHaveLength(0);
 
+    await act(async () => keep.resolve());
+    await flushAsync();
+    expect(hook.result.current.state.unresolvedRemovals).toEqual([]);
+    expect(await edit("first, edited")).toBe(true);
     await act(async () => release.resolve());
     await flushAsync();
-    expect(shown()).toEqual(["q2"]);
-    expect(hook.result.current.state.unresolvedRemovals).toEqual([]);
-    expect(hook.result.current.state.interactionError).toBeNull();
+    expect(shown()).toEqual(["q1", "q2"]);
+    expect(serverQueue.get("q1")?.text).toBe("first, edited");
+    expect(hook.result.current.state.interactionError?.message).toBe(REMOVE_FAILED);
     hook.unmount();
   });
 
   it.each([
-    ["fails, and the retry removes it", 2],
-    ["finds the row gone", 1],
-  ] as const)("settles a first removal that %s after the deadline", async (_, deletes) => {
+    ["still queued", true],
+    ["gone", false],
+  ] as const)("settles an unanswered removal by asking whether the row is %s", async (_, queued) => {
     vi.useFakeTimers();
     serverQueue.set("q1", row("q1", "first"));
-    const hook = await openSession("sess-remove-late-failure");
-    const release = Promise.withResolvers<void>();
-    queueRemovalHeld = release.promise;
-    if (deletes === 2) queueRemovalReplies = [500];
+    const hook = await openSession(`sess-remove-keep-${queued}`);
+    queueRemovalHeld = new Promise<void>(() => {});
+    const keep = Promise.withResolvers<void>();
+    queueKeepHeld = keep.promise;
     await act(async () => hook.result.current.removeQueuedPrompt("q1"));
     await act(() => vi.advanceTimersByTimeAsync(WRITE_RECEIPT_DEADLINE_MS));
     await flushAsync();
-    expect(hook.result.current.state.queuedPrompts.map((q) => q.id)).toEqual(["q1"]);
-    expect(hook.result.current.state.interactionError?.message).toBe(REMOVE_FAILED);
-    if (deletes === 1) serverQueue.delete("q1");
+    if (!queued) serverQueue.delete("q1");
 
-    await act(async () => release.resolve());
+    await act(async () => keep.resolve());
     await flushAsync();
-    expect(calls.filter((c) => c.method === "DELETE")).toHaveLength(deletes);
-    expect(hook.result.current.state.queuedPrompts).toEqual([]);
-    expect(hook.result.current.state.interactionError).toBeNull();
+    expect(calls.filter((c) => c.method === "DELETE")).toHaveLength(1);
+    expect(hook.result.current.state.queuedPrompts.map((q) => q.id)).toEqual(queued ? ["q1"] : []);
+    expect(hook.result.current.state.interactionError?.message ?? null).toBe(queued ? REMOVE_FAILED : null);
+    expect(hook.result.current.state.unresolvedRemovals).toEqual([]);
     hook.unmount();
   });
 
-  it("clears only its own warning when a removal succeeds late", async () => {
+  it("clears only its own warning when an unanswered removal settles", async () => {
     vi.useFakeTimers();
     serverQueue.set("q1", row("q1", "first"));
     serverQueue.set("q2", row("q2", "second"));
     const hook = await openSession("sess-remove-late-other");
-    const release = Promise.withResolvers<void>();
-    queueRemovalHeld = release.promise;
+    queueRemovalHeld = new Promise<void>(() => {});
+    const keep = Promise.withResolvers<void>();
+    queueKeepHeld = keep.promise;
     await act(async () => hook.result.current.removeQueuedPrompt("q1"));
     await act(() => vi.advanceTimersByTimeAsync(WRITE_RECEIPT_DEADLINE_MS));
     queueRemovalHeld = null;
@@ -3684,11 +3709,30 @@ describe("server queue", () => {
     await flushAsync();
     expect(hook.result.current.state.interactionError?.message).toBe(REMOVE_FAILED);
 
-    await act(async () => release.resolve());
+    serverQueue.delete("q1");
+    await act(async () => keep.resolve());
     await flushAsync();
     expect(hook.result.current.state.queuedPrompts.map((q) => q.id)).toEqual(["q2"]);
     expect(hook.result.current.state.interactionError?.message).toBe(REMOVE_FAILED);
     hook.unmount();
+  });
+
+  it("shows a held removal again in a state rebuilt from the cache", async () => {
+    vi.useFakeTimers();
+    serverQueue.set("q1", row("q1", "first"));
+    const sid = "sess-remove-rebuilt";
+    const first = await openSession(sid);
+    queueRemovalHeld = new Promise<void>(() => {});
+    queueKeepHeld = new Promise<void>(() => {});
+    await act(async () => first.result.current.removeQueuedPrompt("q1"));
+    await act(() => vi.advanceTimersByTimeAsync(WRITE_RECEIPT_DEADLINE_MS));
+    await flushAsync();
+    first.unmount();
+    cacheSet(sid, { ...cacheGet(sid)!, unresolvedRemovals: [] });
+
+    const second = await openSession(sid);
+    expect(second.result.current.state.unresolvedRemovals).toEqual(["q1"]);
+    second.unmount();
   });
 
   // The caller would otherwise follow an id whose turn never comes.

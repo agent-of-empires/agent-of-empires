@@ -23,6 +23,7 @@ import {
   listServerQueue,
   loadStoredAttachment,
   removeServerQueuedPrompt,
+  keepServerQueuedPrompt,
   reportAcpInteraction,
   setSessionSnooze,
   WRITE_RECEIPT_DEADLINE_MS,
@@ -580,9 +581,13 @@ async function postQueuedRow(
   }
   // A removal can reach the server before the POST.
   if (entry.removed.has(row.id)) {
-    const removal = removeServerQueuedPrompt(sessionId, row.id);
-    holdEditsDuring(sessionId, row.id, removal);
-    if ((await removal) !== "removed") return "confirmed";
+    const removal = newRandomId();
+    const settled = beforeDeadline(
+      removeServerQueuedPrompt(sessionId, row.id, removal),
+      WRITE_RECEIPT_DEADLINE_MS,
+    ).then(async (answer) => answer ?? ((await withdrawRemovals(sessionId, row.id, [removal])) ? "withdrawn" : "gone"));
+    holdEditsDuring(sessionId, row.id, settled);
+    if ((await settled) !== "removed") return "confirmed";
     // The removal that came first may have failed and put the row back.
     bumpQueueMutations();
     dispatchQueueAction(sessionId, { kind: "dequeue_prompt", id: row.id });
@@ -728,7 +733,7 @@ function trackQueueWrite(sessionId: string, write: Promise<unknown>, editId?: st
 }
 
 // Rows whose DELETE is unanswered: an edit saved now could be removed with the row. Unlike
-// queueWrites, list hydration does not wait for these, since a DELETE may never answer.
+// queueWrites, list hydration does not wait for these, since an answer may never come.
 const queueRemovalHolds = new Map<string, Map<string, number>>();
 
 function holdEditsDuring(sessionId: string, id: string, removal: Promise<unknown>): void {
@@ -745,6 +750,16 @@ function holdEditsDuring(sessionId: string, id: string, removal: Promise<unknown
     dispatchQueueAction(sessionId, { kind: "removal_unresolved", id, unresolved: false });
   };
   void removal.then(release, release);
+}
+
+/** Asks until the Daemon says whether the row is still queued; then none of `removals` can change it. */
+async function withdrawRemovals(sessionId: string, id: string, removals: readonly string[]): Promise<boolean> {
+  for (let attempt = 0; ; attempt++) {
+    const queued = await beforeDeadline(keepServerQueuedPrompt(sessionId, id, removals), WRITE_RECEIPT_DEADLINE_MS);
+    if (typeof queued === "boolean") return queued;
+    const wait = QUEUE_LIST_RETRY_MS[Math.min(attempt, QUEUE_LIST_RETRY_MS.length - 1)];
+    await new Promise((resolve) => setTimeout(resolve, wait));
+  }
 }
 
 /** Waits before re-listing after a failed queue list; then the next poll change or turn retries. */
@@ -1224,27 +1239,27 @@ export function useAcpSession(
         dispatchQueueAction(sessionId, { kind: "dequeue_prompt", id });
       };
       const remove = async () => {
-        let request = removeServerQueuedPrompt(sessionId, id);
-        let result = await beforeDeadline(request, WRITE_RECEIPT_DEADLINE_MS);
+        const removals: string[] = [];
+        const attempt = () => {
+          const removal = newRandomId();
+          removals.push(removal);
+          return beforeDeadline(removeServerQueuedPrompt(sessionId, id, removal), WRITE_RECEIPT_DEADLINE_MS);
+        };
+        let result = await attempt();
         // The queue list omits a row during its handoff; a second DELETE waits for the outcome, and
         // answers "gone" when only the first response was lost.
-        const retried = result === "failed";
-        if (retried) {
-          request = removeServerQueuedPrompt(sessionId, id);
-          result = await beforeDeadline(request, WRITE_RECEIPT_DEADLINE_MS);
-        }
+        if (result === "failed") result = await attempt();
         if (result === "removed" || result === "gone") return settle(result);
         const owner = `remove:${id}:${++queueRemovals}`;
-        if (result !== "failed") {
-          const late = request.then(async (first) => {
-            // A first DELETE that fails after the deadline still gets its second one.
-            const answer = first === "failed" && !retried ? await removeServerQueuedPrompt(sessionId, id) : first;
-            if (answer === "failed") return;
+        if (result === undefined) {
+          // Withdraw every DELETE sent, so none can remove an edit made once this settles.
+          const settled = withdrawRemovals(sessionId, id, removals).then((queued) => {
+            if (queued) return;
             bumpQueueMutations();
-            settle(answer);
+            settle("gone");
             dispatchQueueAction(sessionId, { kind: "clear_error", owner });
           });
-          holdEditsDuring(sessionId, id, late);
+          holdEditsDuring(sessionId, id, settled);
         }
         if (row && !held) showServerQueued(sessionId, id, row.text, row.attachments);
         dispatchQueueAction(sessionId, { kind: "error", message: QUEUE_REMOVE_FAILED, owner });
@@ -1254,6 +1269,13 @@ export function useAcpSession(
     },
     [sessionId, queuedPromptsRef],
   );
+
+  // A state rebuilt from the cache starts without the rows this tab still holds.
+  useEffect(() => {
+    for (const id of queueRemovalHolds.get(sessionId ?? "")?.keys() ?? []) {
+      dispatch({ kind: "removal_unresolved", id, unresolved: true });
+    }
+  }, [sessionId]);
 
   const editQueuedPrompt = useCallback(
     async (id: string, text: string): Promise<boolean> => {
