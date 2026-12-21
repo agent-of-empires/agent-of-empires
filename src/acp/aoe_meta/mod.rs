@@ -616,6 +616,11 @@ impl Envelope {
                 return Err(EnvelopeError::ToolPresentationTooLong(field));
             }
         }
+        if self.v < 4 && (self.rate_limit.is_some() || self.turn_error.is_some()) {
+            return Err(EnvelopeError::Malformed(
+                "rate_limit and turn_error need v 4".into(),
+            ));
+        }
         if let Some(task) = &self.background_task {
             validate_run("background_task", &task.id, task.state, task.ttl_ms)?;
             if task.state == RunState::Started
@@ -747,14 +752,15 @@ pub struct Contract {
 pub fn schema_json() -> String {
     let mut schema =
         serde_json::to_value(schemars::schema_for!(Contract)).expect("schema serializes");
-    split_v3_presentation(&mut schema);
+    split_v3(&mut schema);
     let mut out = serde_json::to_string_pretty(&schema).expect("schema serializes");
     out.push('\n');
     out
 }
 
-/// Matches `Envelope::validate`: a v3 `tool_presentation` has no `role` and no limits.
-fn split_v3_presentation(schema: &mut serde_json::Value) {
+/// Matches `Envelope::validate`: a v3 `tool_presentation` has no `role` and no limits,
+/// and a v3 frame has no `rate_limit` or `turn_error`.
+fn split_v3(schema: &mut serde_json::Value) {
     let defs = &mut schema["$defs"];
     let mut v3 = defs["ToolPresentation"].clone();
     let props = v3["properties"]
@@ -775,7 +781,10 @@ fn split_v3_presentation(schema: &mut serde_json::Value) {
         serde_json::json!({"anyOf": [{"$ref": "#/$defs/ToolPresentationV3"}, {"type": "null"}]});
     envelope["properties"]["tool_presentation"] = serde_json::json!(true);
     envelope["if"] = serde_json::json!({"properties": {"v": {"const": 3}}});
-    envelope["then"] = serde_json::json!({"properties": {"tool_presentation": v3}});
+    let null = serde_json::json!({"type": "null"});
+    envelope["then"] = serde_json::json!({"properties": {
+        "tool_presentation": v3, "rate_limit": null, "turn_error": null
+    }});
     envelope["else"] = serde_json::json!({"properties": {"tool_presentation": v4}});
 }
 
@@ -862,7 +871,7 @@ mod tests {
             ("minimal", json!({"v": 4, "key": "k"}), None),
             (
                 "wrong version",
-                json!({"v": 3, "key": "k"}),
+                json!({"v": 2, "key": "k"}),
                 Some("version"),
             ),
             ("empty key", json!({"v": 4, "key": ""}), Some("key")),
@@ -1021,6 +1030,11 @@ mod tests {
                 "role on a v3 frame",
                 json!({"v": 3, "key": "k", "tool_presentation": {"role": "workflow"}}),
                 Some("needs v 4"),
+            ),
+            (
+                "rate_limit on a v3 frame",
+                json!({"v": 3, "key": "k", "rate_limit": {"status": "allowed"}}),
+                Some("need v 4"),
             ),
             (
                 "unknown tool role",
