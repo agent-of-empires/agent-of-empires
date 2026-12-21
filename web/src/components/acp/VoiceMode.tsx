@@ -48,6 +48,39 @@ function joinWords(...parts: string[]): string {
     .join(" ");
 }
 
+/** Lowercase words only, so an exact option name or answer can be compared. */
+function normalizePhrase(text: string): string {
+  return text
+    .toLowerCase()
+    .replace(/[.,!?;:]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+interface ApprovalAnswer {
+  decision: ApprovalDecision;
+  optionId?: string;
+}
+
+/** The answer a spoken phrase clearly gives, or null when it is ambiguous or negated. */
+function approvalAnswer(approval: Approval, text: string): ApprovalAnswer | null {
+  const phrase = normalizePhrase(text);
+  if (!phrase) return null;
+  const option = approval.options?.find(
+    (candidate) => normalizePhrase(candidate.name) === phrase || normalizePhrase(candidate.option_id) === phrase,
+  );
+  if (option) return { decision: "Allow", optionId: option.option_id };
+  if (approval.choice) return null;
+  if (["always", "allow always", "always allow"].includes(phrase)) return { decision: "AllowAlways" };
+  if (["allow", "yes", "approve", "ok", "okay"].includes(phrase)) return { decision: "Allow" };
+  if (["deny", "no", "reject"].includes(phrase)) return { decision: "Deny" };
+  return null;
+}
+
+function approvalInstructions(approval: Approval): string {
+  return approval.choice && approval.options?.length ? "Say the answer you want." : "Say allow, deny, or always.";
+}
+
 const SEND_FAILED = "Could not send the command. Check the session and try again.";
 const COMMAND_REMOVED = "The queued command was removed, so voice mode stopped.";
 
@@ -124,12 +157,20 @@ export function VoiceMode({
   const chunksRef = useRef<string[]>([]);
   const chunkIndexRef = useRef(0);
   const voiceRef = useRef("");
+  /** Nonce of the approval voice mode is listening to answer, or null. */
   const approvingRef = useRef<string | null>(null);
+  /** Nonce whose approval announcement was started. */
+  const announcedApprovalRef = useRef<string | null>(null);
+  const submittingApprovalRef = useRef<string | null>(null);
+  const approvalSpeechRef = useRef(false);
+  const approvalResultStartRef = useRef(0);
+  const lastResultCountRef = useRef(0);
   const approvalsRef = useRef<Approval[]>(approvals);
   const resolveApprovalRef = useRef(resolveApproval);
   const deferredSpeechRef = useRef<string[] | null>(null);
   const applyRef = useRef<(event: VoiceEvent) => void>(() => {});
   const runActionRef = useRef<(action: VoiceAction) => void>(() => {});
+  const syncApprovalRef = useRef<() => void>(() => {});
   const suspendRef = useRef<() => void>(() => {});
   const resumeRef = useRef<() => void>(() => {});
 
@@ -140,43 +181,6 @@ export function VoiceMode({
   const resetTranscript = () => {
     settledTextRef.current = "";
     sessionTextRef.current = "";
-  };
-
-  const handleApprovalAnswer = async (text: string) => {
-    const nonce = approvingRef.current;
-    if (!nonce || !resolveApprovalRef.current) return;
-    const approval = approvalsRef.current.find((a) => a.nonce === nonce);
-    const lowered = text.toLowerCase();
-    let decision: ApprovalDecision = "Cancelled";
-    let optionId: string | undefined;
-    if (approval?.options?.length) {
-      const match = approval.options.find(
-        (o) => lowered.includes(o.name.toLowerCase()) || lowered.includes(o.option_id.toLowerCase()),
-      );
-      if (match) {
-        optionId = match.option_id;
-        decision = "Allow";
-      }
-    }
-    if (!optionId) {
-      if (lowered.includes("always")) decision = "AllowAlways";
-      else if (lowered.includes("deny") || lowered.includes("no") || lowered.includes("reject")) decision = "Deny";
-      else if (
-        lowered.includes("allow") ||
-        lowered.includes("yes") ||
-        lowered.includes("approve") ||
-        lowered.includes("ok")
-      )
-        decision = "Allow";
-      else decision = "Cancelled";
-    }
-    approvingRef.current = null;
-    try {
-      await resolveApprovalRef.current(nonce, decision, optionId);
-      speakText(decision === "Deny" ? "Denied." : "Allowed.");
-    } catch {
-      speakText("Could not submit the answer.");
-    }
   };
 
   const disarmQuietTimer = () => {
@@ -229,20 +233,24 @@ export function VoiceMode({
     [],
   );
 
+  /** Speaks one short line without touching the reply's own playback state. */
   const speakText = useCallback(
-    (text: string) => {
-      if (!("speechSynthesis" in window) || typeof SpeechSynthesisUtterance === "undefined") return;
-      if (!canPlayAudio()) return;
-      speakingRef.current = true;
+    (text: string, onDone?: () => void) => {
+      if (!("speechSynthesis" in window) || typeof SpeechSynthesisUtterance === "undefined") {
+        onDone?.();
+        return;
+      }
+      if (!canPlayAudio()) {
+        onDone?.();
+        return;
+      }
       const synth = window.speechSynthesis;
       const utterance = new SpeechSynthesisUtterance(text);
       configureUtterance(utterance, synth, speechLanguage());
-      utterance.onend = () => {
-        speakingRef.current = false;
-      };
-      utterance.onerror = () => {
-        speakingRef.current = false;
-      };
+      if (onDone) {
+        utterance.onend = onDone;
+        utterance.onerror = onDone;
+      }
       synth.speak(utterance);
     },
     [configureUtterance],
@@ -284,6 +292,15 @@ export function VoiceMode({
     speakAt(0);
   };
 
+  /** Stops the current recognition session and discards its results. */
+  const resetRecognition = () => {
+    wantListeningRef.current = false;
+    recognitionRef.current?.abort();
+    recognitionRef.current = null;
+    approvalResultStartRef.current = 0;
+    lastResultCountRef.current = 0;
+  };
+
   const listen = () => {
     // Off screen the microphone stays shut; resumeAudio opens it on the way back.
     if (!canPlayAudio()) return;
@@ -302,13 +319,17 @@ export function VoiceMode({
       recognition.continuous = true;
       recognition.interimResults = true;
       recognition.lang = speechLanguage();
+      approvalResultStartRef.current = 0;
+      lastResultCountRef.current = 0;
       recognition.onresult = (event) => {
+        if (recognitionRef.current !== recognition) return;
+        lastResultCountRef.current = event.results.length;
         // While an approval is pending, a recognized phrase answers it instead of
         // becoming a command.
         if (approvingRef.current) {
           let settledText = "";
           let provisionalText = "";
-          for (let i = 0; i < event.results.length; i += 1) {
+          for (let i = approvalResultStartRef.current; i < event.results.length; i += 1) {
             const result = event.results[i];
             if (!result) continue;
             if (result.isFinal) settledText += result[0].transcript;
@@ -318,7 +339,8 @@ export function VoiceMode({
           const last = event.results[event.results.length - 1];
           const settled = !pendingSuffix && Boolean(last?.isFinal) && settledText.trim().length > 0;
           if (!settled) return;
-          void handleApprovalAnswer(settledText.trim());
+          approvalResultStartRef.current = event.results.length;
+          void handleApprovalAnswer(approvingRef.current, settledText.trim());
           return;
         }
         // A result can land after the command was sent; it belongs to no command.
@@ -348,11 +370,13 @@ export function VoiceMode({
         else disarmQuietTimer();
       };
       recognition.onerror = (event) => {
+        if (recognitionRef.current !== recognition) return;
         // Silence and a deliberate stop are not failures.
         if (event.error === "no-speech" || event.error === "aborted") return;
         applyRef.current({ kind: "error", message: recognitionErrorCopy(event.error) });
       };
       recognition.onend = () => {
+        if (recognitionRef.current !== recognition) return;
         // Each recognition session starts an empty transcript, so what it settled
         // is kept; otherwise a restart mid-utterance drops the first half. A session
         // that ended because the command was sent keeps nothing for the next one.
@@ -366,9 +390,11 @@ export function VoiceMode({
         if (!wantListeningRef.current) return;
         // The session can end before the engine finalizes its last words. Offer what is on
         // screen for review instead of keeping a candidate that is only its prefix.
-        const { heard, candidate } = stateRef.current;
-        if (heard && heard !== candidate) applyRef.current({ kind: "unfinished" });
-        if (wantListeningRef.current && stateRef.current.phase === "listening") {
+        if (stateRef.current.phase === "listening") {
+          const { heard, candidate } = stateRef.current;
+          if (heard && heard !== candidate) applyRef.current({ kind: "unfinished" });
+        }
+        if (wantListeningRef.current && (stateRef.current.phase === "listening" || approvingRef.current !== null)) {
           try {
             recognition?.start();
           } catch {
@@ -382,6 +408,108 @@ export function VoiceMode({
       recognition.start();
     } catch {
       // Already listening.
+    }
+  };
+
+  const syncApproval = () => {
+    const pending = approvalsRef.current;
+    const first = pending[0];
+    const target = approvingRef.current;
+    if (target && pending.some((approval) => approval.nonce === target)) {
+      if (announcedApprovalRef.current === target || submittingApprovalRef.current === target) {
+        if (
+          announcedApprovalRef.current === target &&
+          !submittingApprovalRef.current &&
+          !approvalSpeechRef.current &&
+          activeRef.current &&
+          canPlayAudio() &&
+          !wantListeningRef.current &&
+          recognitionRef.current === null
+        ) {
+          runActionRef.current({ kind: "start-listening" });
+        }
+        return;
+      }
+    }
+    if (!first) {
+      const hadTarget = approvingRef.current !== null || announcedApprovalRef.current !== null;
+      approvingRef.current = null;
+      announcedApprovalRef.current = null;
+      if (hadTarget) {
+        resetRecognition();
+        if (stateRef.current.phase === "listening" && activeRef.current && canPlayAudio()) {
+          runActionRef.current({ kind: "start-listening" });
+        }
+      }
+      return;
+    }
+    if (submittingApprovalRef.current || approvalSpeechRef.current) return;
+    if (!activeRef.current || !canPlayAudio()) return;
+    if (announcedApprovalRef.current === first.nonce) return;
+    approvingRef.current = null;
+    announcedApprovalRef.current = first.nonce;
+    const label = first.tool_call?.name ? first.tool_call.name : "approval";
+    void playSoundFor("approval", { sessionIds: [sessionId], activeSessionId: () => sessionId });
+    resetRecognition();
+    if (first.destructive) {
+      approvalSpeechRef.current = true;
+      speakText(`Approval needed: ${label}. Answer this one on the card.`, () => {
+        approvalSpeechRef.current = false;
+      });
+      return;
+    }
+    approvingRef.current = first.nonce;
+    approvalSpeechRef.current = true;
+    speakText(`Approval needed: ${label}. ${approvalInstructions(first)}`, () => {
+      approvalSpeechRef.current = false;
+      if (approvingRef.current === first.nonce && activeRef.current) {
+        runActionRef.current({ kind: "start-listening" });
+      }
+    });
+  };
+
+  const handleApprovalAnswer = async (nonce: string, text: string) => {
+    const resolve = resolveApprovalRef.current;
+    if (!resolve || approvingRef.current !== nonce || submittingApprovalRef.current) return;
+    const approval = approvalsRef.current.find((candidate) => candidate.nonce === nonce);
+    if (!approval) return;
+    const answer = approvalAnswer(approval, text);
+    if (!answer) {
+      resetRecognition();
+      approvalSpeechRef.current = true;
+      speakText(approvalInstructions(approval), () => {
+        approvalSpeechRef.current = false;
+        if (approvingRef.current === nonce && activeRef.current) {
+          runActionRef.current({ kind: "start-listening" });
+        }
+      });
+      return;
+    }
+    submittingApprovalRef.current = nonce;
+    resetRecognition();
+    try {
+      await resolve(nonce, answer.decision, answer.optionId);
+      approvalsRef.current = approvalsRef.current.filter((candidate) => candidate.nonce !== nonce);
+      if (approvingRef.current === nonce) approvingRef.current = null;
+      if (announcedApprovalRef.current === nonce) announcedApprovalRef.current = null;
+      submittingApprovalRef.current = null;
+      approvalSpeechRef.current = true;
+      speakText("Answer sent.", () => {
+        approvalSpeechRef.current = false;
+        if (stateRef.current.phase === "listening" && !approvingRef.current && activeRef.current) {
+          runActionRef.current({ kind: "start-listening" });
+        }
+      });
+      if (approvalsRef.current.length > 0) syncApprovalRef.current();
+    } catch {
+      submittingApprovalRef.current = null;
+      approvalSpeechRef.current = true;
+      speakText("Could not submit the answer.", () => {
+        approvalSpeechRef.current = false;
+        if (approvingRef.current === nonce && activeRef.current) {
+          runActionRef.current({ kind: "start-listening" });
+        }
+      });
     }
   };
 
@@ -434,18 +562,22 @@ export function VoiceMode({
     wantListeningRef.current = false;
     disarmQuietTimer();
     recognitionRef.current?.abort();
+    approvalSpeechRef.current = false;
+    announcedApprovalRef.current = null;
     if (speakingRef.current) {
       // Keep what has not been read so the reply resumes when the panel returns.
       deferredSpeechRef.current = chunksRef.current.slice(chunkIndexRef.current);
       speakingRef.current = false;
-      window.speechSynthesis?.cancel();
     }
+    window.speechSynthesis?.cancel();
   };
 
   const resumeAudio = () => {
     // Back on screen only: a covered panel keeps its phrase and its reply for later.
     if (!canPlayAudio()) return;
+    syncApprovalRef.current();
     if (stateRef.current.phase === "listening") {
+      if (approvingRef.current || approvalSpeechRef.current) return;
       if (!wantListeningRef.current) runActionRef.current({ kind: "start-listening" });
       // Suspending canceled the quiet timer, so a phrase already heard would wait
       // for words that may never come. Settle it again now that it is on screen,
@@ -486,6 +618,7 @@ export function VoiceMode({
   useEffect(() => {
     applyRef.current = apply;
     runActionRef.current = runAction;
+    syncApprovalRef.current = syncApproval;
     suspendRef.current = suspendAudio;
     resumeRef.current = resumeAudio;
     autoSendRef.current = autoSend;
@@ -526,23 +659,9 @@ export function VoiceMode({
 
   // Speak and answer pending approvals by voice. Approvals arrive from the daemon's
   // session state, not from an event here.
-  /* eslint-disable react-you-might-not-need-an-effect/no-event-handler -- approvals arrive from the daemon's session state, not from an event here */
   useEffect(() => {
-    if (approvals.length === 0) {
-      if (approvingRef.current) {
-        approvingRef.current = null;
-      }
-      return;
-    }
-    const first = approvals[0];
-    if (!first) return;
-    if (approvingRef.current === first.nonce) return;
-    approvingRef.current = first.nonce;
-    const label = first.tool_call?.name ? first.tool_call.name : "approval";
-    void playSoundFor("approval", { sessionIds: [sessionId], activeSessionId: () => sessionId });
-    speakText(`Approval needed: ${label}. Say allow, deny, or always.`);
-  }, [approvals, sessionId, speakText]);
-  /* eslint-enable react-you-might-not-need-an-effect/no-event-handler */
+    syncApprovalRef.current();
+  }, [approvals, active, sessionId]);
 
   useEffect(() => {
     const onVisibility = () => {

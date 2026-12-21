@@ -37,6 +37,6 @@ If the dashboard runs on the same machine as aoe, both targets play each sound; 
 
 If nothing plays on the server, run `aoe sounds test` there. The daemon logs its first playback failure as a warning in `aoe logs`; `aoe log-level debug` logs every one.
 
-Voice mode reads finished replies aloud with the browser's speech synthesis. `sound.browser_voice` picks the voice by its name in the dashboard's Sounds settings. The voice list comes from the browser, so a voice picked in one browser may not exist in another; when it is missing, the browser default for the page's language is used.
+Voice mode reads finished replies aloud with the browser's speech synthesis. `sound.browser_voice` picks the voice by its name in the dashboard's Sounds settings. The voice list comes from the browser, so a voice picked in one browser may not exist in another; when it is missing, the browser's preferred language is used, with the page language as the fallback.
 
 The sounds are from the CC0 [80 CC0 RPG SFX](https://opengameart.org/content/80-cc0-rpg-sfx) pack by SubspaceAudio (public domain; no attribution required).

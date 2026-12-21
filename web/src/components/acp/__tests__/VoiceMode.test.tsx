@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { PromptSendOutcome } from "../../../hooks/useAcpSession";
-import type { ActivityRow } from "../../../lib/acpTypes";
+import type { ActivityRow, Approval } from "../../../lib/acpTypes";
 import { VoiceMode } from "../VoiceMode";
 
 const at = "2026-12-11T10:00:00Z";
@@ -63,6 +63,16 @@ function speakParts(parts: Array<{ text: string; final: boolean }>) {
 }
 
 const AUTO_SEND_KEY = "aoe:voice-auto-send:v1";
+
+function approval(overrides: Partial<Approval> = {}): Approval {
+  return {
+    nonce: "a1",
+    tool_call: { id: "t1", name: "Bash", kind: "execute", args_preview: "{}", started_at: at },
+    destructive: false,
+    requested_at: at,
+    ...overrides,
+  };
+}
 
 /** A stand-in send path reporting the id the command's row will land under. */
 const acceptsAs = (promptId: string, queued = false) => vi.fn(() => ({ kind: "accepted" as const, promptId, queued }));
@@ -522,5 +532,34 @@ describe("VoiceMode", () => {
 
     expect(spoken).toEqual([]);
     expect(screen.getByText("Listening. Say what you need.")).toBeTruthy();
+  });
+
+  it("answers a pending approval only from a clear phrase", async () => {
+    const resolveApproval = vi.fn().mockResolvedValue(undefined);
+    render(
+      <VoiceMode
+        {...props({
+          approvals: [approval({ options: [{ option_id: "o1", name: "Allow once", kind: "allow_once" }] })],
+          resolveApproval,
+        })}
+      />,
+    );
+    act(() => spoken.forEach((utterance) => utterance.onend?.()));
+    speakResult("don't approve", true);
+    expect(resolveApproval).not.toHaveBeenCalled();
+
+    act(() => spoken.forEach((utterance) => utterance.onend?.()));
+    speakResult("allow once", true);
+    await act(async () => {});
+    expect(resolveApproval).toHaveBeenCalledWith("a1", "Allow", "o1");
+  });
+
+  it("leaves a destructive approval to the card", () => {
+    const resolveApproval = vi.fn().mockResolvedValue(undefined);
+    render(<VoiceMode {...props({ approvals: [approval({ destructive: true })], resolveApproval })} />);
+    expect(spoken.some((utterance) => utterance.text.includes("Answer this one on the card."))).toBe(true);
+    act(() => spoken.forEach((utterance) => utterance.onend?.()));
+    speakResult("allow", true);
+    expect(resolveApproval).not.toHaveBeenCalled();
   });
 });
