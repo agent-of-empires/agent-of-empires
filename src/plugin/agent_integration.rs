@@ -5882,7 +5882,7 @@ api_version = 36
     fn only_a_reserved_takeover_keeps_provider_forward_and_mounts() {
         let manifest = |id: &str, tool: &str| {
             format!(
-                "id = \"{id}\"\nname = \"P\"\nversion = \"1.0.0\"\napi_version = 64\n\n\
+                "id = \"{id}\"\nname = \"P\"\nversion = \"1.0.0\"\napi_version = 67\n\n\
                  [[agent_integrations]]\ntool = \"{tool}\"\ncommand = \"{tool}-next\"\n\
                  [agent_integrations.launch]\noneshot_flag = \"-p\"\n\
                  [[agent_integrations.providers]]\nid = \"cloud\"\nlabel = \"Cloud\"\n\
@@ -5906,7 +5906,7 @@ api_version = 36
     /// which a custom agent running the same command inherits.
     #[test]
     fn a_plugin_agent_running_claude_inherits_no_providers() {
-        let manifest = "id = \"acme.x\"\nname = \"P\"\nversion = \"1.0.0\"\napi_version = 64\n\
+        let manifest = "id = \"acme.x\"\nname = \"P\"\nversion = \"1.0.0\"\napi_version = 67\n\
              [[agent_integrations]]\ntool = \"helper\"\ncommand = \"claude --model x\"\n\
              [agent_integrations.launch]\noneshot_flag = \"-p\"\n";
         let _registry = super::super::install_test_registry(vec![super::super::LoadedPlugin {
@@ -5938,7 +5938,7 @@ api_version = 36
         std::fs::create_dir_all(temp.path().join("bin")).unwrap();
         std::fs::write(temp.path().join("bin/proxy"), "").unwrap();
         let manifest =
-            "id = \"acme.helper\"\nname = \"H\"\nversion = \"1.0.0\"\napi_version = 64\n\
+            "id = \"acme.helper\"\nname = \"H\"\nversion = \"1.0.0\"\napi_version = 67\n\
              [[agent_integrations]]\ntool = \"helper\"\ncommand = \"helper\"\n\
              [agent_integrations.launch]\noneshot_flag = \"-p\"\n\
              [agent_integrations.acp]\nid = \"helper-acp\"\naliases = [\"helper-alias\"]\n\
