@@ -702,7 +702,7 @@ fn session_capture_set(
 }
 
 /// `session.capture.exists` needs this manifest `api_version`.
-const CAPTURE_EXISTS_API_VERSION: u32 = 66;
+const CAPTURE_EXISTS_API_VERSION: u32 = 73;
 
 /// Report whether the conversation the host minted for a row exists in the provider's store.
 ///
@@ -2703,7 +2703,7 @@ method = "{tool}.session_id"
         let tmp = tempfile::tempdir().unwrap();
         let _reload = crate::plugin::ReloadRegistryOnDrop;
         let _home = crate::session::test_support::isolate_app_dir_at(tmp.path());
-        install_capture_plugin_at("acme.capture", "capture-helper", 66);
+        install_capture_plugin_at("acme.capture", "capture-helper", 73);
         let state = state(tmp.path());
         let stopped = seed_reserved(
             tmp.path(),
@@ -2817,7 +2817,7 @@ method = "{tool}.session_id"
         let tmp = tempfile::tempdir().unwrap();
         let _reload = crate::plugin::ReloadRegistryOnDrop;
         let _home = crate::session::test_support::isolate_app_dir_at(tmp.path());
-        install_capture_plugin_at("acme.capture", "capture-helper", 66);
+        install_capture_plugin_at("acme.capture", "capture-helper", 73);
         let state = state(tmp.path());
         let id = seed_reserved(
             tmp.path(),
