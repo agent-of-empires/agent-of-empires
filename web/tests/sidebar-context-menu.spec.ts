@@ -315,6 +315,37 @@ test.describe("Sidebar Switch view (#2252)", () => {
     expect(posted).toEqual([]);
     expect(await page.evaluate(() => localStorage.getItem("aoe-web-surface-preference"))).toBe("auto");
   });
+
+  test("a pane fed by a plugin outside the ACP registry switches this device only", async ({ page }) => {
+    await installSidebarMocks(page, {
+      sessions: [session("sess-6", "Plugin cards", "terminal", false)],
+    });
+    // A plugin transcript provider serves cards without ACP, so the row is not acp_capable.
+    await page.route("**/api/sessions/sess-6/surfaces", (r) =>
+      r.fulfill({
+        json: {
+          runtime: "pane",
+          terminal: { keys: true, live_send: "single", attachment: "many" },
+          structured: { transcript: "plugin", prompt: "none", plan: "none", approvals: "none", keys: false },
+        },
+      }),
+    );
+    const posted: string[] = [];
+    await page.route("**/api/sessions/*/acp/*", (r) => {
+      posted.push(r.request().url());
+      return r.fulfill({ status: 500 });
+    });
+    await page.goto("/");
+    const row = rows(page).filter({ hasText: "Plugin cards" }).first();
+    await row.click();
+    await row.click({ button: "right" });
+    const item = page.locator("[data-testid='sidebar-context-menu-switch-view']");
+    await expect(item).toContainText("Show as cards");
+    await item.click();
+    await expect(page.getByText("Showing cards on this device")).toBeVisible();
+    expect(posted).toEqual([]);
+    expect(await page.evaluate(() => localStorage.getItem("aoe-web-surface-preference"))).toBe("structured");
+  });
 });
 
 // The `ctx:no` row badge marks sessions whose next launch cannot resume context, except
