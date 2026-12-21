@@ -91,7 +91,8 @@ test("an agent no code names gets the sign-in steps its profile declares", async
     title: "story-sign-in-declared",
     initialEvents: [{ AuthStatusUpdated: { status: { kind: "none", label: "Not logged in" } } }],
     sessionFields: { tool: "fake-agent", agent_profile: FAKE_AGENT_PROFILE },
-    reducedState: { agent: "fake-agent" },
+    // The reduced_state frame replaces the status the event set, so it carries the status too.
+    reducedState: { agent: "fake-agent", auth_status: { kind: "none", label: "Not logged in" } },
   });
   await openStructuredSession(page, mock);
   await page.getByRole("button", { name: "Not logged in" }).click();
