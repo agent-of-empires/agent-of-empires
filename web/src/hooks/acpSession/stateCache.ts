@@ -96,6 +96,7 @@ function toPersistedState(state: AcpState, durable: (id: string) => boolean): Ac
     state.restartInFlight ||
     state.restartFailure !== null ||
     state.interactionError ||
+    state.unresolvedRemovals.length > 0 ||
     state.restartFailedStart ||
     state.retriedError !== null
       ? {
@@ -105,6 +106,7 @@ function toPersistedState(state: AcpState, durable: (id: string) => boolean): Ac
           restartInFlight: false,
           restartFailure: null,
           interactionError: null,
+          unresolvedRemovals: [],
           restartFailedStart: false,
           retriedError: null,
         }

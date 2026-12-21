@@ -46,7 +46,7 @@ beforeEach(() => localStorage.clear());
 afterEach(() => vi.restoreAllMocks());
 
 describe("loadPersistedState", () => {
-  it.each(["pendingElicitations", "oldestSeq", "interactionError", "startupCause"])(
+  it.each(["pendingElicitations", "oldestSeq", "interactionError", "startupCause", "unresolvedRemovals"])(
     "backfills %s missing from an older entry",
     (field) => {
       const legacy: Record<string, unknown> = { ...emptyAcpState() };
@@ -483,6 +483,12 @@ describe("persistState (#1833)", () => {
       state.restartFailedStart,
       state.retriedError,
     ]).toEqual([[], [], false, null, false, null]);
+  });
+
+  it("does not store an unresolved removal, also when nothing else is dropped", () => {
+    persistState("removal", { ...emptyAcpState(), unresolvedRemovals: ["q1"] });
+    const { state } = JSON.parse(localStorage.getItem(key("removal"))!) as { state: AcpState };
+    expect(state.unresolvedRemovals).toEqual([]);
   });
 });
 

@@ -410,6 +410,79 @@ pub enum SidecarFormat {
     KimiToml,
 }
 
+/// The native argv a managed conversation may carry. Backend rules in
+/// `validate_managed_arguments` still constrain what these lists admit.
+#[derive(Clone, Copy, Debug)]
+pub struct ManagedArgv<'a> {
+    pub value_options: &'a [&'a str],
+    pub switches: &'a [&'a str],
+    /// Refused as the final word where the backend reads that word as a prompt.
+    pub forbidden_subcommands: &'a [&'a str],
+    /// Flags that pick a native conversation, in match order.
+    pub selector_flags: &'a [&'a str],
+    /// Flags whose presence disables the agent's user hooks.
+    pub hook_disabling: &'a [&'a str],
+    /// `(option, member)`: the option disables user hooks unless its comma list holds `member`.
+    pub hook_disabling_unless: &'a [(&'a str, &'a str)],
+}
+
+impl ManagedArgv<'static> {
+    pub const EMPTY: Self = Self {
+        value_options: &[],
+        switches: &[],
+        forbidden_subcommands: &[],
+        selector_flags: &[],
+        hook_disabling: &[],
+        hook_disabling_unless: &[],
+    };
+}
+
+/// Prime Agent options that take a value; its launch parser reads the same list.
+pub(crate) const PRIME_VALUE_OPTIONS: &[&str] = &[
+    "--model",
+    "--provider",
+    "--api-key",
+    "--models",
+    "--thinking",
+    "--system-prompt",
+    "--append-system-prompt",
+    "--goal",
+    "--goal-token-budget",
+    "--autonomous-gate",
+    "--autonomous-gate-retries",
+    "--autonomous-gate-timeout-ms",
+    "--autonomous-max-continuations",
+    "--autonomous-max-turns",
+    "--autonomous-max-tokens",
+    "--autonomous-timeout-ms",
+    "--skill",
+    "--prompt-template",
+    "--theme",
+    "--session-dir",
+    "--cwd",
+    "--mode",
+];
+
+/// What an agent that declares no `managed_argv` may carry.
+pub const GENERIC_MANAGED_ARGV: ManagedArgv<'static> = ManagedArgv {
+    value_options: &[
+        "--model",
+        "-m",
+        "--system-prompt",
+        "--append-system-prompt",
+        "--agent",
+        "--session-dir",
+    ],
+    switches: &[
+        "--yolo",
+        "--dangerously-skip-permissions",
+        "--allow-all-tools",
+        "--trust-all-tools",
+        "--verbose",
+    ],
+    ..ManagedArgv::EMPTY
+};
+
 pub struct AgentDef<'a> {
     pub name: &'a str,
     /// How copy names the agent; `name` is the tool id.
@@ -435,6 +508,13 @@ pub struct AgentDef<'a> {
     pub model_flag: Option<&'a str>,
     pub session_name_flag: Option<&'a str>,
     pub oneshot_cheap_model: Option<&'a str>,
+    /// In-session command template reopening a prior conversation, with one `{id}`.
+    pub resume_command: Option<&'a str>,
+    /// The native argv a managed conversation may carry; `None` means [`GENERIC_MANAGED_ARGV`].
+    pub managed_argv: Option<ManagedArgv<'a>>,
+    /// The capture backend whose argv rules managed validation applies; `None` means this
+    /// agent's own. A takeover carries its bundled fallback's.
+    pub argv_grammar: Option<SessionCaptureBackend>,
     pub set_default_command: bool,
     pub detect_status: fn(&str) -> Status,
     pub container_env: &'a [(&'a str, &'a str)],
@@ -443,6 +523,8 @@ pub struct AgentDef<'a> {
     pub hook_config: Option<AgentHookConfig<'a>>,
     /// Declared folder trust table, written by `ensure_host_folder_trust`.
     pub trust: Option<&'a aoe_plugin_api::agent_integration::AgentTrustDeclaration>,
+    /// Declared native conversation store a launch routes.
+    pub native_store: Option<&'a aoe_plugin_api::agent_integration::AgentStoreDeclaration>,
     pub sidecar_hooks: Option<SidecarHooks>,
     pub session_support: Option<SessionSupport<'a>>,
     pub fork_strategy: ForkStrategy,
@@ -639,12 +721,16 @@ pub(crate) const fn agent(
         model_flag: None,
         session_name_flag: None,
         oneshot_cheap_model: None,
+        resume_command: None,
+        managed_argv: None,
+        argv_grammar: None,
         set_default_command: false,
         detect_status: status_detection::detect_hook_only_status,
         container_env: &[],
         launch_env: &[],
         hook_config: None,
         trust: None,
+        native_store: None,
         sidecar_hooks: None,
         session_support: None,
         fork_strategy: ForkStrategy::Unsupported,
@@ -698,6 +784,16 @@ static AGENTS: &[AgentDef<'static>] = &[
                 KeyToken::Named("Enter"),
             ],
         }),
+        managed_argv: Some(ManagedArgv {
+            value_options: &["--model", "-m", "--agent", "--prompt"],
+            switches: &[
+                "--auto",
+                "--yolo",
+                "--dangerously-skip-permissions",
+                "--verbose",
+            ],
+            ..ManagedArgv::EMPTY
+        }),
         display_name: "OpenCode",
         ..agent(
             "opencode",
@@ -744,7 +840,46 @@ static AGENTS: &[AgentDef<'static>] = &[
             allow_always: Some(&[KeyToken::Literal("a")]),
             deny: &[KeyToken::Literal("d")],
         }),
+        managed_argv: Some(ManagedArgv {
+            value_options: &[
+                "--model",
+                "-m",
+                "--sandbox",
+                "-s",
+                "--ask-for-approval",
+                "-a",
+                "--config",
+                "-c",
+            ],
+            switches: &[
+                "--full-auto",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "--yolo",
+                "--search",
+                "--no-alt-screen",
+                "--no-daemon",
+                "--verbose",
+            ],
+            forbidden_subcommands: &[
+                "resume",
+                "fork",
+                "exec",
+                "cloud",
+                "app-server",
+                "login",
+                "logout",
+                "mcp",
+                "mcp-server",
+                "completion",
+                "debug",
+                "apply",
+                "sandbox",
+                "review",
+            ],
+            ..ManagedArgv::EMPTY
+        }),
         display_name: "Codex",
+        resume_command: Some("/resume {id}"),
         ..agent("codex", "codex", "npm install -g @openai/codex")
     },
     AgentDef {
@@ -827,6 +962,25 @@ static AGENTS: &[AgentDef<'static>] = &[
             SessionCaptureContext::PaneScoped,
         ),
         fork_strategy: ForkStrategy::PiFork,
+        managed_argv: Some(ManagedArgv {
+            value_options: &[
+                "--model",
+                "--thinking",
+                "-m",
+                "--system-prompt",
+                "--append-system-prompt",
+                "--agent",
+                "--session-dir",
+            ],
+            switches: &[
+                "--yolo",
+                "--dangerously-skip-permissions",
+                "--allow-all-tools",
+                "--trust-all-tools",
+                "--verbose",
+            ],
+            ..ManagedArgv::EMPTY
+        }),
         display_name: "Pi",
         ..agent(
             "pi",
@@ -969,6 +1123,24 @@ static AGENTS: &[AgentDef<'static>] = &[
             SessionCaptureContext::ManagedExclusiveStore,
         ),
         fork_strategy: ForkStrategy::ValueFlag("--fork"),
+        managed_argv: Some(ManagedArgv {
+            value_options: PRIME_VALUE_OPTIONS,
+            switches: &[
+                "--offline",
+                "--verbose",
+                "--print",
+                "-p",
+                "--autonomous",
+                "--no-skills",
+                "-ns",
+                "--no-prompt-templates",
+                "-np",
+                "--no-themes",
+                "--no-context-files",
+                "-nc",
+            ],
+            ..ManagedArgv::EMPTY
+        }),
         display_name: "Prime Agent",
         ..agent(
             "prime-agent",
@@ -1063,6 +1235,32 @@ impl AgentDef<'_> {
     /// Stable, non-dated aliases only: AoE pins no CLI version.
     pub fn oneshot_cheap_model(&self) -> Option<&str> {
         self.oneshot_cheap_model
+    }
+
+    /// The declared managed argv, or the generic table.
+    pub fn managed_argv_table(&self) -> ManagedArgv<'_> {
+        self.managed_argv.unwrap_or(GENERIC_MANAGED_ARGV)
+    }
+
+    /// The backend whose argv rules managed validation applies.
+    pub fn argv_grammar(&self) -> Option<SessionCaptureBackend> {
+        self.argv_grammar.or_else(|| {
+            self.session_support
+                .and_then(|support| support.capture)
+                .map(|capture| capture.backend)
+        })
+    }
+
+    /// The declared resume command for `prior_session_id`, or `None` when the agent declares
+    /// none or the id is not safe to show as a command.
+    pub fn resume_command_for(&self, prior_session_id: &str) -> Option<String> {
+        let safe = !prior_session_id.is_empty()
+            && prior_session_id.len() <= 128
+            && prior_session_id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-'));
+        let template = self.resume_command.filter(|_| safe)?;
+        Some(template.replacen("{id}", prior_session_id, 1))
     }
 
     /// Value-binding `-p` (copilot, gemini, kimi, vibe, or as a plugin declares) takes the prompt as its

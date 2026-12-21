@@ -773,7 +773,7 @@ async fn committed_mutation_errors_require_finite_code_and_matching_cursor() {
                 response,
                 false,
                 Some(&HeaderValue::from_static("epoch-1")),
-                false,
+                ErrorDetails::Default,
             )
             .await
             .unwrap_err();

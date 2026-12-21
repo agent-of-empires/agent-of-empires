@@ -1642,6 +1642,7 @@ async fn restart_refusal_preserves_authoritative_launch_fields() -> anyhow::Resu
         let request = restart_session(
             State(state.clone()),
             Path(id.clone()),
+            HeaderMap::new(),
             Ok(Some(Json(crate::daemon::RestartSessionBody {
                 profile: match refusal {
                     "profile_collision" => Some("target".into()),
@@ -2549,8 +2550,10 @@ mod restored_shell_recovery {
         let neighbor_pane = only_pane_id(&neighbor_name);
         let _neighbor = TmuxTestSession::from_name(pane_field(&neighbor_pane, "#{session_id}"));
         let _aside = TmuxTestSession::from_name(pane_field(&fixture.pane, "#{session_id}"));
+        let mut configured = fixture.row.clone();
+        configured.command = "OMP_PROFILE=fixture omp".into();
         assert!(ensure::move_restored_shell_aside(
-            &fixture.row,
+            &configured,
             &fixture.state,
             captured.observation(),
         )?);
@@ -2695,17 +2698,50 @@ mod restored_shell_recovery {
         };
         let captured = fixture.observe().await?;
         let mut configured = fixture.row.clone();
-        for command in ["sh", "env omp", ""] {
+        for command in [
+            "sh",
+            "env omp",
+            "TEST=1 sh",
+            "TEST=1 env omp",
+            "TEST=1 ./omp",
+            "TEST=1 omp; true",
+            "TEST=$HOME omp",
+            "TEST==missing omp",
+            "PATH=/tmp omp",
+            "",
+        ] {
             configured.command = command.into();
             if command.is_empty() {
                 configured.tool = "fixture-no-agent".into();
             }
+            assert!(
+                !ensure::move_restored_shell_aside(
+                    &configured,
+                    &fixture.state,
+                    captured.observation(),
+                )?,
+                "{command:?}"
+            );
+        }
+        configured.tool = fixture.row.tool.clone();
+        configured.command = "TEST=1 omp".into();
+        for arguments in ["--model 'unterminated", "--model==missing"] {
+            configured.extra_args = arguments.into();
             assert!(!ensure::move_restored_shell_aside(
                 &configured,
                 &fixture.state,
                 captured.observation(),
             )?);
         }
+        configured.extra_args.clear();
+        configured.sandbox_info = Some(serde_json::from_value(serde_json::json!({
+            "enabled": true, "image": "fixture", "container_name": "fixture"
+        }))?);
+        assert!(!ensure::move_restored_shell_aside(
+            &configured,
+            &fixture.state,
+            captured.observation(),
+        )?);
 
         let name = fixture.target.name();
         tmux(&["set-option", "-t", name, "@aoe_kind", "unknown-owner"])?;
@@ -2781,7 +2817,7 @@ async fn terminal_start_shares_the_launch_reservation_with_start_and_restart() -
             let id = id.clone();
             async move {
                 if restart {
-                    restart_session(State(state), Path(id), Ok(None)).await
+                    restart_session(State(state), Path(id), HeaderMap::new(), Ok(None)).await
                 } else {
                     start_session(State(state), Path(id), HeaderMap::new(), None, Ok(None))
                         .await
@@ -2878,10 +2914,59 @@ async fn running_restart_respawns_while_start_remains_idempotent() -> anyhow::Re
         generation
     );
 
+    let epoch_header = crate::daemon::RUNTIME_EPOCH_HEADER;
+    let missing_epoch = restart_session(
+        State(state.clone()),
+        Path(id.clone()),
+        HeaderMap::new(),
+        Ok(Some(Json(crate::daemon::RestartSessionBody {
+            expected_terminal_profile: Some("receipt".into()),
+            ..Default::default()
+        }))),
+    )
+    .await;
+    assert_eq!(
+        missing_epoch.headers()[crate::daemon::ERROR_CODE_HEADER],
+        "runtime_epoch_mismatch"
+    );
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        epoch_header,
+        state
+            .runtime
+            .snapshot(&state)
+            .await?
+            .value
+            .cursor
+            .epoch
+            .parse()?,
+    );
+
+    let refused = restart_session(
+        State(state.clone()),
+        Path(id.clone()),
+        headers.clone(),
+        Ok(Some(Json(crate::daemon::RestartSessionBody {
+            expected_terminal_profile: Some("other-profile".into()),
+            ..Default::default()
+        }))),
+    )
+    .await;
+    assert_eq!(refused.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        refused.headers()[crate::daemon::ERROR_CODE_HEADER],
+        "stale_target"
+    );
+    assert_eq!(pane_field(&name, "#{pane_pid}"), original_pid);
+
     let restarted = restart_session(
         State(state.clone()),
         Path(id.clone()),
-        Ok(Some(Json(crate::daemon::RestartSessionBody::default()))),
+        headers,
+        Ok(Some(Json(crate::daemon::RestartSessionBody {
+            expected_terminal_profile: Some("receipt".into()),
+            ..Default::default()
+        }))),
     )
     .await
     .into_response();
@@ -2892,8 +2977,15 @@ async fn running_restart_respawns_while_start_remains_idempotent() -> anyhow::Re
     let bytes = axum::body::to_bytes(restarted.into_body(), usize::MAX).await?;
     let body: serde_json::Value = serde_json::from_slice(&bytes)?;
     let outcome: crate::daemon::RestartOutcome = serde_json::from_value(body["outcome"].clone())?;
+    let published: crate::daemon::SessionResponse = serde_json::from_value(body)?;
     assert!(outcome.lifecycle_generation > generation);
+    assert_eq!(outcome.lifecycle_generation, published.lifecycle_generation);
+    assert_eq!(outcome.profile, published.profile);
     assert_eq!(outcome.target.as_ref().unwrap().tmux_session, name);
+    assert_eq!(
+        published.agent_pane.tmux_session.as_deref(),
+        Some(name.as_str())
+    );
     let respawn_deadline = std::time::Instant::now() + Duration::from_secs(10);
     let respawned_pid = loop {
         let pid = pane_field(&name, "#{pane_pid}");
@@ -13539,6 +13631,37 @@ async fn recreate_container_checks_the_sandbox_login_before_discarding_anything(
             let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
             crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
 
+            if let Some(code) = code.filter(|_| !structured) {
+                let mut headers = HeaderMap::new();
+                headers.insert(
+                    crate::daemon::RUNTIME_EPOCH_HEADER,
+                    state
+                        .runtime
+                        .snapshot(&state)
+                        .await?
+                        .value
+                        .cursor
+                        .epoch
+                        .parse()?,
+                );
+                let refused = restart_session(
+                    State(state.clone()),
+                    Path(row.id.clone()),
+                    headers,
+                    Ok(Some(Json(crate::daemon::RestartSessionBody {
+                        expected_terminal_profile: Some("default".into()),
+                        ..Default::default()
+                    }))),
+                )
+                .await;
+                assert_eq!(refused.status(), expected, "{case}");
+                assert_eq!(
+                    refused.headers()[crate::daemon::ERROR_CODE_HEADER],
+                    code,
+                    "{case}"
+                );
+            }
+
             let response = recreate_container(State(state.clone()), Path(row.id.clone())).await;
             let status = response.status();
             let body: serde_json::Value =
@@ -13647,6 +13770,7 @@ async fn restart_admission_decides_on_the_incoming_tool() -> anyhow::Result<()> 
             let response = restart_session(
                 State(state.clone()),
                 Path(row.id.clone()),
+                HeaderMap::new(),
                 Ok(Some(Json(crate::daemon::RestartSessionBody {
                     tool: Some(incoming.into()),
                     command_override: Some(incoming.into()),
@@ -14735,6 +14859,7 @@ async fn restart_with(
     let response = restart_session(
         State(state.clone()),
         Path(id.to_owned()),
+        HeaderMap::new(),
         Ok(Some(Json(body))),
     )
     .await;
@@ -15829,6 +15954,7 @@ async fn a_restart_that_fails_before_its_launch_keeps_the_prompt_owed() -> anyho
         let response = restart_session(
             State(state.clone()),
             Path(row.id.clone()),
+            HeaderMap::new(),
             Ok(Some(Json(body))),
         )
         .await
@@ -15889,6 +16015,7 @@ async fn a_failed_restart_of_another_agent_keeps_its_admitted_arguments() -> any
     let response = restart_session(
         State(state.clone()),
         Path(row.id.clone()),
+        HeaderMap::new(),
         Ok(Some(Json(body))),
     )
     .await

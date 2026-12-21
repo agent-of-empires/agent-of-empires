@@ -10,6 +10,53 @@ pub fn generate_id() -> String {
     Uuid::new_v4().to_string().replace("-", "")[..16].to_string()
 }
 
+/// Whether `words`, a whole launch command, leave `agent`'s user hooks enabled.
+pub(super) fn hook_publisher_allowed(agent: &crate::agents::AgentDef, words: &[String]) -> bool {
+    let argv = agent.managed_argv_table();
+    let given = |word: &str, flag: &str| {
+        word == flag
+            || word
+                .strip_prefix(flag)
+                .is_some_and(|rest| rest.starts_with('='))
+    };
+    if words
+        .iter()
+        .any(|word| argv.hook_disabling.iter().any(|flag| given(word, flag)))
+    {
+        return false;
+    }
+    argv.hook_disabling_unless.iter().all(|&(option, member)| {
+        // The last occurrence wins; a missing value disables hooks.
+        let mut value: Option<Option<&str>> = None;
+        let mut index = 0;
+        while index < words.len() {
+            let word = words[index].as_str();
+            if word == option {
+                value = Some(
+                    words
+                        .get(index + 1)
+                        .map(String::as_str)
+                        .filter(|value| !value.starts_with('-')),
+                );
+                index += 2;
+                continue;
+            }
+            if let Some(inline) = word
+                .strip_prefix(option)
+                .and_then(|rest| rest.strip_prefix('='))
+            {
+                value = Some(Some(inline));
+            }
+            index += 1;
+        }
+        match value {
+            None => true,
+            Some(Some(value)) => value.split(',').any(|entry| entry.trim() == member),
+            Some(None) => false,
+        }
+    })
+}
+
 impl Instance {
     pub fn new(title: &str, project_path: &str) -> Self {
         Self {
@@ -88,6 +135,7 @@ impl Instance {
             resume_intent: ResumeIntent::Default,
             force_fresh_next_launch: false,
             extra_args_delivered_turns: None,
+            launched_startup_turns: None,
             replaced_extra_args: None,
             command_delivered_turns: None,
             replaced_command: None,
@@ -327,6 +375,11 @@ impl Instance {
     }
 
     pub fn declared_agent(&self) -> Option<crate::plugin::agent_integration::DeclaredAgent> {
+        self.tool_declaration()
+            .filter(|agent| self.matches_declared_command(agent))
+    }
+
+    fn tool_declaration(&self) -> Option<crate::plugin::agent_integration::DeclaredAgent> {
         if !self.may_be_declared() {
             return None;
         }
@@ -335,11 +388,38 @@ impl Instance {
             Path::new(&self.project_path),
         )
         .ok()?;
-        self.declared_agent_in(&config.session)
+        self.tool_declaration_in(&config.session)
+    }
+
+    /// The in-agent command that reopens prior conversation `sid`, resolved through the
+    /// agent this session launches, so the declaration's guards apply as for a launch.
+    pub fn resume_command(&self, sid: &str) -> Option<String> {
+        match self.declared_agent() {
+            Some(declared) => declared
+                .with_definition(|agent| agent.resume_command_for(sid))
+                .flatten(),
+            None => self.resolved_agent()?.resume_command_for(sid),
+        }
     }
 
     /// As [`Self::declared_agent`], with the caller's resolved `config`.
     pub fn declared_agent_in(
+        &self,
+        config: &crate::session::config::SessionConfig,
+    ) -> Option<crate::plugin::agent_integration::DeclaredAgent> {
+        self.tool_declaration_in(config)
+            .filter(|agent| self.matches_declared_command(agent))
+    }
+
+    fn matches_declared_command(
+        &self,
+        agent: &crate::plugin::agent_integration::DeclaredAgent,
+    ) -> bool {
+        self.command.is_empty()
+            || agent.contribution().command.as_deref() == Some(self.command.as_str())
+    }
+
+    fn tool_declaration_in(
         &self,
         config: &crate::session::config::SessionConfig,
     ) -> Option<crate::plugin::agent_integration::DeclaredAgent> {
@@ -362,10 +442,6 @@ impl Instance {
                 .filter(|(_, command)| !command.trim().is_empty())
                 .map(|(name, _)| name.as_str()),
         )
-        .filter(|agent| {
-            self.command.is_empty()
-                || agent.contribution().command.as_deref() == Some(self.command.as_str())
-        })
     }
 
     /// Cheap config-free check: only a non-builtin tool the plugin registry declares can match.
@@ -453,15 +529,69 @@ impl Instance {
         &self,
         declared: impl FnOnce() -> Option<crate::plugin::agent_integration::DeclaredAgent>,
     ) -> bool {
+        self.launches_agent_matching(None, declared)
+    }
+
+    /// Classify a Terminal launch for pane readiness and restored-shell recovery only.
+    /// This does not grant plugin ownership or permission to type startup prompts.
+    pub fn launches_agent_for_terminal_pane(&self) -> bool {
+        let prefixed =
+            if !self.is_structured() && !self.is_sandboxed() && self.command.contains('=') {
+                self.env_prefixed_terminal_program()
+            } else {
+                None
+            };
+        self.launches_agent_matching(prefixed, || self.tool_declaration())
+    }
+
+    fn launches_agent_matching(
+        &self,
+        prefixed: Option<&str>,
+        declared: impl FnOnce() -> Option<crate::plugin::agent_integration::DeclaredAgent>,
+    ) -> bool {
         if self.command.is_empty() {
             return true;
         }
+        let matches = |command: &str| self.command == command || prefixed == Some(command);
         if let Some(agent) = crate::agents::execution_definition(&self.tool, &self.command) {
-            return self.command == agent.binary;
+            return matches(agent.binary);
         }
-        declared().is_some_and(|agent| {
-            agent.contribution().command.as_deref() == Some(self.command.as_str())
-        })
+        declared().is_some_and(|agent| agent.contribution().command.as_deref().is_some_and(matches))
+    }
+
+    fn env_prefixed_terminal_program(&self) -> Option<&str> {
+        use aoe_plugin_api::agent_integration::{acp_env_denied, direct_launch_words};
+
+        let (words, assignments) = direct_launch_words(&self.command)?;
+        let [program] = &words[assignments..] else {
+            return None;
+        };
+        if assignments == 0
+            || program.contains('/')
+            || crate::tmux::utils::is_shell_command(program)
+            || matches!(*program, "ash" | "env" | "exec" | "command" | "builtin")
+            || self.command.contains(['^', '!'])
+            || self.command.contains("==")
+            || words[..assignments].iter().any(|word| {
+                word.split_once('=')
+                    .is_some_and(|(key, _)| acp_env_denied(key))
+            })
+        {
+            return None;
+        }
+        if !self.extra_args.is_empty() {
+            let launch = format!("{} {}", self.command, self.extra_args);
+            let (words, _) = direct_launch_words(&launch)?;
+            // zsh can expand '=' after an assignment and '^' in extended globs.
+            if self.extra_args.contains(['^', '!'])
+                || words[assignments + 1..]
+                    .iter()
+                    .any(|word| word.starts_with('=') || word.contains("=="))
+            {
+                return None;
+            }
+        }
+        Some(program)
     }
 
     fn declared_session_support(
@@ -630,57 +760,30 @@ impl Instance {
             && self.launch_invokes_resolved_agent_directly(agent)
     }
 
-    /// Whether this launch shape leaves Claude user hooks enabled.
+    /// Whether this launch shape leaves the agent's user hooks enabled, by its `managed_argv`.
     ///
     /// This is evidence for the identity publisher only. It does not change
     /// native resume support.
     pub(crate) fn hook_session_publisher_allowed_by_argv(&self) -> bool {
-        if !self
-            .default_selector_agent()
-            .is_some_and(|agent| agent.name == "claude")
-        {
-            return true;
-        }
-        let Some(parsed_command) = parse_launch_command(&self.get_tool_command()) else {
-            return false;
+        let words = parse_launch_command(&self.get_tool_command())
+            .zip(shell_words::split(&self.extra_args).ok())
+            .map(|(parsed, extra)| [parsed.words, extra].concat());
+        let allowed = |agent: &crate::agents::AgentDef| {
+            let argv = agent.managed_argv_table();
+            (argv.hook_disabling.is_empty() && argv.hook_disabling_unless.is_empty())
+                || words
+                    .as_deref()
+                    .is_some_and(|words| hook_publisher_allowed(agent, words))
         };
-        let mut words = parsed_command.words;
-        let Ok(extra) = shell_words::split(&self.extra_args) else {
-            return false;
-        };
-        words.extend(extra);
-        if words.iter().any(|word| {
-            matches!(word.as_str(), "--safe-mode" | "--bare")
-                || word.starts_with("--safe-mode=")
-                || word.starts_with("--bare=")
-        }) {
-            return false;
-        }
-
-        let mut setting_sources: Option<Option<&str>> = None;
-        let mut index = 0;
-        while index < words.len() {
-            let word = words[index].as_str();
-            if word == "--setting-sources" {
-                setting_sources = Some(
-                    words
-                        .get(index + 1)
-                        .map(String::as_str)
-                        .filter(|value| !value.starts_with('-')),
-                );
-                index += 2;
-                continue;
-            }
-            if let Some(value) = word.strip_prefix("--setting-sources=") {
-                setting_sources = Some(Some(value));
-            }
-            index += 1;
-        }
-        match setting_sources {
-            None => true,
-            Some(Some(value)) => value.split(',').any(|source| source.trim() == "user"),
-            Some(None) => false,
-        }
+        // A declaration answers only when it declares its argv; otherwise the
+        // native agent its command resolves to keeps its hook rules.
+        self.declared_agent()
+            .and_then(|declared| {
+                declared
+                    .with_definition(|agent| agent.managed_argv.is_some().then(|| allowed(agent)))
+                    .flatten()
+            })
+            .unwrap_or_else(|| self.default_selector_agent().is_none_or(allowed))
     }
 
     pub(super) fn resolved_session_support(
@@ -1124,12 +1227,15 @@ impl Instance {
         let (_, execution) = self.selected_claude_conversation()?;
         let mut pin = crate::session::capture::ClaudeStorePin::of(execution)?;
         if pin.exported_default_store.is_none() {
+            let store = crate::session::capture::store::declared_store(&execution.agent)?;
             let host_env = self.resolved_host_environment();
             let declared = self.declared_agent_config_dir_for(&self.tool);
-            let ambient = crate::hooks::resolve_config_dir_override("CLAUDE_CONFIG_DIR", &host_env)
-                .map(std::path::PathBuf::from);
+            let ambient =
+                crate::hooks::resolve_config_dir_override(&store.config_dir_env, &host_env)
+                    .map(std::path::PathBuf::from);
             let explicit = super::hooks::host_home(&host_env).is_some_and(|home| {
-                crate::session::capture::is_explicit_claude_store_route(
+                crate::session::capture::store::is_explicit_route(
+                    store,
                     &pin.store,
                     &home,
                     declared.as_deref(),

@@ -1375,6 +1375,16 @@ impl Instance {
             let _ = published;
         }
 
+        self.launched_startup_turns = self
+            .launches_omp_argv()
+            .then(|| {
+                crate::session::capture::launched_startup_turns(
+                    &self.get_tool_command(),
+                    &self.extra_args,
+                    &self.declared_options(),
+                )
+            })
+            .flatten();
         let desired = confirm_desired_conversation.then(|| self.published_launch_conversation());
         let outcome = self.persist_session_id_with_storage(storage, expected);
         if desired.is_some_and(|desired| {
@@ -1521,9 +1531,9 @@ impl Instance {
 /// The store route a terminal launch attested, read off the routing table the
 /// worker is about to be launched with (#4127).
 ///
-/// That table — not the configuration as it stands — is what says whether the
+/// That table, not the configuration as it stands, says whether the
 /// default store was exported explicitly, so it is the only thing consulted
-/// here: a launch that routed `CLAUDE_CONFIG_DIR` at Claude's default store
+/// here: a launch that routed the store's variable at its default store
 /// attested `true`, one that left it implicit attested `false`, and a launch
 /// that attested nothing returns `None` so the binding keeps deriving its
 /// route at read time until one does.
@@ -1532,7 +1542,8 @@ fn attested_default_store(
     routing: &[(String, Option<String>)],
     home: &std::path::Path,
 ) -> Option<bool> {
-    if binding.agent != "claude" || binding.filesystem != "host" || binding.stores.len() != 1 {
+    let declared = crate::session::capture::store::declared_store(&binding.agent)?;
+    if binding.filesystem != "host" || binding.stores.len() != 1 {
         return None;
     }
     // A launch that recorded no route attested nothing.
@@ -1540,7 +1551,7 @@ fn attested_default_store(
     let store = binding.stores.first()?;
     let routed = routing
         .iter()
-        .find(|(key, _)| key == "CLAUDE_CONFIG_DIR")
+        .find(|(key, _)| *key == declared.config_dir_env)
         .and_then(|(_, value)| value.as_deref())
         .and_then(|value| {
             crate::session::capture::canonicalize_allowing_missing_leaf(std::path::Path::new(value))
@@ -1550,7 +1561,7 @@ fn attested_default_store(
         ));
     Some(
         routed.is_some_and(|(routed, store)| routed == store)
-            && crate::session::capture::is_default_claude_store(store, home),
+            && crate::session::capture::store::is_default(declared, store, home),
     )
 }
 
