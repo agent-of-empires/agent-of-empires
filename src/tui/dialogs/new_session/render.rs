@@ -505,11 +505,7 @@ impl NewSessionDialog {
             let mut line = checkbox_line(
                 "Sandbox:",
                 self.sandbox_enabled,
-                if self.sandbox_required {
-                    " Required by configuration"
-                } else {
-                    " Run in container"
-                },
+                " Run in container",
                 self.focused_field == fields.sandbox,
                 theme,
             );

@@ -1032,6 +1032,15 @@ impl NewSessionDialog {
         }
     }
 
+    fn toggle_sandbox(&mut self) {
+        if self.sandbox_required {
+            self.error_message = Some("Required by sandbox.required in config.toml.".into());
+            return;
+        }
+        self.set_sandbox_enabled(!self.sandbox_enabled);
+        self.sandbox_dirty = true;
+    }
+
     /// Switch the sandbox, loading or dropping the environment that goes with it.
     fn set_sandbox_enabled(&mut self, enabled: bool) {
         let enabled = enabled || self.sandbox_required;
@@ -2002,9 +2011,8 @@ impl NewSessionDialog {
                     self.worktree_config_mode = false;
                 }
             }
-        } else if self.focused_field == fields.sandbox && !self.sandbox_required {
-            self.set_sandbox_enabled(!self.sandbox_enabled);
-            self.sandbox_dirty = true;
+        } else if self.focused_field == fields.sandbox {
+            self.toggle_sandbox();
         }
     }
 
@@ -2302,10 +2310,7 @@ impl NewSessionDialog {
             KeyCode::Left | KeyCode::Right | KeyCode::Char(' ')
                 if self.focused_field == fields.sandbox =>
             {
-                if !self.sandbox_required {
-                    self.set_sandbox_enabled(!self.sandbox_enabled);
-                    self.sandbox_dirty = true;
-                }
+                self.toggle_sandbox();
                 DialogResult::Continue
             }
             KeyCode::Left | KeyCode::Right | KeyCode::Char(' ')

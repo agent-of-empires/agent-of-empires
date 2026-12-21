@@ -73,6 +73,7 @@ import { ProjectStep } from "./steps/ProjectStep";
 import { ExtraReposPicker } from "./steps/ExtraReposPicker";
 import { AgentPanel } from "./steps/AgentPanel";
 import { WorktreePanel } from "./steps/WorktreePanel";
+import { InfoPopover } from "./InfoPopover";
 import { WorktreeInfo } from "./WorktreeInfo";
 import { SandboxPanel } from "./steps/SandboxPanel";
 import { ProfilePresetPicker } from "./steps/ProfilePresetPicker";
@@ -299,19 +300,8 @@ const STACK_UNDER = {
 
 /** The failure cue and status stay whole and only the image truncates, so a narrow row still says what
  *  went wrong and whether to update. Sized by the summary's width, not the viewport. */
-function SandboxImageSummary({
-  required,
-  cue,
-  status: imageStatus,
-  image,
-}: {
-  required: boolean;
-  cue: string | null;
-  status: string | null;
-  image: string;
-}) {
-  const stack = cue || required ? STACK_UNDER.cue : STACK_UNDER.status;
-  const status = [required && "Required", imageStatus].filter(Boolean).join(" · ");
+function SandboxImageSummary({ cue, status, image }: { cue: string | null; status: string | null; image: string }) {
+  const stack = cue ? STACK_UNDER.cue : STACK_UNDER.status;
   return (
     <span className="@container block min-w-0">
       <span className={`flex min-w-0 ${stack.row}`}>
@@ -2065,21 +2055,25 @@ export function SessionWizard({
             highlight={failed?.row === "sandbox" ? "error" : undefined}
             summary={
               sandboxBlocked == null && d.sandboxEnabled ? (
-                <SandboxImageSummary
-                  required={d.sandboxRequired}
-                  cue={sandboxCue}
-                  status={imageStatus?.label ?? null}
-                  image={d.sandboxImage}
-                />
+                <SandboxImageSummary cue={sandboxCue} status={imageStatus?.label ?? null} image={d.sandboxImage} />
               ) : (
                 <>
                   {sandboxCue && <span className="text-status-error">{sandboxCue} · </span>}
-                  {d.sandboxRequired && "Required · "}
                   {sandboxBlocked ?? "run on the host"}
                 </>
               )
             }
             onConfigure={!sandboxBlocked && d.sandboxEnabled ? openPanel("sandbox") : undefined}
+            info={
+              d.sandboxRequired && (
+                <InfoPopover title="Why is the Sandbox required?">
+                  <p className="mt-1 text-text-secondary">
+                    <code>sandbox.required</code> is on in the global config on the computer running AoE, so every
+                    Session runs in a Sandbox. It can&apos;t be changed from the dashboard.
+                  </p>
+                </InfoPopover>
+              )
+            }
           />
           <FieldRow label="Group" htmlFor="wizard-group">
             <GroupCombobox
