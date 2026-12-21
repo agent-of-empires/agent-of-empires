@@ -23,10 +23,11 @@ code-owner review. The author or the approver squash-merges it. No PR needs
 @njbrake by default.
 
 A pin PR from the `Featured pins` workflow needs no approval: it merges itself
-once its required checks pass and each pinned tag hashes to its pin again, as
-[releases](docs/development/releases.md#featured-plugin-pins) describes. A
-maintainer tagging the plugin's release is the human step. Mark it draft or
-request changes to hold it.
+once its required checks pass and each pinned tag hashes to its pin again. The
+plugin repository's review of the released tree is the human step. To hold it,
+mark it draft or request changes before its checks finish;
+[releases](docs/development/releases.md#featured-plugin-pins) says what the
+merge checks and when.
 
 @Seluj78 may self-merge a PR without approval by labeling it `self-merge`
 once the `Self-merge guard` check passes: the title is `fix:`, `test:` or
