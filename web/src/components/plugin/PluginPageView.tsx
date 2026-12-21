@@ -262,6 +262,8 @@ export function PluginPageView({
   const loadsImages = page?.web_images ?? false;
   const webImages = ticket?.webImages ?? false;
   const mayDictate = page?.capabilities.includes("speech.input") ?? false;
+  // Withdrawn for good from this document: a later grant waits for its reload.
+  if (ticket?.speech && !mayDictate) setMinted({ ...ticket, speech: false });
   const {
     calls: speechCalls,
     dictation,

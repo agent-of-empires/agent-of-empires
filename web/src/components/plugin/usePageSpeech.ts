@@ -61,7 +61,7 @@ export function usePageSpeech({
   );
   /** The page's recording, until its text is final or it is cancelled. */
   const run = useRef<number | null>(null);
-  const last = useRef<PageSpeech["state"]>("opening");
+  const failed = useRef<PageSpeech | null>(null);
   /** Set until the start has rendered, so a second one right behind it is refused too. */
   const starting = useRef(false);
   const latest = useRef(dictation);
@@ -87,13 +87,15 @@ export function usePageSpeech({
       start: (words: string[]) => {
         // The bridge checks the installed plugin; this document may be an older one.
         if (!allowed.current) throw new BridgeRefusal("capability_denied", "Reload the page to dictate.");
+        if (latest.current.setupOpen)
+          throw new BridgeRefusal("busy", "The dashboard's form for a Speech server is open.");
         if (latest.current.busy || starting.current || microphoneInUse())
           throw new BridgeRefusal("busy", "A recording is already running.");
         // Rendered now, since the dictation takes its words from the last render.
         flushSync(() => setHints(words));
         heard.current = "";
         run.current = lastId += 1;
-        last.current = "opening";
+        failed.current = null;
         starting.current = true;
         latest.current.start();
         return lastId;
@@ -122,7 +124,7 @@ export function usePageSpeech({
     };
   });
 
-  const { phase, text, problem, setupOpen, silent, levels } = dictation;
+  const { phase, text, problem, setupOpen, silent, levels, final } = dictation;
   const send = useRef(push);
   const sendLevel = useRef(pushLevel);
   useLayoutEffect(() => {
@@ -134,19 +136,21 @@ export function usePageSpeech({
     if (id === null) return;
     const said = { id, text: heard.current, settled: Math.min(text?.settled ?? 0, heard.current.length) };
     if (phase !== "idle") {
-      last.current = RUNNING[phase];
+      failed.current = null;
       return send.current({ ...said, state: RUNNING[phase], ...(silent && phase === "listening" && { silent }) });
     }
     if (problem) {
-      last.current = "failed";
-      return send.current({ ...said, state: "failed", message: problem.text, retry: problem.retry });
+      failed.current = { ...said, state: "failed", message: problem.text, retry: problem.retry };
+      return send.current(failed.current);
     }
     run.current = null;
-    // A failed one no longer allowed keeps the draft it left. Otherwise cancelled, no longer allowed, or never begun
-    // because the setup form opened instead.
-    const kept = last.current === "failed" || (last.current === "finishing" && enabled);
-    send.current(kept && said.text ? { ...said, state: "done" } : { id, state: "cancelled", text: "", settled: 0 });
-  }, [phase, text, problem, setupOpen, silent, enabled]);
+    // A failed one no longer allowed keeps its draft, but its sound is gone.
+    if (failed.current) return send.current({ ...failed.current, retry: false });
+    // Otherwise cancelled, no longer allowed, or never begun because the setup form opened instead.
+    send.current(
+      final.current && said.text ? { ...said, state: "done" } : { id, state: "cancelled", text: "", settled: 0 },
+    );
+  }, [phase, text, problem, setupOpen, silent, final]);
 
   useEffect(() => {
     const id = run.current;

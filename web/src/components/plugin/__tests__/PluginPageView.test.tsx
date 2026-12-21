@@ -721,7 +721,8 @@ describe("PluginPageView", () => {
       );
 
       answers.push({ ok: true, text: "Run Clippy." });
-      await ask("stop", { id: 1 });
+      // In one act, as when a cloud provider heard all of it already: `finishing` never renders.
+      await act(() => ask("stop", { id: 1 }));
       await waitFor(() => expect(last()).toEqual({ id: 1, state: "done", text: "Run Clippy.", settled: 11 }));
     });
 
@@ -740,7 +741,7 @@ describe("PluginPageView", () => {
 
     it.each([
       ["finishing", [], { state: "cancelled", text: "" }],
-      ["failed", [{ ok: false, text: "", message: "Busy." }], { state: "done", text: "run clipy" }],
+      ["failed", [{ ok: false, text: "", message: "Busy." }], { state: "failed", text: "run clipy", retry: false }],
     ])(
       "turning read-only while %s leaves the page only a draft it already had to keep",
       async (state, answer, left) => {
@@ -753,11 +754,17 @@ describe("PluginPageView", () => {
       },
     );
 
-    it("waits for the reload when an update brings the permission to an open page", async () => {
-      h.pages = [board];
+    const granted = { ...board, capabilities: ["speech.input"] };
+    it.each([
+      ["brings the permission to", [board, granted]],
+      ["brings the permission back to", [granted, board, granted]],
+    ])("waits for the reload when an update %s an open page", async (_name, [first, ...updates]) => {
+      h.pages = [first!];
       const { port, request, rerender } = await readyFrame();
-      h.pages = [{ ...board, capabilities: ["speech.input"] }];
-      rerender(<Host />);
+      for (const update of updates) {
+        h.pages = [update];
+        rerender(<Host />);
+      }
       expect(pushes(port, "context").at(-1)).toMatchObject({ pageUpdated: true, speech: false });
       await request({ aoeBridge: 1, id: "s", method: "speech.start", params: {} });
       expect(port.postMessage).toHaveBeenLastCalledWith(

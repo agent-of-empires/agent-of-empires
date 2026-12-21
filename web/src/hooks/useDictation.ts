@@ -53,6 +53,7 @@ export function useDictation(box: DictationBox, { hints, enabled }: { hints: str
   const placed = useRef<Placed>({ before: "", draft: "", after: "" });
   // The recording or final text still waited for. Anything that answers for an earlier one is dropped.
   const attempt = useRef<object | null>(null);
+  const final = useRef(false);
   /** What cancel brings back. */
   const original = useRef({ text: "", caret: 0 });
 
@@ -139,6 +140,7 @@ export function useDictation(box: DictationBox, { hints, enabled }: { hints: str
     forget();
     if (!result.text) return setProblem({ text: NOTHING_HEARD, retry: false });
     put(result.text);
+    final.current = true;
   };
 
   const cancel = () => {
@@ -165,6 +167,7 @@ export function useDictation(box: DictationBox, { hints, enabled }: { hints: str
     setSilent(false);
     levels.current = [];
     transcribe.current = null;
+    final.current = false;
     anchor();
     original.current = { text: whole(placed.current), caret: placed.current.before.length };
     setText({ ...placed.current, settled: placed.current.draft.length });
@@ -201,6 +204,8 @@ export function useDictation(box: DictationBox, { hints, enabled }: { hints: str
     levels,
     /** Nothing at all was heard for the first seconds. */
     silent,
+    /** Whether the last recording's final text is in; `finishing` may never have rendered. */
+    final,
     start: () => {
       if (configured) void start();
       else setSetupOpen(true);
