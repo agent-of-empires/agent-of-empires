@@ -10,6 +10,53 @@ pub fn generate_id() -> String {
     Uuid::new_v4().to_string().replace("-", "")[..16].to_string()
 }
 
+/// Whether `words`, a whole launch command, leave `agent`'s user hooks enabled.
+pub(super) fn hook_publisher_allowed(agent: &crate::agents::AgentDef, words: &[String]) -> bool {
+    let argv = agent.managed_argv_table();
+    let given = |word: &str, flag: &str| {
+        word == flag
+            || word
+                .strip_prefix(flag)
+                .is_some_and(|rest| rest.starts_with('='))
+    };
+    if words
+        .iter()
+        .any(|word| argv.hook_disabling.iter().any(|flag| given(word, flag)))
+    {
+        return false;
+    }
+    argv.hook_disabling_unless.iter().all(|&(option, member)| {
+        // The last occurrence wins; a missing value disables hooks.
+        let mut value: Option<Option<&str>> = None;
+        let mut index = 0;
+        while index < words.len() {
+            let word = words[index].as_str();
+            if word == option {
+                value = Some(
+                    words
+                        .get(index + 1)
+                        .map(String::as_str)
+                        .filter(|value| !value.starts_with('-')),
+                );
+                index += 2;
+                continue;
+            }
+            if let Some(inline) = word
+                .strip_prefix(option)
+                .and_then(|rest| rest.strip_prefix('='))
+            {
+                value = Some(Some(inline));
+            }
+            index += 1;
+        }
+        match value {
+            None => true,
+            Some(Some(value)) => value.split(',').any(|entry| entry.trim() == member),
+            Some(None) => false,
+        }
+    })
+}
+
 impl Instance {
     pub fn new(title: &str, project_path: &str) -> Self {
         Self {
@@ -88,6 +135,7 @@ impl Instance {
             resume_intent: ResumeIntent::Default,
             force_fresh_next_launch: false,
             extra_args_delivered_turns: None,
+            launched_startup_turns: None,
             replaced_extra_args: None,
             command_delivered_turns: None,
             replaced_command: None,
@@ -336,6 +384,17 @@ impl Instance {
         )
         .ok()?;
         self.declared_agent_in(&config.session)
+    }
+
+    /// The in-agent command that reopens prior conversation `sid`, resolved through the
+    /// agent this session launches, so the declaration's guards apply as for a launch.
+    pub fn resume_command(&self, sid: &str) -> Option<String> {
+        match self.declared_agent() {
+            Some(declared) => declared
+                .with_definition(|agent| agent.resume_command_for(sid))
+                .flatten(),
+            None => self.resolved_agent()?.resume_command_for(sid),
+        }
     }
 
     /// As [`Self::declared_agent`], with the caller's resolved `config`.
@@ -630,57 +689,30 @@ impl Instance {
             && self.launch_invokes_resolved_agent_directly(agent)
     }
 
-    /// Whether this launch shape leaves Claude user hooks enabled.
+    /// Whether this launch shape leaves the agent's user hooks enabled, by its `managed_argv`.
     ///
     /// This is evidence for the identity publisher only. It does not change
     /// native resume support.
     pub(crate) fn hook_session_publisher_allowed_by_argv(&self) -> bool {
-        if !self
-            .default_selector_agent()
-            .is_some_and(|agent| agent.name == "claude")
-        {
-            return true;
-        }
-        let Some(parsed_command) = parse_launch_command(&self.get_tool_command()) else {
-            return false;
+        let words = parse_launch_command(&self.get_tool_command())
+            .zip(shell_words::split(&self.extra_args).ok())
+            .map(|(parsed, extra)| [parsed.words, extra].concat());
+        let allowed = |agent: &crate::agents::AgentDef| {
+            let argv = agent.managed_argv_table();
+            (argv.hook_disabling.is_empty() && argv.hook_disabling_unless.is_empty())
+                || words
+                    .as_deref()
+                    .is_some_and(|words| hook_publisher_allowed(agent, words))
         };
-        let mut words = parsed_command.words;
-        let Ok(extra) = shell_words::split(&self.extra_args) else {
-            return false;
-        };
-        words.extend(extra);
-        if words.iter().any(|word| {
-            matches!(word.as_str(), "--safe-mode" | "--bare")
-                || word.starts_with("--safe-mode=")
-                || word.starts_with("--bare=")
-        }) {
-            return false;
-        }
-
-        let mut setting_sources: Option<Option<&str>> = None;
-        let mut index = 0;
-        while index < words.len() {
-            let word = words[index].as_str();
-            if word == "--setting-sources" {
-                setting_sources = Some(
-                    words
-                        .get(index + 1)
-                        .map(String::as_str)
-                        .filter(|value| !value.starts_with('-')),
-                );
-                index += 2;
-                continue;
-            }
-            if let Some(value) = word.strip_prefix("--setting-sources=") {
-                setting_sources = Some(Some(value));
-            }
-            index += 1;
-        }
-        match setting_sources {
-            None => true,
-            Some(Some(value)) => value.split(',').any(|source| source.trim() == "user"),
-            Some(None) => false,
-        }
+        // A declaration answers only when it declares its argv; otherwise the
+        // native agent its command resolves to keeps its hook rules.
+        self.declared_agent()
+            .and_then(|declared| {
+                declared
+                    .with_definition(|agent| agent.managed_argv.is_some().then(|| allowed(agent)))
+                    .flatten()
+            })
+            .unwrap_or_else(|| self.default_selector_agent().is_none_or(allowed))
     }
 
     pub(super) fn resolved_session_support(

@@ -2,7 +2,7 @@
 id = "aoe.claude-fallback"
 name = "Claude offline fallback"
 version = "1.0.0"
-api_version = 68
+api_version = 72
 
 [[agent_integrations]]
 tool = "claude"
@@ -14,6 +14,7 @@ oneshot_flag = "-p"
 model_flag = "--model"
 session_name_flag = "--name"
 oneshot_cheap_model = "haiku"
+resume_command = "/resume {id}"
 instruction_flag = "--append-system-prompt {}"
 install_hint = "npm install -g @anthropic-ai/claude-code"
 send_keys_enter_delay_ms = 150
@@ -22,6 +23,36 @@ ready_markers = ["shift+tab to cycle", "manual mode on", "for shortcuts", "for a
 [agent_integrations.launch.yolo]
 kind = "flag"
 flag = "--dangerously-skip-permissions"
+
+[agent_integrations.launch.managed_argv]
+value_options = ["--model", "--fallback-model", "--effort", "--permission-mode", "--append-system-prompt", "--system-prompt"]
+switches = ["--dangerously-skip-permissions", "--allow-dangerously-skip-permissions", "--verbose", "--strict-mcp-config"]
+forbidden_subcommands = [
+    "agents",
+    "attach",
+    "auth",
+    "auto-mode",
+    "doctor",
+    "gateway",
+    "import",
+    "install",
+    "logs",
+    "mcp",
+    "plugin",
+    "plugins",
+    "project",
+    "respawn",
+    "rm",
+    "setup-token",
+    "stop",
+    "kill",
+    "ultrareview",
+    "update",
+    "upgrade",
+]
+selector_flags = ["-c", "--continue", "-r", "--from-pr", "--teleport", "--cloud", "--remote", "--fork-session"]
+hook_disabling = ["--safe-mode", "--bare"]
+hook_disabling_unless = [{ option = "--setting-sources", contains = "user" }]
 
 [agent_integrations.launch.container_env]
 CLAUDE_CONFIG_DIR = "/root/.claude"

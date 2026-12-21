@@ -3174,6 +3174,8 @@ fn replaced_launch_fields(
     stored_command: &str,
     default_command: &str,
     body: &crate::daemon::RestartSessionBody,
+    outgoing_launch: crate::session::capture::PreviousLaunch<'_>,
+    declared: &crate::session::capture::DeclaredOptions,
 ) -> ReplacedLaunch {
     if body.command_override.is_none() && body.extra_args.is_none() {
         return ReplacedLaunch::default();
@@ -3184,11 +3186,21 @@ fn replaced_launch_fields(
         Some(command) => command,
     };
     let candidate = (command, body.extra_args.as_deref().unwrap_or(outgoing.1));
-    if !crate::session::capture::replaces_startup_turn(outgoing, candidate) {
+    if !crate::session::capture::replaces_startup_turn(
+        outgoing,
+        outgoing_launch,
+        candidate,
+        declared,
+    ) {
         return ReplacedLaunch::default();
     }
     let (delivered_extra_args, delivered_command) =
-        crate::session::capture::delivered_startup_turns(outgoing, candidate);
+        crate::session::capture::delivered_startup_turns(
+            outgoing,
+            outgoing_launch,
+            candidate,
+            declared,
+        );
     ReplacedLaunch {
         delivered_extra_args,
         delivered_command,
@@ -3875,6 +3887,7 @@ async fn finish_structured_restart(
                     profile,
                     target: None,
                     prior_session_id: None,
+                    resume_command: None,
                 }),
             )
             .await
@@ -4304,7 +4317,7 @@ async fn prepare_agent_session_inner(
         return crate::server::api::cityhall_response();
     }
     if state.read_only && preparation == AgentPreparation::Ensure {
-        return super::ensure::agent_target_response(&state, &id, None).await;
+        return super::ensure::agent_target_response(&state, &id, None, None, None).await;
     }
     if state.read_only {
         return crate::server::api::read_only_response();
@@ -4730,12 +4743,33 @@ async fn prepare_agent_session_inner(
             if probe.launches_omp_argv() {
                 let outgoing_command = outgoing.get_tool_command();
                 let default_command = outgoing.get_default_tool_command();
+                let declared = probe.declared_options();
+                let outgoing_declared = outgoing.declared_options();
+                let outgoing_launch = match &outgoing.launched_startup_turns {
+                    Some(turns) => crate::session::capture::PreviousLaunch::Recorded(turns),
+                    None => crate::session::capture::PreviousLaunch::Declared(&outgoing_declared),
+                };
                 replaced = replaced_launch_fields(
                     (outgoing_command.as_ref(), outgoing.extra_args.as_str()),
                     &outgoing.command,
                     default_command.as_ref(),
                     body,
+                    outgoing_launch,
+                    &declared,
                 );
+                // A tool swap parks this conversation and restores another, which a shared prefix
+                // with the outgoing launch does not show received those turns.
+                if probe.tool != outgoing.tool && !account_swap {
+                    for turns in [
+                        &mut replaced.delivered_extra_args,
+                        &mut replaced.delivered_command,
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        turns.clear();
+                    }
+                }
             }
             if probe.is_sandboxed() && !instance.is_structured() {
                 // Strictly, on what the session holds under these locks (the hook was resolved
@@ -5261,6 +5295,7 @@ async fn prepare_agent_session_inner(
     durable_stop_tests::pause_before_adoption(&id).await;
     let mut launch_failed_before_pane = false;
     let mut abandoned_session_id = None;
+    let mut launch_resume_command = None;
     let outcome = match result {
         Ok(Ok(Some((
             generation,
@@ -5272,6 +5307,12 @@ async fn prepare_agent_session_inner(
             send_pane,
         )))) => {
             let no_pane_created = !started.launch_created_pane;
+            // The launched row's agent owns the hint, not whatever row exists after the locks drop.
+            let hint_sid = match &outcome {
+                Ok(crate::session::StartOutcome::FreshAfterFailedResume { sid }) => Some(sid),
+                _ => prior_session_id.as_ref(),
+            };
+            let resume_command = hint_sid.and_then(|sid| started.resume_command(sid));
             let adopted = {
                 let _publication = state.publication.write().await;
                 let metadata = state.canonical_metadata.read().await;
@@ -5317,6 +5358,7 @@ async fn prepare_agent_session_inner(
                 send_launch_pane = send_pane;
                 launch_failed_before_pane = no_pane_created && outcome.is_err();
                 abandoned_session_id = prior_session_id;
+                launch_resume_command = resume_command;
                 outcome.map(Some)
             } else {
                 // Adoption fences runtime replacement, not the migration failure result.
@@ -5473,6 +5515,12 @@ async fn prepare_agent_session_inner(
                     "The restart may have taken effect, but no receipt could be published",
                 )
             };
+            let prior_session_id = match &outcome {
+                Some(crate::session::StartOutcome::FreshAfterFailedResume { sid }) => {
+                    Some(sid.clone())
+                }
+                _ => None,
+            };
             let response =
                 crate::server::runtime::session_mutation_response_with(&state, &id, |row| {
                     let name = row
@@ -5490,12 +5538,8 @@ async fn prepare_agent_session_inner(
                         lifecycle_generation: generation,
                         target: Some(target(name, &profile)),
                         profile,
-                        prior_session_id: match outcome {
-                            Some(crate::session::StartOutcome::FreshAfterFailedResume { sid }) => {
-                                Some(sid)
-                            }
-                            _ => None,
-                        },
+                        resume_command: launch_resume_command,
+                        prior_session_id,
                     }))
                 })
                 .await;
@@ -5539,12 +5583,21 @@ async fn prepare_agent_session_inner(
                 profile,
                 target,
                 prior_session_id: None,
+                resume_command: None,
             }),
         )
         .await;
     }
     if preparation == AgentPreparation::Ensure {
-        let mut response = super::ensure::agent_target_response(&state, &id, outcome).await;
+        let launch_generation = restart_identity.as_ref().map(|(generation, _)| *generation);
+        let mut response = super::ensure::agent_target_response(
+            &state,
+            &id,
+            outcome,
+            launch_resume_command,
+            launch_generation,
+        )
+        .await;
         if response.status().is_success() {
             if let Some(admission) = send_admission {
                 let (generation, pane) = match &restart_identity {
@@ -5589,6 +5642,7 @@ async fn prepare_agent_session_inner(
                 Some(StartOutcome::Resumed) => TerminalStartOutcome::Resumed,
                 Some(StartOutcome::Fresh) => match abandoned_session_id {
                     Some(prior_session_id) => TerminalStartOutcome::AssociationReplaced {
+                        resume_command: launch_resume_command,
                         prior_session_id,
                         after_failed_resume: false,
                     },
@@ -5596,6 +5650,7 @@ async fn prepare_agent_session_inner(
                 },
                 Some(StartOutcome::FreshAfterFailedResume { sid }) => {
                     TerminalStartOutcome::AssociationReplaced {
+                        resume_command: launch_resume_command,
                         prior_session_id: sid,
                         after_failed_resume: true,
                     }
@@ -6819,6 +6874,8 @@ mod restore_replaced_tests {
                 extra_args: Some("--model haiku 'first' 'newer turn'".into()),
                 ..Default::default()
             },
+            crate::session::capture::PreviousLaunch::Declared(&Default::default()),
+            &Default::default(),
         );
         assert_eq!(retry.delivered_extra_args, Some(vec!["first".to_string()]));
         Ok(())
@@ -6849,7 +6906,14 @@ mod replaced_launch_tests {
     ) -> (Option<Vec<String>>, Option<Vec<String>>) {
         // The delivered words do not depend on what a rollback would restore, so the stored
         // command here is the effective one.
-        let replaced = replaced_launch_fields(outgoing, outgoing.0, default_command, body);
+        let replaced = replaced_launch_fields(
+            outgoing,
+            outgoing.0,
+            default_command,
+            body,
+            crate::session::capture::PreviousLaunch::Declared(&Default::default()),
+            &Default::default(),
+        );
         (replaced.delivered_extra_args, replaced.delivered_command)
     }
 
@@ -6911,6 +6975,8 @@ mod replaced_launch_tests {
             "omp --model",
             "omp",
             &restart(Some("omp --model sonnet"), None),
+            crate::session::capture::PreviousLaunch::Declared(&Default::default()),
+            &Default::default(),
         );
         assert_eq!(replaced.delivered_extra_args, Some(Vec::new()));
         assert_eq!(replaced.delivered_command, None);
