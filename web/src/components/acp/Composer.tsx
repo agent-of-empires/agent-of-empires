@@ -166,11 +166,15 @@ export function Composer(props: Props) {
   const clearing = props.queueClearState !== null;
   const clearUnconfirmed = clearing && props.queueClearState !== "pending";
   const canResumeAfterClear = props.queueClearState === "resumable";
-  const recall = useQueueRecall(editableQueue, client, loadText, clearing);
-  const { recallRef } = recall;
-  const dictating = props.active !== false && !props.blockedReason && !props.dictationOff;
   // Whether dictation wrote the stored draft, which a recalled queued message is not.
   const dictated = useRef(false);
+  // A recalled message kept in the box becomes the draft, which dictation did not write.
+  const keepRecalled = useCallback(() => {
+    dictated.current = false;
+  }, []);
+  const recall = useQueueRecall(editableQueue, client, loadText, clearing, keepRecalled);
+  const { recallRef } = recall;
+  const dictating = props.active !== false && !props.blockedReason && !props.dictationOff;
   const markEdited = useCallback(() => {
     if (!recallRef.current) dictated.current = false;
   }, [recallRef]);
@@ -350,7 +354,7 @@ export function Composer(props: Props) {
         return;
       }
       recall.applyRecall(null);
-      if (prompt?.held) return;
+      if (prompt?.held) return keepRecalled();
     }
     if (clearing) {
       const text = client.getState().text;
@@ -374,6 +378,7 @@ export function Composer(props: Props) {
     clearUnconfirmed,
     dictation,
     retireDictation,
+    keepRecalled,
   ]);
 
   const completePendingSend = useEffectEvent(() => {
