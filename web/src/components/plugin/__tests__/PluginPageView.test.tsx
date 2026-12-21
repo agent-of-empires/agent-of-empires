@@ -373,6 +373,12 @@ describe("PluginPageView", () => {
     expect(screen.getByTestId("plugin-page-frame")).toBe(frame);
   });
 
+  it("tells a featured page that it may load web images", async () => {
+    h.pages = [{ ...board, web_images: true }];
+    const { port } = await readyFrame();
+    expect(pushes(port, "context").map((c) => c.webImages)).toEqual([true]);
+  });
+
   it("pushes context and theme after ready, and every later theme change", async () => {
     const { send, nonce } = await openFrame();
     const { port } = fakePort();
@@ -389,6 +395,7 @@ describe("PluginPageView", () => {
         bridgeVersion: 1,
         link: null,
         webLinks: false,
+        webImages: false,
         inputBridge: true,
         headerTabs: true,
         inlineMedia: true,
@@ -607,6 +614,28 @@ describe("PluginPageView", () => {
     expect(h.mint).toHaveBeenCalledTimes(2);
     expect(open.port.close).toHaveBeenCalled();
     expect(screen.queryByTestId("host-menu")).toBeNull();
+  });
+
+  it("offers a reload when an update with the same HTML gains web images, and reopens the page when it loses them", async () => {
+    const featured = { ...board, web_images: true };
+    const frameNow = async () => (await screen.findByTestId("plugin-page-frame")) as HTMLIFrameElement;
+    h.pages = [board];
+    const { frame, port, request, rerender, unmount } = await readyFrame();
+    h.pages = [featured];
+    rerender(<Host />);
+    expect(await frameNow()).toBe(frame);
+    expect(pushes(port, "context").map((c) => [c.pageUpdated, c.webImages])).toEqual([
+      [false, false],
+      [true, false],
+    ]);
+    await request({ aoeBridge: 1, id: "n", method: "reload" });
+    expect(await frameNow()).not.toBe(frame);
+    unmount();
+
+    const open = await readyFrame();
+    h.pages = [board];
+    open.rerender(<Host />);
+    expect(await frameNow()).not.toBe(open.frame);
   });
 
   it("archives and trashes the target session, replying null or failed", async () => {

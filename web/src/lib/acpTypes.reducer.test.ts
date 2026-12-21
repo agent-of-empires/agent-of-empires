@@ -344,6 +344,20 @@ describe("applyEvent / workflow runs", () => {
 describe("transcriptRowToActivity (Tier 4 wire mapping)", () => {
   it("carries the sending plugin of a user prompt and omits it otherwise", () => {
     const base = { id: "u-1", group_id: "g-1", kind: "user_prompt" as const, at: "2026-01-01T00:00:00Z", text: "hi" };
+    for (const [outcome, label] of [
+      ["refused", { notSent: true }],
+      ["unknown", { outcomeUnknown: true }],
+    ] as const)
+      expect(
+        transcriptRowToActivity(
+          { ...base, prompt_seq: 4, handoff_failure: { outcome, reason: "r", attempt: 4 } },
+          "s-1",
+        ),
+      ).toMatchObject({
+        ...label,
+        promptSeq: 4,
+        sendFailure: "r",
+      });
     expect(transcriptRowToActivity({ ...base, origin_plugin: "cron" }, "s-1").originPlugin).toBe("cron");
     expect("originPlugin" in transcriptRowToActivity(base, "s-1")).toBe(false);
     expect(transcriptRowToActivity({ ...base, origin_session: "s-2" }, "s-1").originSession).toBe("s-2");

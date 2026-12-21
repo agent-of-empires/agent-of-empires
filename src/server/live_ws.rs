@@ -275,9 +275,11 @@ pub(crate) fn strip_paste_escapes(text: &mut String) {
     }
     bytes.truncate(write);
 }
+/// CRLF becomes LF, since `paste-buffer` turns each LF into a CR of its own.
 /// A submit drops trailing line breaks, since Enter follows.
 fn paste_payload(mut text: String, submit: bool) -> String {
     strip_paste_escapes(&mut text);
+    text = text.replace("\r\n", "\n");
     if submit {
         let len = text.trim_end_matches(['\r', '\n']).len();
         text.truncate(len);
@@ -3180,7 +3182,19 @@ mod tests {
                 r#"{"type":"paste","text":"line\r\n\n","submit":false}"#,
                 "line\r\n\n",
                 false,
-                "line\r\n\n",
+                "line\n\n",
+            ),
+            (
+                r#"{"type":"paste","text":"a\r\nb\rc"}"#,
+                "a\r\nb\rc",
+                false,
+                "a\nb\rc",
+            ),
+            (
+                r#"{"type":"paste","text":"a\r\nb\r\n","submit":true}"#,
+                "a\r\nb\r\n",
+                true,
+                "a\nb",
             ),
             (
                 r#"{"type":"paste","text":"\n","submit":true}"#,

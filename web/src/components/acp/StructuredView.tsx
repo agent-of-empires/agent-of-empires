@@ -448,7 +448,11 @@ function AcpChrome({
               <DismissLabelledPromptContext.Provider value={ctx.dismissLabelledPrompt}>
                 <ThreadPrimitive.Messages components={{ UserMessage, AssistantMessage }} />
               </DismissLabelledPromptContext.Provider>
-              <SendResultStatus rows={state.optimisticRows} />
+              <SendResultStatus
+                rows={state.optimisticRows}
+                serverRows={state.activity}
+                error={state.interactionError}
+              />
 
               <ThreadPrimitive.If running>
                 {/* A turn parked on an approval, question or prompt card is waiting on the user, not

@@ -112,6 +112,7 @@ interface PageContext {
   pageId: string;
   link: string | null;
   webLinks: boolean;
+  webImages: boolean;
 }
 
 /** The `context` push: sent after `ready`, and again when `readOnly`, `cityhall` or `pageUpdated` changes. */
@@ -229,6 +230,8 @@ export function PluginPageView({
     revision?: string | null;
     /** Whether its links open by themselves: a sandbox applies only to the next document. */
     webLinks: boolean;
+    /** Read with the revision: an open document keeps the policy it loaded with. */
+    webImages: boolean;
     refused?: boolean;
   } | null>(null);
   const [lost, setLost] = useState(false);
@@ -251,15 +254,17 @@ export function PluginPageView({
   const side: SplitSide = roomForBeside && besidePref ? "beside" : "below";
   const ticket = page && minted?.url === page.url && minted.attempt === attempt ? minted : null;
   const webLinks = ticket?.webLinks ?? false;
+  const loadsImages = page?.web_images ?? false;
+  const webImages = ticket?.webImages ?? false;
   // A withdrawn permission ends with its document; a new one waits for the page's own reload.
-  if (webLinks && !opensLinks) setAttempt(attempt + 1);
+  if ((webLinks && !opensLinks) || (webImages && !loadsImages)) setAttempt(attempt + 1);
   const frameNonce = ticket?.nonce ?? null;
   const loaded = !!ticket && loadedNonce === frameNonce;
   const stalled = !!ticket && stalledNonce === frameNonce;
   const revision = page?.revision;
   // Without a revision the file could not be read, or the Daemon is an older one.
   const newFile = !!ticket?.revision && !!revision && ticket.revision !== revision;
-  const pageUpdated = newFile || (!!ticket && opensLinks && !webLinks);
+  const pageUpdated = newFile || (!!ticket && ((opensLinks && !webLinks) || (loadsImages && !webImages)));
   // The split lives inside the framed page; an error in its place takes the session pane with it.
   const framed = !lost && !stalled && !(pages !== null && !page) && ticket?.src !== null && !ticket?.refused;
   const framing = framed && !!ticket?.src;
@@ -315,8 +320,9 @@ export function PluginPageView({
         pageId,
         link: linkRef.current,
         webLinks,
+        webImages,
       }),
-    [readOnly, cityhall, pageUpdated, pluginId, pageId, webLinks],
+    [readOnly, cityhall, pageUpdated, pluginId, pageId, webLinks, webImages],
   );
   // A second link while the page is open arrives here instead of remounting it.
   useEffect(() => {
@@ -375,10 +381,10 @@ export function PluginPageView({
     setMenuRequest(null);
   }, []);
 
-  const installed = useRef({ revision, webLinks: opensLinks });
+  const installed = useRef({ revision, webLinks: opensLinks, webImages: loadsImages });
   useEffect(() => {
-    installed.current = { revision, webLinks: opensLinks };
-  }, [revision, opensLinks]);
+    installed.current = { revision, webLinks: opensLinks, webImages: loadsImages };
+  }, [revision, opensLinks, loadsImages]);
   const reloadRef = useRef<(channel: MessagePort) => Promise<void>>(() => Promise.resolve());
   useEffect(() => {
     reloadRef.current = async (channel) => {
@@ -386,9 +392,17 @@ export function PluginPageView({
       if (!src) throw new BridgeRefusal("failed", "The page could not be opened again.");
       if (port.current !== channel) return;
       nonce.current = newNonce();
-      setMinted({ url: pageUrl, attempt, src, nonce: nonce.current, revision, webLinks: opensLinks });
+      setMinted({
+        url: pageUrl,
+        attempt,
+        src,
+        nonce: nonce.current,
+        revision,
+        webLinks: opensLinks,
+        webImages: loadsImages,
+      });
     };
-  }, [pageUrl, attempt, revision, opensLinks]);
+  }, [pageUrl, attempt, revision, opensLinks, loadsImages]);
   // The frame load authenticates with this ticket, so mint before rendering it.
   useEffect(() => {
     if (!pageUrl) return;
@@ -490,13 +504,14 @@ export function PluginPageView({
         pageId,
         link: linkRef.current,
         webLinks,
+        webImages,
       });
       if (theme) channel.postMessage(bridgePush("theme", themePayload(theme)));
       channel.postMessage(bridgePush("selection", selectionRef.current));
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, [page, pluginId, pageId, readOnly, cityhall, pageUpdated, theme, host, webLinks]);
+  }, [page, pluginId, pageId, readOnly, cityhall, pageUpdated, theme, host, webLinks, webImages]);
 
   useEffect(
     () =>
