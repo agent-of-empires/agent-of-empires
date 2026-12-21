@@ -292,12 +292,17 @@ capabilities = ["net"]
     assert!(consent.agent_integrations.is_empty());
 
     // A pin that no longer matches the on-disk manifest refuses.
-    let err = install::approve_installed("acme.regrant", "sha256:stale")
+    let err = install::approve_installed("acme.regrant", "sha256:stale", &consent.adapter_digests)
         .unwrap_err()
         .to_string();
     assert!(err.contains("changed since disclosure"), "got: {err}");
 
-    install::approve_installed("acme.regrant", &consent.fingerprint).unwrap();
+    install::approve_installed(
+        "acme.regrant",
+        &consent.fingerprint,
+        &consent.adapter_digests,
+    )
+    .unwrap();
     let reg = load_registry();
     let plugin = reg.get("acme.regrant").unwrap();
     assert!(plugin.active(), "re-approval must reactivate the plugin");
@@ -358,9 +363,13 @@ capabilities = ["net"]
     text.push_str("\n# tampered after disclosure\n");
     std::fs::write(&installed, text).unwrap();
 
-    let err = install::approve_installed("acme.stale", &consent.fingerprint)
-        .unwrap_err()
-        .to_string();
+    let err = install::approve_installed(
+        "acme.stale",
+        &consent.fingerprint,
+        &consent.adapter_digests,
+    )
+    .unwrap_err()
+    .to_string();
     assert!(err.contains("changed since disclosure"), "got: {err}");
     assert!(
         load_registry()
