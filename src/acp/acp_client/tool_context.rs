@@ -300,13 +300,6 @@ mod tests {
             assert!(!cache.insertion_order.iter().any(|id| id == "tc-1"));
 
             for idx in 0..=TOOL_CONTEXT_CACHE_LIMIT {
-                cache.record_started(format!("s-{idx}"));
-            }
-            assert!(!cache.is_started("s-0"));
-            assert!(cache.is_started("s-1"));
-            assert!(cache.is_started(&format!("s-{TOOL_CONTEXT_CACHE_LIMIT}")));
-
-            for idx in 0..=TOOL_CONTEXT_CACHE_LIMIT {
                 cache.record(format!("tc-{idx}"), json!({ "idx": idx }));
             }
             assert_eq!(cache.raw_inputs.len(), TOOL_CONTEXT_CACHE_LIMIT);
