@@ -183,16 +183,13 @@ export async function startRecorder(
   let open = true;
   let silent = false;
   /** The cut pieces in order; with a cloud provider they make the final text. */
-  const pieces: { sound: Float32Array<ArrayBuffer>[]; answer?: Promise<SpeechText>; failed?: boolean }[] = [];
-  const hear = (sound: Float32Array<ArrayBuffer>[]) => wav(sound, rate).then((it) => transcribeSpeech(it, hints));
-  const hearPiece = (piece: (typeof pieces)[number]) => {
-    piece.failed = false;
-    piece.answer = hear(piece.sound).then((result) => {
-      piece.failed = !result.ok;
-      return result;
-    });
-    return piece.answer;
-  };
+  const pieces: { sound: Float32Array<ArrayBuffer>[]; answer?: Promise<SpeechText> }[] = [];
+  const hear = (sound: Float32Array<ArrayBuffer>[]): Promise<SpeechText> =>
+    wav(sound, rate).then(
+      (it) => transcribeSpeech(it, hints),
+      () => ({ ok: false, code: null, message: "The browser could not read the recording." }),
+    );
+  const hearPiece = (piece: (typeof pieces)[number]) => (piece.answer = hear(piece.sound));
   /** The text of the pieces that ended, and of the running one. */
   let ended = "";
   let running = "";
@@ -274,17 +271,19 @@ export async function startRecorder(
     stop: () => {
       end();
       if (!cutter.heard || blocks.length < SHORTEST_S * perSecond) return null;
-      if (live()) {
-        // Heard whole, words at the cuts come out better than in the pieces.
-        const whole = wav(blocks, rate);
-        return async () => transcribeSpeech(await whole, hints);
-      }
-      // A cloud provider bills each second it hears, so it gets only the rest; a failed piece goes again.
+      // Heard whole, words at the cuts come out better than in the pieces.
+      if (live()) return () => hear(blocks);
+      // A cloud provider bills each second it hears, so it gets only the rest.
       if (cutter.spoke || cut !== null) pieces.push({ sound: blocks.slice(from) });
       return async () => {
-        for (const piece of pieces) if (!piece.answer || piece.failed) void hearPiece(piece);
+        // A failed piece goes once more, also one still out at Stop; if only its answer was lost, that bills it twice.
+        const answers = pieces.map(async (piece) => {
+          const sent = piece.answer;
+          const answer = await (sent ?? hearPiece(piece));
+          return answer.ok || !sent ? answer : hearPiece(piece);
+        });
         const texts: string[] = [];
-        for (const answer of await Promise.all(pieces.map((piece) => piece.answer!))) {
+        for (const answer of await Promise.all(answers)) {
           if (!answer.ok) return answer;
           if (answer.text) texts.push(answer.text);
         }

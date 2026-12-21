@@ -32,7 +32,7 @@ const useProvider = (page: Page, provider: string, held?: Promise<void>) =>
     return r.fulfill({ json: { connection, local_server: null, cloud_providers: [] } });
   });
 
-test("a cloud provider writes at each pause and hears each second once, and Stop keeps a piece still out", async ({
+test("a cloud provider writes at each pause and hears each second once, and Stop sends a failed piece again", async ({
   page,
 }) => {
   await page.addInitScript(speakInPieces);
@@ -74,14 +74,29 @@ test("a cloud provider writes at each pause and hears each second once, and Stop
   const again = asked.findLastIndex(({ sound }) => sound.equals(asked[1]!.sound));
   await asked[again]!.answer("and rebase");
   await asked[again === 3 ? 4 : 3]!.answer("and push");
-  await asked[2]!.answer("on main");
+  // The piece still out at Stop fails too, and goes again by itself.
+  await asked[2]!.answer();
+  await expect.poll(() => asked.length).toBe(6);
+  expect(asked[5]!.sound.equals(asked[2]!.sound)).toBe(true);
+  await asked[5]!.answer("on main");
   await expect(message).toHaveValue("Please run clippy and rebase on main and push now");
-  const heard = asked.filter((_, i) => i !== 1).reduce((sum, { sound }) => sum + (sound.length - 44) / 32_000, 0);
+  const heard = asked
+    .filter((_, i) => i !== 1 && i !== 2)
+    .reduce((sum, { sound }) => sum + (sound.length - 44) / 32_000, 0);
   expect(heard).toBeLessThanOrEqual(recorded);
 });
 
 test("an own server writes along without a pause, and cancel brings the old text back for good", async ({ page }) => {
   await page.addInitScript(() => {
+    // Counts the transcriptions the page has read.
+    const json = Response.prototype.json;
+    const seen = window as unknown as { heard: number };
+    seen.heard = 0;
+    Response.prototype.json = function (this: Response) {
+      const read = json.call(this);
+      if (this.url.endsWith("/api/speech/transcriptions")) void read.finally(() => seen.heard++);
+      return read;
+    };
     navigator.mediaDevices.getUserMedia = async () => {
       const context = new AudioContext();
       const tone = context.createOscillator();
@@ -116,9 +131,10 @@ test("an own server writes along without a pause, and cancel brings the old text
   await expect(message).toHaveValue("Please");
   await expect(page.getByRole("button", { name: "Send" })).toBeEnabled();
 
-  const answered = page.waitForResponse("**/api/speech/transcriptions");
+  const heard = () => page.evaluate(() => (window as unknown as { heard: number }).heard);
+  const before = await heard();
   late.resolve();
-  await (await answered).finished();
+  await expect.poll(heard).toBe(before + 1);
   await page.evaluate(() => new Promise(requestAnimationFrame));
   await expect(message).toHaveValue("Please");
 });
