@@ -354,6 +354,7 @@ pub(super) async fn agent_target_response(
     id: &str,
     outcome: Option<crate::session::StartOutcome>,
     resume_command: Option<String>,
+    launch_generation: Option<u64>,
 ) -> axum::response::Response {
     use crate::session::StartOutcome;
     let already_running = outcome.is_none();
@@ -509,6 +510,13 @@ pub(super) async fn agent_target_response(
             && row.profile == target.profile
             && row.title == title
     }) {
+        return agent_target_error(
+            state,
+            crate::session::LifecycleReservationError::Superseded.into(),
+        );
+    }
+    // The outcome and its recovery hint describe the launch that produced them.
+    if launch_generation.is_some_and(|launch| launch != target.lifecycle_generation) {
         return agent_target_error(
             state,
             crate::session::LifecycleReservationError::Superseded.into(),
@@ -834,6 +842,7 @@ mod indeterminate_tests {
                 &state,
                 &row.id,
                 Some(crate::session::StartOutcome::Indeterminate { cause }),
+                None,
                 None,
             )
             .await;

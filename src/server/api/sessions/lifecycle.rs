@@ -4317,7 +4317,7 @@ async fn prepare_agent_session_inner(
         return crate::server::api::cityhall_response();
     }
     if state.read_only && preparation == AgentPreparation::Ensure {
-        return super::ensure::agent_target_response(&state, &id, None, None).await;
+        return super::ensure::agent_target_response(&state, &id, None, None, None).await;
     }
     if state.read_only {
         return crate::server::api::read_only_response();
@@ -5571,8 +5571,15 @@ async fn prepare_agent_session_inner(
         .await;
     }
     if preparation == AgentPreparation::Ensure {
-        let mut response =
-            super::ensure::agent_target_response(&state, &id, outcome, launch_resume_command).await;
+        let launch_generation = restart_identity.as_ref().map(|(generation, _)| *generation);
+        let mut response = super::ensure::agent_target_response(
+            &state,
+            &id,
+            outcome,
+            launch_resume_command,
+            launch_generation,
+        )
+        .await;
         if response.status().is_success() {
             if let Some(admission) = send_admission {
                 let (generation, pane) = match &restart_identity {
