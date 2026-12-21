@@ -473,6 +473,7 @@ impl Event {
         Self::AgentStartupError {
             message: message.into(),
             cause: None,
+            scheduled_wake: false,
         }
     }
 }
@@ -1311,6 +1312,9 @@ pub enum Event {
         /// Set when aoe knows why, so clients never match `message` text.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cause: Option<StartupCause>,
+        /// The launch ran only to deliver a due scheduled prompt; the wake budget counts it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        scheduled_wake: bool,
     },
     /// `initialize` completed but the adapter failed the compatibility policy.
     IncompatibleAgent {
@@ -2390,7 +2394,7 @@ mod tests {
     fn fresh_state() -> AcpState {
         AcpState::new(
             AcpSessionId("s-1".into()),
-            AgentName("aoe-agent".into()),
+            AgentName("pi".into()),
             Some("claude-opus-4-7".into()),
         )
     }
@@ -3099,6 +3103,7 @@ mod tests {
                 Event::AgentStartupError {
                     message: "x".into(),
                     cause: Some(StartupCause::ContainerMissing),
+                    scheduled_wake: false,
                 },
                 serde_json::json!({ "AgentStartupError": {
                     "message": "x", "cause": { "kind": "container_missing" }
@@ -3112,6 +3117,7 @@ mod tests {
                         command: Some("my claude".into()),
                         profile: Some("work".into()),
                     }),
+                    scheduled_wake: false,
                 },
                 serde_json::json!({ "AgentStartupError": {
                     "message": "x",
@@ -3126,6 +3132,7 @@ mod tests {
                         command: None,
                         profile: None,
                     }),
+                    scheduled_wake: false,
                 },
                 serde_json::json!({ "AgentStartupError": {
                     "message": "x", "cause": { "kind": "sandbox_login_required" }
@@ -3135,6 +3142,7 @@ mod tests {
                 Event::AgentStartupError {
                     message: "x".into(),
                     cause: Some(StartupCause::SandboxLoginUnsupported),
+                    scheduled_wake: false,
                 },
                 serde_json::json!({ "AgentStartupError": {
                     "message": "x", "cause": { "kind": "sandbox_login_unsupported" }

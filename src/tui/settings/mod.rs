@@ -338,6 +338,10 @@ impl SettingsView {
     /// Shared web groups and page order, filtered only where a scope has no editable content.
     fn categories_for_scope(scope: SettingsScope) -> Vec<CategoryRow> {
         let visible = |id: &str| {
+            // Profiles holds only its notice until a Profile's description is on hand.
+            if id == "profiles" {
+                return scope == SettingsScope::Profile;
+            }
             if scope == SettingsScope::Global {
                 return true;
             }
@@ -346,9 +350,6 @@ impl SettingsView {
             }
             if id == "hooks" {
                 return true;
-            }
-            if id == "profiles" {
-                return scope == SettingsScope::Profile;
             }
             crate::session::config::settings_schema::schema_ref()
                 .iter()

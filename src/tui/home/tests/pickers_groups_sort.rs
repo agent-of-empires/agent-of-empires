@@ -636,10 +636,9 @@ fn switching_profile_changes_the_agents_new_session_and_the_project_form_offer()
         (list.clone(), list)
     };
 
-    // A Session start installs the bundled agent, so both offer it before it is installed.
     for (auto_install, profile, agents) in [
-        (true, "alpha", &["claude", "aoe-agent", "alpha-agent"][..]),
-        (true, "beta", &["claude", "aoe-agent", "beta-agent"]),
+        (true, "alpha", &["claude", "alpha-agent"][..]),
+        (true, "beta", &["claude", "beta-agent"]),
         (false, "beta", &["claude", "beta-agent"]),
     ] {
         crate::session::config::update_config(|config| {

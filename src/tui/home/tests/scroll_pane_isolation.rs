@@ -23,7 +23,7 @@ fn live_env_with_cursor(cursor: crate::tmux::PaneCursor) -> PreviewFixture {
     env.view.cursor = 1;
     env.view.update_selected();
     env.view.live_send = Some(LiveSendState {
-        session_id: "fake".to_string(),
+        session_id: Some("fake".to_string()),
         title: "fake".to_string(),
         tmux_name: "fake".to_string(),
         target: LiveSendTarget::Agent,
@@ -380,7 +380,7 @@ fn wheel_over_list_in_live_mode_does_not_change_selection() {
     env.view.cursor = 1;
     env.view.update_selected();
     env.view.live_send = Some(LiveSendState {
-        session_id: "fake".to_string(),
+        session_id: Some("fake".to_string()),
         title: "fake".to_string(),
         tmux_name: "fake".to_string(),
         target: crate::tui::home::live_send::LiveSendTarget::Agent,
@@ -411,7 +411,7 @@ fn live_env_with_leader() -> TestEnv {
     let tmux_name = crate::tmux::Session::generate_name(&id, &title);
     crate::tmux::test_inject_session_into_cache(&tmux_name);
     env.view.live_send = Some(LiveSendState {
-        session_id: id,
+        session_id: Some(id),
         title,
         tmux_name,
         target: crate::tui::home::live_send::LiveSendTarget::Agent,

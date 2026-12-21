@@ -26,9 +26,9 @@ pub(in crate::tui) enum PaneIntent {
 
 impl NativePane {
     /// The auxiliary target a live-send target prepares, if it is one.
-    fn for_live_send(target: &crate::tui::home::live_send::LiveSendTarget) -> Self {
+    fn for_live_send(target: &crate::tui::home::live_send::LiveSendTarget) -> anyhow::Result<Self> {
         use crate::tui::home::live_send::LiveSendTarget;
-        match target {
+        Ok(match target {
             LiveSendTarget::Agent => Self::Agent,
             LiveSendTarget::Terminal => {
                 Self::Auxiliary(crate::session::AuxiliaryTarget::Host { index: 0 })
@@ -41,7 +41,8 @@ impl NativePane {
                     tool_name: tool_name.clone(),
                 })
             }
-        }
+            LiveSendTarget::Page(_) => anyhow::bail!("A plugin page is not a session's pane"),
+        })
     }
 }
 
@@ -235,7 +236,7 @@ impl HomeView {
         target: crate::tui::home::live_send::LiveSendTarget,
         size: Option<(u16, u16)>,
     ) -> anyhow::Result<()> {
-        let pane = NativePane::for_live_send(&target);
+        let pane = NativePane::for_live_send(&target)?;
         self.prepare_native_attachment(id, pane, size, PaneIntent::LiveSend(target))
     }
 
@@ -248,7 +249,7 @@ impl HomeView {
         message: String,
         size: Option<(u16, u16)>,
     ) -> anyhow::Result<()> {
-        let pane = NativePane::for_live_send(&target);
+        let pane = NativePane::for_live_send(&target)?;
         // The submitted text carries the draft it was pre-filled with; a superseded send puts it back.
         self.send_drafts.remove(&(id.to_owned(), target.clone()));
         let intent = PaneIntent::Send {
@@ -271,6 +272,7 @@ impl HomeView {
     /// Drops the pending preparation; a send among them keeps its text as `why` says.
     pub(super) fn drop_native_attachment(&mut self, why: send::Dropped) {
         self.pending_legacy_tool_preparation = None;
+        self.pending_plugin_page = None;
         if let Some(pending) = self.pending_native_attachment.take() {
             self.drop_pending(pending, why);
         }
@@ -319,6 +321,7 @@ impl HomeView {
         if let Some(why) = why {
             self.drop_native_attachment(why);
         }
+        self.drop_stale_plugin_page();
     }
 
     pub(in crate::tui) fn take_native_attachment(&mut self) -> Option<ReadyNativeAttachment> {

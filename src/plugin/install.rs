@@ -4363,6 +4363,7 @@ mod tests {
             title: None,
             icon: None,
             entry: None,
+            files: None,
             deep_link: false,
             placement: None,
             split_view: false,
@@ -4419,7 +4420,7 @@ mod tests {
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
         let input = source.path().to_str().unwrap().to_owned();
         install(&input, true, false).await.unwrap();
-        let (name, _) = open(id, "board", None).unwrap();
+        let (name, _) = open(id, "board", None, false).unwrap();
         let _session = crate::tmux::test_helpers::TmuxTestSession::from_name(&name);
 
         write_manifest("2.0.0");

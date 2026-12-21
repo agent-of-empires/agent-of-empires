@@ -216,9 +216,11 @@ pub(crate) async fn migrate_for_startup(
     .await
 }
 
-/// The TUI is a Daemon client and refuses to open without one. A Daemon that answers in
-/// another protocol still opens it, so Connections can offer its in-place restart.
-fn opens_despite_startup_error(error: &anyhow::Error) -> bool {
+type StartupRuntime =
+    std::result::Result<Option<session_feed::Prepared>, crate::cli::serve::LocalAutostartDisabled>;
+
+/// Let the feed surface protocol skew with its pinned restart remedy.
+fn retries_failed_startup(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<crate::daemon::PinnedProtocolSkew>()
         .is_some()
@@ -260,10 +262,12 @@ pub async fn run(profile: &str, startup_warning: Option<String>) -> Result<()> {
         anyhow::bail!("stdin is not a terminal; aoe requires an interactive TTY");
     }
 
-    // A connection that fails after the Daemon is reached is retried, and shown, by the feed.
-    let prepared = match crate::cli::daemon_start::ensure_native_daemon(profile).await {
-        Ok(endpoint) => session_feed::prepare(endpoint, profile).await.ok(),
-        Err(error) if opens_despite_startup_error(&error) => None,
+    let startup_runtime = match crate::cli::daemon_start::ensure_native_daemon(profile).await {
+        Ok(endpoint) => Ok(session_feed::prepare(endpoint, profile).await.ok()),
+        Err(error) if error.is::<crate::cli::serve::LocalAutostartDisabled>() => {
+            Err(crate::cli::serve::LocalAutostartDisabled)
+        }
+        Err(error) if retries_failed_startup(&error) => Ok(None),
         Err(error) => return Err(error.context("aoe needs its Daemon and could not reach one")),
     };
 
@@ -329,7 +333,7 @@ pub async fn run(profile: &str, startup_warning: Option<String>) -> Result<()> {
                 .terminal
                 .as_mut()
                 .expect("terminal initialized"),
-            prepared,
+            startup_runtime,
         )
         .await;
     let browser_handoff = app.take_browser_handoff();
@@ -351,18 +355,18 @@ pub async fn run(profile: &str, startup_warning: Option<String>) -> Result<()> {
 
 #[cfg(test)]
 mod startup_tests {
-    use super::opens_despite_startup_error;
+    use super::retries_failed_startup;
 
     #[test]
-    fn only_a_protocol_skew_opens_without_a_usable_daemon() {
+    fn startup_retries_protocol_skew_but_not_disabled_autostart() {
         let skew = anyhow::Error::from(crate::daemon::PinnedProtocolSkew {
             message: "Daemon predates this aoe".into(),
             summary: "Daemon outdated".into(),
             remedy: None,
         })
         .context("ensuring the daemon");
-        assert!(opens_despite_startup_error(&skew));
-        let absent = anyhow::anyhow!("Local daemon autostart is disabled");
-        assert!(!opens_despite_startup_error(&absent));
+        assert!(retries_failed_startup(&skew));
+        let absent = anyhow::Error::from(crate::cli::serve::LocalAutostartDisabled);
+        assert!(!retries_failed_startup(&absent));
     }
 }

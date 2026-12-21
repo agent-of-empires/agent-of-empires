@@ -136,9 +136,6 @@ pub struct AgentInfo {
     /// Command that installs the ACP adapter, when it is missing and known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub acp_install_command: Option<String>,
-    /// The agent has no terminal UI and runs only in Structured view: the bundled `aoe-agent`.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub structured_only: bool,
     /// A dev plugin's agent that `aoe serve --remote` keeps inactive; `install_hint` says why.
     /// Clients must not select it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -201,7 +198,6 @@ fn unavailable_agent_infos<'a>(
                 acp_args: Vec::new(),
                 lifecycle: crate::agents::AgentLifecycle::Active,
                 acp_install_command: None,
-                structured_only: false,
                 held_by_remote: false,
                 unavailable: Some(AgentUnavailable {
                     plugin_id,
@@ -247,54 +243,11 @@ fn remote_held_agent_infos<'a>(
         acp_args: Vec::new(),
         lifecycle: crate::agents::AgentLifecycle::Active,
         acp_install_command: None,
-        structured_only: false,
         held_by_remote: true,
         unavailable: None,
         default: false,
     })
     .collect()
-}
-
-/// The bundled `aoe-agent` row, when the New Session form offers it.
-fn bundled_agent_info(
-    config: &crate::session::config::Config,
-    policy: &crate::acp::agent_policy::AgentPolicy,
-    data_dir: Option<&std::path::Path>,
-    ready: impl FnOnce() -> bool,
-) -> Option<AgentInfo> {
-    use crate::acp::quickstart::{bundled_offered, BUNDLED_AGENT};
-    if !bundled_offered(config, policy, ready) {
-        return None;
-    }
-    let (acp_command, acp_args) = acp_command_fields(
-        crate::acp::AgentRegistry::with_defaults().get(BUNDLED_AGENT),
-        data_dir,
-    );
-    Some(AgentInfo {
-        kind: "builtin".to_string(),
-        name: BUNDLED_AGENT.to_string(),
-        display_name: BUNDLED_AGENT.to_string(),
-        icon: None,
-        binary: BUNDLED_AGENT.to_string(),
-        host_only: false,
-        always_yolo: false,
-        acp_always_yolo: false,
-        installed: true,
-        install_hint: String::new(),
-        oneshot_capable: false,
-        lifecycle: crate::agents::AgentLifecycle::Active,
-        acp_capable: true,
-        acp_installed: true,
-        acp_create_ready: true,
-        acp_allowed: true,
-        acp_command,
-        acp_args,
-        acp_install_command: None,
-        structured_only: true,
-        held_by_remote: false,
-        unavailable: None,
-        default: false,
-    })
 }
 
 /// The install command for an ACP adapter the user installs. aoe installs the
@@ -386,7 +339,6 @@ fn build_custom_agent_infos(
                 acp_command: None,
                 acp_args: Vec::new(),
                 acp_install_command: None,
-                structured_only: false,
                 held_by_remote: false,
                 unavailable: None,
                 default: false,
@@ -485,7 +437,6 @@ pub async fn list_agents(
                     acp_command,
                     acp_args,
                     acp_install_command: None,
-                    structured_only: false,
                     held_by_remote: false,
                     unavailable: None,
                     default: false,
@@ -564,7 +515,6 @@ pub async fn list_agents(
                 acp_args,
                 lifecycle: crate::agents::AgentLifecycle::Active,
                 acp_install_command: None,
-                structured_only: false,
                 held_by_remote: false,
                 unavailable: None,
                 default: false,
@@ -623,12 +573,6 @@ pub async fn list_agents(
             );
             agents.extend(missing);
         }
-        agents.extend(bundled_agent_info(
-            &config,
-            &policy,
-            data_dir.as_deref(),
-            crate::acp::quickstart::bundled_ready_cached,
-        ));
         // Marked as a create resolves it, and only when a client could select that row.
         if let Ok(name) = super::sessions::resolve_offer_tool("", None, &config) {
             if let Some(agent) = agents.iter_mut().find(|agent| agent.name == name) {

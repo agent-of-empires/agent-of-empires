@@ -2873,7 +2873,7 @@ async fn sandbox_login_queue_keeps_http_prompt() {
             .replay_from(&id, 0)
             .into_iter()
             .filter_map(|(_, e)| match e {
-                Event::AgentStartupError { message, cause } => Some((message, cause)),
+                Event::AgentStartupError { message, cause, .. } => Some((message, cause)),
                 _ => None,
             })
             .collect()

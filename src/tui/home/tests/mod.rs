@@ -697,7 +697,7 @@ pub(super) fn live_send_state(
     tmux_name: &str,
 ) -> super::live_send::LiveSendState {
     super::live_send::LiveSendState {
-        session_id: session_id.to_string(),
+        session_id: Some(session_id.to_string()),
         title: title.to_string(),
         tmux_name: tmux_name.to_string(),
         target: super::live_send::LiveSendTarget::Agent,

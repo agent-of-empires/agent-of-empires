@@ -202,6 +202,8 @@ fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &
             "Agent hook paths have not been approved; run `aoe hooks approve` on the Daemon host before launching".into(),
         Some(ApiErrorCode::LaunchIndeterminate) =>
             "Launch or readiness could not be verified. Check canonical state before retrying.".into(),
+        Some(ApiErrorCode::RestoredShellCollision) =>
+            "AoE cannot safely move the existing tmux pane. Inspect it before choosing Restart, which can discard work.".into(),
         Some(ApiErrorCode::SmartRenameSkipped) => {
             "Auto-name is unavailable for this session; check its repository and tool configuration"
                 .into()
@@ -223,6 +225,10 @@ fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &
             .unwrap_or_else(|| "Sandbox login is unsupported by this runtime; use host_seed or Docker/Podman".into()),
         Some(ApiErrorCode::BeforeStartHookFailed) => rejection_message(body)
             .unwrap_or_else(|| "The `host_hooks.before_start` hook failed; check the Daemon logs".into()),
+        Some(ApiErrorCode::PluginTerminalFailed) => rejection_message(body)
+            .unwrap_or_else(|| "The plugin's program did not start; check the Daemon logs".into()),
+        Some(ApiErrorCode::PluginTerminalNotFound) => "No installed plugin has this page any more".into(),
+        Some(ApiErrorCode::PluginInactive) => "The plugin is off or needs approval".into(),
         Some(ApiErrorCode::AttachProjectRefused) => rejection_message(body)
             .unwrap_or_else(|| "Project attachment refused; inspect the Daemon log".into()),
         Some(ApiErrorCode::AttachBranchExists) => rejection_message(body)
@@ -507,6 +513,26 @@ impl DaemonClient {
             .request_response(self.http.post(url).json(body))
             .await?;
         discard_bounded_body(&mut response).await
+    }
+
+    /// `POST /api/plugins/{id}/pages/{page_id}/terminal`: start a page's terminal view, or find
+    /// the running one.
+    pub async fn open_plugin_page_terminal(
+        &self,
+        plugin_id: &str,
+        page_id: &str,
+        body: &PluginPageTerminalBody,
+    ) -> Result<PluginPageTerminal, DaemonClientError> {
+        let path = format!(
+            "plugins/{}/pages/{}/terminal",
+            transport::path_segment(plugin_id)?,
+            transport::path_segment(page_id)?
+        );
+        let url = self
+            .sessions_url
+            .join(&path)
+            .map_err(|_| DaemonClientError::Transport)?;
+        self.request_json(self.http.post(url).json(body)).await
     }
 
     #[cfg(unix)]
@@ -1365,6 +1391,7 @@ impl DaemonClient {
                             | ApiErrorCode::BeforeStartHookFailed
                             | ApiErrorCode::WorktreeRestoreFailed
                             | ApiErrorCode::AgentExtensionRefused
+                            | ApiErrorCode::PluginTerminalFailed
                     )
                 ))
     }

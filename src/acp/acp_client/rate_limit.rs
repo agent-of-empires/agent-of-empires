@@ -504,7 +504,7 @@ mod tests {
             ("weekly limit · resets Jan 2, 12am (UTC)".into(), None),
             // Wrapped in a flattened connection error.
             (
-                format!("ACP connection failed: {weekly} · resets Nov 18, 12am (Europe/Berlin): {{\"errorKind\":\"rate_limit\"}}"),
+                format!("Agent connection failed: {weekly} · resets Nov 18, 12am (Europe/Berlin): {{\"errorKind\":\"rate_limit\"}}"),
                 utc("2026-11-17T23:00:00Z"),
             ),
             ("usage limit reached".into(), None),
@@ -680,7 +680,7 @@ mod tests {
         // The same fingerprint inside a flattened error message.
         let resets_at = crate::time::Timestamp::now() + crate::time::Duration::minutes(20);
         for msg in [
-            "ACP connection failed: Internal error: limit: {\n  \"errorKind\":\"rate_limit\"\n}",
+            "Agent connection failed: Internal error: limit: {\n  \"errorKind\":\"rate_limit\"\n}",
             "{\n  \"errorKind\": \"rate_limit\"\n}",
         ] {
             for (window, kind) in [("", "rate_limit"), ("five_hour", "five_hour")] {

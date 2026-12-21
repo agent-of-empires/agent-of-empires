@@ -398,29 +398,50 @@ describe("formatted tool input and output", () => {
     return r;
   };
 
+  /** Each table card's rows as `key=value`. */
   const cards = (block: Element) =>
-    [...block.querySelectorAll('[data-testid="payload-value"]')].map((n) => n.textContent);
+    [...block.querySelectorAll('[data-testid="payload-fields"]')].map((card) =>
+      [...card.querySelectorAll("dt")].map((dt) => `${dt.textContent}=${dt.nextElementSibling?.textContent}`),
+    );
 
-  it("gives each short argument its own card and renders a prose argument as markdown", () => {
+  it("puts short arguments together in one table card and renders a prose argument as markdown", () => {
     const { container } = open(ghTool, "done");
     const input = container.querySelector('[data-testid="tool-input"]')!;
-    expect(cards(input)).toEqual(["owneracme", "drafttrue"]);
+    expect(cards(input)).toEqual([["owner=acme", "draft=true"]]);
     const section = input.querySelector('[data-testid="payload-section"]')!;
     expect(section.querySelector("h2")?.textContent).toBe("Why");
     expect(section.querySelector("strong")?.textContent).toBe("bold");
   });
 
-  it("lays out JSON output as a tree and shows the exact text under Raw", () => {
-    const { container, getAllByRole } = open(ghTool, '{"number":7,"labels":["bug","web"],"head":{"ref":"main"}}');
+  it("lays out JSON output like an input, a nested object as a titled card laid out the same, and shows the exact text under Raw", () => {
+    const { container, getAllByRole } = open(
+      ghTool,
+      '{"number":7,"labels":["bug","web"],"head":{"ref":"main"},"draft":false}',
+    );
     const output = container.querySelector('[data-testid="tool-output"]')!;
-    expect(cards(output)).toEqual(["number7", "labelsbugweb", "headrefmain"]);
-    expect([...output.querySelectorAll("dt")].map((n) => n.textContent)).toEqual(["ref"]);
+    expect(cards(output)).toEqual([["number=7", "labels=bugweb"], ["ref=main"], ["draft=false"]]);
+    const head = output.querySelector('[data-testid="payload-group"]')!;
+    expect(head.textContent).toBe("headrefmain");
+    expect(cards(head)).toEqual([["ref=main"]]);
     expect([...output.querySelectorAll('[data-testid="value-pill"]')].map((n) => n.textContent)).toEqual([
       "bug",
       "web",
     ]);
     fireEvent.click(getAllByRole("button", { name: "Raw" }).at(-1)!);
-    expect(output.textContent).toContain('{"number":7,"labels":["bug","web"],"head":{"ref":"main"}}');
+    expect(output.textContent).toContain('{"number":7,"labels":["bug","web"],"head":{"ref":"main"},"draft":false}');
+  });
+
+  it("highlights a nested command, but leaves one too long to highlight cheaply as plain text", () => {
+    const files = Array.from({ length: 5000 }, (_, i) => `src/file${i}.c`);
+    vi.mocked(highlightSnippet).mockClear();
+    const { container } = open(
+      fixtures.mcp,
+      JSON.stringify({ steps: [{ command: ["cc", "-c", "a.c"] }, { command: ["cc", ...files] }] }),
+    );
+    const highlighted = vi.mocked(highlightSnippet).mock.calls.map(([code]) => code);
+    expect(highlighted).toContain("cc -c a.c");
+    expect(highlighted.some((code) => code.includes("src/file4999.c"))).toBe(false);
+    expect(container.querySelector('[data-testid="tool-output"]')?.textContent).toContain("src/file4999.c");
   });
 
   it("renders markdown output without loading images or unsafe links", () => {

@@ -537,7 +537,7 @@ pub(crate) fn visible_line_range(
 /// offset first keeps every frame O(visible), so scroll cost is flat no matter
 /// how much scrollback is held. Rendered at scroll 0 because the slice already
 /// starts at the top visible row.
-fn render_scrolled_output(
+pub(crate) fn render_scrolled_output(
     frame: &mut Frame,
     area: Rect,
     text: &Text<'static>,

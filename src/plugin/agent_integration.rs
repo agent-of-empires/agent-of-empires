@@ -159,6 +159,9 @@ fn warn_reserved(plugin: &str, tool: &str, builtin: &str, reason: &str) {
 /// The built-in a plugin tool name collides with. A bundled fallback's own name
 /// is open to takeover; names that merely contain it stay reserved.
 fn reserved_builtin(tool: &str) -> Option<&'static str> {
+    if tool.trim() == crate::acp::agent_registry::RETIRED_BUNDLED_AGENT {
+        return Some(crate::acp::agent_registry::RETIRED_BUNDLED_AGENT);
+    }
     crate::agents::resolve_builtin_tool_name(tool)
         .filter(|_| !super::bundled_agents::contains(tool))
 }

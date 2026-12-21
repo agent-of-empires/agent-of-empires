@@ -1724,6 +1724,11 @@ fn map_terminal_error(e: SendKeysError) -> DispatchError {
             "agent_blocked",
             "the agent is showing a dialog of its own; answer it in the terminal and send again",
         ),
+        SendKeysError::FirstRunDialog(blocker) => DispatchError::with_kind(
+            codes::FAILED_PRECONDITION,
+            blocker.code().as_str(),
+            blocker.to_string(),
+        ),
         SendKeysError::Tmux(error) => {
             tracing::warn!(target: "plugin.host", %error, "plugin terminal send failed");
             DispatchError::internal("terminal send failed")
@@ -2646,6 +2651,12 @@ mod tests {
             (SendKeysError::NotRunning, "session_not_running"),
             (SendKeysError::InputLineBusy, "input_line_busy"),
             (SendKeysError::AgentBlocked, "agent_blocked"),
+            (
+                SendKeysError::FirstRunDialog(
+                    crate::server::session_service::TerminalPromptBlocker::FolderNotTrusted,
+                ),
+                "agent_folder_not_trusted",
+            ),
             (
                 SendKeysError::Transient(Status::Starting),
                 "session_transient",

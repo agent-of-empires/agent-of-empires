@@ -5,10 +5,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   __resetDraftPersistFailureNotifications,
   clearDraft,
+  clearSessionDraft,
   getDraft,
   getDraftAttachments,
+  getScheduleAttempt,
   hasDraft,
   hasDraftAttachments,
+  saveScheduleAttempt,
   setDraft,
   setDraftAttachments,
   subscribeDrafts,
@@ -114,6 +117,17 @@ describe("text drafts", () => {
     expect(localStorage.getItem("acp:draft:s-1")).toBeNull();
     expect(cb).toHaveBeenCalledTimes(1);
     expect(() => clearDraft("s-missing")).not.toThrow();
+  });
+
+  it("retains an unresolved scheduled save when an ordinary draft is sent", () => {
+    const attempt = { sessionId: "s-1", id: "first", text: "scheduled", dueAt: null };
+    expect(saveScheduleAttempt(attempt)).toBe(true);
+    setDraft("s-1", "another message");
+    clearDraft("s-1");
+    expect(getDraft("s-1")).toBe("");
+    expect(getScheduleAttempt("s-1")).toEqual(attempt);
+    clearSessionDraft("s-1");
+    expect(getScheduleAttempt("s-1")).toBeUndefined();
   });
 });
 

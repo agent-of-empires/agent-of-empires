@@ -400,9 +400,10 @@ function syncLabelledRows(sessionId: string, state: AcpState): void {
         const key = labelledPrefix(sessionId) + row.id;
         const body = JSON.stringify({ savedAt: Date.now(), row: storedLabelledRow(row) } satisfies LabelledEntry);
         // Left untracked when the write fails, so the next sync retries it.
-        if (
-          !(safeSetItem(key, body) || (evictOldestPersistedAcpState(storageKey(sessionId)) && safeSetItem(key, body)))
-        )
+        if (!(
+          safeSetItem(key, body) ||
+          (evictOldestPersistedAcpState(storageKey(sessionId)) && safeSetItem(key, body))
+        ))
           continue;
         wrote = true;
       }
