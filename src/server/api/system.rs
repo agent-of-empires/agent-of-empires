@@ -168,7 +168,13 @@ pub struct AgentProviderInfo {
 }
 
 fn agent_provider_infos(tool: &str) -> Vec<AgentProviderInfo> {
-    crate::plugin::agent_integration::agent_providers(tool)
+    provider_infos(crate::plugin::agent_integration::agent_providers(tool))
+}
+
+fn provider_infos(
+    providers: Vec<aoe_plugin_api::agent_integration::AgentProvider>,
+) -> Vec<AgentProviderInfo> {
+    providers
         .into_iter()
         .map(|provider| AgentProviderInfo {
             id: provider.id,
@@ -374,6 +380,7 @@ fn build_custom_agent_infos(
                 held_by_remote: false,
                 unavailable: None,
                 default: false,
+                // Set by `list_agents`, from the config a provider switch checks.
                 providers: Vec::new(),
                 acp_names: Vec::new(),
             }
@@ -589,6 +596,14 @@ pub async fn list_agents(
             }
         };
         for agent in agents.iter_mut() {
+            if agent.kind == "custom" {
+                agent.providers =
+                    provider_infos(crate::plugin::agent_integration::session_agent_providers(
+                        &agent.name,
+                        None,
+                        &create_config.as_ref().unwrap_or(&config).session,
+                    ));
+            }
             if agent.acp_capable {
                 agent.acp_installed =
                     adapter_installed(&agent.name, &config, &host_environment, &|| false);
@@ -4254,7 +4269,7 @@ mod tests {
         }
         let state = crate::server::test_support::build_test_app_state(Vec::new());
         crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-        for (profile, always_yolo) in [("alpha", true), ("beta", false)] {
+        for (profile, always_yolo, routed) in [("alpha", true, false), ("beta", false, true)] {
             let query = AgentsQuery {
                 profile: Some(profile.into()),
                 ..Default::default()
@@ -4266,6 +4281,7 @@ mod tests {
             };
             let wrapper = agents.iter().find(|a| a.name == "wrapper").unwrap();
             assert_eq!(wrapper.always_yolo, always_yolo, "{profile}");
+            assert_eq!(!wrapper.providers.is_empty(), routed, "{profile}");
         }
         let unknown = AgentsQuery {
             profile: Some("gone".into()),
