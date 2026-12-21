@@ -1,6 +1,6 @@
 import type { RefObject } from "react";
 
-import { getDraft } from "../../lib/acpDrafts";
+import { draftFromAnotherTab, getDraft } from "../../lib/acpDrafts";
 import type { PromptAttachmentInput } from "../../lib/acpTypes";
 
 /** The mounted composer's field, set by the Composer inside one Session's runtime and cleared when it unmounts. */
@@ -30,11 +30,12 @@ export function claimComposer(sessionId: string, owner: ComposerOwner): () => vo
   };
 }
 
-/** The mounted composer, when it holds nothing `text` would replace: no other text (here or in the stored draft), no
- *  recalled message, and no staged or still-loading files. */
+/** The mounted composer, when it holds nothing `text` would replace: no other text (here, or another tab's in the
+ *  stored draft), no recalled message, and no staged or still-loading files. */
 export function composerAcceptingRestore(sessionId: string, text: string): ComposerOwner | undefined {
   const owner = owners.get(sessionId);
   const field = owner?.field.current;
-  if (!owner || !field || field.occupied() || ![text, ""].includes(getDraft(sessionId))) return undefined;
+  if (!owner || !field || field.occupied()) return undefined;
+  if (![text, ""].includes(getDraft(sessionId)) && draftFromAnotherTab(sessionId)) return undefined;
   return owner.attachmentsLoaded.current && owner.attachments.current.length === 0 ? owner : undefined;
 }

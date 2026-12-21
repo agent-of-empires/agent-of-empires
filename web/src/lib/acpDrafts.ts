@@ -177,6 +177,12 @@ export function clearSentDraft(sessionId: string): void {
   notify(sessionId);
 }
 
+/** The stored draft is another tab's: not what this tab last loaded or stored, which an edit here is about to
+ *  replace. */
+export function draftFromAnotherTab(sessionId: string): boolean {
+  return getDraft(sessionId) !== (synced.get(sessionId) ?? "");
+}
+
 export function clearDraft(sessionId: string): void {
   setDraft(sessionId, "");
 }

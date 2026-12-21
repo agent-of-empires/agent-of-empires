@@ -41,6 +41,7 @@ import type {
 import { useAcpPrefs } from "../../lib/acpPrefs";
 import { useAgentProfile } from "../../lib/agentProfileContext";
 import { canOfferEarlier, earlierAction } from "../../lib/historyScroll";
+import { reportInfo } from "../../lib/toastBus";
 import { activityToThreadMessages, clearFoldGeneration } from "./activityMessages";
 import { withOptimisticRows, withoutDismissedLabels } from "./optimisticRows";
 import { useCancelEscalation } from "./useCancelEscalation";
@@ -106,6 +107,8 @@ export interface AcpContext {
   dismissRejectedPrompt: (id: string) => void;
   /** Removes a Not sent or Not confirmed row and its stored copy. */
   dismissLabelledPrompt: (id: string, attempt: number | undefined, browserLabel?: number | null) => void;
+  /** Moves a Not sent row back into an empty composer; "busy" leaves the composer and the row as they are. */
+  putBackLabelledPrompt: (id: string, attempt: number | undefined, browserLabel?: number | null) => "put" | "busy";
   dismissModeSwitchFailed: () => void;
   dismissSessionNotice: (id: string) => void;
   setConfigOption: (configId: string, value: string) => Promise<void>;
@@ -263,6 +266,31 @@ export function AcpRuntime({
     },
     [send, restoreUnsentPrompt, markPromptNotSent, keepNotSent, showSendFailure, sessionId],
   );
+  const putBackLabelledPrompt = useCallback(
+    (id: string, attempt: number | undefined, browserLabel?: number | null) => {
+      const row = displayActivity.find((r) => r.id === id && r.kind === "user_prompt");
+      const owner = row && composerAcceptingRestore(sessionId, row.text);
+      if (!row || !owner) return "busy" as const;
+      // A file is still in memory as a data URL; one read back after a reload, or from the Daemon, isn't.
+      const files = (row.attachments ?? []).flatMap((a) => {
+        const data = /^data:[^;,]+;base64,(.*)$/.exec(a.url)?.[1];
+        return data === undefined ? [] : [{ kind: a.kind, mimeType: a.mimeType, name: a.name, dataB64: data }];
+      });
+      const notKept = (row.attachments?.length ?? 0) - files.length + (row.attachmentsNotKept ?? 0);
+      owner.field.current!.load(row.text);
+      if (files.length > 0) owner.setAttachments(files);
+      dismissLabelledPrompt(id, attempt, browserLabel);
+      // Timed: on a phone a toast sits over Send, and the text just put back is ready to send.
+      if (notKept > 0)
+        reportInfo(
+          notKept === 1
+            ? "Put back without its attachment, which wasn't kept; add it again."
+            : `Put back without its ${notKept} attachments, which weren't kept; add them again.`,
+        );
+      return "put" as const;
+    },
+    [displayActivity, sessionId, dismissLabelledPrompt],
+  );
 
   const visiblyBusy = isVisiblyBusy(acp.state);
   const { showMessageTimes } = useAcpPrefs();
@@ -352,6 +380,7 @@ export function AcpRuntime({
         sendNowInterruptsTurn: acp.sendNowInterruptsTurn,
         dismissRejectedPrompt: acp.dismissRejectedPrompt,
         dismissLabelledPrompt,
+        putBackLabelledPrompt,
         dismissModeSwitchFailed: acp.dismissModeSwitchFailed,
         dismissSessionNotice: acp.dismissSessionNotice,
         setConfigOption: acp.setConfigOption,

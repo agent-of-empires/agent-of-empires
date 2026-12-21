@@ -4,7 +4,7 @@ import { useAui } from "@assistant-ui/react";
 import { useEffect } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { setDraftAttachments, getDraftAttachments } from "../../../lib/acpDrafts";
+import { setDraft, setDraftAttachments, getDraftAttachments } from "../../../lib/acpDrafts";
 import { toastBus } from "../../../lib/toastBus";
 import { emptyAcpState, type ActivityRow, type PromptAttachmentInput } from "../../../lib/acpTypes";
 
@@ -25,6 +25,7 @@ const unsentRows = vi.hoisted(() => ({
   markPromptNotSent: vi.fn(),
   keepNotSent: vi.fn(),
   showSendFailure: vi.fn(),
+  dismissLabelledPrompt: vi.fn(),
 }));
 
 // Gates and counts the restore read/save so ordering is controlled, never slept on.
@@ -119,6 +120,7 @@ describe("AcpRuntime", () => {
     pendingAttachments: PromptAttachmentInput[];
     setPendingAttachments: (u: (p: PromptAttachmentInput[]) => PromptAttachmentInput[]) => void;
     composerFieldRef: { current: ComposerField | null };
+    putBackLabelledPrompt: (id: string, attempt: number | undefined) => "put" | "busy";
   };
   function Panel({ ctx, field }: { ctx: Ctx; field?: ComposerField }) {
     const thread = useAui().thread;
@@ -138,6 +140,9 @@ describe("AcpRuntime", () => {
         </button>
         <button type="button" onClick={() => ctx.setPendingAttachments((p) => [...p, staged])}>
           stage
+        </button>
+        <button type="button" onClick={(e) => (e.currentTarget.dataset.result = ctx.putBackLabelledPrompt("row-1", 3))}>
+          put back
         </button>
       </>
     );
@@ -272,18 +277,70 @@ describe("AcpRuntime", () => {
       unsentRows.showSendFailure.mockClear();
     });
 
-    it("goes back in an empty field with its attachments, and its row carries the message the strip says why", async () => {
-      session.activity = [];
-      const field = typed("");
-      const release = answer(unsent("row-1", [staged]));
-      const view = mount("sess-unsent", field);
+    // Text typed after sending, then emptied just before the refusal settles: its save is still pending.
+    it.each([
+      ["", undefined],
+      [" though the box was emptied before its draft saved", "typed after sending"],
+    ])(
+      "goes back in an empty field with its attachments%s, and its row carries the message the strip says why",
+      async (_label, savedHere) => {
+        session.activity = [];
+        const field = typed("");
+        const release = answer(unsent("row-1", [staged]));
+        const id = savedHere ? "sess-unsent-saved" : "sess-unsent";
+        const view = mount(id, field);
+        await flush();
+        await click(view, "append");
+        if (savedHere) setDraft(id, savedHere);
+        await release();
+        expect(unsentRows.restoreUnsentPrompt).toHaveBeenCalledWith("row-1", "Could not send prompt (400). too long");
+        expect(unsentRows.markPromptNotSent).not.toHaveBeenCalled();
+        expect(field.load).toHaveBeenCalledWith("go");
+        expect(names(view)).toBe("staged.png");
+        expect(unsentRows.showSendFailure).not.toHaveBeenCalled();
+      },
+    );
+
+    // Put back asks what the automatic restore asks, and never loads over what the message box holds.
+    it.each([
+      ["an empty message box takes the text and the files still in memory", "", false, "put", "staged.png", 0],
+      ["a message box in use is left as it was", "newer", false, "busy", "", 0],
+      ["a box just emptied takes it before its draft is saved", "", false, "put", "staged.png", 0, "newer"],
+      ["files read back after a reload stay behind, and the strip says so", "", true, "put", "", 2],
+    ])("Put back: %s", async (_label, text, reloaded, result, files, notKept, savedHere?: string) => {
+      const data = `data:image/png;base64,${staged.dataB64}`;
+      session.activity = [
+        {
+          ...row("row-1", "user_prompt", "go"),
+          notSent: true,
+          ...(reloaded
+            ? { attachmentsNotKept: 2 }
+            : {
+                attachments: [
+                  { id: "a", kind: "image", mimeType: "image/png", name: "staged.png", size: 6, url: data },
+                ],
+              }),
+        },
+      ];
+      unsentRows.dismissLabelledPrompt.mockClear();
+      const notes: string[] = [];
+      toastBus.handler = { push: () => {}, error: () => {}, info: (m) => void notes.push(m), openLink: () => {} };
+      const field = typed(text);
+      const id = `sess-put-back-${String(reloaded)}-${text}-${savedHere ?? ""}`;
+      if (savedHere) setDraft(id, savedHere);
+      const view = mount(id, field);
       await flush();
-      await click(view, "append");
-      await release();
-      expect(unsentRows.restoreUnsentPrompt).toHaveBeenCalledWith("row-1", "Could not send prompt (400). too long");
-      expect(unsentRows.markPromptNotSent).not.toHaveBeenCalled();
-      expect(field.load).toHaveBeenCalledWith("go");
-      expect(names(view)).toBe("staged.png");
+      await click(view, "put back");
+      expect(view.getByText("put back").dataset.result).toBe(result);
+      expect(names(view)).toBe(files);
+      if (result === "busy") {
+        expect(field.load).not.toHaveBeenCalled();
+        expect(unsentRows.dismissLabelledPrompt).not.toHaveBeenCalled();
+      } else {
+        expect(field.load).toHaveBeenCalledWith("go");
+        expect(unsentRows.dismissLabelledPrompt).toHaveBeenCalledWith("row-1", 3, undefined);
+      }
+      expect(notes).toEqual(notKept ? [expect.stringContaining(`its ${notKept} attachments`)] : []);
       expect(unsentRows.showSendFailure).not.toHaveBeenCalled();
     });
 
