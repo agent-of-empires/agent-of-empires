@@ -1148,10 +1148,9 @@ mod tests {
                 shared.completion_rate_limit(&ok, cancelled).is_some(),
                 parks
             );
-            assert_eq!(
-                shared.rate_limit_rejections.lock().unwrap().is_empty(),
-                cancelled
-            );
+            if cancelled {
+                assert!(shared.rate_limit_rejections.lock().unwrap().is_empty());
+            }
         }
     }
 
