@@ -144,12 +144,11 @@ export function usePageSpeech({
       return send.current(failed.current);
     }
     run.current = null;
+    if (final.current && said.text) return send.current({ ...said, state: "done" });
     // A failed one no longer allowed keeps its draft, but its sound is gone.
     if (failed.current) return send.current({ ...failed.current, retry: false });
-    // Otherwise cancelled, no longer allowed, or never begun because the setup form opened instead.
-    send.current(
-      final.current && said.text ? { ...said, state: "done" } : { id, state: "cancelled", text: "", settled: 0 },
-    );
+    // Cancelled, no longer allowed, or never begun because the setup form opened instead.
+    send.current({ id, state: "cancelled", text: "", settled: 0 });
   }, [phase, text, problem, setupOpen, silent, final]);
 
   useEffect(() => {

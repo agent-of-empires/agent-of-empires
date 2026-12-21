@@ -1292,7 +1292,7 @@ After `speech.start`, `speech` pushes `{ "id", "state", "text", "settled", "sile
 - `state` goes from `opening` over `recording` and `finishing` to `done`, `cancelled` or `failed`. A recording also ends by itself, after five minutes for one, so follow the pushes, not your own calls.
 - `text` is everything heard so far and replaces the text of the push before. Only its first `settled` characters are unlikely to change; the dashboard's own fields draw the rest lighter. It is final with `done` and empty with `cancelled`, so take the draft out of your field there. `failed` keeps the draft.
 - `silent` is `true` while nothing at all has been heard for the first seconds: ask whether the right microphone is on.
-- With `failed`, `message` is the reason to show. While `retry` is `true` the dashboard still has the sound: offer Try again with `speech.retry`, and send `speech.cancel` once the user gives up.
+- With `failed`, `message` is the reason to show. While `retry` is `true` the dashboard still has the sound: offer Try again with `speech.retry`, and send `speech.cancel` once the user gives up. The next `speech.start` drops that sound too.
 
 `speechLevel` is `{ "id", "level" }`, how loud the last moment was, from 0 to 1. One bar for each, as tall as its `level`, gives the dashboard's own waveform.
 

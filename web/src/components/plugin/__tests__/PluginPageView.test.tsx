@@ -2,7 +2,7 @@
 
 import { act, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { PluginPage } from "../../../lib/api";
+import type { PluginPage, SpeechStatus } from "../../../lib/api";
 import type { ResolvedTheme } from "../../../lib/theme";
 import { setResolvedTheme } from "../../../lib/theme";
 import { setHeaderPageSlot } from "../../../lib/headerSlot";
@@ -18,6 +18,7 @@ const h = vi.hoisted(() => ({
   wide: true,
   roomForBeside: true,
   pages: null as PluginPage[] | null,
+  speech: null as SpeechStatus | null,
   mint: vi.fn<(url: string) => Promise<string | null>>(),
   sessions: vi.fn(),
   uiState: vi.fn(),
@@ -42,7 +43,7 @@ vi.mock("../../../lib/pluginUiContext", async (importActual) => ({
 }));
 vi.mock("../../../lib/speechRecorder");
 vi.mock("../../../lib/api", () => ({
-  fetchSpeech: () => Promise.resolve(null),
+  fetchSpeech: () => Promise.resolve(h.speech),
   mintPluginPageTicket: (url: string) => h.mint(url),
   fetchPluginSessions: (pluginId: string) => h.sessions(pluginId),
   fetchPluginUiState: () => h.uiState(),
@@ -135,6 +136,7 @@ async function openFrame(ui: ReactNode = <Host />) {
 
 beforeEach(() => {
   h.pages = [board];
+  h.speech = null;
   h.mint.mockReset();
   h.sessions.mockReset();
   h.uiState.mockReset();
@@ -755,6 +757,20 @@ describe("PluginPageView", () => {
     );
 
     const granted = { ...board, capabilities: ["speech.input"] };
+    it("without a Speech server opens the form instead, and takes no further start while it is open", async () => {
+      h.pages = [granted];
+      h.speech = { connection: null, local_server: null, cloud_providers: [] };
+      const { port, request } = await readyFrame();
+      const start = (id: string) => request({ aoeBridge: 1, id, method: "speech.start", params: {} });
+      await start("first");
+      await screen.findByRole("dialog");
+      expect(pushes(port, "speech")).toEqual([{ id: 1, state: "cancelled", text: "", settled: 0 }]);
+      await start("second");
+      expect(port.postMessage).toHaveBeenLastCalledWith(
+        expect.objectContaining({ id: "second", error: expect.objectContaining({ code: "busy" }) }),
+      );
+    });
+
     it.each([
       ["brings the permission to", [board, granted]],
       ["brings the permission back to", [granted, board, granted]],
