@@ -223,6 +223,7 @@ const queuePosts = new Map<string, QueuePosts>();
 const QUEUE_POST_FAILED = "Couldn't queue your message on the server; it may not send. Remove it and try again.";
 const QUEUE_EDIT_FAILED = "The Daemon could not save the queued prompt edit.";
 const QUEUE_REMOVE_FAILED = "Could not remove the queued message. It may still be sent.";
+let queueRemovals = 0;
 
 type QueueClearState = "pending" | "unconfirmed" | "resumable";
 interface QueueAdmissionOrder {
@@ -1211,7 +1212,8 @@ export function useAcpSession(
         }
         if (result === "removed" || result === "gone") return settle(result);
         if (row && !held) showServerQueued(sessionId, id, row.text, row.attachments);
-        dispatchQueueAction(sessionId, { kind: "error", message: QUEUE_REMOVE_FAILED });
+        const owner = `remove:${id}:${++queueRemovals}`;
+        dispatchQueueAction(sessionId, { kind: "error", message: QUEUE_REMOVE_FAILED, owner });
         refreshQueue();
         if (result === "failed") return;
         // Until the late DELETE settles, an edit could be saved and then removed with the row.
@@ -1219,8 +1221,7 @@ export function useAcpSession(
           if (answer === "failed") return;
           bumpQueueMutations();
           settle(answer);
-          if (answer === "removed")
-            dispatchQueueAction(sessionId, { kind: "clear_error", message: QUEUE_REMOVE_FAILED });
+          if (answer === "removed") dispatchQueueAction(sessionId, { kind: "clear_error", owner });
         });
         trackQueueWrite(sessionId, late, id);
       };

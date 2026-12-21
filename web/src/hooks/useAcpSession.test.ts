@@ -3607,6 +3607,28 @@ describe("server queue", () => {
     hook.unmount();
   });
 
+  it("clears only its own warning when a removal succeeds late", async () => {
+    vi.useFakeTimers();
+    serverQueue.set("q1", row("q1", "first"));
+    serverQueue.set("q2", row("q2", "second"));
+    const hook = await openSession("sess-remove-late-other");
+    const release = Promise.withResolvers<void>();
+    queueRemovalHeld = release.promise;
+    await act(async () => hook.result.current.removeQueuedPrompt("q1"));
+    await act(() => vi.advanceTimersByTimeAsync(WRITE_RECEIPT_DEADLINE_MS));
+    queueRemovalHeld = null;
+    queueRemovalReplies = [500, 500];
+    await act(async () => hook.result.current.removeQueuedPrompt("q2"));
+    await flushAsync();
+    expect(hook.result.current.state.interactionError?.message).toBe(REMOVE_FAILED);
+
+    await act(async () => release.resolve());
+    await flushAsync();
+    expect(hook.result.current.state.queuedPrompts.map((q) => q.id)).toEqual(["q2"]);
+    expect(hook.result.current.state.interactionError?.message).toBe(REMOVE_FAILED);
+    hook.unmount();
+  });
+
   // The caller would otherwise follow an id whose turn never comes.
   it.each(["before its POST starts", "and its POST reply is lost", "by the retry after its POST"])(
     "reports a queued send as refused when it is removed %s",

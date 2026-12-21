@@ -667,6 +667,8 @@ export interface InteractionError {
   target?: { kind: "approval" | "elicitation"; nonce: string };
   /** The prompt it is about: a label on that prompt's server row replaces it. */
   promptId?: string;
+  /** The operation that raised it, so that operation clears only its own error. */
+  owner?: string;
 }
 
 /**
