@@ -4477,12 +4477,17 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn real_attach_commits_pending_fork_and_same_sid_import_without_reseeding_history() {
-        for (case, fork) in [("forked child", true), ("same-SID import", false)] {
-            real_attach_completes_pending_context(case, fork).await;
+        // `prelogged`: a crash left the child in the fork's log before its session committed.
+        for (case, fork, prelogged) in [
+            ("forked child", true, false),
+            ("forked child already logged", true, true),
+            ("same-SID import", false, false),
+        ] {
+            real_attach_completes_pending_context(case, fork, prelogged).await;
         }
     }
 
-    async fn real_attach_completes_pending_context(case: &str, fork: bool) {
+    async fn real_attach_completes_pending_context(case: &str, fork: bool, prelogged: bool) {
         use crate::acp::supervisor::test_support::HeldAttachRunner;
         let temp = tempfile::tempdir().unwrap();
         let _app_dir = crate::session::test_support::isolate_app_dir_at(temp.path());
@@ -4543,6 +4548,15 @@ mod tests {
             serde_json::json!({"session_id": "c1", "parent_session_id": "original-parent-context", "state": "idle"}),
         )
         .unwrap();
+        if prelogged {
+            let mut logged = parent_child.clone();
+            logged.parent_session_id = child.clone();
+            let event = crate::acp::Event::SubagentUpdated {
+                subagent: logged,
+                at: crate::time::Timestamp::now(),
+            };
+            store.record(&id, 4, &event).unwrap();
+        }
         store
             .record(
                 "parent-row",
