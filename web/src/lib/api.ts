@@ -646,7 +646,12 @@ export interface SessionFileResponse {
 
 export async function saveSessionFile(id: string, path: string, version: string, content: string) {
   const response = await send(`/api/sessions/${id}/file`, jsonInit("PUT", { path, version, content }));
-  return { ok: response.ok, status: response.status, error: stringField(response.payload, "message") };
+  return {
+    ok: response.ok,
+    status: response.status,
+    code: stringField(response.payload, "error"),
+    error: stringField(response.payload, "message"),
+  };
 }
 
 /**

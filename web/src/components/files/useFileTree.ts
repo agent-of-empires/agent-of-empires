@@ -72,16 +72,29 @@ export function useFileTree(sessionId: string) {
     [sessionId],
   );
 
+  // Opening reloads, so a folder the agent changed while it was closed is current; old rows stay until then.
   const setOpen = useCallback(
     (path: string, open: boolean) => {
       const next = new Set(expanded);
       if (open) next.add(path);
       else next.delete(path);
       saveExpanded(next);
-      const folder = folders.get(path);
-      if (open && (folder === undefined || folder === "error")) load(path);
+      if (open) load(path);
     },
-    [expanded, folders, load, saveExpanded],
+    [expanded, load, saveExpanded],
+  );
+
+  /** Opens `path` and every folder above it. */
+  const reveal = useCallback(
+    (path: string) => {
+      const next = new Set(expanded);
+      for (let dir = path; dir; dir = parentOf(dir)) {
+        if (!next.has(dir)) load(dir);
+        next.add(dir);
+      }
+      saveExpanded(next);
+    },
+    [expanded, load, saveExpanded],
   );
 
   /** After `from` moved to `to`, or was deleted (`to` null): drop its cached subtree and carry open folders along. */
@@ -144,6 +157,7 @@ export function useFileTree(sessionId: string) {
     loaded,
     status,
     setOpen,
+    reveal,
     load,
     refresh,
     relocate,

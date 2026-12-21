@@ -78,6 +78,10 @@ interface Props {
   >;
   selectedFilePath: string | null;
   selectedFileExternal?: boolean;
+  /** The open file came from the Files tree, so it shows over Files rather than Diff. */
+  selectedFileFromTree: boolean;
+  /** The Session refuses file changes: read-only dashboard, trashed or archived. */
+  filesReadOnly: boolean;
   selectedRepoName: string | undefined;
   selectedFileLine: number | undefined;
   revision: FileRevision;
@@ -139,6 +143,8 @@ export function MobileMainPane({
   webSettings,
   selectedFilePath,
   selectedFileExternal,
+  selectedFileFromTree,
+  filesReadOnly,
   selectedRepoName,
   selectedFileLine,
   revision,
@@ -163,6 +169,7 @@ export function MobileMainPane({
   serverAbout,
   onOpenSettings,
 }: Props) {
+  const treeFileOpen = selectedFileFromTree && !!selectedFilePath && !!activeSessionId;
   const activePluginPane = isPluginPaneId(view) ? (pluginPanes.find((p) => p.id === view) ?? null) : null;
   return (
     // Only the agent scrolls under the floating header; other views start below it.
@@ -282,12 +289,13 @@ export function MobileMainPane({
             className="absolute inset-0 z-10 flex flex-col min-h-0 overflow-hidden bg-surface-900"
             style={{ paddingBottom: "env(safe-area-inset-bottom)" }}
           >
-            {selectedFilePath && activeSessionId ? (
+            {selectedFilePath && activeSessionId && !selectedFileFromTree ? (
               selectedFileExternal ? (
                 <FileContentViewer
                   sessionId={activeSessionId}
                   filePath={selectedFilePath}
                   structured={activeSession?.view === "structured"}
+                  readOnly={filesReadOnly}
                   onBack={onCloseFile}
                 />
               ) : (
@@ -351,16 +359,21 @@ export function MobileMainPane({
             className="absolute inset-0 z-10 flex flex-col min-h-0 overflow-hidden bg-surface-900"
             style={{ paddingBottom: "env(safe-area-inset-bottom)" }}
           >
-            {/* A phone has no main area beside the tree, so the opened file covers it until Back. */}
-            {selectedFilePath && selectedFileExternal && activeSessionId ? (
-              <FileContentViewer
-                sessionId={activeSessionId}
-                filePath={selectedFilePath}
-                structured={activeSession?.view === "structured"}
-                onBack={onCloseFile}
-              />
-            ) : (
+            {/* A phone has no main area beside the tree, so the opened file covers it until Back. The tree
+                stays mounted underneath, keeping its filter and scroll. */}
+            <div className="flex-1 flex flex-col min-h-0" inert={treeFileOpen}>
               <FilesPane key={activeSessionId ?? "none"} sessionId={activeSessionId} {...fileTree} />
+            </div>
+            {treeFileOpen && (
+              <div className="absolute inset-0 flex flex-col bg-surface-900">
+                <FileContentViewer
+                  sessionId={activeSessionId}
+                  filePath={selectedFilePath}
+                  structured={activeSession?.view === "structured"}
+                  readOnly={filesReadOnly}
+                  onBack={onCloseFile}
+                />
+              </div>
             )}
           </div>
         )}

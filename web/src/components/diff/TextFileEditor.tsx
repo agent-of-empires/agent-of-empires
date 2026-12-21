@@ -1,11 +1,10 @@
-import { useContext, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { AlertTriangle } from "lucide-react";
 import { BackButton } from "./viewerChrome";
 import { BUTTON_PRIMARY_SM, BUTTON_SECONDARY_SM } from "../../lib/surfaces";
 import { getSessionFile, saveSessionFile, type SessionFileResponse } from "../../lib/api";
 import { writeClipboard } from "../../lib/clipboard";
 import {
-  FileEditorPaneContext,
   confirmFileEditClose,
   fileDraftKey,
   getFileDraft,
@@ -42,12 +41,11 @@ export function TextFileEditor({ sessionId, filePath, original, onBack, onCancel
   const textarea = useRef<HTMLTextAreaElement>(null);
   const dirty = draft !== normalized;
   const latest = useLatestRef({ onCancel, onSaved });
-  const pane = useContext(FileEditorPaneContext);
 
   useEffect(() => {
     textarea.current?.focus();
-    return registerFileEditor(key, pane, () => latest.current.onCancel());
-  }, [key, pane, latest]);
+    return registerFileEditor(key, () => latest.current.onCancel());
+  }, [key, latest]);
 
   useEffect(() => {
     let cancelled = false;
@@ -91,7 +89,9 @@ export function TextFileEditor({ sessionId, filePath, original, onBack, onCancel
         latest.current.onSaved();
       } else {
         setFileDraft(key, { original, text: draft, pendingSave: null });
-        if (result.status === 409 || result.status === 404) setChanged(true);
+        // An archived or trashed Session refuses every save; the file itself has not changed.
+        const lifecycle = result.code === "session_archived" || result.code === "session_trashed";
+        if ((result.status === 409 && !lifecycle) || result.status === 404) setChanged(true);
         setError(result.error ?? "Could not save file. Your edits are kept.");
       }
       setPendingSave(null);
@@ -119,6 +119,7 @@ export function TextFileEditor({ sessionId, filePath, original, onBack, onCancel
     ).catch(() => ({
       ok: false,
       status: 0,
+      code: undefined,
       error: "Save could not be confirmed. Your edits are kept; check the file before retrying.",
     }));
     setPendingSave(startFileSave(key, { original, text: draft }, pending));

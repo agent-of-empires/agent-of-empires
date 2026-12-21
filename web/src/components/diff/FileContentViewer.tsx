@@ -19,6 +19,8 @@ interface Props {
   filePath: string;
   onBack?: () => void;
   structured?: boolean;
+  /** The Session refuses saves: read-only dashboard, trashed or archived. */
+  readOnly?: boolean;
 }
 
 /** A session file: Markdown with a Rendered/Raw toggle, otherwise highlighted source. */
@@ -26,14 +28,15 @@ export function FileContentViewer(props: Props) {
   return <SessionFileViewer key={fileDraftKey(props.sessionId, props.filePath)} {...props} />;
 }
 
-function SessionFileViewer({ sessionId, filePath, onBack, structured }: Props) {
+function SessionFileViewer({ sessionId, filePath, onBack, structured, readOnly }: Props) {
   const { settings } = useWebSettings();
+  const canEdit = settings.fileEditing && !readOnly;
   // The opened snapshot, frozen so a refetch cannot move the version under a draft.
   // An unsaved draft from before a layout switch reopens the editor.
   const [editing, setEditing] = useState<SessionFileResponse | null>(
     () => getFileDraft(fileDraftKey(sessionId, filePath))?.original ?? null,
   );
-  const activeEditing = settings.fileEditing ? editing : null;
+  const activeEditing = canEdit ? editing : null;
   const [revision, setRevision] = useState(0);
   const [saved, setSaved] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -65,6 +68,8 @@ function SessionFileViewer({ sessionId, filePath, onBack, structured }: Props) {
   const error = current.error;
   const loading = data === null && error === null;
 
+  const disabledReason =
+    data?.edit_disabled_reason ?? (readOnly && data ? "Archived and trashed Sessions are read-only" : null);
   const isMarkdown = extensionToLanguage(filePath) === "markdown";
   const showRendered = isMarkdown && !data?.is_binary && settings.markdownPreview === "rendered";
 
@@ -87,8 +92,8 @@ function SessionFileViewer({ sessionId, filePath, onBack, structured }: Props) {
           {settings.fileEditing && data && (
             <button
               type="button"
-              disabled={!data.version || !!data.edit_disabled_reason}
-              title={data.edit_disabled_reason ?? undefined}
+              disabled={!canEdit || !data.version || !!disabledReason}
+              title={disabledReason ?? undefined}
               className={BUTTON_SECONDARY_SM}
               onClick={() => {
                 setEditing(getFileDraft(fileDraftKey(sessionId, filePath))?.original ?? data);
@@ -102,8 +107,8 @@ function SessionFileViewer({ sessionId, filePath, onBack, structured }: Props) {
         </div>
       )}
 
-      {!activeEditing && settings.fileEditing && data?.edit_disabled_reason && (
-        <div className="px-3 py-2 text-meta text-text-secondary">{data.edit_disabled_reason}</div>
+      {!activeEditing && settings.fileEditing && disabledReason && (
+        <div className="px-3 py-2 text-meta text-text-secondary">{disabledReason}</div>
       )}
       {saved && (
         <div

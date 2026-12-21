@@ -5,9 +5,7 @@ import { TextFileEditor } from "../TextFileEditor";
 import * as api from "../../../lib/api";
 import * as clipboard from "../../../lib/clipboard";
 import {
-  FileEditorPaneContext,
   confirmFileEditNavigation,
-  confirmFileEditPanes,
   confirmFileEditRemoval,
   fileDraftKey,
   getFileDraft,
@@ -61,6 +59,21 @@ describe("TextFileEditor", () => {
     fireEvent.click(screen.getByRole("button", { name: "Reload from disk" }));
     expect(onCancel).toHaveBeenCalledOnce();
     expect(onSaved).not.toHaveBeenCalled();
+  });
+  it("reports an archived Session's refusal without marking the file changed", async () => {
+    const refusal = "session is archived; unarchive it first";
+    vi.spyOn(api, "saveSessionFile").mockResolvedValue({
+      ok: false,
+      status: 409,
+      code: "session_archived",
+      error: refusal,
+    });
+    const { editor } = setup();
+    fireEvent.change(editor, { target: { value: "my edit" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save", exact: true }));
+    await screen.findByText(refusal);
+    expect(screen.queryByText(/File changed on disk/)).toBeNull();
+    expect((editor as HTMLTextAreaElement).value).toBe("my edit");
   });
   it("retains a draft after network failure and refuses navigation until confirmed", async () => {
     vi.spyOn(api, "saveSessionFile").mockRejectedValue(new Error("offline"));
@@ -220,8 +233,8 @@ describe("TextFileEditor", () => {
     const key = fileDraftKey("s1", "notes.txt");
     const first = vi.fn();
     const current = vi.fn();
-    const releaseFirst = registerFileEditor(key, null, first);
-    const releaseCurrent = registerFileEditor(key, null, current);
+    const releaseFirst = registerFileEditor(key, first);
+    const releaseCurrent = registerFileEditor(key, current);
     try {
       expect(first).toHaveBeenCalledOnce();
       releaseFirst();
@@ -248,24 +261,6 @@ describe("TextFileEditor", () => {
     expect((setup().editor as HTMLTextAreaElement).value).toBe("survives");
     expect(hasUnsavedFileEdits()).toBe(true);
   });
-  it("asks only for editors in the views being left", () => {
-    const onCancel = vi.fn();
-    render(
-      <FileEditorPaneContext.Provider value="files">
-        <TextFileEditor sessionId="s1" filePath="notes.txt" original={original} onSaved={vi.fn()} onCancel={onCancel} />
-      </FileEditorPaneContext.Provider>,
-    );
-    fireEvent.change(screen.getByRole("textbox", { name: "Edit notes.txt" }), { target: { value: "draft" } });
-    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
-    expect(confirmFileEditPanes(["terminal:1", null])).toBe(true);
-    expect(confirm).not.toHaveBeenCalled();
-    expect(confirmFileEditPanes(["files"])).toBe(false);
-    confirm.mockReturnValue(true);
-    expect(confirmFileEditPanes(["files"])).toBe(true);
-    expect(confirm).toHaveBeenCalledTimes(2);
-    expect(onCancel).toHaveBeenCalledOnce();
-  });
-
   it("closing one editor keeps another editor's draft", () => {
     const onBack = vi.fn();
     render(

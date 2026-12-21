@@ -5,11 +5,14 @@ import { useConfirmKeys, useDialogFocus } from "../dialogHooks";
 export function DeleteEntryConfirm({
   path,
   folder,
+  unsaved,
   onConfirm,
   onCancel,
 }: {
   path: string;
   folder: boolean;
+  /** Unsaved edits to the file, or to files in the folder, are lost with it. */
+  unsaved: boolean;
   onConfirm: () => void;
   onCancel: () => void;
 }) {
@@ -27,6 +30,7 @@ export function DeleteEntryConfirm({
   return (
     <Dialog
       id="delete-entry-dialog"
+      answersEscape
       title={folder ? "Delete folder" : "Delete file"}
       titleClassName="text-status-error"
       onDismiss={onCancel}
@@ -42,6 +46,7 @@ export function DeleteEntryConfirm({
       <p className="text-[13px] md:text-body text-text-secondary">
         Permanently delete <span className="font-mono break-all text-text-primary">{path}</span>
         {folder ? " and everything in it" : ""}? This cannot be undone.
+        {unsaved && " Unsaved changes to its files are discarded too."}
       </p>
     </Dialog>
   );

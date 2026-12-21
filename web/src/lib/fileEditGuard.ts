@@ -1,5 +1,3 @@
-import { createContext } from "react";
-
 import type { SessionFileResponse, saveSessionFile } from "./api";
 import { toastBus } from "./toastBus";
 
@@ -18,11 +16,8 @@ interface FileDraft {
 // Unsaved drafts outlive their editor, so a layout switch or reopening the file restores them.
 // Leaving an open editor asks first; a page unload loses every draft.
 const drafts = new Map<string, FileDraft>();
-// One editor owns each draft, even when multiple panes show the same file.
-const editors = new Map<string, { pane: string | null; discard: () => void }>();
-
-/** The dock tab hosting an editor; null in the main view, which dock layout changes never unmount. */
-export const FileEditorPaneContext = createContext<string | null>(null);
+// One editor owns each draft, even when multiple views show the same file.
+const editors = new Map<string, { discard: () => void }>();
 
 export function fileDraftKey(sessionId: string, filePath: string): string {
   return `${sessionId} ${filePath}`;
@@ -61,9 +56,9 @@ function isUnsaved(draft: FileDraft): boolean {
   return !draft.pendingSave?.result?.ok;
 }
 
-export function registerFileEditor(key: string, pane: string | null, discard: () => void): () => void {
+export function registerFileEditor(key: string, discard: () => void): () => void {
   editors.get(key)?.discard();
-  const editor = { pane, discard };
+  const editor = { discard };
   editors.set(key, editor);
   return () => {
     if (editors.get(key) === editor) editors.delete(key);
@@ -87,14 +82,9 @@ export function confirmFileEditNavigation(): boolean {
   return confirmDrafts(blockingDrafts());
 }
 
-/** Asks only for the editors in the views being left: dock tab ids, or null for the main view. */
-export function confirmFileEditPanes(panes: readonly (string | null)[]): boolean {
-  return confirmDrafts(
-    blockingDrafts().filter(([key]) => {
-      const editor = editors.get(key);
-      return editor !== undefined && panes.includes(editor.pane);
-    }),
-  );
+/** Asks before leaving the open editors; parked drafts stay. */
+export function confirmOpenFileEdits(): boolean {
+  return confirmDrafts(blockingDrafts().filter(([key]) => editors.has(key)));
 }
 
 /** Closing one editor leaves every other draft alone. */
@@ -109,6 +99,30 @@ export function confirmFileEditRemoval(sessionIds: readonly string[]): boolean {
       ([key, draft]) => isUnsaved(draft) && sessionIds.some((id) => key.startsWith(fileDraftKey(id, ""))),
     ),
   );
+}
+
+/** Unsaved drafts of `sessionId` at or below the project path `entry`, open in an editor or not. */
+function draftsWithin(sessionId: string, entry: string): [string, FileDraft][] {
+  const prefix = fileDraftKey(sessionId, "");
+  return [...drafts].filter(([key, draft]) => {
+    const path = key.slice(prefix.length);
+    return key.startsWith(prefix) && isUnsaved(draft) && (path === entry || path.startsWith(`${entry}/`));
+  });
+}
+
+/** What moving or deleting `entry` would lose: "saving" while a save there is still in flight. */
+export function fileEditsWithin(sessionId: string, entry: string): "saving" | boolean {
+  const affected = draftsWithin(sessionId, entry);
+  if (affected.some(([key]) => isFileSaving(key))) return "saving";
+  return affected.length > 0;
+}
+
+/** Once `entry` moved or was deleted, its drafts name a path that is gone. */
+export function discardFileEditsWithin(sessionId: string, entry: string): void {
+  draftsWithin(sessionId, entry).forEach(([key]) => {
+    drafts.delete(key);
+    editors.get(key)?.discard();
+  });
 }
 
 function confirmDrafts(affected: [string, FileDraft][]): boolean {

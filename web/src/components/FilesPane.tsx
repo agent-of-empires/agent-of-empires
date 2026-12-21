@@ -2,8 +2,10 @@ import { useCallback, useMemo, useRef, useState, type DragEvent, type KeyboardEv
 import { File, FilePlus, FileSymlink, Folder, FolderPlus, RefreshCw } from "lucide-react";
 import { createSessionEntry, deleteSessionEntry, moveSessionEntry, sessionRawFileUrl } from "../lib/api";
 import { useWebSettings } from "../hooks/useWebSettings";
+import { discardFileEditsWithin, fileEditsWithin } from "../lib/fileEditGuard";
 import { toastBus } from "../lib/toastBus";
 import { BUTTON_GHOST_SM, BUTTON_SECONDARY_SM, INPUT } from "../lib/surfaces";
+import { useFilesIndex } from "./acp/useFilesIndex";
 import { Chevron } from "./diff/DiffFileRows";
 import { FileContextMenu, type PathMenuState } from "./diff/FileContextMenu";
 import { Centered } from "./diff/viewerChrome";
@@ -18,8 +20,6 @@ interface Props {
   /** The file open in the main area, highlighted in the tree. */
   selectedPath?: string | null;
   onOpenFile: (path: string) => void;
-  /** Asked before moving or deleting `path`, e.g. to discard unsaved edits; false keeps it. */
-  onBeforeChange?: (path: string) => boolean;
   onEntryMoved?: (from: string, to: string) => void;
   onEntryDeleted?: (path: string) => void;
 }
@@ -29,11 +29,15 @@ export type FileTreeProps = Omit<Props, "sessionId">;
 
 type Editing = { kind: "file" | "dir"; parent: string } | { kind: "rename"; path: string };
 
-// Carries the dragged entry's path; a separate type keeps drops of outside files and text out.
+// Carries the dragged entry's Session and path; a separate type keeps drops of outside files and text out.
 const DRAG_TYPE = "application/x-aoe-project-path";
+// The Daemon refuses changes to git data; the tree does not offer them.
+const isGitPath = (path: string) => path.split("/").some((part) => part.toLowerCase() === ".git");
 const ROW =
   "w-full flex items-center gap-1.5 pr-3 py-1 max-md:py-2.5 text-left font-mono md:text-meta max-md:text-[13px]";
 const indent = (depth: number) => ({ paddingLeft: `${depth * 16 + 12}px` });
+/** The filter per Session for this page load, kept like the open folders when a phone switches views. */
+const filterBySession = new Map<string, string>();
 
 /** The session's project tree: browse it, open files in the main area, and manage entries. */
 export function FilesPane({ sessionId, ...props }: Props) {
@@ -48,18 +52,23 @@ function ProjectTree({
   readOnly,
   selectedPath,
   onOpenFile,
-  onBeforeChange = () => true,
   onEntryMoved,
   onEntryDeleted,
 }: Props & { sessionId: string }) {
   const { settings } = useWebSettings();
   const canEdit = settings.fileEditing && !readOnly;
-  const { root, rows, loaded, status, setOpen, load, refresh, relocate } = useFileTree(sessionId);
-  const [filter, setFilter] = useState("");
+  const { root, rows, loaded, status, setOpen, reveal, load, refresh, relocate } = useFileTree(sessionId);
+  // Unopened folders are searched through the project index, which skips hidden and ignored files.
+  const index = useFilesIndex(sessionId);
+  const [filter, setFilterState] = useState(() => filterBySession.get(sessionId) ?? "");
+  const setFilter = (value: string) => {
+    filterBySession.set(sessionId, value);
+    setFilterState(value);
+  };
   const [menu, setMenu] = useState<PathMenuState | null>(null);
   const closeMenu = useCallback(() => setMenu(null), []);
   const [editingState, setEditing] = useState<Editing | null>(null);
-  const [deletingState, setDeleting] = useState<TreeRow | null>(null);
+  const [deletingState, setDeleting] = useState<{ row: TreeRow; unsaved: boolean } | null>(null);
   // A pending name entry or delete confirmation ends when editing stops being allowed.
   const editing = canEdit ? editingState : null;
   const deleting = canEdit ? deletingState : null;
@@ -67,29 +76,42 @@ function ProjectTree({
   const rowRefs = useRef<(HTMLButtonElement | null)[]>([]);
 
   const query = filter.trim().toLowerCase();
-  const shown: TreeRow[] = useMemo(
-    () =>
-      query
-        ? loaded
-            .filter((entry) => entry.path.toLowerCase().includes(query))
-            .map((entry) => ({ ...entry, name: entry.path, depth: 0, expanded: false }))
-        : rows,
-    [query, loaded, rows],
-  );
+  const shown: TreeRow[] = useMemo(() => {
+    if (!query) return rows;
+    const known = new Set(loaded.map((entry) => entry.path));
+    return [
+      ...loaded,
+      ...index.files.filter((path) => !known.has(path)).map((path) => ({ path, kind: "file" as const })),
+    ]
+      .filter((entry) => entry.path.toLowerCase().includes(query))
+      .map((entry) => ({ ...entry, name: entry.path, depth: 0, expanded: false }));
+  }, [query, loaded, index.files, rows]);
 
   const fail = (action: string, error?: string) =>
     toastBus.handler?.error(`Couldn't ${action}${error ? `: ${error}` : ""}`);
 
+  const writable = (path: string) => canEdit && !isGitPath(path);
+
   const startCreate = (kind: "file" | "dir", parent: string) => {
-    if (parent) setOpen(parent, true);
+    if (parent) reveal(parent);
     setFilter("");
     setEditing({ kind, parent });
   };
 
+  /** A draft's version names its path, so moving or deleting the file leaves it unsavable. */
+  const unsavedEdits = (path: string) => {
+    const edits = fileEditsWithin(sessionId, path);
+    if (edits === "saving") toastBus.handler?.error("Wait for the file save to finish.");
+    return edits;
+  };
+
   const move = async (from: string, to: string) => {
-    if (!canEdit || from === to || !onBeforeChange(from)) return;
+    if (!writable(from) || from === to) return;
+    const edits = unsavedEdits(from);
+    if (edits === "saving" || (edits && !window.confirm(`Discard unsaved file changes in ${from}?`))) return;
     const result = await moveSessionEntry(sessionId, from, to);
     if (!result.ok) return fail(`move ${from}`, result.error);
+    discardFileEditsWithin(sessionId, from);
     relocate(from, to);
     load(parentOf(from));
     load(parentOf(to));
@@ -112,11 +134,21 @@ function ProjectTree({
     if (edit.kind === "file") onOpenFile(path);
   };
 
+  const askDelete = (row: TreeRow) => {
+    const edits = unsavedEdits(row.path);
+    if (edits !== "saving") setDeleting({ row, unsaved: edits });
+  };
+
   const remove = async (row: TreeRow) => {
     setDeleting(null);
-    if (!canEdit || !onBeforeChange(row.path)) return;
+    if (!writable(row.path)) return;
     const result = await deleteSessionEntry(sessionId, row.path);
-    if (!result.ok) return fail(`delete ${row.path}`, result.error);
+    if (!result.ok) {
+      // A folder may be partly removed before the failure.
+      refresh();
+      return fail(`delete ${row.path}`, result.error);
+    }
+    discardFileEditsWithin(sessionId, row.path);
     relocate(row.path, null);
     load(parentOf(row.path));
     onEntryDeleted?.(row.path);
@@ -130,8 +162,8 @@ function ProjectTree({
     else if (e.key === "ArrowUp") focus(i - 1);
     else if (row.kind === "dir" && (e.key === "ArrowRight" || e.key === "ArrowLeft")) {
       setOpen(row.path, e.key === "ArrowRight");
-    } else if (canEdit && e.key === "F2") setEditing({ kind: "rename", path: row.path });
-    else if (canEdit && e.key === "Delete") setDeleting(row);
+    } else if (writable(row.path) && e.key === "F2") setEditing({ kind: "rename", path: row.path });
+    else if (writable(row.path) && e.key === "Delete") askDelete(row);
     else return;
     e.preventDefault();
   };
@@ -143,12 +175,12 @@ function ProjectTree({
       y,
       path: row.path,
       open: row.kind === "dir" ? undefined : { url: sessionRawFileUrl(sessionId, row.path) },
-      actions: canEdit
+      actions: writable(row.path)
         ? [
             { label: "New file", run: () => startCreate("file", folder) },
             { label: "New folder", run: () => startCreate("dir", folder) },
             { label: "Rename", run: () => setEditing({ kind: "rename", path: row.path }) },
-            { label: "Delete", run: () => setDeleting(row), danger: true },
+            { label: "Delete", run: () => askDelete(row), danger: true },
           ]
         : undefined,
     });
@@ -159,7 +191,7 @@ function ProjectTree({
 
   // Desktop drag and drop: onto a folder, a file (its folder), or the background (the project root).
   const dropProps = (folder: string) =>
-    canEdit
+    writable(folder)
       ? {
           onDragOver: (e: DragEvent) => {
             if (!e.dataTransfer.types.includes(DRAG_TYPE)) return;
@@ -172,9 +204,10 @@ function ProjectTree({
             e.preventDefault();
             e.stopPropagation();
             setDropTarget(null);
-            const from = e.dataTransfer.getData(DRAG_TYPE);
-            const name = from.slice(from.lastIndexOf("/") + 1);
-            if (from && !isWithin(from, folder)) void move(from, joinPath(folder, name));
+            // Other windows of this origin receive the drag too; only this Session's entries move.
+            const dragged = parseDrag(e.dataTransfer.getData(DRAG_TYPE));
+            if (dragged?.sessionId !== sessionId || isWithin(dragged.path, folder)) return;
+            void move(dragged.path, joinPath(folder, dragged.path.slice(dragged.path.lastIndexOf("/") + 1)));
           },
         }
       : {};
@@ -185,6 +218,7 @@ function ProjectTree({
       {icon}
       <input
         autoFocus
+        data-owns-escape="open"
         defaultValue={initial}
         aria-label={editing?.kind === "rename" ? "New name" : editing?.kind === "dir" ? "Folder name" : "File name"}
         className={`${INPUT} !py-0.5 font-mono flex-1 min-w-0`}
@@ -220,9 +254,9 @@ function ProjectTree({
         ref={(el) => {
           rowRefs.current[i] = el;
         }}
-        draggable={canEdit}
+        draggable={writable(row.path)}
         onDragStart={(e) => {
-          e.dataTransfer.setData(DRAG_TYPE, row.path);
+          e.dataTransfer.setData(DRAG_TYPE, JSON.stringify({ sessionId, path: row.path }));
           e.dataTransfer.effectAllowed = "move";
         }}
         {...dropProps(row.kind === "dir" ? row.path : parentOf(row.path))}
@@ -320,9 +354,10 @@ function ProjectTree({
       <FileContextMenu menu={menu} onClose={closeMenu} />
       {deleting && (
         <DeleteEntryConfirm
-          path={deleting.path}
-          folder={deleting.kind === "dir"}
-          onConfirm={() => void remove(deleting)}
+          path={deleting.row.path}
+          folder={deleting.row.kind === "dir"}
+          unsaved={deleting.unsaved}
+          onConfirm={() => void remove(deleting.row)}
           onCancel={() => setDeleting(null)}
         />
       )}
@@ -331,7 +366,7 @@ function ProjectTree({
           type="text"
           value={filter}
           onChange={(e) => setFilter(e.target.value)}
-          placeholder="Filter loaded files..."
+          placeholder="Filter files..."
           aria-label="Filter files"
           className={`${INPUT} !py-1 font-mono flex-1 min-w-0`}
         />
@@ -357,7 +392,16 @@ function ProjectTree({
             </button>
           </>
         )}
-        <button type="button" className={BUTTON_GHOST_SM} title="Refresh" aria-label="Refresh" onClick={refresh}>
+        <button
+          type="button"
+          className={BUTTON_GHOST_SM}
+          title="Refresh"
+          aria-label="Refresh"
+          onClick={() => {
+            refresh();
+            index.reload();
+          }}
+        >
           <RefreshCw className="size-3.5" aria-hidden />
         </button>
       </div>
@@ -366,4 +410,14 @@ function ProjectTree({
       </div>
     </div>
   );
+}
+
+function parseDrag(data: string): { sessionId: string; path: string } | null {
+  try {
+    const parsed: unknown = JSON.parse(data);
+    const { sessionId, path } = (parsed ?? {}) as Record<string, unknown>;
+    return typeof sessionId === "string" && typeof path === "string" && path ? { sessionId, path } : null;
+  } catch {
+    return null;
+  }
 }
