@@ -2355,8 +2355,7 @@ fn named_default(
     })
 }
 
-/// The agent a session inherits from its parent. Unlike a default, an unknown name is kept,
-/// and a blank one gives the first available agent.
+/// The agent a session inherits from its parent. Unlike a default, an unknown name is kept.
 pub fn resolve_inherited_tool(
     session: &crate::session::config::SessionConfig,
     tool: String,

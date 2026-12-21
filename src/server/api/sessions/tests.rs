@@ -10707,6 +10707,11 @@ async fn create_refuses_an_agent_whose_featured_plugin_is_missing() {
         assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
         assert_eq!(body["error"], "agent_unavailable", "{body}");
     }
+    crate::session::config::update_config(|config| {
+        let agents = &mut config.session.custom_agents;
+        agents.insert("blank-command".into(), " ".into());
+    })
+    .unwrap();
     // A configured default is classified before the view is validated.
     for (default, code, text) in [
         ("zzmissing", "agent_unavailable", "aoe plugin install"),
@@ -10718,8 +10723,6 @@ async fn create_refuses_an_agent_whose_featured_plugin_is_missing() {
         ),
     ] {
         crate::session::config::update_config(|config| {
-            let agents = &mut config.session.custom_agents;
-            agents.insert("blank-command".into(), " ".into());
             config.session.default_tool = Some(default.into());
         })
         .unwrap();
