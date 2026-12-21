@@ -176,8 +176,10 @@ pub(crate) async fn ensure_container_for_session_with_request_env(
             .sandbox_info
             .as_ref()
             .is_some_and(|sandbox| sandbox.provider != instance.agent_provider);
-        instance.ensure_workspace_mount_is_project(&*store, provider_swap)?;
-        reconcile_provider_container_with(&mut instance, &*store, |id| {
+        // No worker runs here, so a running container with other grants can go too.
+        let rebind = instance.provider_binding_stale(&*store)?;
+        instance.ensure_workspace_mount_is_project(&*store, provider_swap || rebind)?;
+        reconcile_provider_container_with(&mut instance, &*store, rebind, |id| {
             crate::containers::DockerContainer::from_session_id(id).discard()
         })?;
         let (container, created) = instance
@@ -267,9 +269,12 @@ fn record_built_sandbox(store: &NativeSessionStore, instance: &Instance) -> Resu
 
 /// Discard first, persist the new mount stamp second, then build. A failed
 /// discard retains the old stamp; a failed build can retry the new mounts.
+/// `rebind` discards a container built with other provider grants even when
+/// the stamp matches.
 fn reconcile_provider_container_with(
     instance: &mut Instance,
     store: &dyn SessionStore,
+    rebind: bool,
     discard: impl FnOnce(&str) -> crate::containers::Teardown,
 ) -> Result<bool> {
     let _lifecycle = store
@@ -279,7 +284,8 @@ fn reconcile_provider_container_with(
     let Some(sandbox) = instance.sandbox_info.as_ref() else {
         return Ok(false);
     };
-    if sandbox.provider == instance.agent_provider {
+    let restamp = sandbox.provider != instance.agent_provider;
+    if !restamp && !rebind {
         return Ok(false);
     }
     if let crate::containers::Teardown::Failed(error) = discard(&instance.id) {
@@ -287,6 +293,9 @@ fn reconcile_provider_container_with(
             "failed to remove sandbox container {} built for a different provider: {error}",
             instance.id
         );
+    }
+    if !restamp {
+        return Ok(true);
     }
     store
         .commit_metadata(&mut |rows, _| {
@@ -1393,10 +1402,11 @@ mod tests {
             let (state, store) = native(&instance).await;
             tokio::task::spawn_blocking(move || {
                 let mut discards = 0;
-                let result = reconcile_provider_container_with(&mut instance, &*store, |_| {
-                    discards += 1;
-                    outcome
-                });
+                let result =
+                    reconcile_provider_container_with(&mut instance, &*store, false, |_| {
+                        discards += 1;
+                        outcome
+                    });
                 assert_eq!(result.is_ok(), rebuilt, "{case}: {result:?}");
                 let disk = store.load().unwrap();
                 assert_eq!(
@@ -1405,10 +1415,11 @@ mod tests {
                     "{case}"
                 );
                 if rebuilt {
-                    let again = reconcile_provider_container_with(&mut instance, &*store, |_| {
-                        discards += 1;
-                        Teardown::Removed
-                    });
+                    let again =
+                        reconcile_provider_container_with(&mut instance, &*store, false, |_| {
+                            discards += 1;
+                            Teardown::Removed
+                        });
                     assert!(
                         !again.unwrap(),
                         "{case}: the rebuilt container must survive"

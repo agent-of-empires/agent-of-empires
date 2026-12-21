@@ -2938,8 +2938,7 @@ impl<'a> ContainerAgentSelection<'a> {
             home,
             crate::containers::get_container_runtime().supports_read_only_volumes(),
         );
-        let binding =
-            provider_binding(self.provider_agent.unwrap_or(self.tool), effective, &mounts);
+        let binding = provider_binding(effective, &mounts);
         ProviderGrant {
             providers,
             mounts,
@@ -2967,21 +2966,21 @@ pub(crate) fn container_provider_binding(
         .binding)
 }
 
-/// What a container built for `agent` takes from the provider in effect: empty with none,
-/// else a digest of the agent, the provider, the routing flags a pick writes, the forwarded
-/// keys and the `mounts` it grants. A container whose grants a plugin update changed, or
-/// that another agent's provider built, is then not reused.
+/// What a container takes from the provider in effect: `none` without one, else a digest
+/// of the provider's id, the routing flags a pick writes, its forwarded keys and the
+/// `mounts` it grants. A container built with other grants, such as for the agent a switch
+/// never handed over to or before a plugin update changed them, is then not reused. The
+/// agent's name is left out: an alias reaches the same grants under another name.
 fn provider_binding(
-    agent: &str,
     provider: Option<(&aoe_plugin_api::agent_integration::AgentProvider, bool)>,
     mounts: &[VolumeMount],
 ) -> String {
     use sha2::{Digest, Sha256};
     let Some((provider, picked)) = provider else {
-        return String::new();
+        return "none".to_string();
     };
     let routing = provider.env.iter().filter(|_| picked);
-    let values = [agent, provider.id.as_str()]
+    let values = [provider.id.as_str()]
         .into_iter()
         .chain(routing.flat_map(|(key, value)| [key.as_str(), value.as_str()]))
         .chain([""])
@@ -8705,13 +8704,13 @@ volume_ignores = ["target", "node_modules"]
         // An update that withdraws a provider's mount changes the binding a reuse compares.
         let vertex = vertex.unwrap();
         let mounts = provider_mounts(Some(vertex), temp_home.path(), true);
-        let bound = provider_binding("claude", Some((vertex, true)), &mounts);
+        let bound = provider_binding(Some((vertex, true)), &mounts);
         let mut withdrawn = vertex.clone();
         withdrawn.mounts.clear();
         let unmounted = provider_mounts(Some(&withdrawn), temp_home.path(), true);
         assert_ne!(
             bound,
-            provider_binding("claude", Some((&withdrawn, true)), &unmounted)
+            provider_binding(Some((&withdrawn, true)), &unmounted)
         );
     }
 

@@ -576,14 +576,14 @@ impl Instance {
         // still permits reuse, never removal.
         if container.exists()? {
             let reloaded = self.try_reconcile_from_store(store);
-            if self.built_for_another_agent(&container, &launch_config)? {
+            if container.agent_tool_matches(&self.container_agent_identity()?)? == Some(false) {
                 reloaded.context(
                     "cannot confirm the session's tool before removing its sandbox container",
                 )?;
                 tracing::info!(
                     target: "containers.runtime",
                     session = %self.id,
-                    "removing sandbox container built for another tool or provider; it will be recreated"
+                    "removing sandbox container built for another tool; it will be recreated"
                 );
                 if self.terminal_destination_preflight && container.is_running()? {
                     return Err(DestinationContainerDeferred.into());
@@ -736,8 +736,9 @@ impl Instance {
                 let config = self.build_container_config(&launch_config)?;
                 // Built before its agent shared a credential file, so it
                 // mounts only the store, whose copy the come-up no longer
-                // refreshes.
-                recreate = container.shared_credential_mounts_match(&config)? == Some(false);
+                // refreshes; or with other provider grants.
+                recreate = container.shared_credential_mounts_match(&config)? == Some(false)
+                    || container.provider_binding_matches(&config.provider_binding)? == Some(false);
                 if recreate {
                     if acp_workspace_guard {
                         self.ensure_config_mounts_project(&config)?;
@@ -941,20 +942,24 @@ impl Instance {
         }
     }
 
-    /// Whether `container` was built for another tool, or for another agent's provider: its
-    /// mounts and routing then belong to that agent.
-    fn built_for_another_agent(
-        &self,
-        container: &DockerContainer,
-        config: &crate::session::LaunchConfig,
-    ) -> Result<bool> {
-        if container.agent_tool_matches(&self.container_agent_identity()?)? == Some(false) {
-            return Ok(true);
-        }
+    /// Whether the session's existing container was built with other provider grants than a
+    /// container built now: another agent's provider (a switch that never took over), or
+    /// mounts and routing a plugin update has since changed. A container without the label
+    /// predates it and is kept.
+    pub fn provider_binding_stale(&self, store: &dyn SessionStore) -> Result<bool> {
         let sandbox = self
             .sandbox_info
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("sandbox_info missing for sandboxed session"))?;
+        let config = store.launch_configuration(self.repo_config_path())?;
+        let container = DockerContainer::new(
+            &self.id,
+            &sandbox.image,
+            config.global.sandbox.container_runtime.into(),
+        );
+        if !container.exists()? {
+            return Ok(false);
+        }
         let binding = container_config::container_provider_binding(
             &self.provider_selection(&self.get_tool_command()),
             sandbox,
@@ -1763,8 +1768,8 @@ impl Instance {
     /// points elsewhere can never match, and recreating with the same configuration
     /// fails the same way. Checked before any container is touched, from the mounts of
     /// a running container (always reused), or else the config a create or replacement
-    /// would use (`replacing`, another agent's tool or provider, a changed store generation,
-    /// or a pending store move on a stopped container), by path: an override whose source is
+    /// would use (`replacing`, another agent's tool, a changed store generation, or a
+    /// pending store move on a stopped container), by path: an override whose source is
     /// absent or unreadable still counts. An unknown mount (a legacy or unlabeled
     /// container) is not a conflict. A stopped container nothing here replaces depends
     /// on the built config (shared credentials), so
@@ -1790,7 +1795,8 @@ impl Instance {
         let replaced = replacing
             || (exists
                 && ((self.sandbox_store_move_pending() && !container.is_running()?)
-                    || self.built_for_another_agent(&container, &launch_config)?
+                    || container.agent_tool_matches(&self.container_agent_identity()?)?
+                        == Some(false)
                     || (!container.is_running()?
                         && container.sandbox_store_generation_matches()? == Some(false))));
         // A stopped container nothing above replaces may still be replaced for its
