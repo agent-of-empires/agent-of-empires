@@ -553,6 +553,7 @@ pub fn clean_hints(text: &str) -> Vec<String> {
             let kept: String = line
                 .chars()
                 .map(|c| {
+                    // ElevenLabs refuses `<>[]{}\`; `|` is part of Whisper's control tokens.
                     if c.is_control() || "<>[]{}|\\".contains(c) {
                         ' '
                     } else {

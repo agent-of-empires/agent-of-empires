@@ -8,6 +8,7 @@ import type { PushHealth } from "../../lib/pushHealth";
 import type { ConnectionBannerState } from "../../hooks/useConnectionBanner";
 
 vi.mock("../../lib/api", () => ({
+  fetchSpeech: async () => null,
   fetchUpdateStatus: vi.fn(),
   fetchAbout: vi.fn(),
   dismissUpdate: () => Promise.resolve(true),

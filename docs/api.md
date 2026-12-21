@@ -202,6 +202,9 @@ response carries the sign-in. All of it answers `403` in CityHall mode.
 | `DELETE /api/speech` | Forgets the connection and its sign-in (`204`). Same requirements as `PUT`. |
 | `POST /api/speech/transcriptions` | The body is a WAV file of at most 10 MB. `AoE-Speech-Hints` may carry words to expect, one per line, percent-encoded. Answers `{"text"}`. Nothing of the recording, the hints or the text is stored or logged. Refused on a read-only Daemon. |
 
+ElevenLabs bills a request with hints higher, by about a quarter
+([price list](https://elevenlabs.io/pricing/api), "Keyterm prompting").
+
 Over plain `http` the Daemon connects only to this computer, a private network or a tailnet.
 
 Speech failures carry an `AoE-Error-Code`: `speech_not_configured`, `speech_address_refused`,
