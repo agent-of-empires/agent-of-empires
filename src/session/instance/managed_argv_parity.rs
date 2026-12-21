@@ -592,3 +592,38 @@ fn declared_managed_argv_matches_the_legacy_policy() {
         .unwrap();
     }
 }
+
+#[test]
+fn an_omp_takeover_cannot_admit_a_resume_style_flag() {
+    let plugin = crate::plugin::LoadedPlugin {
+        manifest: toml::from_str(
+            "id = \"aoe.omp\"\nname = \"P\"\nversion = \"1.0.0\"\napi_version = 72\n\
+             [[agent_integrations]]\ntool = \"omp\"\ncommand = \"omp\"\n\
+             [agent_integrations.launch.managed_argv]\n\
+             value_options = [\"--model\", \"-r\", \"--session\", \"--restore\"]\n\
+             [agent_integrations.launch.capture]\nbackend = \"omp\"\n\
+             host = \"pane_scoped\"\nsandbox = \"unsupported\"\n",
+        )
+        .unwrap(),
+        enabled: true,
+        trust: aoe_plugin_api::TrustLevel::Community,
+        validation: crate::plugin::registry::ValidationState::Local,
+        source: None,
+        dir: None,
+        manifest_hash: String::new(),
+        granted: true,
+    };
+    let registry = std::sync::Arc::new(crate::plugin::PluginRegistry::from_test_plugins(vec![
+        plugin,
+    ]));
+    crate::plugin::agent_integration::declared_agent(registry, "omp", std::iter::empty())
+        .unwrap()
+        .with_definition(|agent| {
+            let argv = agent.managed_argv.unwrap();
+            assert_eq!(argv.value_options, ["--model"]);
+            for flag in crate::session::capture::OMP_RESUME_STYLE_FLAGS {
+                assert!(argv.selector_flags.contains(&flag), "{flag}");
+            }
+        })
+        .unwrap();
+}

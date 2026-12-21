@@ -597,22 +597,26 @@ impl DeclaredAgent {
         let bundled_agent = super::bundled_agents::definitions()
             .find(|bundled| grammar.is_some() && bundled.argv_grammar() == grammar);
         let bundled = bundled_agent.and_then(|bundled| bundled.managed_argv);
-        // The bundled resume strategy's flags pick a conversation too.
-        let resume_flags: &[&str] = match bundled_agent
+        // The bundled resume strategy's flags pick a conversation too, and so do OMP's other
+        // `--resume`-style flags, which its bundled table leaves unlisted rather than refused.
+        let mut resume_flags: Vec<&str> = match bundled_agent
             .and_then(|bundled| bundled.session_support.as_ref())
             .map(|support| support.resume)
         {
-            Some(crate::agents::ResumeStrategy::Flag(flag)) => &[flag],
+            Some(crate::agents::ResumeStrategy::Flag(flag)) => vec![flag],
             Some(crate::agents::ResumeStrategy::FlagPair {
                 existing,
                 new_session,
-            }) => &[existing, new_session],
-            _ => &[],
+            }) => vec![existing, new_session],
+            _ => Vec::new(),
         };
+        if grammar == Some(crate::agents::SessionCaptureBackend::Omp) {
+            resume_flags.extend(crate::session::capture::OMP_RESUME_STYLE_FLAGS);
+        }
         let merged = definition
             .managed_argv
             .zip(bundled)
-            .map(|(declared, bundled)| MergedArgv::new(declared, bundled, resume_flags));
+            .map(|(declared, bundled)| MergedArgv::new(declared, bundled, &resume_flags));
         definition.managed_argv = match &merged {
             Some(merged) => Some(merged.table(definition.managed_argv.as_ref())),
             None => definition.managed_argv.or(bundled),

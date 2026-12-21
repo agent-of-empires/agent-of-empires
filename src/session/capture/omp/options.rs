@@ -506,12 +506,13 @@ pub(super) fn omp_flag_consumes_next(flag: &str, next: Option<&str>) -> bool {
         && !next.starts_with('-')
 }
 
-/// Flags whose value `--resume`-style is optional: OMP falls back to a picker.
+/// The `--resume`-style flags: OMP reopens a conversation, or falls back to a picker when the
+/// value is omitted.
+pub const OMP_RESUME_STYLE_FLAGS: [&str; 4] = ["--resume", "-r", "--session", "--restore"];
+
+/// Flags whose value is optional.
 fn omp_flag_has_optional_value(flag: &str) -> bool {
-    matches!(
-        flag,
-        "--plan" | "--resume" | "-r" | "--session" | "--restore"
-    )
+    flag == "--plan" || OMP_RESUME_STYLE_FLAGS.contains(&flag)
 }
 
 const STRING_FLAGS: &[&str] = &[
