@@ -2879,6 +2879,8 @@ pub(crate) struct ContainerAgentSelection<'a> {
     /// The ACP agent a structured session runs, whose providers the container
     /// applies; `None` applies the tool's.
     provider_agent: Option<&'a str>,
+    /// The settings that declare those providers; `None` reads the profile's.
+    provider_session: Option<&'a super::SessionConfig>,
 }
 
 impl<'a> ContainerAgentSelection<'a> {
@@ -2889,12 +2891,19 @@ impl<'a> ContainerAgentSelection<'a> {
             selected_agent: None,
             credential_fold: CredentialFold::Freshest,
             provider_agent: None,
+            provider_session: None,
         }
     }
 
     /// Set the ACP agent whose providers apply (see [`Self::provider_agent`]).
     pub(crate) fn with_provider_agent(mut self, agent: Option<&'a str>) -> Self {
         self.provider_agent = agent;
+        self
+    }
+
+    /// Set the settings the providers are read from (see [`Self::provider_session`]).
+    pub(crate) fn with_provider_session(mut self, session: &'a super::SessionConfig) -> Self {
+        self.provider_session = Some(session);
         self
     }
 
@@ -2919,6 +2928,7 @@ impl<'a> ContainerAgentSelection<'a> {
         session: &super::SessionConfig,
         home: &Path,
     ) -> ProviderGrant {
+        let session = self.provider_session.unwrap_or(session);
         let providers = match self.provider_agent {
             Some(agent) => {
                 crate::plugin::agent_integration::session_agent_providers(agent, None, session)
