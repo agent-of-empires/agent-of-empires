@@ -2878,10 +2878,29 @@ async fn running_restart_respawns_while_start_remains_idempotent() -> anyhow::Re
         generation
     );
 
+    let refused = restart_session(
+        State(state.clone()),
+        Path(id.clone()),
+        Ok(Some(Json(crate::daemon::RestartSessionBody {
+            expected_terminal_profile: Some("other-profile".into()),
+            ..Default::default()
+        }))),
+    )
+    .await;
+    assert_eq!(refused.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        refused.headers()[crate::daemon::ERROR_CODE_HEADER],
+        "stale_target"
+    );
+    assert_eq!(pane_field(&name, "#{pane_pid}"), original_pid);
+
     let restarted = restart_session(
         State(state.clone()),
         Path(id.clone()),
-        Ok(Some(Json(crate::daemon::RestartSessionBody::default()))),
+        Ok(Some(Json(crate::daemon::RestartSessionBody {
+            expected_terminal_profile: Some("receipt".into()),
+            ..Default::default()
+        }))),
     )
     .await
     .into_response();

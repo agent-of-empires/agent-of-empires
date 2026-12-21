@@ -2818,6 +2818,21 @@ pub async fn restart_session(
     )]) {
         return api_error(StatusCode::BAD_REQUEST, "validation_failed", message);
     }
+    if body.expected_terminal_profile.is_some() {
+        if body.profile.is_some()
+            || body.tool.is_some()
+            || body.command_override.is_some()
+            || body.extra_args.is_some()
+            || body.require_account_carry
+        {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "validation_failed",
+                "A guarded Terminal restart cannot replace launch settings",
+            );
+        }
+        return explicit_restart(state, id, body, None).await;
+    }
     if let Some(row) = crate::server::api::find_instance(&state, &id).await {
         let PoolSession { choice, running } = pool_choice(&row, &body).await;
         // A move within the pool keeps the conversation or does not happen; with no
@@ -3425,6 +3440,7 @@ async fn admit_restart_sandbox_login(
         }
     }
     let (tool, command) = (body.tool.clone(), body.command_override.clone());
+    let expected_profile = body.expected_terminal_profile.clone();
     let native_state = state.clone();
     let checked = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
         use crate::session::SessionStore;
@@ -3448,6 +3464,7 @@ async fn admit_restart_sandbox_login(
                 _ => Err(error),
             };
         }
+        check_terminal_launch_target(&row, &row.source_profile, expected_profile.as_deref())?;
         apply_restart_settings(
             &mut row,
             target.as_deref(),
@@ -3824,6 +3841,7 @@ async fn finish_structured_restart(
                     lifecycle_generation: generation,
                     profile,
                     target: None,
+                    prior_session_id: None,
                 }),
             )
             .await
@@ -4217,7 +4235,7 @@ fn check_preparation_observation(row: &Instance, snapshot: &Instance) -> anyhow:
     Ok(())
 }
 
-fn check_terminal_start_target(
+fn check_terminal_launch_target(
     row: &Instance,
     profile: &str,
     expected_profile: Option<&str>,
@@ -4253,7 +4271,13 @@ async fn prepare_agent_session_inner(
     let local_start_owner = guarded_start
         .as_ref()
         .is_some_and(|start| start.local_owner);
-    let expected_terminal_profile = guarded_start.map(|start| start.profile);
+    let guarded_restart = restart
+        .as_ref()
+        .and_then(|body| body.expected_terminal_profile.as_ref());
+    let report_restart = guarded_restart.is_some();
+    let expected_terminal_profile = guarded_start
+        .map(|start| start.profile)
+        .or_else(|| guarded_restart.cloned());
     if preparation == AgentPreparation::Ensure && state.cityhall_mode {
         return crate::server::api::cityhall_response();
     }
@@ -4274,6 +4298,17 @@ async fn prepare_agent_session_inner(
             .iter()
             .find(|row| row.id == id)
             .cloned();
+        if let Some(error) = row.as_ref().and_then(|row| {
+            check_terminal_launch_target(
+                row,
+                &row.source_profile,
+                guarded_restart.map(String::as_str),
+            )
+            .err()
+        }) {
+            return lifecycle_rejection(&state, &error.into())
+                .unwrap_or_else(|| StatusCode::CONFLICT.into_response());
+        }
         // Before the sandbox login admission, which can run the `before_start` hook.
         // A shelved row keeps its own refusal (#4116), decided further down.
         if let Some(message) = row
@@ -4378,7 +4413,7 @@ async fn prepare_agent_session_inner(
         Ok(body) => body.map(|Json(body)| body).unwrap_or_default(),
         Err(rejection) => return rejection.into_response(),
     };
-    if let Err(error) = check_terminal_start_target(
+    if let Err(error) = check_terminal_launch_target(
         &instance,
         &instance.source_profile,
         expected_terminal_profile.as_deref(),
@@ -4755,7 +4790,7 @@ async fn prepare_agent_session_inner(
                 }
                 if expected_terminal_profile.is_some() {
                     snapshot.ensure_startable()?;
-                    check_terminal_start_target(
+                    check_terminal_launch_target(
                         &snapshot,
                         &profile,
                         expected_terminal_profile.as_deref(),
@@ -4815,7 +4850,7 @@ async fn prepare_agent_session_inner(
                             .find(|row| row.id == instance.id)
                             .ok_or(LifecycleTargetError::Missing)?;
                         check_agent_preparation_row(&current, crate::time::Timestamp::now())?;
-                        check_terminal_start_target(
+                        check_terminal_launch_target(
                             &current,
                             &profile,
                             expected_terminal_profile.as_deref(),
@@ -4847,6 +4882,11 @@ async fn prepare_agent_session_inner(
                     admission.check(&native, row)?;
                 }
                 if let Some(body) = &worker_restart {
+                    check_terminal_launch_target(
+                        row,
+                        &profile,
+                        expected_terminal_profile.as_deref(),
+                    )?;
                     restart_before = (!row.is_structured()).then(|| Box::new(row.clone()));
                     row.source_profile.clone_from(&profile);
                     admit_restart(row, body, account_swap, launched)?;
@@ -4860,7 +4900,7 @@ async fn prepare_agent_session_inner(
                     );
                 }
                 check_agent_preparation_row(row, now)?;
-                check_terminal_start_target(row, &profile, expected_terminal_profile.as_deref())?;
+                check_terminal_launch_target(row, &profile, expected_terminal_profile.as_deref())?;
                 if preparation == AgentPreparation::Start {
                     anyhow::ensure!(
                         row.is_structured() == instance.is_structured(),
@@ -5435,6 +5475,14 @@ async fn prepare_agent_session_inner(
                 lifecycle_generation: generation,
                 profile,
                 target,
+                prior_session_id: match outcome {
+                    Some(crate::session::StartOutcome::FreshAfterFailedResume { sid })
+                        if report_restart =>
+                    {
+                        Some(sid)
+                    }
+                    _ => None,
+                },
             }),
         )
         .await;
