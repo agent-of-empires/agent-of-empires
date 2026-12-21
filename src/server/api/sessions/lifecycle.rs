@@ -4752,6 +4752,19 @@ async fn prepare_agent_session_inner(
                     &outgoing.declared_options(),
                     &declared,
                 );
+                // A tool swap parks this conversation and restores another, which a shared prefix
+                // with the outgoing launch does not show received those turns.
+                if probe.tool != outgoing.tool && !account_swap {
+                    for turns in [
+                        &mut replaced.delivered_extra_args,
+                        &mut replaced.delivered_command,
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        turns.clear();
+                    }
+                }
             }
             if probe.is_sandboxed() && !instance.is_structured() {
                 // Strictly, on what the session holds under these locks (the hook was resolved
