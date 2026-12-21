@@ -1663,6 +1663,19 @@ impl Instance {
         self.build_container_config(&config)
     }
 
+    /// The ACP agent whose providers a Structured session's container applies: the agent
+    /// the launch in progress was admitted for, which a reload keeps, else the stored one.
+    fn provider_agent(&self) -> Option<&str> {
+        (self.view == View::Structured)
+            .then(|| {
+                self.launch_admission
+                    .as_ref()
+                    .and_then(|admission| admission.agent.as_deref())
+                    .or(self.agent_name.as_deref())
+            })
+            .flatten()
+    }
+
     /// [`Self::build_container_config`] with `fold` deciding what the build
     /// may put in the credential file the agent's sandboxes share.
     fn build_container_config_with(
@@ -1696,11 +1709,7 @@ impl Instance {
             )
             .with_selected_agent(selected_agent.as_deref())
             .with_credential_fold(fold)
-            .with_provider_agent(
-                (self.view == View::Structured)
-                    .then_some(self.agent_name.as_deref())
-                    .flatten(),
-            ),
+            .with_provider_agent(self.provider_agent()),
             container_config::SandboxYolo {
                 enabled: self.is_yolo_mode(),
             },
@@ -2105,6 +2114,23 @@ impl Instance {
 mod tests {
     use super::*;
     use crate::session::config::SharedCredentialMode;
+
+    #[test]
+    fn a_reload_keeps_the_admitted_agent_for_the_container_providers() {
+        let mut stored = sandboxed_instance("claude");
+        stored.view = View::Structured;
+        stored.agent_name = Some("codex".to_string());
+        assert_eq!(stored.provider_agent(), Some("codex"));
+        let mut switching = stored.clone();
+        switching.launch_admission = Some(LaunchAdmission {
+            agent: Some("claude".to_string()),
+            request_env: Vec::new(),
+        });
+        // A reload replaces the row with the stored one, still naming the outgoing agent.
+        stored.inherit_runtime(switching, true);
+        assert_eq!(stored.agent_name.as_deref(), Some("codex"));
+        assert_eq!(stored.provider_agent(), Some("claude"));
+    }
 
     fn sandboxed_instance(tool: &str) -> Instance {
         let mut inst = Instance::new("login gate", "/tmp/aoe-login-gate");

@@ -172,11 +172,6 @@ pub(crate) async fn ensure_container_for_session_with_request_env(
             &request_env,
             &mut exclusion.before_start_hook(&store),
         )?;
-        // Build for the agent this launch runs. This copy is never stored whole, so the
-        // stored agent still changes only after the spawn.
-        if let Some(agent) = &launch_agent {
-            instance.agent_name = Some(agent.clone());
-        }
         let provider_swap = instance
             .sandbox_info
             .as_ref()
