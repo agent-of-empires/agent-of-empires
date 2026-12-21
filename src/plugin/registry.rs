@@ -133,8 +133,10 @@ impl LoadedPlugin {
                 let mut parts = path.split('/').filter(|part| *part != ".");
                 parts
                     .next()
-                    .is_some_and(|first| first != integrity::BUILD_OUTPUT_DIR)
-                    && path.split('/').all(|part| part != ".git")
+                    .is_some_and(|first| !first.eq_ignore_ascii_case(integrity::BUILD_OUTPUT_DIR))
+                    && path
+                        .split('/')
+                        .all(|part| !part.eq_ignore_ascii_case(".git"))
             })
         };
         self.validation == ValidationState::Featured
@@ -244,12 +246,22 @@ impl PluginRegistry {
         });
         load_external(config, &featured, &mut plugins, &mut load_errors);
 
-        Self {
+        let registry = Self {
             page_revisions: page_revisions(&plugins),
             page_folders: Default::default(),
             plugins,
             load_errors,
+        };
+        // With web images, list the scripts now, with the release the pin checked, not when first opened.
+        for plugin in registry.active() {
+            let pages = plugin.manifest.ui.iter().filter(|u| u.slot == UiSlot::Page);
+            for (page, folder) in pages.filter_map(|u| Some((&u.id, u.files.as_deref()?))) {
+                if plugin.loads_web_images(page) {
+                    registry.page_folder(plugin, folder);
+                }
+            }
         }
+        registry
     }
 
     pub fn all(&self) -> &[LoadedPlugin] {
@@ -492,7 +504,12 @@ mod tests {
             ),
             (
                 ValidationState::Featured,
-                asks.replace("dist/", "dist/.git/"),
+                asks.replace("dist/", "dist/.Git/"),
+                false,
+            ),
+            (
+                ValidationState::Featured,
+                asks.replace("dist/", ".AOE-BUILD/"),
                 false,
             ),
         ] {

@@ -44,7 +44,10 @@ impl PageFolder {
                 let path = entry.path();
                 let kind = entry.file_type()?;
                 if kind.is_dir() {
-                    unread.push(path);
+                    // The pin does not cover `.git`, and nothing there is part of a page.
+                    if !entry.file_name().eq_ignore_ascii_case(".git") {
+                        unread.push(path);
+                    }
                     continue;
                 }
                 let Some(name) = path.strip_prefix(&root)?.to_str() else {
@@ -137,6 +140,8 @@ mod tests {
         write("dist/a.js", "a");
         write("dist/parts/b.css", "b");
         write("dist/page.html", "html");
+        std::fs::create_dir_all(dir.join("dist/.git")).unwrap();
+        write("dist/.git/hook.js", "hook");
         let link = |name: &str| {
             std::os::unix::fs::symlink(dir.join("secret.js"), dir.join(name)).unwrap();
         };
@@ -158,6 +163,7 @@ mod tests {
             "late-link.js",
             "before.js",
             "page.html",
+            ".git/hook.js",
             "../secret.js",
             "parts/../a.js",
             "/etc/passwd",

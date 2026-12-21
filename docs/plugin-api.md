@@ -1191,10 +1191,10 @@ In the entry, write the folder as `/plugin-page-files/`; aoe puts the real addre
 <script type="module" src="/plugin-page-files/board.js"></script>
 ```
 
-- Served are `.js`, `.mjs`, `.css`, `.svg`, `.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.avif`, `.woff` and `.woff2`, at most 2,000 files and 64 MiB. Links are skipped. Load everything else through the [bridge](#page-bridge).
+- Served are `.js`, `.mjs`, `.css`, `.svg`, `.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.avif`, `.woff` and `.woff2`, at most 2,000 files and 64 MiB. Links and `.git` folders are skipped. Load everything else through the [bridge](#page-bridge).
 - The address has a key, since the page's document cannot sign in. Whoever has it can read these files, so put no secrets in the folder. It works until the plugin changes, is turned off or uninstalled, or the Daemon restarts.
 - A page that stays open after that can no longer load its other parts. When an `import()` fails, ask for a [`reload`](#page-updates).
-- aoe lists the folder once, when a page first needs it. A file that changes or appears later is not served until aoe loads its plugins again.
+- aoe lists the folder once, when a page first needs it, or for a page with [web images](#web-images) when it loads its plugins. A file that changes or appears later is not served until aoe loads its plugins again.
 - The files do not load when the dashboard is opened at an IPv6 address, or through a proxy that replaces the `Host` header.
 
 #### Web links
@@ -1209,7 +1209,7 @@ Do this when `context` has `webLinks: true`. An older host omits the field and b
 
 #### Web images
 
-A page with `web_images = true` (`api_version >= 64`) may load images from any `https:` address while its plugin is featured: the installed files are a release that this aoe pins. A pinned release that does not ask gets none, since it was reviewed without them. Neither does a page whose entry or `files` folder is in the build output `.aoe-build` or a `.git` folder, which the pin does not cover. `context` then has `webImages: true`. A page file changed in place loses this until aoe loads its plugins again. Without it, also for a development install, such an image is refused, so show a link or its text instead.
+A page with `web_images = true` (`api_version >= 64`) may load images from any `https:` address while its plugin is featured: the installed files are a release that this aoe pins. A pinned release that does not ask gets none, since it was reviewed without them. Neither does a page whose entry or `files` folder is in the build output `.aoe-build` or a `.git` folder, in any case, which the pin does not cover. `context` then has `webImages: true`. A page file changed in place loses this until aoe loads its plugins again. Without it, also for a development install, such an image is refused, so show a link or its text instead.
 
 The image's server learns the viewer's IP address and when they looked; it gets no `Referer`. So an image in someone else's text tells its author when it was viewed: whether to load those unasked is the plugin's decision. Never put session data in an address.
 
