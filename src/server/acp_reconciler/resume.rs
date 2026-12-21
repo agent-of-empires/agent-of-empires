@@ -234,17 +234,31 @@ pub(super) async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> Re
                         "adopting build-stale structured view worker to drain in-flight turn before respawn"
                     );
                 }
-                let (sandbox, fork) = {
+                let (sandbox, fork_pending) = {
                     let instances = state.instances.read().await;
                     let row = instances.iter().find(|i| i.id == id);
                     let sandbox = row.and_then(|i| {
                         let config_path = i.repo_config_path().to_path_buf();
                         i.sandbox_info.clone().map(|info| (info, config_path))
                     });
-                    let fork = row.and_then(|i| {
-                        Some((i.fork_pending.clone()?, i.fork_parent_session_id.clone()?))
-                    });
-                    (sandbox, fork)
+                    (sandbox, row.is_some_and(|i| i.fork_pending.is_some()))
+                };
+                // The launch records the fork's roster on disk, which the cache may not hold yet.
+                let fork = if fork_pending {
+                    let (profile, id) = (target.source_profile.clone(), id.clone());
+                    tokio::task::spawn_blocking(move || {
+                        let row = crate::session::Storage::new_unwatched(&profile)
+                            .and_then(|storage| storage.load())
+                            .ok()?
+                            .into_iter()
+                            .find(|row| row.id == id)?;
+                        Some((row.fork_pending?, row.fork_children?))
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+                } else {
+                    None
                 };
                 let attach = state.acp_supervisor.attach_inner(
                     id.clone(),

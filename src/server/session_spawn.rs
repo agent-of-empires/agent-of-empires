@@ -654,6 +654,7 @@ pub(crate) async fn spawn_structured_session(
                     // A non-ACP tool cannot run the structured session/fork handshake.
                     instance.fork_pending = None;
                     instance.fork_parent_session_id = None;
+                    instance.fork_children = None;
                     instance.import_pending = None;
                 }
             }

@@ -1252,6 +1252,10 @@ pub struct Instance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork_parent_session_id: Option<String>,
 
+    /// The parent's children the pending fork's launch captured; adopting its runner reuses them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork_children: Option<Vec<crate::acp::state::SubagentRecord>>,
+
     /// Set by a structured view agent switch. The next terminal handoff then
     /// runs the new agent's tool with a fresh conversation, and refuses when
     /// the agent has no terminal tool.

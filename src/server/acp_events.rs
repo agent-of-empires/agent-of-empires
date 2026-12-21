@@ -2406,6 +2406,7 @@ pub(super) fn apply_acp_session_change(
             inst.acp_session_id = Some(new_id.clone());
             if assignment_scoped && inst.fork_pending.take().is_some() {
                 inst.fork_parent_session_id = None;
+                inst.fork_children = None;
                 inst.import_pending = None;
             }
             if !assignment_scoped
@@ -2426,6 +2427,7 @@ pub(super) fn apply_acp_session_change(
             // that still finds one pending drops it with the conversation it seeded.
             if inst.fork_pending.take().is_some() {
                 inst.fork_parent_session_id = None;
+                inst.fork_children = None;
                 inst.import_pending = None;
             }
         }
@@ -2442,6 +2444,7 @@ pub(super) fn apply_acp_session_change(
             inst.acp_session_id = None;
             inst.fork_pending = None;
             inst.fork_parent_session_id = None;
+            inst.fork_children = None;
             inst.import_pending = None;
         }
     }
@@ -4506,6 +4509,11 @@ mod tests {
         inst.fork_pending = fork.then(|| "original-parent-context".into());
         inst.import_pending = Some(true);
         inst.fork_parent_session_id = fork.then(|| "parent-row".to_string());
+        // The roster the fork's launch captured; its parent later gains `c2`.
+        let parent_child = |id: &str| -> crate::acp::state::SubagentRecord {
+            serde_json::from_value(serde_json::json!({"session_id": id, "parent_session_id": "original-parent-context", "state": "idle"})).unwrap()
+        };
+        inst.fork_children = fork.then(|| vec![parent_child("c1")]);
         seed_profile_store(profile, vec![inst.clone()]);
 
         let store = Arc::new(
@@ -4543,13 +4551,8 @@ mod tests {
         ] {
             store.record(&id, seq, &event).unwrap();
         }
-        // The parent's conversation holds one child the fork's log lacks.
-        let parent_child: crate::acp::state::SubagentRecord = serde_json::from_value(
-            serde_json::json!({"session_id": "c1", "parent_session_id": "original-parent-context", "state": "idle"}),
-        )
-        .unwrap();
         if prelogged {
-            let mut logged = parent_child.clone();
+            let mut logged = parent_child("c1");
             logged.parent_session_id = child.clone();
             let event = crate::acp::Event::SubagentUpdated {
                 subagent: logged,
@@ -4557,25 +4560,17 @@ mod tests {
             };
             store.record(&id, 4, &event).unwrap();
         }
-        store
-            .record(
-                "parent-row",
-                1,
-                &crate::acp::Event::AcpSessionAssigned {
-                    acp_session_id: "original-parent-context".into(),
-                },
-            )
-            .unwrap();
-        store
-            .record(
-                "parent-row",
-                2,
-                &crate::acp::Event::SubagentUpdated {
-                    subagent: parent_child,
-                    at: crate::time::Timestamp::now(),
-                },
-            )
-            .unwrap();
+        let assigned = crate::acp::Event::AcpSessionAssigned {
+            acp_session_id: "original-parent-context".into(),
+        };
+        store.record("parent-row", 1, &assigned).unwrap();
+        for (seq, id) in [(2, "c1"), (3, "c2")] {
+            let event = crate::acp::Event::SubagentUpdated {
+                subagent: parent_child(id),
+                at: crate::time::Timestamp::now(),
+            };
+            store.record("parent-row", seq, &event).unwrap();
+        }
         let build = |row| {
             test_support::build_test_app_state_impl_with_event_store(
                 vec![row],
@@ -4597,9 +4592,7 @@ mod tests {
             let fork_parent = {
                 let rows = state.instances.read().await;
                 let row = rows.iter().find(|row| row.id == id).unwrap();
-                row.fork_pending
-                    .clone()
-                    .zip(row.fork_parent_session_id.clone())
+                row.fork_pending.clone().zip(row.fork_children.clone())
             };
             tokio::time::timeout(
                 timeout,
@@ -4648,7 +4641,7 @@ mod tests {
                     "{case}, round {round}"
                 );
                 assert!(
-                    row.fork_pending.is_none(),
+                    row.fork_pending.is_none() && row.fork_children.is_none(),
                     "{case}, round {round}: do not fork the parent again"
                 );
                 assert!(
@@ -4668,16 +4661,17 @@ mod tests {
             let copied: Vec<_> = history
                 .iter()
                 .filter_map(|(_, event)| match event {
-                    crate::acp::Event::SubagentUpdated { subagent, .. } => {
-                        Some(subagent.parent_session_id.as_str())
-                    }
+                    crate::acp::Event::SubagentUpdated { subagent, .. } => Some((
+                        subagent.session_id.as_str(),
+                        subagent.parent_session_id.as_str(),
+                    )),
                     _ => None,
                 })
                 .collect();
-            let expected: &[&str] = if fork { &[child.as_str()] } else { &[] };
+            let expected: &[(&str, &str)] = if fork { &[("c1", child.as_str())] } else { &[] };
             assert_eq!(
                 copied, expected,
-                "{case}, round {round}: children copied once"
+                "{case}, round {round}: the launch's roster copied once"
             );
             assert_eq!(history.iter().filter(|(_, event)| matches!(event,
                 crate::acp::Event::AgentMessageChunk { text, .. } if text == "history before daemon restart"

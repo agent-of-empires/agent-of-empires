@@ -404,11 +404,25 @@ impl<S: BroadcastSink> Supervisor<S> {
         }
 
         if let (Some(fork_from), Some(parent)) = (&config.fork_from, &req.fork_parent_session_id) {
-            match self.sink.latest_subagents(parent, fork_from) {
+            let roster = match self.sink.latest_subagents(parent, fork_from) {
+                Ok(children) => match req.source_profile.clone() {
+                    Some(profile) => {
+                        let (id, from) = (session_id.to_string(), fork_from.clone());
+                        tokio::task::spawn_blocking(move || {
+                            record_fork_children(&profile, &id, &from, &children).map(|()| children)
+                        })
+                        .await
+                        .unwrap_or_else(|error| Err(error.into()))
+                        .map_err(|error| format!("record the fork's subagent roster: {error:#}"))
+                    }
+                    None => Ok(children),
+                },
+                Err(error) => Err(format!("read the fork parent's subagents: {error}")),
+            };
+            match roster {
                 Ok(children) => config.fork_children = children,
                 Err(error) => {
-                    let error =
-                        AcpError::Spawn(format!("read the fork parent's subagents: {error}"));
+                    let error = AcpError::Spawn(error);
                     publish_rejection(&error, |event| {
                         self.publish_next(session_id, &event);
                     });
@@ -1083,7 +1097,7 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 
     /// [`Self::attach`] for a row that may be a fork pending its children:
-    /// `fork` is its `fork_pending` and the parent's AoE session id.
+    /// `fork` is its `fork_pending` and the roster its launch recorded.
     pub async fn attach_forked(
         &self,
         session_id: String,
@@ -1091,7 +1105,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         additional_dirs: Vec<PathBuf>,
         in_flight_turn: bool,
         sandbox: Option<(SandboxInfo, PathBuf)>,
-        fork: Option<(String, String)>,
+        fork: Option<(String, Vec<crate::acp::state::SubagentRecord>)>,
     ) -> Result<(), SupervisorError> {
         match self
             .begin_resume(
@@ -1128,7 +1142,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         additional_dirs: Vec<PathBuf>,
         in_flight_turn: bool,
         sandbox: Option<(SandboxInfo, PathBuf)>,
-        fork: Option<(String, String)>,
+        fork: Option<(String, Vec<crate::acp::state::SubagentRecord>)>,
         mut reservation: ResumeReservation,
     ) -> Result<(), SupervisorError> {
         let record = match reservation.attach_record.take() {
@@ -1250,22 +1264,11 @@ impl<S: BroadcastSink> Supervisor<S> {
         };
 
         // A fork adopted before its children were durable still owes them.
-        let fork = match fork {
-            Some((fork_from, parent)) => match self.sink.latest_subagents(&parent, &fork_from) {
-                Ok(children) => Some(crate::acp::acp_client::ForkRoster {
-                    from: fork_from,
-                    children,
-                    logged: self.sink.logged_subagent_ids(&session_id),
-                }),
-                Err(error) => {
-                    self.reap_failed_launch(reservation.lease()).await;
-                    return Err(SupervisorError::Acp(AcpError::Spawn(format!(
-                        "read the fork parent's subagents: {error}"
-                    ))));
-                }
-            },
-            None => None,
-        };
+        let fork = fork.map(|(from, children)| crate::acp::acp_client::ForkRoster {
+            from,
+            children,
+            logged: self.sink.logged_subagent_ids(&session_id),
+        });
         let client = await_resume(
             reservation.cancellation(),
             AcpClient::attach_forked(
@@ -1568,6 +1571,24 @@ fn stop_refusal(
 }
 
 #[track_caller]
+/// Keep the roster a pending fork launches with, so adopting its runner reuses it.
+fn record_fork_children(
+    profile: &str,
+    session_id: &str,
+    fork_from: &str,
+    children: &[crate::acp::state::SubagentRecord],
+) -> anyhow::Result<()> {
+    crate::session::Storage::new_unwatched(profile)?.update(|instances, _| {
+        if let Some(row) = instances
+            .iter_mut()
+            .find(|row| row.id == session_id && row.fork_pending.as_deref() == Some(fork_from))
+        {
+            row.fork_children = Some(children.to_vec());
+        }
+        Ok(())
+    })
+}
+
 fn admission_error(error: anyhow::Error, session_id: &str) -> SupervisorError {
     if let Some(blocked) = error.downcast_ref::<crate::session::StartBlocked>() {
         SupervisorError::Blocked(*blocked)

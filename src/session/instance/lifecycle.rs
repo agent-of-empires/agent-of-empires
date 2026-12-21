@@ -400,6 +400,7 @@ impl Instance {
             import_pending,
             fork_pending,
             fork_parent_session_id,
+            fork_children,
             agent_name,
         );
         restore_group!(command);

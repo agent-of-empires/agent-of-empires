@@ -521,6 +521,22 @@
         "trashed_at": "string"
       },
       "first_launch_names_agent": "boolean",
+      "fork_children": [
+        {
+          "background": "boolean",
+          "cancel_capable": "boolean",
+          "description": "string",
+          "error": "string",
+          "model": "string",
+          "parent_session_id": "string",
+          "parent_tool_call_id": "string",
+          "runs": "number",
+          "session_id": "string",
+          "state": "string",
+          "stop_reason": "string",
+          "title": "string"
+        }
+      ],
       "fork_parent_session_id": "string",
       "fork_pending": "string",
       "group_path": "string",
