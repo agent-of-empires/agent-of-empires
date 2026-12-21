@@ -7,7 +7,7 @@ use anyhow::Result;
 use super::canonicalize_or_raw;
 
 /// Claude's per-project directory name: every char other than ASCII alphanumerics and `-` becomes `-`.
-pub(crate) fn encode_claude_project_path(project_path: &str) -> String {
+pub fn encode_claude_project_path(project_path: &str) -> String {
     project_path
         .chars()
         .map(|c| {
@@ -26,9 +26,9 @@ pub(crate) fn encode_claude_project_path(project_path: &str) -> String {
 /// [`crate::hooks::declared_trust_path`]: the wrappers that setting exists for
 /// export the variable themselves, after AoE has handed the launch its
 /// environment, so it is absent from `host_env` in exactly that case. Without
-/// one, precedence follows [`crate::hooks::agent_settings_path_in`]: the
+/// one, precedence follows `crate::hooks::agent_settings_path_in`: the
 /// session's host environment, then AoE's own env, then `~/.claude`.
-pub(crate) fn claude_home_for_host_environment(
+pub fn claude_home_for_host_environment(
     declared: Option<&Path>,
     host_env: &[String],
 ) -> Result<PathBuf> {
@@ -50,7 +50,7 @@ fn claude_store_identity(path: &Path) -> PathBuf {
 }
 
 /// Whether `store` is Claude's built-in `<home>/.claude` store.
-pub(crate) fn is_default_claude_store(store: &Path, home: &Path) -> bool {
+pub fn is_default_claude_store(store: &Path, home: &Path) -> bool {
     claude_store_identity(store) == claude_store_identity(&home.join(".claude"))
 }
 
@@ -64,7 +64,7 @@ pub(crate) fn is_default_claude_store(store: &Path, home: &Path) -> bool {
 /// `CLAUDE_CONFIG_DIR`, while a legacy binding is re-derived at read time from
 /// the same two sources. A declaration naming the built-in store outright
 /// (`<home>/.claude` itself) is not a name of it, only an alias of it is.
-pub(crate) fn is_explicit_claude_store_route(
+pub fn is_explicit_claude_store_route(
     store: &Path,
     home: &Path,
     declared: Option<&Path>,
@@ -84,7 +84,7 @@ pub(crate) fn is_explicit_claude_store_route(
 }
 
 /// Whether the effective route for `pin` exports `CLAUDE_CONFIG_DIR` at `home`.
-pub(crate) fn exports_claude_store(pin: &ClaudeStorePin, home: Option<&Path>) -> bool {
+pub fn exports_claude_store(pin: &ClaudeStorePin, home: Option<&Path>) -> bool {
     !home.is_some_and(|home| {
         is_default_claude_store(&pin.store, home) && pin.exported_default_store != Some(true)
     })
@@ -98,7 +98,7 @@ pub struct ClaudeStorePin {
 }
 
 impl ClaudeStorePin {
-    pub(crate) fn of(execution: &crate::session::ExecutionBinding) -> Option<Self> {
+    pub fn of(execution: &crate::session::ExecutionBinding) -> Option<Self> {
         Some(Self {
             store: execution.stores.first()?.clone(),
             exported_default_store: execution.exported_default_store,
@@ -112,7 +112,7 @@ impl ClaudeStorePin {
 /// [`claude_home_for_host_environment`]); probing the wrong tree would downgrade
 /// real conversations. Existence only, so an idle conversation still counts as
 /// present.
-pub(crate) fn claude_host_transcript_confirmed_absent(
+pub fn claude_host_transcript_confirmed_absent(
     project_path: &str,
     session_id: &str,
     host_env: &[String],
@@ -124,7 +124,7 @@ pub(crate) fn claude_host_transcript_confirmed_absent(
 
 /// [`claude_transcript_lookup_in`] in the store the host launch resolves; `None` when Claude's
 /// home doesn't resolve.
-pub(crate) fn claude_host_transcript_lookup(
+pub fn claude_host_transcript_lookup(
     project_path: &str,
     session_id: &str,
     host_env: &[String],
@@ -137,7 +137,7 @@ pub(crate) fn claude_host_transcript_lookup(
 
 /// [`claude_host_transcript_confirmed_absent`] for a known store and the cwd as the agent sees it,
 /// which for a container is not a host path and so is not canonicalized here.
-pub(crate) fn claude_transcript_confirmed_absent_in(
+pub fn claude_transcript_confirmed_absent_in(
     store: &Path,
     agent_cwd: &str,
     session_id: &str,
@@ -148,7 +148,7 @@ pub(crate) fn claude_transcript_confirmed_absent_in(
 /// Whether `<store>/projects/<cwd>/<id>.jsonl` is a file. Only a lookup that reports it missing
 /// is `Some(false)`; one that can't tell (permissions, I/O, a link loop) is `None`, so neither a
 /// fresh launch nor a confirmation rests on it.
-pub(crate) fn claude_transcript_lookup_in(
+pub fn claude_transcript_lookup_in(
     store: &Path,
     agent_cwd: &str,
     session_id: &str,

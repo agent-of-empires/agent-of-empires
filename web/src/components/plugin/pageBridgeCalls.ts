@@ -25,6 +25,10 @@ export interface PageHost {
   /** Resolves with the picked page item's id, or null. */
   openMenu: (request: Omit<MenuArgs, "source">) => Promise<string | null>;
   setTabs: (tabs: PageTabs) => void;
+  /** Another version of the page's file is installed. */
+  pageUpdated: boolean;
+  /** Swaps the frame for one with the page's installed version; rejects and keeps it when that can't be done. */
+  reload: () => Promise<void>;
 }
 
 export async function runCall(call: BridgeCall, pluginId: string, host: PageHost): Promise<unknown> {
@@ -73,6 +77,11 @@ export async function runCall(call: BridgeCall, pluginId: string, host: PageHost
       return { opened: openExternalHref(call.url) };
     case "header.tabs":
       host.setTabs({ tabs: call.tabs, selected: call.selected });
+      return null;
+    case "reload":
+      // Only for a new version, so a faulty page cannot reload in a loop.
+      if (!host.pageUpdated) throw new BridgeRefusal("failed", "No other version of this page is installed.");
+      await host.reload();
       return null;
     // Null, not the session row, which is wider than the summary sessions.list hands a page.
     case "session.archive":

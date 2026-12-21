@@ -1,48 +1,31 @@
-//! Agent of Empires library: core functionality for the terminal session manager.
+//! Agent of Empires library: the Daemon, the TUI and the CLI, on top of `aoe-core`.
 
 #![deny(rustdoc::private_intra_doc_links)]
 #![deny(rustdoc::broken_intra_doc_links)]
 
-pub mod acp;
-pub mod agents;
-pub mod build_info;
 pub mod cli;
-pub mod containers;
-pub mod daemon;
-pub mod events;
-pub mod file_watch;
-pub mod git;
-pub mod github;
-pub mod hooks;
-pub mod json_probe;
-pub mod logging;
-pub mod mcp_oauth;
-pub mod migrations;
-pub mod plugin;
-pub mod process;
-pub(crate) mod runtime_work;
 pub mod server;
-pub mod session;
-pub mod sound;
-mod status_hooks;
-pub mod task_util;
-pub mod telemetry;
-pub mod terminal;
-/// Machine-state dump a test prints when it panics.
-#[cfg(test)]
-pub(crate) mod test_diag;
-/// Shared exclusion for the participating server/session environment guards.
-#[cfg(any(test, debug_assertions))]
-pub(crate) mod test_env_lock;
-#[doc(hidden)]
-pub mod test_mode;
-#[doc(hidden)]
-pub mod test_require;
-pub(crate) mod theme;
-pub use aoe_daemon_client::time;
-pub mod tips;
-pub mod tmux;
 pub mod tui;
-pub mod update;
-mod util;
-mod yaml;
+
+pub use aoe_core::{
+    acp, agents, build_info, containers, daemon, events, file_watch, git, github, hooks,
+    json_probe, logging, mcp_oauth, migrations, plugin, process, runtime_work, session, sound,
+    status_hooks, task_util, telemetry, terminal, test_mode, test_require, theme, time, tips, tmux,
+    update, util, yaml,
+};
+#[cfg(debug_assertions)]
+pub use aoe_core::{test_diag, test_env_lock};
+
+/// Tells core what this build ships. Call it before anything loads the plugin registry.
+pub fn register_builtins() {
+    #[cfg(feature = "web")]
+    plugin::registry::register_web();
+}
+
+/// Core is a normal dependency of this crate's tests, so it cannot see that it is under test.
+#[cfg(test)]
+#[ctor::ctor(unsafe)]
+fn set_up_tests() {
+    test_mode::enable();
+    register_builtins();
+}

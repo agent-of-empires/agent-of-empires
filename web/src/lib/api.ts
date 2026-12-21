@@ -802,13 +802,17 @@ const SETUP_REQUEST_TIMEOUT_MS = 15_000;
  *  hand-written per-field JSX. */
 export function getSettingsSchema(): Promise<SettingsFieldDescriptor[] | null> {
   if (!schemaPromise) {
-    schemaPromise = fetchJson<SettingsFieldDescriptor[]>("/api/settings/schema", {
-      signal: AbortSignal.timeout(SETUP_REQUEST_TIMEOUT_MS),
-    }).then((s) => {
+    const read: Promise<SettingsFieldDescriptor[] | null> = fetchJson<SettingsFieldDescriptor[]>(
+      "/api/settings/schema",
+      { signal: AbortSignal.timeout(SETUP_REQUEST_TIMEOUT_MS) },
+    ).then((s) => {
+      // A refresh overtook this read, so its schema may be out of date.
+      if (schemaPromise !== read) return getSettingsSchema();
       if (!s) schemaPromise = null;
       else for (const listener of schemaListeners) listener(s);
       return s;
     });
+    schemaPromise = read;
   }
   return schemaPromise;
 }
@@ -820,6 +824,12 @@ const schemaListeners = new Set<(schema: SettingsFieldDescriptor[]) => void>();
 export function onSettingsSchemaLoaded(listener: (schema: SettingsFieldDescriptor[]) => void): () => void {
   schemaListeners.add(listener);
   return () => schemaListeners.delete(listener);
+}
+
+/** Reads the schema again: turning a plugin on, off or to another version changes the settings it holds. */
+export function refreshSettingsSchema(): Promise<SettingsFieldDescriptor[] | null> {
+  schemaPromise = null;
+  return getSettingsSchema();
 }
 
 /** Test-only seam: drop the cached schema so each test starts cold. */
@@ -1410,8 +1420,12 @@ export interface PluginPage {
   placement?: "header" | "sidebar";
   /** The page's `openSession` opens a split view with that session. Absent on older daemons. */
   split_view?: boolean;
+  /** The page may load `https:` images, as a featured plugin's may. Absent on older daemons. */
+  web_images?: boolean;
   /** The page's `visible_when` setting is off: no list shows it, and its URL still opens it. Absent on older daemons. */
   hidden?: boolean;
+  /** Changes when an update replaces the page's file. Absent on older daemons, or when the file can't be read. */
+  revision?: string | null;
 }
 
 export interface PluginUiState {
@@ -1451,10 +1465,12 @@ export function fetchPluginPane(
   });
 }
 
-/** Lets the next frame load of a page's `url` authenticate when device binding is on; the ticket rides an HttpOnly cookie. */
-export async function mintPluginPageTicket(url: string): Promise<boolean> {
+/** The address to frame a page's `url` at, or null when refused. With token sign-in it carries a one-time ticket; with device binding the ticket rides an HttpOnly cookie. */
+export async function mintPluginPageTicket(url: string): Promise<string | null> {
   const reply = await send(`${url}/ticket`, { method: "POST" }).catch(() => null);
-  return reply?.ok ?? false;
+  if (!reply?.ok) return null;
+  const ticket = stringField(reply.payload, "ticket");
+  return ticket ? `${url}?ticket=${ticket}` : url;
 }
 
 export async function setPluginEnabled(id: string, enabled: boolean): Promise<PluginToggleResult> {
@@ -1605,13 +1621,13 @@ export function updateMachineSettings(updates: Record<string, unknown>): Promise
 }
 
 /**
- * Sets the global theme (name and/or color mode). Dedicated endpoint, not
+ * Sets the global theme, the web's own theme and/or the color mode. Dedicated endpoint, not
  * `PATCH /api/settings`: the theme is a global preference but cosmetic, so it
  * must not trip the passphrase/elevation wall the general settings surface
  * carries. `rejected` on read-only servers (403); `uncertain` on a network
  * failure or 5xx, where the write may still have landed.
  */
-export function updateTheme(patch: { name?: string; color_mode?: string }): Promise<SaveOutcome> {
+export function updateTheme(patch: { name?: string; web_name?: string; color_mode?: string }): Promise<SaveOutcome> {
   return announceOutcome(sendSave("/api/theme", jsonInit("PATCH", patch)));
 }
 
@@ -1821,9 +1837,7 @@ export function fetchResolvedTheme(name: string): Promise<ResolvedTheme | null> 
   return fetchJson<ResolvedTheme>(`/api/themes/${encodeURIComponent(name)}`);
 }
 
-/** Fetch the resolved theme for the active profile's current
- *  selection. Server reads from profile_config so per-profile overrides
- *  land in the right place. */
+/** The theme the dashboard paints: its own (`theme.web_name`), else the one it shares with the terminal app. */
 export function fetchCurrentTheme(): Promise<ResolvedTheme | null> {
   return fetchJson<ResolvedTheme>("/api/theme/current");
 }
@@ -2476,8 +2490,17 @@ export async function editServerQueuedPrompt(
 }
 
 /** Remove one queued prompt (DELETE /queue/{id}). */
-export async function removeServerQueuedPrompt(sessionId: string, promptId: string): Promise<boolean> {
-  return fetchOk(queuePath(sessionId, promptId), { method: "DELETE" });
+export async function removeServerQueuedPrompt(
+  sessionId: string,
+  promptId: string,
+): Promise<"removed" | "gone" | "failed"> {
+  try {
+    const response = await fetch(queuePath(sessionId, promptId), { method: "DELETE" });
+    if (response.ok) return "removed";
+    return response.status === 404 ? "gone" : "failed";
+  } catch {
+    return "failed";
+  }
 }
 
 /** Retry an unconfirmed Clear once with its original scope. */
@@ -4752,4 +4775,88 @@ export async function leaveSandboxLogin(lease: string): Promise<void> {
 export async function cancelSandboxLogin(loginId: string, lease?: string): Promise<void> {
   const query = lease ? `?lease=${encodeURIComponent(lease)}` : "";
   await fetchOk(`/api/sandbox/login/${encodeURIComponent(loginId)}${query}`, { method: "DELETE" });
+}
+
+export interface SpeechConnection {
+  provider: string;
+  address: string;
+  model: string;
+  signed_in: boolean;
+}
+
+export interface SpeechCloudProvider {
+  id: string;
+  name: string;
+  /** Where the user gets a key. */
+  keys_at: string;
+}
+
+export interface SpeechStatus {
+  connection: SpeechConnection | null;
+  /** A Speech server that answered on the Daemon's own computer. */
+  local_server: string | null;
+  cloud_providers: SpeechCloudProvider[];
+}
+
+export type SpeechSignIn =
+  | { kind: "key"; key: string }
+  | { kind: "basic"; user: string; password: string }
+  | { kind: "header"; name: string; value: string };
+
+export interface SpeechConnectRequest {
+  provider: string;
+  address?: string;
+  model?: string;
+  /** Left out, the Daemon keeps the saved one while provider and address stay the same. */
+  sign_in?: SpeechSignIn;
+}
+
+export type SpeechRefusal = { ok: false; code: string | null; message: string | null };
+export type SpeechConnectResult = { ok: true; connection: SpeechConnection; seconds: number } | SpeechRefusal;
+
+/** `"refused"` where this Daemon offers no speech, as in CityHall mode; `null` when it did not answer. */
+export async function fetchSpeech(): Promise<SpeechStatus | "refused" | null> {
+  try {
+    const reply = await fetch("/api/speech");
+    if (reply.status === 403) return "refused";
+    return reply.ok ? ((await reply.json()) as SpeechStatus) : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchSpeechModels(): Promise<string[] | null> {
+  return (await fetchJson<{ models: string[] }>("/api/speech/models"))?.models ?? null;
+}
+
+/** Tests the connection; the Daemon saves it only when it works. */
+export function connectSpeech(request: SpeechConnectRequest): Promise<SpeechConnectResult> {
+  return askSpeech("/api/speech", jsonInit("PUT", request));
+}
+
+export function forgetSpeech(): Promise<{ ok: true } | SpeechRefusal> {
+  return askSpeech("/api/speech", { method: "DELETE" });
+}
+
+export type SpeechText = { ok: true; text: string } | SpeechRefusal;
+
+/** `hints` are words to expect, such as names. */
+export function transcribeSpeech(wav: Blob, hints: string[]): Promise<SpeechText> {
+  return askSpeech("/api/speech/transcriptions", {
+    method: "POST",
+    headers: { "Content-Type": "audio/wav", "AoE-Speech-Hints": encodeURIComponent(hints.join("\n")) },
+    body: wav,
+  });
+}
+
+async function askSpeech<T>(url: string, init: RequestInit): Promise<({ ok: true } & T) | SpeechRefusal> {
+  try {
+    const reply = await fetch(url, init);
+    const payload = ((await reply.json().catch(() => null)) as Payload | null) ?? {};
+    if (reply.ok) return { ok: true, ...(payload as unknown as T) };
+    const code = reply.headers.get("aoe-error-code") ?? stringField(payload, "error") ?? null;
+    return { ok: false, code, message: stringField(payload, "message") ?? null };
+  } catch {
+    return { ok: false, code: null, message: null };
+  }
 }

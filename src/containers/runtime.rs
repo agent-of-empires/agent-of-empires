@@ -21,7 +21,7 @@ pub enum RuntimeKind {
 
 pub struct ContainerRuntime {
     pub(crate) base: RuntimeBase,
-    pub(crate) kind: RuntimeKind,
+    pub kind: RuntimeKind,
 }
 
 fn is_runtime_timeout(error: &DockerError) -> bool {
@@ -149,7 +149,7 @@ impl ContainerRuntime {
     }
 
     /// Joins this process's running pull of `image`, or starts one.
-    pub(crate) fn join_pull(&self, image: &str) -> image_pull::Waiter {
+    pub fn join_pull(&self, image: &str) -> image_pull::Waiter {
         let runtime = ContainerRuntime {
             base: self.base,
             kind: self.kind,
@@ -166,26 +166,23 @@ impl ContainerRuntime {
         })
     }
 
-    #[cfg(test)]
-    pub(crate) fn pull_state(&self, image: &str) -> image_pull::PullState {
+    #[cfg(any(test, debug_assertions))]
+    pub fn pull_state(&self, image: &str) -> image_pull::PullState {
         image_pull::state(&self.pull_key(image))
     }
 
     /// [`Self::pull_state`], with the id of the pull it describes, from the same lookup.
-    pub(crate) fn pull_state_and_flight(
-        &self,
-        image: &str,
-    ) -> (image_pull::PullState, Option<u64>) {
+    pub fn pull_state_and_flight(&self, image: &str) -> (image_pull::PullState, Option<u64>) {
         image_pull::state_and_flight(&self.pull_key(image))
     }
 
-    pub(crate) fn running_pull_id(&self, image: &str) -> Option<u64> {
+    pub fn running_pull_id(&self, image: &str) -> Option<u64> {
         image_pull::running_flight_id(&self.pull_key(image))
     }
 
     /// Cancels this process's running pull of `image`, or only flight `expected`, for every
-    /// waiter; see [`image_pull::cancel`].
-    pub(crate) fn cancel_pull(
+    /// waiter; see `image_pull::cancel`.
+    pub fn cancel_pull(
         &self,
         image: &str,
         expected: Option<u64>,

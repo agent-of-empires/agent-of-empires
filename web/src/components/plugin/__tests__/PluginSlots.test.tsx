@@ -6,6 +6,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import type { PluginUiEntry } from "../../../lib/api";
 import { PluginPaneBody } from "../PluginPane";
 import {
+  PluginComposerActionRows,
   PluginComposerActions,
   PluginComposerStatus,
   PluginHeaderStartSegments,
@@ -287,6 +288,25 @@ describe("plugin slots", () => {
       }),
     );
     expect(pokeMock).toHaveBeenCalled();
+  });
+
+  it("the phone + sheet's plugin group appears only when a plugin action exists", () => {
+    const getSnapshot = () => ({ text: "hello", selectionStart: 1, selectionEnd: 5 });
+    const { container, rerender } = render(<PluginComposerActionRows sessionId="s1" getSnapshot={getSnapshot} />);
+    expect(container.firstChild).toBeNull();
+    entriesRef.current = [
+      {
+        plugin_id: "acme.voice",
+        slot: "composer-action",
+        id: "dictate",
+        session_id: "s1",
+        payload: { label: "Voice", method: "voice.start", icon: "mic" },
+      },
+    ];
+    rerender(<PluginComposerActionRows sessionId="s1" getSnapshot={getSnapshot} />);
+    expect(screen.getByRole("group", { name: "From plugins" })).toBeTruthy();
+    expect(screen.getByText("From plugins")).toBeTruthy();
+    expect(screen.getByTestId("plugin-composer-action").textContent).toContain("Voice");
   });
 
   it.each([

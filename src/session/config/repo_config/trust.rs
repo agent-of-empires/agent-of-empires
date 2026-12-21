@@ -113,17 +113,14 @@ pub fn trust_repo(
     )?
 }
 
-pub(crate) struct ProjectMcpRefresh {
+pub struct ProjectMcpRefresh {
     source: PathBuf,
     reviewed_hash: Option<String>,
     stored_hash: Option<String>,
 }
 
 impl ProjectMcpRefresh {
-    pub(crate) fn prepare(
-        workdir: &Path,
-        review: &CreationTrustFingerprint,
-    ) -> Result<Option<Self>> {
+    pub fn prepare(workdir: &Path, review: &CreationTrustFingerprint) -> Result<Option<Self>> {
         let source = PathBuf::from(&review.project_path);
         let workdir = workdir.canonicalize()?;
         if source != workdir
@@ -151,7 +148,7 @@ impl ProjectMcpRefresh {
         }))
     }
 
-    pub(crate) fn finish(self) -> Result<()> {
+    pub fn finish(self) -> Result<()> {
         let Some(hash) = project_mcp_hash(&self.source)? else {
             return Ok(());
         };

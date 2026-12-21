@@ -40,6 +40,7 @@ test('ownersOf', () => {
     ['web/package-lock.json', '@agent-of-empires/maintainers'],
     ['acp-worker/adapters/pi-acp/package.json', '@agent-of-empires/maintainers'],
     ['Cargo.lock', '@agent-of-empires/maintainers'],
+    ['aoe-core/Cargo.toml', '@agent-of-empires/maintainers'],
     ['aoe-plugin-api/Cargo.toml', '@agent-of-empires/protected'],
   ]) assert.deepEqual(guard.ownersOf(real, file), [owner], file);
 });
@@ -90,7 +91,7 @@ test('evaluate', () => {
       message: /ci\.yml changes CI or the guard, which always needs a code-owner approval, with or without the `self-merge` label/ },
     { name: 'guard path fails without CODEOWNERS', facts: { files: ['.github/rulesets/x.json'], codeowners: '' }, failures: 1 },
     { name: 'root dependency files fail without protected owner',
-      facts: { files: ['Cargo.toml', 'Cargo.lock', 'flake.lock', 'web/package.json'], codeowners: '' }, failures: 3 },
+      facts: { files: ['Cargo.toml', 'aoe-core/Cargo.toml', 'Cargo.lock', 'flake.lock', 'web/package.json'], codeowners: '' }, failures: 4 },
     { name: 'bot review config fails', facts: { files: ['.coderabbit.yaml'] }, failures: 1 },
     { name: 'truncated file list fails', facts: { listedFiles: 3000, changedFiles: 3001 }, failures: 1 },
     { name: 'approval passes a truncated file list',

@@ -8,6 +8,7 @@ import type { PushHealth } from "../../lib/pushHealth";
 import type { ConnectionBannerState } from "../../hooks/useConnectionBanner";
 
 vi.mock("../../lib/api", () => ({
+  fetchSpeech: async () => null,
   fetchUpdateStatus: vi.fn(),
   fetchAbout: vi.fn(),
   dismissUpdate: () => Promise.resolve(true),
@@ -63,8 +64,9 @@ vi.mock("../../lib/platform", async (importOriginal) => ({
 import { BannerStack as Stack } from "../BannerStack";
 import { ErrorAnnouncer, ErrorCount } from "../ErrorBar";
 import { SandboxImageProvider } from "../SandboxImageProvider";
-import { setServerDown } from "../../lib/connectionState";
-import { addError, clearErrors } from "../../lib/errorLog";
+import { TerminalComposeSheet } from "../TerminalComposeSheet";
+import { setAuthLockout, setServerDown } from "../../lib/connectionState";
+import { addError, clearErrors, dismissSessionErrors, setErrorsOpen, setErrorsSession } from "../../lib/errorLog";
 
 function BannerStack(props: Partial<Parameters<typeof Stack>[0]>) {
   return (
@@ -88,6 +90,7 @@ function status(): UpdateStatus {
 
 const NAMES: [RegExp, string][] = [
   [/Daemon unreachable/, "disconnected"],
+  [/Too many failed attempts/, "auth lockout"],
   [/server's settings/, "server settings"],
   [/Dashboard updated/, "dashboard updated"],
   [/Reconnected/, "reconnected"],
@@ -109,6 +112,7 @@ function shown(container: HTMLElement): string[] {
 afterEach(() => {
   cleanup();
   pushHealth = "healthy";
+  setAuthLockout(null);
   clearErrors();
   vi.useRealTimers();
 });
@@ -147,6 +151,13 @@ describe("BannerStack", () => {
     }
   });
 
+  it("shows an auth lockout message instead of the Daemon-down banner", () => {
+    forced = { connection: "down", dashboard: false, update: false, sandbox: false };
+    setAuthLockout({ message: "Too many failed attempts. Try again in 900 seconds.", retryAfterSecs: 900 });
+    const { container } = render(<BannerStack />);
+    expect(shown(container)).toEqual(["auth lockout"]);
+  });
+
   it("shows an error above the quieter banners for 10 visible seconds, then only its number", () => {
     vi.useFakeTimers();
     forced = { connection: "down", dashboard: false, update: true, sandbox: false };
@@ -175,13 +186,61 @@ describe("BannerStack", () => {
       addError("Failed to stop session");
       setServerDown(true);
     });
-    fireEvent.click(screen.getByRole("button", { name: "Failed to stop session" }));
+    fireEvent.click(screen.getByRole("button", { name: "Show 2 errors" }));
     const rows = screen.getAllByRole("listitem").map((row) => row.textContent);
     expect(rows).toEqual([
       expect.stringMatching(/^Failed to stop session.*×2$/),
       expect.stringMatching(/^Network error in the nightly build/),
     ]);
+    // Each button says which error it is for, as its own name is the same in every row.
+    expect(
+      screen.getAllByRole("button", { name: "Dismiss error", description: "Failed to stop session" }),
+    ).toHaveLength(1);
+    expect(
+      screen.getByRole("button", { name: "Open", description: "Network error in the nightly build" }),
+    ).toBeTruthy();
+    expect(screen.getByRole("button", { name: "2 errors", expanded: true })).toBeTruthy();
     act(() => setServerDown(false));
+  });
+
+  it("offers to open a session only while another one is open, and keeps two of the same name apart", () => {
+    forced = { connection: null, dashboard: false, update: false, sandbox: false };
+    render(page());
+    const open = (sessionId: string) => ({ label: "Open session", run: vi.fn(), sessionId });
+    const buttons = () => screen.queryAllByRole("button", { name: "Open session" }).length;
+    act(() => {
+      setErrorsSession("a");
+      addError("Message to “Docs” failed", open("a"));
+      addError("Message to “Docs” failed", open("b"));
+      setErrorsOpen(true);
+    });
+    expect([line(), buttons()]).toEqual([expect.stringContaining("2 errors"), 1]);
+    act(() => setErrorsSession("c"));
+    expect(buttons()).toBe(2);
+    act(() => dismissSessionErrors("a"));
+    expect(buttons()).toBe(1);
+  });
+
+  it("leaves an error from before an outage as the number, and shows one that came during it", () => {
+    forced = { connection: null, dashboard: false, update: false, sandbox: false };
+    render(page());
+    act(() => {
+      addError("Failed to stop session");
+      setServerDown(true);
+      setServerDown(false);
+    });
+    expect([line(), count()]).toEqual([null, "1"]);
+    act(() => {
+      setServerDown(true);
+      addError("Session was not created");
+      setServerDown(false);
+    });
+    expect(line()).toContain("Session was not created");
+    // Dismissing the newer one in the list leaves the older one as the number.
+    fireEvent.click(screen.getByRole("button", { name: "2 errors" }));
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss error", description: "Session was not created" }));
+    act(() => setErrorsOpen(false));
+    expect([line(), count()]).toEqual([null, "1"]);
   });
 
   it("lifts the line over a sheet that opens, and reads the page again only for a change that holds a dim", async () => {
@@ -207,6 +266,22 @@ describe("BannerStack", () => {
     await act(async () => void (sheet.className = ""));
     expect(lifted()).toBe(true);
     await act(async () => sheet.remove());
+    expect(lifted()).toBe(false);
+
+    // The terminal's Compose sheet dims only the pane under the header, so the line stays in its slot.
+    render(
+      <TerminalComposeSheet
+        readOnly={false}
+        draftKey="compose"
+        title="api"
+        bottomInset={0}
+        onSubmit={() => true}
+        notSentReason="Not sent."
+        canSend
+        onClose={() => {}}
+      />,
+    );
+    await act(async () => {});
     expect(lifted()).toBe(false);
   });
 

@@ -143,7 +143,7 @@ impl Instance {
         self.start_with_size_opts_in(size, skip_on_launch, &storage, false, None)
     }
 
-    pub(crate) fn start_with_size_opts_in(
+    pub fn start_with_size_opts_in(
         &mut self,
         size: Option<(u16, u16)>,
         skip_on_launch: bool,
@@ -347,7 +347,7 @@ impl Instance {
         result
     }
 
-    pub(crate) fn start_terminal_handoff_in(
+    pub fn start_terminal_handoff_in(
         &mut self,
         storage: &dyn crate::session::SessionStore,
         key: TerminalHandoffKey,
@@ -615,7 +615,7 @@ impl Instance {
         Ok(self.lifecycle_generation)
     }
 
-    pub(crate) fn ensure_terminal_handoff_pane_matches(
+    pub fn ensure_terminal_handoff_pane_matches(
         session_name: &str,
         key: TerminalHandoffKey,
         launch: &TerminalHandoffLaunch,
@@ -1155,7 +1155,7 @@ impl Instance {
         })
     }
 
-    pub(crate) fn recover_native_birth_in(
+    pub fn recover_native_birth_in(
         &mut self,
         storage: &dyn crate::session::SessionStore,
     ) -> Result<()> {

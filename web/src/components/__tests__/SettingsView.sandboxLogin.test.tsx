@@ -23,6 +23,7 @@ const SCHEMA = [
 vi.mock("../../lib/api", () => ({
   fetchDevices: vi.fn(() => Promise.resolve(null)),
   fetchThemes: vi.fn(() => Promise.resolve([])),
+  fetchPlugins: vi.fn(() => Promise.resolve(null)),
   fetchProfiles: vi.fn(() => Promise.resolve([{ name: "main", is_default: true }])),
   fetchSuggestions: vi.fn(() => Promise.resolve(null)),
   getSandboxLoginStatus: vi.fn(() => Promise.resolve({ state: "needed", running: false, heldSessions: 0 })),

@@ -4,7 +4,7 @@
 import { readFileSync } from "node:fs";
 import { test, expect } from "./helpers/mockedTest";
 import { mockStaticApis, mockSessionShellApis, openPanelsByDefault } from "./helpers/apiMocks";
-import { PLUGIN_PAGE_CSP as PAGE_CSP } from "./helpers/pluginPageCsp";
+import { PLUGIN_IMAGE_PAGE_CSP, PLUGIN_PAGE_CSP as PAGE_CSP } from "./helpers/pluginPageCsp";
 import { mockSessionsList, sessionResponse } from "./helpers/sessions";
 import { installTerminalSpies, mockTerminalApis } from "./helpers/terminal-mocks";
 import { lastResizeCols } from "./helpers/liveTerminal";
@@ -543,8 +543,8 @@ test.describe("Plugin pages (#4460)", () => {
       r.fulfill({ contentType: "text/html", headers: { "content-security-policy": PAGE_CSP }, body: BRIDGE_FIXTURE }),
     );
     const lifecycle = await mockLifecycle(page);
-    await page.route("**/api/theme/current", (r) => r.fulfill({ json: theme("day", "light", "#ffffff") }));
-    await page.route("**/api/themes/night", (r) => r.fulfill({ json: theme("night", "dark", "#000000") }));
+    let current = theme("day", "light", "#ffffff");
+    await page.route("**/api/theme/current", (r) => r.fulfill({ json: current }));
     // The worker-shaped rows, not the wider /api/sessions ones.
     const summary = { id: "sess-a", title: "Ethiopians", project_path: "/tmp/agent-of-empires", status: "Idle" };
     await page.route("**/api/plugins/acme.kit/sessions", (r) => r.fulfill({ json: { sessions: [summary] } }));
@@ -570,10 +570,13 @@ test.describe("Plugin pages (#4460)", () => {
         data: {
           readOnly: false,
           cityhall: false,
+          pageUpdated: false,
           pluginId: "acme.kit",
           pageId: "board",
           bridgeVersion: 1,
           link: null,
+          webLinks: false,
+          webImages: false,
           inputBridge: true,
           headerTabs: true,
           inlineMedia: true,
@@ -613,9 +616,8 @@ test.describe("Plugin pages (#4460)", () => {
     expect(answer.result.data.length).toBe(picture.data.length);
     expect(workerCalls).toEqual([{ url: "/api/plugins/acme.kit/provider-calls/picture", body: { id: 7 } }]);
 
-    await page.evaluate(() =>
-      window.dispatchEvent(new CustomEvent("aoe:theme-picker-changed", { detail: { name: "night" } })),
-    );
+    current = theme("night", "dark", "#000000");
+    await page.evaluate(() => window.dispatchEvent(new Event("aoe:theme-picker-changed")));
     await expect
       .poll(() => latest("theme"))
       .toEqual({ kind: "theme", data: { appearance: "dark", cssVars: { "--color-surface-900": "#000000" } } });
@@ -687,6 +689,57 @@ test.describe("Plugin pages (#4460)", () => {
     await page.getByTestId("toast-list").getByRole("button", { name: "Open link" }).click();
     expect((await fallback).url()).toBe("http://example.org/docs");
     await expect(page).toHaveURL("/plugins/acme.kit/board");
+  });
+
+  test("a featured plugin's page loads an https image without naming the dashboard, another page none", async ({
+    page,
+  }) => {
+    await mockApis(page, [PAGE]);
+    const asked: (string | undefined)[] = [];
+    await page.route("https://pictures.example/**", (r) => {
+      asked.push(r.request().headers().referer);
+      return r.fulfill({
+        contentType: "image/svg+xml",
+        body: '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"/>',
+      });
+    });
+    const body = `<!doctype html><script>
+      const load = (src) => new Promise((resolve) => {
+        const i = new Image();
+        i.onload = () => resolve("loaded");
+        i.onerror = () => resolve("refused");
+        i.src = src;
+      });
+      Promise.all(["https", "http"].map((s) => load(s + "://pictures.example/a.svg")))
+        .then((r) => parent.postMessage({ kind: "images", r }, "*"));
+    </script>`;
+    for (const [csp, https] of [
+      [PLUGIN_IMAGE_PAGE_CSP, "loaded"],
+      [PAGE_CSP, "refused"],
+    ]) {
+      await page.route(`**${PAGE.url}`, (r) =>
+        r.fulfill({ contentType: "text/html", headers: { "content-security-policy": csp! }, body }),
+      );
+      await page.goto("/plugins/acme.kit/board");
+      await expect.poll(() => latestReport(page, "images")).toMatchObject({ r: [https, "refused"] });
+    }
+    expect(asked).toEqual([undefined]);
+  });
+
+  test("a click on the page can write to the clipboard", async ({ page, context }) => {
+    // Headed Chrome grants this by itself; the frame still needs the dashboard's leave.
+    await context.grantPermissions(["clipboard-write"]);
+    await mockApis(page, [PAGE]);
+    const body = `<!doctype html><button style="width:200px;height:40px">copy</button><script>
+      document.querySelector("button").onclick = () => navigator.clipboard.writeText("card").then(() => "ok", (e) => e.name)
+        .then((r) => parent.postMessage({ kind: "copied", r }, "*"));
+    </script>`;
+    await page.route(`**${PAGE.url}`, (r) =>
+      r.fulfill({ contentType: "text/html", headers: { "content-security-policy": PAGE_CSP }, body }),
+    );
+    await page.goto("/plugins/acme.kit/board");
+    await page.frameLocator("[data-testid=plugin-page-frame]").getByRole("button").click();
+    await expect.poll(() => latestReport(page, "copied")).toMatchObject({ r: "ok" });
   });
 
   test("openSession opens the session below the page, and Close gives the page its full size", async ({ page }) => {

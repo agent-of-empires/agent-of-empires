@@ -126,14 +126,6 @@ pub(super) async fn apply_published(view: &mut HomeView, state: &Arc<AppState>) 
     assert!(view.session_feed.receipt_applied(&snapshot.cursor));
 }
 
-/// Pins Enter to tmux attach, for tests of that path now that live mode is the default.
-pub(super) fn pin_tmux_attach() {
-    crate::session::config::update_config(|config| {
-        config.session.default_attach_mode = crate::session::AttachMode::Tmux;
-    })
-    .unwrap();
-}
-
 pub(super) fn payload_bytes(profile: &str) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
     fn bytes(path: &std::path::Path) -> Option<Vec<u8>> {
         match std::fs::read(path) {
@@ -212,22 +204,22 @@ mod archive_restart_grouping;
 mod click_to_select;
 mod command_errors;
 mod creation_fence;
-mod default_attach_mode;
 mod dialog_mouse;
 mod divider_drag;
 mod footer_toolbar;
 mod fork_rename_dialogs;
 mod hide_stopped;
+mod hover_preview;
 mod keys_and_nav;
 mod live_send_boot_size_tests;
 mod live_send_mode;
 mod local_write_guard;
+mod open_session_keys;
 mod permission_response_dialog;
 mod pickers_groups_sort;
 pub(in crate::tui::home) use pickers_groups_sort::receipt_cursor;
 mod mcp_login_dialog;
 mod plugin_pages;
-mod post_create_attach_mode;
 mod preview_drag_select;
 mod preview_links;
 mod profile_duplicate_reconciliation;
@@ -707,7 +699,7 @@ pub(super) fn live_send_state(
     tmux_name: &str,
 ) -> super::live_send::LiveSendState {
     super::live_send::LiveSendState {
-        session_id: session_id.to_string(),
+        session_id: Some(session_id.to_string()),
         title: title.to_string(),
         tmux_name: tmux_name.to_string(),
         target: super::live_send::LiveSendTarget::Agent,

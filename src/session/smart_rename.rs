@@ -184,13 +184,13 @@ pub fn check_eligible_resolved(
     Ok(agent.expect("check_eligible Ok implies a built-in agent"))
 }
 
-pub(crate) enum OneshotAgent {
+pub enum OneshotAgent {
     Builtin(&'static agents::AgentDef<'static>),
     Declared(crate::plugin::agent_integration::DeclaredAgent),
 }
 
 impl OneshotAgent {
-    pub(crate) fn argv(
+    pub fn argv(
         &self,
         prompt: &str,
         models: Option<&HashMap<String, String>>,
@@ -221,7 +221,7 @@ impl OneshotAgent {
 // `check_eligible_resolved` plus the plugin declarations; a params struct would
 // only add boilerplate to the two call sites and the unit tests.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn check_eligible_with_declarations(
+pub fn check_eligible_with_declarations(
     structured: bool,
     setting_on: bool,
     force: bool,
@@ -562,7 +562,7 @@ pub(crate) fn truncate_bytes(s: &str, max: usize) -> &str {
 /// user-facing reason: the agent's last error line on a non-zero exit, or the spawn/timeout cause.
 // ponytail: a hung in-container one-shot outlives its 60s timeout and is only reaped when the
 // container goes down.
-pub(crate) async fn run_oneshot(
+pub async fn run_oneshot(
     session_id: &str,
     profile: &str,
     argv: &[String],
@@ -770,7 +770,7 @@ fn last_error_line(bytes: &[u8]) -> Option<String> {
 /// Where a one-shot runs for this session: the argv to spawn and the host
 /// working directory to spawn it in (empty for a container, whose workdir comes
 /// from the `exec` itself).
-pub(crate) struct OneshotTarget {
+pub struct OneshotTarget {
     pub argv: Vec<String>,
     pub cwd: String,
 }
@@ -785,7 +785,7 @@ pub(crate) struct OneshotTarget {
 /// so the caller must leave the session un-attempted and let a later turn retry
 /// rather than burning its one attempt. A stopped container is never started
 /// just to name a session.
-pub(crate) async fn resolve_oneshot_target(
+pub async fn resolve_oneshot_target(
     session_id: &str,
     sandboxed: bool,
     container_workdir: &str,
@@ -832,10 +832,7 @@ pub(crate) async fn resolve_oneshot_target(
 /// Whether a renamer may overwrite this session's title. The manual action may
 /// always do so; otherwise the title must still be a default civilization name
 /// or the last title written by an automatic renamer.
-pub(crate) fn title_is_auto_overwritable(
-    inst: &crate::session::instance::Instance,
-    force: bool,
-) -> bool {
+pub fn title_is_auto_overwritable(inst: &crate::session::instance::Instance, force: bool) -> bool {
     force
         || is_default_civ_name(&inst.title)
         || inst.last_auto_title.as_deref() == Some(inst.title.as_str())
@@ -865,7 +862,7 @@ pub(crate) fn title_is_auto_overwritable(
 const CONTEXT_HEAD_BYTES: usize = 3072;
 const CONTEXT_TAIL_BYTES: usize = 1024;
 
-pub(crate) fn terminal_smart_rename_candidate(inst: &crate::session::Instance) -> bool {
+pub fn terminal_smart_rename_candidate(inst: &crate::session::Instance) -> bool {
     !inst.is_structured() && !inst.smart_rename_attempted && is_default_civ_name(&inst.title)
 }
 
@@ -1106,7 +1103,7 @@ fn extract_echo_baseline(context: &str) -> String {
         .to_string()
 }
 
-pub(crate) fn apply_title_outcome(
+pub fn apply_title_outcome(
     instances: &mut [crate::session::Instance],
     id: &str,
     new_title: Option<String>,
@@ -1202,7 +1199,7 @@ async fn rename_structured_via_daemon(session_id: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub(crate) struct TerminalRenameReservation {
+pub struct TerminalRenameReservation {
     storage: crate::session::storage::Storage,
     _session_lock: std::fs::File,
     _slot: std::fs::File,
@@ -1298,7 +1295,7 @@ fn prepare_terminal_rename(
     }))
 }
 
-pub(crate) async fn compute_terminal_rename(
+pub async fn compute_terminal_rename(
     profile: &str,
     session_id: &str,
     force: bool,

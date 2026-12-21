@@ -62,67 +62,6 @@ pub const BUNDLED_ADAPTERS: &[BundledAdapter] = &[
         entry: None,
         agent_cli: None,
     },
-    BundledAdapter {
-        binary: crate::acp::install_hints::AOE_AGENT_BINARY,
-        package_json: include_bytes!("../../acp-worker/aoe-agent/package.json"),
-        package_lock: include_bytes!("../../acp-worker/aoe-agent/package-lock.json"),
-        sources: &[
-            (
-                "src/index.ts",
-                include_bytes!("../../acp-worker/aoe-agent/src/index.ts"),
-            ),
-            (
-                "src/aoeMeta.ts",
-                include_bytes!("../../acp-worker/aoe-agent/src/aoeMeta.ts"),
-            ),
-            (
-                "src/acpError.ts",
-                include_bytes!("../../acp-worker/aoe-agent/src/acpError.ts"),
-            ),
-            (
-                "src/model.ts",
-                include_bytes!("../../acp-worker/aoe-agent/src/model.ts"),
-            ),
-            (
-                "src/toolKind.ts",
-                include_bytes!("../../acp-worker/aoe-agent/src/toolKind.ts"),
-            ),
-            (
-                "src/transport.ts",
-                include_bytes!("../../acp-worker/aoe-agent/src/transport.ts"),
-            ),
-            (
-                "src/transcript.ts",
-                include_bytes!("../../acp-worker/aoe-agent/src/transcript.ts"),
-            ),
-            (
-                "src/shell.ts",
-                include_bytes!("../../acp-worker/aoe-agent/src/shell.ts"),
-            ),
-            (
-                "src/editTool.ts",
-                include_bytes!("../../acp-worker/aoe-agent/src/editTool.ts"),
-            ),
-            (
-                "src/history.ts",
-                include_bytes!("../../acp-worker/aoe-agent/src/history.ts"),
-            ),
-            (
-                "src/skills.ts",
-                include_bytes!("../../acp-worker/aoe-agent/src/skills.ts"),
-            ),
-            (
-                "src/fileQueue.ts",
-                include_bytes!("../../acp-worker/aoe-agent/src/fileQueue.ts"),
-            ),
-            (
-                "src/stepBudget.ts",
-                include_bytes!("../../acp-worker/aoe-agent/src/stepBudget.ts"),
-            ),
-        ],
-        entry: Some("src/index.ts"),
-        agent_cli: None,
-    },
 ];
 
 /// The adapter `doctor --fix` installs when no `--adapter` is given.
@@ -139,7 +78,7 @@ const STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(24 * 60 
 
 #[derive(Debug, Error)]
 pub enum AdapterError {
-    #[error("`{0}` is not a bundled ACP adapter")]
+    #[error("aoe has no connector of its own named `{0}`")]
     UnknownAdapter(String),
     #[error("no usable npm found for the resolved Node at {0}")]
     NpmUnavailable(PathBuf),
@@ -147,7 +86,7 @@ pub enum AdapterError {
     NpmFailed(String),
     #[error("npm ci did not finish within {}s", .0.as_secs())]
     NpmTimedOut(std::time::Duration),
-    #[error("adapter binary `{0}` missing after install")]
+    #[error("connector `{0}` is missing after its install")]
     BinaryMissing(String),
     #[error("`{adapter}` needs Node {major}.{minor} or newer to run its sources; found {found}")]
     NodeTooOld {
@@ -189,6 +128,14 @@ fn log_npm_output(binary: &str, output: &std::process::Output) {
 
 pub fn lookup(binary: &str) -> Option<&'static BundledAdapter> {
     BUNDLED_ADAPTERS.iter().find(|a| a.binary == binary)
+}
+
+/// How a message names `binary`: by the Agent it connects, else by its own name.
+pub fn connector_label(binary: &str) -> String {
+    match lookup(binary).and_then(|adapter| adapter.agent_cli.as_ref()) {
+        Some(cli) => format!("the {} connector", cli.display_name),
+        None => format!("the {} connector", binary.trim_end_matches("-acp")),
+    }
 }
 
 /// `package@version` for an adapter's single pinned npm dependency.
@@ -908,7 +855,7 @@ mod tests {
     /// digest still reports itself current (#5834).
     #[test]
     fn bundled_sources_cover_every_relative_import() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("acp-worker");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../acp-worker");
         for adapter in BUNDLED_ADAPTERS.iter().filter(|a| a.entry.is_some()) {
             let entry = adapter.entry.unwrap();
             let listed: Vec<&str> = adapter.sources.iter().map(|(path, _)| *path).collect();
@@ -970,6 +917,17 @@ mod tests {
             .map(|p| p.to_string_lossy())
             .collect::<Vec<_>>()
             .join("/")
+    }
+
+    #[test]
+    fn connectors_are_named_by_the_agent_they_connect() {
+        for (binary, label) in [
+            ("claude-agent-acp", "the Claude Code connector"),
+            ("pi-acp", "the pi connector"),
+            ("aoe-agent", "the aoe-agent connector"),
+        ] {
+            assert_eq!(connector_label(binary), label);
+        }
     }
 
     #[test]

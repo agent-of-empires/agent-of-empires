@@ -3,6 +3,7 @@
 use super::*;
 
 /// Re-enter one libtest entry to execute the real frozen-environment helper.
+#[cfg(test)]
 #[cfg(unix)]
 pub(crate) fn frozen_test_helper(
     root: &std::path::Path,
@@ -18,6 +19,7 @@ pub(crate) fn frozen_test_helper(
 
 /// Makes `Session::existence()` resolve to `Absent` whatever tmux server is up
 /// (#2936). Keep the guard bound and mark the test serial: the cache is global.
+#[cfg(test)]
 #[must_use]
 pub(super) fn force_session_absent() -> crate::tmux::SessionCacheGuard {
     let guard = crate::tmux::SessionCacheGuard::capture();
@@ -27,7 +29,7 @@ pub(super) fn force_session_absent() -> crate::tmux::SessionCacheGuard {
 
 /// Seeds the global `agent_detect_as` registry for one profile; the guard
 /// restores the prior entries on drop.
-pub(crate) fn install_aliases(
+pub fn install_aliases(
     profile: &str,
     aliases: &[(&str, &str)],
 ) -> crate::tmux::status_rules::ProfileRegistryGuard {
@@ -43,6 +45,7 @@ pub(crate) fn install_aliases(
     guard
 }
 
+#[cfg(test)]
 pub(crate) fn declare_execution_aliases(
     profile: &str,
     aliases: &[(&str, &str)],
@@ -69,11 +72,13 @@ pub(crate) fn declare_execution_aliases(
 
 /// A path's identity for assertions: a symlinked temp or home root spells the
 /// same directory two ways, so expectations compare the resolved identity.
-pub(crate) fn path_identity(path: &std::path::Path) -> std::path::PathBuf {
+#[cfg(test)]
+pub fn path_identity(path: &std::path::Path) -> std::path::PathBuf {
     crate::session::capture::canonicalize_allowing_missing_leaf(path)
         .unwrap_or_else(|| path.to_path_buf())
 }
 
+#[cfg(test)]
 pub(super) fn create_hermes_database(root: &std::path::Path) -> rusqlite::Connection {
     std::fs::create_dir_all(root).unwrap();
     let database = rusqlite::Connection::open(root.join("state.db")).unwrap();
@@ -81,11 +86,7 @@ pub(super) fn create_hermes_database(root: &std::path::Path) -> rusqlite::Connec
     database
 }
 
-pub(crate) fn publish_host_pi_transcript(
-    instance_id: &str,
-    sid: &str,
-    root: &std::path::Path,
-) -> PathBuf {
+pub fn publish_host_pi_transcript(instance_id: &str, sid: &str, root: &std::path::Path) -> PathBuf {
     let transcript = root
         .canonicalize()
         .unwrap()
@@ -101,6 +102,7 @@ pub(crate) fn publish_host_pi_transcript(
     transcript
 }
 
+#[cfg(test)]
 pub(super) fn install_container_transport(
     root: &std::path::Path,
     name: &str,
@@ -221,6 +223,7 @@ if (args[0] === "container" && args[1] === "inspect" && args.at(-1) === fixture.
     ])
 }
 
+#[cfg(test)]
 pub(super) fn write_sidecar(instance_id: &str, sid: &str) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let base = crate::hooks::hook_base_path();
@@ -237,6 +240,7 @@ pub(super) fn write_sidecar(instance_id: &str, sid: &str) -> std::path::PathBuf 
     dir
 }
 
+#[cfg(test)]
 pub(super) fn seed_disk_for_sidecar_test(profile: &str, inst: &Instance) {
     let storage = crate::session::storage::Storage::new_unwatched(profile).unwrap();
     let snapshot = inst.clone();
@@ -250,8 +254,10 @@ pub(super) fn seed_disk_for_sidecar_test(profile: &str, inst: &Instance) {
         .unwrap();
 }
 
+#[cfg(test)]
 pub(super) const SIDECAR_TEST_FRESH_UUID: &str = "11111111-2222-4333-8444-555555555555";
 
+#[cfg(test)]
 pub(super) fn test_sandbox(name: &str, workdir: Option<&str>) -> SandboxInfo {
     SandboxInfo {
         provider: None,
@@ -268,6 +274,7 @@ pub(super) fn test_sandbox(name: &str, workdir: Option<&str>) -> SandboxInfo {
     }
 }
 
+#[cfg(test)]
 pub(super) fn tool_instance(tool: &str, path: &str) -> Instance {
     let mut inst = Instance::new(tool, path);
     inst.tool = tool.to_string();
@@ -275,6 +282,7 @@ pub(super) fn tool_instance(tool: &str, path: &str) -> Instance {
 }
 /// Mirror launch admission for hand-built sandbox fixtures without holding the
 /// transition lock across the behavior under test.
+#[cfg(test)]
 pub(super) fn admit_sandbox_fixture(inst: &Instance) {
     let app = crate::session::get_app_dir().unwrap();
     for root in crate::migrations::v033_isolate_sandbox_content::instance_roots(inst).unwrap() {
@@ -289,6 +297,7 @@ pub(super) fn admit_sandbox_fixture(inst: &Instance) {
 
 /// A live host Claude row under `root` whose launch reserved `sid` and whose
 /// sidecar never confirmed it.
+#[cfg(test)]
 pub(super) fn reserved_claude_instance(root: &std::path::Path, sid: &str) -> Instance {
     let cwd = root.join("project");
     std::fs::create_dir_all(&cwd).unwrap();
@@ -325,6 +334,7 @@ pub(super) fn reserved_claude_instance(root: &std::path::Path, sid: &str) -> Ins
 }
 
 /// Write `sid`'s transcript into the store and cwd `instance` was launched with.
+#[cfg(test)]
 pub(super) fn write_reserved_claude_transcript(instance: &Instance, sid: &str) {
     let execution = &instance.active_execution.as_ref().unwrap().binding;
     let dir = execution.stores[0].join("projects").join(
@@ -335,6 +345,7 @@ pub(super) fn write_reserved_claude_transcript(instance: &Instance, sid: &str) {
 }
 
 /// Seed a resumable Claude conversation in the isolated native store.
+#[cfg(test)]
 pub(crate) fn seed_claude_transcript(instance: &mut Instance, sid: &str) {
     let home = std::env::var("CLAUDE_CONFIG_DIR")
         .map(std::path::PathBuf::from)

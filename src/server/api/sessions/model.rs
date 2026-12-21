@@ -7,6 +7,7 @@ use crate::session::projection::SessionProjection;
 use crate::time::Timestamp;
 
 /// Convert session facts without runtime snapshots.
+#[cfg(test)]
 pub(crate) fn session_response_from_instance(inst: &Instance) -> SessionResponse {
     let profile_config = std::cell::OnceCell::new();
     let load = || {
@@ -98,6 +99,10 @@ pub(super) fn session_response_from_instance_with_plan(
     } else {
         row.status
     };
+    let reported_initial_turn = inst.pending_initial_turn.as_ref().filter(|turn| {
+        turn.error_code.as_deref()
+            != Some(crate::server::session_service::DEFERRED_RATE_LIMIT_REPLAY)
+    });
     SessionResponse {
         agent_pane: inst.agent_pane.clone(),
         auxiliary: inst.auxiliary.clone(),
@@ -137,14 +142,8 @@ pub(super) fn session_response_from_instance_with_plan(
         last_idle_at: timestamp(row.last_idle_at),
         last_error: row.last_error.map(str::to_string),
         last_error_evidence: row.last_error_evidence,
-        initial_prompt_error: inst
-            .pending_initial_turn
-            .as_ref()
-            .and_then(|turn| turn.error.clone()),
-        initial_prompt_error_code: inst
-            .pending_initial_turn
-            .as_ref()
-            .and_then(|turn| turn.error_code.clone()),
+        initial_prompt_error: reported_initial_turn.and_then(|turn| turn.error.clone()),
+        initial_prompt_error_code: reported_initial_turn.and_then(|turn| turn.error_code.clone()),
         branch: row.worktree.map(|w| w.branch.clone()),
         main_repo_path: row.worktree.map(|w| w.main_repo_path.clone()),
         base_branch: row.worktree.and_then(|w| w.base_branch.clone()),
