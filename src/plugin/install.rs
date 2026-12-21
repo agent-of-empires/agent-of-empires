@@ -2841,7 +2841,9 @@ fn build_in_place(
         )
         .context("release-binary worker is not runnable after install")?;
     }
-    for folder in manifest.page_folders() {
+    // Pages may share a folder.
+    let folders: std::collections::BTreeSet<_> = manifest.page_folders().collect();
+    for folder in folders {
         super::page_folder::PageFolder::list(plugin_id, dir, folder).with_context(|| {
             format!("plugin {plugin_id}: page files in {folder} cannot be served")
         })?;
