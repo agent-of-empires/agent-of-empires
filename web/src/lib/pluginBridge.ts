@@ -55,7 +55,15 @@ export type BridgeCall =
       repeat: boolean;
       typing: boolean;
     }
-  | { method: "input.focus"; keyboard: boolean };
+  | { method: "input.focus"; keyboard: boolean }
+  | { method: "speech.status" }
+  | { method: "speech.start"; lang?: string }
+  | { method: "speech.stop" }
+  | { method: "speech.abort" }
+  | { method: "speech.speak"; text: string; lang?: string; rate?: number }
+  | { method: "speech.cancel" }
+  | { method: "wakeLock.acquire" }
+  | { method: "wakeLock.release" };
 
 /** A page-supplied entry appended to the host session menu; picking it resolves the call with its id. */
 export interface PageMenuItem {
@@ -259,6 +267,44 @@ const METHODS = new Map<string, { capabilities?: string[]; mutates?: boolean; pa
     },
   ],
   ["input.focus", { parse: ({ keyboard }) => (isBool(keyboard) ? { method: "input.focus", keyboard } : null) }],
+  ["speech.status", { capabilities: ["speech"], parse: () => ({ method: "speech.status" }) }],
+  [
+    "speech.start",
+    {
+      capabilities: ["speech"],
+      mutates: true,
+      parse: ({ lang }) => {
+        if (lang !== undefined && (!isBounded(lang, 1, 64) || /[\r\n]/.test(lang))) return null;
+        return { method: "speech.start", ...(lang !== undefined && { lang }) };
+      },
+    },
+  ],
+  ["speech.stop", { capabilities: ["speech"], parse: () => ({ method: "speech.stop" }) }],
+  ["speech.abort", { capabilities: ["speech"], parse: () => ({ method: "speech.abort" }) }],
+  [
+    "speech.speak",
+    {
+      capabilities: ["speech"],
+      mutates: true,
+      parse: ({ text, lang, rate }) => {
+        if (!isBounded(text, 1, 16_000)) return null;
+        if (lang !== undefined && (!isBounded(lang, 1, 64) || /[\r\n]/.test(lang))) return null;
+        if (rate !== undefined && (!isFiniteNum(rate) || rate < 0.5 || rate > 2)) return null;
+        return {
+          method: "speech.speak",
+          text,
+          ...(lang !== undefined && { lang }),
+          ...(rate !== undefined && { rate }),
+        };
+      },
+    },
+  ],
+  ["speech.cancel", { capabilities: ["speech"], parse: () => ({ method: "speech.cancel" }) }],
+  [
+    "wakeLock.acquire",
+    { capabilities: ["speech"], mutates: true, parse: () => ({ method: "wakeLock.acquire" }) },
+  ],
+  ["wakeLock.release", { capabilities: ["speech"], parse: () => ({ method: "wakeLock.release" }) }],
 ]);
 
 /** Validates params, then gates on the plugin's capabilities and the dashboard mode. */
@@ -291,7 +337,7 @@ export const bridgeError = (id: BridgeId, code: BridgeErrorCode, message: string
   error: { code, message },
 });
 
-export const bridgePush = (event: "context" | "theme" | "selection" | "link" | "blur" | "tab", data: unknown) => ({
+export const bridgePush = (event: "context" | "theme" | "selection" | "link" | "blur" | "tab" | "speech", data: unknown) => ({
   aoeBridge: BRIDGE_VERSION,
   event,
   data,

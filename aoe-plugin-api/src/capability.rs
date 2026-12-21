@@ -48,6 +48,7 @@ pub const KNOWN_CAPABILITIES: &[&str] = &[
     "fs.write",
     "clipboard.read",
     "clipboard.write",
+    "speech",
     "notifications",
     "browser_open",
     "composer.read",

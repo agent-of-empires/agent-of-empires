@@ -5,7 +5,7 @@ import { ComposerPrimitive } from "@assistant-ui/react";
 import { BUTTON_INLINE, MENU, MENU_OPTION_ROW } from "../../lib/surfaces";
 import { unstable_defaultDirectiveFormatter as defaultDirectiveFormatter } from "@assistant-ui/core";
 import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { AtSign, Mic, Paperclip, Pencil, Plus, Slash } from "lucide-react";
+import { AtSign, Paperclip, Pencil, Plus, Slash } from "lucide-react";
 
 import { useFocusTerminalTarget } from "../../hooks/useFocusTerminalTarget";
 import { useIsWideViewport } from "../../hooks/useIsWideViewport";
@@ -27,7 +27,6 @@ import { isImeComposing } from "../../lib/ime";
 import { isIOS, isStandalone } from "../../lib/platform";
 import { sessionEntries } from "../../lib/pluginUi";
 import { usePluginUiEntries } from "../../lib/pluginUiContext";
-import { speechRecognitionSupported } from "../../lib/voiceSupport";
 import {
   clearPendingSwitchAgent,
   getPendingSwitchAgent,
@@ -133,8 +132,6 @@ interface Props {
   /** Oldest first; source for ArrowUp/ArrowDown recall. */
   queuedPrompts: QueuedPrompt[];
   editQueuedPrompt: (id: string, text: string) => Promise<boolean>;
-  /** Opens the hands-free voice loop over this session. */
-  onOpenVoice?: () => void;
   scheduled?: ReturnType<typeof useScheduledPrompts>;
 }
 
@@ -591,14 +588,6 @@ export function Composer(props: Props) {
                     e.target.value = "";
                   }}
                 />
-                {props.onOpenVoice && speechRecognitionSupported() && (
-                  <ToolbarButton
-                    icon={<Mic className="h-3.5 w-3.5" />}
-                    label="Voice mode"
-                    phone={phoneLayout}
-                    onClick={props.onOpenVoice}
-                  />
-                )}
                 {!phoneLayout && <span className="mx-1 h-4 w-px bg-surface-700" aria-hidden />}
                 {phoneLayout ? (
                   <>

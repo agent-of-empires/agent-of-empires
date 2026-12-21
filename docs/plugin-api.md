@@ -8,7 +8,7 @@ A manifest carries two independent version axes.
 
 | Key | Meaning |
 |---|---|
-| `api_version` | The manifest *schema* version. The current schema is `64`. The host rejects a manifest whose `api_version` is newer than it supports. |
+| `api_version` | The manifest *schema* version. The current schema is `65`. The host rejects a manifest whose `api_version` is newer than it supports. |
 | `aoe_version` | A semver requirement on the *host app* version, e.g. `">=1.11.0, <2.0.0"`. The host refuses to install, and skips loading, a plugin whose requirement excludes the running version. Optional; requires `api_version >= 4`. |
 
 Each key below notes the `api_version` it needs. Target the newest schema your plugin uses, and set `aoe_version` to the host range you have tested.
@@ -17,13 +17,15 @@ Schema 44 adds the page input hints `input.touch`, `input.key`, and `input.focus
 
 Schema 45 adds the page bridge method `openUrl`. The dashboard does not read the manifest's `api_version` for it, only the `browser_open` grant. Set `api_version` to 45 when the plugin requires a host that has it.
 
+Schema 65 adds the `speech` capability and the page bridge speech and wake-lock methods (`speech.status`, `speech.start`, `speech.stop`, `speech.abort`, `speech.speak`, `speech.cancel`, `wakeLock.acquire`, `wakeLock.release`). A sandboxed page cannot use the microphone itself; the dashboard's top-level origin runs the browser APIs on its behalf. Set `api_version` to 65 when the plugin requires them.
+
 ## Top-level fields
 
 ```toml
 id = "dev.example.my-plugin"
 name = "My Plugin"
 version = "0.1.0"
-api_version = 64
+api_version = 65
 aoe_version = ">=1.11.0, <2.0.0"
 description = "What the plugin does."
 capabilities = ["runtime.worker"]
@@ -34,7 +36,7 @@ capabilities = ["runtime.worker"]
 | `id` | string | yes | Plugin id (see [Plugin id](#plugin-id)). Namespaces config, events, and action names. |
 | `name` | string | yes | Human-readable display name. |
 | `version` | string | yes | Semantic version of the plugin. |
-| `api_version` | integer | yes | Manifest schema version, `1` to `64`. |
+| `api_version` | integer | yes | Manifest schema version, `1` to `65`. |
 | `description` | string | no | Shown in plugin listings. Defaults to empty. |
 | `aoe_version` | string | no | Host-app semver requirement. Requires `api_version >= 4`. |
 | `capabilities` | array of string | no | Runtime grants the worker needs (see [Capabilities](#capabilities)). A manifest with `[runtime]` must declare `runtime.worker`. Static contributions need none; provider-native agent status and replies require `session.integration`. |
@@ -408,6 +410,7 @@ Capabilities gate plugin resource access and host interactions. They are prompte
 | `fs.write` | Filesystem writes outside the plugin directory. |
 | `clipboard.read` | Reading the clipboard. |
 | `clipboard.write` | Writing the clipboard. |
+| `speech` | Running the browser's speech recognition and speech synthesis for a [plugin page](#page-bridge), and holding the screen wake lock while that page asks for it (`api_version >= 65`). The dashboard's top-level origin owns the microphone permission and the wake lock; the iframe stays sandboxed and gets only the bridge events. |
 | `notifications` | Showing messages in the dashboard and the TUI with `ui.notify`, and sending them to the user's devices as [push notifications](#phone-notifications). |
 | `browser_open` | Opening a URL in the user's browser from a command `action`, the worker method [`ui.open_url`](#opening-a-url), a page's [web links](#web-links) and [`openUrl`](#page-bridge) (on a host with schema 45 or newer), or a row status link from the TUI session menu or command palette. |
 | `composer.read` | Reading a click-scoped snapshot of the active ACP composer draft from a `composer-action`. |
@@ -1236,6 +1239,12 @@ A request is `{ "aoeBridge": 1, "id", "method", "params"? }`, where `id` is a nu
 | `input.touch` | `{ "phase", "x", "y", "time", "roomLeft", "roomRight", "selection" }` | none | `null`. A hint. `phase` is `start`, `move`, `end`, or `cancel`. `x` and `y` are finite CSS pixels in the iframe. The host clamps them to the frame. `time` is the touch event's `timeStamp`, so a late message does not change the speed of a swipe. Only a sidebar page runs them through the drawer tracker. `roomLeft` and `roomRight` mean a horizontal scroller under the touch can still move that way. `selection` is true when the page has a range selection. A `cancel` sample aborts the sidebar drag. The bridge sends one for a `touchcancel`, a second finger, or the frame closing |
 | `input.key` | `{ "key", "code", "meta", "ctrl", "alt", "shift", "repeat", "typing" }` | none | `null`. A hint for a chord the host already treats as a shortcut. The host ignores it unless this frame is focused, then matches it again and runs its own action. `typing` is true when the page target is an input, textarea, select, contenteditable, or inside `[data-no-bare-shortcuts]` |
 | `input.focus` | `{ "keyboard" }` | none | `null`. `keyboard` is true when the focused element would raise a soft keyboard |
+| `speech.status` | none | `speech` | `{ "supported", "recognition", "synthesis", "wakeLock", "secureContext" }`. Tells the page whether the dashboard's origin can run speech recognition and synthesis and hold a screen wake lock; `supported` also requires a secure context. Allowed read-only and in CityHall mode |
+| `speech.start` | `{ "lang"? }` | `speech`, not read-only or CityHall | `null`; starts continuous, interim recognition in the dashboard and pushes `speech` events with `result`, `error` and `end`. A new start replaces the previous session. The page never gets the `SpeechRecognition` object itself |
+| `speech.stop` / `speech.abort` | none | `speech` | `null`; asks the active recognition to stop or aborts it. Allowed read-only and in CityHall mode |
+| `speech.speak` | `{ "text", "lang"?, "rate"? }` | `speech`, not read-only or CityHall | `null` once the utterance ends, fails or is cancelled. `text` is at most 16,000 characters, `rate` is between 0.5 and 2. Cancels any utterance already speaking. Uses the dashboard's `speechSynthesis` |
+| `speech.cancel` | none | `speech` | `null`; stops speaking |
+| `wakeLock.acquire` / `wakeLock.release` | none | `speech`; acquire is not read-only or CityHall | `null`; holds or releases the screen wake lock for this page while it is visible. The dashboard releases it when the page's channel closes. A browser without the API is not an error |
 
 Error codes: `unknown_method`, `invalid_params` (also an `id` that `sessions.list` does not return), `capability_denied` (the plugin does not declare the required capability), `read_only`, `cityhall_mode`, `busy` (too many `request` calls running), and `failed` (the dashboard's request failed; for `request`, `message` gives the reason, such as a timeout or a name the manifest does not list). An `action` result only acknowledges delivery; its effect arrives in `plugins.uiState` once the worker updates its state.
 
@@ -1247,6 +1256,7 @@ The dashboard pushes `{ "aoeBridge": 1, "event", "data" }` messages, with no `id
 - `link`, whenever the deep link changes while the page is open: `{ "link" }`, the new value or `null`.
 - `blur`, when a drawer gesture should drop the page keyboard: `{}`. The bridge script blurs the active element.
 - `tab`, when the user picks one of the page's [header tabs](#header-tabs), the selected one included: `{ "id" }`.
+- `speech`, only while the page's recognition session runs: `{ "type": "result", "resultIndex", "results": [{ "transcript", "isFinal" }] }`, `{ "type": "error", "error": "not-allowed" | "no-speech" | ... }`, or `{ "type": "end" }`. The page receives the same result shape a `SpeechRecognition` event gives it. Audio is sent by the browser to its speech provider under that provider's policy, as with any Web Speech recognition; the dashboard never sees or stores the audio.
 
 Put `<script src="/plugin-page-bridge.js"></script>` before the page's own scripts. An unquoted `src=/plugin-page-bridge.js` is the same tag. The host replaces it with the script. The script captures the `ready` port. If the page opened the channel first, call `window.aoePageBridge.attach(port)` with the end that stays in the page. A touch that starts on `[data-aoe-gesture=off]`, or a touch passed to `window.aoeGesture.claim(event)` from a listener on the target, is not forwarded. A claim whose `pointerType` is `mouse` does not drop the next touch. A touch `pointerdown` does. A host before API 44 has neither object, so a page that declares a lower `api_version` calls them as `window.aoePageBridge?.attach(port)` and `window.aoeGesture?.claim(event)`. The script forwards a chord only after the page's own keydown listeners. A bare key the page has already handled (`preventDefault`), Escape included, stays with the page. A chord the browser would act on is cancelled during the event. It does not forward a chord while a text field is focused unless the host already handles that chord there. Escape is not forwarded from inside an element with `data-owns-escape="open"`, or one with `data-owns-escape` and `aria-expanded="true"`; a bare `data-owns-escape` still forwards it. A sidebar page's touches open the phone session drawer. A `touchcancel`, or a second finger, aborts that drag, and so does closing the frame. A header page keeps them.
 

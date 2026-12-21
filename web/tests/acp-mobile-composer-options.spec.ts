@@ -129,7 +129,7 @@ test("the phone footer keeps mode and options in compact chips on one row", asyn
   expect(footerBox.height).toBeLessThan(60);
   expect(modeBox.height).toBeGreaterThanOrEqual(44);
   expect(optionsBox.height).toBeGreaterThanOrEqual(44);
-  for (const name of ["Add to your message", "Voice mode"]) {
+  for (const name of ["Add to your message"]) {
     const box = (await page.getByRole("button", { name }).boundingBox())!;
     expect(box.height).toBeGreaterThanOrEqual(44);
     expect(box.width).toBeGreaterThanOrEqual(44);

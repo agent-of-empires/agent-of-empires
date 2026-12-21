@@ -249,25 +249,6 @@ function notifyQueueClears(): void {
   for (const listener of queueClearListeners) listener();
 }
 
-/** A caller waiting on queued prompts learns which rows the user removed or cleared. Only a
- *  confirmed removal is reported: a drain also takes the row away, and its transcript echo
- *  follows. */
-const queueDropListeners = new Map<string, Set<(promptIds: ReadonlySet<string>) => void>>();
-
-export function subscribeQueueDrops(sessionId: string, listener: (promptIds: ReadonlySet<string>) => void): () => void {
-  const listeners = queueDropListeners.get(sessionId) ?? new Set<(promptIds: ReadonlySet<string>) => void>();
-  queueDropListeners.set(sessionId, listeners.add(listener));
-  return () => {
-    listeners.delete(listener);
-    if (!listeners.size && queueDropListeners.get(sessionId) === listeners) queueDropListeners.delete(sessionId);
-  };
-}
-
-function notifyQueueDrop(sessionId: string, promptIds: Iterable<string>): void {
-  const dropped = new Set(promptIds);
-  for (const listener of queueDropListeners.get(sessionId) ?? []) listener(dropped);
-}
-
 function admissionOrder(sessionId: string): QueueAdmissionOrder {
   let order = queueAdmissionOrder.get(sessionId);
   if (!order) queueAdmissionOrder.set(sessionId, (order = { pending: new Set(), waiting: new Map() }));
@@ -413,7 +394,6 @@ function startQueueClear(sessionId: string, visibleIds: readonly string[], refre
     // Drop stale server rows before re-listing, but keep paused local drafts.
     flushSync(() => dispatchQueueAction(sessionId, { kind: "clear_queue", ids, keepPending: true }));
     finish();
-    notifyQueueDrop(sessionId, ids);
   };
   const clear = { ids, deferred, state: "pending" as QueueClearState, allowAdmission, resume };
   order.clear = clear;
@@ -452,7 +432,6 @@ function startQueueClear(sessionId: string, visibleIds: readonly string[], refre
         if (posting && ids.has(posting.id)) posting.controller.abort();
         flushSync(() => dispatchQueueAction(sessionId, { kind: "clear_queue", ids }));
         finish();
-        notifyQueueDrop(sessionId, ids);
       } else {
         releasePause?.();
         deferLocal(false);
@@ -958,8 +937,8 @@ export function useAcpSession(
   );
 
   // Reports what the submission did, including the prompt id the daemon files the row under,
-  // so a caller that has to follow this one send (voice mode) can find its turn; refused when
-  // nothing was submitted, with the sender's reason when there is one.
+  // so the failed-send UI can reconcile it; refused when nothing was submitted, with the
+  // sender's reason when there is one.
   const sendPrompt = useCallback(
     async (text: string, attachments?: PromptAttachmentInput[]): Promise<PromptSendOutcome> => {
       if (!sessionId) return { kind: "refused", message: null };
@@ -1188,7 +1167,6 @@ export function useAcpSession(
       if (!held) dispatch({ kind: "dequeue_prompt", id });
       if (!sessionId) return;
       if (queueAdmissionOrder.get(sessionId)?.waiting.delete(id)) {
-        notifyQueueDrop(sessionId, [id]);
         return;
       }
       markQueuedRemoved(sessionId, [id]);
@@ -1201,7 +1179,6 @@ export function useAcpSession(
           first === "failed"
             ? await beforeDeadline(removeServerQueuedPrompt(sessionId, id), WRITE_RECEIPT_DEADLINE_MS)
             : first;
-        if (result === "removed") notifyQueueDrop(sessionId, [id]);
         if (result === "removed" || result === "gone") {
           if (held) dispatchQueueAction(sessionId, { kind: "dequeue_prompt", id });
           return;

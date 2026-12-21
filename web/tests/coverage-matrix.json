@@ -7599,36 +7599,6 @@
       "notes": "A Settings page that opts in (everyProfile on its route; only Theme so far) shows a dashed Every Profile chip with '<Page> can't be customized per Profile.' in place of the Profile picker while every field it shows is global-only, and the picker otherwise; a page that hasn't opted in never shows the chip; CityHall shows neither (table in settingsRoutes.test.ts). Theme also shows its intro line. Layout renders the Layout fields of any section, so theme.idle_decay_minutes (web_tab layout, Terminal app only) shows and saves to the selected Profile there, and Theme no longer shows it or the picker."
     },
     {
-      "id": "acp.voice-mode",
-      "kind": "vitest",
-      "risk": "medium",
-      "specs": [
-        "src/components/acp/__tests__/VoiceMode.test.tsx",
-        "src/components/acp/Composer.test.tsx",
-        "src/hooks/useAcpSession.test.ts",
-        "src/lib/__tests__/voiceLoop.test.ts",
-        "src/lib/__tests__/wakeLock.test.ts"
-      ],
-      "components": ["web/src/components/acp/VoiceMode.tsx", "web/src/lib/wakeLock.ts"],
-      "notes": "The composer microphone opens a foreground hands-free loop over the Web Speech API: recognized speech is sent once the speaker has been quiet briefly, with an optional remember-in-browser Send when I pause toggle that restores the review-and-tap confirm step, the finished turn's reply is filtered (code, tables, links and paths become short cues) and chunked before speaking, and speaking returns the loop to listening. Auto-send stays suspended while the words on screen still end in a provisional suffix, and a phrase the engine never finalized is offered for review instead of being sent as its prefix. A blocked microphone, an offline session, a refused send, a cleared receipt, a removed or cleared queued command, or a turn with nothing speakable ends or re-arms the loop with the right state; a refusal after the send cleared the banner it replaced is reported as this turn's failure. The loop goes quiet while the page is hidden or the session view is covered, holding the reply until the panel is back in front, and a command queued behind a running turn waits for its own prompt to land and finish instead of reading the earlier turn, reading only the turn its own prompt starts even when a later prompt's reply lands first or replay renumbers the transcript. The panel holds a screen wake lock while the loop runs and its session is on screen, taken again after the page hides and returns, and a browser without the API or one that rejects the request still runs the loop. See docs/structured-view/interface.md#voice-mode."
-    },
-    {
-      "id": "acp.voice-mode-read-only",
-      "kind": "mocked-playwright",
-      "risk": "medium",
-      "specs": ["tests/voice-read-only.spec.ts"],
-      "components": ["web/src/components/acp/StructuredView.tsx", "web/src/components/acp/VoiceMode.tsx"],
-      "notes": "A read-only server still draws the composer microphone, and opening the panel says the dashboard cannot send a command instead of listening: recognition is never started and no prompt is sent. acp.voice-mode covers the loop itself."
-    },
-    {
-      "id": "acp.voice-mode-refused-send",
-      "kind": "mocked-playwright",
-      "risk": "medium",
-      "specs": ["tests/voice-refused-send.spec.ts"],
-      "components": ["web/src/components/acp/StructuredView.tsx", "web/src/components/acp/VoiceMode.tsx"],
-      "notes": "A voice command the Daemon refuses reports that failure in the panel instead of waiting for a turn that never started, even when the banner an earlier refusal left carries the same words. acp.voice-mode covers the loop itself."
-    },
-    {
       "id": "settings.notifications.plugins",
       "kind": "vitest",
       "risk": "medium",

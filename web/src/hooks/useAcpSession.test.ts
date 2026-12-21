@@ -42,7 +42,6 @@ import {
   clearAcpCache,
   pendingRowIds,
   pendingRowsChanged,
-  subscribeQueueDrops,
   useAcpSession,
   type PromptSendOutcome,
 } from "./useAcpSession";
@@ -960,9 +959,8 @@ describe("pendingRowsChanged", () => {
 });
 
 describe("sendPrompt outcomes", () => {
-  // A caller that has to follow this one send (voice mode) waits for the row the prompt lands
-  // under, so the id has to come back with the submission, and a refusal has to come back as
-  // one with its reason rather than as an id.
+  // The id has to come back with the submission so the failed-send UI can reconcile the row
+  // the prompt lands under, and a refusal has to come back as one with its reason rather than as an id.
   it.each<[string, () => Response, (outcome: PromptSendOutcome) => void]>([
     [
       "an accepted prompt",
@@ -3461,28 +3459,6 @@ describe("server queue", () => {
     } finally {
       release.resolve();
     }
-  });
-
-  it("reports a confirmed removal and only the cleared ids to a caller waiting on the queue", async () => {
-    const id = "sess-queue-drops";
-    serverQueue.set("q1", row("q1", "first"));
-    serverQueue.set("q2", row("q2", "second"));
-    serverQueue.set("q3", row("q3", "kept"));
-    const dropped: string[][] = [];
-    const unsubscribe = subscribeQueueDrops(id, (promptIds) => dropped.push([...promptIds]));
-    const hook = await openSession(id);
-    await waitFor(() =>
-      expect(hook.result.current.state.queuedPrompts.map((q) => q.text)).toEqual(["first", "second", "kept"]),
-    );
-
-    act(() => hook.result.current.removeQueuedPrompt("q1"));
-    await waitFor(() => expect(dropped).toEqual([["q1"]]));
-
-    act(() => hook.result.current.clearQueue(["q2"]));
-    await waitFor(() => expect(dropped).toEqual([["q1"], ["q2"]]));
-    expect(serverQueue.has("q3")).toBe(true);
-    unsubscribe();
-    hook.unmount();
   });
 
   const REMOVE_FAILED = "Could not remove the queued message. It may still be sent.";
