@@ -367,11 +367,7 @@ impl NativeRuntime {
                 else {
                     continue;
                 };
-                // A hidden Session stays quiet, and status hooks are how a machine notifies.
-                if boot_seeded.get(&row.id) == Some(&(old, new))
-                    || row.hidden_at.is_some()
-                    || row.hidden_group.is_some()
-                {
+                if boot_seeded.get(&row.id) == Some(&(old, new)) {
                     continue;
                 }
                 let context = crate::status_hooks::StatusHookContext {

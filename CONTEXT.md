@@ -73,7 +73,7 @@ A user mark that lifts a Session's workspace to the top of its header in every C
 _Avoid_: favorite, star
 
 **Hidden**:
-A place in the list, not a state: a Session hidden on its own or by a hidden Group above it is listed in the folded Hidden section, below every Group and above the Archived ones. It keeps running and takes every send, and using it does not unhide it, but it goes quiet: no sound, notification or status hook, and it needs you only inside the Hidden section, so the needs-you badges and the Needs you filter leave it out. A Group's hide follows the whole Group to another Profile, not a single Session moved there. Archive and Trash outrank it while set and keep the mark. Snooze keeps it too: a snoozed Session stays in Hidden, unless the Client lists snoozed Sessions in a section of their own.
+A place in the list, not a state: a Session hidden on its own or by a hidden Group above it is listed in the folded Hidden section, below every Group and above the Archived ones. It keeps running and takes every send, and using it does not unhide it, but it goes quiet: no sound, no notification and no needs-you count, the Hidden section's own included; its row keeps its marker, and status hooks still run. A Group's hide follows the whole Group to another Profile, not a single Session moved there. Archive and Trash outrank it while set and keep the mark. Snooze keeps it too: a snoozed Session stays in Hidden, unless the Client lists snoozed Sessions in a section of their own.
 _Avoid_: dismissed, ignored
 
 **Unread**:
