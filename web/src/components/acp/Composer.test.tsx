@@ -444,6 +444,7 @@ describe("queue recall", () => {
       onDraft("fix it");
       return { levels: [], stop: () => () => finals[0]!.promise, cancel: () => {} };
     });
+    const refused = { editQueuedPrompt: vi.fn(async () => false) };
     const { textarea, enter, rerender } = mountRecall();
     fireEvent.change(textarea(), { target: { value: "draft" } });
     await enter();
@@ -459,11 +460,15 @@ describe("queue recall", () => {
     expect(textarea().value).toBe("draft");
 
     finals.shift();
-    rerender(<Harness isRunning queuedPrompts={QUEUE} queueClearState={null} />);
+    rerender(<Harness isRunning queuedPrompts={QUEUE} queueClearState={null} {...refused} />);
     await enter();
     await dictate();
     await act(async () => finals[0]!.resolve({ ok: false, code: null, message: "No answer." }));
     await screen.findByRole("button", { name: "Try again" });
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    await flush();
+    expect(refused.editQueuedPrompt).toHaveBeenCalledOnce();
+    expect(screen.getByRole("button", { name: "Try again" }), "after a refused save").toBeTruthy();
     fireEvent.keyDown(textarea(), { key: "Escape" });
     await waitFor(() => expect(textarea().value).toBe("draft"));
     expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
@@ -631,25 +636,40 @@ it.each(["before", "after"])("keeps Try again when a Send later answers %s a dic
   await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
   fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
   fireEvent.click(await screen.findByRole("button", { name: "Stop dictating" }));
+  window.localStorage.setItem("acp:draft:later-dictated", "another tab's draft");
   const steps = [() => answer("saved"), () => fail()];
   for (const step of at === "before" ? steps : steps.reverse()) await act(async () => step());
   // The saved text goes, so Send cannot send it a second time.
-  expect(textarea().value).toBe("");
+  expect([textarea().value, window.localStorage.getItem("acp:draft:later-dictated")]).toEqual([
+    "",
+    "another tab's draft",
+  ]);
   fireEvent.click(await screen.findByRole("button", { name: "Try again" }));
   await waitFor(() => expect(textarea().value).toBe("and tomorrow"));
 });
 
-it("keeps Try again while a Send waits for a Clear", async () => {
+it.each([
+  ["recorded before it, then sends", ["dictate", "send"], 1],
+  ["recorded after it, and does not send", ["send", "dictate"], 0],
+] as const)("keeps Try again while a Send waits for a Clear: %s", async (_case, steps, sent) => {
   const failed: SpeechText = { ok: false, code: null, message: "No answer" };
   vi.mocked(startRecorder).mockResolvedValue({ levels: [], stop: () => async () => failed, cancel: () => {} });
-  const { textarea } = mount({ queueClearState: "pending" });
+  const enqueuePrompt = vi.fn();
+  const { textarea, rerender } = mount({ enqueuePrompt, queueClearState: "pending" });
   fireEvent.change(textarea(), { target: { value: "Run the tests" } });
-  fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
-  fireEvent.click(await screen.findByRole("button", { name: "Stop dictating" }));
-  const retry = await screen.findByRole("button", { name: "Try again" });
-  fireEvent.keyDown(textarea(), { key: "Enter" });
+  for (const step of steps) {
+    if (step === "send") fireEvent.keyDown(textarea(), { key: "Enter" });
+    else {
+      fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+      fireEvent.click(await screen.findByRole("button", { name: "Stop dictating" }));
+      await screen.findByRole("button", { name: "Try again" });
+    }
+  }
+  expect(screen.getByRole("button", { name: "Try again" })).toBeTruthy();
+  rerender(<Harness enqueuePrompt={enqueuePrompt} queueClearState={null} />);
   await flush();
-  expect(retry.isConnected).toBe(true);
+  expect(enqueuePrompt).toHaveBeenCalledTimes(sent);
+  expect(screen.queryAllByRole("button", { name: "Try again" })).toHaveLength(1 - sent);
 });
 
 it("retries an unconfirmed scheduled draft with its original ID and time after remount", async () => {

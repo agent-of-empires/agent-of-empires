@@ -14,10 +14,8 @@ import { useMobileKeyboard } from "../../hooks/useMobileKeyboard";
 import { useSkillIndex } from "../../hooks/useSkillIndex";
 import { consumeComposerPrefill, subscribeComposerPrefill } from "../../lib/composerPrefill";
 import {
-  clearDraft,
   clearScheduleAttempt,
   clearSentDraft,
-  getDraft,
   getScheduleAttempt,
   saveScheduleAttempt,
   useScheduleAttempt,
@@ -185,7 +183,7 @@ export function Composer(props: Props) {
     // A recalled queued message is another text than the draft, so recalling or leaving it drops a recording.
     { hints: props.sessionTitle ? [props.sessionTitle] : [], enabled: dictating, scope: recall.recallId },
   );
-  const pendingSend = useRef<{ text: string; files: PromptAttachmentInput[] } | null>(null);
+  const pendingSend = useRef<{ text: string; files: PromptAttachmentInput[]; dictated: object | null } | null>(null);
   const cancelPendingSend = useCallback(() => {
     pendingSend.current = null;
   }, []);
@@ -232,9 +230,9 @@ export function Composer(props: Props) {
   }, [sessionId]);
   const savedText = useRef<string | null>(null);
   const clearSaved = (text: string) => {
-    if (client.getState().text !== text || getDraft(sessionId) !== text) return false;
+    if (client.getState().text !== text) return false;
     loadText("");
-    clearDraft(sessionId);
+    clearSentDraft(sessionId);
     return true;
   };
   const saveForLater = async (dueAt: string | null) => {
@@ -281,6 +279,10 @@ export function Composer(props: Props) {
       includeProvider: !!provider.set,
     }).length > 0;
 
+  /** Try again goes with the text it belongs to; an empty box sends nothing, and leaving a queued message drops it. */
+  const retireDictation = useCallback(() => {
+    if (client.getState().text.trim() || attachments.supported.length > 0) dictation.sent();
+  }, [client, attachments.supported, dictation]);
   const submitComposer = useCallback(() => {
     if (
       props.blockedReason ||
@@ -290,8 +292,6 @@ export function Composer(props: Props) {
       getScheduleAttempt(sessionId)?.text.trim() === client.getState().text.trim()
     )
       return;
-    // A Send that waits for a Clear may still be dropped, so Try again stays until it goes.
-    if (!clearing) dictation.sent();
     const cur = recall.recallRef.current;
     if (cur) {
       if (clearing) return;
@@ -312,14 +312,26 @@ export function Composer(props: Props) {
     if (clearing) {
       const text = client.getState().text;
       const files = attachments.supported;
-      if (text.trim() || files.length) pendingSend.current = { text, files };
+      if (text.trim() || files.length) pendingSend.current = { text, files, dictated: dictation.latest() };
       return;
     }
     pendingSend.current = null;
+    retireDictation();
     sendFromTextarea(taRef, client, props.enqueuePrompt, sessionId, attachments.supported, () =>
       props.setPendingAttachments([]),
     );
-  }, [client, props, sessionId, attachments.supported, queuedPrompts, recall, clearing, clearUnconfirmed, dictation]);
+  }, [
+    client,
+    props,
+    sessionId,
+    attachments.supported,
+    queuedPrompts,
+    recall,
+    clearing,
+    clearUnconfirmed,
+    dictation,
+    retireDictation,
+  ]);
 
   const completePendingSend = useEffectEvent(() => {
     if (props.active === false || clearUnconfirmed || props.blockedReason) {
@@ -332,6 +344,8 @@ export function Composer(props: Props) {
     pendingSend.current = null;
     if (
       pending &&
+      // A recording made since then can still be tried again: the text is not complete.
+      !dictation.unfinished(pending.dictated) &&
       pending.text === client.getState().text &&
       pending.files.length === attachments.supported.length &&
       pending.files.every((file, index) => file === attachments.supported[index])
@@ -460,7 +474,7 @@ export function Composer(props: Props) {
             onSubmit={(e) => {
               // A form in a portal, such as the Speech server's setup, bubbles its submit here too.
               if (e.target !== e.currentTarget) return;
-              if (!clearing && !dictation.busy && !recall.recallRef.current) return dictation.sent();
+              if (!clearing && !dictation.busy && !recall.recallRef.current) return retireDictation();
               e.preventDefault();
               submitComposer();
             }}
