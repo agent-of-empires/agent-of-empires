@@ -3119,8 +3119,8 @@ impl PluginManifest {
                 format!("agent_integrations[{i}].store requires api_version >= 68"),
             );
             check(
-                self.api_version >= 67 || integration.providers.is_empty(),
-                format!("agent_integrations[{i}].providers requires api_version >= 67"),
+                self.api_version >= 70 || integration.providers.is_empty(),
+                format!("agent_integrations[{i}].providers requires api_version >= 70"),
             );
             if let Some(profile) = &integration.profile {
                 check(
