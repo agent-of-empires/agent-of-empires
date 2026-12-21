@@ -1256,7 +1256,7 @@ Put `<script src="/plugin-page-bridge.js"></script>` before the page's own scrip
 
 ##### Dictation
 
-A page whose plugin declares `speech.input` (`api_version >= 65`) can let the user dictate. The dashboard records and sends the sound to the user's Speech server; the page gets the text and never the sound. Offer it while `context` has `speech: true`. While the page records, the dashboard's header shows that it is listening, with Cancel and Stop. Without a Speech server, `speech.start` opens the dashboard's form for one and the recording ends as `cancelled`.
+A page whose plugin declares `speech.input` (`api_version >= 65`) can let the user dictate. The dashboard records and sends the sound to the user's Speech server; the page gets the text and never the sound. Offer it while `context` has `speech: true`. Call `speech.start` right when the user presses your button: iPhones start a recording only from a tap, and the dashboard asks nothing more. While the page records, the dashboard's header shows that it is listening, with Cancel and Stop. Without a Speech server, `speech.start` opens the dashboard's form for one and the recording ends as `cancelled`.
 
 After `speech.start`, `speech` pushes `{ "id", "state", "text", "settled", "message"?, "retry"? }`:
 
