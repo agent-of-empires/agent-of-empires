@@ -1439,7 +1439,7 @@ fn check_declared_provider(
     provider: &str,
     session: &crate::session::config::SessionConfig,
 ) -> Result<(), axum::response::Response> {
-    let providers = crate::plugin::agent_integration::acp_agent_providers(agent, session);
+    let providers = crate::plugin::agent_integration::session_agent_providers(agent, None, session);
     if providers.is_empty() {
         return Err(super::super::api_error(
             StatusCode::CONFLICT,
@@ -3316,13 +3316,24 @@ mod tests {
         }
     }
 
-    /// A switch names a provider the session's agent declares; an agent that
-    /// declares none cannot switch.
+    /// A switch names a provider the session's agent declares, a wrapper's through
+    /// its base as its launch routes; an agent that declares none cannot switch.
     #[tokio::test]
     async fn a_provider_switch_accepts_only_a_declared_provider() {
+        let mut session = crate::session::config::SessionConfig::default();
+        session
+            .custom_agents
+            .insert("work-claude".into(), "claude".into());
+        session
+            .agent_detect_as
+            .insert("work-claude".into(), "claude".into());
+        session
+            .agent_acp_cmd
+            .insert("work-claude".into(), "work-claude-acp".into());
         for (agent, provider, refusal) in [
             ("claude", "vertex", None),
             ("claude-code", "bedrock", None),
+            ("work-claude", "vertex", None),
             (
                 "claude",
                 "anthropic",
@@ -3334,7 +3345,6 @@ mod tests {
                 Some((StatusCode::CONFLICT, "provider_switch_unsupported")),
             ),
         ] {
-            let session = crate::session::config::SessionConfig::default();
             let Err(response) = check_declared_provider(agent, provider, &session) else {
                 assert_eq!(refusal, None, "{agent} {provider}");
                 continue;
