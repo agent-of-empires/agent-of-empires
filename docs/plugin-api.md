@@ -425,7 +425,7 @@ mounts = [{ host_path_env = "GOOGLE_APPLICATION_CREDENTIALS", host_path = ".conf
 ```
 
 - `id` is a unique lowercase id; `label` and the optional `description` are what clients show. At most 8 providers.
-- `env` holds the literal routing flags a pick writes, ahead of the host environment, `environment` and request auth, in a sandbox and for the ACP adapter. Every provider declares the same keys, so a pick turns the others' flags off explicitly; `""` is off. An `env` key may not be a `config_dir_env_var`, for the same reason as a `launch.env` key.
+- `env` holds the literal routing flags a pick writes, ahead of the host environment, `environment` and request auth, in a sandbox and for the ACP adapter. Every provider declares the same keys, so a pick turns the others' flags off explicitly; `""` is off. An `env` key may not be a `config_dir_env_var`, for the same reason as a `launch.env` key. At most 16 keys.
 - With no pick, or a pick the agent no longer declares, the first provider whose `active_when` host variable is non-empty is in effect, without writing its `env`. Nothing is in effect when none matches.
 - While a provider is in effect, a sandbox inherits each `forward` host variable that is set, and mounts each `mounts` file read-only: the file `host_path_env` names when that variable is set (a missing file then mounts nothing), else `host_path` under the home directory. `container_path` is under `/root`. Paths are ASCII and relative, with no `.` or `..` segment. At most 16 entries in each list.
 - Every variable name passes the same denylist as `acp.env`.

@@ -2245,10 +2245,11 @@ fn validate_agent_providers(
             );
         }
         check(
-            provider.forward.len() <= AGENT_PROVIDER_LIST_MAX
+            provider.env.len() <= AGENT_PROVIDER_LIST_MAX
+                && provider.forward.len() <= AGENT_PROVIDER_LIST_MAX
                 && provider.mounts.len() <= AGENT_PROVIDER_LIST_MAX,
             format!(
-                "{at}.forward and mounts must each hold at most {AGENT_PROVIDER_LIST_MAX} entries"
+                "{at}.env, forward and mounts must each hold at most {AGENT_PROVIDER_LIST_MAX} entries"
             ),
         );
         check(

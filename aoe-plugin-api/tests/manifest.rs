@@ -2543,6 +2543,16 @@ fn providers_share_routing_keys_and_name_safe_keys_and_paths_from_api_70() {
             ),
             "or a provider env key",
         ),
+        (
+            &*format!(
+                "id = \"cloud\"\nenv = {{ {} }}\n",
+                (0..17)
+                    .map(|k| format!("USE_CLOUD_{k} = \"1\""))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            "env, forward and mounts must each hold",
+        ),
     ] {
         assert!(
             invalid(70, &body(second)).iter().any(|m| m.contains(want)),
