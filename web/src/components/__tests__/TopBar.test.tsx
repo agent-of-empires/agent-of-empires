@@ -7,6 +7,7 @@ import { MemoryRouter } from "react-router-dom";
 import { useSessions } from "../../hooks/useSessions";
 import { setServerDown } from "../../lib/connectionState";
 import { TopBar } from "../TopBar";
+import { makeSession } from "./fixtures";
 import { SidebarCountsShownContext } from "../../lib/sidebarCounts";
 import { DisconnectBanner } from "../DisconnectBanner";
 import { useConnectionBanner } from "../../hooks/useConnectionBanner";
@@ -71,7 +72,10 @@ describe("TopBar", () => {
     const { getByRole, getByTestId, queryByTestId, rerender } = render(bar(true), { wrapper: MemoryRouter });
     const live = getByTestId("topbar-attention-live-region");
     expect(getByTestId("topbar-needs-you-badge").textContent).toBe("3");
-    expect(getByRole("button", { name: "Show sessions, 3 need you" }).textContent).toBe("3");
+    const menu = getByRole("button", { name: "Show sessions, 3 need you" });
+    expect(menu.textContent).toBe("3");
+    // The unread hue as text fails 4.5:1 in some themes; the lifted token doesn't.
+    expect(menu.querySelector("span[aria-hidden]")!.className).toContain("text-status-unread-text");
     expect(live.textContent).toBe("3 need you");
 
     rerender(bar(false));
@@ -79,6 +83,29 @@ describe("TopBar", () => {
     expect(getByRole("button", { name: "Toggle sidebar" })).toBeTruthy();
     expect(getByRole("button", { name: "Show sessions" }).textContent).toBe("");
     expect(live.textContent).toBe("");
+  });
+});
+
+describe("phone Session header", () => {
+  it.each([false, true])("moves its status glyph only without reduced motion (reduced %s)", (reduce) => {
+    vi.useFakeTimers();
+    vi.stubGlobal(
+      "matchMedia",
+      vi.fn((query: string) => ({
+        matches: reduce && query === "(prefers-reduced-motion: reduce)",
+        media: query,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      })),
+    );
+    const session = makeSession({ status: "Running", created_at: new Date().toISOString() });
+    const { getByTestId } = render(<TopBar {...topBarProps()} activeSession={session} phoneFloating />, {
+      wrapper: MemoryRouter,
+    });
+    const glyph = () => getByTestId("session-title-status").firstElementChild!.textContent;
+    const first = glyph();
+    act(() => void vi.advanceTimersByTime(660));
+    expect(glyph() === first).toBe(reduce);
   });
 });
 

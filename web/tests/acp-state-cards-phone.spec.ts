@@ -1,4 +1,4 @@
-// The state cards on a phone (#6872): each shows at the end of the transcript, clear of the floating header and above
+// The state cards on a phone (#6872): each shows at the end of the transcript, clear of the header and above
 // the composer, and its fix works from there. Each card's own rows are in AdapterCard.test.tsx and StateCard.test.tsx.
 
 import { devices, type Locator, type Page } from "@playwright/test";
@@ -22,7 +22,7 @@ async function expectAtTranscriptEnd(page: Page, card: Locator) {
   const composer = (await page.locator("[data-session-composer]").boundingBox())!;
   const headerEnd = header.y + header.height;
   expect(box.y + box.height, "above the composer").toBeLessThanOrEqual(composer.y);
-  expect(box.y, "clear of the floating header").toBeGreaterThanOrEqual(headerEnd);
+  expect(box.y, "below the header").toBeGreaterThanOrEqual(headerEnd);
   expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBe(
     0,
   );
