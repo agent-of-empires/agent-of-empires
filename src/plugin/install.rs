@@ -1146,6 +1146,7 @@ fn settle_install(
         &p.id,
         final_dir,
         &p.fetched.manifest,
+        &p.adapter_digests,
         node_env,
         log,
         p.fetched.budget,
@@ -1717,6 +1718,7 @@ fn apply_prepared(
     let replaced = replace_and_build(
         id,
         &prepared.fetched,
+        &prepared.adapter_digests,
         &final_dir,
         node_env,
         log,
@@ -2946,11 +2948,24 @@ fn build_in_place(
     plugin_id: &str,
     dir: &Path,
     manifest: &PluginManifest,
+    adapter_digests: &BTreeMap<String, String>,
     node_env: &NodeEnv,
     log: &OperationLog,
     budget: super::execution::Budget,
 ) -> Result<()> {
     run_build(plugin_id, dir, build_steps(manifest), node_env, log, budget)?;
+    // The grant binds the fetched adapter inputs; a build must not replace them.
+    let built = super::agent_integration::adapter_digests(dir, &manifest.agent_integrations);
+    if let Some(agent) = adapter_digests
+        .keys()
+        .chain(built.keys())
+        .find(|agent| adapter_digests.get(*agent) != built.get(*agent))
+    {
+        bail!(
+            "plugin {plugin_id}: build changed the adapter inputs of {agent}: package.json or \
+             package-lock.json; the lock must be committed in the plugin, not generated at build"
+        );
+    }
     if let Some(RuntimeSpec::Command {
         command,
         system: false,
@@ -3029,6 +3044,7 @@ fn run_build(
 fn replace_and_build(
     plugin_id: &str,
     fetched: &FetchedPlugin,
+    adapter_digests: &BTreeMap<String, String>,
     final_dir: &Path,
     node_env: &NodeEnv,
     log: &OperationLog,
@@ -3073,6 +3089,7 @@ fn replace_and_build(
                 plugin_id,
                 final_dir,
                 &fetched.manifest,
+                adapter_digests,
                 node_env,
                 log,
                 fetched.budget,
@@ -3277,6 +3294,7 @@ pub mod publication_crash {
                 replace_and_build(
                     PUBLICATION_ID,
                     &fetched,
+                    &BTreeMap::new(),
                     &final_dir,
                     &NodeEnv::new(),
                     &OperationLog::Inherit,
@@ -4124,6 +4142,7 @@ mod tests {
             let result = replace_and_build(
                 "acme.copy",
                 &prepared.fetched,
+                &BTreeMap::new(),
                 &destination,
                 &NodeEnv::new(),
                 &OperationLog::Inherit,
@@ -4195,6 +4214,7 @@ mod tests {
             let error = replace_and_build(
                 "acme.copy",
                 &prepared.fetched,
+                &BTreeMap::new(),
                 &backup_destination,
                 &NodeEnv::new(),
                 &OperationLog::Inherit,
@@ -4233,6 +4253,7 @@ mod tests {
             let mismatch = replace_and_build(
                 "acme.copy",
                 fetched,
+                &BTreeMap::new(),
                 &destination,
                 &NodeEnv::new(),
                 &OperationLog::Inherit,
