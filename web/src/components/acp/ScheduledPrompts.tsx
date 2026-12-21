@@ -227,6 +227,8 @@ export function ScheduledPromptRows({
     expectedText: string;
     expectedDueAt: string | null;
     invalid?: string;
+    /** A save was refused, so the next one targets the row as now listed. */
+    refused?: boolean;
   }>();
   if (!error && prompts.length === 0) return null;
   return (
@@ -350,8 +352,10 @@ export function ScheduledPromptRows({
                         className={BUTTON_PRIMARY_SM}
                         disabled={pending || !edit.text.trim()}
                         onClick={async () => {
-                          let due_at = edit.expectedDueAt;
-                          if (edit.when !== localDateTime(edit.expectedDueAt)) {
+                          const expectedText = edit.refused ? prompt.text : edit.expectedText;
+                          const expectedDueAt = edit.refused ? prompt.due_at : edit.expectedDueAt;
+                          let due_at = expectedDueAt;
+                          if (edit.when !== localDateTime(expectedDueAt)) {
                             const deadline = edit.when ? futureDeadline(edit.when, Date.now()) : { dueAt: null };
                             if ("error" in deadline) {
                               setEdit({ ...edit, invalid: deadline.error });
@@ -359,17 +363,17 @@ export function ScheduledPromptRows({
                             }
                             due_at = deadline.dueAt;
                           }
-                          if (
-                            (await update({
-                              action: "edit",
-                              id: prompt.id,
-                              text: edit.text,
-                              due_at,
-                              expected_text: edit.expectedText,
-                              expected_due_at: edit.expectedDueAt,
-                            })) === "saved"
-                          )
-                            setEdit(undefined);
+                          const result = await update({
+                            action: "edit",
+                            id: prompt.id,
+                            text: edit.text,
+                            due_at,
+                            expected_text: expectedText,
+                            expected_due_at: expectedDueAt,
+                          });
+                          if (result === "saved") setEdit(undefined);
+                          else if (result === "refused")
+                            setEdit((open) => (open?.id === prompt.id ? { ...open, refused: true } : open));
                         }}
                       >
                         Save changes

@@ -99,7 +99,7 @@ describe("ScheduledPromptRows", () => {
     expect(screen.getByText("Due · waiting for usage limit reset")).toBeTruthy();
   });
 
-  it("saves an edit against the text and deadline seen when editing began", () => {
+  it("saves an edit against the row seen when editing began, and after a refusal against the row now listed", async () => {
     const update = vi.fn(async () => "refused" as const);
     const rows = (text: string, due_at: string | null) => (
       <ScheduledPromptRows
@@ -117,16 +117,13 @@ describe("ScheduledPromptRows", () => {
     const view = render(rows("original", null));
     fireEvent.click(screen.getByRole("button", { name: "Edit or reschedule" }));
     fireEvent.change(screen.getByLabelText("Saved message"), { target: { value: "my edit" } });
-    view.rerender(rows("edited elsewhere", new Date(START + MINUTE).toISOString()));
-    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
-    expect(update).toHaveBeenCalledWith({
-      action: "edit",
-      id: "p",
-      text: "my edit",
-      due_at: null,
-      expected_text: "original",
-      expected_due_at: null,
-    });
+    const elsewhere = new Date(START + MINUTE).toISOString();
+    view.rerender(rows("edited elsewhere", elsewhere));
+    const save = { action: "edit", id: "p", text: "my edit", due_at: null };
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Save changes" })));
+    expect(update).toHaveBeenLastCalledWith({ ...save, expected_text: "original", expected_due_at: null });
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Save changes" })));
+    expect(update).toHaveBeenLastCalledWith({ ...save, expected_text: "edited elsewhere", expected_due_at: elsewhere });
   });
 
   it("shows that Start is needed when the automatic wake budget is exhausted", () => {
