@@ -112,6 +112,7 @@ dependencies = [
  "getrandom 0.4.4",
  "git2",
  "hkdf",
+ "http-body",
  "hyper",
  "indexmap 2.14.2",
  "jiff 1.1.0",
