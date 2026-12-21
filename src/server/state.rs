@@ -131,6 +131,20 @@ pub(crate) struct DiskWatchEntry {
     pub(super) forwarder: tokio::task::AbortHandle,
 }
 
+/// Dirty set accumulated between `disk_watcher_consumer` wakeups.
+#[derive(Default)]
+pub(crate) struct DiskWatchDirty {
+    pub(super) all: bool,
+    pub(super) profiles: std::collections::HashSet<String>,
+}
+
+/// Content fingerprint of the last pure passive-status write per profile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SelfWriteDigest {
+    pub(super) len: u64,
+    pub(super) sha256: [u8; 32],
+}
+
 /// Whether the caller has applied tmux scrape (and suppression) to
 /// `fresh.status`. `status_poll_loop` passes `TmuxApplied`; the watcher
 /// consumer passes `DiskOnly`.
@@ -432,6 +446,12 @@ pub struct AppState {
     /// at startup and by the profile create / delete REST handlers.
     pub(crate) disk_watch_handles:
         Arc<tokio::sync::Mutex<std::collections::HashMap<String, DiskWatchEntry>>>,
+    /// Profiles with pending disk-watch events since the last consumer pass.
+    pub(crate) disk_watch_dirty: Arc<std::sync::Mutex<DiskWatchDirty>>,
+    /// Per-profile `(len, sha256)` of the last passive-status write that made
+    /// no lifecycle changes, used by `disk_watcher_consumer` to skip echo reloads.
+    pub(crate) disk_watch_self_writes:
+        Arc<std::sync::Mutex<std::collections::HashMap<String, SelfWriteDigest>>>,
 }
 
 /// Whether a hide covers `inst`, its own or a hidden Group's above it, also while archived. A

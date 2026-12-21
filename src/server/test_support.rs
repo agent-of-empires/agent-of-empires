@@ -369,6 +369,10 @@ pub(crate) fn build_test_app_state_impl_with_event_store(
         file_watch,
         disk_changed: Arc::new(tokio::sync::Notify::new()),
         disk_watch_handles: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        disk_watch_dirty: Arc::new(std::sync::Mutex::new(
+            super::state::DiskWatchDirty::default(),
+        )),
+        disk_watch_self_writes: Arc::new(std::sync::Mutex::new(HashMap::new())),
     };
     configure(&mut state);
     let state = Arc::new(state);

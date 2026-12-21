@@ -1279,6 +1279,10 @@ pub(crate) async fn start_server(
         file_watch: Arc::clone(&file_watch),
         disk_changed: Arc::new(tokio::sync::Notify::new()),
         disk_watch_handles: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+        disk_watch_dirty: Arc::new(std::sync::Mutex::new(
+            super::state::DiskWatchDirty::default(),
+        )),
+        disk_watch_self_writes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
     });
     state.session_service.bind_native_state(&state);
 
