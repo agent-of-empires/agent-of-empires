@@ -1071,6 +1071,28 @@ impl<S: BroadcastSink> Supervisor<S> {
         in_flight_turn: bool,
         sandbox: Option<(SandboxInfo, PathBuf)>,
     ) -> Result<(), SupervisorError> {
+        self.attach_forked(
+            session_id,
+            cwd,
+            additional_dirs,
+            in_flight_turn,
+            sandbox,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::attach`] for a row that may be a fork pending its children:
+    /// `fork` is its `fork_pending` and the parent's AoE session id.
+    pub async fn attach_forked(
+        &self,
+        session_id: String,
+        cwd: PathBuf,
+        additional_dirs: Vec<PathBuf>,
+        in_flight_turn: bool,
+        sandbox: Option<(SandboxInfo, PathBuf)>,
+        fork: Option<(String, String)>,
+    ) -> Result<(), SupervisorError> {
         match self
             .begin_resume(
                 &session_id,
@@ -1080,8 +1102,16 @@ impl<S: BroadcastSink> Supervisor<S> {
             .await?
         {
             ResumeReservationOutcome::Reserved(r) => {
-                self.attach_inner(session_id, cwd, additional_dirs, in_flight_turn, sandbox, r)
-                    .await
+                self.attach_inner(
+                    session_id,
+                    cwd,
+                    additional_dirs,
+                    in_flight_turn,
+                    sandbox,
+                    fork,
+                    r,
+                )
+                .await
             }
             ResumeReservationOutcome::AlreadyPresent => {
                 Err(SupervisorError::AlreadyRunning(session_id))
@@ -1090,6 +1120,7 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 
     /// Attach body, run under a reservation from `begin_resume`.
+    #[allow(clippy::too_many_arguments)]
     pub async fn attach_inner(
         &self,
         session_id: String,
@@ -1097,6 +1128,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         additional_dirs: Vec<PathBuf>,
         in_flight_turn: bool,
         sandbox: Option<(SandboxInfo, PathBuf)>,
+        fork: Option<(String, String)>,
         mut reservation: ResumeReservation,
     ) -> Result<(), SupervisorError> {
         let record = match reservation.attach_record.take() {
@@ -1217,9 +1249,26 @@ impl<S: BroadcastSink> Supervisor<S> {
             None
         };
 
+        // A fork adopted before its children were durable still owes them.
+        let fork = match fork {
+            Some((fork_from, parent)) => match self.sink.latest_subagents(&parent, &fork_from) {
+                Ok(children) => Some(crate::acp::acp_client::ForkRoster {
+                    from: fork_from,
+                    children,
+                    logged: self.sink.logged_subagent_ids(&session_id),
+                }),
+                Err(error) => {
+                    self.reap_failed_launch(reservation.lease()).await;
+                    return Err(SupervisorError::Acp(AcpError::Spawn(format!(
+                        "read the fork parent's subagents: {error}"
+                    ))));
+                }
+            },
+            None => None,
+        };
         let client = await_resume(
             reservation.cancellation(),
-            AcpClient::attach(
+            AcpClient::attach_forked(
                 record.socket_path.clone(),
                 cwd,
                 additional_dirs,
@@ -1236,6 +1285,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 record.degraded.is_some(),
                 record.adapter_compat.clone(),
                 Some(&pinned.execution),
+                fork,
             ),
         )
         .await;

@@ -364,6 +364,7 @@ async fn adopted_turn_with_carried_prompt(scenario: Scenario) {
             acp_session_id: "native".into(),
             in_flight_turn: true,
             live_recovery: Some(tokio::time::Instant::now() + Duration::from_secs(30)),
+            fork: None,
         },
         ready_tx,
         profile: &crate::acp::agent_profiles::GEMINI,
@@ -1203,6 +1204,7 @@ async fn transport_and_protocol_failure_remain_fatal_across_turn_ownership() {
             acp_session_id: "s-eof".into(),
             in_flight_turn: true,
             live_recovery: None,
+            fork: None,
         });
         let mut fake = spawn_fake_connection("s-eof", resume, mode == "after_error", move |id| {
             entered.send(()).unwrap();
@@ -1302,6 +1304,7 @@ async fn resumed_session_rejection_keeps_its_distinct_terminal() {
             acp_session_id: "s-rejected".into(),
             in_flight_turn: false,
             live_recovery: None,
+            fork: None,
         }),
         false,
         |id| {

@@ -234,12 +234,17 @@ pub(super) async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> Re
                         "adopting build-stale structured view worker to drain in-flight turn before respawn"
                     );
                 }
-                let sandbox = {
+                let (sandbox, fork) = {
                     let instances = state.instances.read().await;
-                    instances.iter().find(|i| i.id == id).and_then(|i| {
+                    let row = instances.iter().find(|i| i.id == id);
+                    let sandbox = row.and_then(|i| {
                         let config_path = i.repo_config_path().to_path_buf();
                         i.sandbox_info.clone().map(|info| (info, config_path))
-                    })
+                    });
+                    let fork = row.and_then(|i| {
+                        Some((i.fork_pending.clone()?, i.fork_parent_session_id.clone()?))
+                    });
+                    (sandbox, fork)
                 };
                 let attach = state.acp_supervisor.attach_inner(
                     id.clone(),
@@ -247,6 +252,7 @@ pub(super) async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> Re
                     vec![],
                     in_flight_turn,
                     sandbox,
+                    fork,
                     reservation,
                 );
                 match timeout(Duration::from_secs(3), attach).await {

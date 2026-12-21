@@ -37,6 +37,7 @@ use crate::acp::acp_client::handshake::{build_initialize_request, should_fork};
 use crate::acp::acp_client::lifecycle::LifecycleEnvelope;
 use crate::acp::acp_client::pre_assignment::CarriedPrompts;
 use crate::acp::acp_client::session_identity::ordered_session_request;
+use crate::acp::acp_client::ForkRoster;
 
 /// Fully silent grace after reattaching to an in-flight turn.
 const RESUME_IDLE_GRACE_DEFAULT: Duration = Duration::from_secs(30);
@@ -319,9 +320,11 @@ pub(super) async fn establish(
         carried_prompts: ctx.carried_prompts,
     };
     session.acp_session_id = match ctx.mode {
-        ConnectMode::Resume { acp_session_id, .. } => {
-            session.resume(acp_session_id, live_recovery).await?
-        }
+        ConnectMode::Resume {
+            acp_session_id,
+            fork,
+            ..
+        } => session.resume(acp_session_id, live_recovery, fork).await?,
         ConnectMode::Fresh {
             stored_acp_session_id,
             seed_history_replay,
@@ -500,6 +503,7 @@ impl Session {
         &self,
         stored: String,
         resume_by: Option<tokio::time::Instant>,
+        fork: Option<ForkRoster>,
     ) -> Result<SessionId, agent_client_protocol::Error> {
         let (runner, turn_signals_kept) = match self.control.as_ref() {
             Some(control) => match resume_by {
@@ -535,6 +539,16 @@ impl Session {
         // Confirmed replay must finish despite backpressure or the reattach attempt deadline.
         // Same-id assignment clears a sticky UI error without a server-side reset.
         let id = SessionId::from(runner);
+        if let Some(fork) = fork {
+            *self
+                .shared
+                .logged_subagents
+                .lock()
+                .expect("logged subagents mutex poisoned") = fork.logged;
+            self.shared
+                .publish_fork_children(&fork.from, &id.0, fork.children)
+                .await;
+        }
         self.shared.commit_session(id.clone()).await?;
         Ok(id)
     }

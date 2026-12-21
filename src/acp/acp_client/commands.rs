@@ -168,5 +168,15 @@ pub(super) enum ConnectMode {
         /// Confirmation deadline for recovery of the same verified runner.
         /// Once confirmed, replay and silence belong to the runner's live turn.
         live_recovery: Option<tokio::time::Instant>,
+        /// A fork adopted before its children were durable.
+        fork: Option<ForkRoster>,
     },
+}
+
+/// The parent's children a fork still has to publish, and what its log already holds.
+#[derive(Debug, Clone)]
+pub(crate) struct ForkRoster {
+    pub from: String,
+    pub children: Vec<crate::acp::state::SubagentRecord>,
+    pub logged: std::collections::HashSet<String>,
 }
