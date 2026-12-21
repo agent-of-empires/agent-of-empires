@@ -1085,13 +1085,13 @@ pub(crate) fn applied_providers(
 ) -> Vec<AgentProvider> {
     let tool = &integration.tool;
     if super::bundled_agents::contains(tool) {
-        if !takes_over(plugin_id, integration) {
-            return Vec::new();
-        }
-        if integration.providers.is_empty() || !applies_provider_secrets(plugin_id, integration) {
-            return super::bundled_agents::providers(tool).to_vec();
-        }
-        return integration.providers.clone();
+        return if inherits_bundled_providers(plugin_id, integration) {
+            super::bundled_agents::providers(tool).to_vec()
+        } else if takes_over(plugin_id, integration) {
+            integration.providers.clone()
+        } else {
+            Vec::new()
+        };
     }
     if reserved_builtin(tool).is_some() {
         return Vec::new();
@@ -1105,6 +1105,13 @@ pub(crate) fn applied_providers(
             ..provider.clone()
         })
         .collect()
+}
+
+/// Whether `integration` takes over a bundled tool and keeps the fallback's providers.
+fn inherits_bundled_providers(plugin_id: &str, integration: &AgentIntegrationContribution) -> bool {
+    super::bundled_agents::contains(&integration.tool)
+        && takes_over(plugin_id, integration)
+        && (integration.providers.is_empty() || !applies_provider_secrets(plugin_id, integration))
 }
 
 /// [`agent_providers`] for an ACP agent, through the tool it runs: core's native
@@ -1156,36 +1163,45 @@ pub fn session_agent_providers(
         .map_or(own, |native| agent_providers(native.name))
 }
 
-/// Digest of the bundled env every inheriting takeover in `integrations` keeps,
-/// so a grant is bound to it. `None` when no takeover inherits.
+/// A tool's bundled ACP env and providers an inheriting takeover keeps.
+pub(super) type Inherited = (String, Option<AcpEnv>, Vec<AgentProvider>);
+
+/// Digest of the bundled env and providers every inheriting takeover in
+/// `integrations` keeps, so a grant is bound to them. `None` when none inherits.
 pub(crate) fn inherited_env_policy(
     plugin_id: &str,
     integrations: &[AgentIntegrationContribution],
 ) -> Option<String> {
-    let inherited: Vec<(String, AcpEnv)> = integrations
+    let inherited: Vec<Inherited> = integrations
         .iter()
-        .filter(|integration| {
-            integration
+        .filter_map(|integration| {
+            let tool = &integration.tool;
+            let env = integration
                 .acp
                 .as_ref()
                 .is_some_and(|acp| acp.env == AcpEnv::default())
-                && takes_over(plugin_id, integration)
-        })
-        .filter_map(|integration| {
-            let env = crate::acp::AgentRegistry::builtin_env_for(&integration.tool)?;
-            Some((integration.tool.clone(), env))
+                .then(|| crate::acp::AgentRegistry::builtin_env_for(tool))
+                .flatten()
+                .filter(|_| takes_over(plugin_id, integration));
+            let providers = if inherits_bundled_providers(plugin_id, integration) {
+                super::bundled_agents::providers(tool).to_vec()
+            } else {
+                Vec::new()
+            };
+            (env.is_some() || !providers.is_empty()).then(|| (tool.clone(), env, providers))
         })
         .collect();
     inherited_env_digest(inherited)
 }
 
-/// `sha256:<hex>` over the tool-sorted envs, with each env's lists sorted.
-pub(super) fn inherited_env_digest(mut inherited: Vec<(String, AcpEnv)>) -> Option<String> {
+/// `sha256:<hex>` over the tool-sorted entries, with each env's lists sorted.
+/// Provider order stays: it decides which `active_when` wins.
+pub(super) fn inherited_env_digest(mut inherited: Vec<Inherited>) -> Option<String> {
     if inherited.is_empty() {
         return None;
     }
     inherited.sort_by(|a, b| a.0.cmp(&b.0));
-    for (_, env) in &mut inherited {
+    for env in inherited.iter_mut().filter_map(|entry| entry.1.as_mut()) {
         env.allowlist.sort();
         env.host_only.sort();
     }

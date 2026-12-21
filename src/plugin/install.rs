@@ -5027,10 +5027,25 @@ primitive_schema_version = 3
         assert!(covers(&grant(policy), &manifest));
 
         // Same manifest bytes, but the grant was approved under a narrower bundled env.
-        let mut narrower = crate::acp::AgentRegistry::builtin_env_for("claude").unwrap();
-        narrower.allowlist.pop();
-        let stale = inherited_env_digest(vec![("claude".into(), narrower)]);
-        assert!(!covers(&grant(stale), &manifest));
+        // Or under a bundled provider that forwarded one variable fewer.
+        let env = crate::acp::AgentRegistry::builtin_env_for("claude").unwrap();
+        let providers = super::super::bundled_agents::providers("claude").to_vec();
+        let mut narrower_env = env.clone();
+        narrower_env.allowlist.pop();
+        let mut narrower_providers = providers.clone();
+        narrower_providers
+            .iter_mut()
+            .find(|provider| !provider.forward.is_empty())
+            .unwrap()
+            .forward
+            .pop();
+        for stale in [
+            (Some(narrower_env), providers),
+            (Some(env), narrower_providers),
+        ] {
+            let stale = inherited_env_digest(vec![("claude".into(), stale.0, stale.1)]);
+            assert!(!covers(&grant(stale), &manifest));
+        }
         assert!(!covers(&grant(None), &manifest));
 
         // No inheriting takeover: no policy, and a grant without one still covers.
