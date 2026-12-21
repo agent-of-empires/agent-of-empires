@@ -639,6 +639,19 @@ it.each(["before", "after"])("keeps Try again when a Send later answers %s a dic
   await waitFor(() => expect(textarea().value).toBe("and tomorrow"));
 });
 
+it("keeps Try again while a Send waits for a Clear", async () => {
+  const failed: SpeechText = { ok: false, code: null, message: "No answer" };
+  vi.mocked(startRecorder).mockResolvedValue({ levels: [], stop: () => async () => failed, cancel: () => {} });
+  const { textarea } = mount({ queueClearState: "pending" });
+  fireEvent.change(textarea(), { target: { value: "Run the tests" } });
+  fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Stop dictating" }));
+  const retry = await screen.findByRole("button", { name: "Try again" });
+  fireEvent.keyDown(textarea(), { key: "Enter" });
+  await flush();
+  expect(retry.isConnected).toBe(true);
+});
+
 it("retries an unconfirmed scheduled draft with its original ID and time after remount", async () => {
   const update = vi
     .fn<NonNullable<ComposerProps["scheduled"]>["update"]>()
