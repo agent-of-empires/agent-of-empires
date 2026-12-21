@@ -478,13 +478,15 @@
       "id": "mobile.session-stack",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": ["tests/dashboard.spec.ts", "tests/mobile-panes.spec.ts"],
+      "specs": ["tests/dashboard.spec.ts", "tests/mobile-panes.spec.ts", "tests/phone-session-header.spec.ts"],
       "components": [
         "web/src/components/TopBar.tsx",
         "web/src/components/OverflowMenu.tsx",
         "web/src/components/WorkspaceSidebar.tsx",
-        "web/src/App.tsx"
-      ]
+        "web/src/App.tsx",
+        "web/src/lib/headerStatusLine.ts"
+      ],
+      "notes": "The phone Session header heads the card in its flow, so the first transcript line and the first terminal row start under it. Its second line's wording is a Vitest table in src/lib/__tests__/headerStatusLine.test.ts."
     },
     {
       "id": "app-shell.dashboard-update-banner",

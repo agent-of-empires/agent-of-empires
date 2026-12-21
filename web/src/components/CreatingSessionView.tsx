@@ -70,7 +70,7 @@ export function CreatingSessionView({ sessionId, idempotencyKey, onDelete }: Pro
     <div
       data-testid="creating-session"
       // A phone's floating header overlays the agent layer, which leaves the inset to its view.
-      className="flex-1 min-h-0 flex flex-col p-4 max-md:pt-[calc(var(--phone-overlay-top,0px)+1rem)] md:p-6"
+      className="flex-1 min-h-0 flex flex-col p-4 md:p-6"
     >
       <CreateProgressView progress={entry?.progress ?? answer ?? null} waitingForUpdate={entry?.waitingForUpdate} />
     </div>
