@@ -3053,13 +3053,13 @@ impl PluginManifest {
                     ),
                 );
                 check(
-                    self.api_version >= 63
+                    self.api_version >= 76
                         || (profile.use_agent_wording.is_none()
                             && profile.sign_in.is_none()
                             && profile.startup_error_hints.is_empty()),
                     format!(
                         "agent_integrations[{i}].profile.use_agent_wording, sign_in and \
-                         startup_error_hints require api_version >= 63"
+                         startup_error_hints require api_version >= 76"
                     ),
                 );
                 if profile.declares_execution() {

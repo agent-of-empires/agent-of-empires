@@ -1289,14 +1289,14 @@ fn agent_profile_mcp_title_separator_needs_api_49_and_is_bounded() {
 }
 
 #[test]
-fn agent_profile_help_needs_api_63_and_is_bounded() {
+fn agent_profile_help_needs_api_76_and_is_bounded() {
     let with = |extra: &str| PROFILE.replace("todos = true\n", &format!("todos = true\n{extra}\n"));
     let ok = with(
         "use_agent_wording = false\n\
          sign_in = { command = \"x login\", api_key_env = \"X_API_KEY\", sandbox_command = \"x login --device\" }\n\
          startup_error_hints = [{ match = \"failed to launch\", title = \"T\", body = \"B\", docs_url = \"https://e.com/#a\" }]",
     );
-    let profile = parse(63, &ok).agent_integrations[0]
+    let profile = parse(76, &ok).agent_integrations[0]
         .profile
         .clone()
         .unwrap();
@@ -1306,14 +1306,14 @@ fn agent_profile_help_needs_api_63_and_is_bounded() {
     );
     assert_eq!(profile.startup_error_hints[0].pattern, "failed to launch");
     parse(
-        67,
+        76,
         &with("startup_error_hints = [{ match = \"fail\", title = \"T\", body = \"B\" }]"),
     );
-    let errors = invalid(62, &ok);
+    let errors = invalid(75, &ok);
     assert!(
         errors
             .iter()
-            .any(|e| e.contains("require api_version >= 63")),
+            .any(|e| e.contains("require api_version >= 76")),
         "{errors:?}"
     );
     for (extra, want) in [
@@ -1327,7 +1327,7 @@ fn agent_profile_help_needs_api_63_and_is_bounded() {
             "docs_url",
         ),
     ] {
-        let errors = invalid(63, &with(extra));
+        let errors = invalid(76, &with(extra));
         assert!(errors.iter().any(|e| e.contains(want)), "{extra}: {errors:?}");
     }
 }
