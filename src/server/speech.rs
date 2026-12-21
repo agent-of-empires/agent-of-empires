@@ -419,11 +419,12 @@ async fn answer<T: serde::de::DeserializeOwned>(
         return serde_json::from_slice(&body_of(response).await?)
             .map_err(|_| SpeechError::not_a_speech_server());
     }
-    let refused = matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) || {
-        let body = body_of(response).await.unwrap_or_default();
-        connection
-            .strategy()
-            .refuses_key(status, &String::from_utf8_lossy(&body))
+    let refused = match (status, connection.strategy().key_refusal(status)) {
+        (StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN, _) => true,
+        (_, Some(words)) => body_of(response)
+            .await
+            .is_ok_and(|body| String::from_utf8_lossy(&body).contains(words)),
+        (_, None) => false,
     };
     Err(if refused {
         SpeechError::sign_in(&connection.sign_in)

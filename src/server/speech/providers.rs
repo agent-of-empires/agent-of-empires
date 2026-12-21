@@ -50,9 +50,9 @@ pub trait Strategy: Sync {
     /// The path and the fields of a transcription, before the recording.
     fn transcription(&self, model: String, hints: &[String]) -> (&'static str, multipart::Form);
 
-    /// Whether an answer other than 401 or 403 says the key is wrong.
-    fn refuses_key(&self, _status: StatusCode, _body: &str) -> bool {
-        false
+    /// The words that say the key is wrong in an answer with this status; 401 and 403 need none.
+    fn key_refusal(&self, _status: StatusCode) -> Option<&'static str> {
+        None
     }
 }
 
@@ -180,7 +180,7 @@ impl Strategy for Xai {
     }
 
     /// xAI answers a wrong key with a 400 that says "Incorrect API key provided".
-    fn refuses_key(&self, status: StatusCode, body: &str) -> bool {
-        status == StatusCode::BAD_REQUEST && body.contains("API key")
+    fn key_refusal(&self, status: StatusCode) -> Option<&'static str> {
+        (status == StatusCode::BAD_REQUEST).then_some("API key")
     }
 }

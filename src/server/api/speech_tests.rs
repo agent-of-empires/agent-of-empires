@@ -383,6 +383,14 @@ async fn each_cloud_provider_gets_the_request_it_documents() {
     }
 }
 
+#[test]
+fn every_provider_is_listed() {
+    // serde names every variant when it refuses one.
+    let refused = serde_json::from_str::<Provider>("\"?\"").err().unwrap();
+    let named = refused.to_string().matches('`').count() / 2 - 1;
+    assert_eq!(Provider::ALL.len(), named, "{refused}");
+}
+
 #[tokio::test]
 async fn a_provider_switch_applies_to_the_next_recording() {
     let fixture = fixture();
