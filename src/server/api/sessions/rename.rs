@@ -927,7 +927,7 @@ async fn edit_session(
     };
     // Never call the supervisor while a storage/publication lock is held.
     if moves_workspace || after.source_profile != before.source_profile {
-        quiesce_structured_worker(state, id, before.is_structured()).await?;
+        quiesce_structured_worker(state, id, &before).await?;
     }
     #[cfg(test)]
     if recovered.is_some() {
@@ -1325,14 +1325,17 @@ fn session_edit_error(
 /// session/load. Callers hold `instance_lock` across shutdown, move and persist.
 /// Waits for retirement to settle, since `shutdown` also succeeds for a worker
 /// that is already stopping. Refuses the move (409) if a live worker is not
-/// proven stopped within the deadline.
+/// proven stopped within the deadline, or a host session's restart `sandbox.required` refuses.
 async fn quiesce_structured_worker(
     state: &Arc<AppState>,
     id: &str,
-    is_structured: bool,
+    row: &Instance,
 ) -> Result<(), axum::response::Response> {
-    if !is_structured {
+    if !row.is_structured() {
         return Ok(());
+    }
+    if let Some(refused) = crate::server::api::refuse_host_launch(row.is_sandboxed()) {
+        return Err(refused);
     }
     match state
         .acp_supervisor
@@ -1601,6 +1604,11 @@ fn attach_project_diagnostic(
 }
 
 fn attach_project_refusal(code: ApiErrorCode) -> axum::response::Response {
+    if code == ApiErrorCode::SandboxRequired {
+        return crate::server::api::sandbox_required_response(
+            &crate::session::config::SandboxRequired,
+        );
+    }
     api_error_with_code_header(code, "Project attachment refused")
 }
 

@@ -133,6 +133,15 @@ pub(crate) async fn attach_project(
                 AttachError::Rejected(error)
             }
         })?;
+    // `sandbox.required` would refuse the restart after the move.
+    if restarts
+        && !instance.is_sandboxed()
+        && crate::session::config::enforce_sandbox(false).is_err()
+    {
+        return Err(AttachError::Refused(
+            crate::daemon::ApiErrorCode::SandboxRequired,
+        ));
+    }
     if restarts && was_running {
         state
             .acp_supervisor
@@ -495,6 +504,33 @@ mod tests {
                 .is_none()
         );
         Ok(())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn sandbox_required_refuses_an_attachment_that_restarts_a_host_session() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let (main, _) = crate::git::test_support::init_repo();
+        let (added, _) = crate::git::test_support::init_repo();
+        let mut row = crate::session::Instance::new("Host", main.path().to_str().unwrap());
+        row.view = crate::session::View::Structured;
+        support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let state = support::build_test_app_state(vec![row.clone()]);
+        support::refresh_canonical_metadata_for_test(&state).await;
+        state.acp_supervisor.test_insert_worker(&row.id).await;
+        crate::session::update_config(|config| config.sandbox.required = true).unwrap();
+
+        let result =
+            attach_project(&state, &row.id, added.path(), ExistingBranch::Refuse, false).await;
+        assert!(matches!(
+            result,
+            Err(AttachError::Refused(
+                crate::daemon::ApiErrorCode::SandboxRequired
+            ))
+        ));
+        assert!(state.acp_supervisor.is_running(&row.id).await);
+        let stored = crate::session::Storage::open_unwatched("default").unwrap();
+        assert!(stored.load().unwrap()[0].workspace_info.is_none());
     }
 
     #[tokio::test]
