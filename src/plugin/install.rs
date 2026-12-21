@@ -557,7 +557,7 @@ pub(crate) fn recover_stale_staging() -> Result<()> {
     recover_staging(&root)
 }
 
-pub(crate) fn check_recovery_evidence() -> Result<()> {
+pub fn check_recovery_evidence() -> Result<()> {
     recover_stale_staging()?;
     check_recovery_evidence_inner(true)
 }
@@ -602,7 +602,7 @@ pub(super) fn plugins_being_updated() -> Result<Vec<String>> {
     Ok(ids)
 }
 
-pub(crate) fn recover_stale_publication() -> Result<()> {
+pub fn recover_stale_publication() -> Result<()> {
     let app = crate::session::get_app_dir()?;
     if !publication::exists(&app)? {
         return Ok(());
@@ -612,9 +612,9 @@ pub(crate) fn recover_stale_publication() -> Result<()> {
     publication::recover(&app)
 }
 
-pub(crate) fn begin_operation() -> Result<Arc<StorageFlock>> {
+pub fn begin_operation() -> Result<Arc<StorageFlock>> {
     let root = crate::session::get_app_dir()?;
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     fetch::test_gate::reach(&root, "operation-admission");
     let lock = crate::session::try_acquire_storage_flock(&root, OPERATION_LOCK)
         .context("acquiring plugin operation lock")?
@@ -657,7 +657,7 @@ pub enum LiveToggle {
 pub(crate) const WEB_TOGGLE_RECOVERY: &str =
     "Local transport/404: run `aoe serve --stop`, inspect state, then retry";
 
-pub(crate) fn web_toggle_error(error: anyhow::Error) -> anyhow::Error {
+pub fn web_toggle_error(error: anyhow::Error) -> anyhow::Error {
     use crate::acp::client::HttpError;
     use crate::daemon::DaemonClientError;
     let daemon_recoverable = |error: &DaemonClientError| {
@@ -824,7 +824,7 @@ fn ui_views(ui: &[UiContribution]) -> Vec<UiView> {
 }
 
 /// The command a page's terminal view runs, quoted so that its arguments can be told apart.
-pub(crate) fn terminal_command(ui: &UiContribution) -> Option<String> {
+pub fn terminal_command(ui: &UiContribution) -> Option<String> {
     let shown: Vec<_> = ui
         .terminal
         .iter()
@@ -876,7 +876,7 @@ pub enum UpdatePreview {
 
 #[derive(Debug, thiserror::Error)]
 #[error("{id} is already installed; run `aoe plugin update {id}` or uninstall it first")]
-pub(crate) struct PluginAlreadyInstalled {
+pub struct PluginAlreadyInstalled {
     id: String,
 }
 
@@ -884,7 +884,7 @@ pub(crate) struct PluginAlreadyInstalled {
 /// Each reason is its own error so a Client can name the refusal instead of
 /// reporting a generic preview failure.
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum ReservedNamespaceRefusal {
+pub enum ReservedNamespaceRefusal {
     #[error("plugin id {id:?} uses a reserved namespace (aoe.* / agent-of-empires.*); only a featured-verified plugin may claim one")]
     Unlisted { id: String },
     #[error("plugin {id:?} release {version} is not pinned in this build's featured index; upgrade aoe before installing it")]
@@ -1112,7 +1112,7 @@ fn settle_install(
         return Err(e);
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     fetch::test_gate::reach(final_dir, "metadata-commit");
     publication_working(&mut journal, final_dir)?;
     let persisted = (|| -> Result<()> {
@@ -1132,7 +1132,7 @@ fn settle_install(
         )
     })();
     if let Err(e) = persisted {
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         fetch::test_gate::reach(final_dir, "rollback");
         let metadata = prior.restore(&p.id);
         let tree = remove_published_tree(journal.as_deref(), final_dir);
@@ -1652,6 +1652,18 @@ fn apply_prepared(
         // Rolled back: the old build and what it published still stand.
         if cleanup == Cleanup::Persisted {
             let _ = std::fs::remove_file(cleanup_marker(id)?);
+        }
+        // Page files listed while the rejected tree was in place must not outlive it. Without a confirmed
+        // rollback both trees may be on disk, so the registry keeps its view until recovery.
+        if error
+            .downcast_ref::<super::execution::RecoveryRequired>()
+            .is_none()
+        {
+            // Defaults would turn off other plugins, so an unreadable config keeps the live registry.
+            if let Err(config_error) = super::reload_registry_if_config_reads() {
+                tracing::warn!(target: "plugin.install", plugin = %id, "registry kept after the rollback: {config_error:#}");
+                super::registry().forget_page_folders(id);
+            }
         }
         return Err(error);
     }
@@ -2643,7 +2655,7 @@ fn with_publication_copy<T>(
     if transaction.is_some() && super::execution::needs_recovery(&result) {
         return result;
     }
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     fetch::test_gate::reach(final_dir, "publication-cleanup");
     let cleanup = match &journal {
         Some(journal) => journal.clean_container(final_dir),
@@ -2841,6 +2853,13 @@ fn build_in_place(
         )
         .context("release-binary worker is not runnable after install")?;
     }
+    // Pages may share a folder.
+    let folders: std::collections::BTreeSet<_> = manifest.page_folders().collect();
+    for folder in folders {
+        super::page_folder::PageFolder::list(plugin_id, dir, folder).with_context(|| {
+            format!("plugin {plugin_id}: page files in {folder} cannot be served")
+        })?;
+    }
     Ok(())
 }
 
@@ -2911,7 +2930,7 @@ fn replace_and_build(
             None => final_dir.exists(),
         };
         if had_prior {
-            #[cfg(test)]
+            #[cfg(any(test, debug_assertions))]
             fetch::test_gate::reach(final_dir, "publication-backup");
             rename_writable(final_dir, &backup_dir, || match journal.as_deref() {
                 Some(journal) => journal.displace(final_dir),
@@ -2919,7 +2938,7 @@ fn replace_and_build(
             })
             .with_context(|| format!("backing up current {plugin_id} before update"))?;
         }
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         fetch::test_gate::reach(final_dir, "publication-displaced");
 
         let mut placed = false;
@@ -2935,7 +2954,7 @@ fn replace_and_build(
                 log,
                 fetched.budget,
             )?;
-            #[cfg(test)]
+            #[cfg(any(test, debug_assertions))]
             fetch::test_gate::reach(final_dir, "metadata-commit");
             publication_working(&mut journal, final_dir)?;
             commit_metadata()?;
@@ -2945,7 +2964,7 @@ fn replace_and_build(
         match place_and_build {
             Ok(()) => {
                 if had_prior {
-                    #[cfg(test)]
+                    #[cfg(any(test, debug_assertions))]
                     fetch::test_gate::reach(final_dir, "backup-cleanup");
                     let cleanup = match journal.as_deref() {
                         Some(journal) => journal.remove_backup(&backup_dir),
@@ -2966,7 +2985,7 @@ fn replace_and_build(
                 {
                     return Err(e);
                 }
-                #[cfg(test)]
+                #[cfg(any(test, debug_assertions))]
                 fetch::test_gate::reach(final_dir, "rollback");
                 let metadata = prior.restore(plugin_id);
                 if placed || journal.is_none() {
@@ -3069,16 +3088,16 @@ fn write_lock(id: &str, fetched: &FetchedPlugin, manifest_hash: &str, trust: &st
 }
 
 /// An install or update of a fixture plugin that stops at a chosen phase, for crash recovery tests.
-#[cfg(test)]
-pub(crate) mod publication_crash {
+#[cfg(any(test, debug_assertions))]
+pub mod publication_crash {
     use super::*;
 
-    pub(crate) const PUBLICATION_ID: &str = "acme.journal";
+    pub const PUBLICATION_ID: &str = "acme.journal";
     const PUBLICATION_SOURCE: &str = "gh:acme/journal";
-    pub(crate) const MARKER: &str = publication::MARKER;
+    pub const MARKER: &str = publication::MARKER;
 
     /// Reports on `AOE_PUBLICATION_CRASH_CONTROL` once the phase is reached, then waits there.
-    pub(crate) async fn publish_until_killed() {
+    pub async fn publish_until_killed() {
         use std::os::unix::net::UnixStream;
 
         let Some(home) = std::env::var_os("AOE_PUBLICATION_CRASH_HOME") else {
@@ -4363,6 +4382,8 @@ mod tests {
             title: None,
             icon: None,
             entry: None,
+            files: None,
+            web_images: false,
             deep_link: false,
             placement: None,
             split_view: false,
@@ -4385,6 +4406,80 @@ mod tests {
             shown(&["bin/view", "hello  world", ""]).unwrap(),
             "bin/view 'hello  world' ''"
         );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn an_install_whose_page_files_cannot_be_served_fails_and_leaves_nothing() {
+        let _reload = super::super::ReloadRegistryOnDrop;
+        let _home = isolate_app_dir();
+        let source = tempfile::tempdir().unwrap();
+        std::fs::write(
+            source.path().join("aoe-plugin.toml"),
+            format!(
+                "id = \"acme.board\"\nname = \"Board\"\nversion = \"1.0.0\"\napi_version = {}\n\n\
+                 [[ui]]\nslot = \"page\"\nid = \"board\"\ntitle = \"Board\"\n\
+                 entry = \"board.html\"\nfiles = \"dist\"\n",
+                aoe_plugin_api::API_VERSION
+            ),
+        )
+        .unwrap();
+        std::fs::write(source.path().join("board.html"), "<p>board</p>").unwrap();
+        let input = source.path().to_str().unwrap().to_owned();
+        let error = install(&input, true, false).await.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("page files in dist cannot be served"),
+            "{error:#}"
+        );
+        assert!(!super::super::plugins_dir()
+            .unwrap()
+            .join("acme.board")
+            .exists());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_rejected_update_serves_the_restored_page_files() {
+        let _reload = super::super::ReloadRegistryOnDrop;
+        let _home = isolate_app_dir();
+        let (id, source) = ("acme.board", tempfile::tempdir().unwrap());
+        let write_manifest = |version: &str| {
+            let page = "[[ui]]\nslot = \"page\"\nid = \"board\"\ntitle = \"Board\"\nentry = \"board.html\"\nfiles = \"dist\"\n";
+            let head = format!(
+                "id = \"{id}\"\nname = \"Board\"\nversion = \"{version}\"\napi_version = {}\n\n",
+                aoe_plugin_api::API_VERSION
+            );
+            std::fs::write(source.path().join("aoe-plugin.toml"), head + page).unwrap();
+        };
+        write_manifest("1.0.0");
+        std::fs::write(source.path().join("board.html"), "<p>board</p>").unwrap();
+        std::fs::create_dir(source.path().join("dist")).unwrap();
+        std::fs::write(source.path().join("dist/a.js"), "a").unwrap();
+        install(source.path().to_str().unwrap(), true, false)
+            .await
+            .unwrap();
+        let listed = || {
+            let registry = super::super::registry();
+            registry
+                .page_folder(registry.get(id).unwrap(), "dist")
+                .is_some()
+        };
+        // A page request while the candidate, which has no folder, is in place.
+        let dist = super::super::plugins_dir().unwrap().join(id).join("dist");
+        std::fs::rename(&dist, dist.with_extension("away")).unwrap();
+        assert!(!listed());
+        std::fs::rename(dist.with_extension("away"), &dist).unwrap();
+
+        std::fs::remove_dir_all(source.path().join("dist")).unwrap();
+        write_manifest("2.0.0");
+        let fingerprint = match preview_update(id, true).await.unwrap() {
+            UpdatePreview::SafeUpdate { fingerprint, .. } => fingerprint,
+            UpdatePreview::ConsentRequired { consent, .. } => consent.fingerprint,
+            other => panic!("expected an update: {other:?}"),
+        };
+        let result = apply_update(id, Some(fingerprint), true, OperationLog::Inherit).await;
+        assert!(format!("{:#}", result.unwrap_err()).contains("cannot be served"));
+        assert!(listed(), "the restored folder is served again");
     }
 
     /// While an update builds, the new files are in place and the old approval doesn't cover them.
@@ -4419,7 +4514,7 @@ mod tests {
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
         let input = source.path().to_str().unwrap().to_owned();
         install(&input, true, false).await.unwrap();
-        let (name, _) = open(id, "board", None).unwrap();
+        let (name, _) = open(id, "board", None, false).unwrap();
         let _session = crate::tmux::test_helpers::TmuxTestSession::from_name(&name);
 
         write_manifest("2.0.0");

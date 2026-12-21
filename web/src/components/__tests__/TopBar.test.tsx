@@ -7,7 +7,7 @@ import { MemoryRouter } from "react-router-dom";
 import { useSessions } from "../../hooks/useSessions";
 import { setServerDown } from "../../lib/connectionState";
 import { TopBar } from "../TopBar";
-import { PanelsSettings } from "../settings/PanelsSettings";
+import { SidebarCountsShownContext } from "../../lib/sidebarCounts";
 import { DisconnectBanner } from "../DisconnectBanner";
 import { useConnectionBanner } from "../../hooks/useConnectionBanner";
 
@@ -62,27 +62,23 @@ describe("TopBar", () => {
     expect(onToggleSidebar).not.toHaveBeenCalled();
   });
 
-  it("drops the number, its label and its announcement while sidebar counts are switched off in Settings", () => {
-    const { getByRole, getByTestId, queryByTestId } = render(
-      <>
+  it("drops the number, its label and its announcement while sidebar counts are off", () => {
+    const bar = (shown: boolean) => (
+      <SidebarCountsShownContext.Provider value={shown}>
         <TopBar {...topBarProps({ needsYouCount: 3 })} phoneFloating />
-        <PanelsSettings />
-      </>,
-      { wrapper: MemoryRouter },
+      </SidebarCountsShownContext.Provider>
     );
+    const { getByRole, getByTestId, queryByTestId, rerender } = render(bar(true), { wrapper: MemoryRouter });
     const live = getByTestId("topbar-attention-live-region");
-    const counts = getByRole("checkbox", { name: /Show counts in the sidebar/ });
     expect(getByTestId("topbar-needs-you-badge").textContent).toBe("3");
+    expect(getByRole("button", { name: "Show sessions, 3 need you" }).textContent).toBe("3");
     expect(live.textContent).toBe("3 need you");
 
-    fireEvent.click(counts);
+    rerender(bar(false));
     expect(queryByTestId("topbar-needs-you-badge")).toBeNull();
     expect(getByRole("button", { name: "Toggle sidebar" })).toBeTruthy();
     expect(getByRole("button", { name: "Show sessions" }).textContent).toBe("");
     expect(live.textContent).toBe("");
-
-    fireEvent.click(counts);
-    expect(getByRole("button", { name: "Show sessions, 3 need you" }).textContent).toBe("3");
   });
 });
 

@@ -987,7 +987,7 @@ mod tests {
 
     fn web_semantic_color_vars_used_by_dashboard() -> BTreeSet<String> {
         let mut vars = BTreeSet::new();
-        let web_src = Path::new(env!("CARGO_MANIFEST_DIR")).join("web/src");
+        let web_src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../web/src");
         collect_web_semantic_color_vars(&web_src, &mut vars);
         vars
     }

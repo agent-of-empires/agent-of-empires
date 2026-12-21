@@ -2,7 +2,7 @@
 
 Tool sessions keep tools such as `lazygit`, `yazi`, `tig` and `gitui` running beside an agent session in its working directory. Each persistent tool has its own tmux session, preserving state across detaches.
 
-A hotkey previews the tool. `Enter` uses the default attach mode, including [live mode](live-mode.md); `Tab` opens a full tmux client. Leaving the preview does not stop it. Targeted Stop retires only that tool's verified original process cohort; see [Lifecycle and cleanup](#lifecycle-and-cleanup).
+A hotkey previews the tool. `Enter` opens it in [live mode](live-mode.md); `Tab` opens a full tmux client. Leaving the preview does not stop it. Targeted Stop retires only that tool's verified original process cohort; see [Lifecycle and cleanup](#lifecycle-and-cleanup).
 
 ## Configuring tools
 
@@ -38,7 +38,7 @@ The Daemon prepares exactly one pane for an open request; rendering never launch
 
 Background tools skip preview and tmux. Their standard streams are detached; redirect output if needed. Non-zero exits go to the debug log, not an interactive dialog.
 
-In preview, `Enter` uses the default attach mode and `Tab` opens full-screen tmux. The hotkey toggles preview; `Esc`, `;` or `t` returns to structured view. `x` opens Stop for the visible tool, not its agent; press `x` again to confirm or `Esc` to cancel. Strict hotkeys use `X`. Terminal preview uses the same gesture.
+In preview, `Enter` opens live mode and `Tab` opens full-screen tmux. The hotkey toggles preview; `Esc`, `;` or `t` returns to structured view. `x` opens Stop for the visible tool, not its agent; press `x` again to confirm or `Esc` to cancel. Strict hotkeys use `X`. Terminal preview uses the same gesture.
 
 Once attached, the tool owns the screen. Use its quit behavior, or detach tmux with `Ctrl+B d` to preserve the tool for next time.
 

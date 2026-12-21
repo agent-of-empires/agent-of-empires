@@ -42,6 +42,171 @@ fn pane_identity(h: &TuiTestHarness, session: &str) -> String {
     String::from_utf8(output.stdout).expect("agent pane identity")
 }
 
+const RESTORED_SHELL_TITLE: &str = "Restored Shell Fixture";
+
+fn restored_shell_tmux(h: &TuiTestHarness, args: &[&str]) -> String {
+    let output = h.tmux().args(args).output().expect("tmux command");
+    assert!(output.status.success(), "{args:?}: {output:?}");
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+fn restore_shell_fixture(h: &mut TuiTestHarness) -> (String, String, String, std::path::PathBuf) {
+    use self::restored_shell_tmux as tmux;
+    h.stop_daemon_on_drop();
+    let bin = h.install_path_command("omp");
+    install_path_preserving_test_shell(h, &bin);
+    write_executable(
+        &bin.join("omp"),
+        r#"#!/bin/sh
+stty -echo icanon icrnl || exit 1
+printf '%s\n' "$$" >> "$HOME/launches"
+printf '%s\n' ' pi > model' '╰─'
+exec cat -v
+"#,
+    );
+    h.append_config(
+        r#"[session]
+default_attach_mode = "live_send"
+default_tool = "omp""#,
+    );
+    let project = h.project_path();
+    let id = h.add_session(&[
+        project.to_str().unwrap(),
+        "-t",
+        RESTORED_SHELL_TITLE,
+        "--launch",
+    ]);
+    let name = agent_of_empires::tmux::Session::generate_name(&id, RESTORED_SHELL_TITLE);
+    let target = format!("={name}:");
+    assert_eq!(
+        tmux(
+            h,
+            &["display-message", "-p", "-t", &target, "#{pane_index}"]
+        ),
+        "0"
+    );
+    let launch_log = h.home_path().join("launches");
+    wait_until(Duration::from_secs(10), Duration::from_millis(50), || {
+        fs::read_to_string(&launch_log).map_err(|error| error.to_string())
+    });
+    tmux(h, &["set-option", "-s", "exit-empty", "off"]);
+    tmux(h, &["set-window-option", "-g", "pane-base-index", "1"]);
+    tmux(h, &["kill-session", "-t", &target]);
+    tmux(h, &["new-session", "-d", "-s", &name]);
+    let pane = tmux(h, &["display-message", "-p", "-t", &target, "#{pane_id}"]);
+    tmux(
+        h,
+        &[
+            "send-keys",
+            "-t",
+            &pane,
+            "-l",
+            "printf '\\n%s %s %s\\n' Synthetic restored shell",
+        ],
+    );
+    tmux(h, &["send-keys", "-t", &pane, "Enter"]);
+    wait_until(Duration::from_secs(10), Duration::from_millis(50), || {
+        tmux(h, &["capture-pane", "-p", "-t", &pane])
+            .lines()
+            .any(|line| line.trim() == "Synthetic restored shell")
+            .then_some(())
+            .ok_or_else(|| "restored shell did not print its marker".to_owned())
+    });
+    assert_eq!(
+        tmux(h, &["display-message", "-p", "-t", &pane, "#{pane_index}"]),
+        "1"
+    );
+    (id, target, pane, launch_log)
+}
+
+fn assert_restored_shell_recovery(name: &str, action: impl FnOnce(&mut TuiTestHarness, &str)) {
+    require_tmux!();
+    let version = std::process::Command::new("tmux")
+        .arg("-V")
+        .output()
+        .unwrap();
+    if !agent_of_empires::tmux::tmux_shell_move_version_supported(&String::from_utf8_lossy(
+        &version.stdout,
+    )) {
+        eprintln!("Skipping automatic recovery: tmux 3.4 or newer required");
+        return;
+    }
+
+    let mut h = TuiTestHarness::new_in_tmp(name);
+    let (id, target, pane, launch_log) = restore_shell_fixture(&mut h);
+    let identity = pane_identity(&h, &pane);
+    action(&mut h, &id);
+    wait_until(Duration::from_secs(10), Duration::from_millis(50), || {
+        let launches = fs::read_to_string(&launch_log).unwrap();
+        (launches.lines().count() == 2)
+            .then_some(())
+            .ok_or_else(|| format!("expected one relaunch: {launches}"))
+    });
+    wait_until(Duration::from_secs(10), Duration::from_millis(50), || {
+        let screen = restored_shell_tmux(&h, &["capture-pane", "-p", "-t", &target]);
+        screen
+            .contains(RECOVERY_INPUT)
+            .then_some(())
+            .ok_or_else(|| format!("replacement agent did not receive input: {screen}"))
+    });
+    let aside = restored_shell_tmux(
+        &h,
+        &["display-message", "-p", "-t", &pane, "#{session_name}"],
+    );
+    assert!(aside.starts_with("restored-shell-"), "{aside}");
+    assert_eq!(pane_identity(&h, &pane), identity);
+    let preserved = restored_shell_tmux(&h, &["capture-pane", "-p", "-t", &pane]);
+    assert!(
+        preserved.contains("Synthetic restored shell"),
+        "{preserved}"
+    );
+    assert!(!preserved.contains(RECOVERY_INPUT), "{preserved}");
+    assert_eq!(
+        restored_shell_tmux(
+            &h,
+            &["display-message", "-p", "-t", &target, "#{pane_index}"]
+        ),
+        "0"
+    );
+    assert_ne!(pane_identity(&h, &target), identity);
+}
+
+const RECOVERY_INPUT: &str = "E2E_REPLACEMENT_AGENT_INPUT";
+
+#[test]
+#[parallel]
+fn restored_tmux_shell_open_enters_live_send() {
+    assert_restored_shell_recovery("restored_shell_open", |h, _| {
+        h.spawn_tui();
+        h.wait_for_runtime_ready();
+        h.wait_for_timeout(RESTORED_SHELL_TITLE, Duration::from_secs(10));
+        h.send_keys("Enter");
+        h.wait_for_timeout("LIVE", Duration::from_secs(10));
+        h.type_text(RECOVERY_INPUT);
+        h.send_keys("Enter");
+    });
+}
+
+#[test]
+#[parallel]
+fn restored_tmux_shell_start_relaunches_once() {
+    assert_restored_shell_recovery("restored_shell_start", |h, id| {
+        h.run_cli_ok(&["session", "start", id]);
+        let name = agent_of_empires::tmux::Session::generate_name(id, RESTORED_SHELL_TITLE);
+        let replacement = pane_identity(h, &name);
+        h.run_cli_ok(&["send", id, RECOVERY_INPUT]);
+        assert_eq!(pane_identity(h, &name), replacement);
+    });
+}
+
+#[test]
+#[parallel]
+fn restored_tmux_shell_send_reaches_only_replacement_agent() {
+    assert_restored_shell_recovery("restored_shell_send", |h, id| {
+        h.run_cli_ok(&["send", id, RECOVERY_INPUT]);
+    });
+}
+
 #[test]
 #[parallel]
 fn live_send_attaches_to_live_error_pane() {
@@ -72,7 +237,6 @@ exec cat -v
     );
     h.append_config(
         r#"[session]
-default_attach_mode = "live_send"
 default_tool = "offline-probe"
 custom_agents = { offline-probe = "omp" }
 agent_detect_as = { offline-probe = "omp" }"#,

@@ -47,19 +47,19 @@ pub(crate) fn pool_entry<'a>(config: &'a Config, tool: &str) -> Option<&'a str> 
 }
 
 /// Whether choosing `tool` pins a session to it: a pool account other than its agent's
-/// [`pool_entry`].
-pub(crate) fn pins(config: &Config, tool: &str) -> bool {
+/// `pool_entry`.
+pub fn pins(config: &Config, tool: &str) -> bool {
     pool_entry(config, tool).is_some_and(|entry| entry != tool)
 }
 
 /// Whether `tool` is in the pool.
-pub(crate) fn is_pooled(config: &Config, tool: &str) -> bool {
+pub fn is_pooled(config: &Config, tool: &str) -> bool {
     pool(config).iter().any(|name| name == tool)
 }
 
 /// Whether the pool order, not the user, picks `row`'s account. Plugin-created sessions keep
 /// theirs, and so does a fork or import until its conversation is seeded on that account.
-pub(crate) fn is_pool_managed(config: &Config, row: &Instance) -> bool {
+pub fn is_pool_managed(config: &Config, row: &Instance) -> bool {
     row.is_structured()
         && !row.account_pinned
         && row.created_by_plugin.is_none()

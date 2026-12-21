@@ -1,10 +1,11 @@
 //! Opt-in rate-limit auto-resume (#1722) with a bounded redelivery budget (#3688).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use crate::time::Timestamp;
+use anyhow::Context as _;
 
 use super::{is_resumable, query_store, resolve_per_profile, AppState};
 use crate::acp::state::RATE_LIMIT_EXHAUSTED_RETRIES_REASON;
@@ -35,6 +36,7 @@ const RATE_LIMIT_UNKNOWN_RESET_MAX_SHIFT: u32 = 4;
 /// Redeliveries per rate-limit streak before the session parks on a terminal
 /// stop. `EventStore::rate_limit_redelivery_streak` defines the streak.
 const RATE_LIMIT_AUTO_RESUME_MAX_REDELIVERIES: i64 = 5;
+pub(crate) const MAX_SCHEDULED_WAKE_FAILURES: i64 = 5;
 
 /// The later of the reported reset plus grace and the minimum park floor.
 fn rate_limit_resume_at(resets_at: Timestamp, recorded_at_ms: i64, grace_secs: u32) -> Timestamp {
@@ -72,10 +74,12 @@ fn rate_limit_unknown_reset_retry_at(recorded_at_ms: i64, redeliveries: i64) -> 
     Timestamp::from_millis(recorded_at_ms).unwrap_or_else(Timestamp::now) + retry_after
 }
 
-fn row_minted_at_ms(entry: &crate::daemon::QueuedPromptEntry) -> Option<i64> {
-    Timestamp::parse_rfc3339(&entry.created_at)
-        .ok()
+fn newest_queued_at_ms(entries: &[crate::daemon::QueuedPromptEntry]) -> Option<i64> {
+    entries
+        .iter()
+        .filter_map(|entry| Timestamp::parse_rfc3339(&entry.created_at).ok())
         .map(|queued_at| queued_at.as_millis())
+        .max()
 }
 
 /// Whether any queued prompt was minted after the limit that interrupted the
@@ -87,13 +91,8 @@ fn row_minted_at_ms(entry: &crate::daemon::QueuedPromptEntry) -> Option<i64> {
 /// An unknown limit never supersedes: the interrupted request is the older one
 /// and losing it is final, since the first prompt the drain delivers retires
 /// the park.
-fn queue_supersedes(minted_at_ms: &[i64], limit_at_ms: Option<i64>) -> bool {
-    let Some(limit_at_ms) = limit_at_ms else {
-        return false;
-    };
-    minted_at_ms
-        .iter()
-        .any(|queued_at| *queued_at > limit_at_ms)
+fn queue_supersedes(newest_at_ms: Option<i64>, limit_at_ms: Option<i64>) -> bool {
+    matches!((newest_at_ms, limit_at_ms), (Some(queued), Some(limit)) if queued > limit)
 }
 
 /// Sent when a limit ended an agent-initiated turn, which has no prompt to redeliver.
@@ -118,6 +117,8 @@ pub(crate) enum ContinuationOutcome {
     /// prompt cannot be derived. Nothing is installed and nothing licenses a
     /// breadcrumb: the park holds and a later pass retries.
     StopOwed,
+    /// The interrupted turn could not be read, so an automatic resume must hold the park.
+    ReadFailed,
 }
 
 /// Installs the rate-limit-interrupted prompt as the next turn so a resume
@@ -149,32 +150,12 @@ pub(crate) async fn install_rate_limit_continuation(
     {
         return ContinuationOutcome::Stands;
     }
-    let Some(interrupted) = query_store(
-        &state.acp_event_store,
-        id,
-        "rate-limit continuation",
-        |s, id| s.rate_limited_turn_prompt(id),
-    )
-    .await
-    else {
-        return ContinuationOutcome::Stands;
-    };
-    let (text, attachments) = match interrupted {
-        Some(prompt) => prompt,
-        // Nothing to redeliver: an agent-initiated turn is continued the way
-        // a user would, with a bare prompt (#4373).
-        None => {
-            let agent_turn = query_store(
-                &state.acp_event_store,
-                id,
-                "rate-limit agent-turn continuation",
-                |s, id| s.rate_limit_interrupted_agent_turn(id),
-            )
-            .await;
-            if agent_turn != Some(true) {
-                return ContinuationOutcome::Stands;
-            }
-            (AGENT_TURN_CONTINUATION.to_string(), Vec::new())
+    let (text, attachments) = match interrupted_turn(state, id, false).await {
+        Ok(Some(prompt)) => prompt,
+        Ok(None) => return ContinuationOutcome::Stands,
+        Err(error) => {
+            tracing::warn!(target: "acp.supervisor", session = %id, %error, "could not read rate-limit continuation");
+            return ContinuationOutcome::ReadFailed;
         }
     };
     #[cfg(test)]
@@ -183,17 +164,14 @@ pub(crate) async fn install_rate_limit_continuation(
     // supersession. Only the mint times leave the read guard: a row carries its
     // whole text, and copying that under the shared lock is not worth one
     // timestamp.
-    let minted_at_ms: Vec<i64> = {
+    let newest_at_ms = {
         let instances = state.instances.read().await;
         let Some(inst) = instances.iter().find(|i| i.id == id) else {
             return ContinuationOutcome::Stands;
         };
-        inst.queued_prompts
-            .iter()
-            .filter_map(row_minted_at_ms)
-            .collect()
+        newest_queued_at_ms(&inst.queued_prompts)
     };
-    if !minted_at_ms.is_empty() {
+    if newest_at_ms.is_some() {
         // `None` covers a pruned limit row and a failed probe alike, and
         // neither proves a supersession, so the continuation stands.
         let limit_at_ms = query_store(
@@ -207,7 +185,7 @@ pub(crate) async fn install_rate_limit_continuation(
         )
         .await
         .flatten();
-        if queue_supersedes(&minted_at_ms, limit_at_ms) {
+        if queue_supersedes(newest_at_ms, limit_at_ms) {
             // A continuation an earlier cadence installed is no longer next.
             // `/queue` never clears the slot the way `acp_prompt` does, so this
             // is where a newer word takes it back. Only while the resume pass
@@ -224,28 +202,150 @@ pub(crate) async fn install_rate_limit_continuation(
     ContinuationOutcome::Installed
 }
 
-/// Releases rate-limit parks whose window elapsed: install the interrupted
-/// prompt unless a queued one took the session, publish the breadcrumb for a
-/// delivered continuation, and free the `attempted` slot so this tick
-/// respawns. The park and its times come from the durable event store (#3514).
-/// Returns the released ids so the resume loop does not re-hold them.
+async fn interrupted_turn(
+    state: &AppState,
+    id: &str,
+    before_replacement: bool,
+) -> anyhow::Result<Option<(String, Vec<crate::daemon::PromptAttachmentRef>)>> {
+    let store = &state.acp_event_store;
+    let interrupted = query_store(store, id, "rate-limit continuation", move |s, id| {
+        if before_replacement {
+            s.restart_rate_limited_turn_prompt(id)
+        } else {
+            s.rate_limited_turn_prompt_checked(id)
+        }
+    })
+    .await
+    .context("could not read the interrupted prompt")??;
+    if interrupted.is_some() {
+        return Ok(interrupted);
+    }
+    let agent_turn = query_store(store, id, "rate-limit agent-turn continuation", |s, id| {
+        s.rate_limit_interrupted_agent_turn_checked(id)
+    })
+    .await
+    .context("could not read the interrupted agent turn")??;
+    Ok(agent_turn.then(|| (AGENT_TURN_CONTINUATION.to_owned(), Vec::new())))
+}
+
+/// The caller holds launch and submission exclusion. Commit the next turn before
+/// the replacement can assign its ACP session and supersede the park.
+pub(crate) async fn prepare_restart_continuation(
+    state: &AppState,
+    id: &str,
+    store: Arc<crate::server::session_store::NativeSessionStore>,
+    cancellation: tokio_util::sync::CancellationToken,
+    limit_at_ms: Option<i64>,
+    installed: &mut Option<String>,
+) -> anyhow::Result<()> {
+    use crate::session::{LifecycleReservationError, PendingInitialTurn, SessionStore};
+
+    let Some((mut text, mut attachments)) = interrupted_turn(state, id, true).await? else {
+        return Ok(());
+    };
+    #[cfg(test)]
+    state.session_service.await_install_barrier(id).await;
+    let id = id.to_owned();
+    let (turn_key, committed) = tokio::task::spawn_blocking(move || {
+        let _lifecycle = store.storage().acquire_instance_lifecycle_lock(&id)?;
+        let mut turn_key = None;
+        let committed = store.commit_metadata(&mut |rows, _| {
+            anyhow::ensure!(
+                !cancellation.is_cancelled(),
+                LifecycleReservationError::Superseded
+            );
+            let row = rows
+                .iter_mut()
+                .find(|row| row.id == id)
+                .ok_or(crate::session::SessionGone)?;
+            if queue_supersedes(newest_queued_at_ms(&row.queued_prompts), limit_at_ms) {
+                if row.pending_initial_turn.as_ref().is_some_and(|pending| {
+                    pending.synthesized
+                        && pending.text == text
+                        && pending.attachments == attachments
+                }) {
+                    row.pending_initial_turn = None;
+                }
+            } else if row
+                .pending_initial_turn
+                .as_ref()
+                .is_none_or(|pending| pending.synthesized && pending.error.is_some())
+            {
+                let turn = PendingInitialTurn::acp_restart_continuation(
+                    std::mem::take(&mut text),
+                    std::mem::take(&mut attachments),
+                    limit_at_ms,
+                );
+                turn_key = Some(turn.id.clone());
+                row.pending_initial_turn = Some(turn);
+            }
+            Ok(())
+        });
+        Ok::<_, anyhow::Error>((turn_key, committed))
+    })
+    .await??;
+    *installed = turn_key;
+    committed
+}
+
+/// A newer Stop may advance the generation; compensation pins the profile and exact turn instead.
+pub(crate) async fn discard_restart_continuation(
+    state: &Arc<AppState>,
+    id: &str,
+    store: Arc<crate::server::session_store::NativeSessionStore>,
+    turn_id: String,
+) -> anyhow::Result<()> {
+    let exclusion =
+        crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), id, true).await?;
+    let id = id.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let _exclusion = exclusion;
+        store.discard_acp_restart_turn(&id, &turn_id)
+    })
+    .await?
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ParkRelease {
+    Ordinary,
+    Scheduled,
+}
+
+/// Releases elapsed rate-limit parks and identifies launches made solely for a scheduled message.
 pub(crate) async fn reap_rate_limit_resumes(
     state: &Arc<AppState>,
     attempted: &mut HashSet<String>,
     parked: &HashSet<String>,
-) -> HashSet<String> {
-    let mut released = HashSet::new();
+) -> HashMap<String, ParkRelease> {
+    reap_rate_limit_resumes_at(state, attempted, parked, Timestamp::now()).await
+}
+
+async fn reap_rate_limit_resumes_at(
+    state: &Arc<AppState>,
+    attempted: &mut HashSet<String>,
+    parked: &HashSet<String>,
+    now: Timestamp,
+) -> HashMap<String, ParkRelease> {
+    let mut released = HashMap::new();
     let candidates: Vec<crate::session::Instance> = {
         let instances = state.instances.read().await;
         instances
             .iter()
-            .filter(|i| is_resumable(i) && attempted.contains(&i.id))
+            .filter(|i| {
+                is_resumable(i)
+                    && i.status != crate::session::Status::Stopped
+                    && (attempted.contains(&i.id)
+                        || crate::server::session_service::has_due_prompt(i, now))
+            })
             .cloned()
             .collect()
     };
     // Only a workerless session is parked; a crash-loop park waits for a manual retry.
     let mut workerless = Vec::new();
     for candidate in candidates {
+        if state.session_service.sandbox_login.is_held(&candidate.id) {
+            continue;
+        }
         if parked.contains(&candidate.id) {
             tracing::trace!(target: "acp.supervisor", session = %candidate.id, "rate-limit auto-resume: skipped, session is crash-loop parked");
         } else if !state.acp_supervisor.is_running(&candidate.id).await {
@@ -261,10 +361,12 @@ pub(crate) async fn reap_rate_limit_resumes(
     )
     .await;
 
-    let now = Timestamp::now();
     for row in workerless {
         let id = row.id.clone();
         let has_queued_prompts = !row.queued_prompts.is_empty();
+        if crate::process::worker_registry::stop_requested(&id) {
+            continue;
+        }
         let skip = |reason: &str| {
             tracing::trace!(target: "acp.supervisor", session = %id, "rate-limit auto-resume: skipped, {reason}");
         };
@@ -289,18 +391,35 @@ pub(crate) async fn reap_rate_limit_resumes(
             skip("session is not parked on a rate limit");
             continue;
         };
+        let retry_after = park
+            .last_resume_attempt_ms
+            .and_then(Timestamp::from_millis)
+            .map(|last| last + crate::time::Duration::seconds(RATE_LIMIT_MIN_PARK_SECS));
+        let scheduled_due = park.scheduled_wake_failures < MAX_SCHEDULED_WAKE_FAILURES
+            && crate::server::session_service::has_due_prompt(&row, now);
+        let scheduled_retry_after = park
+            .last_scheduled_wake_failure_ms
+            .and_then(Timestamp::from_millis)
+            .map(|last| last + crate::time::Duration::seconds(RATE_LIMIT_MIN_PARK_SECS));
         if park.cap_reached {
-            if !auto_resume {
+            if !auto_resume && !scheduled_due {
                 skip("not enabled for this profile");
                 continue;
             }
             // The held slot keeps the resume pass off; a queued prompt has no other route to a worker.
-            if has_queued_prompts {
+            if auto_resume && has_queued_prompts {
                 tracing::info!(target: "acp.supervisor", session = %id, "rate-limit auto-resume: releasing the redelivery-cap park for a queued prompt");
                 attempted.remove(&id);
-                released.insert(id.clone());
+                released.insert(id.clone(), ParkRelease::Ordinary);
+            } else if scheduled_due
+                && retry_after.is_none_or(|at| now >= at)
+                && scheduled_retry_after.is_none_or(|at| now >= at)
+                && release_for_due_schedule(state, &id, now, !auto_resume).await
+            {
+                attempted.remove(&id);
+                released.insert(id.clone(), ParkRelease::Scheduled);
             } else {
-                skip("redelivery cap reached and no prompt queued");
+                skip("redelivery cap park remains held");
             }
             continue;
         }
@@ -431,16 +550,12 @@ pub(crate) async fn reap_rate_limit_resumes(
             skip("an account failover owns this park");
             continue;
         }
-        if !auto_resume {
+        if !auto_resume && !scheduled_due {
             skip("not enabled for this profile");
             continue;
         }
-        let mut resume_at = scheduled_at;
         // A resume that fired but got no worker retries on the minimum park window.
-        if let Some(last_attempt) = park.last_resume_attempt_ms.and_then(Timestamp::from_millis) {
-            resume_at = resume_at
-                .max(last_attempt + crate::time::Duration::seconds(RATE_LIMIT_MIN_PARK_SECS));
-        }
+        let resume_at = retry_after.map_or(scheduled_at, |after| scheduled_at.max(after));
         if now < resume_at {
             skip("park window has not elapsed");
             continue;
@@ -449,19 +564,28 @@ pub(crate) async fn reap_rate_limit_resumes(
             skip("worker is already live");
             continue;
         }
+        if scheduled_due && !auto_resume {
+            if scheduled_retry_after.is_none_or(|at| now >= at)
+                && release_for_due_schedule(state, &id, now, true).await
+            {
+                attempted.remove(&id);
+                released.insert(id, ParkRelease::Scheduled);
+            }
+            continue;
+        }
         if streak >= RATE_LIMIT_AUTO_RESUME_MAX_REDELIVERIES {
-            // `/acp/spawn` holds this lock through its continuation install, so
-            // the CAS plus clear cannot interleave with it. `try_lock` because
-            // blocking would stall the tick; contention is a refusal.
+            // Do not clear the pending turn of an explicit spawn or restart.
             let instance_lock = state.instance_lock(&id).await;
             let Ok(_guard) = instance_lock.try_lock() else {
                 continue;
             };
-            if state.acp_supervisor.publish_stopped_if_seq(
-                &id,
-                RATE_LIMIT_EXHAUSTED_RETRIES_REASON,
-                latest_seq,
-            ) {
+            if !state.acp_supervisor.restart_in_progress(&id)
+                && state.acp_supervisor.publish_stopped_if_seq(
+                    &id,
+                    RATE_LIMIT_EXHAUSTED_RETRIES_REASON,
+                    latest_seq,
+                )
+            {
                 state.session_service.clear_pending_initial_turn(&id).await;
                 tracing::warn!(
                     target: "acp.supervisor",
@@ -485,6 +609,10 @@ pub(crate) async fn reap_rate_limit_resumes(
                 skip("the stop owed to the session is not stored yet");
                 continue;
             }
+            ContinuationOutcome::ReadFailed => {
+                skip("the interrupted turn cannot be read yet");
+                continue;
+            }
             ContinuationOutcome::Stands | ContinuationOutcome::Installed => {
                 state
                     .acp_supervisor
@@ -506,15 +634,43 @@ pub(crate) async fn reap_rate_limit_resumes(
             }
         }
         attempted.remove(&id);
-        released.insert(id.clone());
+        released.insert(id.clone(), ParkRelease::Ordinary);
     }
     released
+}
+
+async fn release_for_due_schedule(
+    state: &Arc<AppState>,
+    id: &str,
+    now: Timestamp,
+    defer_continuation: bool,
+) -> bool {
+    let Some(_submission) = state.session_service.try_prompt_submission(id).await else {
+        return false;
+    };
+    let due = state.instances.read().await.iter().any(|inst| {
+        inst.id == id
+            && is_resumable(inst)
+            && inst.status != crate::session::Status::Stopped
+            && crate::server::session_service::has_due_prompt(inst, now)
+    });
+    if !due
+        || crate::process::worker_registry::stop_requested(id)
+        || !state.acp_supervisor.settle_owed_stop(id).await
+    {
+        return false;
+    }
+    !defer_continuation
+        || state
+            .session_service
+            .defer_rate_limit_continuation(id)
+            .await
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::test_fixtures::{
-        enable_auto_resume, queued_prompt, startup_errors, test_state, Tick,
+        enable_auto_resume, newest_startup_cause, queued_prompt, startup_errors, test_state, Tick,
     };
     use super::*;
     use crate::acp::Event;
@@ -529,6 +685,23 @@ mod tests {
         Arc<AppState>,
         tempfile::TempDir,
     ) {
+        parked_with_reset(
+            id,
+            redeliveries,
+            Timestamp::now() - crate::time::Duration::hours(1),
+        )
+        .await
+    }
+
+    async fn parked_with_reset(
+        id: &str,
+        redeliveries: usize,
+        resets_at: Timestamp,
+    ) -> (
+        crate::session::test_support::AppDirGuard,
+        Arc<AppState>,
+        tempfile::TempDir,
+    ) {
         let (home, state, project) = test_state(id);
         enable_auto_resume(true);
         let store = &state.acp_event_store;
@@ -536,7 +709,7 @@ mod tests {
         let rate_limit = || Event::RateLimit {
             info: crate::acp::state::RateLimitInfo {
                 status: "limited".into(),
-                resets_at: Some(long_ago),
+                resets_at: Some(resets_at),
                 kind: "usage".into(),
             },
         };
@@ -621,8 +794,293 @@ mod tests {
             })
     }
 
-    /// The resume loop holds a park even behind a newer startup error, so it
-    /// never respawns into the same limit.
+    async fn save_due_schedule(state: &AppState) {
+        state.instances.write().await[0]
+            .scheduled_prompts
+            .push(crate::session::ScheduledPrompt {
+                id: "follow-up".into(),
+                text: "Start the next task".into(),
+                due_at: Some(Timestamp::now()),
+                delivery_started: false,
+                delivery_attempt: None,
+            });
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_due_schedule_resumes_after_reset_without_replaying_the_interrupted_turn() {
+        let id = "scheduled-after-usage-limit";
+        for reset_elapsed in [false, true] {
+            let now = Timestamp::now();
+            let reset = if reset_elapsed {
+                now - crate::time::Duration::hours(1)
+            } else {
+                now + crate::time::Duration::hours(1)
+            };
+            let (_home, state, _project) = parked_with_reset(id, 0, reset).await;
+            enable_auto_resume(false);
+            save_due_schedule(&state).await;
+            let mut attempted = HashSet::from([id.to_string()]);
+            let released = reap_rate_limit_resumes(&state, &mut attempted, &HashSet::new()).await;
+            assert_eq!(released.contains_key(id), reset_elapsed);
+            assert_eq!(attempted.contains(id), !reset_elapsed);
+            assert_eq!(pending_turn(&state, id).await, None);
+            assert_eq!(
+                state
+                    .session_service
+                    .scheduled_prompts(id)
+                    .await
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_due_schedule_leaves_a_dashboard_stopped_session_alone() {
+        let id = "scheduled-dashboard-stop";
+        let (_home, state, _project) = parked(id, 0).await;
+        enable_auto_resume(false);
+        save_due_schedule(&state).await;
+        state.instances.write().await[0].status = crate::session::Status::Stopped;
+        assert!(!crate::process::worker_registry::stop_requested(id));
+        let mut tick = Tick::default();
+        tick.attempted.insert(id.into());
+        tick.run(&state).await;
+        tick.run_with_rate_limit_pass_due(&state).await;
+        let row = &state.instances.read().await[0];
+        assert_eq!(row.status, crate::session::Status::Stopped);
+        assert_eq!(startup_errors(&state, id), 0);
+        assert_eq!(
+            state
+                .acp_event_store
+                .rate_limit_park(id)
+                .unwrap()
+                .scheduled_wake_failures,
+            0
+        );
+        assert_eq!(row.scheduled_prompts.len(), 1);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_due_schedule_backs_off_and_caps_failed_start_attempts() {
+        let id = "scheduled-failed-start";
+        let (_home, state, _project) = parked(id, 0).await;
+        enable_auto_resume(false);
+        save_due_schedule(&state).await;
+        let mut tick = Tick::default();
+        tick.attempted.insert(id.to_owned());
+        let login = &state.session_service.sandbox_login;
+        let blocked = crate::session::SandboxLoginRequired {
+            tool: "claude".into(),
+            credential: _project.path().join("login"),
+            profile: None,
+            command: None,
+        };
+        login.hold(
+            id,
+            crate::server::sandbox_login::LaunchOrigin::Unattended,
+            &blocked,
+        );
+        state.acp_supervisor.publish_login_required(id, &blocked);
+        let parked = HashSet::new();
+        let later = Timestamp::now() + crate::time::Duration::minutes(10);
+        assert!(
+            reap_rate_limit_resumes_at(&state, &mut tick.attempted, &parked, later)
+                .await
+                .is_empty()
+        );
+        assert_eq!(
+            state
+                .acp_event_store
+                .rate_limit_park(id)
+                .unwrap()
+                .scheduled_wake_failures,
+            0
+        );
+        login.release(id);
+
+        tick.run_with_rate_limit_pass_due(&state).await;
+        assert_eq!(
+            state
+                .acp_event_store
+                .rate_limit_park(id)
+                .unwrap()
+                .scheduled_wake_failures,
+            1
+        );
+        let mut attempted = tick.attempted;
+        for count in 2..=MAX_SCHEDULED_WAKE_FAILURES {
+            let after_backoff = Timestamp::now() + crate::time::Duration::minutes(1);
+            assert!(
+                reap_rate_limit_resumes_at(&state, &mut attempted, &parked, after_backoff)
+                    .await
+                    .get(id)
+                    == Some(&ParkRelease::Scheduled)
+            );
+            state
+                .acp_supervisor
+                .publish_launch_error(id, "adapter failed".into(), None, true);
+            let park = state.acp_event_store.rate_limit_park(id).unwrap();
+            assert_eq!(park.scheduled_wake_failures, count);
+            assert!(park.last_scheduled_wake_failure_ms.is_some());
+            attempted.insert(id.to_owned());
+            assert!(reap_rate_limit_resumes(&state, &mut attempted, &parked)
+                .await
+                .is_empty());
+        }
+        let much_later = Timestamp::now() + crate::time::Duration::hours(1);
+        assert!(
+            reap_rate_limit_resumes_at(&state, &mut attempted, &parked, much_later)
+                .await
+                .is_empty()
+        );
+        assert_eq!(
+            state
+                .session_service
+                .scheduled_prompts(id)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        enable_auto_resume(true);
+        let releases =
+            reap_rate_limit_resumes_at(&state, &mut attempted, &parked, much_later).await;
+        assert_eq!(releases.get(id), Some(&ParkRelease::Ordinary));
+        assert_eq!(pending_turn(&state, id).await, Some(true));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn cancelling_a_released_schedule_keeps_the_interrupted_turn() {
+        let id = "cancel-scheduled-wake";
+        let (_home, state, _project) = parked_with_continuation(id, 0).await;
+        enable_auto_resume(false);
+        save_due_schedule(&state).await;
+        let mut attempted = HashSet::from([id.to_owned()]);
+        let parked = HashSet::new();
+        let released = reap_rate_limit_resumes(&state, &mut attempted, &parked).await;
+        assert_eq!(released.get(id), Some(&ParkRelease::Scheduled));
+        state
+            .session_service
+            .update_scheduled_prompt(
+                id,
+                crate::server::session_service::ScheduledPromptAction::Cancel {
+                    id: "follow-up".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let turn = state.instances.read().await[0]
+            .pending_initial_turn
+            .clone()
+            .unwrap();
+        assert_eq!(turn.text, "run the nightly task");
+        assert!(!state.session_service.turn_is_deliverable(id, &turn));
+        enable_auto_resume(true);
+        attempted.insert(id.to_owned());
+        assert_eq!(
+            reap_rate_limit_resumes(&state, &mut attempted, &parked)
+                .await
+                .get(id),
+            Some(&ParkRelease::Ordinary)
+        );
+        let restored = state.instances.read().await[0]
+            .pending_initial_turn
+            .clone()
+            .unwrap();
+        assert!(state.session_service.turn_is_deliverable(id, &restored));
+        assert_eq!(restored.text, turn.text);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_failed_sandbox_replacement_charges_the_scheduled_wake_budget() {
+        use crate::session::test_support::{
+            existing_container_runtime, sandbox_needing_login, unset_claude_auth_routes,
+            write_fake_shared_credential,
+        };
+
+        let id = "scheduled-container-start";
+        let (home, state, _project) = parked(id, 0).await;
+        let _auth = unset_claude_auth_routes();
+        enable_auto_resume(false);
+        {
+            let mut rows = state.instances.write().await;
+            let shared = sandbox_needing_login(home.path(), &mut rows[0]);
+            write_fake_shared_credential(&shared);
+        }
+        save_due_schedule(&state).await;
+        crate::server::test_support::seed_native_rows_for_test(&state).await;
+        let (_runtime, calls) = existing_container_runtime(home.path(), "claude", false);
+        let mut tick = Tick::default();
+        tick.attempted.insert(id.into());
+        tick.run_with_rate_limit_pass_due(&state).await;
+        let log = std::fs::read_to_string(calls).unwrap_or_default();
+        // This fixture's stopped container has a legacy store label. Its replacement fails at removal.
+        assert!(log.lines().any(|line| line.starts_with("rm -v ")), "{log}");
+        let park = state.acp_event_store.rate_limit_park(id).unwrap();
+        assert_eq!(park.scheduled_wake_failures, 1, "{log}");
+        assert!(park.last_scheduled_wake_failure_ms.is_some());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_scheduled_wake_keeps_its_cause_and_charges_the_budget() {
+        use crate::session::test_support::{sandbox_needing_login, unset_claude_auth_routes};
+
+        let id = "scheduled-login-unsupported";
+        let (home, state, _project) = parked(id, 0).await;
+        let _auth = unset_claude_auth_routes();
+        enable_auto_resume(false);
+        sandbox_needing_login(home.path(), &mut state.instances.write().await[0]);
+        crate::session::config::update_config(|c| {
+            c.sandbox.container_runtime = crate::session::ContainerRuntimeName::AppleContainer;
+        })
+        .unwrap();
+        save_due_schedule(&state).await;
+        crate::server::test_support::seed_native_rows_for_test(&state).await;
+        let mut tick = Tick::default();
+        tick.attempted.insert(id.into());
+        tick.run_with_rate_limit_pass_due(&state).await;
+        assert_eq!(
+            newest_startup_cause(&state, id),
+            Some(crate::acp::state::StartupCause::SandboxLoginUnsupported)
+        );
+        let park = state.acp_event_store.rate_limit_park(id).unwrap();
+        assert_eq!(park.scheduled_wake_failures, 1);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_due_schedule_waits_for_the_interrupted_turn_with_auto_resume_on() {
+        let id = "scheduled-after-continuation";
+        let (_home, state, _project) = parked(id, 0).await;
+        save_due_schedule(&state).await;
+        let mut attempted = HashSet::from([id.to_owned()]);
+        assert!(
+            reap_rate_limit_resumes(&state, &mut attempted, &HashSet::new())
+                .await
+                .contains_key(id)
+        );
+        let row = state.instances.read().await[0].clone();
+        let continuation = row.pending_initial_turn.unwrap();
+        assert!(continuation.synthesized);
+        assert_eq!(continuation.text, "run the nightly task");
+        state.acp_supervisor.test_insert_worker(id).await;
+        state.acp_supervisor.test_publish_worker_attached(id);
+        state.session_service.drain_scheduled_prompt(id).await;
+        let scheduled = state.session_service.scheduled_prompts(id).await.unwrap();
+        assert_eq!(scheduled.len(), 1);
+        assert!(!scheduled[0].delivery_started);
+    }
+
+    /// The resume loop holds a park even behind a newer startup error.
     #[tokio::test]
     #[serial_test::serial]
     async fn resume_loop_holds_a_parked_session_behind_a_startup_error() {
@@ -792,7 +1250,7 @@ mod tests {
 
         state.acp_supervisor.test_remove_worker(id).await;
         let released = reap_rate_limit_resumes(&state, &mut attempted, &HashSet::new()).await;
-        assert!(released.contains(id) && !attempted.contains(id));
+        assert!(released.contains_key(id) && !attempted.contains(id));
         let queued = state.instances.read().await[0]
             .pending_initial_turn
             .as_ref()
@@ -853,7 +1311,7 @@ mod tests {
 
         store.test_set_writes_failing(false);
         let released = reap_rate_limit_resumes(&state, &mut attempted, &none).await;
-        assert!(released.contains(id));
+        assert!(released.contains_key(id));
         assert!(!attempted.contains(id));
         assert_eq!(pending_turn(&state, id).await, Some(true));
         let seq_of = |wanted: fn(&Event) -> bool| {
@@ -958,7 +1416,7 @@ mod tests {
                 "{label}: a refused continuation must not spend a redelivery"
             );
             assert!(
-                !attempted.contains(&id) && released.contains(&id),
+                !attempted.contains(&id) && released.contains_key(&id),
                 "{label}: the queued prompt has no other route to a worker"
             );
         }
@@ -1341,7 +1799,7 @@ mod tests {
         assert_eq!(auto_resumed_breadcrumbs(&state, id), 0);
 
         let released = reap_rate_limit_resumes(&state, &mut attempted, &HashSet::new()).await;
-        assert!(released.contains(id), "the timed resume takes over");
+        assert!(released.contains_key(id), "the timed resume takes over");
         assert_eq!(auto_resumed_breadcrumbs(&state, id), 1);
         assert_eq!(pending_turn(&state, id).await, Some(true));
     }
@@ -1481,7 +1939,7 @@ mod tests {
 
             let got = reap_rate_limit_resumes(&state, &mut attempted, &HashSet::new()).await;
 
-            assert_eq!(got.contains(id), released, "{id}");
+            assert_eq!(got.contains_key(id), released, "{id}");
         }
     }
 
@@ -1565,7 +2023,7 @@ mod tests {
 
         let released = reap_rate_limit_resumes(&state, &mut attempted, &HashSet::new()).await;
         assert!(
-            !released.contains(id),
+            !released.contains_key(id),
             "with no account row yet, the inherited reset still holds the session parked"
         );
 

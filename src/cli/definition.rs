@@ -70,7 +70,10 @@ pub struct Cli {
     #[arg(long, global = true, value_parser = parse_daemon_url)]
     pub daemon_url: Option<String>,
 
-    /// Fail instead of starting a local daemon when none is running
+    /// Disable local Daemon autostart
+    ///
+    /// Without a Daemon, Daemon-backed CLI commands fail and the local TUI
+    /// shows start and reconnect guidance.
     ///
     /// Also read from `AOE_NO_AUTOSTART=1`. Has no effect with `--daemon-url`
     /// or `AOE_DAEMON_URL`, which never start a daemon.
@@ -107,9 +110,9 @@ pub enum Commands {
     /// Initialize .agent-of-empires/config.toml in a repository
     Init(InitArgs),
 
-    /// Configure the default Structured view in one run: the bundled aoe-agent
-    /// adapter, structured view as the new-session default, and the Otari steps
-    /// when no provider key is present. Never overwrites a value you set.
+    /// Configure the default Structured view in one run: Pi through the
+    /// `pi-acp` adapter, structured view as the new-session default. Never
+    /// overwrites a value you set.
     Setup(SetupArgs),
 
     /// List all sessions

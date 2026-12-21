@@ -10,13 +10,21 @@ use crate::acp::agent_policy::AgentPolicy;
 use crate::acp::agent_registry::{AgentRegistry, AgentSpec, SpawnSpec};
 use crate::session::config::repo_config::resolve_config_with_repo_or_warn;
 
+fn missing_agent(name: &str) -> SupervisorError {
+    if name.trim() == crate::acp::agent_registry::RETIRED_BUNDLED_AGENT {
+        SupervisorError::AgentRetired(name.trim().into())
+    } else {
+        SupervisorError::UnknownAgent(name.into())
+    }
+}
+
 impl<S: BroadcastSink> Supervisor<S> {
     pub async fn resolve_agent(&self, name: &str) -> Result<AgentSpec, SupervisorError> {
         self.registry_snapshot()
             .await
             .get(name)
             .cloned()
-            .ok_or_else(|| SupervisorError::UnknownAgent(name.into()))
+            .ok_or_else(|| missing_agent(name))
     }
 
     /// Resolve `name` against `registry` and the session's config, see
@@ -34,7 +42,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         registry
             .resolve_spec(name, config)
             .map_err(SupervisorError::InvalidAgentCommand)?
-            .ok_or_else(|| SupervisorError::UnknownAgent(name.into()))
+            .ok_or_else(|| missing_agent(name))
     }
 
     /// Pick the agent name to spawn for an instance's tool.
@@ -120,7 +128,7 @@ impl<S: BroadcastSink> Supervisor<S> {
 /// The agent a session's prompts are classified as: its worker's registry key, or for a session
 /// with no worker, the agent its next spawn picks.
 #[derive(Debug, Clone)]
-pub(crate) enum SessionAgent {
+pub enum SessionAgent {
     Worker(String),
     Next {
         tool: String,
@@ -130,15 +138,15 @@ pub(crate) enum SessionAgent {
 
 /// The agent a turn was classified for and the execution that classified it.
 #[derive(Debug, Clone)]
-pub(crate) struct Classified {
-    pub(crate) agent: String,
-    pub(crate) execution: crate::acp::agent_profiles::Execution,
+pub struct Classified {
+    pub agent: String,
+    pub execution: crate::acp::agent_profiles::Execution,
 }
 
 impl Classified {
     /// This pin with [`crate::acp::agent_profiles::live_execution`] applied under the session's
     /// configuration from `profile` and `project_path`. A built-in agent skips the read.
-    pub(crate) async fn live(self, profile: &str, project_path: &Path) -> Classified {
+    pub async fn live(self, profile: &str, project_path: &Path) -> Classified {
         if crate::acp::agent_profiles::is_builtin(&self.agent) {
             return self;
         }
@@ -156,7 +164,7 @@ impl Classified {
     }
 
     /// The execution for a plugin's message: only an alias core drives for the agent resets.
-    pub(crate) async fn for_plugin_message(
+    pub async fn for_plugin_message(
         self,
         profile: &str,
         project_path: &Path,
@@ -177,7 +185,7 @@ impl Classified {
 
 impl SessionAgent {
     /// The agent and its execution under resolved configuration, with any declared reset alias.
-    pub(crate) fn classify_with(
+    pub fn classify_with(
         &self,
         registry: &AgentRegistry,
         session_config: &crate::session::config::SessionConfig,
@@ -202,7 +210,7 @@ impl SessionAgent {
 
     /// [`Self::classify_with`] for a session whose configuration resolves
     /// from `profile` and `project_path`. A worker on a built-in row skips the configuration read.
-    pub(crate) async fn classify(self, profile: &str, project_path: &Path) -> Classified {
+    pub async fn classify(self, profile: &str, project_path: &Path) -> Classified {
         let registry = AgentRegistry::with_defaults();
         let fallback = match &self {
             Self::Worker(key) if registry.builtin_row(key).is_some() => {
@@ -259,10 +267,7 @@ fn command_matches_binary(command: &str, binary: &str) -> bool {
 }
 
 /// Command override from a persisted launch command; `None` keeps the registry default.
-pub(crate) fn command_override_for_spawn(
-    tool: &str,
-    command: &str,
-) -> Option<AgentCommandOverride> {
+pub fn command_override_for_spawn(tool: &str, command: &str) -> Option<AgentCommandOverride> {
     let command = command.trim();
     (!command.is_empty()).then(|| AgentCommandOverride {
         logical_tool: tool.to_string(),
@@ -273,7 +278,7 @@ pub(crate) fn command_override_for_spawn(
 /// Overlay an instance command override onto a registry spec, keeping the
 /// registry args after the override's own. Skipped unless the spec is the
 /// logical tool's own built-in adapter binary.
-pub(crate) fn apply_agent_command_override(
+pub fn apply_agent_command_override(
     selected_agent: &str,
     spec_from_registry: bool,
     ovr: &AgentCommandOverride,

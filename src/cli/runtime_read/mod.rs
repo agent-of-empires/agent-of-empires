@@ -118,7 +118,7 @@ pub fn read_sentence(code: &str) -> String {
         return "daemon read: protocol_mismatch\nClient and daemon protocol versions differ. Restart the target daemon on its host with `aoe serve --restart` (or its service manager); update that host's aoe installation if needed.\n".into();
     }
     if code == "cityhall_mode" {
-        return "daemon read: cityhall_mode\nCityHall mode disables runtime CLI reads on this Daemon. This is a mode restriction, not an authentication failure. Check the deployment mode with its administrator; retrying authentication will not enable these reads.\n".into();
+        return "daemon read: cityhall_mode\nCityHall mode refuses runtime CLI reads from this caller. This is a mode restriction, not an authentication failure. Check the deployment mode with its administrator; retrying authentication will not enable these reads.\n".into();
     }
     if matches!(code, "peer_identity" | "marker_identity") {
         return format!("daemon read: {code}\nThe Daemon identity could not be verified. Check the expected Daemon, app/build namespace and CLI/Daemon versions. For local connections, inspect socket and publication ownership through the Daemon's manager. Do not remove publication artifacts or start another Daemon while ownership is uncertain.\n");
@@ -330,7 +330,7 @@ async fn finish(
                 error.exact = Some(format!(
                     "daemon read: {}\nThe local Daemon's runtime read is unavailable. \
                      Check its mode, CLI/Daemon versions and publication diagnostics. \
-                     CityHall mode disables runtime reads. When appropriate, restart the local \
+                     When appropriate, restart the local \
                      Daemon through its service manager or `aoe serve --restart`, then retry. \
                      Local storage is never used as a fallback.\n",
                     error.code

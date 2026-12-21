@@ -536,6 +536,10 @@ pub const MAX_SCREENSHOTS: usize = 8;
 
 /// The first schema with `terminal` on a page.
 const PAGE_TERMINAL_API_VERSION: u32 = 61;
+/// The first schema with `files` on a page.
+const PAGE_FILES_API_VERSION: u32 = 63;
+/// The first schema with `web_images` on a page.
+const PAGE_WEB_IMAGES_API_VERSION: u32 = 64;
 
 const SCREENSHOT_EXTENSIONS: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
 
@@ -662,9 +666,15 @@ pub struct UiContribution {
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
-    /// Plugin-relative path to the page's self-contained HTML file.
+    /// Plugin-relative path to the page's HTML file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry: Option<String>,
+    /// `page` only: the plugin-relative folder whose scripts, styles, images and fonts the page may load.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<String>,
+    /// `page` only: the page may load `https:` images while its plugin is featured.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub web_images: bool,
     /// `page` only: the dashboard hands the page the `?link=` value of its URL.
     #[serde(default, skip_serializing_if = "is_false")]
     pub deep_link: bool,
@@ -2074,6 +2084,23 @@ fn validate_agent_declaration(
                     ),
                 format!("agent_integrations[{i}].launch.capture combination is not supported"),
             );
+            if capture.preassign {
+                check(
+                    matches!(
+                        &launch.resume,
+                        Some(AgentResumeDeclaration::FlagPair { .. })
+                    ),
+                    format!(
+                        "agent_integrations[{i}].launch.capture.preassign requires resume kind = \"flag_pair\""
+                    ),
+                );
+                check(
+                    capture.backend == crate::agent_integration::AgentCaptureBackend::ExtensionSidecar,
+                    format!(
+                        "agent_integrations[{i}].launch.capture.preassign requires backend = \"extension_sidecar\"; omp resume needs a transcript path a minted id lacks"
+                    ),
+                );
+            }
         }
     }
     if integration.detection.is_some() {
@@ -2252,6 +2279,29 @@ impl PluginManifest {
             .iter()
             .find(|u| u.slot == UiSlot::Page && u.id == id)
             .and_then(|u| u.entry.as_deref())
+    }
+
+    /// The declared `files` folder of page `id`, if it has one.
+    pub fn page_files(&self, id: &str) -> Option<&str> {
+        self.ui
+            .iter()
+            .find(|u| u.slot == UiSlot::Page && u.id == id)
+            .and_then(|u| u.files.as_deref())
+    }
+
+    /// Whether page `id` asks for `https:` images.
+    pub fn page_web_images(&self, id: &str) -> bool {
+        self.ui
+            .iter()
+            .any(|u| u.slot == UiSlot::Page && u.id == id && u.web_images)
+    }
+
+    /// The `files` folders of all pages.
+    pub fn page_folders(&self) -> impl Iterator<Item = &str> {
+        self.ui
+            .iter()
+            .filter(|u| u.slot == UiSlot::Page)
+            .filter_map(|u| u.files.as_deref())
     }
 
     /// The command of page `id`'s terminal view, program first.
@@ -2628,6 +2678,17 @@ impl PluginManifest {
                         }),
                 format!(
                     "agent_integrations[{i}].launch.capture.backend = \"extension_sidecar\" requires api_version >= 34"
+                ),
+            );
+            check(
+                self.api_version >= 62
+                    || !integration
+                        .launch
+                        .as_ref()
+                        .and_then(|launch| launch.capture.as_ref())
+                        .is_some_and(|capture| capture.preassign),
+                format!(
+                    "agent_integrations[{i}].launch.capture.preassign requires api_version >= 62"
                 ),
             );
             let pane_rules = integration
@@ -3267,13 +3328,15 @@ impl PluginManifest {
                     u.title.is_none()
                         && u.icon.is_none()
                         && u.entry.is_none()
+                        && u.files.is_none()
+                        && !u.web_images
                         && !u.deep_link
                         && u.placement.is_none()
                         && !u.split_view
                         && u.visible_when.is_none()
                         && u.terminal.is_empty(),
                     format!(
-                        "ui[{i}]: title, icon, entry, deep_link, placement, split_view, visible_when and terminal are only valid on a page slot"
+                        "ui[{i}]: title, icon, entry, files, web_images, deep_link, placement, split_view, visible_when and terminal are only valid on a page slot"
                     ),
                 );
                 continue;
@@ -3290,6 +3353,20 @@ impl PluginManifest {
                         .map(|s| s.value_type)
                         .eq([SettingType::Bool]),
                     format!("ui[{i}].visible_when {key:?} must name a bool setting this plugin declares once"),
+                );
+            }
+            check(
+                !u.web_images || self.api_version >= PAGE_WEB_IMAGES_API_VERSION,
+                format!("ui[{i}].web_images requires api_version >= {PAGE_WEB_IMAGES_API_VERSION}"),
+            );
+            if let Some(folder) = &u.files {
+                check(
+                    self.api_version >= PAGE_FILES_API_VERSION,
+                    format!("ui[{i}].files requires api_version >= {PAGE_FILES_API_VERSION}"),
+                );
+                check(
+                    in_tree_path_ok(folder) && !folder.split('/').any(|seg| seg == "."),
+                    format!("ui[{i}].files must be a folder inside the plugin, not {folder:?}"),
                 );
             }
             if let Some(program) = u.terminal.first() {
@@ -3903,6 +3980,68 @@ mod tests {
                 "text the approval would hide",
                 page(r#"["v", "a\u202eb"]"#),
                 "must be printable ASCII",
+            ),
+        ]);
+    }
+
+    #[test]
+    fn page_files_names_a_folder_inside_the_plugin() {
+        let ui = |api: u32, slot: &str, files: &str| {
+            let page = if slot == "page" {
+                "title = \"B\"\nentry = \"x.html\"\n"
+            } else {
+                ""
+            };
+            format!(
+                "{HEAD}{api}\n\n[[ui]]\nslot = \"{slot}\"\nid = \"b\"\n{page}files = \"{files}\"\n"
+            )
+        };
+        const API: u32 = PAGE_FILES_API_VERSION;
+        let m = PluginManifest::from_toml_str(&ui(API, "page", "dist/b")).expect("parses");
+        assert_eq!(m.page_files("b"), Some("dist/b"));
+        let inside = "must be a folder inside the plugin";
+        rejects(&[
+            (
+                "before its api_version",
+                ui(API - 1, "page", "dist"),
+                "files requires api_version >= ",
+            ),
+            (
+                "on another slot",
+                ui(API, "card", "dist"),
+                "only valid on a page slot",
+            ),
+            ("a parent", ui(API, "page", "dist/../.."), inside),
+            ("an absolute path", ui(API, "page", "/etc"), inside),
+            ("the whole plugin", ui(API, "page", "."), inside),
+        ]);
+    }
+
+    #[test]
+    fn web_images_is_asked_for_by_a_page_from_its_api_version() {
+        let ui = |api: u32, slot: &str| {
+            let page = if slot == "page" {
+                "title = \"B\"\nentry = \"x.html\"\n"
+            } else {
+                ""
+            };
+            format!(
+                "{HEAD}{api}\n\n[[ui]]\nslot = \"{slot}\"\nid = \"b\"\n{page}web_images = true\n"
+            )
+        };
+        const API: u32 = PAGE_WEB_IMAGES_API_VERSION;
+        let m = PluginManifest::from_toml_str(&ui(API, "page")).expect("parses");
+        assert!(m.page_web_images("b") && !m.page_web_images("other"));
+        rejects(&[
+            (
+                "before its api_version",
+                ui(API - 1, "page"),
+                "web_images requires api_version >= ",
+            ),
+            (
+                "on another slot",
+                ui(API, "card"),
+                "only valid on a page slot",
             ),
         ]);
     }

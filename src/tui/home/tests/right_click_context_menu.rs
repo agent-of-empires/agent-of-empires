@@ -335,30 +335,19 @@ fn right_click_session_menu_offers_snooze_and_fork() {
     }
 }
 
-/// Clicks that open neither a menu nor a dialog. Left-click on empty sidebar space is
-/// deliberately low-stakes outside live mode (right-click owns New Session), a real row
-/// defers to the regular click path, and any non-live overlay gates both handlers.
+/// Clicks that open neither a menu nor a dialog.
 #[test]
 #[serial]
 fn sidebar_clicks_that_open_nothing() {
     type Click = fn(&mut HomeView) -> bool;
     // Sessions occupy inner rows 0 and 1 (y=1, y=2); y=5 is empty list space, y=50 is
     // past the list.
-    let cases: [(&str, bool, Click); 6] = [
+    let cases: [(&str, bool, Click); 3] = [
         ("right-click past the list", false, |v| {
             v.handle_right_click(5, 50)
         }),
         ("right-click under an overlay", true, |v| {
             v.handle_right_click(5, 1)
-        }),
-        ("empty-space click", false, |v| {
-            v.handle_empty_list_click(5, 5)
-        }),
-        ("empty-list click on a real row", false, |v| {
-            v.handle_empty_list_click(5, 1)
-        }),
-        ("empty-space click under an overlay", true, |v| {
-            v.handle_empty_list_click(5, 5)
         }),
         ("menu click with no menu open", false, |v| {
             v.handle_context_menu_click(5, 5)
@@ -372,31 +361,6 @@ fn sidebar_clicks_that_open_nothing() {
         assert!(env.view.context_menu.is_none(), "{label}");
         assert!(env.view.new_dialog.is_none(), "{label}");
     }
-}
-
-#[test]
-#[serial]
-fn left_click_on_empty_sidebar_in_live_mode_exits_live_mode() {
-    // Quick-exit gesture: with live-send active, a click on the empty sidebar drops out of
-    // live mode, mirroring Ctrl+Q for users who came in by clicking.
-    let mut env = create_test_env_with_sessions(2);
-    setup_inner(&mut env);
-    use crate::tui::home::live_send;
-    env.view.live_send = Some(live_send::LiveSendState {
-        session_id: "fake".to_string(),
-        title: "fake".to_string(),
-        tmux_name: "aoe_test_empty_click_exit_live".to_string(),
-        target: live_send::LiveSendTarget::Agent,
-        exit_chords: live_send::parse_chord_list(live_send::DEFAULT_EXIT_CHORD),
-        leader: None,
-    });
-    assert!(env.view.live_send.is_some());
-    assert!(env.view.handle_empty_list_click(5, 5));
-    assert!(
-        env.view.live_send.is_none(),
-        "click on empty sidebar should exit live mode"
-    );
-    assert!(env.view.new_dialog.is_none());
 }
 
 #[test]

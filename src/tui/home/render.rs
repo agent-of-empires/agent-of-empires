@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use rattles::presets::prelude as spinners;
 
 use super::bindings::ActionId;
+use super::hover_preview::HoverBody;
 use super::update_bar::UpdateBar;
 use super::{
     get_indent, live_send, DragKind, HomeView, TerminalMode, ViewMode, ICON_ARCHIVED_SECTION,
@@ -250,7 +251,7 @@ pub(super) fn split_preview_rects(inner: Rect, terminal_percent: u16) -> Option<
 
 /// Pane lines to capture for the preview, accounting for the scrollback offset plus a
 /// buffer so moderate scrolls don't force a fresh capture on every wheel tick.
-fn capture_lines_for(height: u16, scroll_offset: u16) -> usize {
+pub(super) fn capture_lines_for(height: u16, scroll_offset: u16) -> usize {
     // Off the live edge: capture the whole scrollback once so the snapshot stays put. A
     // window that grew per notch was re-anchored to the advancing live edge on every
     // capture, yanking the text under the reader toward the tail. `scroll_exceeds_cache`
@@ -1359,6 +1360,8 @@ impl HomeView {
         {
             self.handle_drag_end();
         }
+        // The prompt is the selected Session's, so a hover preview leaves the row blank.
+        let last_prompt = last_prompt.filter(|_| self.hover_preview.shown.is_none());
         if let (Some(idx), Some(text)) = (last_prompt_idx, last_prompt.as_deref()) {
             self.render_last_prompt_footer(frame, main_chunks[idx], theme, text);
         }
@@ -1391,17 +1394,12 @@ impl HomeView {
 
         // Render dialogs on top
         if self.show_help {
-            let live_on_enter = self.help_live_on_enter().unwrap_or(matches!(
-                self.profile_default_attach_mode,
-                crate::session::AttachMode::LiveSend
-            ));
             HelpOverlay::render(
                 frame,
                 area,
                 theme,
                 self.sort_order,
                 self.strict_hotkeys,
-                live_on_enter,
                 &mut self.help_scroll,
             );
         }
@@ -1742,7 +1740,9 @@ impl HomeView {
         }
         self.render_web_link(frame, area, borders, title_end, theme);
 
-        if !self.has_instances() && !self.has_any_groups() && self.flat_items.is_empty() {
+        let plugin_rows_only =
+            (self.flat_items.iter()).all(|i| matches!(i, Item::PluginPage { .. }));
+        if !self.has_instances() && !self.has_any_groups() && plugin_rows_only {
             let empty_text = vec![
                 Line::from(""),
                 Line::from("No sessions yet").style(Style::default().fg(theme.dimmed)),
@@ -1751,8 +1751,16 @@ impl HomeView {
                 Line::from("or 'aoe add .'").style(Style::default().fg(theme.hint)),
             ];
             let para = Paragraph::new(empty_text).alignment(Alignment::Center);
-            frame.render_widget(para, inner);
-            return;
+            let rows = (self.flat_items.len() as u16).min(inner.height);
+            let below = Rect {
+                y: inner.y + rows,
+                height: inner.height - rows,
+                ..inner
+            };
+            frame.render_widget(para, below);
+            if rows == 0 {
+                return;
+            }
         }
 
         // Split the inner area into the scrolling workspace list, an optional
@@ -2629,7 +2637,14 @@ impl HomeView {
         if let Some(state) = &self.live_send {
             return Some(state.tmux_name.clone());
         }
-        let id = self.selected_session.as_ref()?;
+        if let Some(page) = self.plugin_page_at_cursor() {
+            return page.tmux_session.clone();
+        }
+        self.pane_tmux_name(self.selected_session.as_deref()?)
+    }
+
+    /// The tmux session the current view mode shows for `id`.
+    pub(super) fn pane_tmux_name(&self, id: &str) -> Option<String> {
         let inst = self.get_instance(id)?;
         let name = match &self.view_mode {
             ViewMode::Structured => {
@@ -2987,7 +3002,9 @@ impl HomeView {
             } else {
                 TerminalMode::Host
             };
+            let on_page = self.plugin_page_at_cursor().is_some();
             let cache = match &self.view_mode {
+                _ if on_page => &mut self.plugin_page_cache,
                 ViewMode::Structured => &mut self.preview_cache,
                 ViewMode::Tool(_) => &mut self.tool_preview_cache,
                 ViewMode::Terminal => match terminal_mode {
@@ -3034,7 +3051,7 @@ impl HomeView {
         height: u16,
         select: fn(&mut Self) -> &mut super::PreviewCache,
     ) {
-        let Some(id) = self.selected_session.clone() else {
+        let Some(id) = self.preview_owner() else {
             return;
         };
         // Drop a cache documenting a different pane than the one displayed: only worker
@@ -3181,10 +3198,9 @@ impl HomeView {
             .passive_pane_synced
             .iter()
             .filter(|(id, synced)| {
-                let Some(inst) = self.get_instance(id) else {
+                let Some(name) = self.passive_tmux_name(id) else {
                     return false;
                 };
-                let name = crate::tmux::Session::resolve_name_for_display(id, &inst.title);
                 match crate::tmux::observed_window_size_from_cache(&name) {
                     Some((observed, at)) => passive_synced_contradicted(synced, observed, at),
                     None => false,
@@ -3274,7 +3290,10 @@ impl HomeView {
             self.preview_wake.notify_one();
             return;
         }
-        let live_session = self.live_send.as_ref().map(|live| live.session_id.clone());
+        let live_session = self
+            .live_send
+            .as_ref()
+            .and_then(|live| live.session_id.clone());
         let selected = self.selected_session.clone();
         for (id, cols, rows) in wants {
             if Some(id.as_str()) == exclude || Some(id.as_str()) == live_session.as_deref() {
@@ -3319,13 +3338,75 @@ impl HomeView {
         }
     }
 
-    pub(super) fn refresh_preview_cache_if_needed(&mut self, width: u16, height: u16) {
-        // Forward an agent's OSC 52 copy to the host clipboard (#2420): the VT reader
-        // extracts it from the raw pane stream, the capture worker relays it here, and
-        // `copy_to_clipboard` delivers it as drag-select copies do. Applied on the render
-        // thread so the re-emitted escape can't interleave with a frame flush. Drained
-        // unconditionally but gated at the forward, so a copy arriving while the setting
-        // is off is discarded rather than parked to clobber the clipboard later.
+    /// Outside live-send nothing keeps the pane sized to the preview: a full-screen program
+    /// stays at the size of whatever terminal it was last attached from, so the
+    /// bottom-anchored capture clips its top rows. Resize the detached pane to the output
+    /// geometry for a WYSIWYG preview, deduped per (key, w, h) so the 250ms poll doesn't
+    /// SIGWINCH-storm the program. The dedup is invalidated on attach and on live enter/exit,
+    /// where the real window size changes. `key` is as in [`Self::passive_tmux_name`].
+    fn sync_passive_pane(&mut self, key: String, width: u16, height: u16) {
+        if self.live_send.is_some() || width == 0 || height == 0 {
+            return;
+        }
+        let want = (key, width, height);
+        let synced = self
+            .passive_pane_synced
+            .get(&want.0)
+            .map(|s| (want.0.clone(), s.cols, s.rows));
+        match passive_resize_step(&want, synced.as_ref(), self.preview_pane_pending.as_ref()) {
+            PassiveResizeStep::InSync => {
+                crate::tmux::cancel_pending_passive_resize(&want.0);
+                self.passive_pane_queued.remove(&want.0);
+                self.preview_pane_pending = None;
+            }
+            PassiveResizeStep::Arm => {
+                self.preview_pane_pending = Some(want);
+                // Nudge the event loop so the confirming refresh isn't left to
+                // the next natural wake: an idle home view can go ~5s between
+                // draws, and the debounce would hold a real resize that long. On
+                // the nudged frame a genuine change fires and a one-frame toast
+                // transient lands back InSync without touching tmux.
+                self.preview_wake.notify_one();
+            }
+            PassiveResizeStep::Fire => {
+                // The tmux work runs on the resize worker, never paint, and
+                // re-runs the attach, size-owner and existence gates. The pending
+                // slot stays armed until completion adopts the dedup, so a session
+                // that does not exist yet retries once started.
+                if let Some(session_name) = self.passive_tmux_name(&want.0) {
+                    crate::tmux::queue_passive_resize(crate::tmux::PassiveResizeIntent {
+                        session_id: want.0.clone(),
+                        session_name,
+                        cols: want.1,
+                        rows: want.2,
+                        // The user is viewing this pane; its
+                        // resize goes ahead of queued fleet work.
+                        priority: true,
+                    });
+                    self.passive_pane_queued.insert(want.0, (want.1, want.2));
+                }
+            }
+        }
+    }
+
+    /// The tmux session a passive-resize key stands for: a session's ID, or the tmux name of a
+    /// plugin page's view, which belongs to no session.
+    fn passive_tmux_name(&self, key: &str) -> Option<String> {
+        match self.get_instance(key) {
+            Some(inst) => Some(crate::tmux::Session::resolve_name_for_display(
+                key,
+                &inst.title,
+            )),
+            None => key
+                .starts_with(crate::tmux::PAGE_PREFIX)
+                .then(|| key.to_owned()),
+        }
+    }
+
+    /// Forward the shown program's OSC 52 copy to the host clipboard (#2420). Called on the render
+    /// thread, so the re-emitted escape can't interleave with a frame flush. A copy that arrives
+    /// while the setting is off is dropped, not kept to clobber the clipboard later.
+    fn forward_clipboard(&self) {
         if let Some(text) = self
             .preview_capture_worker
             .as_ref()
@@ -3335,69 +3416,19 @@ impl HomeView {
                 crate::tui::clipboard::copy_to_clipboard(&text);
             }
         }
+    }
+
+    pub(super) fn refresh_preview_cache_if_needed(&mut self, width: u16, height: u16) {
+        self.forward_clipboard();
         // LiveCaptureWorker is the only capture source and runs off paint, so the
         // preview_apply_us metric covers moving the newest frame into the cache, not tmux
         // capture latency.
-        let in_live = self.live_send.is_some();
         // Passive completions were adopted by `reconcile_passive_fleet` earlier this
         // frame, so the live-dedup invalidation for a resize that raced live entry is
         // already in place for the sizing below.
         self.resize_live_pane_if_target(live_send::LiveSendTarget::Agent, width, height);
-        // Outside live-send nothing keeps the agent's pane sized to the preview: a
-        // full-screen agent stays at the size of whatever terminal it was last attached
-        // from, so the bottom-anchored capture clips its top rows. Resize the detached
-        // pane to the output geometry for a WYSIWYG preview, deduped per (session, w, h)
-        // so the 250ms poll doesn't SIGWINCH-storm the agent. The dedup is invalidated on
-        // attach and on live enter/exit, where the real window size changes.
-        if !in_live && width > 0 && height > 0 {
-            if let Some(id) = self.selected_session.clone() {
-                let want = (id, width, height);
-                let synced = self
-                    .passive_pane_synced
-                    .get(&want.0)
-                    .map(|s| (want.0.clone(), s.cols, s.rows));
-                match passive_resize_step(
-                    &want,
-                    synced.as_ref(),
-                    self.preview_pane_pending.as_ref(),
-                ) {
-                    PassiveResizeStep::InSync => {
-                        crate::tmux::cancel_pending_passive_resize(&want.0);
-                        self.passive_pane_queued.remove(&want.0);
-                        self.preview_pane_pending = None;
-                    }
-                    PassiveResizeStep::Arm => {
-                        self.preview_pane_pending = Some(want);
-                        // Nudge the event loop so the confirming refresh isn't left to
-                        // the next natural wake: an idle home view can go ~5s between
-                        // draws, and the debounce would hold a real resize that long. On
-                        // the nudged frame a genuine change fires and a one-frame toast
-                        // transient lands back InSync without touching tmux.
-                        self.preview_wake.notify_one();
-                    }
-                    PassiveResizeStep::Fire => {
-                        // The tmux work runs on the resize worker, never paint, and
-                        // re-runs the attach, size-owner and existence gates. The pending
-                        // slot stays armed until completion adopts the dedup, so a session
-                        // that does not exist yet retries once started.
-                        if let Some(inst) = self.get_instance(&want.0) {
-                            crate::tmux::queue_passive_resize(crate::tmux::PassiveResizeIntent {
-                                session_id: want.0.clone(),
-                                session_name: crate::tmux::Session::resolve_name_for_display(
-                                    &want.0,
-                                    &inst.title,
-                                ),
-                                cols: want.1,
-                                rows: want.2,
-                                // The user is viewing this session; its
-                                // resize goes ahead of queued fleet work.
-                                priority: true,
-                            });
-                            self.passive_pane_queued.insert(want.0, (want.1, want.2));
-                        }
-                    }
-                }
-            }
+        if let Some(id) = self.selected_session.clone() {
+            self.sync_passive_pane(id, width, height);
         }
 
         // The capture worker is the only capture source; with nothing new the cache keeps
@@ -3464,6 +3495,7 @@ impl HomeView {
     /// indicator and the drag-select copy so they read what the renderer painted.
     pub(super) fn active_preview_cache(&self) -> &super::PreviewCache {
         match &self.view_mode {
+            _ if self.plugin_page_at_cursor().is_some() => &self.plugin_page_cache,
             ViewMode::Structured => &self.preview_cache,
             ViewMode::Tool(_) => &self.tool_preview_cache,
             ViewMode::Terminal => {
@@ -3510,8 +3542,170 @@ impl HomeView {
         self.active_preview_cache().captured_lines
     }
 
+    /// The view on screen, unless it is the agent's.
+    fn preview_view_label(&self) -> Option<String> {
+        match &self.view_mode {
+            ViewMode::Structured => None,
+            ViewMode::Terminal => Some("terminal".to_owned()),
+            ViewMode::Tool(name) => Some(name.clone()),
+        }
+    }
+
+    /// The preview's title: the session with its status icon, plus the view.
+    fn preview_title(
+        &self,
+        inst: &crate::session::Instance,
+        title_color: Color,
+        theme: &Theme,
+    ) -> Line<'static> {
+        let idle_age = inst.idle_age();
+        let is_fresh_idle = matches!(idle_age, Some(age) if age < self.idle_decay_window);
+        // An archived/trashed row is parked and its body renders the
+        // placeholder, so force the title icon to the stopped glyph:
+        // a stale pre-poll status could otherwise show a live spinner.
+        // Error/Deleting are live delete-op states and keep their icon.
+        let (icon, icon_color) = if (inst.is_archived() || inst.is_trashed())
+            && !matches!(inst.status, Status::Error | Status::Deleting)
+        {
+            (ICON_STOPPED, theme.dimmed)
+        } else if inst.is_shown_dormant() {
+            // Dormant (idle-reaped, resumable) structured worker;
+            // distinct glyph + dim amber. See #2250.
+            (ICON_DORMANT, theme.dormant())
+        } else {
+            match inst.status {
+                Status::Running => (spinner_running(&inst.created_at), theme.running),
+                Status::Waiting => (spinner_waiting(&inst.created_at), theme.waiting),
+                Status::Idle if is_fresh_idle => (
+                    spinner_idle_fresh(&inst.created_at, inst.idle_entered_at),
+                    theme.idle_color_at_age(idle_age, self.idle_decay_window),
+                ),
+                Status::Idle => (
+                    ICON_IDLE,
+                    theme.idle_color_at_age(idle_age, self.idle_decay_window),
+                ),
+                Status::Unknown => (ICON_UNKNOWN, theme.waiting),
+                Status::Stopped => (ICON_STOPPED, theme.dimmed),
+                Status::Error => (ICON_ERROR, theme.error),
+                Status::Starting => (spinner_starting(&inst.created_at), theme.dimmed),
+                Status::Deleting => (ICON_DELETING, theme.waiting),
+                Status::Creating => (spinner_starting(&inst.created_at), theme.accent),
+            }
+        };
+        let mut spans = vec![
+            Span::raw(" "),
+            Span::styled(icon, Style::default().fg(icon_color)),
+            Span::raw(" "),
+            Span::styled(inst.title.clone(), Style::default().fg(title_color).bold()),
+        ];
+        if let Some(view) = self.preview_view_label() {
+            spans.push(Span::styled(
+                format!(" \u{00b7} {view}"),
+                Style::default().fg(title_color),
+            ));
+        }
+        spans.push(Span::raw(" "));
+        Line::from(spans)
+    }
+
+    /// Paint the row under the pointer instead of the selected Session. The geometry that
+    /// clicks, scrolling and selection read keeps describing the selected one.
+    fn render_hover_preview(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) -> bool {
+        let Some(id) = self.hover_preview_session() else {
+            return false;
+        };
+        let Some((title, body, info_height)) = self.get_instance(&id).map(|inst| {
+            (
+                self.preview_title(inst, theme.title, theme),
+                self.hover_preview_body(inst),
+                match self.view_mode {
+                    ViewMode::Structured => preview::agent_info_height(inst),
+                    ViewMode::Terminal | ViewMode::Tool(_) => preview::terminal_info_height(inst),
+                },
+            )
+        }) else {
+            return false;
+        };
+        let compact = responsive::is_narrow(area.width, self.narrow_breakpoint);
+        let mut block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(theme.border))
+            .padding(Padding::horizontal(1));
+        const HINT: &str = " pointer preview ";
+        if title.width() + HINT.len() + 3 <= area.width as usize {
+            let hint = Span::styled(HINT, Style::default().fg(theme.dimmed).italic());
+            block = block.title_top(Line::from(hint).right_aligned());
+        }
+        let inner = block.inner(area);
+        frame.render_widget(block.title(title), area);
+
+        let pane = match body {
+            HoverBody::Pane(pane) => pane,
+            HoverBody::Note(heading, body) => {
+                self.stop_hover_capture();
+                render_placeholder(
+                    frame,
+                    inner,
+                    theme,
+                    Placeholder {
+                        heading,
+                        body: body.into(),
+                        inst: None,
+                        hint: None,
+                        wrap: true,
+                    },
+                );
+                return true;
+            }
+        };
+        let show_info = self.show_preview_info;
+        let output = preview::PreviewLayout::compute(inner, compact, show_info, info_height).output;
+        self.refresh_hover_capture(&id, &pane, output);
+        let Some(inst) = self.get_instance(&id) else {
+            return true;
+        };
+        let cache = &self.hover_preview.cache;
+        let lines = cache
+            .parsed_text
+            .as_ref()
+            .map_or(0, |text| text.lines.len());
+        let scroll = passive_capture_scroll_offset(lines, output.height as usize, cache.cursor);
+        let cached = CachedPreview::new(cache.parsed_text.as_ref(), cache.is_pending_for(&id));
+        if matches!(self.view_mode, ViewMode::Structured) {
+            Preview::render_with_cache(
+                frame,
+                inner,
+                inst,
+                cached,
+                scroll,
+                theme,
+                self.idle_decay_window,
+                compact,
+                show_info,
+            );
+        } else {
+            Preview::render_terminal_preview(
+                frame,
+                inner,
+                inst,
+                self.auxiliary_presence_for_view(inst),
+                cached,
+                scroll,
+                theme,
+                compact,
+                show_info,
+                &super::bindings::label(ActionId::Activate, self.strict_hotkeys),
+            );
+        }
+        true
+    }
+
     /// Paint the preview and refresh geometry used by selection and live-send.
     fn render_preview(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
+        if self.render_hover_preview(frame, area, theme) {
+            return;
+        }
         self.structured_transcript_painted = false;
         if self.system_health_open {
             self.preview_outer_area = area;
@@ -3528,7 +3722,9 @@ impl HomeView {
             );
             return;
         }
-        if self.render_suggestions_pane(frame, area, theme) {
+        if self.render_suggestions_pane(frame, area, theme)
+            || self.render_plugin_page(frame, area, theme)
+        {
             return;
         }
         let compact = responsive::is_narrow(area.width, self.narrow_breakpoint);
@@ -3574,67 +3770,13 @@ impl HomeView {
 
         // The title names the selected session with its status icon, plus the view when it
         // isn't the agent's; with no session selected, just the view.
-        let view_label = match &self.view_mode {
-            ViewMode::Structured => None,
-            ViewMode::Terminal => Some("terminal".to_owned()),
-            ViewMode::Tool(name) => Some(name.clone()),
-        };
         let session_title: Option<Line> = self
             .selected_session
             .as_ref()
             .and_then(|id| self.get_instance(id))
-            .map(|inst| {
-                let idle_age = inst.idle_age();
-                let is_fresh_idle = matches!(idle_age, Some(age) if age < self.idle_decay_window);
-                // An archived/trashed row is parked and its body renders the
-                // placeholder, so force the title icon to the stopped glyph:
-                // a stale pre-poll status could otherwise show a live spinner.
-                // Error/Deleting are live delete-op states and keep their icon.
-                let (icon, icon_color) = if (inst.is_archived() || inst.is_trashed())
-                    && !matches!(inst.status, Status::Error | Status::Deleting)
-                {
-                    (ICON_STOPPED, theme.dimmed)
-                } else if inst.is_shown_dormant() {
-                    // Dormant (idle-reaped, resumable) structured worker;
-                    // distinct glyph + dim amber. See #2250.
-                    (ICON_DORMANT, theme.dormant())
-                } else {
-                    match inst.status {
-                        Status::Running => (spinner_running(&inst.created_at), theme.running),
-                        Status::Waiting => (spinner_waiting(&inst.created_at), theme.waiting),
-                        Status::Idle if is_fresh_idle => (
-                            spinner_idle_fresh(&inst.created_at, inst.idle_entered_at),
-                            theme.idle_color_at_age(idle_age, self.idle_decay_window),
-                        ),
-                        Status::Idle => (
-                            ICON_IDLE,
-                            theme.idle_color_at_age(idle_age, self.idle_decay_window),
-                        ),
-                        Status::Unknown => (ICON_UNKNOWN, theme.waiting),
-                        Status::Stopped => (ICON_STOPPED, theme.dimmed),
-                        Status::Error => (ICON_ERROR, theme.error),
-                        Status::Starting => (spinner_starting(&inst.created_at), theme.dimmed),
-                        Status::Deleting => (ICON_DELETING, theme.waiting),
-                        Status::Creating => (spinner_starting(&inst.created_at), theme.accent),
-                    }
-                };
-                let mut spans = vec![
-                    Span::raw(" "),
-                    Span::styled(icon, Style::default().fg(icon_color)),
-                    Span::raw(" "),
-                    Span::styled(inst.title.clone(), Style::default().fg(title_color).bold()),
-                ];
-                if let Some(view) = &view_label {
-                    spans.push(Span::styled(
-                        format!(" \u{00b7} {view}"),
-                        Style::default().fg(title_color),
-                    ));
-                }
-                spans.push(Span::raw(" "));
-                Line::from(spans)
-            })
+            .map(|inst| self.preview_title(inst, title_color, theme))
             .or_else(|| {
-                view_label
+                self.preview_view_label()
                     .map(|view| Line::styled(format!(" {view} "), Style::default().fg(title_color)))
             });
         let title_width = session_title.as_ref().map_or(0, Line::width);
@@ -4134,6 +4276,89 @@ impl HomeView {
         // painted. `preview_selection` is populated only during a live drag or a
         // finalized highlight, so this is otherwise a no-op.
         self.paint_preview_selection(frame, theme);
+    }
+
+    /// The preview of a plugin row: its view while the program runs, else what starts it. False
+    /// when the cursor is elsewhere.
+    fn render_plugin_page(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) -> bool {
+        let Some(page) = self.plugin_page_at_cursor().cloned() else {
+            return false;
+        };
+        if self.plugin_page_cache.session_id != self.preview_owner() {
+            self.plugin_page_cache = super::PreviewCache::default();
+            self.preview_scroll_offset = 0;
+            self.clear_preview_selection();
+        }
+        let color = if self.live_send.is_some() {
+            theme.accent
+        } else {
+            theme.terminal_border
+        };
+        let title = Line::styled(format!(" {} ", page.title), Style::default().fg(color));
+        let mut block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(color))
+            .padding(Padding::horizontal(1))
+            .title(title.bold());
+        let inner = block.inner(area);
+        let (width, height) = (inner.width, inner.height);
+        if let Some(indicator) = format_scroll_indicator(
+            self.active_captured_lines(),
+            height as usize,
+            self.preview_scroll_offset,
+        ) {
+            let style = Style::default().fg(theme.dimmed).italic();
+            block = block.title_top(Line::styled(indicator, style).right_aligned());
+        }
+        frame.render_widget(block, area);
+        self.preview_outer_area = area;
+        self.preview_area = inner;
+        self.preview_pane_area = inner;
+        self.preview_visible_rows = height as usize;
+        self.preview_text_view = crate::tui::home::PreviewTextView::default();
+        self.diff_area = Rect::default();
+
+        let running = self.displayed_pane_tmux_name();
+        self.sync_split_capture_worker(None);
+        self.sync_preview_capture_worker(running.clone());
+        let Some(tmux_name) = running else {
+            let hint = Paragraph::new(self.plugin_view_hint(&page))
+                .style(Style::default().fg(theme.dimmed))
+                .alignment(Alignment::Center);
+            frame.render_widget(hint, inner);
+            return true;
+        };
+        self.adopt_passive_resize_completions();
+        if self.active_tui_count <= 1 {
+            self.invalidate_externally_resized_panes();
+        }
+        match self.live_send.as_ref().map(|state| state.target.clone()) {
+            Some(target) => self.resize_live_pane_if_target(target, width, height),
+            None => self.sync_passive_pane(tmux_name, width, height),
+        }
+        self.forward_clipboard();
+        self.apply_worker_capture(width, height, |s| &mut s.plugin_page_cache);
+        self.plugin_page_cache.ensure_parsed();
+        if let Some(text) = &self.plugin_page_cache.parsed_text {
+            let lines = text.lines.len();
+            preview::render_scrolled_output(
+                frame,
+                inner,
+                text,
+                lines,
+                height as usize,
+                self.preview_scroll_offset,
+                Style::default().fg(theme.text),
+            );
+            self.set_preview_text_view(inner, lines);
+        }
+        if let Some(pos) = self.live_preview_cursor_pos() {
+            frame.set_cursor_position(pos);
+        }
+        self.paint_preview_links(frame.buffer_mut());
+        self.paint_preview_selection(frame, theme);
+        true
     }
 
     /// Underline the hyperlink spans on the visible preview rows: the host terminal
@@ -4684,13 +4909,16 @@ impl HomeView {
                     } else {
                         "b hide sidebar"
                     };
-                    let swap_cmd = match state.target {
+                    let session_cmds = match state.target {
                         live_send::LiveSendTarget::Terminal
-                        | live_send::LiveSendTarget::ContainerTerminal => "t agent",
-                        _ => "t terminal",
+                        | live_send::LiveSendTarget::ContainerTerminal => {
+                            " \u{00b7} t agent \u{00b7} | split"
+                        }
+                        live_send::LiveSendTarget::Page(_) => "",
+                        _ => " \u{00b7} t terminal \u{00b7} | split",
                     };
                     let menu = format!(
-                        "  {lead}:  k palette \u{00b7} {sidebar_cmd} \u{00b7} {swap_cmd} \u{00b7} | split \u{00b7} q exit "
+                        "  {lead}:  k palette \u{00b7} {sidebar_cmd}{session_cmds} \u{00b7} q exit "
                     );
                     let menu_budget = (area.width as usize)
                         .saturating_sub(unicode_width::UnicodeWidthStr::width(chip));
@@ -4743,10 +4971,10 @@ impl HomeView {
             };
             // The Ctrl+C reminder sits just before the exit chord so it reads as
             // "Ctrl+C sent to agent · <chord> to exit". Empty outside the flash window.
-            let flash = if flash_ctrl_c {
-                "Ctrl+C sent to agent \u{00b7} "
-            } else {
-                ""
+            let flash = match state.target {
+                _ if !flash_ctrl_c => "",
+                live_send::LiveSendTarget::Page(_) => "Ctrl+C sent to plugin \u{00b7} ",
+                _ => "Ctrl+C sent to agent \u{00b7} ",
             };
             let badge = self.hidden_pull_badge(theme);
             let kept_width = badge.as_ref().map_or(0, |badge| 2 + badge.width())
@@ -4907,13 +5135,9 @@ impl HomeView {
                 }
             }
 
-            // On a session row Enter and Tab are complements: `default_attach_mode` routes
-            // Enter to live-send or tmux attach and Tab does the other, so both labels resolve
-            // here and can never advertise the same action. Acp rows ignore the setting and
-            // keep the plain "Attach" label. The Suggested row takes both keys into its pane,
-            // so it advertises only Enter and the hints never repeat a label. Mirrors
-            // `HelpOverlay`'s wording.
-            // Neither row is a session: view, tool and group keys do not apply.
+            // A structured view keeps the plain "Attach" label. Mirrors `HelpOverlay`'s wording.
+            // The Suggested row and a plugin row open with both keys, so they advertise only
+            // Enter. Neither is a session: view, tool and group keys do not apply.
             let no_session_keys = self.on_suggested_row() || self.plugin_page_at_cursor().is_some();
             let (enter_action_text, tab_action_text) = match self.flat_items.get(self.cursor) {
                 Some(Item::Group {
@@ -4923,27 +5147,19 @@ impl HomeView {
                     collapsed: false, ..
                 }) => (Some("Collapse"), None),
                 Some(Item::Session { id, .. }) => {
-                    if self
-                        .get_instance(id)
-                        .is_some_and(|inst| inst.is_structured())
-                    {
+                    if self.structured_view_selected(id) {
                         (Some("Attach"), None)
-                    } else if matches!(
-                        self.default_attach_mode(id),
-                        Some(crate::session::AttachMode::LiveSend)
-                    ) {
-                        (Some("Live"), Some("Attach"))
                     } else {
-                        (Some("Attach"), Some("Live"))
+                        (Some("Live"), Some("Attach"))
                     }
                 }
                 Some(Item::Suggested { .. }) => (Some("Browse"), None),
                 Some(Item::PluginPage { page, .. }) => {
-                    let approve = page.state == TerminalPageState::NeedsApproval;
-                    (
-                        Some(if approve { "Review" } else { "Open in browser" }),
-                        None,
-                    )
+                    if page.state == TerminalPageState::NeedsApproval {
+                        (Some("Review"), None)
+                    } else {
+                        (Some("Live"), Some("Attach"))
+                    }
                 }
                 None => (None, None),
             };
@@ -4952,9 +5168,13 @@ impl HomeView {
             let takeover = self
                 .live_takeover
                 .as_ref()
-                .filter(|taken| self.selected_session.as_deref() == Some(taken.session_id.as_str()))
+                .filter(|taken| match &taken.session_id {
+                    Some(_) => self.selected_session == taken.session_id,
+                    None => self.displayed_pane_tmux_name().as_ref() == Some(&taken.tmux_name),
+                })
                 .map(|taken| taken.taker);
-            let live_key = takeover.and_then(|taker| {
+            let mut taken_back = false;
+            if let Some(taker) = takeover {
                 groups.push((
                     0,
                     None,
@@ -4963,27 +5183,23 @@ impl HomeView {
                         Style::default().fg(theme.text).bold(),
                     )],
                 ));
-                // No key hint where neither key enters live mode; the row's hints stay.
-                let (click, key) = match self.live_key(self.selected_session.as_deref()?)? {
-                    live_send::LiveKey::Tab => (
-                        ktab,
-                        super::bindings::label(ActionId::ActivateAlt, strict).replace("Ctrl+", "^"),
-                    ),
-                    live_send::LiveKey::Enter => (kenter, enter_label.clone()),
-                };
-                click?;
-                groups.push((0, click, mk(&key, "take control")));
-                Some(click)
-            });
+                // No key hint on a structured row, which has no live mode; the row's hints stay.
+                taken_back = kenter.is_some()
+                    && self
+                        .selected_session
+                        .as_deref()
+                        .is_none_or(|id| !self.structured_view_selected(id));
+                if taken_back {
+                    groups.push((0, kenter, mk(&enter_label, "take control")));
+                }
+            }
             if let (Some(enter_action_text), Some(_)) = (enter_action_text, kenter) {
-                if live_key != Some(kenter) {
+                if !taken_back {
                     groups.push((0, kenter, mk(&enter_label, enter_action_text)));
                 }
             }
             if let (Some(tab_action_text), Some(_)) = (tab_action_text, ktab) {
-                if live_key != Some(ktab) {
-                    groups.push((2, ktab, mk(&tab_label, tab_action_text)));
-                }
+                groups.push((2, ktab, mk(&tab_label, tab_action_text)));
             }
 
             if !no_session_keys {

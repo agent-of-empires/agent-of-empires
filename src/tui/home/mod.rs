@@ -6,6 +6,7 @@ mod creation;
 mod dialogs;
 #[cfg(test)]
 mod file_watch_tests;
+mod hover_preview;
 pub(crate) use icons::get_indent;
 pub(in crate::tui) mod icons;
 mod input;
@@ -19,7 +20,7 @@ mod operations;
 mod overlays;
 pub(in crate::tui) mod panes;
 mod persistence;
-mod plugin_pages;
+pub(in crate::tui) mod plugin_pages;
 mod pollers;
 mod preview;
 mod profiles;
@@ -387,7 +388,6 @@ pub struct HomeView {
     pub(super) agent_clipboard_forward: bool,
     pub(super) hyperlink_cells: crate::tui::hyperlink::SharedHyperlinks,
     pub(super) vt_live_enabled: bool,
-    pub(super) profile_default_attach_mode: crate::session::AttachMode,
     pub(super) project_group_collapsed: HashMap<String, bool>,
     pub(super) registered_projects: Vec<crate::session::Project>,
 
@@ -525,6 +525,7 @@ pub struct HomeView {
     pub(super) passive_fleet_armed: Option<Vec<(String, u16, u16)>>,
     /// Resize only when geometry repeats on two refreshes, so a one-frame toast can't resize the agent twice.
     pub(super) preview_pane_pending: Option<(String, u16, u16)>,
+    hover_preview: hover_preview::HoverPreview,
     pub(super) pending_paste: Option<String>,
     /// Input for a row whose mount is still connecting, split at each Enter.
     pub(super) pending_paste_for_structured_view: HashMap<String, PendingStructuredInput>,
@@ -566,13 +567,6 @@ pub struct HomeView {
     pub(super) search_match_index: usize,
 
     pub(super) available_tools: AvailableTools,
-    /// The bundled adapter could start a turn here, as the detection worker last
-    /// found it. Cached because the check spawns a node process.
-    pub(super) bundled_ready: bool,
-    /// What the detection worker found, for the first-run wizard. Cached for the
-    /// same reason as `bundled_ready`.
-    pub(super) detection: crate::acp::quickstart::Detection,
-
     pub(super) plugin_ui: crate::tui::plugin_ui_poller::PluginUiState,
     /// Daemon-resolved provider display names for sessions started from a suggestion.
     pub(super) suggestion_provider_names: HashMap<String, String>,
@@ -628,6 +622,10 @@ pub struct HomeView {
     pub(super) terminal_preview_cache: PreviewCache,
     pub(super) container_terminal_preview_cache: PreviewCache,
     pub(super) tool_preview_cache: PreviewCache,
+    pub(super) plugin_page_cache: PreviewCache,
+    pending_plugin_page: Option<plugin_pages::PendingPluginPage>,
+    /// The page whose restart is being confirmed.
+    pub(super) pending_page_restart: Option<crate::plugin::ui_state::TerminalPage>,
 
     pub(super) preview_timings: PreviewTimings,
     pub(super) preview_scroll_offset: u16,

@@ -15,11 +15,11 @@ use super::storage::{
 use super::{AnchoredDir, Instance, Storage};
 use crate::acp::runner_lifecycle::PrimeOwnership;
 
-pub(crate) const FILE_NAME: &str = "pending-purge-owners.json";
+pub const FILE_NAME: &str = "pending-purge-owners.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "state", rename_all = "snake_case")]
-pub(crate) enum RunnerCapture {
+pub enum RunnerCapture {
     CancelledBeforeBirth {
         producer_epoch: u64,
         producer_id: uuid::Uuid,
@@ -149,7 +149,7 @@ impl RunnerCapture {
         anyhow::bail!("Runner ownership unresolved; purge resources retained: {error}")
     }
 
-    pub(crate) fn bind_retirement(
+    pub fn bind_retirement(
         &mut self,
         target: &crate::acp::supervisor::RetirementTarget,
     ) -> Result<()> {
@@ -230,7 +230,7 @@ impl RunnerCapture {
         Ok(())
     }
 
-    pub(crate) fn ensure_retirement_target(
+    pub fn ensure_retirement_target(
         &self,
         target: &mut crate::acp::supervisor::RetirementTarget,
     ) -> Result<()> {
@@ -355,10 +355,7 @@ impl RunnerCapture {
         Ok(())
     }
 
-    pub(crate) fn completed(
-        &self,
-        target: &crate::acp::supervisor::RetirementTarget,
-    ) -> Result<Self> {
+    pub fn completed(&self, target: &crate::acp::supervisor::RetirementTarget) -> Result<Self> {
         let RunnerCapture::Uncaptured {
             producer_epoch: Some(epoch),
             producer_id: Some(producer_id),
@@ -435,7 +432,7 @@ fn peer_pid_for(session_id: &str) -> Result<Option<u32>> {
     Ok(peer_pid)
 }
 
-pub(crate) fn capture_runner(session_id: &str) -> RunnerCapture {
+pub fn capture_runner(session_id: &str) -> RunnerCapture {
     match crate::process::worker_registry::load_strict(session_id) {
         Ok(Some(record)) if record.pid > 0 && i32::try_from(record.pid).is_ok() => {
             RunnerCapture::Captured {
@@ -596,7 +593,7 @@ fn save(file: &ResolvedDataFile, journal: &Journal) -> Result<()> {
 
 #[derive(Debug, thiserror::Error)]
 #[error("Profile '{profile}' has pending purges; complete purge recovery before renaming or deleting it")]
-pub(crate) struct ProfileHasPendingPurges {
+pub struct ProfileHasPendingPurges {
     profile: String,
 }
 
@@ -642,7 +639,7 @@ pub(crate) fn ensure_profile_has_no_pending_purges(root: &Path, profile: &str) -
     Ok(())
 }
 
-pub(crate) fn initialize(root: &Path) -> Result<()> {
+pub fn initialize(root: &Path) -> Result<()> {
     let file = open(root)?;
     let (lock, path) = file.open_sidecar()?;
     let _guard = acquire_open_storage_flock(lock, &path)?;
@@ -663,14 +660,14 @@ pub(crate) fn initialize(root: &Path) -> Result<()> {
 }
 
 /// Dropping this handle deliberately leaves its durable ownership intact.
-pub(crate) struct PurgeOwner {
+pub struct PurgeOwner {
     file: ResolvedDataFile,
     token: String,
     runner: RunnerCapture,
     session_id: Option<String>,
 }
 
-pub(crate) struct PurgeCapture {
+pub struct PurgeCapture {
     terminal_scopes: Option<Vec<crate::process::worker_registry::ScopeOwnership>>,
     protection: CleanupProtection,
     runner: RunnerCapture,
@@ -757,7 +754,7 @@ pub(crate) fn upcast_journal(
     Ok(std::borrow::Cow::Owned(bytes))
 }
 
-pub(crate) fn restore_from_complete_backup(
+pub fn restore_from_complete_backup(
     source: &Path,
     _transaction: &crate::daemon::lifecycle::Transaction,
     _serve: &crate::daemon::serve_lock::ServeLock,
@@ -937,7 +934,7 @@ pub(crate) fn plan_scope_recovery(inventory: ScopeRecoveryInventory) -> Result<S
     Ok(plan)
 }
 impl PurgeCapture {
-    pub(crate) fn new(row: &Instance) -> Result<Self> {
+    pub fn new(row: &Instance) -> Result<Self> {
         let mut runner = capture_runner(&row.id);
         let terminal_scopes = if row.is_structured() {
             row.terminal_scopes.clone()
@@ -995,8 +992,8 @@ impl PurgeCapture {
 }
 
 impl PurgeOwner {
-    #[cfg(test)]
-    pub(crate) fn record(storage: &Storage, row: &Instance, capture: PurgeCapture) -> Result<Self> {
+    #[cfg(any(test, debug_assertions))]
+    pub fn record(storage: &Storage, row: &Instance, capture: PurgeCapture) -> Result<Self> {
         Self::record_plan(storage, row, row.lifecycle_generation, None, None, capture)
     }
 
@@ -1071,7 +1068,7 @@ impl PurgeOwner {
         self.runner.ensure_stopped(self.session_id.as_deref())
     }
 
-    pub(crate) fn ensure_retirement_target(
+    pub fn ensure_retirement_target(
         &self,
         target: &mut crate::acp::supervisor::RetirementTarget,
     ) -> Result<()> {
@@ -1114,7 +1111,7 @@ impl PurgeOwner {
         Ok(())
     }
 
-    pub(crate) fn release(self) -> Result<()> {
+    pub fn release(self) -> Result<()> {
         remove_token(&self.file, &self.token)
     }
 }

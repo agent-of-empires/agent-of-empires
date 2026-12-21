@@ -1,6 +1,14 @@
 import { describe, expect, it } from "vitest";
 import type { AgentInfo } from "../../lib/types";
-import { initialData, reducer, type Action, type WizardData, type WizardState } from "./wizardReducer";
+import {
+  agentMissing,
+  agentsView,
+  initialData,
+  reducer,
+  type Action,
+  type WizardData,
+  type WizardState,
+} from "./wizardReducer";
 
 function makeState(data: Partial<WizardData> = {}, servedProfile = ""): WizardState {
   return {
@@ -422,13 +430,6 @@ describe("SEED_PROJECT_OVERRIDES agent", () => {
       ],
       ["nothing installed", {}, [row("claude"), row("codex")], { tool: "claude" }],
       [
-        "only the Structured-only agent installed",
-        {},
-        [row("claude"), row("aoe-agent", { installed: true, structured_only: true })],
-        { tool: "claude" },
-      ],
-      ["only a Structured-only agent", {}, [row("aoe-agent", { structured_only: true })], { tool: "aoe-agent" }],
-      [
         "nothing launchable",
         { tool: "ghost", baseTool: "ghost" },
         [row("ghost", { unavailable: missing })],
@@ -439,5 +440,19 @@ describe("SEED_PROJECT_OVERRIDES agent", () => {
       const next = reducer(makeState(data, "p"), { type: "SET_AGENTS", agents, agentsFor: "p", agentsProject: "" });
       expect(next.data, name).toMatchObject(want);
     }
+  });
+});
+
+describe("agentMissing", () => {
+  const gone = { name: "claude", kind: "builtin", installed: false, acp_create_ready: false } as AgentInfo;
+  const unavailable = { plugin_id: "p.claude", install_hint: "aoe plugin install p.claude" };
+  it.each<[string, AgentInfo, string, boolean]>([
+    ["not installed", gone, "/a", true],
+    ["its plugin is what's missing, as an import can hold", { ...gone, unavailable }, "/a", false],
+    ["the list is still another project's", gone, "/b", false],
+  ])("%s", (_label, listed, project, missing) => {
+    const state = { ...makeState(), agents: [listed], agentsFor: "p", agentsProject: "/a" };
+    const { agents } = agentsView(state, "p", project);
+    expect(agentMissing(agents[0], agents, { sandboxEnabled: false, commandOverride: undefined })).toBe(missing);
   });
 });

@@ -445,6 +445,99 @@ describe("the shared Custom order", () => {
     expect(writes[2]!.body).toEqual({ sort: "name" });
   });
 
+  it("reads a drop where a nested child shows, not where the order saves it", async () => {
+    // Saved [child, other, parent]; nesting shows [other, parent, child].
+    const parent = row("p", "/r/beta", "parent");
+    const child = { ...row("c", "/r/beta", "child"), parent_session_id: "p" };
+    const other = row("o", "/r/beta", "other");
+    daemon.sessions = [child, other, parent];
+    daemon.workspace_ordering = daemon.sessions.map(wsId);
+    daemon.sidebar_view = { group_by: "group", sort: "custom" };
+    const { result } = mount();
+    const shown = () => result.current.model.groups.flatMap((g) => g.workspaces.map((v) => v.workspace.id));
+    await waitFor(() => expect(shown()).toEqual(["/r/beta::o", "/r/beta::p", "/r/beta::c"]));
+    // Dropped below child, which the sidebar passes as its family's parent.
+    await act(async () => result.current.model.moveWorkspace("/r/beta::o", "/r/beta::p", true, shown()));
+    expect(writes).toEqual([{ method: "PUT", body: { order: ["/r/beta::c", "/r/beta::p", "/r/beta::o"] } }]);
+    expect(shown()).toEqual(["/r/beta::p", "/r/beta::c", "/r/beta::o"]);
+  });
+
+  it("reads a drop on screen when a row of the list is not saved yet", async () => {
+    const parent = row("p", "/r/beta", "parent");
+    const child = { ...row("c", "/r/beta", "child"), parent_session_id: "p" };
+    const other = row("o", "/r/beta", "other");
+    const fresh = row("n", "/r/beta", "new");
+    daemon.sessions = [child, other, parent, fresh];
+    daemon.workspace_ordering = [child, other, parent].map(wsId);
+    daemon.sidebar_view = { group_by: "group", sort: "custom" };
+    // A row the saved order does not list yet shows first.
+    const { result } = mount();
+    const shown = () => result.current.model.groups.flatMap((g) => g.workspaces.map((v) => v.workspace.id));
+    await waitFor(() => expect(shown()).toEqual(["/r/beta::n", "/r/beta::o", "/r/beta::p", "/r/beta::c"]));
+    await act(async () => result.current.model.moveWorkspace("/r/beta::o", "/r/beta::p", true, shown()));
+    expect(writes).toEqual([
+      { method: "PUT", body: { order: ["/r/beta::n", "/r/beta::c", "/r/beta::p", "/r/beta::o"] } },
+    ]);
+    expect(shown()).toEqual(["/r/beta::n", "/r/beta::p", "/r/beta::c", "/r/beta::o"]);
+  });
+
+  it("leaves the saved place of a pinned row alone when a row moves past it on screen", async () => {
+    const x = row("x", "/r/beta", "x");
+    const y = row("y", "/r/beta", "y");
+    const pin = { ...row("pin", "/r/beta", "pin"), pinned_at: "2026-12-17T00:00:00Z" };
+    daemon.sessions = [x, y, pin];
+    daemon.workspace_ordering = daemon.sessions.map(wsId);
+    daemon.sidebar_view = { group_by: "group", sort: "custom" };
+    const { result } = mount();
+    const shown = () => result.current.model.groups.flatMap((g) => g.workspaces.map((v) => v.workspace.id));
+    await waitFor(() => expect(shown()).toEqual(["/r/beta::pin", "/r/beta::x", "/r/beta::y"]));
+    // The sidebar leaves pinned rows out of what it passes.
+    await act(async () =>
+      result.current.model.moveWorkspace("/r/beta::y", "/r/beta::x", false, ["/r/beta::x", "/r/beta::y"]),
+    );
+    expect(writes).toEqual([{ method: "PUT", body: { order: ["/r/beta::y", "/r/beta::x", "/r/beta::pin"] } }]);
+  });
+
+  it("keeps a pinned row's saved place when a row of the list is not saved yet", async () => {
+    const a = row("a", "/r/beta", "a");
+    const b = row("b", "/r/beta", "b");
+    const pin = { ...row("pin", "/r/beta", "pin"), pinned_at: "2026-12-17T00:00:00Z" };
+    const fresh = row("n", "/r/beta", "new");
+    daemon.sessions = [a, b, pin, fresh];
+    daemon.workspace_ordering = [a, b, pin].map(wsId);
+    daemon.sidebar_view = { group_by: "group", sort: "custom" };
+    const { result } = mount();
+    const shown = () => result.current.model.groups.flatMap((g) => g.workspaces.map((v) => v.workspace.id));
+    await waitFor(() => expect(shown()).toEqual(["/r/beta::pin", "/r/beta::n", "/r/beta::a", "/r/beta::b"]));
+    await act(async () =>
+      result.current.model.moveWorkspace("/r/beta::b", "/r/beta::a", false, ["/r/beta::n", "/r/beta::a", "/r/beta::b"]),
+    );
+    expect(writes).toEqual([
+      { method: "PUT", body: { order: ["/r/beta::n", "/r/beta::b", "/r/beta::a", "/r/beta::pin"] } },
+    ]);
+  });
+
+  it("moves only the dragged row when a filter hides rows between the shown ones", async () => {
+    daemon.sessions = ["a", "z1", "z2", "b", "z3", "z4", "c"].map((id) => row(id, "/r/beta", id));
+    daemon.workspace_ordering = daemon.sessions.map(wsId);
+    daemon.sidebar_view = { group_by: "group", sort: "custom" };
+    const { result } = mount();
+    const ids = (names: string[]) => names.map((n) => `/r/beta::${n}`);
+    const shown = () => result.current.model.groups.flatMap((g) => g.workspaces.map((v) => v.workspace.id));
+    await waitFor(() => expect(shown()).toHaveLength(7));
+    await act(async () => result.current.model.moveWorkspace("/r/beta::c", "/r/beta::a", false, ids(["a", "b", "c"])));
+    expect(writes).toEqual([{ method: "PUT", body: { order: ids(["c", "a", "z1", "z2", "b", "z3", "z4"]) } }]);
+  });
+
+  it("saves nothing when a drop lands on the dragged row itself", async () => {
+    const { result } = mount();
+    await waitFor(() => expect(rows(result)).toEqual(["/r/beta::b2", "/r/beta::b1", "/r/Alpha::a1"]));
+    await act(async () =>
+      result.current.model.moveWorkspace("/r/beta::b1", "/r/beta::b1", true, ["/r/beta::b2", "/r/beta::b1"]),
+    );
+    expect(writes).toEqual([]);
+  });
+
   it("a header drag keeps the place of a saved repository with no header", async () => {
     daemon.repository_order = ["/r/beta", "/r/gone", "/r/Alpha"];
     const { result } = mount();

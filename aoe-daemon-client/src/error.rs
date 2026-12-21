@@ -55,6 +55,7 @@ pub enum ApiErrorCode {
     /// A structured session's worker did not come up, or was lost.
     WorkerNotReady,
     LaunchIndeterminate,
+    RestoredShellCollision,
     ManagedResumeRefused(ManagedResumeCause),
     StartFailed,
     SandboxLoginRequired,
@@ -72,6 +73,7 @@ pub enum ApiErrorCode {
     PinSelectionRefused,
     PinNamespaceBusy,
     OutcomeUnconfirmed,
+    RenameNotApplied,
     QueueClearNotSaved,
     /// The project path is not a directory on the Daemon host.
     WorkingDirMissing,
@@ -96,10 +98,24 @@ pub enum ApiErrorCode {
     WorktreeNotManaged,
     WorktreeNameUnchanged,
     WorktreeEditConflict,
+    RenameBranchExists,
+    RenameBranchShared,
+    RenameBranchInvalid,
+    RenameBranchProtected,
+    RenameBranchNotManaged,
+    RenameBranchNotTied,
     /// A person's unsent text is in the terminal agent's input box.
     InputLineBusy,
     /// The terminal agent is showing a dialog of its own instead of accepting input.
     AgentBlocked,
+    /// Claude Code is asking whether to trust the Session's folder.
+    AgentFolderNotTrusted,
+    /// The same question although pre-trust was in effect.
+    AgentFolderTrustRefused,
+    /// Claude Code is asking to accept Bypass Permissions mode.
+    AgentBypassNotAccepted,
+    /// The agent is waiting on a dialog or question its status rules recognize.
+    AgentWaiting,
     SessionArchived,
     SessionTrashed,
     /// A conditional diff-base write named a generation that is no longer current.
@@ -155,6 +171,16 @@ pub enum ApiErrorCode {
     ReportChanged,
     DaemonRestartUnavailable,
     DaemonRestartFailed,
+    SpeechNotConfigured,
+    /// Not an address, or one that would carry a key over the internet without TLS.
+    SpeechAddressRefused,
+    SpeechSignInRefused,
+    SpeechUnreachable,
+    /// The Speech server answered, but not with a transcript.
+    SpeechFailed,
+    /// The connection was replaced or forgotten while a new one was being tested.
+    SpeechChanged,
+    SpeechBusy,
     TerminalSwitchRefused(TerminalSwitchReason),
 }
 
@@ -197,6 +223,7 @@ impl ApiErrorCode {
             Self::ResumeFailed => "resume_failed",
             Self::WorkerNotReady => "worker_not_ready",
             Self::LaunchIndeterminate => "launch_indeterminate",
+            Self::RestoredShellCollision => "restored_shell_collision",
             Self::ManagedResumeRefused(_) => "managed_resume_refused",
             Self::SandboxLoginRequired => "sandbox_login_required",
             Self::SandboxLoginUnsupported => "sandbox_login_unsupported",
@@ -210,6 +237,7 @@ impl ApiErrorCode {
             Self::PinSelectionRefused => "pin_selection_refused",
             Self::PinNamespaceBusy => "pin_namespace_busy",
             Self::OutcomeUnconfirmed => "outcome_unconfirmed",
+            Self::RenameNotApplied => "rename_not_applied",
             Self::QueueClearNotSaved => "queue_clear_not_saved",
             Self::WorkingDirMissing => "working_dir_missing",
             Self::BranchNotFound => "branch_not_found",
@@ -230,8 +258,18 @@ impl ApiErrorCode {
             Self::WorktreeNotManaged => "worktree_not_managed",
             Self::WorktreeNameUnchanged => "worktree_name_unchanged",
             Self::WorktreeEditConflict => "worktree_edit_failed",
+            Self::RenameBranchExists => "rename_branch_exists",
+            Self::RenameBranchShared => "rename_branch_shared",
+            Self::RenameBranchInvalid => "rename_branch_invalid",
+            Self::RenameBranchProtected => "rename_branch_protected",
+            Self::RenameBranchNotManaged => "rename_branch_not_managed",
+            Self::RenameBranchNotTied => "rename_branch_not_tied",
             Self::InputLineBusy => "input_line_busy",
             Self::AgentBlocked => "agent_blocked",
+            Self::AgentFolderNotTrusted => "agent_folder_not_trusted",
+            Self::AgentFolderTrustRefused => "agent_folder_trust_refused",
+            Self::AgentBypassNotAccepted => "agent_bypass_not_accepted",
+            Self::AgentWaiting => "agent_waiting",
             Self::SessionArchived => "session_archived",
             Self::SessionTrashed => "session_trashed",
             Self::DiffBaseSuperseded => "diff_base_superseded",
@@ -277,6 +315,13 @@ impl ApiErrorCode {
             Self::ReportChanged => "report_changed",
             Self::DaemonRestartUnavailable => "daemon_restart_unavailable",
             Self::DaemonRestartFailed => "daemon_restart_failed",
+            Self::SpeechNotConfigured => "speech_not_configured",
+            Self::SpeechAddressRefused => "speech_address_refused",
+            Self::SpeechSignInRefused => "speech_sign_in_refused",
+            Self::SpeechUnreachable => "speech_unreachable",
+            Self::SpeechFailed => "speech_failed",
+            Self::SpeechChanged => "speech_changed",
+            Self::SpeechBusy => "speech_busy",
             Self::TerminalSwitchRefused(reason) => reason.as_str(),
         }
     }
@@ -299,6 +344,7 @@ impl ApiErrorCode {
             | Self::PinNamespaceBusy
             | Self::ResumeFailed
             | Self::LaunchIndeterminate
+            | Self::RestoredShellCollision
             | Self::ManagedResumeRefused(_)
             | Self::SandboxMigrationDeferred
             | Self::PurgeFailed
@@ -319,8 +365,15 @@ impl ApiErrorCode {
             | Self::DuplicateSession
             | Self::WorktreeTied
             | Self::WorktreeEditConflict
+            | Self::RenameBranchExists
+            | Self::RenameBranchShared
+            | Self::RenameBranchProtected
             | Self::InputLineBusy
             | Self::AgentBlocked
+            | Self::AgentFolderNotTrusted
+            | Self::AgentFolderTrustRefused
+            | Self::AgentBypassNotAccepted
+            | Self::AgentWaiting
             | Self::SessionArchived
             | Self::SessionTrashed
             | Self::DiffBaseSuperseded
@@ -332,6 +385,8 @@ impl ApiErrorCode {
             | Self::ReplacedBinaryRejected
             | Self::ReportChanged
             | Self::DaemonRestartUnavailable
+            | Self::SpeechNotConfigured
+            | Self::SpeechChanged
             | Self::SandboxLoginRequired
             | Self::SandboxLoginUnsupported
             | Self::AttachBranchExists
@@ -359,6 +414,9 @@ impl ApiErrorCode {
             | Self::AttachProjectRefused
             | Self::UnknownImage
             | Self::WorktreeNotManaged
+            | Self::RenameBranchInvalid
+            | Self::RenameBranchNotManaged
+            | Self::RenameBranchNotTied
             | Self::WorktreeNameUnchanged
             | Self::SetBaseRepoRefused
             | Self::GroupSessionsRequired
@@ -370,7 +428,8 @@ impl ApiErrorCode {
             | Self::McpServerUnsupported
             | Self::McpServerNotOwned
             | Self::McpProjectRequired
-            | Self::McpLoginInvalid => StatusCode::BAD_REQUEST,
+            | Self::McpLoginInvalid
+            | Self::SpeechAddressRefused => StatusCode::BAD_REQUEST,
             Self::SessionNotFound
             | Self::ProjectNotFound
             | Self::ProfileNotFound
@@ -378,7 +437,7 @@ impl ApiErrorCode {
             | Self::McpLoginNotFound
             | Self::PluginTerminalNotFound => StatusCode::NOT_FOUND,
             Self::McpLoginExpired => StatusCode::GONE,
-            Self::McpLoginRateLimited => StatusCode::TOO_MANY_REQUESTS,
+            Self::McpLoginRateLimited | Self::SpeechBusy => StatusCode::TOO_MANY_REQUESTS,
             Self::SmartRenameSkipped | Self::McpServerNoLoginNeeded => StatusCode::CONFLICT,
             Self::SmartRenameFailed
             | Self::PluginPreviewFailed
@@ -386,7 +445,10 @@ impl ApiErrorCode {
             | Self::PluginVersionUnpinned
             | Self::PluginTreeHashMismatch
             | Self::BeforeStartHookFailed
-            | Self::McpAuthFailed => StatusCode::BAD_GATEWAY,
+            | Self::McpAuthFailed
+            | Self::SpeechSignInRefused
+            | Self::SpeechUnreachable
+            | Self::SpeechFailed => StatusCode::BAD_GATEWAY,
             Self::SmartRenameTimeout => StatusCode::GATEWAY_TIMEOUT,
             Self::StartFailed
             | Self::SandboxMigrationFailed
@@ -395,7 +457,9 @@ impl ApiErrorCode {
             Self::PinSelectionRefused | Self::SetBaseSelectionRefused => {
                 StatusCode::UNPROCESSABLE_ENTITY
             }
-            Self::OutcomeUnconfirmed | Self::WorkerNotReady => StatusCode::SERVICE_UNAVAILABLE,
+            Self::OutcomeUnconfirmed | Self::RenameNotApplied | Self::WorkerNotReady => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
             Self::TerminalSwitchRefused(
                 TerminalSwitchReason::HandoffPending | TerminalSwitchReason::ContextUnconfirmed,
             ) => StatusCode::SERVICE_UNAVAILABLE,
@@ -464,11 +528,13 @@ impl ApiErrorCode {
             b"pin_selection_refused" => Self::PinSelectionRefused,
             b"pin_namespace_busy" => Self::PinNamespaceBusy,
             b"outcome_unconfirmed" => Self::OutcomeUnconfirmed,
+            b"rename_not_applied" => Self::RenameNotApplied,
             b"queue_clear_not_saved" => Self::QueueClearNotSaved,
             b"agent_hooks_not_approved" => Self::AgentHooksNotApproved,
             b"resume_failed" => Self::ResumeFailed,
             b"worker_not_ready" => Self::WorkerNotReady,
             b"launch_indeterminate" => Self::LaunchIndeterminate,
+            b"restored_shell_collision" => Self::RestoredShellCollision,
             b"managed_resume_refused" => Self::ManagedResumeRefused(managed_resume_cause(headers)),
             b"no_revive" => Self::NoRevive,
             b"creation_trust_changed" => Self::CreationTrustChanged,
@@ -500,8 +566,18 @@ impl ApiErrorCode {
             b"worktree_not_managed" => Self::WorktreeNotManaged,
             b"worktree_name_unchanged" => Self::WorktreeNameUnchanged,
             b"worktree_edit_failed" => Self::WorktreeEditConflict,
+            b"rename_branch_exists" => Self::RenameBranchExists,
+            b"rename_branch_shared" => Self::RenameBranchShared,
+            b"rename_branch_invalid" => Self::RenameBranchInvalid,
+            b"rename_branch_protected" => Self::RenameBranchProtected,
+            b"rename_branch_not_managed" => Self::RenameBranchNotManaged,
+            b"rename_branch_not_tied" => Self::RenameBranchNotTied,
             b"input_line_busy" => Self::InputLineBusy,
             b"agent_blocked" => Self::AgentBlocked,
+            b"agent_folder_not_trusted" => Self::AgentFolderNotTrusted,
+            b"agent_folder_trust_refused" => Self::AgentFolderTrustRefused,
+            b"agent_bypass_not_accepted" => Self::AgentBypassNotAccepted,
+            b"agent_waiting" => Self::AgentWaiting,
             b"session_archived" => Self::SessionArchived,
             b"session_trashed" => Self::SessionTrashed,
             b"diff_base_superseded" => Self::DiffBaseSuperseded,
@@ -547,6 +623,13 @@ impl ApiErrorCode {
             b"report_changed" => Self::ReportChanged,
             b"daemon_restart_unavailable" => Self::DaemonRestartUnavailable,
             b"daemon_restart_failed" => Self::DaemonRestartFailed,
+            b"speech_not_configured" => Self::SpeechNotConfigured,
+            b"speech_address_refused" => Self::SpeechAddressRefused,
+            b"speech_sign_in_refused" => Self::SpeechSignInRefused,
+            b"speech_unreachable" => Self::SpeechUnreachable,
+            b"speech_failed" => Self::SpeechFailed,
+            b"speech_changed" => Self::SpeechChanged,
+            b"speech_busy" => Self::SpeechBusy,
             other => Self::TerminalSwitchRefused(
                 TerminalSwitchReason::ALL
                     .into_iter()
@@ -890,6 +973,7 @@ mod tests {
             WorkerNotReady,
             ManagedResumeRefused(ManagedResumeCause::ExecutionContextUnattested),
             LaunchIndeterminate,
+            RestoredShellCollision,
             NoRevive,
             CreationTrustChanged,
             CreationCancelled,
@@ -899,6 +983,7 @@ mod tests {
             PinSelectionRefused,
             PinNamespaceBusy,
             OutcomeUnconfirmed,
+            RenameNotApplied,
             QueueClearNotSaved,
             WorkingDirMissing,
             BranchNotFound,
@@ -915,6 +1000,10 @@ mod tests {
             SessionNotRunning,
             InputLineBusy,
             AgentBlocked,
+            AgentFolderNotTrusted,
+            AgentFolderTrustRefused,
+            AgentBypassNotAccepted,
+            AgentWaiting,
             SessionArchived,
             SessionTrashed,
             DiffBaseSuperseded,
@@ -943,6 +1032,12 @@ mod tests {
             WorktreeNotManaged,
             WorktreeNameUnchanged,
             WorktreeEditConflict,
+            RenameBranchExists,
+            RenameBranchShared,
+            RenameBranchInvalid,
+            RenameBranchProtected,
+            RenameBranchNotManaged,
+            RenameBranchNotTied,
             HostOnlyAgentInSandbox,
             HostOnlyAgentWorkerStopped,
             PullReplaced,
@@ -966,6 +1061,13 @@ mod tests {
             ReportChanged,
             DaemonRestartUnavailable,
             DaemonRestartFailed,
+            SpeechNotConfigured,
+            SpeechAddressRefused,
+            SpeechSignInRefused,
+            SpeechUnreachable,
+            SpeechFailed,
+            SpeechChanged,
+            SpeechBusy,
         ];
         all.extend(TerminalSwitchReason::ALL.map(TerminalSwitchRefused));
         let source = include_str!("error.rs");

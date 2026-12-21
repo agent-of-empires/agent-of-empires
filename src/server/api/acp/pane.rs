@@ -24,6 +24,8 @@ use crate::session::Instance;
 pub(crate) enum PaneAnswer {
     /// Not a pane nonce, so the worker broker answers it.
     NotPane,
+    /// The reply was published and the pane woken. Delivery is confirmed when the
+    /// plugin's report stops naming the prompt.
     Answered,
     /// Nothing is pending under that nonce any more.
     Gone(&'static str),
@@ -33,8 +35,9 @@ pub(crate) enum PaneAnswer {
     /// The prompt is still pending but took no such answer, including a
     /// different answer to one it already took.
     Refused(String),
-    /// The decision was written but the pane was not woken, so the provider may
-    /// still be waiting. Repeating the same decision retries only the wake.
+    /// The decision was recorded but its delivery failed, so the provider may still
+    /// be waiting. Repeating the same decision publishes a fresh reply and wakes the
+    /// pane again.
     WakeFailed(String),
 }
 
@@ -42,9 +45,9 @@ pub(crate) enum PaneAnswer {
 ///
 /// A plugin reads its reply file rather than answering a request, so two Clients
 /// that answer the same nonce would each replace that file and both be told they
-/// succeeded. The Daemon holds the accepted decision until the report names
-/// another prompt, which refuses the second answer and keeps the approval off the
-/// Session row in the meantime.
+/// succeeded. The Daemon holds the accepted decision while the report still names
+/// the prompt, which refuses a different answer and keeps the prompt published with
+/// that decision so only the same choice can be retried.
 #[derive(Clone, Default)]
 pub(crate) struct PaneApprovals {
     settled: Arc<Mutex<HashMap<String, Settled>>>,
@@ -61,9 +64,6 @@ pub(crate) struct PaneApprovals {
 struct Settled {
     nonce: String,
     choice: IntegrationApprovalChoice,
-    /// True once the pane accepted the wake keys, so the prompt leaves the row.
-    #[serde(default)]
-    woken: bool,
     /// When the answer was accepted, so the file keeps its newest entries.
     #[serde(default)]
     at_ms: u64,
@@ -114,24 +114,9 @@ impl PaneApprovals {
         self.entry(session, nonce).map(|entry| entry.choice)
     }
 
-    /// Simulate an unconfirmed wake after a restart, so a retry attempts delivery again.
-    #[cfg(test)]
-    pub(crate) fn mark_unwoken(&self, session: &str, nonce: &str) {
-        let mut settled = self
-            .settled
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(entry) = settled
-            .get_mut(session)
-            .filter(|entry| entry.nonce == nonce)
-        {
-            entry.woken = false;
-        }
-    }
-
     /// Record the decision an answer published. The reply file is written before
     /// the pane is woken, so recording here is what preserves the decision when
-    /// the wake fails.
+    /// delivery fails.
     pub(crate) fn record(&self, session: &str, nonce: &str, choice: IntegrationApprovalChoice) {
         let at_ms = u64::try_from(crate::time::Timestamp::now().as_millis()).unwrap_or(0);
         let mut settled = self
@@ -143,7 +128,6 @@ impl PaneApprovals {
             Settled {
                 nonce: nonce.to_string(),
                 choice,
-                woken: false,
                 at_ms,
             },
         );
@@ -172,45 +156,11 @@ impl PaneApprovals {
         let entry = Settled {
             nonce: nonce.to_string(),
             choice,
-            woken: false,
             at_ms,
         };
         settled.insert(session.to_string(), entry.clone());
         trim_settled(&mut settled);
         Some(entry)
-    }
-
-    /// Mark the accepted decision's wake as delivered, so its prompt leaves the row.
-    /// A recovered reply whose session entry still holds an older prompt replaces it
-    /// here, after the wake succeeds.
-    fn mark_woken(&self, session: &str, nonce: &str, choice: IntegrationApprovalChoice) {
-        let mut settled = self
-            .settled
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(entry) = settled
-            .get_mut(session)
-            .filter(|entry| entry.nonce == nonce)
-        {
-            if entry.woken {
-                return;
-            }
-            entry.woken = true;
-            self.save(&settled);
-            return;
-        }
-        let at_ms = u64::try_from(crate::time::Timestamp::now().as_millis()).unwrap_or(0);
-        settled.insert(
-            session.to_string(),
-            Settled {
-                nonce: nonce.to_string(),
-                choice,
-                woken: true,
-                at_ms,
-            },
-        );
-        trim_settled(&mut settled);
-        self.save(&settled);
     }
 
     fn save(&self, settled: &HashMap<String, Settled>) {
@@ -290,7 +240,9 @@ fn choice_label(choice: IntegrationApprovalChoice) -> &'static str {
 ///
 /// Only an `Approval` is published: a `Question` carries several selections and
 /// free text, which has its own wire shape, so a Client answers it in the pane. A
-/// prompt that was answered is published no more while the report still names it.
+/// prompt that was answered stays published with its accepted choice while the
+/// report still names it, so that choice remains retryable until the provider
+/// moves past the prompt.
 pub(crate) fn published(instance: &Instance, approvals: &PaneApprovals) -> Option<PendingApproval> {
     // `respond` refuses an answer once the configuration launches its own command
     // under the plugin's tool name, so publishing the prompt then would advertise
@@ -315,14 +267,12 @@ pub(crate) fn published(instance: &Instance, approvals: &PaneApprovals) -> Optio
                     .unwrap_or(Settled {
                         nonce: nonce.clone(),
                         choice,
-                        woken: false,
                         at_ms: 0,
                     })
             })
         }
     };
     let (accepted_decision, retry) = match settled {
-        Some(settled) if settled.woken => return None,
         Some(settled) => (Some(decision_value(settled.choice).to_string()), true),
         None => (None, false),
     };
@@ -397,7 +347,6 @@ pub(crate) fn resolve(
                     .unwrap_or(Settled {
                         nonce: nonce.to_string(),
                         choice: accepted,
-                        woken: false,
                         at_ms: 0,
                     })
             },
@@ -410,25 +359,25 @@ pub(crate) fn resolve(
                 choice_label(settled.choice)
             ));
         }
-        if settled.woken {
-            return PaneAnswer::Answered;
-        }
-        // The same decision again, which can only be a retry: the reply file already
-        // carries it, so deliver the wake that the first answer could not. Revalidate
-        // ownership and the prompt before sending keys into a pane that may have moved
-        // on, and hold the answer lock until the wake is recorded so two retries cannot
-        // both send keys.
+        // The same decision again: the report still names the prompt, so delivery is
+        // not acknowledged. Publish a fresh reply, with a new response id, so a
+        // provider that rejected the earlier delivery can accept this retry, then
+        // wake the pane again. Hold the answer lock so two retries cannot both send
+        // keys for the same attempt.
         if !agent_integration::replies_configured(instance) {
             return PaneAnswer::Refused(
                 "the provider integration no longer owns this reply".to_string(),
             );
         }
+        if let Err(error) = agent_integration::publish_reply(
+            instance,
+            &snapshot,
+            AgentIntegrationResponse::Approval { choice },
+        ) {
+            return PaneAnswer::WakeFailed(error.to_string());
+        }
         return match agent_integration::wake_pane(instance, &snapshot.reply_keys) {
-            Ok(()) => {
-                approvals.mark_woken(&instance.id, nonce, settled.choice);
-                drop(answering);
-                PaneAnswer::Answered
-            }
+            Ok(()) => PaneAnswer::Answered,
             Err(error) => PaneAnswer::WakeFailed(error.to_string()),
         };
     }
@@ -449,7 +398,6 @@ pub(crate) fn resolve(
         // that is still waiting, and only this answer may be retried.
         return PaneAnswer::WakeFailed(error.to_string());
     }
-    approvals.mark_woken(&instance.id, nonce, choice);
     drop(answering);
     PaneAnswer::Answered
 }
@@ -538,19 +486,6 @@ mod tests {
             "the revived broker knows the prompt is already answered"
         );
         assert_eq!(revived.settled("s-1", "pane-bbb"), None);
-    }
-
-    #[test]
-    fn a_wake_that_succeeded_survives_a_restart() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("pane_approvals.json");
-        let first = PaneApprovals::with_store(path.clone());
-        first.record("s-1", "pane-aaa", IntegrationApprovalChoice::Allow);
-        first.mark_woken("s-1", "pane-aaa", IntegrationApprovalChoice::Allow);
-        let revived = PaneApprovals::with_store(path);
-        let entry = revived.entry("s-1", "pane-aaa").unwrap();
-        assert_eq!(entry.choice, IntegrationApprovalChoice::Allow);
-        assert!(entry.woken);
     }
 
     #[test]

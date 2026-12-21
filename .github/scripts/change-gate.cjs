@@ -12,7 +12,6 @@ const isDocs = path => path.startsWith('docs/') || path.startsWith('website/') |
 // fake ACP agent), so those count as Rust inputs as well as web ones.
 const isRustReadWeb = path => path.startsWith('web/src/') || path.startsWith('web/tests/helpers/');
 const isWeb = path => path.startsWith('web/') && !isDocs(path);
-// The Vitest job also runs the acp-worker/aoe-agent adapter tests.
 const isAdapter = path => path.startsWith('acp-worker/');
 // Workflow and action edits change how every job runs.
 const isCi = path => path.startsWith('.github/');

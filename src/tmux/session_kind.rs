@@ -7,7 +7,7 @@ use super::{CONTAINER_TERMINAL_PREFIX, PAGE_PREFIX, SESSION_PREFIX, TERMINAL_PRE
 pub(crate) const KIND_OPTION: &str = "@aoe_kind";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SessionKind {
+pub enum SessionKind {
     Agent,
     Terminal,
     ContainerTerminal,
@@ -45,7 +45,7 @@ impl SessionKind {
     }
 
     /// Name-shape fallback for sessions without a marker.
-    pub(crate) fn from_name(name: &str) -> Option<Self> {
+    pub fn from_name(name: &str) -> Option<Self> {
         Self::BY_PREFIX
             .into_iter()
             .find(|(prefix, _)| name.starts_with(prefix))
@@ -53,7 +53,7 @@ impl SessionKind {
     }
 
     /// The marker if it parses, else the name shape.
-    pub(crate) fn of(name: &str, marker: Option<&str>) -> Option<Self> {
+    pub fn of(name: &str, marker: Option<&str>) -> Option<Self> {
         marker
             .and_then(Self::from_marker)
             .or_else(|| Self::from_name(name))
@@ -62,7 +62,7 @@ impl SessionKind {
 
 /// Chain `; set-option -t <target> @aoe_kind <kind>` onto `new-session` so no
 /// scan can observe the session unmarked.
-pub(crate) fn append_session_kind_args(args: &mut Vec<String>, target: &str, kind: SessionKind) {
+pub fn append_session_kind_args(args: &mut Vec<String>, target: &str, kind: SessionKind) {
     args.extend(
         [
             ";",

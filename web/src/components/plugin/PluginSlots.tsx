@@ -20,7 +20,7 @@ import {
   toneClasses,
   toneTextClass,
 } from "../../lib/pluginUi";
-import { CARD } from "../../lib/surfaces";
+import { CARD, MENU_HEADING_TEXT, MENU_OPTION_ROW } from "../../lib/surfaces";
 import { PluginPaneBody } from "./PluginPane";
 
 // A plugin's tone tints the card, so it keeps CARD's shape and edge without its fill.
@@ -211,14 +211,46 @@ export function PluginComposerActions({
   ));
 }
 
+/** The phone + sheet's plugin group: the same composer actions as full-width sheet rows. */
+export function PluginComposerActionRows({
+  sessionId,
+  getSnapshot,
+}: {
+  sessionId: string;
+  getSnapshot: () => ComposerActionSnapshot;
+}) {
+  const entries = sessionEntries(usePluginUiEntries(), "composer-action", sessionId).filter(
+    (e) => payloadStr(e, "label") && payloadStr(e, "method"),
+  );
+  if (entries.length === 0) return null;
+  return (
+    <div className="mt-2 border-t border-surface-700/50 px-1 pt-2">
+      <div className={`pb-1 ${MENU_HEADING_TEXT}`}>From plugins</div>
+      <div role="group" aria-label="From plugins" className="flex flex-col gap-1">
+        {entries.map((entry) => (
+          <ComposerActionButton
+            key={entryKey(entry)}
+            entry={entry}
+            sessionId={sessionId}
+            getSnapshot={getSnapshot}
+            sheet
+          />
+        ))}
+      </div>
+    </div>
+  );
+}
+
 function ComposerActionButton({
   entry,
   sessionId,
   getSnapshot,
+  sheet = false,
 }: {
   entry: PluginUiEntry;
   sessionId: string;
   getSnapshot: () => ComposerActionSnapshot;
+  sheet?: boolean;
 }) {
   const label = payloadStr(entry, "label");
   const method = payloadStr(entry, "method");
@@ -251,14 +283,18 @@ function ComposerActionButton({
       aria-label={label}
       aria-busy={posting || undefined}
       data-testid="plugin-composer-action"
-      className={`inline-flex h-8 items-center justify-center gap-1 rounded-md border border-surface-700 bg-surface-800 px-2.5 text-[12px] md:text-meta ${toneClasses(entryTone(entry))} hover:bg-surface-700 disabled:cursor-not-allowed disabled:opacity-60 transition-colors duration-100`}
+      className={
+        sheet
+          ? `${MENU_OPTION_ROW} rounded-lg font-medium text-text-primary`
+          : `inline-flex h-8 items-center justify-center gap-1 rounded-md border border-surface-700 bg-surface-800 px-2.5 text-[12px] md:text-meta ${toneClasses(entryTone(entry))} hover:bg-surface-700 disabled:cursor-not-allowed disabled:opacity-60 transition-colors duration-100`
+      }
     >
       {posting ? (
-        <Spinner className="size-3.5" />
+        <Spinner className={`${sheet ? "mt-0.5 " : ""}size-3.5 shrink-0`} />
       ) : (
-        renderIcon(lucideIcon(payloadStr(entry, "icon")), "size-3.5 shrink-0")
+        renderIcon(lucideIcon(payloadStr(entry, "icon")), `size-3.5 shrink-0${sheet ? " mt-0.5" : ""}`)
       )}
-      <span className="max-w-24 truncate">{label}</span>
+      <span className={sheet ? "min-w-0 flex-1" : "max-w-24 truncate"}>{label}</span>
     </button>
   );
 }

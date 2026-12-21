@@ -136,9 +136,6 @@ pub struct AgentInfo {
     /// Command that installs the ACP adapter, when it is missing and known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub acp_install_command: Option<String>,
-    /// The agent has no terminal UI and runs only in Structured view: the bundled `aoe-agent`.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub structured_only: bool,
     /// A dev plugin's agent that `aoe serve --remote` keeps inactive; `install_hint` says why.
     /// Clients must not select it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -201,7 +198,6 @@ fn unavailable_agent_infos<'a>(
                 acp_args: Vec::new(),
                 lifecycle: crate::agents::AgentLifecycle::Active,
                 acp_install_command: None,
-                structured_only: false,
                 held_by_remote: false,
                 unavailable: Some(AgentUnavailable {
                     plugin_id,
@@ -247,54 +243,11 @@ fn remote_held_agent_infos<'a>(
         acp_args: Vec::new(),
         lifecycle: crate::agents::AgentLifecycle::Active,
         acp_install_command: None,
-        structured_only: false,
         held_by_remote: true,
         unavailable: None,
         default: false,
     })
     .collect()
-}
-
-/// The bundled `aoe-agent` row, when the New Session form offers it.
-fn bundled_agent_info(
-    config: &crate::session::config::Config,
-    policy: &crate::acp::agent_policy::AgentPolicy,
-    data_dir: Option<&std::path::Path>,
-    ready: impl FnOnce() -> bool,
-) -> Option<AgentInfo> {
-    use crate::acp::quickstart::{bundled_offered, BUNDLED_AGENT};
-    if !bundled_offered(config, policy, ready) {
-        return None;
-    }
-    let (acp_command, acp_args) = acp_command_fields(
-        crate::acp::AgentRegistry::with_defaults().get(BUNDLED_AGENT),
-        data_dir,
-    );
-    Some(AgentInfo {
-        kind: "builtin".to_string(),
-        name: BUNDLED_AGENT.to_string(),
-        display_name: BUNDLED_AGENT.to_string(),
-        icon: None,
-        binary: BUNDLED_AGENT.to_string(),
-        host_only: false,
-        always_yolo: false,
-        acp_always_yolo: false,
-        installed: true,
-        install_hint: String::new(),
-        oneshot_capable: false,
-        lifecycle: crate::agents::AgentLifecycle::Active,
-        acp_capable: true,
-        acp_installed: true,
-        acp_create_ready: true,
-        acp_allowed: true,
-        acp_command,
-        acp_args,
-        acp_install_command: None,
-        structured_only: true,
-        held_by_remote: false,
-        unavailable: None,
-        default: false,
-    })
 }
 
 /// The install command for an ACP adapter the user installs. aoe installs the
@@ -386,7 +339,6 @@ fn build_custom_agent_infos(
                 acp_command: None,
                 acp_args: Vec::new(),
                 acp_install_command: None,
-                structured_only: false,
                 held_by_remote: false,
                 unavailable: None,
                 default: false,
@@ -485,7 +437,6 @@ pub async fn list_agents(
                     acp_command,
                     acp_args,
                     acp_install_command: None,
-                    structured_only: false,
                     held_by_remote: false,
                     unavailable: None,
                     default: false,
@@ -564,7 +515,6 @@ pub async fn list_agents(
                 acp_args,
                 lifecycle: crate::agents::AgentLifecycle::Active,
                 acp_install_command: None,
-                structured_only: false,
                 held_by_remote: false,
                 unavailable: None,
                 default: false,
@@ -623,12 +573,6 @@ pub async fn list_agents(
             );
             agents.extend(missing);
         }
-        agents.extend(bundled_agent_info(
-            &config,
-            &policy,
-            data_dir.as_deref(),
-            crate::acp::quickstart::bundled_ready_cached,
-        ));
         // Marked as a create resolves it, and only when a client could select that row.
         if let Ok(name) = super::sessions::resolve_offer_tool("", None, &config) {
             if let Some(agent) = agents.iter_mut().find(|agent| agent.name == name) {
@@ -1520,22 +1464,23 @@ pub async fn get_settings_resolved(
     )
 }
 
-/// Body of `PATCH /api/theme`. Either field may be omitted to leave it
-/// unchanged.
+/// Body of `PATCH /api/theme`. An omitted field stays unchanged.
 #[derive(serde::Deserialize)]
 pub struct ThemePatch {
     #[serde(default)]
     pub name: Option<String>,
+    /// The dashboard's own theme; empty goes back to following `name`.
+    #[serde(default)]
+    pub web_name: Option<String>,
     #[serde(default)]
     pub color_mode: Option<crate::session::config::ColorMode>,
 }
 
-/// `PATCH /api/theme` sets the global theme name and/or color mode and returns
-/// the freshly resolved theme so the caller can repaint.
+/// `PATCH /api/theme` sets the global theme names and/or color mode and returns
+/// the theme the dashboard now paints, freshly resolved.
 ///
 /// The theme is a global preference (see `config::resolve_theme_name`): it
-/// lives in the global config, never a profile, so one theme paints every
-/// surface. This is a dedicated, non-elevated write (like the tip-seen flag)
+/// lives in the global config, never a profile. This is a dedicated, non-elevated write (like the tip-seen flag)
 /// rather than routing through `PATCH /api/settings`: a cosmetic theme change
 /// must not trip the passphrase wall that guards the general settings surface
 /// (`requires_elevation` keeps profile-settings preference writes off that wall
@@ -1552,13 +1497,13 @@ pub async fn update_theme(
         Ok(b) => b,
         Err(rej) => return rej.into_response(),
     };
-    // CityHall hides the color-mode control, so only the name is writable (#7).
+    // CityHall hides the color-mode control, so only the names are writable (#7).
     if state.cityhall_mode {
         patch.color_mode = None;
     }
     // Reject an unknown name so a typo cannot silently repaint to `default`.
     // Empty is allowed and clears back to the default builtin.
-    if let Some(name) = &patch.name {
+    for name in [&patch.name, &patch.web_name].into_iter().flatten() {
         if !name.is_empty()
             && !crate::tui::styles::available_themes()
                 .iter()
@@ -1578,6 +1523,9 @@ pub async fn update_theme(
     if let Some(name) = &patch.name {
         leaves.insert("name".into(), name.clone().into());
     }
+    if let Some(web_name) = &patch.web_name {
+        leaves.insert("web_name".into(), web_name.clone().into());
+    }
     if patch.color_mode.is_some() {
         leaves.insert("color_mode".into(), true.into());
     }
@@ -1590,11 +1538,18 @@ pub async fn update_theme(
         if kept.get("name").is_none() {
             patch.name = None;
         }
+        if kept.get("web_name").is_none() {
+            patch.web_name = None;
+        }
         if kept.get("color_mode").is_none() {
             patch.color_mode = None;
         }
     }
-    let (name, mode) = (patch.name.clone(), patch.color_mode.clone());
+    let (name, web_name, mode) = (
+        patch.name.clone(),
+        patch.web_name.clone(),
+        patch.color_mode.clone(),
+    );
     let result = tokio::task::spawn_blocking(move || {
         // `update_config` re-loads via `Config::load()`, so a corrupt
         // config.toml errors out instead of being replaced with defaults.
@@ -1602,10 +1557,13 @@ pub async fn update_theme(
             if let Some(name) = patch.name {
                 config.theme.name = name;
             }
+            if let Some(web_name) = patch.web_name {
+                config.theme.web_name = web_name;
+            }
             if let Some(mode) = patch.color_mode {
                 config.theme.color_mode = mode;
             }
-            config.effective_theme_name()
+            config.effective_web_theme_name()
         })?;
         Ok::<_, anyhow::Error>(crate::tui::styles::resolve_theme(&theme_name))
     })
@@ -1618,7 +1576,7 @@ pub async fn update_theme(
     match result {
         Ok(Ok(resolved)) => match serde_json::to_value(&resolved) {
             Ok(val) => {
-                tracing::info!(target: "http.api.system", ?name, ?mode, "theme set");
+                tracing::info!(target: "http.api.system", ?name, ?web_name, ?mode, "theme set");
                 (StatusCode::OK, Json(val)).into_response()
             }
             Err(e) => {
@@ -2109,17 +2067,15 @@ pub async fn get_resolved_theme(
     Json(resolved)
 }
 
-/// `GET /api/theme/current` returns the resolved theme to paint. Theme is a
-/// global preference, not profile-merged, so this reads the global config
-/// (see `config::resolve_theme_name`); every surface paints the same theme
-/// regardless of the active session profile. Sync work runs in
-/// `spawn_blocking`.
+/// `GET /api/theme/current` returns the resolved theme the dashboard paints.
+/// Theme is a global preference, not profile-merged, so this reads the global
+/// config. Sync work runs in `spawn_blocking`.
 pub async fn get_current_theme(
     State(state): State<Arc<AppState>>,
 ) -> Json<crate::tui::styles::ResolvedTheme> {
     tracing::debug!(target: "http.api.system", profile = %*state.served_profile(), "GET /api/theme/current");
     let resolved = tokio::task::spawn_blocking(move || {
-        let name = crate::session::config::resolve_theme_name();
+        let name = crate::session::Config::load_or_warn().effective_web_theme_name();
         crate::tui::styles::resolve_theme(&name)
     })
     .await
@@ -4337,6 +4293,7 @@ mod tests {
                     headers,
                     Ok(Json(ThemePatch {
                         name,
+                        web_name: None,
                         color_mode: mode,
                     })),
                 )
@@ -4368,6 +4325,34 @@ mod tests {
         let theme = crate::session::Config::load().unwrap().theme;
         assert_eq!(theme.name, name);
         assert_eq!(theme.color_mode, ColorMode::Palette);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_web_theme_paints_the_dashboard_and_leaves_the_terminal_app_alone() {
+        let home = tempfile::TempDir::new().unwrap();
+        let _home = crate::session::test_support::isolate_home(home.path());
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        // (PATCH body, the dashboard's theme after it, the terminal app's)
+        for (body, web, terminal) in [
+            (serde_json::json!({"name": "dracula"}), "dracula", "dracula"),
+            (serde_json::json!({"web_name": "light"}), "light", "dracula"),
+            (serde_json::json!({"name": "empire"}), "light", "empire"),
+            (serde_json::json!({"web_name": ""}), "empire", "empire"),
+        ] {
+            let patch = serde_json::from_value(body.clone()).unwrap();
+            let saved = update_theme(State(state.clone()), HeaderMap::new(), Ok(Json(patch)))
+                .await
+                .into_response();
+            assert_eq!(saved.status(), StatusCode::OK, "{body}");
+            let Json(painted) = get_current_theme(State(state.clone())).await;
+            assert_eq!(painted.name, web, "{body}");
+            assert_eq!(
+                crate::session::config::resolve_theme_name(),
+                terminal,
+                "{body}"
+            );
+        }
     }
 
     async fn put_default_model(

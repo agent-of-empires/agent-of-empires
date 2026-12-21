@@ -133,7 +133,7 @@ impl ConversationBinding {
         }
     }
 
-    pub(crate) fn key(&self) -> Option<ConversationKey<'_>> {
+    pub fn key(&self) -> Option<ConversationKey<'_>> {
         let execution = self.execution.as_ref()?;
         Some(ConversationKey {
             session_id: &self.session_id,
@@ -381,7 +381,7 @@ fn same_canonical_store(left: &std::path::Path, right: &std::path::Path) -> bool
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct ConversationKey<'a> {
+pub struct ConversationKey<'a> {
     session_id: &'a str,
     agent: &'a str,
     stores: &'a [PathBuf],
@@ -389,27 +389,27 @@ pub(crate) struct ConversationKey<'a> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct ActiveExecution {
-    pub(crate) launch_id: String,
-    pub(crate) binding: ExecutionBinding,
-    pub(crate) capture: Option<CaptureContext>,
-    pub(crate) container: Option<crate::containers::ContainerExecutionSnapshot>,
+pub struct ActiveExecution {
+    pub launch_id: String,
+    pub binding: ExecutionBinding,
+    pub capture: Option<CaptureContext>,
+    pub container: Option<crate::containers::ContainerExecutionSnapshot>,
     /// The canonical cwd a sandboxed launch ran in, inside its container. Rows recorded
     /// before it was kept have none and fall back to the configured workdir.
     #[serde(default)]
-    pub(crate) container_cwd: Option<String>,
+    pub container_cwd: Option<String>,
 }
 
 /// A sandboxed launch that resolved no native execution: the launch id its exec exported as
 /// its marker, and the container it ran in, so a restart can stop what it left there.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct SandboxLaunch {
+pub struct SandboxLaunch {
     pub(crate) launch_id: String,
     pub(crate) container: crate::containers::ContainerExecutionSnapshot,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) enum CaptureContext {
+pub enum CaptureContext {
     Hooks(PathBuf),
     Store {
         root: PathBuf,
@@ -475,27 +475,21 @@ impl NativeAgent {
         }
     }
 
-    pub(super) fn capture_backend(&self) -> Option<crate::agents::SessionCaptureBackend> {
+    pub(super) fn capture_spec(&self) -> Option<crate::agents::SessionCaptureSpec> {
         match self {
-            Self::Builtin(agent) => agent
-                .session_support
-                .and_then(|support| support.capture)
-                .map(|capture| capture.backend),
+            Self::Builtin(agent) => agent.session_support.and_then(|support| support.capture),
             Self::Declared(agent) => agent
-                .contribution()
-                .launch
-                .as_ref()
-                .and_then(|launch| launch.capture.as_ref())
-                .and_then(|capture| match capture.backend {
-                    aoe_plugin_api::agent_integration::AgentCaptureBackend::Omp => {
-                        Some(crate::agents::SessionCaptureBackend::Omp)
-                    }
-                    aoe_plugin_api::agent_integration::AgentCaptureBackend::ExtensionSidecar => {
-                        Some(crate::agents::SessionCaptureBackend::ExtensionSidecar)
-                    }
-                    _ => None,
-                }),
+                .with_definition(|definition| {
+                    definition
+                        .session_support
+                        .and_then(|support| support.capture)
+                })
+                .flatten(),
         }
+    }
+
+    pub(super) fn capture_backend(&self) -> Option<crate::agents::SessionCaptureBackend> {
+        self.capture_spec().map(|capture| capture.backend)
     }
 }
 
@@ -757,7 +751,7 @@ fn host_launch_environment_from(
 
 pub(super) struct NativeLaunchInputs {
     pub(super) launch_id: String,
-    pub(super) environment: std::collections::HashMap<String, String>,
+    pub environment: std::collections::HashMap<String, String>,
     pub(super) raw_environment: Vec<(std::ffi::OsString, std::ffi::OsString)>,
     pub(super) cwd: PathBuf,
     pub(super) profile: String,
@@ -1935,7 +1929,7 @@ impl Instance {
     /// `Unlaunched` for a fork whose launch has not happened. The row's own
     /// native agent is resolved to decide a fork's capability, so a wrapper
     /// whose identity cannot be resolved fails instead of forking.
-    pub(crate) fn fork_parent_ref(&self) -> Result<Option<ForkParentRef<'_>>> {
+    pub fn fork_parent_ref(&self) -> Result<Option<ForkParentRef<'_>>> {
         let (sid, binding) = match &self.resume_intent {
             ResumeIntent::Fork { .. } => return Ok(Some(ForkParentRef::Unlaunched)),
             ResumeIntent::Use(sid) => (Some(sid), self.resume_binding.as_ref()),
@@ -2873,7 +2867,7 @@ impl Instance {
         Ok(execution)
     }
 
-    pub(crate) fn conversation_target(&self) -> Option<(&str, Option<&ConversationBinding>, bool)> {
+    pub fn conversation_target(&self) -> Option<(&str, Option<&ConversationBinding>, bool)> {
         Some(match &self.resume_intent {
             ResumeIntent::Cleared => return None,
             ResumeIntent::Use(sid) => (sid.as_str(), self.resume_binding.as_ref(), true),
@@ -3064,7 +3058,7 @@ impl Instance {
     /// masking the configured destination, and the identity match then proves
     /// the conversation's context (cwd, configuration, filesystem) survives
     /// the store relocation.
-    pub(crate) fn attested_carry_destination(&self) -> Result<ExecutionBinding> {
+    pub fn attested_carry_destination(&self) -> Result<ExecutionBinding> {
         let native = self.resolve_native_execution(None)?;
         anyhow::ensure!(
             native.binding.agent == "claude" && native.binding.filesystem == "host",
@@ -3505,14 +3499,14 @@ impl Instance {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct ConversationState {
-    pub(crate) tool: String,
-    pub(crate) session_id: Option<String>,
-    pub(crate) binding: Option<ConversationBinding>,
-    pub(crate) intent: ResumeIntent,
-    pub(crate) resume_binding: Option<ConversationBinding>,
-    pub(crate) active: Option<ActiveExecution>,
-    pub(crate) pi_session_path: Option<String>,
+pub struct ConversationState {
+    pub tool: String,
+    pub session_id: Option<String>,
+    pub binding: Option<ConversationBinding>,
+    pub intent: ResumeIntent,
+    pub resume_binding: Option<ConversationBinding>,
+    pub active: Option<ActiveExecution>,
+    pub pi_session_path: Option<String>,
 }
 
 impl ConversationState {
@@ -3531,7 +3525,7 @@ impl ConversationState {
             || (matches!(self.intent, ResumeIntent::Use(_)) && has_publisher)
     }
 
-    pub(crate) fn matches(&self, instance: &Instance) -> bool {
+    pub fn matches(&self, instance: &Instance) -> bool {
         self.intent == instance.resume_intent && self.matches_context(instance)
     }
 
@@ -3583,7 +3577,7 @@ impl ConversationState {
 }
 
 impl Instance {
-    pub(crate) fn conversation_state(&self) -> ConversationState {
+    pub fn conversation_state(&self) -> ConversationState {
         ConversationState {
             tool: self.tool.clone(),
             session_id: self.agent_session_id.clone(),
@@ -3595,7 +3589,7 @@ impl Instance {
         }
     }
 
-    pub(crate) fn set_agent_conversation(
+    pub fn set_agent_conversation(
         &mut self,
         sid: Option<String>,
         binding: Option<ConversationBinding>,
@@ -3691,7 +3685,7 @@ impl Instance {
         resume_contract(execution, &self.tool, self.declared_agent())
     }
 
-    pub(crate) fn asserted_resume_binding(
+    pub fn asserted_resume_binding(
         &self,
         sid: &str,
         store: Option<&std::path::Path>,
@@ -3795,7 +3789,7 @@ impl Instance {
         })
     }
 
-    pub(crate) fn adopt_conversation_state(&mut self, state: ConversationState) {
+    pub fn adopt_conversation_state(&mut self, state: ConversationState) {
         self.capture_poller
             .settle(Held::new(&self.tool, state.active.as_ref()));
         self.set_agent_conversation(state.session_id, state.binding, state.pi_session_path);
@@ -4430,6 +4424,98 @@ sandbox = "unsupported"
             std::iter::empty(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn declared_preassigned_capture_mints_then_resumes_with_existing() {
+        let manifest: aoe_plugin_api::PluginManifest = toml::from_str(
+            r#"
+id = "acme.pre"
+name = "Pre"
+version = "1.0.0"
+api_version = 62
+[[agent_integrations]]
+tool = "example-helper"
+command = "example-helper"
+[agent_integrations.launch.resume]
+kind = "flag_pair"
+existing = "--resume"
+new_session = "--session-id"
+[agent_integrations.launch.capture]
+backend = "extension_sidecar"
+host = "pane_scoped"
+sandbox = "unsupported"
+preassign = true
+"#,
+        )
+        .unwrap();
+        let registry = std::sync::Arc::new(crate::plugin::PluginRegistry::from_test_plugins(vec![
+            crate::plugin::LoadedPlugin {
+                manifest,
+                enabled: true,
+                trust: aoe_plugin_api::TrustLevel::Community,
+                validation: crate::plugin::registry::ValidationState::Local,
+                source: None,
+                dir: None,
+                manifest_hash: String::new(),
+                granted: true,
+            },
+        ]));
+        let declared = crate::plugin::agent_integration::declared_agent(
+            registry,
+            "example-helper",
+            std::iter::empty(),
+        )
+        .unwrap();
+        let cwd = PathBuf::from("/tmp/x");
+        let execution = NativeExecution {
+            agent: NativeAgent::Declared(declared),
+            binding: ExecutionBinding {
+                agent: "example-helper".into(),
+                stores: Vec::new(),
+                configuration: Vec::new(),
+                cwd: cwd.clone(),
+                cwd_filesystem: "host".into(),
+                filesystem: "host".into(),
+                exported_default_store: None,
+            },
+            routing: Vec::new(),
+            case_insensitive_routing: &[],
+            omp: None,
+            inputs: NativeLaunchInputs {
+                launch_id: "launch".into(),
+                environment: Default::default(),
+                raw_environment: Vec::new(),
+                cwd,
+                profile: "default".into(),
+                container: None,
+                docker_env: None,
+                pane_env: Vec::new(),
+                identity_extension: None,
+            },
+            program: PathBuf::from("example-helper"),
+            capture: None,
+            pi_transcript_path: None,
+            namespace_arguments: Vec::new(),
+            target_session_id: None,
+            resolved_target_session_id: None,
+            pi_pinnable: false,
+            opencode_preassign: false,
+            opencode_schema: None,
+            store_override: None,
+        };
+        let mut inst = Instance::new("pre", "/tmp/x");
+        inst.tool = "example-helper".into();
+        let (fresh, resumes) = inst.acquire_session_id_with(Some(&execution), &|_| None);
+        assert!(!resumes);
+        assert!(crate::session::capture::is_valid_session_id(
+            &fresh.expect("a fresh preassigned launch mints an id")
+        ));
+        inst.agent_session_id = Some("stored-id".into());
+        assert_eq!(
+            inst.acquire_session_id_with(Some(&execution), &|_| None),
+            (Some("stored-id".into()), true)
+        );
     }
 
     #[test]

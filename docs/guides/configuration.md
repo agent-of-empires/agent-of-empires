@@ -59,12 +59,14 @@ Updates use a locked read-modify-write operation, preserving concurrent changes.
 ```toml
 [theme]
 name = "zinc"             # see the picker or `aoe theme list`
+web_name = ""             # the dashboard's own theme; empty follows name
 color_mode = "truecolor"  # truecolor | palette (TUI only)
 ```
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `name` | `""` | Theme for the TUI and web dashboard. Builtins: `zinc` and `light`, which the dashboard's pickers list first as `dark` and `light`, then `empire`, `phosphor`, `tokyo-night-storm`, `catppuccin-latte`, `dracula`, `rose-pine`, `deep-ocean`. Custom TOML themes appear in the picker. Empty means `zinc`. |
+| `name` | `""` | Theme for the TUI, and for the web dashboard unless `web_name` is set. Builtins: `zinc` and `light`, which the dashboard's pickers list first as `dark` and `light`, then `empire`, `phosphor`, `tokyo-night-storm`, `catppuccin-latte`, `dracula`, `rose-pine`, `deep-ocean`. Custom TOML themes appear in the picker. Empty means `zinc`. |
+| `web_name` | `""` | Theme for the web dashboard only, in every browser. Empty follows `name`. |
 | `color_mode` | `"truecolor"` | TUI only. `palette` downsamples to xterm-256 for transports that mangle 24-bit RGB (e.g. some `mosh` setups). The web dashboard always renders truecolor. |
 | `idle_decay_minutes` | `0` | TUI only. Minutes a freshly idle session keeps its highlight and breathing icon. 0 turns it off. |
 
@@ -141,7 +143,7 @@ Structured view defaults live under `[acp]`, not `[session]`:
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `acp.structured_view` | `auto` | `auto`, `off`, `terminal`, or `structured`. The default view for every Agent `acp.structured_view_agents` does not name. `auto` preselects structured in the web wizard and terminal in the TUI. `off` hides the new-session structured toggle and terminal-to-structured switch in both UIs. `terminal` and `structured` offer and preselect that view; per-session choice wins. Structured sessions run the ACP adapter, not Claude's Remote Control app. The bundled `aoe-agent` is the exception: a Daemon create that names it as the tool opens structured whatever this says and refuses a terminal view, because it has no terminal UI. A custom or plugin agent configured under that name keeps this setting, since the name means the bundle only when no configured agent claims it; the TUI's dialog goes by the name alone and keeps its `aoe-agent` row structured. |
+| `acp.structured_view` | `auto` | `auto`, `off`, `terminal`, or `structured`. The default view for every Agent `acp.structured_view_agents` does not name. `auto` preselects structured in the web wizard and terminal in the TUI. `off` hides the new-session structured toggle and terminal-to-structured switch in both UIs. `terminal` and `structured` offer and preselect that view; per-session choice wins. Structured sessions run the ACP adapter, not Claude's Remote Control app. |
 | `acp.structured_view_agents` | `[]` | Agent names that open a new Session in structured view in place of `auto` or `terminal`, e.g. `["omp"]` with `acp.structured_view = "terminal"` to keep OMP structured while every other Agent stays terminal. `off` still hides structured view for every Agent. The new-Session dialog, web wizard, `aoe add` and the MCP `create_session` tool all take it, and the per-session choice still wins. An Agent that cannot run structured view opens terminal. |
 | `acp.acp_defaults.<agent>` | `{}` | `model`, `effort` (thinking level), `mode`, and an `effort_by_model` map applied when a worker starts. `effort` and `mode` go through the agent's ACP config options when advertised and are skipped with a warning otherwise. A model chosen at creation wins over `model`, unless `pin_model = true` makes it a pin: creation then refuses any other model (`kind = "model_pinned"`) and the dashboard's picker collapses to it. The entry is keyed by the agent the session spawns as, so a custom agent reads its `agent_detect_as` base's entry. |
 | `acp.restrict_agents` | `false` | Restrict structured view sessions to `acp.allowed_agents`. Read from the global config only, so a profile cannot widen it; changing it from the web needs the passphrase step-up. |
@@ -388,15 +390,15 @@ Forwarding is a passthrough, not a store: AoE can only hand a session what the l
 
 ```ini
 [Service]
-PassEnvironment=DISPLAY XAUTHORITY XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS
-EnvironmentFile=%h/.config/agent-of-empires/env
+PassEnvironment=DISPLAY WAYLAND_DISPLAY XAUTHORITY XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS
+EnvironmentFile=-%h/.config/agent-of-empires/env
 ```
 
 For a user unit, populate the manager from your graphical session and restart the unit (`import-environment` does not touch running units); make it permanent with `~/.config/environment.d/*.conf`.
 
 ```bash
-systemctl --user import-environment DISPLAY XAUTHORITY XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS
-systemctl --user restart agent-of-empires
+systemctl --user import-environment DISPLAY WAYLAND_DISPLAY XAUTHORITY XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS
+systemctl --user restart aoe.service
 ```
 
 To inspect what the running Daemon inherited on Linux:
@@ -492,7 +494,7 @@ vt_live = true
 |--------|---------|-------------|
 | `status_bar` | `"auto"` | Paint AoE's themed status bar on its sessions. `"auto"` defers whenever you have a tmux config; `"enabled"` always paints it. `"disabled"` reverts AoE's session-scoped `status*` overrides so your config governs, rather than hiding the bar. |
 | `mouse` | `"auto"` | Enable copy-mode scrolling on AoE sessions. `"auto"` defers only when your tmux config sets `mouse`, and enables it otherwise; `"enabled"` always enables it and `"disabled"` disables it. |
-| `clipboard` | `"auto"` | Forward OSC 52 clipboard writes to your terminal or dashboard using `set-clipboard on` and `allow-passthrough on`. `"auto"` defers to each option in your tmux config; `"enabled"` always sets them. Live-send forwarding stays on for both modes regardless of tmux config. `"disabled"` turns forwarding off. |
+| `clipboard` | `"auto"` | Forward OSC 52 clipboard writes to your terminal or dashboard using `set-clipboard on` and `allow-passthrough on`. `"auto"` defers to each option in your tmux config; `"enabled"` always sets them. AoE's own relay stays on in both modes, whatever your tmux config: the TUI forwards a copy from the agent or plugin page it shows (not in [pinned Live Send](live-mode.md#entering-and-leaving)), the dashboard from the terminal you have open. `"disabled"` turns forwarding off. |
 
 Detection for the per-option modes (`mouse`, `clipboard`) reads `~/.tmux.conf`, `$XDG_CONFIG_HOME/tmux/tmux.conf`, and `~/.config/tmux/tmux.conf`, looking for a `set` / `setw` of the option. It is deliberately conservative: an option reached via `source-file`, wrapped in `if-shell`, guarded by a false `%if`, or set from inside a key binding (`bind m set -g mouse`) is not detected, and aoe applies its own value. Set the mode to `"disabled"` if you keep yours in one of those places. `/etc/tmux.conf` is not consulted; it is not your file.
 | `socket_name` | unset | Private tmux server name (`tmux -L <name>`), separating AoE from hand-managed sessions. Leave unset to share the default server. Bare names only; `/` or `\` is ignored. Applied at the next AoE start. Global/profile only. |
@@ -601,7 +603,7 @@ move-row-up = []
 activate = ["C-Enter"]
 ```
 
-`activate` (Enter) opens the selected session the way `default_attach_mode` says, and `activate-alt` (Tab) does the other of live mode and tmux attach. Ctrl+Enter reaches AoE only in terminals with the kitty keyboard protocol enabled; elsewhere it arrives as Enter.
+`activate` (Enter) opens the selected session in [live mode](live-mode.md), and `activate-alt` (Tab) attaches its tmux pane; give each the other's key to swap them. Ctrl+Enter reaches AoE only in terminals with the kitty keyboard protocol enabled; elsewhere it arrives as Enter.
 
 **Settings > Global > TUI keys & live-send** lists every action name with its current keys, read-only, checked against the hotkey mode, leader and exit chord the TUI uses for the current profile. An entry is ignored, with a warning on that page and when the TUI loads config, if it names an unknown action, has a key that does not parse, or adds a key already in use: another action's key in the current hotkey mode, a tool hotkey, `Ctrl+C`, `Ctrl+L`, or the navigation keys (arrows, `j` `k` `h` `l`, `G`, `{` `}`, `<` `>`, Home, End, Page Up/Down, Esc). Keeping one of the action's own default keys is always allowed. `cancel-image-pull` cannot use a bare `y`, which confirms the cancel. `quit` takes its key under every modifier, so no other action or tool hotkey can use that key with Ctrl or Alt, and `quit` itself cannot use Ctrl or Alt, or Shift on a key other than a letter, such as `S-F10` or `S-Space`. The actions live mode keeps from the Agent (`preview-scroll-up`, `preview-scroll-down`) also cannot use the live-send leader or exit chord, or a character key, Enter, Tab, Backspace, Delete or Shift+Tab without Ctrl or Alt. An ignored entry leaves its action on the default keys. Dialog keys are not configurable. Global only: a `[keybinds]` table in a profile's `config.toml` is ignored.
 

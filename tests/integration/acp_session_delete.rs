@@ -7,7 +7,7 @@
 //! - Adapter advertising `sessionCapabilities.delete: {}` succeeds and
 //!   the shim records the call (matches claude-agent-acp 0.37+).
 //! - Adapter NOT advertising the capability returns `-32601`, surfaced
-//!   as `DeleteSessionOutcome::Unsupported` (matches aoe-agent, codex,
+//!   as `DeleteSessionOutcome::Unsupported` (matches codex,
 //!   opencode, older claude-agent-acp).
 //! - Adapter handler that exceeds the bounded timeout surfaces as
 //!   `TimedOut`; the call does not hang the caller.

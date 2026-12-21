@@ -7,7 +7,9 @@ use crate::acp::protocol::{
     SwitchAgentRequest, SwitchAgentResponse, SwitchProviderRequest, SwitchProviderResponse,
 };
 use crate::server::acp_events::{RetryOrigin, RetryStartingGuard};
-use crate::server::acp_reconciler::install_rate_limit_continuation;
+use crate::server::acp_reconciler::{
+    discard_restart_continuation, install_rate_limit_continuation, prepare_restart_continuation,
+};
 use crate::server::api::find_instance;
 
 use super::*;
@@ -692,9 +694,36 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
             return launch_error_response("sandbox container ensure", &error);
         }
     };
+    if !state.acp_supervisor.settle_owed_stop(&id).await {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the previous worker's stop is not durable",
+        )
+            .into_response();
+    }
+    // A worker can retire on a rate limit while restart is settling its stop.
+    let park = match tokio::task::spawn_blocking({
+        let (state, id) = (state.clone(), id.clone());
+        move || {
+            state.acp_supervisor.flush_events();
+            state.acp_event_store.rate_limit_park_checked(&id)
+        }
+    })
+    .await
+    .map_err(anyhow::Error::from)
+    .and_then(|result| result)
+    {
+        Ok(park) => park,
+        Err(error) => return launch_error_response("read rate-limit park for restart", &error),
+    };
+    let rate_limit_resume_resets_at =
+        rate_limit_resume_marker_resets_at(park.as_ref(), Timestamp::now());
+    let limit_at_ms = park
+        .as_ref()
+        .and_then(|park| park.info.as_ref().map(|_| park.recorded_at_ms));
     let request = SpawnRequest {
         launch_admission: Some(crate::acp::supervisor::LaunchAdmission {
-            store: native,
+            store: native.clone(),
             generation: instance.lifecycle_generation,
             namespace: Some(state.profile_namespace.clone()),
         }),
@@ -716,7 +745,7 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
             &crate::acp::supervisor::SupervisorError::spawn_cancelled(id.clone()),
         );
     }
-    let reservation = match state
+    let mut reservation = match state
         .acp_supervisor
         .reserve_for_restart(
             &id,
@@ -730,6 +759,50 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
         Err(SupervisorError::PurgeInProgress(_)) => return restart_purge_conflict(),
         Err(e) => return supervisor_error_response("restart spawn failed", &e),
     };
+    let discard = |turn_id: Option<String>| async {
+        if let Some(turn_id) = turn_id {
+            discard_restart_continuation(&state, &id, native.clone(), turn_id).await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    let cancelled = |turn_id: Option<String>| async {
+        if let Err(error) = discard(turn_id).await {
+            return launch_error_response("discard cancelled restart continuation", &error);
+        }
+        supervisor_error_response(
+            "restart cancelled by a stop request",
+            &SupervisorError::spawn_cancelled(id.clone()),
+        )
+    };
+    let mut installed_turn = None;
+    if let Some(resets_at) = rate_limit_resume_resets_at {
+        let prepared = prepare_restart_continuation(
+            &state,
+            &id,
+            native.clone(),
+            restart.cancellation().clone(),
+            limit_at_ms,
+            &mut installed_turn,
+        )
+        .await;
+        if restart.is_cancelled() {
+            drop(reservation);
+            drop(exclusion);
+            return cancelled(installed_turn).await;
+        }
+        if let Err(error) = prepared {
+            drop(reservation);
+            drop(exclusion);
+            if let Err(cleanup) = discard(installed_turn).await {
+                return launch_error_response(
+                    "discard failed restart continuation",
+                    &cleanup.context(error),
+                );
+            }
+            return launch_error_response("prepare rate-limit continuation for restart", &error);
+        }
+        reservation.manual_rate_limit_resume = Some(resets_at);
+    }
     // Past every refusal, capacity included, and after resume_structured_stop read the row's
     // `Stopped`.
     let starting = match prepared {
@@ -746,6 +819,16 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
             if let Some(starting) = starting {
                 starting.disarm();
             }
+            let worker = state.acp_supervisor.worker_state(&id).await;
+            if restart.is_cancelled() {
+                return cancelled(installed_turn).await;
+            }
+            if worker != crate::daemon::AcpWorkerState::Running {
+                return worker_not_ready_response(
+                    "worker_not_ready: replacement worker is no longer running",
+                );
+            }
+            state.acp_supervisor.note_restart_succeeded(&id);
             Json(SpawnAcpResponse {
                 session_id: id,
                 agent,
@@ -756,6 +839,9 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
         Err(e) => {
             if let Some(starting) = starting {
                 starting.fail(&agent, &e);
+            }
+            if restart.is_cancelled() {
+                return cancelled(installed_turn).await;
             }
             supervisor_error_response("restart spawn failed", &e)
         }

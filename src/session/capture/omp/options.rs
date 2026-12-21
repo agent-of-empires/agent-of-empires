@@ -4,7 +4,7 @@ use super::*;
 
 /// Store-affecting OMP flags extracted from AoE's extra argument string.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct OmpCliCaptureOptions {
+pub struct OmpCliCaptureOptions {
     pub profile: Option<String>,
     pub session_dir: Option<PathBuf>,
     pub cwd: Option<PathBuf>,
@@ -104,7 +104,7 @@ impl OmpCliCaptureOptions {
 /// `None` for the return means the argv could not be read, so the caller keeps it verbatim.
 /// Everything after `--` is a message, matching `OmpCliCaptureOptions::parse`; with `delivered`
 /// it is kept, as is every appended word after a `--` in `command`.
-pub(crate) fn strip_startup_messages(
+pub fn strip_startup_messages(
     command: &[String],
     extra_args: &str,
     delivered: Option<&[String]>,
@@ -179,7 +179,7 @@ pub(crate) fn strip_startup_messages(
 /// `None` for the return means the argv could not be read, or the program word is not
 /// `program`: a wrapper (`env FOO=1 omp 'hi'`) hides the agent's own argv, so the caller keeps
 /// it verbatim rather than guess which of the wrapper's words are messages.
-pub(crate) fn strip_startup_prompt(
+pub fn strip_startup_prompt(
     command: &str,
     program: &str,
     delivered: Option<&[String]>,
@@ -259,7 +259,7 @@ fn joined_turns(
 /// (`--model haiku 'fix it'` to `--model sonnet 'fix it'`) keeps the same turn, so the
 /// relaunch still drops the one the conversation already received. An unreadable launch falls
 /// back to comparing the text, which keeps the turn.
-pub(crate) fn replaces_startup_turn(previous: LaunchText<'_>, candidate: LaunchText<'_>) -> bool {
+pub fn replaces_startup_turn(previous: LaunchText<'_>, candidate: LaunchText<'_>) -> bool {
     match joined_turns(previous, candidate) {
         Some(((before_command, before_extra), (after_command, after_extra))) => !before_command
             .iter()
@@ -277,7 +277,7 @@ pub(crate) fn replaces_startup_turn(previous: LaunchText<'_>, candidate: LaunchT
 /// own turns did not change, so every turn it holds is dropped. Those turns are then credited to
 /// that half alone, so a command that repeats one of them still sends it. `Some(vec![])` drops
 /// none, which is also what a half whose text changed gets when either launch can't be read.
-pub(crate) fn delivered_startup_turns(
+pub fn delivered_startup_turns(
     previous: LaunchText<'_>,
     candidate: LaunchText<'_>,
 ) -> (Option<Vec<String>>, Option<Vec<String>>) {
@@ -426,7 +426,7 @@ pub(super) fn omp_flag_takes_value(flag: &str, next: Option<&str>) -> bool {
 }
 
 /// Rejects `--api-key`, which would persist in the pane's start command and argv.
-pub(crate) fn reject_omp_secret_args(extra_args: &str) -> Result<()> {
+pub fn reject_omp_secret_args(extra_args: &str) -> Result<()> {
     // Expansions first: `--api-key$EMPTY` only becomes `--api-key` in the launch shell.
     inspect_shell_syntax(extra_args)?;
     let argv = shell_words::split(extra_args).context("Invalid OMP extra_args quoting")?;
@@ -543,7 +543,7 @@ const VALUELESS_FLAGS: &[&str] = &[
 #[derive(Default)]
 pub(super) struct ShellWordInspection {
     /// Byte range of the word in the input, so a caller can keep its own quoting.
-    pub(super) start: usize,
+    pub start: usize,
     pub(super) end: usize,
     unquoted_tilde: bool,
     unquoted_glob: bool,

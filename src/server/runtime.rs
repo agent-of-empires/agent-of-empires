@@ -535,6 +535,7 @@ impl NativeRuntime {
             app_version: Some(env!("CARGO_PKG_VERSION").into()),
             cli_creation: true,
             cli_set_base_selection: true,
+            cli_rename: true,
             cli_set_worktree_name: true,
             cli_attach_project: true,
             cli_no_sandbox: true,
@@ -627,6 +628,14 @@ pub(crate) async fn session_mutation_response<T: serde::Serialize>(
     id: &str,
     outcome: Option<T>,
 ) -> Response {
+    session_mutation_response_with(state, id, |_| Ok(outcome)).await
+}
+
+pub(crate) async fn session_mutation_response_with<T: serde::Serialize>(
+    state: &Arc<AppState>,
+    id: &str,
+    outcome: impl FnOnce(&crate::daemon::SessionResponse) -> Result<Option<T>, Response>,
+) -> Response {
     #[derive(serde::Serialize)]
     struct Body<'a, T> {
         #[serde(flatten)]
@@ -634,8 +643,9 @@ pub(crate) async fn session_mutation_response<T: serde::Serialize>(
         #[serde(skip_serializing_if = "Option::is_none")]
         outcome: Option<T>,
     }
-    published_session_response(state, id, |session| {
-        Json(Body { session, outcome }).into_response()
+    published_session_response(state, id, |session| match outcome(session) {
+        Ok(outcome) => Json(Body { session, outcome }).into_response(),
+        Err(response) => response,
     })
     .await
 }

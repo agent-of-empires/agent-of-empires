@@ -37,7 +37,7 @@ where
 }
 
 #[derive(Debug)]
-#[cfg_attr(test, derive(Clone))]
+#[cfg_attr(any(test, debug_assertions), derive(Clone))]
 pub enum ResetSessionOutcome {
     /// The connection swapped onto a fresh ACP session.
     Reset { new_acp_session_id: String },

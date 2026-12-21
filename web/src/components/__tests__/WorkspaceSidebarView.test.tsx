@@ -80,6 +80,22 @@ describe("the sidebar view button", () => {
   });
 });
 
+it("nests a child Session under its parent, until a filter hides the parent", () => {
+  const depths = () =>
+    screen
+      .getAllByTestId("sidebar-session-row")
+      .map((r) => [r.textContent, r.closest("[data-depth]")?.getAttribute("data-depth") ?? "0"]);
+  renderSidebar([ws("fix-tests", { parent_session_id: "s-lead" }), ws("other"), ws("lead")]);
+  expect(depths()).toEqual([
+    [expect.stringContaining("other"), "0"],
+    [expect.stringContaining("lead"), "0"],
+    [expect.stringContaining("fix-tests"), "1"],
+  ]);
+  toggleFilter();
+  fireEvent.change(screen.getByRole("textbox"), { target: { value: "fix-tests" } });
+  expect(depths()).toEqual([[expect.stringContaining("fix-tests"), "0"]]);
+});
+
 describe("the Needs you filter", () => {
   it("shows only workspaces needing attention, under their headers, and hides the footer", () => {
     const team = { group_path: "team" };
