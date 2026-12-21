@@ -1119,6 +1119,17 @@ const SERVE_STATE_FILES: [&str; 5] = [
     "serve.funnel",
 ];
 
+/// Records this process as the Daemon. A killed predecessor leaves its address behind, which a
+/// Client would otherwise read as this Daemon's until it publishes its own.
+fn publish_serve_pid(path: &std::path::Path) -> Result<()> {
+    let _lock = lock_serve_state()?;
+    for name in ["serve.url", "serve.funnel"] {
+        let _ = std::fs::remove_file(path.with_file_name(name));
+    }
+    let _ = std::fs::write(path, std::process::id().to_string());
+    Ok(())
+}
+
 /// Deletes the serve state only while `serve.pid` still names `expected_pid`.
 /// Returns whether it did.
 fn clear_serve_state(expected_pid: i32) -> bool {
@@ -1481,8 +1492,7 @@ pub async fn run(profile: &str, mut args: ServeArgs, startup: Option<ServeStartu
 
     // Write PID file for non-daemon mode too (so --stop works either way)
     if let Ok(path) = pid_file_path() {
-        let _lock = lock_serve_state()?;
-        let _ = std::fs::write(&path, std::process::id().to_string());
+        publish_serve_pid(&path)?;
         tracing::debug!(target: "serve.lifecycle", path = %path.display(), pid = std::process::id(), "wrote pid file");
     }
 
@@ -4457,6 +4467,27 @@ mod tests {
             assert!(cleared);
             worker.join().unwrap();
             drop(lifetime);
+        }
+
+        #[test]
+        #[serial]
+        fn a_new_pid_is_never_paired_with_a_killed_daemons_address() {
+            let _guard = crate::session::test_support::isolate_app_dir();
+            let dir = crate::session::get_app_dir().unwrap();
+            publish(&dir, 4242);
+
+            publish_serve_pid(&pid_file_path().unwrap()).unwrap();
+
+            assert_eq!(
+                std::fs::read_to_string(dir.join("serve.pid")).unwrap(),
+                std::process::id().to_string()
+            );
+            assert!(read_serve_urls().is_empty());
+            assert!(!dir.join("serve.funnel").exists());
+            assert!(
+                dir.join("serve.launch").exists(),
+                "the launcher wrote this one for the new daemon"
+            );
         }
 
         #[test]
