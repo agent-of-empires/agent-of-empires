@@ -371,7 +371,7 @@ impl PluginAdapter {
 }
 
 /// `--ignore-scripts` would leave a package that needs its install script broken.
-/// Optional entries are skipped when the install omits them.
+/// Optional entries are skipped when the install omits them or npm skips them on this host.
 fn refuse_install_scripts(lock: &[u8], omit_optional: bool) -> Result<(), AdapterError> {
     let lock: serde_json::Value = serde_json::from_slice(lock).unwrap_or_default();
     match lock["packages"]
@@ -379,11 +379,46 @@ fn refuse_install_scripts(lock: &[u8], omit_optional: bool) -> Result<(), Adapte
         .into_iter()
         .flatten()
         .find(|(_, entry)| {
-            entry["hasInstallScript"] == true && !(omit_optional && entry["optional"] == true)
+            entry["hasInstallScript"] == true
+                && !(entry["optional"] == true && (omit_optional || excluded_on_host(entry)))
         }) {
         Some((key, _)) => Err(AdapterError::NeedsInstallScript(key.clone())),
         None => Ok(()),
     }
+}
+
+/// Whether the lock entry's `os`, `cpu` or `libc` fields rule out this host.
+fn excluded_on_host(entry: &serde_json::Value) -> bool {
+    let os = match std::env::consts::OS {
+        "macos" => "darwin",
+        "windows" => "win32",
+        other => other,
+    };
+    let cpu = match std::env::consts::ARCH {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        "x86" => "ia32",
+        other => other,
+    };
+    let libc = if cfg!(target_env = "musl") {
+        "musl"
+    } else {
+        "glibc"
+    };
+    let excludes = |field: &str, host: &str| {
+        let names: Vec<&str> = entry[field]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|name| name.as_str())
+            .collect();
+        let allowed = names.iter().filter(|name| !name.starts_with('!'));
+        names
+            .iter()
+            .any(|name| name.strip_prefix('!') == Some(host))
+            || (allowed.clone().count() > 0 && !allowed.into_iter().any(|name| *name == host))
+    };
+    excludes("os", os) || excludes("cpu", cpu) || (os == "linux" && excludes("libc", libc))
 }
 
 /// `$AOE_DATA_DIR/acp-worker/adapter-versions`, the parent of every adapter's
@@ -1335,14 +1370,47 @@ mod tests {
 
     #[test]
     fn install_scripts_are_refused_unless_the_install_omits_the_entry() {
-        let lock = |optional: bool| {
-            serde_json::json!({"packages": {"node_modules/cli": {"hasInstallScript": true, "optional": optional}}})
+        let lock = |optional: bool, os: serde_json::Value| {
+            serde_json::json!({"packages": {"node_modules/cli": {"hasInstallScript": true, "optional": optional, "os": os}}})
                 .to_string()
         };
+        let host = match std::env::consts::OS {
+            "macos" => "darwin",
+            "windows" => "win32",
+            other => other,
+        };
+        let (excluding, matching) = (
+            serde_json::json!([format!("!{host}")]),
+            serde_json::json!([host]),
+        );
+        let none = serde_json::json!(null);
         let cases = [
-            ("optional, omitted", lock(true), true, true),
-            ("optional, not omitted", lock(true), false, false),
-            ("required, omitted", lock(false), true, false),
+            ("optional, omitted", lock(true, none.clone()), true, true),
+            (
+                "optional, not omitted",
+                lock(true, none.clone()),
+                false,
+                false,
+            ),
+            ("required, omitted", lock(false, none), true, false),
+            (
+                "optional, os excludes host",
+                lock(true, excluding.clone()),
+                false,
+                true,
+            ),
+            (
+                "optional, os matches host",
+                lock(true, matching),
+                false,
+                false,
+            ),
+            (
+                "required, os excludes host",
+                lock(false, excluding),
+                false,
+                false,
+            ),
         ];
         for (label, lock, omit_optional, accepted) in cases {
             let result = refuse_install_scripts(lock.as_bytes(), omit_optional);
