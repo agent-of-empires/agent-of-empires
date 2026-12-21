@@ -104,3 +104,28 @@ async fn global_servers_are_writable_and_other_layers_are_not() {
     );
     assert_eq!(mcp_json(), before);
 }
+
+#[tokio::test]
+#[serial_test::serial]
+async fn an_omitted_agent_lists_the_servers_of_the_default_agent_create_picks() {
+    let home = crate::common::setup_temp_home();
+    std::fs::write(
+        home.path().join(".claude.json"),
+        r#"{ "mcpServers": { "native": { "command": "n" } } }"#,
+    )
+    .unwrap();
+    let app_dir = agent_of_empires::session::get_app_dir().unwrap();
+    std::fs::write(
+        app_dir.join("config.toml"),
+        "[session]\ndefault_tool = \"Claude\"\n",
+    )
+    .unwrap();
+    let app = build_router_for_test(build_test_app_state(Vec::new()));
+
+    let (status, body) = call(&app, Method::GET, "/api/mcp/servers", Value::Null).await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["agent"], "claude");
+    assert_eq!(body["effective"][0]["name"], "native");
+    assert_eq!(body["effective"][0]["provenance"], "agent-native:claude");
+}
