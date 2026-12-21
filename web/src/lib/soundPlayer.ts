@@ -132,8 +132,8 @@ function reportBlocked(): void {
 }
 
 export interface SoundContext {
-  /** Sessions the sound is for; it plays while any of them is in scope. */
-  sessionIds?: readonly string[];
+  /** Sessions the sound is for; it plays while any of them is in scope. A function is read again after each wait. */
+  sessionIds?: readonly string[] | (() => readonly string[]);
   /** Reads the session open in this tab now, since it can change while a sound loads. */
   activeSessionId?: () => string | null;
   /** Whether the sound is still wanted, read again after each wait; a session can be hidden while it loads. */
@@ -145,7 +145,8 @@ function inScope(sound: SoundSettings, { sessionIds, activeSessionId, wanted }: 
   switch (sound.browser_scope) {
     case "other_sessions": {
       const active = activeSessionId?.();
-      return !sessionIds?.length || sessionIds.some((id) => id !== active);
+      const ids = typeof sessionIds === "function" ? sessionIds() : sessionIds;
+      return !ids?.length || ids.some((id) => id !== active);
     }
     case "hidden_tab":
       return document.hidden;

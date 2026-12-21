@@ -38,9 +38,10 @@ export function useStatusSounds(
       }
       const next = { at: now, ids: [id] };
       burstRef.current.set(event, next);
-      // Hidden while the sound loads: it plays only if another session of the burst is still shown.
-      const wanted = () => next.ids.some((id) => sessionsRef.current.find((x) => x.id === id)?.hidden !== true);
-      void playSoundFor(event, { sessionIds: next.ids, activeSessionId: () => activeRef.current, wanted }).then(
+      // A session hidden or gone while the sound loads drops out of the burst; with none left, nothing plays.
+      const shown = () => next.ids.filter((id) => sessionsRef.current.some((x) => x.id === id && x.hidden !== true));
+      const wanted = () => shown().length > 0;
+      void playSoundFor(event, { sessionIds: shown, activeSessionId: () => activeRef.current, wanted }).then(
         (played) => {
           // A sound the scope dropped must not swallow the next cue's window.
           if (!played && burstRef.current.get(event) === next) burstRef.current.delete(event);
