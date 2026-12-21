@@ -39,7 +39,7 @@ fn visible_rows(capture: &str, height: usize) -> &str {
 
 /// Core's input checks for an owned Session over the visible rows of the frame `plan` read: a
 /// dialog it reads as waiting refuses input whatever the declared `status`, and its prompt box
-/// counts when the declared read is idle. `height` is the pane height the caller read once, so
+/// counts, as `observation` reads it, when the declared read is idle. `height` is the pane height the caller read once, so
 /// every check of one read agrees on the rows.
 fn owned_input_status(
     plan: &tmux::DetectionPlan,
@@ -47,6 +47,7 @@ fn owned_input_status(
     fresh: Option<&str>,
     capture: (&str, usize),
     height: Option<usize>,
+    observation: &tmux::Observation<'_>,
 ) -> Option<(Option<Status>, &'static str)> {
     let (frame, lines) = match fresh {
         Some(fresh) => (fresh, plan.capture_policy().scope.lines()),
@@ -66,7 +67,7 @@ fn owned_input_status(
         };
     };
     let idle = matches!(status, Some((Some(Status::Idle), _)));
-    plan.owned_input_read(&tmux::utils::strip_ansi(rows), idle)
+    plan.owned_input_read(&tmux::utils::strip_ansi(rows), idle, observation)
         .map_or(status, |(read, rule)| Some((Some(read), rule)))
 }
 
@@ -1088,9 +1089,14 @@ impl Instance {
         let detection = plan.detect(&clean, &observation);
         let status = Some((detection.status, detection.rule));
         match (input_height, reuse, pane) {
-            (Some(height), Some(capture), Some(_)) => {
-                owned_input_status(plan, status, fresh.as_deref(), capture, height)
-            }
+            (Some(height), Some(capture), Some(_)) => owned_input_status(
+                plan,
+                status,
+                fresh.as_deref(),
+                capture,
+                height,
+                &observation,
+            ),
             _ => status,
         }
     }
@@ -1727,16 +1733,23 @@ contains = "working"
         );
         // A dialog refuses input whatever the declared status; a prompt box only when it reads idle.
         let busy_dialog = format!("plugin-says-busy\n{dialog}");
-        for (screen, idle, expected) in [
-            (dialog, true, Some(Status::Waiting)),
-            (dialog, false, Some(Status::Waiting)),
-            (busy_dialog.as_str(), false, Some(Status::Waiting)),
-            ("quiet", true, None),
+        // An idle title is core's positive read only under the captured observation.
+        let idle_title = "\u{2733} Claude";
+        for (screen, idle, title, expected) in [
+            (dialog, true, "", Some(Status::Waiting)),
+            (dialog, false, "", Some(Status::Waiting)),
+            (dialog, true, idle_title, Some(Status::Waiting)),
+            (busy_dialog.as_str(), false, "", Some(Status::Waiting)),
+            ("quiet", true, "", None),
+            ("quiet", true, idle_title, Some(Status::Idle)),
+            ("quiet", false, idle_title, None),
         ] {
+            let observation = tmux::Observation::new(title, None, true);
             assert_eq!(
-                plan.owned_input_read(screen, idle).map(|read| read.0),
+                plan.owned_input_read(screen, idle, &observation)
+                    .map(|read| read.0),
                 expected,
-                "{screen}"
+                "{screen} {title}"
             );
         }
         crate::hooks::cleanup_hook_status_dir(&inst.id);

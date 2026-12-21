@@ -172,19 +172,30 @@ impl<'a> DetectionPlan<'a> {
     }
 
     /// For an owned plan, what core's detector reads from the `visible` rows for an input check:
-    /// a dialog it reads as waiting whatever the declared status, or, when the declared read is
-    /// `idle`, its prompt-box rule (ADR 0008).
-    pub fn owned_input_read(&self, visible: &str, idle: bool) -> Option<(Status, &'static str)> {
-        let core = self
+    /// a dialog it reads as waiting whatever the declared status or observation, or, when the
+    /// declared read is `idle`, its prompt-box or title rule under the captured `observation`
+    /// (ADR 0008).
+    pub fn owned_input_read(
+        &self,
+        visible: &str,
+        idle: bool,
+        observation: &Observation<'_>,
+    ) -> Option<(Status, &'static str)> {
+        if !self.owned {
+            return None;
+        }
+        let dialog = self
             .mode_detector
             .detect(visible, &Observation::new("", None, true));
-        let status = core.status?;
-        (self.owned
-            && (status == Status::Waiting
-                || (idle
-                    && status == Status::Idle
-                    && core.rule != Detection::idle_by_default().rule)))
-            .then_some((status, core.rule))
+        if dialog.status == Some(Status::Waiting) {
+            return Some((Status::Waiting, dialog.rule));
+        }
+        if !idle {
+            return None;
+        }
+        let core = self.mode_detector.detect(visible, observation);
+        (core.status == Some(Status::Idle) && core.rule != Detection::idle_by_default().rule)
+            .then_some((Status::Idle, core.rule))
     }
 
     pub fn observation_key(&self, observation: &Observation<'_>) -> Option<ObservationKey> {
