@@ -3,15 +3,15 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::Path;
 
+use aoe_daemon_client::runtime_read::{
+    ProfileRead, ProjectRead, ProjectScope, SessionRead, SnapshotData, WireState, WireStatus,
+};
 use serde::Serialize;
 
 use crate::cli::terminal_text;
 
-use super::dto::{
-    component_healthy, freshness_observed, profile_component_healthy, ProfileRead, ProjectRead,
-    ProjectScope, SessionRead, SnapshotData, WireState,
-};
 use super::endpoint::{selected_profile_source, ProfileSource};
+use super::validation::{component_healthy, freshness_observed, profile_component_healthy};
 use super::{ReadFailure, ScopedCommand};
 use crate::cli::group::GroupListArgs;
 use crate::cli::list::{self, ListArgs, SessionJson, StateFilter, WorkspaceRepoJson, WorktreeJson};
@@ -329,7 +329,7 @@ fn session_json(
         parent_session_id: session.parent_session_id.clone(),
         systemd_unit: (systemd_active
             && session.state.as_str() == "live"
-            && crate::process::systemd::has_process(session.status.session_status()))
+            && crate::process::systemd::has_process(session_status(session.status)))
         .then(|| crate::process::systemd::unit_glob(&session.id)),
     })
 }
@@ -362,7 +362,7 @@ fn render_status(
     let counts = status::count_statuses(
         sessions
             .iter()
-            .map(|session| session.status.session_status()),
+            .map(|session| session_status(session.status)),
     );
     if args.json {
         return render_json(Ok(status::status_json(&counts))).map(Projection::text);
@@ -381,7 +381,7 @@ fn render_status(
         for (label, symbol, status) in VERBOSE_GROUPS {
             let rows: Vec<(Cow<'_, str>, Cow<'_, str>, String)> = sessions
                 .iter()
-                .filter(|session| session.status.session_status() == status)
+                .filter(|session| session_status(session.status) == status)
                 .map(|session| {
                     (
                         terminal_text(&session.title),
@@ -485,7 +485,7 @@ fn render_show(
             group: session.group_path.clone(),
             tool: session.tool.clone(),
             command: session.command.clone(),
-            status: session.status.json_str(),
+            status: session_status(session.status).as_str(),
             state: session.state.as_str(),
             trashed_at: wire_instant(session.trashed_at.as_deref())?,
             archived_at: wire_instant(session.archived_at.as_deref())?,
@@ -517,7 +517,7 @@ fn render_show(
         terminal_text(&session.group_path),
         terminal_text(&session.tool),
         terminal_text(&session.command),
-        session.status.as_str()
+        session_status(session.status).wire_str()
     );
     let timestamp = match session.state {
         WireState::Live => None,
@@ -856,7 +856,7 @@ fn render_projects(
             .map(|project| ProjectJson {
                 name: project.name.clone(),
                 path: project.path.clone(),
-                scope: project.scope.as_str(),
+                scope: project_scope_name(project.scope),
                 default_base_branch: project.default_base_branch.clone(),
                 default_tool: project.default_tool.clone(),
             })
@@ -871,7 +871,7 @@ fn render_projects(
         output.push_str(&format!(
             "  • {} [{}]  {}\n",
             terminal_text(&project.name),
-            project.scope.as_str(),
+            project_scope_name(project.scope),
             terminal_text(&project.path)
         ));
         if let Some(branch) = &project.default_base_branch {
@@ -971,22 +971,37 @@ fn collapse_home(value: &str, home: Option<&Path>) -> String {
     }
 }
 
-impl ProjectScope {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Global => "global",
-            Self::Profile => "profile",
-        }
+fn project_scope_name(scope: ProjectScope) -> &'static str {
+    match scope {
+        ProjectScope::Global => "global",
+        ProjectScope::Profile => "profile",
+    }
+}
+
+fn session_status(status: WireStatus) -> crate::session::Status {
+    use crate::session::Status;
+
+    match status {
+        WireStatus::Running => Status::Running,
+        WireStatus::Waiting => Status::Waiting,
+        WireStatus::Idle => Status::Idle,
+        WireStatus::Unknown => Status::Unknown,
+        WireStatus::Stopped => Status::Stopped,
+        WireStatus::Error => Status::Error,
+        WireStatus::Starting => Status::Starting,
+        WireStatus::Deleting => Status::Deleting,
+        WireStatus::Creating => Status::Creating,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::runtime_read::dto::{
-        ComponentHealth, Cursor, ProfileHealth, SnapshotHealth, StatusFreshness, WireStatus,
-    };
     use crate::cli::runtime_read::endpoint::ReadRequestSource;
+    use aoe_daemon_client::runtime_read::{
+        ComponentHealth, Cursor, GroupRead, HealthCode, ProfileHealth, SnapshotHealth,
+        StatusFreshness,
+    };
     use std::collections::BTreeMap;
     use std::ffi::OsString;
 
@@ -1102,7 +1117,7 @@ mod tests {
         use crate::session::Instance;
 
         fn session_json(inst: &Instance, profile: &str, systemd_active: bool) -> SessionJson {
-            let mut wire = SessionRead::from_instance(inst);
+            let mut wire = crate::server::runtime_ws::session_read(inst);
             wire.profile = "main".into();
             let listed = super::session_json(&wire, profile, systemd_active).unwrap();
             let value = snapshot(vec![wire]);
@@ -1185,7 +1200,7 @@ mod tests {
             projects: vec![],
             health: health(),
         });
-        value.profiles[0].groups.push(super::super::dto::GroupRead {
+        value.profiles[0].groups.push(GroupRead {
             name: text.into(),
             path: text.into(),
             children: vec![],
@@ -1260,7 +1275,7 @@ mod tests {
         let mut value = snapshot(vec![session("a", WireStatus::Idle)]);
         let mut broken_health = health();
         broken_health.profile_enumeration = ComponentHealth::Degraded {
-            code: crate::cli::runtime_read::dto::HealthCode::ProfileEnumeration,
+            code: HealthCode::ProfileEnumeration,
         };
         let broken = ProfileRead {
             name: "broken".into(),
@@ -1410,7 +1425,7 @@ mod tests {
         assert_eq!(shown["id"], "outside");
         assert_eq!(shown["profile"], "external-other");
         value.profiles[1].health.profile_data = ComponentHealth::Degraded {
-            code: super::super::dto::HealthCode::ProfileEnumeration,
+            code: HealthCode::ProfileEnumeration,
         };
         let error = render_list(&args, &value, &selected, false).unwrap_err();
         let outcome = crate::cli::runtime_read::ReadOutcome::from(error);
