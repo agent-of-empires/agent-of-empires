@@ -5803,6 +5803,35 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_bundled_claude_credential_matches_the_declared_contract() {
+        let declaration = bundled_credential("claude").unwrap().declaration();
+        assert_eq!(declaration.mount, ".claude");
+        assert_eq!(declaration.file, ".credentials.json");
+        assert_eq!(declaration.expires_at_pointer, "/claudeAiOauth/expiresAt");
+        assert_eq!(
+            declaration.expires_at_unit,
+            aoe_plugin_api::agent_integration::CredentialTimeUnit::Milliseconds
+        );
+        assert_eq!(declaration.merge_pointer, "/claudeAiOauth");
+        assert_eq!(declaration.max_days, 400);
+        assert_eq!(
+            declaration.keychain.as_ref().map(|k| k.service.as_str()),
+            Some("Claude Code-credentials")
+        );
+        assert_eq!(
+            declaration.other_auth_env,
+            [
+                "CLAUDE_CODE_USE_BEDROCK",
+                "CLAUDE_CODE_USE_FOUNDRY",
+                "CLAUDE_CODE_USE_VERTEX",
+                "ANTHROPIC_API_KEY",
+                "ANTHROPIC_AUTH_TOKEN",
+                "CLAUDE_CODE_OAUTH_TOKEN",
+            ]
+        );
+    }
+
     /// Both production paths, a come-up and the status poll, take the global
     /// mode; neither a profile nor a repo config can switch it back.
     #[test]
@@ -7952,6 +7981,27 @@ sandbox = "pane_scoped"
             body
         );
         assert_eq!(fs::read_to_string(&outside).unwrap(), body);
+    }
+
+    #[test]
+    fn a_home_path_rewrite_refuses_a_file_behind_a_symlinked_directory() {
+        let home = TempDir::new().unwrap();
+        let store = home.path().join("store");
+        let outside = home.path().join("outside");
+        fs::create_dir_all(&store).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let body = serde_json::json!({
+            "installPath": format!("{}/.claude/plugins/x", home.path().display())
+        })
+        .to_string();
+        fs::write(outside.join("x.json"), &body).unwrap();
+        std::os::unix::fs::symlink(&outside, store.join("plugins")).unwrap();
+        let rewrite = aoe_plugin_api::agent_integration::AgentRewriteHomePaths {
+            files: vec!["plugins/x.json".into()],
+            keys: vec!["installPath".into()],
+        };
+        rewrite_home_paths(&store, home.path(), &rewrite, None);
+        assert_eq!(fs::read_to_string(outside.join("x.json")).unwrap(), body);
     }
 
     #[test]
