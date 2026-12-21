@@ -65,8 +65,10 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
   const { model, setNotify } = useSessionRowModel(workspace, props.optimistic, isActive, props);
   const { label, sessionId, isDeleting, navigationSession } = model;
   const [expanded, setExpanded] = useState(false);
+  // A row down to one session has no toggle, so an `expanded` left from two sessions must not hide anything.
+  const shownExpanded = expanded && workspace.sessions.length > 1;
   // Expanded, each session's own row lists its subagents.
-  const subagentGroups = expanded ? NO_SUBAGENT_GROUPS : model.subagentGroups;
+  const subagentGroups = shownExpanded ? NO_SUBAGENT_GROUPS : model.subagentGroups;
   const siblingBulkApi = useMemo<RowBulkApi>(() => ({ ...bulkApi, prepareScope: () => SINGLE_SCOPE }), [bulkApi]);
   const activateSibling = useCallback<RowActivate>(
     (_siblingId, _e, siblingSessionId) => onActivate(workspace.id, NAVIGATE_ONLY, siblingSessionId),
@@ -408,7 +410,7 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
         onRename={startRename}
         bulkApi={bulkApi}
       />
-      {expanded && !compact && workspace.sessions.length > 1 && (
+      {shownExpanded && !compact && (
         // The guide line is what reads as "these rows belong to the header above"; indentation
         // alone is too subtle a shift to carry that on its own.
         <div className="ml-4 border-l border-surface-700/50" data-testid="sidebar-expanded-sessions">
