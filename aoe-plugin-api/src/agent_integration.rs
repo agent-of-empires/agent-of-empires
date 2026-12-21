@@ -163,7 +163,7 @@ pub struct AcpAdapter {
     pub package_dir: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binary: Option<AcpAdapterBinary>,
-    /// Requires API 64: the user-installed agent CLI the adapter drives.
+    /// Requires API 65: the user-installed agent CLI the adapter drives.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_cli: Option<AcpAgentCli>,
 }
