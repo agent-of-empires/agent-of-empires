@@ -347,6 +347,7 @@ fn sample_auxiliary_after_ensure(
     instance: &mut crate::session::Instance,
     target: crate::session::AuxiliaryTarget,
     receipt_for: Option<&str>,
+    only_if_running: bool,
 ) -> anyhow::Result<(
     AuxiliaryLocks,
     Option<crate::session::LegacyToolObservation>,
@@ -395,13 +396,35 @@ fn sample_auxiliary_after_ensure(
         std::iter::once(crate::session::AuxiliaryObservation { target, pane }),
     )?;
     panes?;
+    let receipt = receipt.transpose();
+    if only_if_running {
+        use crate::session::PanePresence::{Absent, Dead};
+        let ended = matches!(state, Absent | Dead)
+            || receipt.is_err() && receipt_for.is_some_and(crate::tmux::utils::pane_ended);
+        anyhow::ensure!(!ended, crate::session::PaneNotRunning);
+    }
     anyhow::ensure!(
         state == crate::session::PanePresence::Alive,
         AuxiliaryTargetUnavailable
     );
-    Ok((ownership, receipt.transpose()?))
+    Ok((ownership, receipt?))
 }
 
+/// The receipt of a pane, sampled on its own. A caller that only found the pane running keeps the
+/// session locked from that check until here, so that no other request can replace the pane.
+pub(super) fn auxiliary_receipt(
+    native: &super::session_store::NativeSessionStore,
+    instance: &mut crate::session::Instance,
+    target: crate::session::AuxiliaryTarget,
+    name: &str,
+    only_if_running: bool,
+) -> anyhow::Result<crate::session::LegacyToolObservation> {
+    let (_ownership, receipt) =
+        sample_auxiliary_after_ensure(native, instance, target, Some(name), only_if_running)?;
+    receipt.ok_or_else(|| AuxiliaryTargetUnavailable.into())
+}
+
+/// Sample and publish a pane this request started and then waited for.
 pub(super) async fn publish_auxiliary_after_ensure(
     state: &Arc<AppState>,
     mut instance: crate::session::Instance,
@@ -422,15 +445,25 @@ pub(super) async fn publish_auxiliary_after_ensure(
             &instance.source_profile,
             None,
         )?;
-        let (_ownership, receipt) =
-            sample_auxiliary_after_ensure(&native, &mut instance, target, Some(&name))?;
-        receipt.ok_or_else(|| AuxiliaryTargetUnavailable.into())
+        auxiliary_receipt(&native, &mut instance, target, &name, false)
     })
     .await?;
     drop(guard);
     drop(namespace);
+    publish_receipt(state, &id, result).await
+}
+
+/// Publish what sampling a pane adopted, then answer with its receipt.
+pub(super) async fn publish_receipt(
+    state: &Arc<AppState>,
+    id: &str,
+    receipt: anyhow::Result<crate::session::LegacyToolObservation>,
+) -> anyhow::Result<(
+    crate::daemon::RuntimeCursor,
+    crate::session::LegacyToolObservation,
+)> {
     let snapshot = state.runtime.publish(state).await?;
-    let receipt = result?;
+    let receipt = receipt?;
     anyhow::ensure!(
         snapshot.value.contents.health == crate::daemon::RuntimeHealth::Healthy,
         crate::session::NativeStoreUnavailable
@@ -779,6 +812,7 @@ pub(crate) async fn respawn_paired_if_dead(
             &mut instance,
             crate::session::AuxiliaryTarget::Host { index },
             Some(terminal.name()),
+            false,
         )?;
         Ok(LiveShellTarget {
             name: terminal.name().to_owned(),
@@ -909,6 +943,7 @@ pub(crate) async fn ensure_native_container_terminal(
             &mut instance,
             crate::session::AuxiliaryTarget::Container { index },
             Some(terminal.name()),
+            only_if_running,
         )?;
         let identity = (
             instance.lifecycle_generation,

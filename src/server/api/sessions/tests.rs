@@ -696,7 +696,9 @@ async fn auxiliary_ensure_returns_the_pane_it_prepared() -> anyhow::Result<()> {
             ),
             "the refusal started it"
         );
-        assert!(ensure(tool, true).await.status().is_success());
+        let body = to_bytes(ensure(tool, true).await.into_body(), 16_384).await?;
+        let guarded: crate::daemon::TerminalTarget = serde_json::from_slice(&body)?;
+        assert_eq!(guarded.input_pane, prepared.input_pane);
         let receipt = prepared
             .input_pane
             .expect("auxiliary Ensure must return its proof");
@@ -705,6 +707,41 @@ async fn auxiliary_ensure_returns_the_pane_it_prepared() -> anyhow::Result<()> {
             session.observe_input_pane(&receipt.identity.pane_id)?,
             receipt
         );
+
+        // The pane ends between the running check and its receipt.
+        session.kill()?;
+        for only_if_running in [true, false] {
+            let worker_state = state.clone();
+            let mut row = state.instances.read().await[0].clone();
+            let name = prepared.tmux_session.clone();
+            let target = if tool {
+                crate::session::AuxiliaryTarget::Tool {
+                    tool_name: "proof".into(),
+                }
+            } else {
+                crate::session::AuxiliaryTarget::Host { index: 0 }
+            };
+            let receipt = tokio::task::spawn_blocking(move || {
+                let native = crate::server::session_store::NativeSessionStore::open(
+                    worker_state,
+                    "default",
+                    None,
+                )?;
+                crate::server::pane::auxiliary_receipt(
+                    &native,
+                    &mut row,
+                    target,
+                    &name,
+                    only_if_running,
+                )
+            });
+            let error = receipt.await?.unwrap_err();
+            assert_eq!(
+                error.is::<crate::session::PaneNotRunning>(),
+                only_if_running,
+                "{error:#}"
+            );
+        }
     }
     Ok(())
 }

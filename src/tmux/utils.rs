@@ -1207,6 +1207,14 @@ pub fn probe_pane(session_name: &str) -> PaneProbe {
     probe_pane_at(&first, &deadline)
 }
 
+/// Whether the session's program is known to have ended; false when tmux did not answer.
+pub fn pane_ended(session_name: &str) -> bool {
+    matches!(
+        probe_pane(session_name),
+        PaneProbe::Missing | PaneProbe::Dead
+    )
+}
+
 /// [`probe_pane`] of the pane `target` names.
 fn probe_pane_at(target: &str, deadline: &crate::tmux::TmuxCommandDeadline) -> PaneProbe {
     // `tmux_query_command`, not `tmux_command`: `classify_pane_probe` matches

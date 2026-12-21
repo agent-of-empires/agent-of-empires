@@ -110,6 +110,13 @@ pub fn open(
     match pane {
         PaneProbe::Alive if !restart => {
             let input_pane = input_pane(&name);
+            if only_if_running && input_pane.is_none() {
+                return Err(if crate::tmux::utils::pane_ended(&name) {
+                    OpenError::NotRunning(crate::session::PaneNotRunning)
+                } else {
+                    anyhow::anyhow!("tmux did not answer").into()
+                });
+            }
             return Ok((name, false, input_pane));
         }
         PaneProbe::Unknown => return Err(anyhow::anyhow!("tmux did not answer").into()),

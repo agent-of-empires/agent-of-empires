@@ -4323,14 +4323,14 @@ async fn prepare_agent_session_inner(
         return crate::server::api::cityhall_response();
     }
     if state.read_only && preparation == AgentPreparation::Ensure {
-        return super::ensure::agent_target_response(&state, &id, None, None, None).await;
+        return super::ensure::agent_target_response(&state, &id, None, None, None, false).await;
     }
     if state.read_only {
         return crate::server::api::read_only_response();
     }
     let only_if_running = matches!(&body, Ok(Some(Json(body))) if body.only_if_running);
     if only_if_running && preparation == AgentPreparation::Ensure {
-        return super::ensure::agent_target_response(&state, &id, None, None, None).await;
+        return super::ensure::agent_target_response(&state, &id, None, None, None, true).await;
     }
     let report_start = guarded_start.is_some();
     let local_start_owner = guarded_start
@@ -5606,6 +5606,7 @@ async fn prepare_agent_session_inner(
             outcome,
             launch_resume_command,
             launch_generation,
+            false,
         )
         .await;
         if response.status().is_success() {
