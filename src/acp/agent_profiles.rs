@@ -1272,7 +1272,7 @@ mod tests {
 
     #[test]
     fn agent_profile_wire_shape_is_versioned() {
-        const KEYS: [&str; 24] = [
+        const KEYS: [&str; 27] = [
             "card_aliases",
             "clear_aliases",
             "clear_requires_driven_reset",
@@ -1288,13 +1288,16 @@ mod tests {
             "memory_path_regex",
             "mobile_monitor_only",
             "parent_meta_namespaces",
+            "sign_in",
             "skills",
             "special_titles",
+            "startup_error_hints",
             "subagent_tool_names",
             "supports_exit_plan_mode",
             "supports_subagents",
             "supports_wakeup_tools",
             "todos",
+            "use_agent_wording",
             "v",
             "yolo_mode_id",
         ];
