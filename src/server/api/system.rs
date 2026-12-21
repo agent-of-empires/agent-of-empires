@@ -394,7 +394,8 @@ fn build_custom_agent_infos(
 pub struct AgentsQuery {
     profile: Option<String>,
     /// The create's project `path`, whose repository config and hooks `acp_create_ready`
-    /// then counts as that create would. CityHall uses the operator's project instead.
+    /// then counts as that create would, and whose config a custom agent's `providers`
+    /// follow as a provider switch does. CityHall uses the operator's project instead.
     path: Option<String>,
     /// A scratch create has no repository, so `path` is ignored.
     #[serde(default)]
@@ -598,10 +599,10 @@ pub async fn list_agents(
         for agent in agents.iter_mut() {
             if agent.kind == "custom" {
                 agent.providers =
-                    provider_infos(crate::plugin::agent_integration::session_agent_providers(
+                    provider_infos(crate::plugin::agent_integration::project_agent_providers(
                         &agent.name,
-                        None,
-                        &create_config.as_ref().unwrap_or(&config).session,
+                        &profile,
+                        project.as_deref(),
                     ));
             }
             if agent.acp_capable {
@@ -4283,6 +4284,41 @@ mod tests {
             assert_eq!(wrapper.always_yolo, always_yolo, "{profile}");
             assert_eq!(!wrapper.providers.is_empty(), routed, "{profile}");
         }
+        // A repository alias routes alpha's wrapper, in the list as in a switch's check.
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir(repo.path().join(".agent-of-empires")).unwrap();
+        std::fs::write(
+            repo.path().join(".agent-of-empires/config.toml"),
+            "[session.agent_detect_as]\nwrapper = \"claude\"\n",
+        )
+        .unwrap();
+        let query = AgentsQuery {
+            profile: Some("alpha".into()),
+            path: Some(repo.path().to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let Ok(Json(agents)) = list_agents(State(state.clone()), axum::extract::Query(query)).await
+        else {
+            panic!("alpha with a repository: list_agents failed");
+        };
+        let listed: Vec<String> = agents
+            .iter()
+            .find(|a| a.name == "wrapper")
+            .unwrap()
+            .providers
+            .iter()
+            .map(|p| p.id.clone())
+            .collect();
+        let switchable: Vec<String> = crate::plugin::agent_integration::project_agent_providers(
+            "wrapper",
+            "alpha",
+            Some(repo.path()),
+        )
+        .into_iter()
+        .map(|p| p.id)
+        .collect();
+        assert!(!listed.is_empty());
+        assert_eq!(listed, switchable);
         let unknown = AgentsQuery {
             profile: Some("gone".into()),
             ..Default::default()

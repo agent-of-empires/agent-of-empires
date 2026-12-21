@@ -1433,13 +1433,12 @@ async fn persist_provider_switch(
     .await?
 }
 
-/// Refuses `provider` unless `agent` declares it under `session`.
+/// Refuses `provider` unless it is one of `providers`, those `agent` declares.
 fn check_declared_provider(
     agent: &str,
     provider: &str,
-    session: &crate::session::config::SessionConfig,
+    providers: &[aoe_plugin_api::agent_integration::AgentProvider],
 ) -> Result<(), axum::response::Response> {
-    let providers = crate::plugin::agent_integration::session_agent_providers(agent, None, session);
     if providers.is_empty() {
         return Err(super::super::api_error(
             StatusCode::CONFLICT,
@@ -1524,11 +1523,12 @@ pub async fn switch_acp_provider(
         );
     }
     let agent = pick_agent(&state, &instance, instance.agent_name.as_deref()).await;
-    let config = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
+    let providers = crate::plugin::agent_integration::project_agent_providers(
+        &agent,
         &instance.source_profile,
-        instance.repo_config_path(),
+        Some(instance.repo_config_path()),
     );
-    if let Err(response) = check_declared_provider(&agent, &provider, &config.session) {
+    if let Err(response) = check_declared_provider(&agent, &provider, &providers) {
         return response;
     }
     if instance.agent_provider.as_deref() == Some(provider.as_str()) {
@@ -3345,7 +3345,9 @@ mod tests {
                 Some((StatusCode::CONFLICT, "provider_switch_unsupported")),
             ),
         ] {
-            let Err(response) = check_declared_provider(agent, provider, &session) else {
+            let providers =
+                crate::plugin::agent_integration::session_agent_providers(agent, None, &session);
+            let Err(response) = check_declared_provider(agent, provider, &providers) else {
                 assert_eq!(refusal, None, "{agent} {provider}");
                 continue;
             };

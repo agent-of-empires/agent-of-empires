@@ -1163,6 +1163,23 @@ pub fn session_agent_providers(
         .map_or(own, |native| agent_providers(native.name))
 }
 
+/// The providers a structured session of `agent` in `profile` can switch between, from the
+/// config its launch resolves: `project`'s repository config over the profile's. Without a
+/// project, the profile's alone.
+pub fn project_agent_providers(
+    agent: &str,
+    profile: &str,
+    project: Option<&std::path::Path>,
+) -> Vec<AgentProvider> {
+    let config = match project {
+        Some(path) => {
+            crate::session::config::repo_config::resolve_config_with_repo_or_warn(profile, path)
+        }
+        None => crate::session::config::profile_config::resolve_config_or_warn(profile),
+    };
+    session_agent_providers(agent, None, &config.session)
+}
+
 /// A tool's bundled ACP env and providers an inheriting takeover keeps.
 pub(super) type Inherited = (String, Option<AcpEnv>, Vec<AgentProvider>);
 
