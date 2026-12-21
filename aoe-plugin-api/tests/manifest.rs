@@ -126,6 +126,44 @@ deny = [{ kind = "literal", value = "n" }]
 }
 
 #[test]
+fn store_needs_api_68_a_safe_variable_and_a_home_relative_pinned_dir() {
+    let body = |var: &str, dir: &str, pin: bool| {
+        format!(
+            "[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n\
+             [agent_integrations.store]\nconfig_dir_env = \"{var}\"\ndefault_dir = \"{dir}\"\n\
+             pin_per_conversation = {pin}\n"
+        )
+    };
+    let ok = body("EXAMPLE_HOME", ".example", true);
+    assert!(parse(68, &ok).agent_integrations[0].store.is_some());
+    for (api, text, expected) in [
+        (67, ok.clone(), "store requires api_version >= 68"),
+        (
+            68,
+            body("EXAMPLE_TOKEN", ".example", true),
+            "store.config_dir_env",
+        ),
+        (68, body("EXAMPLE_HOME", "/abs", true), "store.default_dir"),
+        (
+            68,
+            body("EXAMPLE_HOME", "../out", true),
+            "store.default_dir",
+        ),
+        (
+            68,
+            body("EXAMPLE_HOME", ".example", false),
+            "store.pin_per_conversation",
+        ),
+    ] {
+        let errors = invalid(api, &text);
+        assert!(
+            errors.iter().any(|e| e.contains(expected)),
+            "{expected}: {errors:?}"
+        );
+    }
+}
+
+#[test]
 fn preassign_capture_needs_api_62_flag_pair_and_extension_sidecar() {
     let body = |resume: &str, backend: &str| {
         format!(
@@ -1921,7 +1959,7 @@ const ACP: &str = "[agent_integrations.acp]\n\
     failure_policy = \"neutral_boot\"\n\
     [agent_integrations.acp.proxy]\n\
     command = \"bin/proxy\"\n\
-    protocol_version = 1\n\
+    protocol_version = 2\n\
     primitive_schema_version = 3\n\
     [agent_integrations.acp.adapter]\n\
     upstream_package = \"@example/acp\"\n\
@@ -1987,7 +2025,7 @@ fn acp_declaration_rejects_bad_fields() {
         ("command = \"bin/proxy\"", "command = \"/bin/proxy\"", "proxy.command"),
         ("command = \"bin/proxy\"", "command = \"../proxy\"", "proxy.command"),
         ("command = \"bin/proxy\"", "command = \"\"", "proxy.command"),
-        ("protocol_version = 1", "protocol_version = 2", "protocol_version"),
+        ("protocol_version = 2", "protocol_version = 3", "protocol_version"),
         ("primitive_schema_version = 3", "primitive_schema_version = 0", "primitive_schema_version"),
         ("upstream_pin = \"1.2.3\"", "upstream_pin = \"^1.2.3\"", "upstream_pin"),
         ("upstream_pin = \"1.2.3\"", "upstream_pin = \">=1.2\"", "upstream_pin"),
@@ -2052,6 +2090,105 @@ fn session_transcript_provide_is_gated_on_v47() {
     let want = "the session.transcript.provide capability requires api_version >= 47";
     assert!(errors.iter().any(|e| e.contains(want)), "{errors:?}");
     parse(47, body);
+}
+
+#[test]
+fn resume_command_requires_api_72_and_one_id_placeholder() {
+    let declaration = |command: &str| {
+        format!(
+            "[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n\
+             [agent_integrations.launch]\nresume_command = \"{command}\"\n"
+        )
+    };
+    let launch = parse(72, &declaration("/resume {id}")).agent_integrations[0]
+        .launch
+        .clone()
+        .unwrap();
+    assert_eq!(launch.resume_command.as_deref(), Some("/resume {id}"));
+
+    let errors = invalid(62, &declaration("/resume {id}"));
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("resume_command requires api_version >= 72")),
+        "{errors:?}"
+    );
+    let long = format!("/{} {{id}}", "a".repeat(130));
+    for bad in [
+        "/resume",
+        "/resume {id} {id}",
+        "/resume {id}; ls",
+        "/resume {x}",
+        " /resume {id}",
+        &long,
+    ] {
+        let errors = invalid(72, &declaration(bad));
+        assert!(
+            errors.iter().any(|e| e.contains("resume_command must be")),
+            "{bad}: {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn managed_argv_requires_api_72_and_strict_tokens() {
+    let declaration = |table: &str| {
+        format!(
+            "[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n\
+             [agent_integrations.launch.managed_argv]\n{table}\n"
+        )
+    };
+    let valid = "value_options = [\"--model\", \"-m\"]\nselector_flags = [\"--continue\"]\n\
+                 hook_disabling_unless = [{ option = \"--setting-sources\", contains = \"user\" }]";
+    let argv = parse(72, &declaration(valid)).agent_integrations[0]
+        .launch
+        .clone()
+        .unwrap()
+        .managed_argv
+        .unwrap();
+    assert_eq!(argv.value_options, ["--model", "-m"]);
+    let errors = invalid(62, &declaration(valid));
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("managed_argv requires api_version >= 72")),
+        "{errors:?}"
+    );
+    let many = format!(
+        "switches = [{}]",
+        (0..65)
+            .map(|n| format!("\"--s{n}\""))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    for (bad, field) in [
+        ("switches = [\"--x;ls\"]", "switches"),
+        ("value_options = [\"--model=x\"]", "value_options"),
+        (
+            "forbidden_subcommands = [\"-mcp\"]",
+            "forbidden_subcommands",
+        ),
+        (
+            "hook_disabling = [\"--bare\", \"--bare\"]",
+            "hook_disabling",
+        ),
+        (many.as_str(), "switches"),
+        (
+            "switches = [\"--x\"]\nvalue_options = [\"--x\"]",
+            "both a switch",
+        ),
+        (
+            "switches = [\"--continue\"]\nselector_flags = [\"--continue\"]",
+            "selector or resume flag",
+        ),
+    ] {
+        let errors = invalid(72, &declaration(bad));
+        assert!(
+            errors.iter().any(|e| e.contains(field)),
+            "{bad}: {errors:?}"
+        );
+    }
+    assert!(PluginManifest::from_toml_str(&manifest(72, &declaration("unknown = []"))).is_err());
 }
 
 #[test]

@@ -2,7 +2,7 @@
 //! consolidated restatement of text it already streamed.
 
 use crate::acp::agent_profiles;
-use crate::acp::aoe_meta;
+use crate::acp::aoe_meta::{self, Handled, Primitive};
 use crate::acp::approvals::is_destructive;
 use crate::acp::state::{
     AvailableCommand, BackgroundTaskStatus, ConfigOptionDescriptor, Event, MemoryRecall, Plan,
@@ -13,7 +13,7 @@ use agent_client_protocol::v1::schema::{
     CompactionId, CompactionStatus, ContentBlock, MessageId, NoticeSeverity, PlanEntry,
     PlanUpdateContent, SessionId, SessionUpdate, TextContent, ToolCallStatus,
 };
-use tracing::debug;
+use tracing::{debug, info};
 
 use super::aoe_ingress::Lifecycle;
 use super::config_options::map_acp_config_option;
@@ -339,6 +339,7 @@ pub(super) fn is_wake_tool_title(title: &str) -> bool {
 /// restored from its initial `ToolCall`.
 pub(super) fn restored_wake_tool_event(
     profile: &'static agent_profiles::AgentProfile,
+    handled: Handled,
     update: &SessionUpdate,
     title: &str,
 ) -> Option<Event> {
@@ -347,6 +348,7 @@ pub(super) fn restored_wake_tool_event(
     };
     wake_tool_event(
         profile,
+        handled,
         Some(title),
         u.fields.raw_input.as_ref()?,
         &u.tool_call_id.0,
@@ -357,9 +359,10 @@ pub(super) fn restored_wake_tool_event(
 /// A wake or monitor tool's own event, `None` for any other tool or a profile
 /// that does not synthesize them. Args reach `ToolCall` on some adapters and
 /// only a later `ToolCallUpdate` on others (#1091), so both arms call this.
-/// A failed call arms nothing.
+/// A failed call arms nothing, and a primitive the proxy handles is its to emit.
 fn wake_tool_event(
     profile: &'static agent_profiles::AgentProfile,
+    handled: Handled,
     title: Option<&str>,
     raw: &serde_json::Value,
     call: &str,
@@ -373,11 +376,19 @@ fn wake_tool_event(
         "Monitor" => monitor_event_from_raw(raw),
         _ => None,
     }?;
+    let primitive = match event {
+        Event::WakeupScheduled { .. } => Primitive::Wakeup,
+        _ => Primitive::Monitor,
+    };
+    if handled.contains(primitive) {
+        return None;
+    }
     if let Event::WakeupScheduled { tool_call_id, .. } | Event::MonitorArmed { tool_call_id, .. } =
         &mut event
     {
         *tool_call_id = Some(call.to_string());
     }
+    info!(target: "acp.protocol.wakeup", ?event, "emitting wake tool event");
     Some(event)
 }
 
@@ -456,10 +467,12 @@ fn checklist_events(entries: Vec<PlanEntry>, plan_id: Option<String>) -> Vec<Eve
 }
 
 /// Unmapped variants pass through as `RawAgentUpdate`. `profile` gates the
-/// claude-specific synthesis (subagent linkage, wake tools).
+/// claude-specific synthesis (subagent linkage, wake tools); `handled` names
+/// the primitives a proxy owns, whose agent-specific fallbacks are skipped.
 pub(super) fn map_update_to_events(
     update: SessionUpdate,
     profile: &'static agent_profiles::AgentProfile,
+    handled: Handled,
 ) -> Vec<Event> {
     match update {
         SessionUpdate::AgentMessageChunk(chunk) => match chunk.content {
@@ -511,7 +524,11 @@ pub(super) fn map_update_to_events(
             let parent_tool_call_id = aoe
                 .as_ref()
                 .and_then(|e| e.parent_tool_call.clone())
-                .or_else(|| profile.parent_tool_use_id_from_meta(&tc.meta));
+                .or_else(|| {
+                    (!handled.contains(Primitive::ParentToolCall))
+                        .then(|| profile.parent_tool_use_id_from_meta(&tc.meta))
+                        .flatten()
+                });
             if let Some(parent) = parent_tool_call_id.as_deref() {
                 debug!(
                     target: "acp.protocol",
@@ -527,7 +544,9 @@ pub(super) fn map_update_to_events(
                     paths: m.paths,
                     synthesized_text: m.synthesized_text,
                 }),
-                None if profile.supports_memory_recall_tool() => {
+                None if profile.supports_memory_recall_tool()
+                    && !handled.contains(Primitive::MemoryRecall) =>
+                {
                     extract_memory_recall(&tc.meta, &tc.locations, &tc.content)
                 }
                 None => None,
@@ -575,6 +594,7 @@ pub(super) fn map_update_to_events(
             }
             events.extend(wake_tool_event(
                 profile,
+                handled,
                 Some(tc.title.as_str()),
                 &raw_args,
                 &tc.tool_call_id.0,
@@ -648,6 +668,7 @@ pub(super) fn map_update_to_events(
                     prompt: new_prompt,
                     started_at: in_progress.then(crate::time::Timestamp::now),
                     diffs: new_diffs,
+                    parent_tool_call_id: None,
                 });
             }
             if completed {
@@ -677,8 +698,10 @@ pub(super) fn map_update_to_events(
                     Some(event) => events.push(event),
                     None => {
                         if profile.supports_wakeup_tools {
-                            events.extend(background_command_launched_from_value(&payload));
-                            events.extend(background_task_started_from_value(&payload));
+                            if !handled.contains(Primitive::BackgroundTask) {
+                                events.extend(background_command_launched_from_value(&payload));
+                            }
+                            events.extend(background_task_started_from_value(&payload, handled));
                         }
                         events.push(Event::RawAgentUpdate { payload });
                     }
@@ -687,6 +710,7 @@ pub(super) fn map_update_to_events(
             if let Some(raw) = update.fields.raw_input.as_ref() {
                 events.extend(wake_tool_event(
                     profile,
+                    handled,
                     update.fields.title.as_deref(),
                     raw,
                     &update.tool_call_id.0,
@@ -705,8 +729,21 @@ pub(super) fn map_update_to_events(
                     ),
                     ("_meta".to_string(), serde_json::Value::Object(meta)),
                 ]));
-                events.extend(monitor_task_started_from_value(&result));
-                events.extend(background_task_stopped_from_value(&result));
+                if !handled.contains(Primitive::Monitor) {
+                    events.extend(monitor_task_started_from_value(&result));
+                }
+                // Core still starts the tasks of an unclaimed primitive, and
+                // this is the only end signal for a killed one.
+                if ![
+                    Primitive::BackgroundTask,
+                    Primitive::WorkflowRun,
+                    Primitive::Monitor,
+                ]
+                .iter()
+                .all(|p| handled.contains(*p))
+                {
+                    events.extend(background_task_stopped_from_value(&result));
+                }
             }
             events
         }
@@ -856,7 +893,121 @@ mod tests {
     };
 
     fn claude(update: SessionUpdate) -> Vec<Event> {
-        map_update_to_events(update, &agent_profiles::CLAUDE)
+        map_update_to_events(update, &agent_profiles::CLAUDE, Handled::default())
+    }
+
+    /// Claude's own parsing yields the event once; a proxy that claims the
+    /// primitive removes it from core, with the Claude metadata still present.
+    #[test]
+    fn a_claimed_primitive_skips_claudes_own_parsing() {
+        use serde_json::json;
+        type Pick = fn(&Event) -> bool;
+        let call = |extra: serde_json::Value| {
+            let mut update = json!({"sessionUpdate": "tool_call", "toolCallId": "t", "title": "T"});
+            update
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            update
+        };
+        let private = |tool: &str, response: serde_json::Value| {
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": "t",
+                "_meta": {"claudeCode": {"toolName": tool, "toolResponse": response}}})
+        };
+        let bash = json!({"backgroundTaskId": "b1"});
+        let bash_badge: Pick = |e| matches!(e, Event::MonitorArmed { .. });
+        let workflow = json!({"status": "async_launched", "taskId": "w1", "runId": "r1"});
+        let stop = json!({"message": "Successfully stopped task: b1", "task_id": "b1"});
+        // (primitive, update, event the fallback makes, count unclaimed and claimed)
+        let cases: Vec<(Primitive, serde_json::Value, Pick, [usize; 2])> = vec![
+            (
+                Primitive::ParentToolCall,
+                call(json!({"_meta": {"claudeCode": {"parentToolUseId": "p"}}})),
+                |e| matches!(e, Event::ToolCallStarted { tool_call } if tool_call.parent_tool_call_id.is_some()),
+                [1, 0],
+            ),
+            (
+                Primitive::MemoryRecall,
+                call(json!({"_meta": {"claudeCode": {"toolName": "memory_recall"}}})),
+                |e| matches!(e, Event::ToolCallStarted { tool_call } if tool_call.memory_recall.is_some()),
+                [1, 0],
+            ),
+            (
+                Primitive::Wakeup,
+                call(json!({"title": "ScheduleWakeup", "rawInput": {"delaySeconds": 60}})),
+                |e| matches!(e, Event::WakeupScheduled { .. }),
+                [1, 0],
+            ),
+            (
+                Primitive::Monitor,
+                call(json!({"title": "Monitor", "rawInput": {"description": "d"}})),
+                |e| matches!(e, Event::MonitorArmed { .. }),
+                [1, 0],
+            ),
+            (
+                Primitive::Monitor,
+                private("Monitor", json!({"taskId": "m1"})),
+                |e| matches!(e, Event::MonitorTaskStarted { .. }),
+                [1, 0],
+            ),
+            (
+                Primitive::BackgroundTask,
+                private("Bash", bash.clone()),
+                |e| matches!(e, Event::BackgroundTaskStarted { .. }),
+                [1, 0],
+            ),
+            (
+                Primitive::BackgroundTask,
+                private("Bash", bash.clone()),
+                bash_badge,
+                [1, 0],
+            ),
+            (
+                Primitive::Monitor,
+                private("Bash", bash.clone()),
+                bash_badge,
+                [1, 1],
+            ),
+            (
+                Primitive::WorkflowRun,
+                private("Workflow", workflow),
+                |e| {
+                    matches!(
+                        e,
+                        Event::BackgroundTaskStarted {
+                            workflow: Some(_),
+                            ..
+                        }
+                    )
+                },
+                [1, 0],
+            ),
+            (
+                Primitive::BackgroundTask,
+                private("TaskStop", stop.clone()),
+                |e| matches!(e, Event::BackgroundTaskFinished { .. }),
+                [1, 1],
+            ),
+        ];
+        for (primitive, update, pick, want) in cases {
+            let counts = [Handled::default(), Handled::from_iter([primitive])].map(|handled| {
+                let update = serde_json::from_value(update.clone()).unwrap();
+                let events = map_update_to_events(update, &agent_profiles::CLAUDE, handled);
+                events.iter().filter(|e| pick(e)).count()
+            });
+            assert_eq!(counts, want, "{primitive:?}: {update}");
+        }
+        // Only a stream that claims everything core could start drops the fallback.
+        let all = Handled::from_iter([
+            Primitive::BackgroundTask,
+            Primitive::WorkflowRun,
+            Primitive::Monitor,
+        ]);
+        let update = serde_json::from_value(private("TaskStop", stop)).unwrap();
+        let events = map_update_to_events(update, &agent_profiles::CLAUDE, all);
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, Event::BackgroundTaskFinished { .. })));
     }
 
     fn tool_update(id: &'static str, fields: ToolCallUpdateFields) -> SessionUpdate {
@@ -1448,7 +1599,8 @@ mod tests {
         {
             use agent_client_protocol::v1::schema::{Diff, ToolKind};
             let diff = || ToolCallContent::Diff(Diff::new("src/foo.rs", "new").old_text("old"));
-            let codex = |update| map_update_to_events(update, &agent_profiles::CODEX);
+            let codex =
+                |update| map_update_to_events(update, &agent_profiles::CODEX, Handled::default());
 
             let mut tc = AcpToolCall::new("tc-edit-1", "Edit src/foo.rs");
             tc.kind = ToolKind::Edit;
@@ -1612,13 +1764,25 @@ mod tests {
         let fields = ToolCallUpdateFields::new()
             .raw_input(serde_json::json!({"command": "sleep 9", "description": "wait"}));
         let failed = tool_update("tc-1", fields.clone().status(ToolCallStatus::Failed));
-        assert!(restored_wake_tool_event(&agent_profiles::CLAUDE, &failed, "Monitor").is_none());
+        assert!(restored_wake_tool_event(
+            &agent_profiles::CLAUDE,
+            Handled::default(),
+            &failed,
+            "Monitor"
+        )
+        .is_none());
         let update = tool_update("tc-1", fields);
         assert!(matches!(
-            restored_wake_tool_event(&agent_profiles::CLAUDE, &update, "Monitor"),
+            restored_wake_tool_event(&agent_profiles::CLAUDE, Handled::default(), &update, "Monitor"),
             Some(Event::MonitorArmed { description, .. }) if description.as_deref() == Some("wait")
         ));
-        assert!(restored_wake_tool_event(&agent_profiles::CODEX, &update, "Monitor").is_none());
+        assert!(restored_wake_tool_event(
+            &agent_profiles::CODEX,
+            Handled::default(),
+            &update,
+            "Monitor"
+        )
+        .is_none());
         assert!(claude(update)
             .iter()
             .all(|e| matches!(e, Event::ToolCallUpdated { title: None, .. })));
@@ -1664,7 +1828,7 @@ mod tests {
             claude_events.last(),
             Some(Event::RawAgentUpdate { .. })
         ));
-        let codex = map_update_to_events(launch(), &agent_profiles::CODEX);
+        let codex = map_update_to_events(launch(), &agent_profiles::CODEX, Handled::default());
         assert!(!armed(&codex));
         assert!(!started(&codex));
         assert_eq!(kinds(&codex), ["raw_agent_update"]);

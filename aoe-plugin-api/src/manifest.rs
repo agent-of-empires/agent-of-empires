@@ -538,6 +538,8 @@ pub const MAX_SCREENSHOTS: usize = 8;
 const PAGE_TERMINAL_API_VERSION: u32 = 61;
 /// The first schema with `files` on a page.
 const PAGE_FILES_API_VERSION: u32 = 63;
+/// The first schema with `web_images` on a page.
+const PAGE_WEB_IMAGES_API_VERSION: u32 = 64;
 
 const SCREENSHOT_EXTENSIONS: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
 
@@ -670,6 +672,9 @@ pub struct UiContribution {
     /// `page` only: the plugin-relative folder whose scripts, styles, images and fonts the page may load.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub files: Option<String>,
+    /// `page` only: the page may load `https:` images while its plugin is featured.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub web_images: bool,
     /// `page` only: the dashboard hands the page the `?link=` value of its URL.
     #[serde(default, skip_serializing_if = "is_false")]
     pub deep_link: bool,
@@ -867,6 +872,49 @@ fn declaration_word_ok(value: &str) -> bool {
                         | '~'
                 )
         })
+}
+
+/// A command template with exactly one `{id}`; spaces are allowed, other
+/// whitespace, braces and shell metacharacters are not.
+fn resume_command_ok(value: &str) -> bool {
+    value.len() <= 128
+        && value == value.trim()
+        && value.matches("{id}").count() == 1
+        && value
+            .replacen("{id}", "", 1)
+            .split(' ')
+            .all(|word| word.is_empty() || declaration_word_ok(word))
+}
+
+/// A bare `managed_argv` word: `[A-Za-z0-9][-A-Za-z0-9_]*`, at most 64 bytes.
+fn managed_word_ok(value: &str) -> bool {
+    value.len() <= crate::agent_integration::MANAGED_ARGV_TOKEN_MAX
+        && value.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+}
+
+/// A `managed_argv` option: `-` or `--` before a bare word, with no `=`.
+fn managed_option_ok(value: &str) -> bool {
+    value.len() <= crate::agent_integration::MANAGED_ARGV_TOKEN_MAX
+        && value
+            .strip_prefix("--")
+            .or_else(|| value.strip_prefix('-'))
+            .is_some_and(managed_word_ok)
+}
+
+/// At most [`MANAGED_ARGV_LIST_MAX`](crate::agent_integration::MANAGED_ARGV_LIST_MAX)
+/// distinct entries, each accepted by `ok`.
+fn managed_list_ok<'a>(
+    list: impl ExactSizeIterator<Item = &'a String> + Clone,
+    ok: fn(&str) -> bool,
+) -> bool {
+    list.len() <= crate::agent_integration::MANAGED_ARGV_LIST_MAX
+        && list
+            .clone()
+            .enumerate()
+            .all(|(index, value)| ok(value) && !list.clone().take(index).any(|seen| seen == value))
 }
 
 fn declaration_flag_ok(value: &str) -> bool {
@@ -1746,6 +1794,40 @@ fn validate_agent_extension(
     }
 }
 
+/// A store names a directory under the home and a variable that relocates it.
+fn validate_agent_store(
+    i: usize,
+    store: &crate::agent_integration::AgentStoreDeclaration,
+    integration: &crate::agent_integration::AgentIntegrationContribution,
+    check: &mut impl FnMut(bool, String),
+) {
+    check(
+        declaration_config_dir_var_ok(&store.config_dir_env),
+        format!(
+            "agent_integrations[{i}].store.config_dir_env must be a non-credential environment variable name"
+        ),
+    );
+    check(
+        !integration
+            .launch
+            .as_ref()
+            .is_some_and(|launch| launch.env.contains_key(&store.config_dir_env)),
+        format!("agent_integrations[{i}].store.config_dir_env must not also be a launch.env key"),
+    );
+    check(
+        declaration_rel_path_ok(&store.default_dir),
+        format!(
+            "agent_integrations[{i}].store.default_dir must be a relative directory inside the home directory"
+        ),
+    );
+    check(
+        store.pin_per_conversation,
+        format!(
+            "agent_integrations[{i}].store.pin_per_conversation must be true; the host has no unpinned store route"
+        ),
+    );
+}
+
 /// Sandbox mounts name plain relative paths and host-owned seeds, so a plugin
 /// cannot reach outside the home directory or plant credential content.
 fn validate_agent_sandbox_mounts(
@@ -1911,6 +1993,7 @@ fn validate_agent_declaration(
         && integration.trust.is_none()
         && integration.extension.is_none()
         && integration.sandbox_mounts.is_empty()
+        && integration.store.is_none()
     {
         return;
     }
@@ -1931,6 +2014,9 @@ fn validate_agent_declaration(
         validate_agent_extension(i, extension, integration, check);
     }
     validate_agent_sandbox_mounts(i, integration, check);
+    if let Some(store) = &integration.store {
+        validate_agent_store(i, store, integration, check);
+    }
     check(
         !integration.hooks_and_trust_overlap(),
         format!(
@@ -2284,6 +2370,13 @@ impl PluginManifest {
             .and_then(|u| u.files.as_deref())
     }
 
+    /// Whether page `id` asks for `https:` images.
+    pub fn page_web_images(&self, id: &str) -> bool {
+        self.ui
+            .iter()
+            .any(|u| u.slot == UiSlot::Page && u.id == id && u.web_images)
+    }
+
     /// The `files` folders of all pages.
     pub fn page_folders(&self) -> impl Iterator<Item = &str> {
         self.ui
@@ -2620,7 +2713,8 @@ impl PluginManifest {
                         && integration.hooks.is_none()
                         && integration.trust.is_none()
                         && integration.extension.is_none()
-                        && integration.sandbox_mounts.is_empty()),
+                        && integration.sandbox_mounts.is_empty()
+                        && integration.store.is_none()),
                 format!("agent_integrations[{i}] declarations require api_version >= 21"),
             );
             check(
@@ -2694,6 +2788,10 @@ impl PluginManifest {
             check(
                 self.api_version >= 55 || integration.sandbox_mounts.is_empty(),
                 format!("agent_integrations[{i}].sandbox_mounts requires api_version >= 55"),
+            );
+            check(
+                self.api_version >= 68 || integration.store.is_none(),
+                format!("agent_integrations[{i}].store requires api_version >= 68"),
             );
             if let Some(profile) = &integration.profile {
                 check(
@@ -2824,6 +2922,87 @@ impl PluginManifest {
                         !set || self.api_version >= 52,
                         format!(
                             "agent_integrations[{i}].launch.{field} requires api_version >= 52"
+                        ),
+                    );
+                }
+                if let Some(command) = &launch.resume_command {
+                    check(
+                        self.api_version >= 72,
+                        format!(
+                            "agent_integrations[{i}].launch.resume_command requires api_version >= 72"
+                        ),
+                    );
+                    check(
+                        resume_command_ok(command),
+                        format!(
+                            "agent_integrations[{i}].launch.resume_command must be a shell-safe command of at most 128 bytes with exactly one {{id}} placeholder"
+                        ),
+                    );
+                }
+                if let Some(argv) = &launch.managed_argv {
+                    check(
+                        self.api_version >= 72,
+                        format!(
+                            "agent_integrations[{i}].launch.managed_argv requires api_version >= 72"
+                        ),
+                    );
+                    for (field, list, ok) in [
+                        (
+                            "value_options",
+                            &argv.value_options,
+                            managed_option_ok as fn(&str) -> bool,
+                        ),
+                        ("switches", &argv.switches, managed_option_ok),
+                        (
+                            "forbidden_subcommands",
+                            &argv.forbidden_subcommands,
+                            managed_word_ok,
+                        ),
+                        ("selector_flags", &argv.selector_flags, managed_option_ok),
+                        ("hook_disabling", &argv.hook_disabling, managed_option_ok),
+                    ] {
+                        check(
+                            managed_list_ok(list.iter(), ok),
+                            format!(
+                                "agent_integrations[{i}].launch.managed_argv.{field} must hold at most 64 distinct entries of at most 64 bytes, each [A-Za-z0-9][-A-Za-z0-9_]* (options start with - or --)"
+                            ),
+                        );
+                    }
+                    let unless = &argv.hook_disabling_unless;
+                    check(
+                        managed_list_ok(unless.iter().map(|rule| &rule.option), managed_option_ok)
+                            && unless.iter().all(|rule| managed_word_ok(&rule.contains)),
+                        format!(
+                            "agent_integrations[{i}].launch.managed_argv.hook_disabling_unless must hold at most 64 rules on distinct options, each contains one bare word"
+                        ),
+                    );
+                    check(
+                        !argv.switches.iter().any(|flag| argv.value_options.contains(flag)),
+                        format!(
+                            "agent_integrations[{i}].launch.managed_argv declares an option as both a switch and a value option"
+                        ),
+                    );
+                    // A selector that validates as an argument would let a managed launch
+                    // open a conversation AoE did not attest.
+                    use crate::agent_integration::AgentResumeDeclaration;
+                    let resume_flags = match &launch.resume {
+                        Some(AgentResumeDeclaration::Flag { flag }) => vec![flag],
+                        Some(AgentResumeDeclaration::FlagPair {
+                            existing,
+                            new_session,
+                        }) => vec![existing, new_session],
+                        _ => Vec::new(),
+                    };
+                    check(
+                        !argv
+                            .selector_flags
+                            .iter()
+                            .chain(resume_flags)
+                            .any(|flag| {
+                                argv.switches.contains(flag) || argv.value_options.contains(flag)
+                            }),
+                        format!(
+                            "agent_integrations[{i}].launch.managed_argv lists a selector or resume flag as a switch or value option"
                         ),
                     );
                 }
@@ -3317,13 +3496,14 @@ impl PluginManifest {
                         && u.icon.is_none()
                         && u.entry.is_none()
                         && u.files.is_none()
+                        && !u.web_images
                         && !u.deep_link
                         && u.placement.is_none()
                         && !u.split_view
                         && u.visible_when.is_none()
                         && u.terminal.is_empty(),
                     format!(
-                        "ui[{i}]: title, icon, entry, files, deep_link, placement, split_view, visible_when and terminal are only valid on a page slot"
+                        "ui[{i}]: title, icon, entry, files, web_images, deep_link, placement, split_view, visible_when and terminal are only valid on a page slot"
                     ),
                 );
                 continue;
@@ -3342,6 +3522,10 @@ impl PluginManifest {
                     format!("ui[{i}].visible_when {key:?} must name a bool setting this plugin declares once"),
                 );
             }
+            check(
+                !u.web_images || self.api_version >= PAGE_WEB_IMAGES_API_VERSION,
+                format!("ui[{i}].web_images requires api_version >= {PAGE_WEB_IMAGES_API_VERSION}"),
+            );
             if let Some(folder) = &u.files {
                 check(
                     self.api_version >= PAGE_FILES_API_VERSION,
@@ -3997,6 +4181,35 @@ mod tests {
             ("a parent", ui(API, "page", "dist/../.."), inside),
             ("an absolute path", ui(API, "page", "/etc"), inside),
             ("the whole plugin", ui(API, "page", "."), inside),
+        ]);
+    }
+
+    #[test]
+    fn web_images_is_asked_for_by_a_page_from_its_api_version() {
+        let ui = |api: u32, slot: &str| {
+            let page = if slot == "page" {
+                "title = \"B\"\nentry = \"x.html\"\n"
+            } else {
+                ""
+            };
+            format!(
+                "{HEAD}{api}\n\n[[ui]]\nslot = \"{slot}\"\nid = \"b\"\n{page}web_images = true\n"
+            )
+        };
+        const API: u32 = PAGE_WEB_IMAGES_API_VERSION;
+        let m = PluginManifest::from_toml_str(&ui(API, "page")).expect("parses");
+        assert!(m.page_web_images("b") && !m.page_web_images("other"));
+        rejects(&[
+            (
+                "before its api_version",
+                ui(API - 1, "page"),
+                "web_images requires api_version >= ",
+            ),
+            (
+                "on another slot",
+                ui(API, "card"),
+                "only valid on a page slot",
+            ),
         ]);
     }
 

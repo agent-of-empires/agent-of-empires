@@ -122,6 +122,7 @@ describe("unansweredPromptId", () => {
     ["a notice follows it", { activity: [prompt, row("notice")] }, "p-1"],
     ["the Agent answered", { activity: [prompt, row("message")] }, null],
     ["the Daemon refused it", { activity: [prompt], optimisticRows: [{ ...prompt, notSent: true }] }, null],
+    ["the Daemon labelled it Not sent", { activity: [{ ...prompt, notSent: true }] }, null],
     ["its turn still runs", { activity: [prompt], turnActive: true }, null],
     ["the startup error banner shows its own steps", { activity: [prompt], startupError: "refused" }, null],
     ["another message waits to be sent", { activity: [prompt], queuedPrompts: [{} as QueuedPrompt] }, null],

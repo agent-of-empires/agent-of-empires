@@ -1688,8 +1688,9 @@ pub(super) fn apply_declared_config_dir(
         .or_else(dirs::home_dir)
         .filter(|home| home.is_absolute())?;
     let dir = session.agent_config_dir_for(key, &home)?;
-    if variable == "CLAUDE_CONFIG_DIR" {
-        // Setting the variable moves `.claude.json` into the store, so an implicit default stays unset.
+    if let Some(store) = crate::session::capture::store::declared_store(native)
+        .filter(|store| store.config_dir_env == variable)
+    {
         let ambient = environment
             .iter()
             .rev()
@@ -1698,13 +1699,15 @@ pub(super) fn apply_declared_config_dir(
             .or_else(|| std::env::var(variable).ok())
             .filter(|value| !value.is_empty())
             .map(std::path::PathBuf::from);
-        if crate::session::capture::is_default_claude_store(&dir, &home)
-            && !crate::session::capture::is_explicit_claude_store_route(
-                &dir,
-                &home,
-                Some(&dir),
-                ambient.as_deref(),
-            )
+        let inputs = crate::session::capture::store::StoreInputs {
+            recorded: None,
+            declared: Some(&dir),
+            ambient: ambient.as_deref(),
+            home: Some(&home),
+            container: false,
+        };
+        if crate::session::capture::store::resolve(store, &inputs, |path| Ok(path.to_path_buf()))
+            .is_ok_and(|route| !route.export)
         {
             return None;
         }
@@ -1772,11 +1775,12 @@ pub(super) fn apply_claude_store_pin(
             .filter(|value| !value.is_empty())
     };
     let home = value("HOME").map(std::path::PathBuf::from);
-    let export = crate::session::capture::exports_claude_store(pin, home.as_deref());
-    environment.retain(|(key, _)| key != "CLAUDE_CONFIG_DIR");
+    let store = crate::session::capture::store::declared_store("claude")?;
+    let export = pin.exports(store, home.as_deref());
+    environment.retain(|(key, _)| *key != store.config_dir_env);
     if export {
         environment.push((
-            "CLAUDE_CONFIG_DIR".into(),
+            store.config_dir_env.clone(),
             pin.store.to_string_lossy().into_owned(),
         ));
         Some(pin.store.clone())
@@ -2583,7 +2587,7 @@ time.sleep(60)
              [agent_integrations.profile]\nyolo_mode_id = \"zeta-yolo\"\n\
              [agent_integrations.acp]\nid = \"zeta\"\ndisplay_name = \"Zeta\"\n\
              failure_policy = \"neutral_boot\"\n[agent_integrations.acp.proxy]\n\
-             command = \"bin/proxy\"\nprotocol_version = 1\nprimitive_schema_version = 3\n";
+             command = \"bin/proxy\"\nprotocol_version = 2\nprimitive_schema_version = 3\n";
         let _registry = crate::plugin::install_test_registry(vec![crate::plugin::LoadedPlugin {
             manifest: toml::from_str(manifest).unwrap(),
             enabled: true,

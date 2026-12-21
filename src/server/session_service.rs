@@ -15,6 +15,7 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 
 use crate::acp::dispatch::PromptReceipt;
+use crate::acp::state::PromptHandoffFailure;
 use crate::daemon::{CreationPhase, CreationProgress, QueuedPromptEntry};
 use crate::server::session_spawn::{spawn_structured_session, SpawnOutcome, StructuredSessionSpec};
 use crate::session::{Instance, PluginCreateIdempotency, ScheduledPrompt};
@@ -444,6 +445,8 @@ pub struct SessionService {
     active_prompt_handoffs: parking_lot::Mutex<HashMap<String, Arc<[String]>>>,
     /// Known handoff outcomes awaiting a write, at most one per Session.
     pending_prompt_outcomes: std::sync::Mutex<HashMap<String, PendingPromptOutcome>>,
+    /// Failed handoffs, as (Session id, row id, failure), whose event the store refused.
+    unstored_handoffs: parking_lot::Mutex<Vec<(String, String, PromptHandoffFailure)>>,
     /// Sessions whose consumed `default_instructions_sent` is not on disk yet.
     unpersisted_instruction_claims: std::sync::Mutex<std::collections::HashSet<String>>,
     /// `(session id, PendingInitialTurn::key)` of consumed initial turns whose clear never
@@ -716,6 +719,7 @@ impl SessionService {
             pending_drains: std::sync::Mutex::new(std::collections::HashSet::new()),
             active_prompt_handoffs: parking_lot::Mutex::default(),
             pending_prompt_outcomes: std::sync::Mutex::new(HashMap::new()),
+            unstored_handoffs: Default::default(),
             unpersisted_instruction_claims: std::sync::Mutex::new(std::collections::HashSet::new()),
             unpersisted_clears: std::sync::Mutex::new(std::collections::HashSet::new()),
             persist_locks: RwLock::new(HashMap::new()),
@@ -1865,18 +1869,34 @@ impl SessionService {
             }
         }
         use crate::acp::supervisor::SupervisorError;
+        let unknown = matches!(
+            outcome,
+            Err(SupervisorError::Acp(
+                crate::acp::acp_client::AcpError::ResetOutcomeUnknown(_)
+            ))
+        );
+        // After the stop above, which lands only while the prompt is the latest event.
+        if let (Err(error), Some(seq)) = (&outcome, published.seq) {
+            use crate::acp::state::PromptHandoffOutcome;
+            self.record_failed_handoff(
+                id,
+                crate::acp::transcript::prompt_row_id(receipt_ids.first().map(String::as_str), seq),
+                PromptHandoffFailure {
+                    outcome: if unknown {
+                        PromptHandoffOutcome::Unknown
+                    } else {
+                        PromptHandoffOutcome::Refused
+                    },
+                    reason: error.to_string(),
+                    attempt: seq,
+                },
+            );
+        }
         let pending = if let Some(prompt_id) = scheduled_prompt_id {
             outcome.is_ok().then(|| PendingPromptOutcome::Scheduled {
                 prompt_id: prompt_id.to_owned(),
             })
-        } else if !receipt_ids.is_empty()
-            && !matches!(
-                outcome,
-                Err(SupervisorError::Acp(
-                    crate::acp::acp_client::AcpError::ResetOutcomeUnknown(_)
-                ))
-            )
-        {
+        } else if !receipt_ids.is_empty() && !unknown {
             Some(PendingPromptOutcome::Ordinary {
                 ids: receipt_ids,
                 receipt: outcome.is_ok().then_some(PromptReceipt::Delivered),
@@ -3079,8 +3099,46 @@ impl SessionService {
         Ok(())
     }
 
+    /// Store the failure, or keep it for [`Self::retry_prompt_outcomes`].
+    fn record_failed_handoff(&self, id: &str, row_id: String, failure: PromptHandoffFailure) {
+        let supervisor = &self.acp_supervisor;
+        if !supervisor.publish_prompt_handoff_failed(id, row_id.clone(), failure.clone()) {
+            let unstored = (id.to_string(), row_id, failure);
+            self.unstored_handoffs.lock().push(unstored);
+        }
+    }
+
+    async fn retry_failed_handoffs(&self) {
+        if self.unstored_handoffs.lock().is_empty() {
+            return;
+        }
+        let instances = self.instances.read().await;
+        let live: Vec<_> = instances.iter().map(|i| i.id.clone()).collect();
+        drop(instances);
+        // Locked through the writes, so none lands after `forget_failed_handoffs`.
+        self.unstored_handoffs
+            .lock()
+            .retain(|(id, row_id, failure)| {
+                let supervisor = &self.acp_supervisor;
+                live.contains(id)
+                    && !supervisor.publish_prompt_handoff_failed(
+                        id,
+                        row_id.clone(),
+                        failure.clone(),
+                    )
+            });
+    }
+
+    /// Drop the failures kept for a topic about to be deleted: a later write would recreate it.
+    pub(crate) fn forget_failed_handoffs(&self, id: &str) {
+        self.unstored_handoffs
+            .lock()
+            .retain(|(kept, ..)| kept != id);
+    }
+
     /// Persist known outcomes even if their workers are now busy or stopped.
     pub(super) async fn retry_prompt_outcomes(self: &Arc<Self>) {
+        self.retry_failed_handoffs().await;
         let ids: Vec<_> = self
             .pending_prompt_outcomes
             .lock()
@@ -5580,11 +5638,51 @@ mod tests {
         row
     }
 
+    /// What the stored log says about handing over the prompt of transcript row `row_id`.
+    fn handoff_outcome(
+        service: &SessionService,
+        id: &str,
+        row_id: &str,
+    ) -> Option<crate::acp::state::PromptHandoffOutcome> {
+        let mut model = crate::acp::transcript::TranscriptModel::new();
+        for (seq, event) in service.acp_event_store.replay_from(id, 0) {
+            model.apply_event(seq, &event);
+        }
+        let row = model.rows().iter().find(|row| row.id == row_id);
+        row.expect("the prompt is stored")
+            .handoff_failure
+            .as_ref()
+            .map(|failure| failure.outcome)
+    }
+
+    #[tokio::test]
+    async fn a_failed_handoff_kept_for_a_purged_topic_is_not_written() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let rows = ["switched", "kept"].map(|id| structured_idle_row(id, "claude"));
+        let state = crate::server::test_support::build_test_app_state(rows.into());
+        let (service, store) = (&state.session_service, &state.acp_event_store);
+        store.test_set_writes_failing(true);
+        for id in ["switched", "kept"] {
+            let failure = PromptHandoffFailure {
+                outcome: crate::acp::state::PromptHandoffOutcome::Refused,
+                reason: "worker gone".into(),
+                attempt: 1,
+            };
+            service.record_failed_handoff(id, "first".into(), failure);
+        }
+        store.test_set_writes_failing(false);
+
+        crate::server::api::sessions::forget_structured_topic(&state, "switched", true).unwrap();
+        service.retry_prompt_outcomes().await;
+        assert!(store.replay_from("switched", 0).is_empty());
+        assert_eq!(store.replay_from("kept", 0).len(), 1);
+    }
+
     #[tokio::test]
     async fn queue_handoffs_recover_when_the_outcome_write_fails() {
         use std::time::Duration;
 
-        for confirmed_reset in [true, false] {
+        for (confirmed_reset, events_fail) in [(true, false), (false, false), (false, true)] {
             let _home = crate::session::test_support::isolate_app_dir();
             let id = "queue-outcome-write";
             let mut row = structured_idle_row(id, "claude");
@@ -5649,6 +5747,9 @@ mod tests {
                 service.acp_supervisor.test_remove_worker(id).await;
             }
             let failure = stored.fail_writes_for_test();
+            if events_fail {
+                service.acp_event_store.test_set_writes_failing(true);
+            }
             tokio::time::timeout(Duration::from_secs(5), gate.wait())
                 .await
                 .unwrap();
@@ -5659,8 +5760,23 @@ mod tests {
                 Some(PromptAdmission::Recorded(PromptReceipt::DeliveryUnknown))
             ));
 
+            let refused =
+                (!confirmed_reset).then_some(crate::acp::state::PromptHandoffOutcome::Refused);
+            if events_fail {
+                service.retry_prompt_outcomes().await;
+                assert_eq!(handoff_outcome(&service, id, "first"), None, "not stored");
+                service.acp_event_store.test_set_writes_failing(false);
+                // The turn's stop was refused too, and would keep holding the queue.
+                service
+                    .acp_supervisor
+                    .synthesize_stopped_for_orphan(id, "delivery_failed");
+            } else {
+                assert_eq!(handoff_outcome(&service, id, "first"), refused);
+            }
+
             drop(failure);
             service.retry_prompt_outcomes().await;
+            assert_eq!(handoff_outcome(&service, id, "first"), refused);
             let commands = if confirmed_reset {
                 assert!(matches!(
                     service.prompt_admission(id, "first").await,
@@ -5692,6 +5808,11 @@ mod tests {
             };
             assert_eq!(*commands.lock().unwrap(), expected);
             assert!(stored.load().unwrap()[0].queued_prompts.is_empty());
+            assert_eq!(
+                handoff_outcome(&service, id, "first"),
+                None,
+                "delivered since"
+            );
         }
     }
 
@@ -5731,6 +5852,10 @@ mod tests {
             service.prompt_admission(id, "reset").await,
             Some(PromptAdmission::Recorded(PromptReceipt::DeliveryUnknown))
         ));
+        assert_eq!(
+            handoff_outcome(&service, id, "reset"),
+            Some(crate::acp::state::PromptHandoffOutcome::Unknown)
+        );
         let listed = service.queued_prompt_views(id).await;
         assert!(matches!(listed.as_slice(), [reset, after]
             if reset.entry.id == "reset" && reset.held && !after.held));
@@ -8649,7 +8774,8 @@ blocked_markers = ["reached the concurrent session limit"]
         }
     }
 
-    /// A refused mode keeps the queued attachment with the rejection, for Retry to reload.
+    /// A refused mode keeps the queued attachment with the rejection, for Retry to reload. A
+    /// clear that fails leaves the row to be refused again, and each rejection owns its copy.
     #[tokio::test]
     #[serial_test::serial]
     async fn a_mode_refused_queued_prompt_keeps_its_attachment() {
@@ -8658,6 +8784,7 @@ blocked_markers = ["reached the concurrent session limit"]
         let mut row = structured_idle_row(id, "claude");
         row.created_by_plugin = Some("cron".into());
         row.acp_mode_id = Some("refused".into());
+        let profile = row.source_profile.clone();
         let service = persisted_queue_service(row);
         service
             .acp_supervisor
@@ -8681,20 +8808,30 @@ blocked_markers = ["reached the concurrent session limit"]
         assert!(service
             .acp_event_store
             .record_pending_attachment(id, "a", &blob));
+        let storage = crate::session::Storage::new_unwatched(&profile).unwrap();
+        let fail_writes = storage.fail_writes_for_test();
+        service.drain_queued_prompts_once(id).await;
+        drop(fail_writes);
         service.drain_queued_prompts_once(id).await;
 
-        let rejected = service
+        let refs: Vec<_> = service
             .acp_event_store
             .replay_from(id, 0)
             .into_iter()
-            .find_map(|(_, e)| match e {
-                crate::acp::Event::PromptRejected { attachments, .. } => Some(attachments),
+            .filter_map(|(_, e)| match e {
+                crate::acp::Event::PromptRejected {
+                    mut attachments, ..
+                } => attachments.pop(),
                 _ => None,
-            });
-        assert_eq!(rejected, Some(vec![blob.to_ref()]));
+            })
+            .collect();
         assert!(service.queued_prompts_snapshot(id).await.is_empty());
-        let stored = service.acp_event_store.load_attachment(id, "att-1");
-        assert_eq!(stored.map(|(_, data)| data), Some(blob.data));
+        assert_eq!(refs.len(), 2, "{refs:?}");
+        assert_ne!(refs[0].id, refs[1].id);
+        for r in refs {
+            let stored = service.acp_event_store.load_attachment(id, &r.id);
+            assert_eq!(stored.map(|(_, data)| data), Some(blob.data.clone()));
+        }
         crate::process::worker_registry::delete(id).ok();
     }
 

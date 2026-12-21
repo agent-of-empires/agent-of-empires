@@ -1054,6 +1054,15 @@ export interface PluginAgentLaunch {
   model_flag?: string;
   session_name_flag?: string;
   oneshot_cheap_model?: string;
+  resume_command?: string;
+  managed_argv?: {
+    value_options?: string[];
+    switches?: string[];
+    forbidden_subcommands?: string[];
+    selector_flags?: string[];
+    hook_disabling?: string[];
+    hook_disabling_unless?: { option: string; contains: string }[];
+  };
   yolo?: { kind: "flag"; flag: string } | { kind: "always" } | { kind: "env"; key: string; value: string };
   container_env?: Record<string, string>;
   /** Environment the launch adds on the host and in a sandbox, templated over
@@ -1420,6 +1429,8 @@ export interface PluginPage {
   placement?: "header" | "sidebar";
   /** The page's `openSession` opens a split view with that session. Absent on older daemons. */
   split_view?: boolean;
+  /** The page may load `https:` images, as a featured plugin's may. Absent on older daemons. */
+  web_images?: boolean;
   /** The page's `visible_when` setting is off: no list shows it, and its URL still opens it. Absent on older daemons. */
   hidden?: boolean;
   /** Changes when an update replaces the page's file. Absent on older daemons, or when the file can't be read. */
@@ -1853,6 +1864,18 @@ export async function fetchSound(event: string): Promise<ArrayBuffer | null> {
 
 // --- About / server info ---
 
+export interface ReplacedBinaryStatus {
+  report_id: number;
+  app_version: string;
+  build_version: string;
+  schema_version: number;
+  daemon_build_version: string;
+  daemon_schema_version: number;
+  can_restart: boolean;
+  restarting: boolean;
+  restart_failure: string | null;
+}
+
 export interface ServerAbout {
   version: string;
   auth_required: boolean;
@@ -1914,6 +1937,23 @@ export interface ServerAbout {
   /** The Daemon's OS from its build target, as Rust's `std::env::consts::OS` names it (`"linux"`, `"macos"`).
    *  Optional so a mocked payload can leave it out. */
   platform?: string;
+  replaced_binary?: ReplacedBinaryStatus | null;
+}
+
+export type RestartDaemonResult = { ok: true } | { ok: false; status: number; code: string | null };
+
+const RESTART_REQUEST_DEADLINE_MS = 10_000;
+
+export async function restartDaemon(reportId: number): Promise<RestartDaemonResult> {
+  try {
+    const res = await fetch("/api/daemon/restart", {
+      ...jsonInit("POST", { report_id: reportId }),
+      signal: AbortSignal.timeout(RESTART_REQUEST_DEADLINE_MS),
+    });
+    return res.ok ? { ok: true } : { ok: false, status: res.status, code: res.headers.get("aoe-error-code") };
+  } catch {
+    return { ok: false, status: 0, code: null };
+  }
 }
 
 export function fetchAbout(signal?: AbortSignal): Promise<ServerAbout | null> {
@@ -4812,8 +4852,15 @@ export interface SpeechConnectRequest {
 export type SpeechRefusal = { ok: false; code: string | null; message: string | null };
 export type SpeechConnectResult = { ok: true; connection: SpeechConnection; seconds: number } | SpeechRefusal;
 
-export function fetchSpeech(): Promise<SpeechStatus | null> {
-  return fetchJson<SpeechStatus>("/api/speech");
+/** `"refused"` where this Daemon offers no speech, as in CityHall mode; `null` when it did not answer. */
+export async function fetchSpeech(): Promise<SpeechStatus | "refused" | null> {
+  try {
+    const reply = await fetch("/api/speech", { signal: AbortSignal.timeout(SETUP_REQUEST_TIMEOUT_MS) });
+    if (reply.status === 403) return "refused";
+    return reply.ok ? ((await reply.json()) as SpeechStatus) : null;
+  } catch {
+    return null;
+  }
 }
 
 export async function fetchSpeechModels(): Promise<string[] | null> {
@@ -4822,16 +4869,31 @@ export async function fetchSpeechModels(): Promise<string[] | null> {
 
 /** Tests the connection; the Daemon saves it only when it works. */
 export function connectSpeech(request: SpeechConnectRequest): Promise<SpeechConnectResult> {
-  return changeSpeech(jsonInit("PUT", request));
+  return askSpeech("/api/speech", jsonInit("PUT", request));
 }
 
 export function forgetSpeech(): Promise<{ ok: true } | SpeechRefusal> {
-  return changeSpeech({ method: "DELETE" });
+  return askSpeech("/api/speech", { method: "DELETE" });
 }
 
-async function changeSpeech<T>(init: RequestInit): Promise<({ ok: true } & T) | SpeechRefusal> {
+export type SpeechText = { ok: true; text: string } | SpeechRefusal;
+
+/** `hints` are words to expect, such as names. The Daemon refuses it once `provider` is not the connected one. */
+export function transcribeSpeech(wav: Blob, hints: string[], provider: string): Promise<SpeechText> {
+  return askSpeech("/api/speech/transcriptions", {
+    method: "POST",
+    headers: {
+      "Content-Type": "audio/wav",
+      "AoE-Speech-Hints": encodeURIComponent(hints.join("\n")),
+      "AoE-Speech-Provider": provider,
+    },
+    body: wav,
+  });
+}
+
+async function askSpeech<T>(url: string, init: RequestInit): Promise<({ ok: true } & T) | SpeechRefusal> {
   try {
-    const reply = await fetch("/api/speech", init);
+    const reply = await fetch(url, init);
     const payload = ((await reply.json().catch(() => null)) as Payload | null) ?? {};
     if (reply.ok) return { ok: true, ...(payload as unknown as T) };
     const code = reply.headers.get("aoe-error-code") ?? stringField(payload, "error") ?? null;

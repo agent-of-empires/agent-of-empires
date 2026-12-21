@@ -15,7 +15,8 @@ export function unansweredPromptId(
   if (state.turnActive || state.startupError !== null || state.queuedPrompts.length > 0) return null;
   const last = state.activity.findLast((row) => !NOT_AN_ANSWER.includes(row.kind));
   if (!last || !PROMPT_KINDS.includes(last.kind)) return null;
-  // A refused send is marked on its optimistic row, also once its server row is there.
+  // A refused send is marked on its optimistic row, or by the Daemon on its server row.
+  if (last.notSent) return null;
   return state.optimisticRows.some((row) => row.id === last.id && row.notSent) ? null : last.id;
 }
 

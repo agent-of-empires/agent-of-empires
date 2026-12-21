@@ -435,6 +435,7 @@ pub(crate) fn forget_structured_topic(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(id);
+    state.session_service.forget_failed_handoffs(id);
     state.acp_supervisor.purge_session(id, checked)
 }
 

@@ -2,6 +2,7 @@
 //! from the approval policy or by asking the user.
 
 use crate::acp::agent_profiles;
+use crate::acp::aoe_meta::{Handled, Primitive};
 use crate::acp::approvals::{
     is_choice_list, ApprovalDecision, ApprovalOption, ApprovalOptionKind, Nonce,
 };
@@ -110,12 +111,18 @@ fn decision_for_option(
 }
 
 /// Pairs the start frame `handle_permission_request` emits; without it a
-/// denied tool hangs on "running" until the turn ends (#1713).
+/// denied tool hangs on "running" until the turn ends (#1713). This bypasses
+/// the context cache, so the call is forgotten here.
 pub(super) async fn emit_permission_denied(
     event_tx: &mpsc::Sender<Event>,
+    tool_context_cache: &ToolContextCache,
     tool_call_id: &str,
     content: &str,
 ) {
+    tool_context_cache
+        .lock()
+        .expect("tool context cache mutex poisoned")
+        .remove(tool_call_id);
     let _ = event_tx
         .send(Event::ToolCallCompleted {
             tool_call_id: tool_call_id.to_string(),
@@ -131,21 +138,35 @@ pub(super) async fn emit_permission_denied(
 /// Clear the approval card and close the start frame `handle_permission_request`
 /// emitted. Neither a cancel nor an unmatched option produces an agent
 /// completion, so nothing else would terminate the tool card (#1713).
-async fn cancel_approval(event_tx: &mpsc::Sender<Event>, nonce: &Nonce, tool_call_id: &str) {
+async fn cancel_approval(
+    event_tx: &mpsc::Sender<Event>,
+    tool_context_cache: &ToolContextCache,
+    nonce: &Nonce,
+    tool_call_id: &str,
+) {
     let _ = event_tx
         .send(Event::ApprovalResolved {
             nonce: nonce.clone(),
             decision: ApprovalDecision::Cancelled,
         })
         .await;
-    emit_permission_denied(event_tx, tool_call_id, "permission cancelled").await;
+    emit_permission_denied(
+        event_tx,
+        tool_context_cache,
+        tool_call_id,
+        "permission cancelled",
+    )
+    .await;
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_permission_request(
     request: RequestPermissionRequest,
     event_tx: mpsc::Sender<Event>,
     pending: PendingResponders,
     profile: &'static agent_profiles::AgentProfile,
+    handled: Handled,
+    proxied: bool,
     tool_context_cache: ToolContextCache,
     admission: Option<RwLockReadGuard<'_, ()>>,
 ) -> Result<RequestPermissionResponse, agent_client_protocol::Error> {
@@ -189,18 +210,45 @@ pub(super) async fn handle_permission_request(
             .unwrap_or_else(|| "other".into()),
         args_preview,
         started_at: crate::time::Timestamp::now(),
-        parent_tool_call_id: profile.parent_tool_use_id_from_meta(&request.tool_call.meta),
+        // A claimed parent belongs to the proxy's start frame; the reducer keeps it.
+        parent_tool_call_id: (!handled.contains(Primitive::ParentToolCall))
+            .then(|| profile.parent_tool_use_id_from_meta(&request.tool_call.meta))
+            .flatten(),
         memory_recall: None,
         diffs: Vec::new(),
     };
     // Gemini sends no standalone `tool_call` start frame, so without this the
-    // approved tool would have no transcript card. The reducer dedupes
-    // tool_start by id, so a later real start frame merges in place (#1713).
-    let _ = event_tx
-        .send(Event::ToolCallStarted {
+    // approved tool would have no transcript card (#1713). On a proxied stream a
+    // call the adapter already started keeps its own start and takes only what
+    // this request adds; elsewhere the reducer merges a repeated start.
+    let already_started = proxied
+        && tool_context_cache
+            .lock()
+            .expect("tool context cache mutex poisoned")
+            .is_started(&tool_call_id);
+    let start_event = if already_started {
+        let title = request.tool_call.fields.title.clone();
+        let args_preview = Some(tool_call.args_preview.clone()).filter(|a| !a.trim().is_empty());
+        let parent_tool_call_id = tool_call.parent_tool_call_id.clone();
+        (title.is_some() || args_preview.is_some() || parent_tool_call_id.is_some()).then(|| {
+            Event::ToolCallUpdated {
+                tool_call_id: tool_call_id.clone(),
+                title,
+                args_preview,
+                prompt: tool_call.prompt.clone(),
+                started_at: None,
+                diffs: None,
+                parent_tool_call_id,
+            }
+        })
+    } else {
+        Some(Event::ToolCallStarted {
             tool_call: tool_call.clone(),
         })
-        .await;
+    };
+    if let Some(event) = start_event {
+        let _ = event_tx.send(event).await;
+    }
     let offered = approval_options(&request.options);
     // A choice list (N same-kind options) must never be answered by kind: a
     // generic client rendered no labels and sent no option id, so by-kind
@@ -288,7 +336,13 @@ pub(super) async fn handle_permission_request(
                     .await;
                 // A denied tool never runs, so close its start frame (#1713).
                 if matches!(decision, ApprovalDecision::Deny) {
-                    emit_permission_denied(&event_tx, &tool_call_id, "permission denied").await;
+                    emit_permission_denied(
+                        &event_tx,
+                        &tool_context_cache,
+                        &tool_call_id,
+                        "permission denied",
+                    )
+                    .await;
                 }
                 (
                     RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(option_id)),
@@ -300,13 +354,13 @@ pub(super) async fn handle_permission_request(
                     choice_list = choice_list_unanswered,
                     "no option matched (decision {decision:?}, requested {requested:?}); cancelling"
                 );
-                cancel_approval(&event_tx, &nonce, &tool_call_id).await;
+                cancel_approval(&event_tx, &tool_context_cache, &nonce, &tool_call_id).await;
                 (RequestPermissionOutcome::Cancelled, "cancelled")
             }
         }
         // An explicit cancel_permission, or the resolver dropped on teardown.
         Ok(ApprovalResolutionMessage::Cancelled) | Err(_) => {
-            cancel_approval(&event_tx, &nonce, &tool_call_id).await;
+            cancel_approval(&event_tx, &tool_context_cache, &nonce, &tool_call_id).await;
             (RequestPermissionOutcome::Cancelled, "cancelled")
         }
     };
@@ -531,6 +585,8 @@ mod tests {
             event_tx,
             pending.clone(),
             &crate::acp::agent_profiles::GEMINI,
+            Handled::default(),
+            false,
             cache,
             None,
         ));
@@ -612,6 +668,8 @@ mod tests {
                 event_tx,
                 pending,
                 &crate::acp::agent_profiles::CLAUDE,
+                Handled::default(),
+                false,
                 cache,
                 None,
             ));

@@ -532,6 +532,14 @@
       "last_auto_title": "string",
       "last_idle_at": "string",
       "launch_executable": "string",
+      "launched_startup_turns": {
+        "command": [
+          "string"
+        ],
+        "extra_args": [
+          "string"
+        ]
+      },
       "lifecycle_generation": "number",
       "lifecycle_reservation": {
         "at": "string",

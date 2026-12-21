@@ -8,7 +8,7 @@ A manifest carries two independent version axes.
 
 | Key | Meaning |
 |---|---|
-| `api_version` | The manifest *schema* version. The current schema is `62`. The host rejects a manifest whose `api_version` is newer than it supports. |
+| `api_version` | The manifest *schema* version. The current schema is `72`. The host rejects a manifest whose `api_version` is newer than it supports. |
 | `aoe_version` | A semver requirement on the *host app* version, e.g. `">=1.11.0, <2.0.0"`. The host refuses to install, and skips loading, a plugin whose requirement excludes the running version. Optional; requires `api_version >= 4`. |
 
 Each key below notes the `api_version` it needs. Target the newest schema your plugin uses, and set `aoe_version` to the host range you have tested.
@@ -23,7 +23,7 @@ Schema 45 adds the page bridge method `openUrl`. The dashboard does not read the
 id = "dev.example.my-plugin"
 name = "My Plugin"
 version = "0.1.0"
-api_version = 63
+api_version = 72
 aoe_version = ">=1.11.0, <2.0.0"
 description = "What the plugin does."
 capabilities = ["runtime.worker"]
@@ -34,7 +34,7 @@ capabilities = ["runtime.worker"]
 | `id` | string | yes | Plugin id (see [Plugin id](#plugin-id)). Namespaces config, events, and action names. |
 | `name` | string | yes | Human-readable display name. |
 | `version` | string | yes | Semantic version of the plugin. |
-| `api_version` | integer | yes | Manifest schema version, `1` to `62`. |
+| `api_version` | integer | yes | Manifest schema version, `1` to `72`. |
 | `description` | string | no | Shown in plugin listings. Defaults to empty. |
 | `aoe_version` | string | no | Host-app semver requirement. Requires `api_version >= 4`. |
 | `capabilities` | array of string | no | Runtime grants the worker needs (see [Capabilities](#capabilities)). A manifest with `[runtime]` must declare `runtime.worker`. Static contributions need none; provider-native agent status and replies require `session.integration`. |
@@ -42,7 +42,7 @@ capabilities = ["runtime.worker"]
 | `screenshots` | array | no | Up to 8. Requires `api_version >= 5`. See [Screenshots](#screenshots). |
 | `suggestions` | table | no | Suggested-session sources the worker publishes. Requires `api_version >= 23` and `runtime.worker`. See [Suggested sessions](#suggested-sessions). |
 | `setting_defaults` | table | no | Overrides for core host settings, keyed by canonical path (e.g. `"theme.idle_decay_minutes"`). Resolution is user value, then plugin override, then core default. |
-| `agent_integrations` | array of tables | no | Agent tools may declare provider-native communication or optional launch metadata. Requires `api_version >= 19`; the launch, detection, and reply-fallback extensions require API 21, the session-id capture extension requires API 22, and the `hooks` and `trust` tables require API 28, the ready-markers extension requires API 31, `display_name` and `icon` require API 33, the extension-sidecar capture backend requires API 34, `profile` requires API 35, the blocked-markers extension requires API 36, the `acp` table requires API 37 and `acp.agent.provide`, `profile`'s `free_text_options` requires API 38, `detection.pane` requires API 39, and `acp.adapter_args` requires API 42, `extension` requires API 46, `launch.oneshot_flag_takes_prompt` requires API 48, `profile`'s `mcp_title_separator` requires API 49, and `launch.session_name_flag` and `launch.oneshot_cheap_model` require API 52, and a nonempty `launch.env` requires API 54, and `sandbox_mounts` requires API 55, and `profile`'s execution fields require API 57 and `acp`, and `json_named_groups` hooks, the `PreInvocation` and `PostInvocation` events and `root_conversation_id` require API 58, and `location = "home"` trust and list pointers require API 59, and `acp.profile.initial_mode` requires API 60, and `launch.capture.preassign` requires API 62, each with a host implementing them. Provider-native status and replies require `session.integration`. |
+| `agent_integrations` | array of tables | no | Agent tools may declare provider-native communication or optional launch metadata. Requires `api_version >= 19`; the launch, detection, and reply-fallback extensions require API 21, the session-id capture extension requires API 22, and the `hooks` and `trust` tables require API 28, the ready-markers extension requires API 31, `display_name` and `icon` require API 33, the extension-sidecar capture backend requires API 34, `profile` requires API 35, the blocked-markers extension requires API 36, the `acp` table requires API 37 and `acp.agent.provide`, `profile`'s `free_text_options` requires API 38, `detection.pane` requires API 39, and `acp.adapter_args` requires API 42, `extension` requires API 46, `launch.oneshot_flag_takes_prompt` requires API 48, `profile`'s `mcp_title_separator` requires API 49, and `launch.session_name_flag` and `launch.oneshot_cheap_model` require API 52, and a nonempty `launch.env` requires API 54, and `sandbox_mounts` requires API 55, and `profile`'s execution fields require API 57 and `acp`, and `json_named_groups` hooks, the `PreInvocation` and `PostInvocation` events and `root_conversation_id` require API 58, and `location = "home"` trust and list pointers require API 59, and `acp.profile.initial_mode` requires API 60, and `launch.capture.preassign` requires API 62, and `store` requires API 68, and `launch.resume_command` and `launch.managed_argv` require API 72, each with a host implementing them. Provider-native status and replies require `session.integration`. |
 | `provider_calls` | array of tables | no | Worker methods the host can call on request. Requires `api_version >= 30`, a `[runtime]` and `runtime.worker`. See [Provider calls](#provider-calls-api_version--30). |
 
 ## Agent integrations
@@ -84,7 +84,7 @@ These declarations require API 21 and a host that implements them. API 20 hosts 
 
 Launch flags, instruction templates, environment values, install hints, ready markers, and literal reply keys reject control and Unicode format characters.
 
-The example gathers every launch extension into one entry, so its minimum is `api_version >= 54`. A manifest that omits the newest keys needs correspondingly less, as the list below notes for each.
+The example gathers every launch extension into one entry, so its minimum is `api_version >= 72`. A manifest that omits the newest keys needs correspondingly less, as the list below notes for each.
 
 ```toml
 capabilities = ["session.integration"]
@@ -103,6 +103,7 @@ instruction_flag = "--prompt={}"
 model_flag = "--model"
 session_name_flag = "--name"
 oneshot_cheap_model = "haiku"
+resume_command = "/resume {id}"
 host_only = false
 install_hint = "Install example-agent from its vendor"
 send_keys_enter_delay_ms = 150
@@ -119,6 +120,14 @@ EXAMPLE_ID_FILE = "{instance_dir}/session_id.{launch_id}"
 [agent_integrations.launch.yolo]
 kind = "flag"
 flag = "--auto-approve"
+
+[agent_integrations.launch.managed_argv]
+value_options = ["--model", "--settings-source"]
+switches = ["--verbose"]
+forbidden_subcommands = ["login", "mcp"]
+selector_flags = ["--continue"]
+hook_disabling = ["--safe-mode"]
+hook_disabling_unless = [{ option = "--settings-source", contains = "user" }]
 
 [agent_integrations.launch.resume]
 kind = "flag"
@@ -139,7 +148,8 @@ deny = [{ kind = "literal", value = "n" }]
 
 The example's `detection` requires `session.integration` in the manifest's capabilities. Every declaration type, `session_id` included, requires a nonblank `command`: the plugin must contribute the tool it captures for, because only the plugin that owns a tool may attribute an id to a session using it.
 
-- `launch.aliases` are unique lowercase agent ids, distinct from the tool. `oneshot_flag` and `model_flag` are single shell-safe flags. `oneshot_flag_takes_prompt = true` says the one-shot flag takes the prompt as its value, so the host runs `<command> -p PROMPT --model MODEL`; without it the prompt comes last. It requires `api_version >= 48` and a `oneshot_flag`. `session_name_flag` is a single shell-safe flag of at most 128 bytes naming the agent's own session at launch, used when `session.name_agent_session` is on. The host injects it only for a directly attested host executable (agents without attested native execution get no flag) and only when the launch's `--help` advertises it. `oneshot_cheap_model` is one shell-safe model alias of at most 128 bytes, not starting with `-`, passed to `model_flag` for cheap one-shot calls such as titles. Both require `api_version >= 52`, and `oneshot_cheap_model` also requires `model_flag` and `oneshot_flag`. A `claude` takeover keeps `--name`, model selection and the `haiku` title default only if it declares `session_name_flag`, `model_flag` and `oneshot_cheap_model`. `instruction_flag` has one `{}` placeholder, as a whole argument or after `=`, and otherwise contains shell-safe words.
+- `launch.aliases` are unique lowercase agent ids, distinct from the tool. `oneshot_flag` and `model_flag` are single shell-safe flags. `oneshot_flag_takes_prompt = true` says the one-shot flag takes the prompt as its value, so the host runs `<command> -p PROMPT --model MODEL`; without it the prompt comes last. It requires `api_version >= 48` and a `oneshot_flag`. `session_name_flag` is a single shell-safe flag of at most 128 bytes naming the agent's own session at launch, used when `session.name_agent_session` is on. The host injects it only for a directly attested host executable (agents without attested native execution get no flag) and only when the launch's `--help` advertises it. `oneshot_cheap_model` is one shell-safe model alias of at most 128 bytes, not starting with `-`, passed to `model_flag` for cheap one-shot calls such as titles. Both require `api_version >= 52`, and `oneshot_cheap_model` also requires `model_flag` and `oneshot_flag`. A `claude` takeover keeps `--name`, model selection and the `haiku` title default only if it declares `session_name_flag`, `model_flag` and `oneshot_cheap_model`. `resume_command` is the agent's in-session command that reopens a prior conversation, such as `/resume {id}`: one template of at most 128 bytes with exactly one `{id}`, spaces allowed, no other braces and no shell metacharacters. It requires `api_version >= 72`. The host fills in the id only when it is at most 128 bytes of letters, digits and `._:-`, and shows the result when a restart starts fresh after a failed resume; otherwise it shows the generic message. A `claude` takeover keeps this hint only if it declares `resume_command`. `instruction_flag` has one `{}` placeholder, as a whole argument or after `=`, and otherwise contains shell-safe words.
+- `launch.managed_argv` lists the native arguments a managed conversation (one AoE resumes and attests) may carry in its command or extra arguments; any other argument makes the launch unmanaged. It requires `api_version >= 72`. `value_options` take one value, as `--opt value` or `--opt=value`; `switches` take none and refuse `=value`. `forbidden_subcommands` are refused as the final word where the backend rules read a final bare word as the startup prompt (Claude and Codex); elsewhere a bare word is refused, or under OMP's rules sent as a turn. `selector_flags` pick a native conversation, so AoE injects no resume of its own while one is present. `hook_disabling` flags turn off the agent's user hooks by their presence, and each `hook_disabling_unless` rule turns them off unless the option's comma-separated value lists `contains` (entries trimmed and matched exactly, the last occurrence decides, and a missing value turns hooks off), so AoE does not count on its session-id hook. Each list holds at most 64 distinct entries of at most 64 bytes: options match `--?[A-Za-z0-9][-A-Za-z0-9_]*` with no `=`, subcommands and `contains` are bare words, and no option is both a switch and a value option. A selector flag, and a declared `resume` flag, must not be a switch or a value option, so a launch that picks its own conversation is never managed; a hook flag may also appear in the other lists. The host's backend rules still apply: Prime value shapes, Codex `--config` keys, Pi's separate `--thinking` value, Claude's multi-value `--mcp-config`, and `--session-dir` only for Pi, OMP and Prime capture. A `claude` or `omp` takeover keeps the bundled agent's backend rules whatever capture backend it declares, and an entry with `omp` capture follows OMP's. An entry that declares no `managed_argv` gets the bundled table of the agent whose rules it follows (`claude` or `omp`), else the host's generic table (`--model`, `-m`, `--system-prompt`, `--append-system-prompt`, `--agent`, `--session-dir` and a few yolo switches), not an open one. A declared `managed_argv` replaces `value_options`, `switches` and `forbidden_subcommands`, never the backend rules. Its `selector_flags`, `hook_disabling` and `hook_disabling_unless` add to the bundled agent's and never remove them, and a declared switch or value option that is a bundled selector or resume flag is ignored, which for an entry with `omp` capture includes OMP's `--resume`-style flags `-r`, `--session` and `--restore`. Approval and update previews list the tables, with selector and hook-disabling flags on their own lines.
 - `launch.send_keys_enter_delay_ms` is the pause, in milliseconds, that the host leaves between typing a message into the agent's pane and sending Enter. Some agents read a fast burst as a paste and drop the Enter, which leaves the message as an unsent draft that looks like a running session. It requires `api_version >= 22` and is capped at 2000. An agent that declares nothing falls back to the host's built-in pause for its tool.
 - `launch.blocked_markers` is the same kind of value with the opposite meaning: at most 16 case-insensitive substrings, each at most 128 characters, and any one of them on screen refuses the prompt whatever the ready markers say. It exists because a ready marker can only say the input box is drawn, never that the box is what takes input: an agent that draws a question modal, an account limit or a first-run dialog over that box still satisfies its ready marker, and would receive a prompt it cannot act on. The plugin already knows that chrome, so the host applies it before the marker check on the two paths that type into a pane: a session's initial prompt is refused and its turn fails with `agent_blocked`, and a `sessions.message.send` to a terminal session (the CLI, MCP and dashboard send) is refused with the same code instead of being typed. Text a person types straight into the pane from the TUI is not checked, and a structured (ACP) session has no pane to capture, so no marker applies to it. It requires `api_version >= 36`. A blank marker, or one holding a control or Unicode format character, is rejected in either list. Declare the modal captions rather than short fragments: the check reads the visible screen, so text such as `(y/n)`, which a parked session can legitimately show, would refuse every prompt instead of the one blocked state.
 - `launch.ready_markers` is an optional list of at most 16 case-insensitive substrings of the agent's pane, each at most 128 characters; any one of them on screen means the input box is up, so the host may type a prompt into a running session. It requires `api_version >= 31` and has the same semantics as a built-in agent's markers. An agent that declares none gets a fixed 5-second startup allowance before its first prompt is typed, because stable output cannot tell an input box from a dialog. A `sessions.message.send` still waits on the host's markerless readiness instead: two captures over 20 bytes that match, which a running agent usually reaches.
@@ -212,7 +222,7 @@ failure_policy = "neutral_boot"
 
 [agent_integrations.acp.proxy]
 command = "bin/example-proxy"
-protocol_version = 1
+protocol_version = 2
 primitive_schema_version = 3
 
 [agent_integrations.acp.adapter]
@@ -243,7 +253,7 @@ approval_class = "interactive"
 ```
 
 - `id` is 1 to 64 lowercase letters, digits, `-` or `_`. `aliases` hold at most 64 further ids, unique and distinct from `id`. `display_name` is 1 to 40 printable characters without surrounding whitespace. The agent is spawned for structured sessions of the entry's `tool`.
-- `proxy.command` is a plugin-relative path without `..`; the host resolves it with symlinks followed and refuses one that leaves the install directory. `protocol_version` must be `1` and `primitive_schema_version` must be `3`, what the host speaks.
+- `proxy.command` is a plugin-relative path without `..`; the host resolves it with symlinks followed and refuses one that leaves the install directory. `protocol_version` must be `2` and `primitive_schema_version` must be `3`, what the host speaks. The proxy's hello also lists the primitives it handles; see the [primitive contract](development/internals/acp-primitive-contract.md#hello).
 - `adapter` is optional. `upstream_package` is a package name (`name` or `@scope/name`). The host acts only on that name today: it launches the package's unscoped binary name behind the proxy. `upstream_pin` (an exact semver version, not a range) and `package_dir` (a plugin-relative path for the lockfile and install inputs) are validated metadata the host does not act on yet; installation lands in #5320. Without `adapter`, a plugin that takes over a bundled agent keeps that agent's adapter; any other plugin launches a command named like the tool.
 - `adapter_args` requires `api_version >= 42`: at most 32 nonempty, printable arguments of at most 4096 bytes each, which the adapter command starts with on the host and in a sandbox. The host passes them verbatim, with no shell and no placeholders, in place of the chosen command's own arguments; an empty or omitted list keeps those arguments. So a plugin without `adapter` can start its tool's ACP server: `adapter_args = ["agent", "stdio"]` on tool `grok` runs `grok agent stdio`.
 - `adapter.binary` is accepted metadata the host does not act on yet (installation lands in #5320). `assets` is a nonempty map from a Rust target triple, such as `aarch64-apple-darwin`, to a release asset name; neither contains whitespace, `/` or `\`. `digests` is `sha256_asset` (a `<asset>.sha256` file in the same release) or `release_api` (the digest the release API reports).
@@ -359,6 +369,25 @@ Current limits of a takeover's rows, which core does not yet apply:
 - Imports named in `follow_imports_in` are followed from the sandbox store copy, so a file the sandbox wrote survives while the host file is absent, as for the bundled agents.
 
 The install and update consent prompt lists each row a launch applies: its source, its destination and the files copied.
+
+### Native conversation store (API 68)
+
+`[agent_integrations.store]` declares where the agent keeps its conversations, so a resumed conversation runs on the store it was recorded in. It requires `api_version >= 68` and a nonblank `command`. As with `sandbox_mounts`, it is honoured only when a reserved-namespace plugin takes over a bundled tool, and it must equal the bundled fallback's `store`. Otherwise the whole declaration for that tool, launch and `acp` parts alike, is refused (dropped with a warning), including a `store` on a tool that is not a bundled fallback. An agent with `omp` or `extension_sidecar` capture is not routed through its store.
+
+```toml
+[agent_integrations.store]
+config_dir_env = "CLAUDE_CONFIG_DIR"
+default_dir = ".claude"
+export_default = false
+pin_per_conversation = true
+```
+
+- `config_dir_env` is the variable that relocates the store. It is a non-credential name and not a `launch.env` key.
+- `default_dir` is the store relative to the home directory, with no `.` or `..` segment.
+- `export_default` (default `false`) sets `config_dir_env` even for an implicit default store. Leave it off for an agent that reads other files from that directory once the variable is set.
+- `pin_per_conversation` (default `true`) must be `true`: a recorded conversation keeps its store when configuration later moves it.
+
+A host launch takes the store the conversation recorded, else `session.agent_config_dir`, else the ambient `config_dir_env`, else `<home>/<default_dir>`. The launch exports `config_dir_env` unless the store is the default one, left implicit, and `export_default` is off. A sandboxed launch always exports its isolated store.
 
 ### Report and reply files
 
@@ -1098,6 +1127,7 @@ id = "my_pane"
 | `icon` | string | no | Page only. A [lucide](https://lucide.dev/icons/) kebab-case icon name. |
 | `entry` | string | page only | Plugin-relative path to the page's `.html` file. Required on a `page`. See [Pages](#pages). |
 | `files` | string | no | Page only; requires `api_version >= 63`. Plugin-relative folder whose scripts, styles, images and fonts the page may load. See [Page files](#page-files). |
+| `web_images` | bool | no | Page only; requires `api_version >= 64`. The page may load `https:` images while its plugin is featured. See [Web images](#web-images). |
 | `deep_link` | bool | no | Page only; requires `api_version >= 20`. Opts the page in to receive the `?link=` value of its dashboard URL. See [Deep links](#deep-links). |
 | `placement` | string | no | Page only. `"header"` (default) or `"sidebar"`, which requires `api_version >= 41`. Where the page is listed, and how the open page is framed. See [Pages](#pages). |
 | `split_view` | bool | no | Page only; requires `api_version >= 43`. On a wide screen, `openSession` shows the session in a pane below the page or beside it, as the viewer chooses, until the viewer closes it. See [Page bridge](#page-bridge). |
@@ -1143,7 +1173,7 @@ entry = "dist/board.html"
 
 A page `id` uses only letters, digits, `-` and `_`, and is unique among the plugin's pages. `entry` follows the [screenshot path rules](#screenshots) with an `.html` extension and must resolve inside the plugin directory. A plugin may declare several pages.
 
-The entry must be one self-contained file, unless the page declares a [`files` folder](#page-files): inline every script and style, and embed images, video and audio as `data:` or `blob:` URLs. The host serves the entry at `GET /api/plugins/{id}/pages/{page_id}` for an active plugin. The browser may keep a copy, but asks the host on every opening and loads the file again when it or its policy has changed; with a one-time `ticket` in the address it keeps none. Its policy sandboxes the document (`sandbox allow-scripts allow-downloads`, plus the [link tokens](#web-links) with `browser_open`), so it gets an opaque origin even when the URL is opened directly, runs the inline script and style and `data:`/`blob:` images, video and audio, and blocks every other resource load, connection and form submission. On a click, the page may show a video or any other element full screen; older hosts refuse it, so check `document.fullscreenEnabled`. A script tag whose src is `/plugin-page-bridge.js`, quoted or not, is replaced with the script when the page is served, so the opaque document does not fetch the host. Load it to forward touches, host shortcuts, and focus. Schema 44 adds those hints. Do not raise `api_version` only to load the script. Set it to 44 when the plugin requires a host that accepts them. As a second layer, the URL refuses any query string but the host's own one-time `ticket` and any request whose `Sec-Fetch-Dest` is present and not `iframe`, and only the dashboard may frame it. Browsers send `Sec-Fetch-Dest` only over HTTPS or to localhost, so a dashboard reached over plain HTTP by LAN IP relies on the sandbox alone.
+The entry must be one self-contained file, unless the page declares a [`files` folder](#page-files): inline every script and style, and embed images, video and audio as `data:` or `blob:` URLs. The host serves the entry at `GET /api/plugins/{id}/pages/{page_id}` for an active plugin. The browser may keep a copy, but asks the host on every opening and loads the file again when it or its policy has changed; with a one-time `ticket` in the address it keeps none. Its policy sandboxes the document (`sandbox allow-scripts allow-downloads`, plus the [link tokens](#web-links) with `browser_open`), so it gets an opaque origin even when the URL is opened directly, runs the inline script and style and `data:`/`blob:` images, video and audio, and blocks every other resource load, connection and form submission, except the [web images](#web-images) of a featured plugin. On a click, the page may show a video or any other element full screen; older hosts refuse it, so check `document.fullscreenEnabled`. A script tag whose src is `/plugin-page-bridge.js`, quoted or not, is replaced with the script when the page is served, so the opaque document does not fetch the host. Load it to forward touches, host shortcuts, and focus. Schema 44 adds those hints. Do not raise `api_version` only to load the script. Set it to 44 when the plugin requires a host that accepts them. As a second layer, the URL refuses any query string but the host's own one-time `ticket` and any request whose `Sec-Fetch-Dest` is present and not `iframe`, and only the dashboard may frame it. Browsers send `Sec-Fetch-Dest` only over HTTPS or to localhost, so a dashboard reached over plain HTTP by LAN IP relies on the sandbox alone.
 
 The dashboard opens a page at `/plugins/{id}/{page_id}`, from its TopBar button (with the `status-bar` badges, collapsed into a "+N" popover when the header is too narrow), its row under Search in the sidebar when `placement = "sidebar"` (in the TopBar instead while the sidebar is hidden), its row in the session drawer on a phone, or the command palette, in an iframe with the same sandbox and nothing else. A sidebar page opens inside the session layout with the sidebar and no Back button, and a header page takes the full width with Back. While an on-screen keyboard is open, the iframe ends where the keyboard starts, unless a session is open below the page. The page cannot read dashboard storage or cookies, call the API, submit forms or navigate the dashboard; the bridge is its only sanctioned data path. A page navigating its own frame with data in the URL is not blocked in every browser, an accepted residual channel ([ADR 0005](adr/0005-plugin-pages-for-the-session-board.md)). A page opens windows only with `browser_open`, see [Web links](#web-links). On a click it can write to the clipboard with `navigator.clipboard.writeText`, over HTTPS or on localhost; older hosts refuse that in Chrome, and plain HTTP has no such API, so keep `document.execCommand("copy")` as a fallback. aoe gives it no leave to read the clipboard. It can save a file by clicking an `<a download>` on a `blob:` URL. `allow-downloads` does not require a user gesture, so a page can also start a download from script; the browser's own download protections apply and vary by browser, and Safari can block a download started after an `await`. Start downloads from a click handler. A manifest with `api_version >= 18` can rely on downloads being allowed. A page that reloads itself loses its connection to the dashboard and can lose its authentication too; after an update it can ask for its new version with [`reload`](#page-updates) instead.
 
@@ -1190,10 +1220,10 @@ In the entry, write the folder as `/plugin-page-files/`; aoe puts the real addre
 <script type="module" src="/plugin-page-files/board.js"></script>
 ```
 
-- Served are `.js`, `.mjs`, `.css`, `.svg`, `.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.avif`, `.woff` and `.woff2`, at most 2,000 files and 64 MiB. Links are skipped. Load everything else through the [bridge](#page-bridge).
+- Served are `.js`, `.mjs`, `.css`, `.svg`, `.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.avif`, `.woff` and `.woff2`, at most 2,000 files and 64 MiB, in a folder of at most 10,000 entries with all subfolders and other files. Links and `.git` folders are skipped. An install or update whose folder breaks these limits, is missing or is a link fails. Load everything else through the [bridge](#page-bridge).
 - The address has a key, since the page's document cannot sign in. Whoever has it can read these files, so put no secrets in the folder. It works until the plugin changes, is turned off or uninstalled, or the Daemon restarts.
 - A page that stays open after that can no longer load its other parts. When an `import()` fails, ask for a [`reload`](#page-updates).
-- aoe lists the folder once, when a page first needs it. A file that changes or appears later is not served until aoe loads its plugins again.
+- aoe lists the folder once, when a page first needs it, or for a page with [web images](#web-images) when it loads its plugins. A file that changes or appears later is not served until aoe loads its plugins again.
 - The files do not load when the dashboard is opened at an IPv6 address, or through a proxy that replaces the `Host` header.
 
 #### Web links
@@ -1205,6 +1235,12 @@ A page whose plugin declares `browser_open` also gets `allow-popups allow-popups
 ```
 
 Do this when `context` has `webLinks: true`. An older host omits the field and blocks the link: there, call [`openUrl`](#page-bridge) for a web address, which needs schema 45, and [`openSession`](#page-bridge) for a session. Prefer the link: Safari forgets the click on its way over the bridge, so `openUrl` shows a toast there instead of opening the tab. Keep `rel="noopener"`, or the opened site can reach the page. aoe checks a link's address only in `openUrl`: a plain link can also start another app on a click, with an address like `vscode:`, so let only `http:` and `https:` through when the address is not your own. A link to `/session/<id>` opens that session's page in a new tab the same way.
+
+#### Web images
+
+A page with `web_images = true` (`api_version >= 64`) may load images from any `https:` address while its plugin is featured: the installed files are a release that this aoe pins. A pinned release that does not ask gets none, since it was reviewed without them. Neither does a page whose entry or `files` folder is in the build output `.aoe-build` or a `.git` folder, in any case, which the pin does not cover. `context` then has `webImages: true`. A page file changed in place loses this until aoe loads its plugins again. Without it, also for a development install, such an image is refused, so show a link or its text instead.
+
+The image's server learns the viewer's IP address and when they looked; it gets no `Referer`. So an image in someone else's text tells its author when it was viewed: whether to load those unasked is the plugin's decision. Never put session data in an address.
 
 #### Page bridge
 
@@ -1234,7 +1270,7 @@ Error codes: `unknown_method`, `invalid_params` (also an `id` that `sessions.lis
 
 The dashboard pushes `{ "aoeBridge": 1, "event", "data" }` messages, with no `id`:
 
-- `context`, after `ready`, and again whenever `readOnly`, `cityhall` or `pageUpdated` changes while the page is open (for example once the dashboard learns the server is writable): `{ "readOnly", "cityhall", "pageUpdated", "pluginId", "pageId", "bridgeVersion", "link", "webLinks", "inputBridge", "headerTabs", "inlineMedia", "workerRequests" }`. `pageUpdated` is `true` once another version of the page's file is installed, see [Page updates](#page-updates); older hosts omit it. `link` is the page's [deep link](#deep-links) value, or `null`; hosts without deep links omit it. `webLinks` is `true` when the page's own [web links](#web-links) open, `inputBridge` `true` when the host accepts the input hints above, `headerTabs` when it accepts `header.tabs`, `inlineMedia` when the page may play `data:` and `blob:` video and audio, and `workerRequests` when it accepts `request`, which a read-only or CityHall dashboard still refuses; older hosts omit them.
+- `context`, after `ready`, and again whenever `readOnly`, `cityhall` or `pageUpdated` changes while the page is open (for example once the dashboard learns the server is writable): `{ "readOnly", "cityhall", "pageUpdated", "pluginId", "pageId", "bridgeVersion", "link", "webLinks", "webImages", "inputBridge", "headerTabs", "inlineMedia", "workerRequests" }`. `pageUpdated` is `true` once another version of the page's file is installed, see [Page updates](#page-updates); older hosts omit it. `link` is the page's [deep link](#deep-links) value, or `null`; hosts without deep links omit it. `webLinks` is `true` when the page's own [web links](#web-links) open, `webImages` when it may load [web images](#web-images), `inputBridge` `true` when the host accepts the input hints above, `headerTabs` when it accepts `header.tabs`, `inlineMedia` when the page may play `data:` and `blob:` video and audio, and `workerRequests` when it accepts `request`, which a read-only or CityHall dashboard still refuses; older hosts omit them.
 - `theme`, after `ready` and on every theme change: `{ "appearance": "dark" | "light", "cssVars": { "--name": "value" } }`, the dashboard's resolved CSS variables.
 - `selection`, after `ready` and whenever either field changes: `{ "sessionId", "splitView" }`. `sessionId` is the session in the split pane, or `null`. `splitView` is `true` while `openSession` would show the session in the pane, and `false` when it navigates instead: the window is too narrow, or the page does not declare `split_view`. With a `null` `sessionId` the page has its full size, which is how it starts and what the viewer gets back by closing the pane, so open a session when the viewer asks for one, not on hearing `true`. It does not say whether the pane is below or beside. An older host omits `splitView`; there the pane also stays open without a session, and `openSession` fills it only while the viewer has the header's Split view toggle on.
 - `link`, whenever the deep link changes while the page is open: `{ "link" }`, the new value or `null`.
@@ -1245,7 +1281,7 @@ Put `<script src="/plugin-page-bridge.js"></script>` before the page's own scrip
 
 ##### Page updates
 
-An open page keeps running its old code when its plugin is updated. The exception is an update that drops `browser_open`: the dashboard then opens the page anew at once. One that adds it is announced like any other, and the page's [web links](#web-links) open after its `reload`. Within a few seconds the dashboard pushes `context` with `pageUpdated: true`. The page then picks a moment, for example when no text is unsent, saves what it needs through its worker, and sends `reload`:
+An open page keeps running its old code when its plugin is updated. The exception is an update that drops `browser_open` or [web images](#web-images): the dashboard then opens the page anew at once. One that adds either is announced like any other, also when the page's file is unchanged, and the page's [web links](#web-links) or images load after its `reload`. Within a few seconds the dashboard pushes `context` with `pageUpdated: true`. The page then picks a moment, for example when no text is unsent, saves what it needs through its worker, and sends `reload`:
 
 ```ts
 let updated = false;

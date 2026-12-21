@@ -448,6 +448,16 @@ impl Event {
             scheduled_wake: false,
         }
     }
+
+    /// Whether a client that asked for raw `frames`, failed `handoffs` or both gets this event
+    /// raw. Failed handoffs need `handoffs=1`: older clients of the same protocol version
+    /// can't decode them.
+    pub fn in_raw_stream(&self, frames: bool, handoffs: bool) -> bool {
+        match self {
+            Self::PromptHandoffFailed { .. } => handoffs,
+            _ => frames,
+        }
+    }
 }
 
 /// Why aoe refused a session whose adapter failed the compatibility check
@@ -921,7 +931,7 @@ pub struct AcpState {
 /// semantics or `AcpState`'s fields change: a checkpoint from another version
 /// is discarded and the log replayed from the start. Bump it too when
 /// `AcpState::sidebar_status` changes, since boot trusts the stored status.
-pub const FOLD_VERSION: u32 = 4;
+pub const FOLD_VERSION: u32 = 5;
 
 /// A fold as persisted: `AcpState`'s wire form omits fields the fold needs.
 #[derive(Serialize)]
@@ -1039,6 +1049,24 @@ pub struct DiffComment {
 /// Terminal park reason once rate-limit auto-resume exhausts its redelivery budget.
 pub const RATE_LIMIT_EXHAUSTED_RETRIES_REASON: &str = "rate_limit_exhausted_retries";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptHandoffOutcome {
+    /// The agent never got the prompt.
+    Refused,
+    /// The agent may have acted on it.
+    Unknown,
+}
+
+/// Why a stored prompt has no confirmed handoff to the agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptHandoffFailure {
+    pub outcome: PromptHandoffOutcome,
+    pub reason: String,
+    /// The seq the prompt was stored at. A retry under the same id has its own.
+    pub attempt: u64,
+}
+
 /// A state mutation, persisted verbatim in the event log.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Event {
@@ -1092,6 +1120,9 @@ pub enum Event {
         /// Replaces the call's diffs when present (Codex sends them on updates).
         #[serde(default)]
         diffs: Option<Vec<DiffPreview>>,
+        /// Adopted only while the call has no parent yet.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_tool_call_id: Option<String>,
     },
     ApprovalRequested {
         approval: Approval,
@@ -1358,6 +1389,12 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<PromptAttachmentRef>,
     },
+    /// The Daemon stored a prompt but its handoff to the agent failed. `row_id` is the
+    /// prompt's transcript row; a retry under the same id replaces the row.
+    PromptHandoffFailed {
+        row_id: String,
+        failure: PromptHandoffFailure,
+    },
     /// Native ACP session id admitted by a successful new, load, fork, or
     /// resume. The server listener persists it on `Instance.acp_session_id` so
     /// the next spawn can `session/load`.
@@ -1560,6 +1597,7 @@ impl AcpState {
                 prompt,
                 started_at,
                 diffs,
+                parent_tool_call_id,
             } => {
                 if let Some(tool) = self
                     .in_flight_tool
@@ -1582,6 +1620,9 @@ impl AcpState {
                     }
                     if let Some(diffs) = diffs {
                         tool.diffs = diffs;
+                    }
+                    if tool.parent_tool_call_id.is_none() {
+                        tool.parent_tool_call_id = parent_tool_call_id;
                     }
                 }
             }
@@ -1978,7 +2019,8 @@ impl AcpState {
             | Event::RawAgentUpdate { .. }
             | Event::MonitorTaskStarted { .. }
             | Event::ConversationSummary { .. }
-            | Event::ConversationCompactionSummary { .. } => {}
+            | Event::ConversationCompactionSummary { .. }
+            | Event::PromptHandoffFailed { .. } => {}
             Event::TurnStarted {
                 generation,
                 ordinal,
@@ -2004,13 +2046,18 @@ impl AcpState {
             self.compaction_tool_id = Some(tool_call.id.clone());
         }
         match self.in_flight_tool.as_mut() {
-            // A repeated start frame for the same call keeps diffs an update already attached.
+            // A repeated start frame for the same call keeps the diffs, parent and memory
+            // recall an earlier frame attached.
             Some(existing) if existing.id == tool_call.id => {
                 let diffs = std::mem::take(&mut existing.diffs);
+                let parent = existing.parent_tool_call_id.take();
+                let recall = existing.memory_recall.take();
                 *existing = tool_call;
                 if existing.diffs.is_empty() {
                     existing.diffs = diffs;
                 }
+                existing.parent_tool_call_id = existing.parent_tool_call_id.take().or(parent);
+                existing.memory_recall = existing.memory_recall.take().or(recall);
             }
             _ => self.in_flight_tool = Some(tool_call),
         }
@@ -2199,7 +2246,8 @@ pub fn projects_control_state(event: &Event) -> bool {
         | Event::RawAgentUpdate { .. }
         | Event::MonitorTaskStarted { .. }
         | Event::ConversationSummary { .. }
-        | Event::ConversationCompactionSummary { .. } => false,
+        | Event::ConversationCompactionSummary { .. }
+        | Event::PromptHandoffFailed { .. } => false,
         Event::PlanUpdated { .. }
         | Event::PlanRemoved { .. }
         | Event::TodoListUpdated { .. }
@@ -2296,6 +2344,18 @@ pub mod test_support {
             origin_plugin: None,
             origin_session: None,
             origin: crate::daemon::PromptOrigin::Unknown,
+        }
+    }
+
+    /// The failed handoff of the prompt stored at `attempt` without an id.
+    pub fn handoff_failed(attempt: u64) -> Event {
+        Event::PromptHandoffFailed {
+            row_id: format!("user-seq-{attempt}"),
+            failure: super::PromptHandoffFailure {
+                outcome: super::PromptHandoffOutcome::Refused,
+                reason: "worker gone".into(),
+                attempt,
+            },
         }
     }
 
@@ -3227,6 +3287,7 @@ mod tests {
             args_preview: None,
             started_at: None,
             diffs: None,
+            parent_tool_call_id: None,
         };
         assert!(
             !applied([compact_tool(), retitle, tool_done("tc-compact", false)]).compacting,

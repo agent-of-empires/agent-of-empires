@@ -9,7 +9,9 @@ use super::{
 use crate::acp::approvals::ApprovalDecision;
 use crate::acp::elicitations::ElicitationOutcome;
 use crate::acp::event_store::{AttachmentBlob, UnresolvedBackgroundAgentLaunch};
-use crate::acp::state::{BackgroundAgentStatus, Event, StartupCause, SubagentState};
+use crate::acp::state::{
+    BackgroundAgentStatus, Event, PromptHandoffFailure, StartupCause, SubagentState,
+};
 
 /// A prompt to record and route through [`Supervisor::publish_user_prompt_with_attachments`].
 #[derive(Default)]
@@ -128,6 +130,17 @@ impl<S: BroadcastSink> Supervisor<S> {
         );
     }
 
+    /// Returns whether the event was stored.
+    pub fn publish_prompt_handoff_failed(
+        &self,
+        session_id: &str,
+        row_id: String,
+        failure: PromptHandoffFailure,
+    ) -> bool {
+        let event = Event::PromptHandoffFailed { row_id, failure };
+        publish_next_persisted(self.sink.as_ref(), &self.next_seqs, session_id, &event).1
+    }
+
     /// Publish `Stopped { reason }` only if `expected_seq` is still the
     /// session's latest seq, so a repair decided from the log cannot land
     /// after something newer.
@@ -177,8 +190,8 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 
     /// Record a prompt the daemon withheld, so the transcript offers it again.
-    /// True only once the rejection is stored.
-    /// Stores `attachments` under the rejection's seq so a retry can reload them.
+    /// True only once the rejection is stored. Copies of `attachments` are stored under
+    /// fresh ids and the rejection's seq, so each rejection owns what its Retry reloads.
     pub fn publish_prompt_rejected(
         &self,
         session_id: &str,
@@ -186,6 +199,13 @@ impl<S: BroadcastSink> Supervisor<S> {
         text: String,
         attachments: &[AttachmentBlob],
     ) -> bool {
+        let attachments: &[AttachmentBlob] = &attachments
+            .iter()
+            .map(|blob| AttachmentBlob {
+                id: uuid::Uuid::new_v4().to_string(),
+                ..blob.clone()
+            })
+            .collect::<Vec<_>>();
         let event = Event::PromptRejected {
             reason: reason.to_string(),
             text,
