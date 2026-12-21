@@ -99,6 +99,12 @@ async function wav(blocks: Float32Array<ArrayBuffer>[], rate: number): Promise<B
   return new Blob([out], { type: "audio/wav" });
 }
 
+/** Where a recording goes, and whether hearing the same sound again there costs nothing. */
+export interface SpeechPolicy {
+  provider: string;
+  live: boolean;
+}
+
 export interface RecorderEvents {
   /** Everything recognised so far, and how much of it still holds next time. The final text replaces it. */
   onDraft: (text: string, settled?: number) => void;
@@ -130,12 +136,12 @@ const REFUSED: Record<string, string> = {
 export async function startRecorder(
   {
     hints,
-    live,
+    policy,
     signal,
   }: {
     hints: string[];
-    /** Whether to draft the running piece too, not only at a pause. Read anew for each draft. */
-    live: () => boolean;
+    /** Asked at the start and before each Try again; null when the Daemon does not answer. No sound leaves before. */
+    policy: () => Promise<SpeechPolicy | null>;
     /** Aborting it while the microphone opens closes it at once. */
     signal: AbortSignal;
   },
@@ -143,6 +149,7 @@ export async function startRecorder(
 ): Promise<Recorder> {
   if (!navigator.mediaDevices) throw new Error("The microphone needs https. Open aoe over its https address.");
   const context = new AudioContext();
+  let asked: Promise<SpeechPolicy | null> | null = policy();
   let stream: MediaStream | undefined;
   let limit: ReturnType<typeof setTimeout> | undefined;
   let closed = false;
@@ -185,12 +192,12 @@ export async function startRecorder(
   /** The cut pieces in order; with a cloud provider they make the final text. */
   const pieces: { sound: Float32Array<ArrayBuffer>[]; answer?: Promise<SpeechText> }[] = [];
   let cancelled = false;
-  const hear = (sound: Float32Array<ArrayBuffer>[]): Promise<SpeechText> =>
+  const hear = (sound: Float32Array<ArrayBuffer>[], { provider }: SpeechPolicy): Promise<SpeechText> =>
     wav(sound, rate).then(
-      (it) => (cancelled ? { ok: false, code: null, message: null } : transcribeSpeech(it, hints)),
+      (it) => (cancelled ? { ok: false, code: null, message: null } : transcribeSpeech(it, hints, provider)),
       () => ({ ok: false, code: null, message: "The browser could not read the recording." }),
     );
-  const hearPiece = (piece: (typeof pieces)[number]) => (piece.answer = hear(piece.sound));
+  const hearPiece = (piece: (typeof pieces)[number], bound: SpeechPolicy) => (piece.answer = hear(piece.sound, bound));
   /** The text of the pieces that ended, and of the running one. */
   let ended = "";
   let running = "";
@@ -203,21 +210,24 @@ export async function startRecorder(
   const draft = async () => {
     if (sending) return;
     sending = true;
-    while (open && (cut !== null || (live() && cutter.spoke && blocks.length >= next))) {
+    // Without an answer there are no drafts, and Stop asks again.
+    const bound = await asked;
+    while (bound && open && (cut !== null || (bound.live && cutter.spoke && blocks.length >= next))) {
       const end = cut;
       cut = null;
-      const asked = blocks.length;
+      const sent = blocks.length;
       let result: SpeechText;
-      if (end === null) result = await hear(blocks.slice(from));
+      if (end === null) result = await hear(blocks.slice(from), bound);
       else {
         const piece = { sound: blocks.slice(from, end) };
         from = end;
         pieces.push(piece);
-        result = await hearPiece(piece);
+        result = await hearPiece(piece, bound);
       }
       // The server rests at least as long as it worked.
-      next = Math.max(asked + LIVE_S * perSecond, 2 * blocks.length - asked);
+      next = Math.max(sent + LIVE_S * perSecond, 2 * blocks.length - sent);
       if (!open) break;
+      if (!result.ok && result.code === "speech_changed") return finish();
       // A lost draft changes nothing, since the final text covers it.
       const text = result.ok ? result.text : running;
       const join = (...parts: string[]) => parts.filter(Boolean).join(" ");
@@ -233,7 +243,7 @@ export async function startRecorder(
       running = now;
       if (now) onDraft(join(ended, now), (ended ? ended.length + 1 : 0) + settled);
     }
-    sending = false;
+    sending = !bound;
   };
 
   const releaseScreen = holdScreenWakeLock();
@@ -275,23 +285,30 @@ export async function startRecorder(
     stop: () => {
       end();
       if (!cutter.heard || blocks.length < SHORTEST_S * perSecond) return null;
-      // Heard whole, words at the cuts come out better than in the pieces.
-      if (live()) return () => hear(blocks);
-      // A cloud provider bills each second it hears, so it gets only the rest.
       if (cutter.spoke || cut !== null) pieces.push({ sound: blocks.slice(from) });
-      return async () => {
+      const hearAll = async (bound: SpeechPolicy): Promise<SpeechText> => {
+        // Heard whole, words at the cuts come out better than in the pieces.
+        if (bound.live) return hear(blocks, bound);
+        // A cloud provider bills each second it hears, so it gets only what has no text yet.
         const unsent = pieces.filter((piece) => !piece.answer);
-        unsent.forEach(hearPiece);
+        unsent.forEach((piece) => hearPiece(piece, bound));
         const texts: string[] = [];
         for (const piece of pieces) {
           let answer = await piece.answer!;
           // A failed piece goes once more, one at a time, since the Daemon takes only a few at once. If only its
           // answer was lost, that bills it twice.
-          if (!answer.ok && !unsent.includes(piece)) answer = await hearPiece(piece);
+          if (!answer.ok && !unsent.includes(piece)) answer = await hearPiece(piece, bound);
           if (!answer.ok) return answer;
           if (answer.text) texts.push(answer.text);
         }
         return { ok: true, text: texts.join(" ") };
+      };
+      return async () => {
+        const bound = (await asked) ?? (await (asked = policy()));
+        const answer: SpeechText = bound ? await hearAll(bound) : { ok: false, code: null, message: null };
+        // Try again may go to another provider: the user asked for it.
+        if (!answer.ok) asked = null;
+        return answer;
       };
     },
   };

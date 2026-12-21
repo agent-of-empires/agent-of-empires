@@ -51,8 +51,6 @@ export function useDictation(
   const [configured, setConfigured] = useState(true);
   const [setupOpen, setSetupOpen] = useState(false);
   const [offered, setOffered] = useState(true);
-  // The cloud bills every answer, so there it writes only at pauses, not every second.
-  const live = useRef(false);
   const [silent, setSilent] = useState(false);
   const [text, setText] = useState<LiveText | null>(null);
   const recorder = useRef<Recorder | null>(null);
@@ -69,7 +67,15 @@ export function useDictation(
     if (status === "refused") return setOffered(false);
     if (!status) return;
     setConfigured(!!status.connection);
-    live.current = status.connection?.provider === "own";
+  };
+  /** Another tab may have changed the Speech server since, so each recording asks. */
+  const policy = async () => {
+    const status = await fetchSpeech();
+    learn(status);
+    if (!status) return null;
+    const provider = (status !== "refused" && status.connection?.provider) || "none";
+    // The cloud bills every answer, so there it writes only at pauses, not every second.
+    return { provider, live: provider === "own" };
   };
 
   /** Drops the recording, its final text and Try again: a cancelled recording cannot be finished. */
@@ -172,8 +178,6 @@ export function useDictation(
   };
 
   const start = async () => {
-    // Another tab may have changed the Speech server since: learn again how often to send, before the first draft.
-    void fetchSpeech().then(learn);
     setProblem(null);
     enter("opening");
     setSilent(false);
@@ -186,7 +190,7 @@ export function useDictation(
     const abort = (opening.current = new AbortController());
     try {
       const opened = await startRecorder(
-        { hints: [...hints, ...COMMON_HINTS], live: () => live.current, signal: abort.signal },
+        { hints: [...hints, ...COMMON_HINTS], policy, signal: abort.signal },
         { onDraft: put, onSilent: setSilent, onEnded: stop },
       );
       if (attempt.current !== mine) return opened.cancel();
