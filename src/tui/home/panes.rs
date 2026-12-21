@@ -85,21 +85,21 @@ impl HomeView {
         );
         self.reconcile_native_attachment();
         if let Some(pending) = self.pending_native_attachment.as_mut() {
-            if pending.id == id
-                && pending.pane == pane
-                && matches!(
-                    (&pending.intent, &intent),
-                    (PaneIntent::Preview, _)
-                        | (
-                            PaneIntent::LiveSend(_) | PaneIntent::Focus(_),
-                            PaneIntent::LiveSend(_) | PaneIntent::Focus(_)
-                        )
-                )
-            {
-                // Enter or the second click of a double-click continues the same daemon
-                // preparation; the row fence would refuse a second command.
-                pending.intent = intent;
-                return Ok(());
+            if pending.id == id && pending.pane == pane {
+                let focus = matches!(intent, PaneIntent::Focus(_));
+                match (&pending.intent, focus) {
+                    // A request that may start the pane is not a click's to continue.
+                    (PaneIntent::Preview | PaneIntent::LiveSend(_), true) => return Ok(()),
+                    // Enter or the second click of a double-click continues the same daemon
+                    // preparation; the row fence would refuse a second command.
+                    (PaneIntent::Preview, false)
+                    | (PaneIntent::LiveSend(_), false)
+                    | (PaneIntent::Focus(_), true) => {
+                        pending.intent = intent;
+                        return Ok(());
+                    }
+                    _ => {}
+                }
             }
         }
         self.cancel_native_attachment();
