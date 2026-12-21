@@ -581,6 +581,7 @@ test.describe("Plugin pages (#4460)", () => {
           headerTabs: true,
           inlineMedia: true,
           workerRequests: true,
+          speech: false,
         },
       },
       { aoeBridge: 1, event: "theme", data: { appearance: "light", cssVars: { "--color-surface-900": "#ffffff" } } },

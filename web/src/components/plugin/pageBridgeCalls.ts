@@ -11,6 +11,7 @@ import {
 import { BridgeRefusal, type BridgeCall, type PageTabs } from "../../lib/pluginBridge";
 import { openExternalHref } from "../../lib/pluginHref";
 import type { SessionMenuRequest } from "./PluginSessionMenu";
+import type { PageSpeechCalls } from "./usePageSpeech";
 
 export type MenuArgs = Omit<SessionMenuRequest, "key" | "onClose">;
 
@@ -29,6 +30,7 @@ export interface PageHost {
   pageUpdated: boolean;
   /** Swaps the frame for one with the page's installed version; rejects and keeps it when that can't be done. */
   reload: () => Promise<void>;
+  speech: PageSpeechCalls;
 }
 
 export async function runCall(call: BridgeCall, pluginId: string, host: PageHost): Promise<unknown> {
@@ -97,6 +99,17 @@ export async function runCall(call: BridgeCall, pluginId: string, host: PageHost
       const { sessionId, x, y, items } = call;
       return host.openMenu({ sessionId, x, y, items });
     }
+    case "speech.start":
+      return { id: host.speech.start(call.hints) };
+    case "speech.stop":
+      host.speech.stop(call.recording);
+      return null;
+    case "speech.cancel":
+      host.speech.cancel(call.recording);
+      return null;
+    case "speech.retry":
+      host.speech.retry(call.recording);
+      return null;
     case "input.touch":
     case "input.key":
     case "input.focus":

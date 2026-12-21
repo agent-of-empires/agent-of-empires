@@ -3512,6 +3512,23 @@
       "notes": "A page's header.tabs request puts its tabs in place of its title, also read-only: after Back for a header page, in the title's pill on a phone. Unselected tabs lose their titles first, then the last ones move behind a +N menu; the selected one always shows, and each tab is in the bar or the menu. Focus stays in the tabs when the +N menu goes and when the bar moves across 768px, on the +N button for a tab that moved behind it. Tab and Shift+Tab leave the +N menu and close it. Vitest covers a refused list, picks (the selected tab's too), the keyboard, a maximized session pane, and the title coming back when the page reloads itself."
     },
     {
+      "id": "plugins.page-dictation",
+      "kind": "mocked-playwright",
+      "risk": "high",
+      "specs": [
+        "tests/plugin-page-speech.spec.ts",
+        "src/components/plugin/__tests__/PluginPageView.test.tsx",
+        "src/lib/__tests__/pluginBridge.test.ts"
+      ],
+      "components": [
+        "web/src/components/plugin/usePageSpeech.ts",
+        "web/src/components/plugin/PageListening.tsx",
+        "web/src/components/plugin/PluginPageView.tsx",
+        "web/src/lib/pluginBridge.ts"
+      ],
+      "notes": "A tap in a page whose plugin holds speech.input records in the dashboard, whose header says who is listening, and the page gets the text as it grows and the final one. Vitest covers the refusals, a second recording, a failure with another try, Cancel, and the end of a recording when the page reloads or the dashboard turns read-only."
+    },
+    {
       "id": "plugins.page-count",
       "kind": "vitest",
       "risk": "low",

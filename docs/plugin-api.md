@@ -8,7 +8,7 @@ A manifest carries two independent version axes.
 
 | Key | Meaning |
 |---|---|
-| `api_version` | The manifest *schema* version. The current schema is `64`. The host rejects a manifest whose `api_version` is newer than it supports. |
+| `api_version` | The manifest *schema* version. The current schema is `65`. The host rejects a manifest whose `api_version` is newer than it supports. |
 | `aoe_version` | A semver requirement on the *host app* version, e.g. `">=1.11.0, <2.0.0"`. The host refuses to install, and skips loading, a plugin whose requirement excludes the running version. Optional; requires `api_version >= 4`. |
 
 Each key below notes the `api_version` it needs. Target the newest schema your plugin uses, and set `aoe_version` to the host range you have tested.
@@ -23,7 +23,7 @@ Schema 45 adds the page bridge method `openUrl`. The dashboard does not read the
 id = "dev.example.my-plugin"
 name = "My Plugin"
 version = "0.1.0"
-api_version = 64
+api_version = 65
 aoe_version = ">=1.11.0, <2.0.0"
 description = "What the plugin does."
 capabilities = ["runtime.worker"]
@@ -34,7 +34,7 @@ capabilities = ["runtime.worker"]
 | `id` | string | yes | Plugin id (see [Plugin id](#plugin-id)). Namespaces config, events, and action names. |
 | `name` | string | yes | Human-readable display name. |
 | `version` | string | yes | Semantic version of the plugin. |
-| `api_version` | integer | yes | Manifest schema version, `1` to `64`. |
+| `api_version` | integer | yes | Manifest schema version, `1` to `65`. |
 | `description` | string | no | Shown in plugin listings. Defaults to empty. |
 | `aoe_version` | string | no | Host-app semver requirement. Requires `api_version >= 4`. |
 | `capabilities` | array of string | no | Runtime grants the worker needs (see [Capabilities](#capabilities)). A manifest with `[runtime]` must declare `runtime.worker`. Static contributions need none; provider-native agent status and replies require `session.integration`. |
@@ -425,6 +425,7 @@ Capabilities gate plugin resource access and host interactions. They are prompte
 | `session.transcript.read` | Reading agent text from **any** session via `sessions.last_turn.get`: a structured session's own turns, and the turns a pane session's plugin provides. Transcript content is sensitive, so this is a separate grant, never implied by `session.read` or `session.message` (`api_version >= 32`). |
 | `session.transcript.provide` | Recording the turns of a **pane** session's agent through `sessions.transcript.append`, so a Client can read them as cards. A write grant, distinct from `session.transcript.read`, and never implied by it (`api_version >= 47`). See [Providing a pane transcript](#providing-a-pane-transcript). |
 | `acp.agent.provide` | Supplying an agent's ACP adapter and proxy through an `[[agent_integrations]]` `acp` table (`api_version >= 37`). The proxy runs as the user and receives the declared environment variables. See [ACP agent contribution](#acp-agent-contribution-api-37). |
+| `speech.input` | Letting the user dictate into a page, through the user's Speech server (`api_version >= 65`). The page gets the text, never the sound, and only while the dashboard's header shows that it is listening. See [Dictation](#dictation). |
 
 A capability this host version does not recognize is rejected, not granted.
 
@@ -1233,6 +1234,8 @@ A request is `{ "aoeBridge": 1, "id", "method", "params"? }`, where `id` is a nu
 | `session.contextMenu` | `{ "id", "x", "y", "items"? }` | `session.read` | The picked item's `id`, or `null`. Opens the sidebar's session menu at frame coordinates `x`, `y`, clamped to the frame; every action in it is the user's own and follows the dashboard's modes, and it ignores clicks for 300 ms after opening so a page cannot time one onto an item. `items`, at most 20 `{ "id", "label" }`, are appended to the menu under the page's title. Resolves when the menu closes |
 | `header.tabs` | `{ "tabs", "selected" }` | none | `null`; draws the page's tabs in the dashboard header in place of its title. See [Header tabs](#header-tabs). An older host answers `unknown_method` |
 | `reload` | none | none | `null`. Loads the page's new version, see [Page updates](#page-updates). Allowed read-only. An older host answers `unknown_method` |
+| `speech.start` | `{ "hints"? }` | `speech.input`, not read-only or CityHall | `{ "id" }`. Records for this page, see [Dictation](#dictation). `hints` are up to 100 words to expect, each up to 200 characters. `busy` while the page already records |
+| `speech.stop`, `speech.cancel`, `speech.retry` | `{ "id" }` | `speech.input`, not read-only or CityHall | `null`. Ends the recording and asks for its final text, ends it without one, or asks again after a failure |
 | `input.touch` | `{ "phase", "x", "y", "time", "roomLeft", "roomRight", "selection" }` | none | `null`. A hint. `phase` is `start`, `move`, `end`, or `cancel`. `x` and `y` are finite CSS pixels in the iframe. The host clamps them to the frame. `time` is the touch event's `timeStamp`, so a late message does not change the speed of a swipe. Only a sidebar page runs them through the drawer tracker. `roomLeft` and `roomRight` mean a horizontal scroller under the touch can still move that way. `selection` is true when the page has a range selection. A `cancel` sample aborts the sidebar drag. The bridge sends one for a `touchcancel`, a second finger, or the frame closing |
 | `input.key` | `{ "key", "code", "meta", "ctrl", "alt", "shift", "repeat", "typing" }` | none | `null`. A hint for a chord the host already treats as a shortcut. The host ignores it unless this frame is focused, then matches it again and runs its own action. `typing` is true when the page target is an input, textarea, select, contenteditable, or inside `[data-no-bare-shortcuts]` |
 | `input.focus` | `{ "keyboard" }` | none | `null`. `keyboard` is true when the focused element would raise a soft keyboard |
@@ -1241,14 +1244,27 @@ Error codes: `unknown_method`, `invalid_params` (also an `id` that `sessions.lis
 
 The dashboard pushes `{ "aoeBridge": 1, "event", "data" }` messages, with no `id`:
 
-- `context`, after `ready`, and again whenever `readOnly`, `cityhall` or `pageUpdated` changes while the page is open (for example once the dashboard learns the server is writable): `{ "readOnly", "cityhall", "pageUpdated", "pluginId", "pageId", "bridgeVersion", "link", "webLinks", "webImages", "inputBridge", "headerTabs", "inlineMedia", "workerRequests" }`. `pageUpdated` is `true` once another version of the page's file is installed, see [Page updates](#page-updates); older hosts omit it. `link` is the page's [deep link](#deep-links) value, or `null`; hosts without deep links omit it. `webLinks` is `true` when the page's own [web links](#web-links) open, `webImages` when it may load [web images](#web-images), `inputBridge` `true` when the host accepts the input hints above, `headerTabs` when it accepts `header.tabs`, `inlineMedia` when the page may play `data:` and `blob:` video and audio, and `workerRequests` when it accepts `request`, which a read-only or CityHall dashboard still refuses; older hosts omit them.
+- `context`, after `ready`, and again whenever `readOnly`, `cityhall`, `pageUpdated` or `speech` changes while the page is open (for example once the dashboard learns the server is writable): `{ "readOnly", "cityhall", "pageUpdated", "pluginId", "pageId", "bridgeVersion", "link", "webLinks", "webImages", "inputBridge", "headerTabs", "inlineMedia", "workerRequests", "speech" }`. `pageUpdated` is `true` once another version of the page's file is installed, see [Page updates](#page-updates); older hosts omit it. `link` is the page's [deep link](#deep-links) value, or `null`; hosts without deep links omit it. `webLinks` is `true` when the page's own [web links](#web-links) open, `webImages` when it may load [web images](#web-images), `inputBridge` `true` when the host accepts the input hints above, `headerTabs` when it accepts `header.tabs`, `inlineMedia` when the page may play `data:` and `blob:` video and audio, `workerRequests` when it accepts `request`, which a read-only or CityHall dashboard still refuses, and `speech` when the page can [dictate](#dictation) now; older hosts omit them.
 - `theme`, after `ready` and on every theme change: `{ "appearance": "dark" | "light", "cssVars": { "--name": "value" } }`, the dashboard's resolved CSS variables.
 - `selection`, after `ready` and whenever either field changes: `{ "sessionId", "splitView" }`. `sessionId` is the session in the split pane, or `null`. `splitView` is `true` while `openSession` would show the session in the pane, and `false` when it navigates instead: the window is too narrow, or the page does not declare `split_view`. With a `null` `sessionId` the page has its full size, which is how it starts and what the viewer gets back by closing the pane, so open a session when the viewer asks for one, not on hearing `true`. It does not say whether the pane is below or beside. An older host omits `splitView`; there the pane also stays open without a session, and `openSession` fills it only while the viewer has the header's Split view toggle on.
 - `link`, whenever the deep link changes while the page is open: `{ "link" }`, the new value or `null`.
 - `blur`, when a drawer gesture should drop the page keyboard: `{}`. The bridge script blurs the active element.
 - `tab`, when the user picks one of the page's [header tabs](#header-tabs), the selected one included: `{ "id" }`.
+- `speech`, at each change of the page's recording: see [Dictation](#dictation).
 
 Put `<script src="/plugin-page-bridge.js"></script>` before the page's own scripts. An unquoted `src=/plugin-page-bridge.js` is the same tag. The host replaces it with the script. The script captures the `ready` port. If the page opened the channel first, call `window.aoePageBridge.attach(port)` with the end that stays in the page. A touch that starts on `[data-aoe-gesture=off]`, or a touch passed to `window.aoeGesture.claim(event)` from a listener on the target, is not forwarded. A claim whose `pointerType` is `mouse` does not drop the next touch. A touch `pointerdown` does. A host before API 44 has neither object, so a page that declares a lower `api_version` calls them as `window.aoePageBridge?.attach(port)` and `window.aoeGesture?.claim(event)`. The script forwards a chord only after the page's own keydown listeners. A bare key the page has already handled (`preventDefault`), Escape included, stays with the page. A chord the browser would act on is cancelled during the event. It does not forward a chord while a text field is focused unless the host already handles that chord there. Escape is not forwarded from inside an element with `data-owns-escape="open"`, or one with `data-owns-escape` and `aria-expanded="true"`; a bare `data-owns-escape` still forwards it. A sidebar page's touches open the phone session drawer. A `touchcancel`, or a second finger, aborts that drag, and so does closing the frame. A header page keeps them.
+
+##### Dictation
+
+A page whose plugin declares `speech.input` (`api_version >= 65`) can let the user dictate. The dashboard records and sends the sound to the user's Speech server; the page gets the text and never the sound. Offer it while `context` has `speech: true`. While the page records, the dashboard's header shows that it is listening, with Cancel and Stop. Without a Speech server, `speech.start` opens the dashboard's form for one and the recording ends as `cancelled`.
+
+After `speech.start`, `speech` pushes `{ "id", "state", "text", "settled", "message"?, "retry"? }`:
+
+- `state` goes from `opening` over `recording` and `finishing` to `done`, `cancelled` or `failed`. The user can also stop or cancel in the header, so follow the pushes, not your own calls.
+- `text` is everything heard so far and replaces the text of the push before. Only its first `settled` characters are unlikely to change. It is final with `done` and empty with `cancelled`, so take the draft out of your field there. `failed` keeps the draft.
+- With `failed`, `message` is the reason to show. While `retry` is `true` the dashboard still has the sound: offer Try again with `speech.retry`, and send `speech.cancel` once the user gives up.
+
+Closing or reloading the page ends the recording.
 
 ##### Page updates
 

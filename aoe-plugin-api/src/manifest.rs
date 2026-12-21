@@ -3304,6 +3304,16 @@ impl PluginManifest {
                 "the mcp.confirm capability requires mcp.serve".into(),
             );
         }
+        if self
+            .capabilities
+            .iter()
+            .any(|c| c.as_str() == "speech.input")
+        {
+            check(
+                self.api_version >= 65,
+                "the speech.input capability requires api_version >= 65".into(),
+            );
+        }
         if self.api_version < 29 {
             check(
                 self.ui.iter().all(|u| !u.lazy),

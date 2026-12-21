@@ -18,6 +18,8 @@ import {
 import { ErrorCount } from "../ErrorBar";
 import { PageTabs } from "./PageTabs";
 import { runCall, type MenuArgs, type PageHost } from "./pageBridgeCalls";
+import { PageListening, PageSpeechSetup } from "./PageListening";
+import { usePageSpeech } from "./usePageSpeech";
 import { pageBackRef } from "../../lib/pageBackFocus";
 import { isDeepLinkValue } from "../../lib/pluginHref";
 import { usePluginPages } from "../../lib/pluginUiContext";
@@ -113,9 +115,10 @@ interface PageContext {
   link: string | null;
   webLinks: boolean;
   webImages: boolean;
+  speech: boolean;
 }
 
-/** The `context` push: sent after `ready`, and again when `readOnly`, `cityhall` or `pageUpdated` changes. */
+/** The `context` push: sent after `ready`, and again when `readOnly`, `cityhall`, `pageUpdated` or `speech` changes. */
 function contextPush(context: PageContext) {
   return bridgePush("context", {
     ...context,
@@ -133,7 +136,7 @@ function pushChangedModes(
   pushed: { current: string | null },
   context: PageContext,
 ) {
-  const modes = `${context.readOnly}:${context.cityhall}:${context.pageUpdated}`;
+  const modes = `${context.readOnly}:${context.cityhall}:${context.pageUpdated}:${context.speech}`;
   if (!port.current || pushed.current === modes) return;
   pushed.current = modes;
   port.current.postMessage(contextPush(context));
@@ -243,6 +246,14 @@ export function PluginPageView({
   const loads = useRef(0);
   // Transferred by the page with `ready`; a later document can never reach it, so nothing crosses a navigation.
   const port = useRef<MessagePort | null>(null);
+  const {
+    calls: speechCalls,
+    dictation,
+    offered: speech,
+  } = usePageSpeech({
+    enabled: (page?.capabilities.includes("speech.input") ?? false) && !readOnly && !cityhall,
+    push: (data) => port.current?.postMessage(bridgePush("speech", data)),
+  });
   // The modes the page last heard in `context`, so a re-render with the same ones sends nothing.
   const pushedModes = useRef<string | null>(null);
   // Rides the frame URL's fragment, which never reaches the server; `ready` must echo it, so a document the page navigates to cannot take its identity.
@@ -321,8 +332,9 @@ export function PluginPageView({
         link: linkRef.current,
         webLinks,
         webImages,
+        speech,
       }),
-    [readOnly, cityhall, pageUpdated, pluginId, pageId, webLinks, webImages],
+    [readOnly, cityhall, pageUpdated, pluginId, pageId, webLinks, webImages, speech],
   );
   // A second link while the page is open arrives here instead of remounting it.
   useEffect(() => {
@@ -372,14 +384,18 @@ export function PluginPageView({
     [],
   );
 
-  const attachFrame = useCallback((frame: HTMLIFrameElement | null) => {
-    frameRef.current = frame;
-    loads.current = 0;
-    closePort(port);
-    setTabs(null);
-    menuResolve.current?.(null);
-    setMenuRequest(null);
-  }, []);
+  const attachFrame = useCallback(
+    (frame: HTMLIFrameElement | null) => {
+      frameRef.current = frame;
+      loads.current = 0;
+      closePort(port);
+      speechCalls.drop();
+      setTabs(null);
+      menuResolve.current?.(null);
+      setMenuRequest(null);
+    },
+    [speechCalls],
+  );
 
   const installed = useRef({ revision, webLinks: opensLinks, webImages: loadsImages });
   useEffect(() => {
@@ -460,6 +476,7 @@ export function PluginPageView({
         },
         pageUpdated,
         reload: () => reloadRef.current(channel),
+        speech: speechCalls,
       };
       runCall(resolved.call, page.plugin_id, live).then(
         (result) => reply((id) => bridgeReply(id, result)),
@@ -505,13 +522,14 @@ export function PluginPageView({
         link: linkRef.current,
         webLinks,
         webImages,
+        speech,
       });
       if (theme) channel.postMessage(bridgePush("theme", themePayload(theme)));
       channel.postMessage(bridgePush("selection", selectionRef.current));
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, [page, pluginId, pageId, readOnly, cityhall, pageUpdated, theme, host, webLinks, webImages]);
+  }, [page, pluginId, pageId, readOnly, cityhall, pageUpdated, theme, host, webLinks, webImages, speech, speechCalls]);
 
   useEffect(
     () =>
@@ -527,6 +545,7 @@ export function PluginPageView({
     if (loads.current === 1) setLoadedNonce(nonce.current);
     if (loads.current > 1) {
       closePort(port);
+      speechCalls.drop();
       setTabs(null);
       menuResolve.current?.(null);
       setMenuRequest(null);
@@ -619,7 +638,9 @@ export function PluginPageView({
         wide={wide}
         tabs={tabs?.tabs.length ? tabs : null}
         onPickTab={pickTab}
+        listening={dictation.busy ? <PageListening title={page?.title ?? pageId} dictation={dictation} /> : null}
       />
+      <PageSpeechSetup dictation={dictation} />
       {banner && <div className={`md:hidden mx-4 mb-3 ${PHONE_BANNER_CARD}`}>{banner}</div>}
       {body}
       {menuRequest && renderSessionMenu(menuRequest)}
@@ -628,8 +649,8 @@ export function PluginPageView({
 }
 
 /** A header page uses the app header on a wide screen and a back row on a phone. A sidebar page uses the header
- *  slot. The page's tabs take the place of its title, which TopBar hides where it draws that itself. Until the page
- *  list arrives, it draws nothing. */
+ *  slot. The page's tabs, or its recording while one runs, take the place of its title, which TopBar hides where it
+ *  draws that itself. Until the page list arrives, it draws nothing. */
 function PageHeader({
   title,
   onBack,
@@ -637,6 +658,7 @@ function PageHeader({
   wide,
   tabs,
   onPickTab,
+  listening,
 }: {
   title: string;
   onBack: () => void;
@@ -644,13 +666,14 @@ function PageHeader({
   wide: boolean;
   tabs: PageTabList | null;
   onPickTab: (id: string) => void;
+  listening: ReactNode;
 }) {
   const slot = useHeaderPageSlot();
   const focusedTabRef = useRef<string | null>(null);
   if (placement === null) return null;
-  const bar = tabs && (
-    <PageTabs pageTitle={title} list={tabs} onPick={onPickTab} compact={!wide} focusedRef={focusedTabRef} />
-  );
+  const bar =
+    listening ??
+    (tabs && <PageTabs pageTitle={title} list={tabs} onPick={onPickTab} compact={!wide} focusedRef={focusedTabRef} />);
   if (slot) {
     return createPortal(
       bar ??
@@ -665,7 +688,8 @@ function PageHeader({
       slot,
     );
   }
-  if (placement === "sidebar") return null;
+  // A recording is never without its sign, also where the header has no room for one.
+  if (placement === "sidebar") return listening && <div className="flex shrink-0 px-4 py-2">{listening}</div>;
   return (
     <div data-testid="plugin-page-header" className="shrink-0 bg-surface-900 flex items-center gap-3 px-4 py-3">
       <button

@@ -55,7 +55,9 @@ export type BridgeCall =
       repeat: boolean;
       typing: boolean;
     }
-  | { method: "input.focus"; keyboard: boolean };
+  | { method: "input.focus"; keyboard: boolean }
+  | { method: "speech.start"; hints: string[] }
+  | { method: "speech.stop" | "speech.cancel" | "speech.retry"; recording: number };
 
 /** A page-supplied entry appended to the host session menu; picking it resolves the call with its id. */
 export interface PageMenuItem {
@@ -82,6 +84,9 @@ export interface PageTabs {
 }
 
 const MAX_TABS = 50;
+
+/** As many as the Daemon passes on; it also cuts each to size. */
+const MAX_SPEECH_HINTS = 100;
 
 export interface BridgeGrants {
   capabilities: readonly string[];
@@ -190,6 +195,18 @@ const sessionTarget =
   ({ id }) =>
     isText(id) ? { method, sessionId: id } : null;
 
+const parseSpeechStart: Parse = ({ hints = [] }) =>
+  // Spread, as `every` skips the holes of a sparse array.
+  Array.isArray(hints) && hints.length <= MAX_SPEECH_HINTS && [...hints].every((hint) => isBounded(hint, 0, 200))
+    ? { method: "speech.start", hints }
+    : null;
+
+/** A recording sends the owner's voice to the Speech server, on their key: never in a read-only dashboard. */
+const speech = (parse: Parse) => ({ capabilities: ["speech.input"], mutates: true, parse });
+
+const speechTarget = (method: "speech.stop" | "speech.cancel" | "speech.retry") =>
+  speech(({ id }) => (Number.isSafeInteger(id) ? { method, recording: id as number } : null));
+
 const METHODS = new Map<string, { capabilities?: string[]; mutates?: boolean; parse: Parse }>([
   ["ready", { parse: () => ({ method: "ready" }) }],
   ["sessions.list", { capabilities: ["session.read"], parse: () => ({ method: "sessions.list" }) }],
@@ -259,6 +276,10 @@ const METHODS = new Map<string, { capabilities?: string[]; mutates?: boolean; pa
     },
   ],
   ["input.focus", { parse: ({ keyboard }) => (isBool(keyboard) ? { method: "input.focus", keyboard } : null) }],
+  ["speech.start", speech(parseSpeechStart)],
+  ["speech.stop", speechTarget("speech.stop")],
+  ["speech.cancel", speechTarget("speech.cancel")],
+  ["speech.retry", speechTarget("speech.retry")],
 ]);
 
 /** Validates params, then gates on the plugin's capabilities and the dashboard mode. */
@@ -291,7 +312,10 @@ export const bridgeError = (id: BridgeId, code: BridgeErrorCode, message: string
   error: { code, message },
 });
 
-export const bridgePush = (event: "context" | "theme" | "selection" | "link" | "blur" | "tab", data: unknown) => ({
+export const bridgePush = (
+  event: "context" | "theme" | "selection" | "link" | "blur" | "tab" | "speech",
+  data: unknown,
+) => ({
   aoeBridge: BRIDGE_VERSION,
   event,
   data,
