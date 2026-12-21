@@ -773,7 +773,7 @@ async fn spawn_fake_connection_for(
 /// a refused `session/fork` publishes neither.
 #[tokio::test]
 async fn fork_children_precede_the_assignment_and_a_refused_fork_has_none() {
-    use crate::acp::state::{SubagentRecord, SubagentState};
+    use crate::acp::state::SubagentRecord;
     for (parent, accepted) in [("parent", true), ("refuse", false)] {
         let child: SubagentRecord = serde_json::from_value(
             serde_json::json!({"session_id": "c1", "parent_session_id": parent, "state": "running"}),
@@ -799,9 +799,22 @@ async fn fork_children_precede_the_assignment_and_a_refused_fork_has_none() {
             |_| vec![],
         )
         .await;
-        let mut events = Vec::new();
-        while let Ok(event) = fake.event_rx.try_recv() {
-            events.push(event);
+        // `ready` resolves after `initialize`, before `session/fork`, so wait for the outcome:
+        // the assignment on success, the closed event channel on a refusal.
+        ready.expect("initialize completes");
+        let mut kinds = Vec::new();
+        let deadline = std::time::Duration::from_secs(10);
+        while let Ok(Some(event)) = tokio::time::timeout(deadline, fake.event_rx.recv()).await {
+            match event {
+                Event::SubagentUpdated { subagent, .. } => {
+                    kinds.push(format!("child {:?}", subagent.state));
+                }
+                Event::AcpSessionAssigned { .. } => {
+                    kinds.push("assigned".into());
+                    break;
+                }
+                _ => {}
+            }
         }
         let methods: Vec<_> = fake
             .received
@@ -813,26 +826,12 @@ async fn fork_children_precede_the_assignment_and_a_refused_fork_has_none() {
         assert!(
             methods.contains(&"session/fork".into()) && !methods.contains(&"session/new".into())
         );
-        let kinds: Vec<_> = events
-            .iter()
-            .filter_map(|event| match event {
-                Event::SubagentUpdated { subagent, .. } => Some(("child", subagent.state)),
-                Event::AcpSessionAssigned { .. } => Some(("assigned", SubagentState::Unknown)),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(ready.is_ok(), accepted);
-        if accepted {
-            assert_eq!(
-                kinds,
-                [
-                    ("child", SubagentState::Idle),
-                    ("assigned", SubagentState::Unknown)
-                ]
-            );
+        let expected: &[&str] = if accepted {
+            &["child Idle", "assigned"]
         } else {
-            assert!(kinds.is_empty(), "{kinds:?}");
-        }
+            &[]
+        };
+        assert_eq!(kinds, expected, "{parent}");
     }
 }
 
