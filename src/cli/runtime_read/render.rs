@@ -1114,7 +1114,33 @@ mod tests {
 
     mod instance_projection_tests {
         use super::*;
-        use crate::session::Instance;
+        use crate::session::{Instance, Status};
+
+        #[test]
+        fn daemon_wire_and_cli_agree_on_every_status() {
+            let mut inst = Instance::new("status", "/repo");
+            // Archived rows preserve Idle and Unknown without consulting pane detection.
+            inst.archived_at = Some(inst.created_at);
+            for status in [
+                Status::Running,
+                Status::Waiting,
+                Status::Idle,
+                Status::Unknown,
+                Status::Stopped,
+                Status::Error,
+                Status::Starting,
+                Status::Deleting,
+                Status::Creating,
+            ] {
+                inst.status = status;
+                let wire = crate::server::runtime_ws::session_read(&inst);
+                let encoded = serde_json::to_value(wire.status).unwrap();
+                // Check the spelling independently: opposite swaps in the mappings could cancel.
+                assert_eq!(encoded, status.wire_str());
+                let decoded = serde_json::from_value(encoded).unwrap();
+                assert_eq!(session_status(decoded), status);
+            }
+        }
 
         fn session_json(inst: &Instance, profile: &str, systemd_active: bool) -> SessionJson {
             let mut wire = crate::server::runtime_ws::session_read(inst);
