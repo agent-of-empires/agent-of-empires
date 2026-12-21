@@ -14,9 +14,10 @@ was opened by `--author` (the token the Featured pins workflow pushes with),
 changes only `plugins/featured.toml`, and there only adds versions to the
 `<id>` entry, each a published stable release of that entry's
 `gh:agent-of-empires/...` source. Every other byte of the file must stay as it was.
-The index is compared with main's tip, not the merge base, so what is checked
-is what the squash merge writes. `--recompute` also hashes each added release's
-tag with aoe-featured-pins, from main's index, and needs every hash to match; it
+The `<id>` entry must also be unchanged on main since the branch was cut, so the
+squash merge writes the checked entry, while other plugins' pins merged since
+do not hold the PR. `--recompute` also hashes each added release's tag with
+aoe-featured-pins, from main's index, and needs every hash to match; it
 runs in a job without the merge token. `--author` also needs the branch's newest
 push to be the head, pushed by that user, so a commit anyone else pushed never
 merges itself.
@@ -48,6 +49,20 @@ def versions_line(lines, plugin):
         elif inside and line.startswith("versions ="):
             return i
     return None
+
+
+def table(text, plugin):
+    """The lines of the `[plugins."<plugin>"]` table, without the comments and blank lines that end it."""
+    header = f'[plugins."{plugin}"]'
+    lines, inside = [], False
+    for line in text.splitlines():
+        if line.startswith("["):
+            inside = line.strip() == header
+        if inside:
+            lines.append(line)
+    while lines and (not lines[-1].strip() or lines[-1].startswith("#")):
+        lines.pop()
+    return lines
 
 
 def index_changes(base, head, plugin):
@@ -149,12 +164,16 @@ def decide(repo, number, sha, author=None, tool=None):
     files = api(f"repos/{repo}/pulls/{number}/files")
     if [f["filename"] for f in files] != [INDEX]:
         return 1, f"changes files other than {INDEX}"
-    # A branch cut before main changed the file would be judged on stale text.
-    base = api(f"repos/{repo}/commits/main", paginate=False)[0]["sha"]
-    added, problems = index_changes(raw(repo, base), raw(repo, sha), plugin)
+    compare = api(f"repos/{repo}/compare/main...{sha}")[0]
+    base_text = raw(repo, compare["merge_base_commit"]["sha"])
+    main_text = raw(repo, compare["base_commit"]["sha"])
+    added, problems = index_changes(base_text, raw(repo, sha), plugin)
     if problems:
         return 1, "; ".join(problems)
-    source = tomllib.loads(raw(repo, base))["plugins"][plugin]["source"][len("gh:"):].split("@")[0]
+    # The squash applies the branch's change to main, so it must land on the entry it was cut from.
+    if table(main_text, plugin) != table(base_text, plugin):
+        return 1, f"{plugin} changed on main since the branch was cut"
+    source = tomllib.loads(main_text)["plugins"][plugin]["source"][len("gh:"):].split("@")[0]
     published = {r["tag_name"].removeprefix("v") for r in api(f"repos/{source}/releases")
                  if not r["draft"] and not r["prerelease"]}
     missing = [v for v in added if v not in published]
@@ -181,7 +200,7 @@ def decide(repo, number, sha, author=None, tool=None):
             return 1, why
     if tool:
         head = tomllib.loads(raw(repo, sha))["plugins"][plugin]["versions"]
-        wrong = mismatched(added, head, recompute(tool, raw(repo, base), plugin))
+        wrong = mismatched(added, head, recompute(tool, main_text, plugin))
         if wrong:
             return 1, f"{', '.join(wrong)} does not hash to the pinned tree"
     return 0, f"pins {', '.join(added)} of {plugin}"
@@ -250,18 +269,21 @@ def self_test():
     # Each branch was cut from `base`; main is where it is now.
     prs = [
         ("main is where the branch started", base, 0),
+        ("main pinned another plugin since the branch", base.replace("versions = {}", "versions = {" + pin + "}"), 0),
         ("main changed the source since the branch", base.replace("plugin-a", "plugin-new"), 1),
+        ("main pinned this plugin since the branch", base.replace('"}\n\n', '", ' + pin.replace("1.1.0", "1.0.1") + '}\n\n', 1), 1),
     ]
     real = api, raw
     for name, main_text, want in prs:
         responses = {
             "repos/o/r/pulls/1": pr, "repos/o/r/pulls/1/files": [{"filename": INDEX}],
-            "repos/o/r/commits/main": {"sha": "m1"},
+            "repos/o/r/compare/main...s1": {"merge_base_commit": {"sha": "b1"}, "base_commit": {"sha": "m1"}},
             "repos/agent-of-empires/plugin-a/releases": [{"tag_name": "v1.1.0", "draft": False, "prerelease": False}],
+            "repos/agent-of-empires/plugin-new/releases": [{"tag_name": "v1.1.0", "draft": False, "prerelease": False}],
             "repos/o/r/pulls/1/reviews": [], "repos/o/r/rules/branches/main": checks,
             "repos/o/r/commits/s1/check-runs?per_page=100": {"check_runs": [run("Clippy")]},
         }
-        texts = {"m1": main_text, "s1": added}
+        texts = {"b1": base, "m1": main_text, "s1": added}
         globals()["api"] = lambda path, paginate=True: (lambda v: v if isinstance(v, list) else [v])(responses[path])
         globals()["raw"] = lambda repo, ref: texts[ref]
         try:
