@@ -210,7 +210,15 @@ function ProjectTree({
             void move(dragged.path, joinPath(folder, dragged.path.slice(dragged.path.lastIndexOf("/") + 1)));
           },
         }
-      : {};
+      : canEdit
+        ? {
+            // Refuse the drop here, so it does not fall through to the project root behind the row.
+            onDragOver: (e: DragEvent) => {
+              e.stopPropagation();
+              setDropTarget(null);
+            },
+          }
+        : {};
 
   const nameInput = (depth: number, initial: string, icon: ReactNode) => (
     <div className={`${ROW} bg-surface-800`} style={indent(depth)}>
