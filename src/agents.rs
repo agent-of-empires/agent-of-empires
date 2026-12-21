@@ -2443,7 +2443,7 @@ mod tests {
         let available = vec!["first".to_string(), "second".to_string()];
         let unresolved = |name: &str| Err((name.to_string(), None));
         let custom_claude = Some(("Claude", "my-claude"));
-        let cases: [(Option<&str>, _, Result<String, (String, Option<String>)>); 10] = [
+        let cases = [
             (Some("Claude"), None, Ok("claude".into())),
             (Some("open-code"), None, Ok("opencode".into())),
             (Some(" my-agent "), None, Ok("my-agent".into())),
