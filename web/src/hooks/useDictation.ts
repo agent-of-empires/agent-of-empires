@@ -240,8 +240,11 @@ export function useDictation(
      * the draft itself is edited.
      */
     accepts,
-    /** Whether a recording or its final text is under way now, also from a callback an older render made. */
-    working: () => now.current !== "idle",
+    /** The latest recording or try, for `unfinished`. Both also work in a callback an older render made. */
+    latest: () => attempt.current,
+    /** Whether there are words still to come: one is under way, or failed since `latest` and can be tried again. */
+    unfinished: (latest: object | null) =>
+      now.current !== "idle" || (!!transcribe.current && attempt.current !== latest),
     /** The text was sent: an old problem must not offer to write into the next one. */
     sent: () => {
       transcribe.current = null;
