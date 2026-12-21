@@ -35,9 +35,12 @@ pub use mcp::{
 /// Rises at most once per release: see "Plugin API version" in CONTRIBUTING.md.
 pub const API_VERSION: u32 = 74;
 
-/// The `API_VERSION` of the last release. `release-plz.yml` rewrites this line in the release PR.
+/// The last release's `API_VERSION`. `release-plz.yml` rewrites this line in the release PR.
+///
+/// Until v1.31.0 it is a one-time baseline instead: no release shipped 73. v1.30.0 shipped 53 and
+/// `main` was at 74 when the rule began, so the first rewrite, to 74, is not a jump of one.
 #[cfg(test)]
-const RELEASED_API_VERSION: u32 = 73; // One-time baseline: v1.30.0 shipped 53, main was at 74.
+const RELEASED_API_VERSION: u32 = 73;
 
 #[cfg(test)]
 mod tests {
