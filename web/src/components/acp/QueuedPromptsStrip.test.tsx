@@ -98,6 +98,20 @@ describe("QueuedPromptsStrip", () => {
     },
   );
 
+  it("Cancel leaves an edit without changing the prompt", () => {
+    const onEdit = vi.fn(() => Promise.resolve(true));
+    renderWithProfile("claude", [mk("a", "original")], { onEdit });
+    fireEvent.click(screen.getByRole("button", { name: "original" }));
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "half typed" } });
+    const cancel = screen.getByRole("button", { name: "Cancel" });
+    // A tap must not blur the editor first, since a blur saves.
+    expect(fireEvent.mouseDown(cancel)).toBe(false);
+    fireEvent.click(cancel);
+    expect(screen.queryByRole("textbox")).toBeNull();
+    expect(screen.getByRole("button", { name: "original" })).toBeTruthy();
+    expect(onEdit).not.toHaveBeenCalled();
+  });
+
   it("offers no editor or send action for a row whose removal is unanswered", () => {
     renderWithProfile("claude", [mk("a", "hello"), mk("b", "later")], { unresolvedRemovals: ["a"] });
     expect(

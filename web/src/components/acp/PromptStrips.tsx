@@ -520,7 +520,7 @@ const NO_ALIASES: readonly string[] = [];
 /** Every queued-row control is at least 32px square, the banner's size, around an unchanged icon or label. */
 const DESKTOP_EDIT_HINT =
   "Click a queued prompt to edit it, or press ↑ in an empty composer. Enter saves, Esc cancels.";
-const TOUCH_EDIT_HINT = "Tap a queued prompt to edit it, then tap ✓ to save.";
+const TOUCH_EDIT_HINT = "Tap a queued prompt to edit it, then tap ✓ to save or Cancel to keep it as it was.";
 
 const ROW_CONTROL = "inline-flex min-h-8 min-w-8 shrink-0 items-center justify-center rounded";
 
@@ -768,9 +768,20 @@ function QueuedPromptEditor({
       />
       <button
         type="button"
+        // Keeps the focus: a blur would save the draft.
+        onMouseDown={(e) => e.preventDefault()}
+        onClick={onCancel}
+        title="Cancel (Esc)"
+        className={`${ROW_CONTROL} px-1.5 text-[11px] md:text-meta font-medium text-text-secondary hover:bg-surface-800 hover:text-text-primary`}
+      >
+        Cancel
+      </button>
+      <button
+        type="button"
         disabled={held}
         onMouseDown={(e) => e.preventDefault()}
         onClick={save}
+        aria-label="Save"
         title={held ? "Delivery unconfirmed" : "Save (Enter)"}
         className={`${ROW_CONTROL} text-text-dim hover:bg-surface-800 hover:text-emerald-300`}
       >
