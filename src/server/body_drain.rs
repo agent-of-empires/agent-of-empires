@@ -3,7 +3,8 @@
 //! A refusal sent before its request body arrives, such as `elevation_required` from the auth
 //! middleware or `ElevatedMutationGuard`, would otherwise close the connection. The body that
 //! lands after the close resets it, and the reset can discard the answer before the browser
-//! reads it.
+//! reads it. Only a small body with a declared length is drained, and only so many at once;
+//! any other closes its connection as before.
 
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -16,10 +17,13 @@ use axum::middleware::Next;
 use axum::response::Response;
 use futures_util::StreamExt;
 use http_body::{Frame, SizeHint};
+use tokio::sync::Semaphore;
 
-/// The router's own body limit: anything it would accept is drained.
-const MAX_BYTES: usize = 1024 * 1024;
+/// Lower than some routes accept (file saves take 32 MiB), so their refusals still close.
+const MAX_BYTES: u64 = 1024 * 1024;
 const MAX_WAIT: Duration = Duration::from_secs(5);
+/// Drains running at once, so refused callers cannot pile up background work.
+static DRAINS: Semaphore = Semaphore::const_new(32);
 
 pub(super) async fn drain_unread_body(request: Request, next: Next) -> Response {
     // A client waiting for `100 Continue` sends no body after a refusal, and polling the body
@@ -64,26 +68,26 @@ impl HttpBody for DrainOnDrop {
 
 impl Drop for DrainOnDrop {
     fn drop(&mut self) {
-        let Some(body) = self.0.take().filter(|body| !body.is_end_stream()) else {
+        let Some(body) = self.0.take().filter(worth_draining) else {
             return;
         };
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
+        let Ok(permit) = DRAINS.try_acquire() else {
+            return;
+        };
         runtime.spawn(async move {
-            let mut rest = body.into_data_stream();
-            let _ = tokio::time::timeout(MAX_WAIT, async move {
-                let mut taken = 0;
-                while let Some(Ok(chunk)) = rest.next().await {
-                    taken += chunk.len();
-                    if taken > MAX_BYTES {
-                        break;
-                    }
-                }
-            })
-            .await;
+            let _permit = permit;
+            let rest = body.into_data_stream().for_each(|_| async {});
+            let _ = tokio::time::timeout(MAX_WAIT, rest).await;
         });
     }
+}
+
+/// Unread, with a declared length of at most [`MAX_BYTES`]: hyper stops the body there.
+fn worth_draining(body: &Body) -> bool {
+    !body.is_end_stream() && body.size_hint().upper().is_some_and(|n| n <= MAX_BYTES)
 }
 
 #[cfg(test)]
@@ -94,7 +98,24 @@ mod tests {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpStream;
 
+    use axum::body::{Body, Bytes};
+
+    use super::{worth_draining, MAX_BYTES};
     use crate::server::test_support;
+
+    #[test]
+    fn only_a_small_body_of_declared_length_is_drained() {
+        let chunk = || futures_util::stream::iter([Ok::<_, std::io::Error>(Bytes::from("{}"))]);
+        let too_big = vec![0; usize::try_from(MAX_BYTES).unwrap() + 1];
+        for (name, body, want) in [
+            ("a short JSON body", Body::from("{}"), true),
+            ("no body", Body::empty(), false),
+            ("over the cap", Body::from(too_big), false),
+            ("no declared length", Body::from_stream(chunk()), false),
+        ] {
+            assert_eq!(worth_draining(&body), want, "{name}");
+        }
+    }
 
     /// Reads one response and returns its status line and body.
     async fn response(reader: &mut BufReader<TcpStream>) -> std::io::Result<(String, String)> {
