@@ -492,12 +492,13 @@
       "risk": "medium",
       "specs": [
         "src/components/__tests__/DashboardUpdateBanner.test.tsx",
+        "src/hooks/__tests__/useAboutWatch.test.tsx",
         "src/lib/webBuildId.test.ts",
         "src/components/__tests__/BannerStack.test.tsx"
       ],
       "components": [
         "web/src/components/DashboardUpdateBanner.tsx",
-        "web/src/hooks/useDashboardUpdate.ts",
+        "web/src/hooks/useAboutWatch.ts",
         "web/src/components/BannerStack.tsx"
       ],
       "notes": "Names the version the Daemon now serves (\"Dashboard updated to v1.22.1.\"), from the same /api/about answer that showed the bundle changed (#5514)."
@@ -4317,10 +4318,12 @@
         "src/components/__tests__/DisconnectBanner.test.tsx",
         "src/components/__tests__/UpdateBanner.test.tsx",
         "src/components/__tests__/DashboardUpdateBanner.test.tsx",
+        "src/components/__tests__/ReplacedBinaryBanner.test.tsx",
         "src/hooks/__tests__/useSessionsPolling.test.tsx"
       ],
       "components": [
         "web/src/components/BannerStack.tsx",
+        "web/src/components/ReplacedBinaryBanner.tsx",
         "web/src/components/DisconnectBanner.tsx",
         "web/src/components/UpdateBanner.tsx",
         "web/src/components/DashboardUpdateBanner.tsx",
