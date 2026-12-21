@@ -35,6 +35,7 @@ import type { AgentExtensionOffer } from "../../lib/types";
 import { AgentExtensionDialog } from "./AgentExtensionDialog";
 import { VolumeIgnoresGlobDialog } from "./VolumeIgnoresGlobDialog";
 import { HooksTrustDialog } from "./HooksTrustDialog";
+import { MissingAgentNotice } from "./MissingAgentNotice";
 import { StructuredViewReason } from "./StructuredViewReason";
 import {
   acpAdapterMissing,
@@ -81,7 +82,15 @@ import { failureFields, failureView, type FailureAction } from "./createFailureV
 import { FieldRow, NavRow, PanelHeader, ROW_INPUT, RowGroup, SegmentedRow, SwitchRow } from "./WizardRows";
 import { MCP_ACCESS_SUMMARY } from "../../lib/mcpAccess";
 import { LaunchFooter } from "./LaunchFooter";
-import { agentsView, applyEdits, initialData, PROFILE_FIELDS, reducer, type WizardData } from "./wizardReducer";
+import {
+  agentMissing,
+  agentsView,
+  applyEdits,
+  initialData,
+  PROFILE_FIELDS,
+  reducer,
+  type WizardData,
+} from "./wizardReducer";
 import { loadDraft, saveDraft, settleDraft } from "./sessionDraft";
 import { slugifyBranch } from "./sessionNames";
 import { buildCreateRequest, launchEligible } from "./createRequest";
@@ -1321,8 +1330,7 @@ export function SessionWizard({
     const attempt = startAttempt(state.data.profile ? undefined : servedProfile);
     const chosen = { ...state.data, ...overrides };
     const agent = agents.find((a) => a.name === chosen.tool);
-    // The bundled agent has no terminal UI, so it launches Structured whatever the stored choice.
-    const edited = agent?.structured_only ? { ...chosen, useStructuredView: true } : chosen;
+    const edited = chosen;
     const structured = structuredAvailable(agent, edited);
     // A plain form's First message goes only to a Structured session: a terminal agent's popup can swallow typed text.
     const d = showPrompt || (structured && edited.useStructuredView) ? edited : { ...edited, initialPrompt: "" };
@@ -1667,9 +1675,19 @@ export function SessionWizard({
   const adapterMissing = acpCapable && acpAdapterMissing(selectedAgent, d);
   // Until the agent list answers, the view is unknown: show neither a terminal guess nor a block.
   const viewPending = !nameOnly && (agentsStatus === "loading" || agentsStatus === "failed");
-  const structuredOnly = selectedAgent?.structured_only === true;
-  const structuredOn = acpCapable && !adapterMissing && (d.useStructuredView || structuredOnly);
+  const structuredOn = acpCapable && !adapterMissing && d.useStructuredView;
   const structuredBlocked = viewPending ? null : structuredBlock(selectedAgent, acpCapable, adapterMissing);
+  // Launch works with the form's own values when the Settings can't be read; the notice needs the real ones.
+  const settingsRead = defaultsReady && commandMaps !== EMPTY_COMMAND_MAPS;
+  const missingAgent =
+    settingsRead &&
+    !viewPending &&
+    agentMissing(selectedAgent, agents, {
+      sandboxEnabled: d.sandboxEnabled,
+      commandOverride: d.commandOverride || commandMaps.agentCommandOverride[d.tool],
+    })
+      ? selectedAgent
+      : null;
   const isHostOnly = selectedAgent?.host_only ?? false;
   const hostOnlyReason = `${d.tool} runs on the host only`;
   const worktreeBlocked = d.scratch
@@ -1863,6 +1881,7 @@ export function SessionWizard({
           value={`${d.tool}${agentCustomized ? " (customized)" : ""}`}
           onOpen={openPanel("agent")}
         />
+        {missingAgent && <MissingAgentNotice agent={missingAgent} agents={agents} onPickAgent={openPanel("agent")} />}
         {messageShown && (
           <textarea
             id="wizard-initial-prompt"
@@ -1933,18 +1952,16 @@ export function SessionWizard({
                   name: "Structured view",
                   disabled: !!structuredBlocked,
                 },
-                { value: "terminal", label: "Terminal", name: "Terminal view", disabled: structuredOnly },
+                { value: "terminal", label: "Terminal", name: "Terminal view" },
               ]}
               summary={
                 viewPending
                   ? "checking the agent…"
                   : structuredBlocked
                     ? "Terminal view only"
-                    : structuredOnly
-                      ? "Structured view only, it has no terminal UI"
-                      : d.useStructuredView
-                        ? "plan, tool calls and diffs as cards"
-                        : "the Agent's own terminal UI"
+                    : d.useStructuredView
+                      ? "plan, tool calls and diffs as cards"
+                      : "the Agent's own terminal UI"
               }
               note={
                 structuredBlocked && (
@@ -1952,6 +1969,7 @@ export function SessionWizard({
                     key={d.tool}
                     block={structuredBlocked}
                     name={selectedAgent?.display_name ?? d.tool}
+                    agentMissing={!!missingAgent}
                     installCommand={selectedAgent?.acp_install_command}
                     canFix={canFixStructuredView}
                     onOpenSettings={() => {

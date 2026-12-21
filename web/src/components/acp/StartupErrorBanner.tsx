@@ -81,7 +81,7 @@ function specificRemediation(
     // Retry respawns the Agent, which reads a new sign-in.
     return (
       <>
-        The adapter is installed but {name} isn't signed in.{" "}
+        The connector is installed but {name} isn't signed in.{" "}
         {steps.command ? (
           <>
             Run <Code>{steps.command}</Code> in a {sandboxed ? "Container" : "host"} terminal, then click{" "}
@@ -100,8 +100,8 @@ function specificRemediation(
       <>
         All structured view worker slots are in use. Either raise <Code>[acp] max_concurrent_workers</Code> in{" "}
         <Code>config.toml</Code> and restart <Code>aoe serve</Code>, or free a slot by deleting an existing structured
-        view session or switching one to the tmux view. Reinstalling the adapter won't help; the adapter is fine, the
-        cap is the limit.
+        view session or switching one to the tmux view. Reinstalling the connector won't help; the connector is fine,
+        the cap is the limit.
       </>
     );
   }
@@ -117,7 +117,7 @@ function specificRemediation(
             {missingPath}
           </pre>
         )}
-        Reinstalling the adapter won't help; the adapter is fine, the cwd is gone. Two paths forward:
+        Reinstalling the connector won't help; the connector is fine, the cwd is gone. Two paths forward:
         <ol className="mt-1 list-decimal space-y-0.5 pl-5">
           <li>
             Restore the directory at the path above (e.g. <Code>git worktree move</Code> it back, or recreate it), then
@@ -135,8 +135,8 @@ function specificRemediation(
   if (/native binary (?:at .* exists but )?failed to launch/i.test(message)) {
     return (
       <>
-        The adapter is installed but its bundled Claude Code native sub-binary couldn't launch. The binary exists on
-        disk, the kernel rejected the <Code>execve</Code>. Reinstalling the adapter won't help; the binary is already
+        The connector is installed but its bundled Claude Code native sub-binary couldn't launch. The binary exists on
+        disk, the kernel rejected the <Code>execve</Code>. Reinstalling the connector won't help; the binary is already
         there. Likely causes:
         <ul className="mt-1 list-disc space-y-0.5 pl-5">
           <li>
@@ -148,7 +148,7 @@ function specificRemediation(
             Host <Code>node_modules</Code> bind-mounted into a container of a different arch.
           </li>
         </ul>
-        Open the agent log below for the verbatim adapter error, or see{" "}
+        Open the agent log below for the verbatim connector error, or see{" "}
         <a
           href="https://agent-of-empires.com/docs/structured-view/troubleshooting/#native-binary-launch-failure"
           target="_blank"
@@ -168,6 +168,8 @@ function specificRemediation(
 const AGENT_IN_MESSAGE = /structured view agent "([^"]+)"/;
 /** The Daemon's missing-adapter error, which names its cause. */
 const ADAPTER_NOT_FOUND = /binary `[^`]+` not found/;
+/** Wrappers `AcpError` puts before the cause itself. */
+const CLIENT_ERROR_PREFIX = /^(?:acp client error:\s*)?(?:agent spawn failed:\s*)?/;
 
 export function StartupErrorBanner({
   sessionId,
@@ -238,7 +240,7 @@ export function StartupErrorBanner({
   const pinned =
     cause?.kind === "agent_cli_missing" ? (
       <>
-        {cause.agent} isn't installed where the Daemon runs. Its ACP adapter drives the {cause.agent} CLI, so install it
+        {cause.agent} isn't installed where the Daemon runs. Its connector drives the {cause.agent} CLI, so install it
         there, then Retry.
       </>
     ) : cause?.kind === "adapter_setup_failed" ? (
@@ -258,6 +260,7 @@ export function StartupErrorBanner({
         name,
         info ? info.sandboxed === true : undefined,
       ));
+  const notFound = ADAPTER_NOT_FOUND.test(message);
   const canInstall = !loginCase && !specific && info?.install_allowed === true && info.npm_installable;
   const busy = retryState === "retrying" || install.state === "installing";
 
@@ -296,12 +299,15 @@ export function StartupErrorBanner({
     : [];
 
   const errorLine = startupErrorCause(message);
+  const firstLine = errorLine.split("\n")[0]!.replace(CLIENT_ERROR_PREFIX, "");
   const changed =
     retriedError === null
       ? null
       : errorLine === startupErrorCause(retriedError)
         ? "Same error as before."
-        : `It failed differently this time: ${errorLine.split("\n")[0]}`;
+        : `It failed differently this time: ${firstLine}`;
+  // The changed line already shows a new error.
+  const showsError = Boolean(firstLine) && !changed?.endsWith(`: ${firstLine}`);
   const copy = async () => {
     if (await writeClipboard(message)) setCopied(message);
   };
@@ -337,18 +343,26 @@ export function StartupErrorBanner({
             <pre className="whitespace-pre-wrap font-sans">{message}</pre>
           ) : (
             (specific ??
-            (ADAPTER_NOT_FOUND.test(message) ? (
-              <>{name}'s ACP adapter isn't installed where the Daemon runs.</>
+            (notFound ? (
+              <>{name}'s connector isn't installed where the Daemon runs.</>
             ) : (
               <>
-                The ACP adapter, the program that connects AoE to {name}, didn't start. It's usually missing or out of
-                date.
+                The connector, the program that links AoE to {name}, didn't start
+                {showsError ? ":" : "."}
+                {showsError && (
+                  <pre
+                    data-testid="startup-error-banner-cause"
+                    className="mt-1 whitespace-pre-wrap wrap-anywhere rounded-md bg-surface-950 p-2 font-mono text-xs md:text-meta"
+                  >
+                    {firstLine}
+                  </pre>
+                )}
               </>
             )))
           )}
         </div>
       </div>
-      {!loginCase && !specific && !canInstall && <InstallSteps info={info} />}
+      {!loginCase && !specific && !canInstall && <InstallSteps info={info} notFound={notFound} />}
       <RecoveryActionRow
         primary={loginRequired ? loginAction : canInstall ? installAction : retryAction}
         secondary={[...(canInstall || loginRequired ? [retryAction] : []), ...switchAction]}
@@ -399,11 +413,12 @@ export function StartupErrorBanner({
 }
 
 /** What to run where, for an adapter the dashboard can't install itself. */
-function InstallSteps({ info }: { info: AgentInstallInfo | null }) {
+function InstallSteps({ info, notFound }: { info: AgentInstallInfo | null; notFound: boolean }) {
   if (!info?.install_command) {
     return (
       <p className="mt-2 text-meta text-text-secondary">
-        Run <Code>aoe acp doctor --fix</Code> where the Daemon runs, then Retry.
+        {notFound ? "Run" : "If the connector is missing or out of date, run"} <Code>aoe acp doctor --fix</Code> where
+        the Daemon runs, then Retry.
       </p>
     );
   }
@@ -411,7 +426,7 @@ function InstallSteps({ info }: { info: AgentInstallInfo | null }) {
   if (info.sandboxed) {
     return (
       <div className="mt-2 text-meta text-text-secondary" data-testid="startup-error-banner-sandbox-note">
-        <p>The ACP adapter lives inside the sandbox container, so installing it on the host won't reach it.</p>
+        <p>The connector lives inside the sandbox container, so installing it on the host won't reach it.</p>
         <p className="mt-2">Run this inside the container, then Retry:</p>
         <CommandBlock {...hint} testId="startup-error-banner-command" />
         <p className="mt-2">

@@ -1017,12 +1017,12 @@ impl HomeView {
             if let Some(id) = self
                 .live_send
                 .as_ref()
-                .filter(|live| {
-                    self.get_instance(&live.session_id)
+                .and_then(|live| live.session_id.clone())
+                .filter(|id| {
+                    self.get_instance(id)
                         .is_some_and(|instance| instance.is_unread())
-                        && self.session_feed.can_submit(&live.session_id)
+                        && self.session_feed.can_submit(id)
                 })
-                .map(|live| live.session_id.clone())
             {
                 self.clear_unread_on_view(&id);
             }

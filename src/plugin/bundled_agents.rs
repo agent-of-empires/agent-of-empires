@@ -48,6 +48,7 @@ static CLAUDE: LazyLock<AgentDef<'static>> = LazyLock::new(|| {
             backend: SessionCaptureBackend::Claude,
             host: SessionCaptureContext::PaneScoped,
             sandbox: SessionCaptureContext::PaneScoped,
+            preassign: false,
         }),
     });
     definition
@@ -68,7 +69,7 @@ static OMP: LazyLock<AgentDef<'static>> = LazyLock::new(|| {
     definition
 });
 
-pub(crate) fn contains(tool: &str) -> bool {
+pub fn contains(tool: &str) -> bool {
     [&*CLAUDE_MANIFEST, &*OMP_MANIFEST]
         .iter()
         .flat_map(|manifest| &manifest.agent_integrations)

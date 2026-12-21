@@ -1000,6 +1000,16 @@ mod tests {
                 INFERRED,
             ),
             (
+                "a failed handoff stored after the turn finished",
+                finished_turn(
+                    vec![],
+                    vec![crate::acp::state::test_support::handoff_failed(1)],
+                ),
+                Running,
+                120,
+                INFERRED,
+            ),
+            (
                 // The seq counter advances for ambient events too.
                 "ambient event trails the marker",
                 finished_turn(

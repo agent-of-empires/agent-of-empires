@@ -571,6 +571,8 @@ pub(super) async fn spawn_runner_detached(
                 Ok(())
             });
         }
+        // Before the env file below, which the runner does inherit.
+        crate::process::close_descriptors_on_exec(cmd.as_std_mut());
     }
 
     // Outlives the runner's exec, so the `docker` it spawns inherits it too.

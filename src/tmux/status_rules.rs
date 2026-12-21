@@ -14,13 +14,13 @@ use crate::agents::HookStatus;
 use crate::session::config::StatusRule;
 use crate::session::Status;
 
-#[cfg_attr(test, derive(Clone))]
+#[cfg_attr(any(test, debug_assertions), derive(Clone))]
 struct CompiledRule {
     status: Status,
     matcher: Matcher,
 }
 
-#[cfg_attr(test, derive(Clone))]
+#[cfg_attr(any(test, debug_assertions), derive(Clone))]
 enum Matcher {
     /// Stored lowercased, tested against the lowercased pane text.
     Contains(String),
@@ -99,6 +99,11 @@ static GENERATION: AtomicU64 = AtomicU64::new(0);
 /// that the rules which produced it were replaced.
 pub fn generation() -> u64 {
     GENERATION.load(Ordering::Acquire)
+}
+
+/// For detector sources installed outside this module, such as plugin-declared rules.
+pub(crate) fn bump_generation() {
+    GENERATION.fetch_add(1, Ordering::Release);
 }
 
 /// Per profile; also serializes installs so a skipped one never races a rebuild.
@@ -281,16 +286,16 @@ pub fn detection_tool<'a>(profile: &str, tool: &'a str, detect_as: &'a str) -> C
 /// Test guard that snapshots one profile's entries in both registries and
 /// restores them on drop. Take it before the first mutation. It is rollback,
 /// not mutual exclusion: concurrent writers to the same profile must be held off.
-#[cfg(test)]
-pub(crate) struct ProfileRegistryGuard {
+#[cfg(any(test, debug_assertions))]
+pub struct ProfileRegistryGuard {
     profile: String,
     aliases: Vec<((String, String), String)>,
     rules: Vec<((String, String), Vec<CompiledRule>)>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 impl ProfileRegistryGuard {
-    pub(crate) fn take(profile: &str) -> Self {
+    pub fn take(profile: &str) -> Self {
         let profile = crate::session::config::effective_profile(profile);
         let aliases = aliases()
             .read()
@@ -326,7 +331,7 @@ impl ProfileRegistryGuard {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 impl Drop for ProfileRegistryGuard {
     fn drop(&mut self) {
         self.restore();

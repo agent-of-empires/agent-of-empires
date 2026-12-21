@@ -46,7 +46,14 @@ test.describe("phone pages with their own header", () => {
   test.use(iPhone13);
 
   test("the number stays in reach in Settings and on a plugin page", async ({ page }) => {
-    const board = { id: "board", plugin_id: "acme.kit", title: "Board", placement: "header", url: "/p/board" };
+    const board = {
+      id: "board",
+      plugin_id: "acme.kit",
+      title: "Board",
+      placement: "header",
+      url: "/p/board",
+      capabilities: [],
+    };
     await mockSettingsApis(page);
     await page.route("**/api/plugins/ui-state", (r) =>
       r.fulfill({ json: { entries: [], notifications: [], pages: [board] } }),

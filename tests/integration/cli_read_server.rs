@@ -282,6 +282,196 @@ fn run_cli(
 
 #[tokio::test]
 #[serial_test::parallel]
+async fn terminal_restart_uses_the_selected_daemon_once() -> anyhow::Result<()> {
+    use agent_of_empires::daemon::{RUNTIME_EPOCH_HEADER, RUNTIME_REVISION_HEADER};
+    use axum::{
+        http::StatusCode,
+        routing::{get, post},
+        Json,
+    };
+    use serde_json::{json, Value};
+
+    let home = tempfile::tempdir()?;
+    let xdg = home.path().join(".config");
+    let store = xdg
+        .join(agent_of_empires::session::APP_DIR_NAME_XDG)
+        .join("profiles/work/sessions.json");
+    std::fs::create_dir_all(store.parent().unwrap())?;
+    let decoy = b"not a local session store";
+    std::fs::write(&store, decoy)?;
+
+    for (view, mode, text, success, posts) in [
+        ("terminal", "ok", "Restarted session", true, 1),
+        (
+            "terminal",
+            "fresh",
+            "the old conversation remains in the agent's history",
+            true,
+            1,
+        ),
+        (
+            "terminal",
+            "resume_failed",
+            "Resume failed for sid prior-id; preserved for explicit retry",
+            false,
+            1,
+        ),
+        (
+            "terminal",
+            "unsafe_resume_id",
+            "Resume failed after start committed; the conversation is preserved for explicit retry",
+            false,
+            1,
+        ),
+        ("terminal", "lost", "Restart outcome unconfirmed", false, 1),
+        (
+            "terminal",
+            "outcome_unconfirmed",
+            "Restart outcome unconfirmed",
+            false,
+            1,
+        ),
+        ("terminal", "not_found", "404 Not Found", false, 1),
+        ("terminal", "old_daemon", "upgrade it", false, 1),
+        (
+            "terminal",
+            "session_archived",
+            "session is archived",
+            false,
+            1,
+        ),
+        (
+            "terminal",
+            "session_trashed",
+            "session is in trash",
+            false,
+            1,
+        ),
+        (
+            "terminal",
+            "launch_indeterminate",
+            "Restart outcome unconfirmed",
+            false,
+            1,
+        ),
+        ("structured", "ok", "cannot `aoe session restart`", false, 0),
+    ] {
+        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let requests = captured.clone();
+        let server = axum::Router::new()
+            .route("/api/sessions", get(|| async { StatusCode::OK }))
+            .route("/api/runtime", get(|| async {
+                Json(json!({
+                    "protocol_version": agent_of_empires::daemon::RUNTIME_PROTOCOL_VERSION,
+                    "epoch": "epoch", "namespace": "fixture", "local_owner": false,
+                    "profiles": ["default", "work"], "read_only": false, "cityhall_mode": false,
+                    "health": {"state": "healthy"},
+                    "interaction_capabilities": {"mutations": true, "native_interaction": false},
+                }))
+            }))
+            .route("/api/runtime/snapshot", get(move || async move {
+                Json(json!({
+                    "cursor": {"epoch": "epoch", "revision": 1}, "health": {"state": "healthy"},
+                    "capabilities": {"mutations": true, "native_interaction": false},
+                    "default_profile": "default",
+                    "profiles": [{"name": "default", "groups": [], "projects": []}, {"name": "work", "groups": [], "projects": []}],
+                    "workspace_ordering": [], "global_projects": [],
+                    "sessions": [
+                        {"id": "decoy", "title": "Shared", "profile": "default", "view": "terminal"},
+                        {"id": "selected", "title": "Shared", "profile": "work", "view": view}
+                    ],
+                }))
+            }))
+            .route("/api/sessions/{id}/restart", post(move |axum::extract::Path(id): axum::extract::Path<String>, headers: axum::http::HeaderMap, Json(body): Json<Value>| async move {
+                requests.lock().unwrap().push((id, headers[RUNTIME_EPOCH_HEADER].clone(), body));
+                let mut receipt = axum::response::Response::builder()
+                    .header(RUNTIME_EPOCH_HEADER, "epoch")
+                    .header(RUNTIME_REVISION_HEADER, "2");
+                let body = match mode {
+                    "lost" => "{}".to_owned(),
+                    "outcome_unconfirmed" | "not_found" => {
+                        let status = if mode == "not_found" {
+                            StatusCode::NOT_FOUND
+                        } else {
+                            StatusCode::SERVICE_UNAVAILABLE
+                        };
+                        return axum::response::Response::builder().status(status)
+                            .header(agent_of_empires::daemon::ERROR_CODE_HEADER, mode)
+                            .body(axum::body::Body::empty()).unwrap();
+                    }
+                    "old_daemon" => {
+                        receipt = receipt.status(StatusCode::UNPROCESSABLE_ENTITY);
+                        "{}".to_owned()
+                    }
+                    "resume_failed" | "unsafe_resume_id" => {
+                        receipt = receipt.status(StatusCode::CONFLICT)
+                            .header(agent_of_empires::daemon::ERROR_CODE_HEADER, "resume_failed");
+                        let sid = if mode == "resume_failed" { "prior-id" } else { "never print this\n" };
+                        json!({"resume_session_id": sid, "message": "never print this"}).to_string()
+                    }
+                    "launch_indeterminate" | "session_archived" | "session_trashed" => {
+                        receipt = receipt.status(StatusCode::CONFLICT)
+                            .header(agent_of_empires::daemon::ERROR_CODE_HEADER, mode);
+                        "{}".to_owned()
+                    }
+                    _ => json!({"outcome": {
+                        "lifecycle_generation": 1, "profile": "work", "target": null,
+                        "prior_session_id": (mode == "fresh").then_some("prior-id")
+                    }}).to_string(),
+                };
+                receipt.body(axum::body::Body::from(body)).unwrap()
+            }));
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let task = tokio::spawn(async move { axum::serve(listener, server).await });
+        let path = home.path().to_owned();
+        let child_xdg = xdg.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            run_cli(
+                &path,
+                &child_xdg,
+                address,
+                &["--profile", "work", "session", "restart", "Shared"],
+            )
+        })
+        .await?;
+        task.abort();
+
+        assert_eq!(result.exit == 0, success, "{mode}: {}", result.stderr);
+        let output = if success {
+            &result.stdout
+        } else {
+            &result.stderr
+        };
+        assert!(output.contains(text), "{mode}: {output}");
+        for stream in [&result.stdout, &result.stderr] {
+            assert!(!stream.contains("never print this"), "{mode}: {stream}");
+        }
+        if !success {
+            assert!(result.stdout.is_empty(), "{mode}: {}", result.stdout);
+        }
+        if mode == "not_found" {
+            assert!(
+                !result.stderr.contains("outcome unconfirmed"),
+                "{}",
+                result.stderr
+            );
+        }
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), posts, "{mode}");
+        if let Some((id, epoch, body)) = requests.first() {
+            assert_eq!(id, "selected");
+            assert_eq!(epoch, "epoch");
+            assert_eq!(body["expected_terminal_profile"], "work");
+            assert!(body["tool"].is_null() && body["profile"].is_null());
+        }
+        assert_eq!(std::fs::read(&store)?, decoy);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[serial_test::parallel]
 async fn terminal_start_checks_capability_and_never_replays_a_lost_receipt() -> anyhow::Result<()> {
     use agent_of_empires::daemon::{
         RUNTIME_EPOCH_HEADER, RUNTIME_PROTOCOL_VERSION, RUNTIME_REVISION_HEADER,
@@ -767,6 +957,152 @@ async fn set_base_remote_neither_depends_on_local_schema_nor_login_cache() -> an
     Ok(())
 }
 
+#[tokio::test]
+#[serial_test::parallel]
+async fn rename_checks_support_and_never_replays_a_lost_receipt() -> anyhow::Result<()> {
+    use agent_of_empires::daemon::{
+        RUNTIME_EPOCH_HEADER, RUNTIME_PROTOCOL_VERSION, RUNTIME_REVISION_HEADER,
+    };
+    use axum::{
+        body::{Body, Bytes},
+        http::StatusCode,
+        routing::{get, patch},
+        Json,
+    };
+    use serde_json::{json, Value};
+
+    let home = tempfile::tempdir()?;
+    let xdg = home.path().join(".config");
+    let decoy = xdg
+        .join(agent_of_empires::session::APP_DIR_NAME_XDG)
+        .join("profiles/work/sessions.json");
+    std::fs::create_dir_all(decoy.parent().unwrap())?;
+    std::fs::write(&decoy, br#"[{"id":"local","title":"Shared"}]"#)?;
+    for (outcome, expected) in [
+        ("unsupported", "upgrade the Daemon"),
+        ("lost", "outcome unconfirmed"),
+        ("missing", "outcome unconfirmed"),
+        ("not-applied", "No rename was applied"),
+        (
+            "committed",
+            "✓ Renamed session: Actual previous title → New",
+        ),
+        ("group-only", "✓ Updated session: Canonical current title"),
+    ] {
+        let supports_rename = outcome != "unsupported";
+        let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let server = axum::Router::new()
+            .route("/api/sessions", get(|| async { StatusCode::OK }))
+            .route("/api/runtime", get(move || async move {
+                let mut info = json!({
+                    "protocol_version": RUNTIME_PROTOCOL_VERSION, "epoch": "epoch",
+                    "namespace": "fixture", "local_owner": false, "profiles": ["default", "work"],
+                    "read_only": false, "cityhall_mode": false, "health": {"state": "healthy"},
+                    "interaction_capabilities": {"mutations": true, "native_interaction": false},
+                });
+                if supports_rename {
+                    info["cli_rename"] = true.into();
+                }
+                ([(RUNTIME_EPOCH_HEADER, "epoch"), (RUNTIME_REVISION_HEADER, "1")], Json(info))
+            }))
+            .route("/api/runtime/snapshot", get(|| async {
+                Json(json!({
+                    "cursor": {"epoch": "epoch", "revision": 1}, "health": {"state": "healthy"},
+                    "capabilities": {"mutations": true, "native_interaction": false},
+                    "default_profile": "default",
+                    "profiles": [{"name": "default", "groups": [], "projects": []}, {"name": "work", "groups": [], "projects": []}],
+                    "workspace_ordering": [], "global_projects": [],
+                    "sessions": [{"id": "decoy", "title": "Shared", "profile": "default"}, {"id": "selected", "title": "Shared", "profile": "work"}],
+                }))
+            }))
+            .route("/api/sessions/{id}", patch(move |axum::extract::Path(id): axum::extract::Path<String>, headers: axum::http::HeaderMap, Json(body): Json<Value>| async move {
+                sent.send((id, headers[RUNTIME_EPOCH_HEADER].clone(), body)).unwrap();
+                if outcome == "not-applied" {
+                    return axum::response::Response::builder().status(StatusCode::SERVICE_UNAVAILABLE)
+                        .header(agent_of_empires::daemon::ERROR_CODE_HEADER, "rename_not_applied")
+                        .body(Body::empty()).unwrap();
+                }
+                let body = match outcome {
+                    "lost" => Body::from_stream(futures_util::stream::once(async {
+                        Err::<Bytes, _>(std::io::Error::other("lost response"))
+                    })),
+                    "missing" => Body::from(r#"{"outcome":{"warnings":[]}}"#),
+                    "group-only" => Body::from(r#"{"outcome":{"warnings":[],"cli":{"old_title":"Canonical current title","title":"Canonical current title"}}}"#),
+                    _ => Body::from(r#"{"outcome":{"warnings":[],"cli":{"old_title":"Actual previous title","title":"New","new_branch":"team/next"}}}"#),
+                };
+                axum::response::Response::builder().header(RUNTIME_EPOCH_HEADER, "epoch").header(RUNTIME_REVISION_HEADER, "2")
+                    .body(body).unwrap()
+            }));
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let server = tokio::spawn(async move { axum::serve(listener, server).await });
+        let (path, xdg) = (home.path().to_owned(), xdg.clone());
+        let result = tokio::task::spawn_blocking(move || {
+            let mut args = vec![
+                "--no-autostart",
+                "--profile",
+                "work",
+                "session",
+                "rename",
+                "Shared",
+                "--group",
+                "  ",
+            ];
+            if outcome != "group-only" {
+                args.extend(["--title", "New", "--branch", "team/next"]);
+            }
+            run_cli(&path, &xdg, address, &args)
+        })
+        .await?;
+        server.abort();
+        if matches!(outcome, "committed" | "group-only") {
+            assert_eq!(result.exit, 0, "{}", result.stderr);
+            assert!(result.stdout.contains(expected), "{}", result.stdout);
+            if outcome == "committed" {
+                assert!(result
+                    .stdout
+                    .contains("✓ Branch renamed to: team/next (worktree directory unchanged)"));
+            }
+        } else {
+            assert_ne!(result.exit, 0);
+            assert!(result.stdout.is_empty(), "{}", result.stdout);
+            assert!(result.stderr.contains(expected), "{}", result.stderr);
+            if outcome == "not-applied" {
+                assert!(
+                    !result.stderr.contains("outcome unconfirmed"),
+                    "{}",
+                    result.stderr
+                );
+            }
+        }
+        if supports_rename {
+            let (id, epoch, body) = received.try_recv()?;
+            assert_eq!(id, "selected");
+            assert_eq!(epoch, "epoch");
+            assert_eq!(body["group"], "");
+            if outcome == "group-only" {
+                assert_eq!(body["cli"], json!({"expected_profile":"work"}));
+                assert!(body["title"].is_null());
+            } else {
+                assert_eq!(body["title"], "New");
+                assert_eq!(
+                    body["cli"],
+                    json!({"expected_profile":"work", "branch":"team/next"})
+                );
+            }
+        }
+        assert!(
+            received.try_recv().is_err(),
+            "rename must not send another mutation"
+        );
+        assert_eq!(
+            std::fs::read(&decoy)?,
+            br#"[{"id":"local","title":"Shared"}]"#
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn daemon_session_writes_without_autostart_leave_pending_local_migration_untouched(
 ) -> anyhow::Result<()> {
@@ -782,8 +1118,9 @@ fn daemon_session_writes_without_autostart_leave_pending_local_migration_untouch
     let file = profile.join("sessions.json");
     std::fs::write(&file, sessions)?;
     for args in [
-        ["set-base", "s1", "--clear"],
-        ["add-project", "s1", "frontend"],
+        &["set-base", "s1", "--clear"][..],
+        &["add-project", "s1", "frontend"][..],
+        &["rename", "s1", "--title", "changed"][..],
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_aoe"))
             .current_dir(home.path())

@@ -302,6 +302,8 @@ export function unwrapMarkdownFence(text: string): { text: string; lang: string 
   return { text: m[2] ?? "", lang: m[1] ?? null };
 }
 
+const HIGHLIGHT_MAX = 20_000;
+
 export function HighlightedBlock({
   text,
   language,
@@ -346,16 +348,18 @@ export function HighlightedBlock({
   const limit = showAll ? 1_000_000 : maxLines;
   const shown = lines.length <= limit ? unwrapped.text : lines.slice(0, limit).join("\n");
   const truncated = Math.max(0, lines.length - limit);
-  const inputKey = `${effectiveLang ?? ""}\u0000${shown}`;
   // Shiki cannot highlight SGR escapes, so ANSI output renders styled spans instead.
   const ansi = hasAnsi(shown);
+  // Highlighting runs on the main thread: a huge text, such as one long command line, stays plain.
+  const highlightLang = shown.length <= HIGHLIGHT_MAX ? effectiveLang : undefined;
+  const inputKey = `${highlightLang ?? ""}\u0000${shown}`;
   // A cache hit renders highlighted on first paint, so a remounted block never flashes plain text.
   const cached = useMemo(
     () =>
-      !ansi && effectiveLang
-        ? peekHighlight(shown, { langHint: effectiveLang, theme: shiki.theme, appearance: shiki.appearance })
+      !ansi && highlightLang
+        ? peekHighlight(shown, { langHint: highlightLang, theme: shiki.theme, appearance: shiki.appearance })
         : undefined,
-    [ansi, effectiveLang, shown, shiki.theme, shiki.appearance],
+    [ansi, highlightLang, shown, shiki.theme, shiki.appearance],
   );
   // Kept in sync with cache hits so a later theme switch shows the latest rendered palette.
   const [result, setResult] = useState<{ key: string; html: string } | null>(() =>
@@ -368,12 +372,12 @@ export function HighlightedBlock({
   useEffect(() => {
     if (ansi) return;
     let cancelled = false;
-    if (!effectiveLang) return;
+    if (!highlightLang) return;
     if (cached !== undefined) return;
     (async () => {
       try {
         const out = await highlightSnippet(shown, {
-          langHint: effectiveLang,
+          langHint: highlightLang,
           theme: shiki.theme,
           appearance: shiki.appearance,
         });
@@ -386,7 +390,7 @@ export function HighlightedBlock({
     return () => {
       cancelled = true;
     };
-  }, [effectiveLang, shown, inputKey, shiki.theme, shiki.appearance, ansi, cached]);
+  }, [highlightLang, shown, inputKey, shiki.theme, shiki.appearance, ansi, cached]);
 
   const html = cached ?? (result && result.key === inputKey ? result.html : null);
   // A titled bar already spaces the text from the top, like the other titled cards.

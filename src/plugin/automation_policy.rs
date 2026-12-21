@@ -15,10 +15,10 @@ use crate::plugin::host_api::DispatchError;
 use crate::plugin::protocol::codes;
 
 pub(crate) const MAX_PLUGIN_CREATES_PER_HOUR: u64 = 20;
-pub(crate) const MAX_ACTIVE_PLUGIN_SESSIONS: usize = 5;
-pub(crate) const MAX_PLUGIN_TURNS_PER_HOUR: u64 = 120;
+pub const MAX_ACTIVE_PLUGIN_SESSIONS: usize = 5;
+pub const MAX_PLUGIN_TURNS_PER_HOUR: u64 = 120;
 /// Separate from turns: a plugin pings sessions it did not create, one message per event.
-pub(crate) const MAX_PLUGIN_MESSAGES_PER_HOUR: u64 = 600;
+pub const MAX_PLUGIN_MESSAGES_PER_HOUR: u64 = 600;
 
 const ROLLING_WINDOW_MS: i64 = 60 * 60 * 1000;
 const LEDGER_RETENTION_PER_TOPIC: usize = 2000;
@@ -33,7 +33,7 @@ const TRUSTED_MODE_TABLE: &[(&str, ApprovalClass)] = &[
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ModeDecision {
+pub enum ModeDecision {
     Class(ApprovalClass),
     UnknownMode,
     CatalogNotDiscovered,
@@ -54,7 +54,7 @@ fn picked_agent(
 
 /// The mode a plugin-created session persists: the requested one, else the launched agent's
 /// declared `initial_mode`, the same row [`classify_mode`] classifies an omission by.
-pub(crate) fn session_mode(
+pub fn session_mode(
     agent_key: &str,
     mode_id: Option<&str>,
     registry: &crate::acp::AgentRegistry,
@@ -74,7 +74,7 @@ pub(crate) fn session_mode(
 /// `agent_key`'s `initial_mode`, admitted as [`classify_mode`] admits an omitted `mode_id`.
 /// `Err` is the refusal when that class is unattended and `unattended` (the plugin's
 /// `session.unattended` grant) is false.
-pub(crate) fn plugin_turn_mode(
+pub fn plugin_turn_mode(
     agent_key: &str,
     unattended: bool,
     registry: &crate::acp::AgentRegistry,
@@ -99,10 +99,8 @@ pub(crate) fn plugin_turn_mode(
 /// Classify `mode_id` for the adapter a session created for `agent_key` launches, picked as
 /// session creation picks it (falling back to `default_agent`). Declared modes count only when
 /// that adapter is a plugin's; a built-in or the user's own command declares none. The static
-/// tables relax only for a reviewed agent: see [`SessionProfile::reviewed`].
-///
-/// [`SessionProfile::reviewed`]: crate::acp::agent_profiles::SessionProfile::reviewed
-pub(crate) fn classify_mode(
+/// tables relax only for a reviewed agent: see `SessionProfile::reviewed`.
+pub fn classify_mode(
     agent_key: &str,
     mode_id: Option<&str>,
     catalog: Option<&AgentOptionEntry>,
@@ -215,7 +213,7 @@ struct Ledger {
 }
 
 impl AutomationPolicy {
-    pub(crate) fn open(plugin_events_db: &Path) -> Result<Self> {
+    pub fn open(plugin_events_db: &Path) -> Result<Self> {
         let schema = events::Schema::new("plugin_automation_audit")?;
         let conn = events::open(plugin_events_db, &schema)?;
         Ok(Self {
@@ -224,7 +222,7 @@ impl AutomationPolicy {
         })
     }
 
-    pub(crate) fn admit_create(
+    pub fn admit_create(
         self: &std::sync::Arc<Self>,
         plugin_id: &str,
         active_sessions: usize,
@@ -255,11 +253,11 @@ impl AutomationPolicy {
         Ok(reservation)
     }
 
-    pub(crate) fn admit_turn(&self, plugin_id: &str) -> Result<(), DispatchError> {
+    pub fn admit_turn(&self, plugin_id: &str) -> Result<(), DispatchError> {
         self.admit_windowed("turn", plugin_id, MAX_PLUGIN_TURNS_PER_HOUR)
     }
 
-    pub(crate) fn admit_message(&self, plugin_id: &str) -> Result<(), DispatchError> {
+    pub fn admit_message(&self, plugin_id: &str) -> Result<(), DispatchError> {
         self.admit_windowed("message", plugin_id, MAX_PLUGIN_MESSAGES_PER_HOUR)
     }
 
@@ -303,7 +301,7 @@ impl AutomationPolicy {
         Ok(())
     }
 
-    pub(crate) fn audit(&self, plugin_id: &str, record: serde_json::Value) {
+    pub fn audit(&self, plugin_id: &str, record: serde_json::Value) {
         let topic = format!("decision/{plugin_id}");
         let now = crate::time::Timestamp::now().as_millis();
         let ledger = self.ledger.lock().expect("ledger mutex poisoned");
@@ -345,7 +343,7 @@ impl AutomationPolicy {
     }
 }
 
-pub(crate) struct CreateReservation {
+pub struct CreateReservation {
     policy: std::sync::Arc<AutomationPolicy>,
     plugin_id: String,
 }

@@ -17,7 +17,7 @@ pub(crate) fn sources(
     Ok(json!({ "sources": sources }))
 }
 
-pub(crate) fn set(
+pub fn set(
     conn: &Connection,
     profile: &str,
     provider_id: &str,

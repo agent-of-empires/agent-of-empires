@@ -27,6 +27,8 @@ export type VoiceEvent =
   | { kind: "heard"; text: string; final: boolean }
   /** The speaker went quiet, so whatever was recognized is the whole command. */
   | { kind: "settle" }
+  /** Recognition ended on words the engine never finalized, so only a tap may send them. */
+  | { kind: "unfinished" }
   | { kind: "confirm" }
   | { kind: "discard" }
   | { kind: "turn-ended"; reply: string | null }
@@ -91,6 +93,13 @@ export function voiceTransition(
       return {
         state: { phase: "waiting", heard: "", candidate: null, error: null },
         actions: [{ kind: "stop-listening" }, { kind: "send", text }],
+      };
+    }
+    case "unfinished": {
+      if (state.phase !== "listening" || !state.heard) return { state, actions: [] };
+      return {
+        state: { phase: "confirming", heard: state.heard, candidate: state.heard, error: null },
+        actions: [{ kind: "stop-listening" }],
       };
     }
     case "confirm": {

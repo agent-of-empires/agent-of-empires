@@ -36,8 +36,8 @@ pub const MIN_PASSPHRASE_LENGTH: usize = 8;
 /// Filename for the persisted login-session store under the app dir.
 const SESSIONS_FILE: &str = "login_sessions.toml";
 
-/// How long a plugin page ticket lets its frame load. Reusable until then so a reload or a
-/// second tab within the window still loads.
+/// How long a plugin page ticket lets its frame load. A session's is reusable until then, so a
+/// reload or a second tab within the window still loads.
 const PAGE_TICKET_LIFETIME: Duration = Duration::from_secs(60);
 
 /// Schema version stamped into the persisted store.
@@ -68,10 +68,11 @@ struct LoginSession {
     last_persisted_expires_at: Instant,
 }
 
-/// A frame load cannot send the device-binding header, so a bound request mints this to
-/// stand in for it on one plugin page route.
+/// A frame load cannot send the device-binding header or the token, so a signed-in request
+/// mints this to stand in for it on one plugin page route.
 struct PageTicket {
-    session_id: String,
+    /// `None` for a token holder, whose ticket rides the frame's address and works once.
+    session_id: Option<String>,
     plugin_id: String,
     page_id: String,
     expires_at: Instant,
@@ -259,10 +260,10 @@ impl LoginManager {
         valid
     }
 
-    /// Mint a ticket that lets `session_id` load one plugin page frame without the binding.
+    /// Mint a ticket that lets `session_id`, or a token holder, load one plugin page frame.
     pub async fn mint_page_ticket(
         &self,
-        session_id: &str,
+        session_id: Option<&str>,
         plugin_id: &str,
         page_id: &str,
     ) -> String {
@@ -270,7 +271,7 @@ impl LoginManager {
         self.page_tickets.write().await.insert(
             Sha256::digest(ticket.as_bytes()).into(),
             PageTicket {
-                session_id: session_id.to_string(),
+                session_id: session_id.map(str::to_string),
                 plugin_id: plugin_id.to_string(),
                 page_id: page_id.to_string(),
                 expires_at: Instant::now() + PAGE_TICKET_LIFETIME,
@@ -292,11 +293,23 @@ impl LoginManager {
         let now = Instant::now();
         let matches = self.page_tickets.read().await.get(&key).is_some_and(|t| {
             now < t.expires_at
-                && t.session_id == session_id
+                && t.session_id.as_deref() == Some(session_id)
                 && t.plugin_id == plugin_id
                 && t.page_id == page_id
         });
         matches && self.session_live(session_id).await
+    }
+
+    /// Spends a token holder's `ticket`; true when it was minted for this exact page.
+    pub async fn redeem_page_ticket(&self, ticket: &str, plugin_id: &str, page_id: &str) -> bool {
+        let key: [u8; 32] = Sha256::digest(ticket.as_bytes()).into();
+        let spent = self.page_tickets.write().await.remove(&key);
+        spent.is_some_and(|t| {
+            Instant::now() < t.expires_at
+                && t.session_id.is_none()
+                && t.plugin_id == plugin_id
+                && t.page_id == page_id
+        })
     }
 
     /// Whether `session_id` names an unexpired session, without checking its device binding.
@@ -1628,7 +1641,8 @@ mod tests {
         let secret = binding(0x31);
         let past = Instant::now() - Duration::from_secs(1);
         let id = session(&mgr, &secret).await;
-        let ticket = mgr.mint_page_ticket(&id, "plug", "page").await;
+        let ticket = mgr.mint_page_ticket(Some(&id), "plug", "page").await;
+        let once = mgr.mint_page_ticket(None, "plug", "page").await;
         assert!(mgr.page_ticket_valid(&ticket, &id, "plug", "page").await);
 
         for t in mgr.page_tickets.write().await.values_mut() {
@@ -1636,8 +1650,9 @@ mod tests {
         }
         assert!(mgr.session_live(&id).await);
         assert!(!mgr.page_ticket_valid(&ticket, &id, "plug", "page").await);
+        assert!(!mgr.redeem_page_ticket(&once, "plug", "page").await);
 
-        let fresh = mgr.mint_page_ticket(&id, "plug", "page").await;
+        let fresh = mgr.mint_page_ticket(Some(&id), "plug", "page").await;
         mgr.sessions.write().await.get_mut(&id).unwrap().expires_at = past;
         assert!(!mgr.page_ticket_valid(&fresh, &id, "plug", "page").await);
         assert!(!mgr.session_live(&id).await);

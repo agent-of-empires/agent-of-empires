@@ -58,6 +58,7 @@ pub(crate) mod session_store;
 pub(crate) mod sleep_inhibit;
 pub(crate) mod smart_rename;
 pub(crate) mod sound_cues;
+pub(crate) mod speech;
 pub(crate) mod startup;
 pub(crate) mod startup_recovery;
 pub(crate) mod state;

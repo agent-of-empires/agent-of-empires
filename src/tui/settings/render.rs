@@ -7,7 +7,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{
         Block, BorderType, Borders, Clear, List, ListItem, Padding, Paragraph, Scrollbar,
-        ScrollbarOrientation, ScrollbarState, Widget,
+        ScrollbarOrientation, ScrollbarState, Widget, Wrap,
     },
     Frame,
 };
@@ -387,41 +387,20 @@ impl SettingsView {
         self.render_categories(frame, layout[0], theme);
         if self.current_category() == SettingsCategory::PLUGINS {
             let focused = self.focus == SettingsFocus::Fields;
-            // Master-detail: the manager list on top, the selected plugin's
-            // fields beneath. While the manager captures input (discover mode,
-            // a popup) it owns the whole pane: those surfaces need the space.
-            self.plugin_manager
-                .set_has_settings_pane(!self.fields.is_empty());
-            if self.fields.is_empty() || self.plugin_manager.captures_input() {
+            let title = self
+                .open_plugin
+                .as_deref()
+                // A search for new plugins can finish after one was opened.
+                .filter(|_| !self.plugin_manager.discovering())
+                .and_then(|id| self.plugin_manager.plugin(id))
+                .map(|p| format!(" Plugins › {} v{} ", p.name, p.version));
+            if title.is_some() {
+                self.render_fields(frame, layout[1], theme, focused, title.as_deref());
+                self.plugin_manager
+                    .render_popup_over(frame, layout[1], theme);
+            } else {
                 self.plugin_manager
                     .render_inline(frame, layout[1], theme, focused);
-            } else {
-                let manager_height = self
-                    .plugin_manager
-                    .preferred_inline_height()
-                    .min(layout[1].height / 2)
-                    .max(5);
-                let split = Layout::default()
-                    .direction(Direction::Vertical)
-                    .constraints([Constraint::Length(manager_height), Constraint::Min(3)])
-                    .split(layout[1]);
-                self.plugin_manager.render_inline(
-                    frame,
-                    split[0],
-                    theme,
-                    focused && !self.plugins_fields_focus,
-                );
-                let title = self
-                    .plugin_manager
-                    .selected()
-                    .map(|p| format!(" {} settings ", p.name));
-                self.render_fields(
-                    frame,
-                    split[1],
-                    theme,
-                    focused && self.plugins_fields_focus,
-                    title.as_deref(),
-                );
             }
         } else {
             self.render_fields(
@@ -550,7 +529,7 @@ impl SettingsView {
             .border_type(BorderType::Rounded)
             .border_style(border_style)
             .padding(Padding::new(1, 1, 0, 0));
-        // The Plugins master-detail pane names the plugin it shows.
+        // An open plugin's pane says whose settings these are.
         if let Some(title) = title {
             block = block.title(title.to_string());
         }
@@ -1292,6 +1271,28 @@ impl SettingsView {
                     Span::styled(": close list", desc_style),
                 ]
             }
+        } else if self.current_category() == SettingsCategory::PLUGINS
+            && self.focus == SettingsFocus::Fields
+            && (self.open_plugin.is_none() || self.plugin_manager.captures_input())
+        {
+            let mut hints = self.plugin_manager.key_hints();
+            if !self.plugin_manager.captures_input() {
+                hints.extend(["/ search", "Ctrl+s save", "? help"]);
+            }
+            let hints = hints.iter().filter_map(|hint| hint.split_once(' '));
+            hints
+                .flat_map(|(key, action)| {
+                    // Key names are capitalized in this footer, single keys are not.
+                    let key = match key.split_at(1) {
+                        (_, "") => key.to_string(),
+                        (first, rest) => first.to_uppercase() + rest,
+                    };
+                    [
+                        Span::styled(key, key_style),
+                        Span::styled(format!(": {action}  "), desc_style),
+                    ]
+                })
+                .collect()
         } else {
             let mut s: Vec<Span> = Vec::new();
 
@@ -1323,6 +1324,14 @@ impl SettingsView {
                             Span::styled(": reset  ", desc_style),
                         ]);
                     }
+                    if self.open_plugin.is_some() {
+                        s.extend([
+                            Span::styled("i", key_style),
+                            Span::styled(": details  ", desc_style),
+                            Span::styled("Esc", key_style),
+                            Span::styled(": all plugins  ", desc_style),
+                        ]);
+                    }
                 }
             }
 
@@ -1352,27 +1361,33 @@ impl SettingsView {
             s
         };
 
-        // Key hints sit on the first footer row, exactly where they were.
-        let help_area = Rect { height: 1, ..inner };
-        let help = Paragraph::new(Line::from(spans)).alignment(ratatui::layout::Alignment::Center);
-        frame.render_widget(help, help_area);
-
         // The save/error status renders on its own footer row below the hints
         // (the dashboard's hints-then-bar ordering), so it can never collide
         // with field content the way the old in-panel message did (issue
         // #2083). Only the message text is coloured; errors are red and stick
         // until the next keypress, the "Settings saved" toast is green and
         // auto-dismisses (see `tick_status`).
+        let status = self
+            .error_message
+            .as_deref()
+            .map(|text| (text, theme.error))
+            .or_else(|| {
+                self.success_message
+                    .as_deref()
+                    .map(|text| (text, theme.running))
+            });
+
+        // Hints too long for one row run on into the status row while it is free.
+        let help_area = Rect {
+            height: if status.is_some() { 1 } else { inner.height },
+            ..inner
+        };
+        let help = Paragraph::new(Line::from(spans))
+            .alignment(ratatui::layout::Alignment::Center)
+            .wrap(Wrap { trim: true });
+        frame.render_widget(help, help_area);
+
         if inner.height > 1 {
-            let status = self
-                .error_message
-                .as_deref()
-                .map(|text| (text, theme.error))
-                .or_else(|| {
-                    self.success_message
-                        .as_deref()
-                        .map(|text| (text, theme.running))
-                });
             if let Some((text, color)) = status {
                 let status_area = Rect {
                     y: inner.y + 1,

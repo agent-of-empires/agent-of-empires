@@ -23,7 +23,7 @@ pub(crate) use layout::{
     omp_host_routing_environment, resolve_omp_store_layout_in_container_with_environment,
     resolve_omp_store_layout_with_environment,
 };
-pub(crate) use options::{
+pub use options::{
     delivered_startup_turns, reject_omp_secret_args, replaces_startup_turn, strip_startup_messages,
     strip_startup_prompt, OmpCliCaptureOptions,
 };
@@ -46,7 +46,7 @@ pub(crate) const OMP_STORE_ENV_KEYS: [&str; 9] = [
 /// Shape of the effective OMP session store.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum OmpStoreKind {
+pub enum OmpStoreKind {
     /// OMP's normal bucket-per-cwd `sessions/<bucket>/<session>.jsonl` layout.
     Managed,
     /// An explicit flat `--session-dir` / `PI_CODING_AGENT_SESSION_DIR` layout.
@@ -56,7 +56,7 @@ pub(crate) enum OmpStoreKind {
 /// Absolute roots used by one OMP process.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct OmpStoreLayout {
+pub struct OmpStoreLayout {
     pub sessions: PathBuf,
     /// Managed store retained even when `sessions` is an explicit custom store.
     pub managed_sessions: PathBuf,
@@ -94,7 +94,7 @@ pub(crate) struct OmpCapturePlan {
 /// Stable capture inputs persisted with a tmux session.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct OmpCaptureMetadata {
+pub struct OmpCaptureMetadata {
     pub layout: OmpStoreLayout,
     pub launched_at_ms: u64,
     #[serde(default)]

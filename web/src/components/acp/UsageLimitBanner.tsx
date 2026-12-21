@@ -23,7 +23,7 @@ import { SwitchAgentModal } from "./SwitchAgentModal";
 function rateLimitWording(status: string): string {
   return status
     .replace(/[\s:]*\{[\s\S]*\}\s*$/, "")
-    .replace(/^(?:ACP connection failed:\s*)?(?:Internal error:?\s*)?/, "")
+    .replace(/^(?:\w+ connection failed:\s*)?(?:Internal error:?\s*)?/, "")
     .trim();
 }
 

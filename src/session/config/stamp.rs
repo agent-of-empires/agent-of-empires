@@ -40,7 +40,7 @@ fn settled(stamps: &[ConfigStamp], load_started: SystemTime) -> bool {
     })
 }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 thread_local! {
     static CLOCK_AHEAD: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
 }
@@ -54,7 +54,7 @@ pub(crate) fn run_clock_past_racy_window() {
 
 fn now() -> SystemTime {
     let now = SystemTime::now();
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     let now = now + CLOCK_AHEAD.with(std::cell::Cell::get);
     now
 }

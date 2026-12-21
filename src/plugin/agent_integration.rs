@@ -159,6 +159,9 @@ fn warn_reserved(plugin: &str, tool: &str, builtin: &str, reason: &str) {
 /// The built-in a plugin tool name collides with. A bundled fallback's own name
 /// is open to takeover; names that merely contain it stay reserved.
 fn reserved_builtin(tool: &str) -> Option<&'static str> {
+    if tool.trim() == crate::acp::agent_registry::RETIRED_BUNDLED_AGENT {
+        return Some(crate::acp::agent_registry::RETIRED_BUNDLED_AGENT);
+    }
     crate::agents::resolve_builtin_tool_name(tool)
         .filter(|_| !super::bundled_agents::contains(tool))
 }
@@ -352,7 +355,7 @@ fn plugin_agents<'a>(
 /// The plugin tool `command` names: a tool's own name wins over another tool's command or alias.
 /// `Err` carries the reason when that tool is held by remote exposure, and only when `command`
 /// would mean it with the hold lifted, so following the reason always selects it.
-pub(crate) fn resolve_declared_tool<'a>(
+pub fn resolve_declared_tool<'a>(
     registry: &super::PluginRegistry,
     command: &str,
     custom_names: impl IntoIterator<Item = &'a str> + Clone,
@@ -361,7 +364,7 @@ pub(crate) fn resolve_declared_tool<'a>(
 }
 
 /// As [`resolve_declared_tool`], but `name` must be a tool name or launch alias, not a command.
-pub(crate) fn resolve_declared_name<'a>(
+pub fn resolve_declared_name<'a>(
     registry: &super::PluginRegistry,
     name: &str,
     custom_names: impl IntoIterator<Item = &'a str> + Clone,
@@ -393,7 +396,7 @@ fn resolve_declared<'a>(
 }
 
 /// The basename of the executable `command` runs, past any `NAME=value` words.
-pub(crate) fn command_executable(command: &str) -> Option<String> {
+pub fn command_executable(command: &str) -> Option<String> {
     let words = shell_words::split(command).ok()?;
     let executable = words.iter().find(|word| {
         !word
@@ -474,16 +477,14 @@ fn resolve_among<'r>(
 
 /// An agent identity bound to one immutable registry snapshot.
 #[derive(Clone)]
-pub(crate) struct DeclaredAgent {
+pub struct DeclaredAgent {
     registry: std::sync::Arc<super::PluginRegistry>,
     plugin_index: usize,
     entry_index: usize,
 }
 
 impl DeclaredAgent {
-    pub(crate) fn contribution(
-        &self,
-    ) -> &aoe_plugin_api::agent_integration::AgentIntegrationContribution {
+    pub fn contribution(&self) -> &aoe_plugin_api::agent_integration::AgentIntegrationContribution {
         &self.registry.all()[self.plugin_index]
             .manifest
             .agent_integrations[self.entry_index]
@@ -519,13 +520,13 @@ impl DeclaredAgent {
             .unwrap_or(false)
     }
 
-    pub(crate) fn same_identity(&self, other: &Self) -> bool {
+    pub fn same_identity(&self, other: &Self) -> bool {
         std::sync::Arc::ptr_eq(&self.registry, &other.registry)
             && self.plugin_index == other.plugin_index
             && self.entry_index == other.entry_index
     }
 
-    pub(crate) fn while_current<R>(&self, operation: impl FnOnce() -> R) -> Option<R> {
+    pub fn while_current<R>(&self, operation: impl FnOnce() -> R) -> Option<R> {
         let registry = super::REGISTRY
             .read()
             .unwrap_or_else(|error| error.into_inner());
@@ -538,7 +539,7 @@ impl DeclaredAgent {
         Some(operation())
     }
 
-    pub(crate) fn with_definition<R>(
+    pub fn with_definition<R>(
         &self,
         use_agent: impl FnOnce(&crate::agents::AgentDef) -> R,
     ) -> Option<R> {
@@ -559,7 +560,7 @@ impl DeclaredAgent {
         Some(use_agent(&definition))
     }
 
-    pub(crate) fn plugin_id(&self) -> &str {
+    pub fn plugin_id(&self) -> &str {
         self.registry.all()[self.plugin_index].id()
     }
 
@@ -590,7 +591,7 @@ pub(crate) fn registry_declares(registry: &super::PluginRegistry, tool: &str) ->
 /// A `custom_agents` entry launches another program and owns nothing, while an
 /// `agent_command_override` or a stored command override wraps the plugin's own program,
 /// so it keeps plugin ownership.
-pub(crate) fn transcript_provider(instance: &Instance) -> Option<DeclaredAgent> {
+pub fn transcript_provider(instance: &Instance) -> Option<DeclaredAgent> {
     if instance.is_structured()
         || custom_ownership(instance, &instance.tool) != CustomOwnership::Plugin
     {
@@ -614,14 +615,14 @@ pub(crate) fn owns_capture(instance: &Instance, plugin: &str) -> bool {
 
 /// Whether `tool` can be launched, or only a featured plugin that is not installed provides it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum AgentAvailability {
+pub enum AgentAvailability {
     Available,
     Unavailable { plugin_id: String, source: String },
 }
 
 impl AgentAvailability {
     /// The command that installs the missing plugin.
-    pub(crate) fn install_hint(&self) -> Option<String> {
+    pub fn install_hint(&self) -> Option<String> {
         match self {
             Self::Available => None,
             Self::Unavailable { source, .. } => Some(format!("aoe plugin install {source}")),
@@ -633,7 +634,7 @@ impl AgentAvailability {
 /// plugin declares it (a disabled or unapproved one is held, not missing), the featured
 /// index names a provider, and that provider plugin is not installed, loaded or skipped at
 /// load. Callers rule out a configured custom agent first.
-pub(crate) fn agent_availability(
+pub fn agent_availability(
     registry: &super::PluginRegistry,
     featured: &super::featured::FeaturedIndex,
     tool: &str,
@@ -663,10 +664,7 @@ pub(crate) fn agent_availability(
 
 /// Why an installed plugin that declares `tool` does not offer it: it is
 /// disabled, or awaits approval of its capabilities.
-pub(crate) fn inactive_provider_message(
-    registry: &super::PluginRegistry,
-    tool: &str,
-) -> Option<String> {
+pub fn inactive_provider_message(registry: &super::PluginRegistry, tool: &str) -> Option<String> {
     registry.all().iter().find_map(|plugin| {
         if !plugin
             .manifest
@@ -698,7 +696,7 @@ fn installed_on_disk(plugin_id: &str) -> bool {
     super::plugins_dir().is_ok_and(|dir| dir.join(plugin_id).join("aoe-plugin.toml").is_file())
 }
 
-pub(crate) fn declared_agent<'a>(
+pub fn declared_agent<'a>(
     registry: std::sync::Arc<super::PluginRegistry>,
     tool: &str,
     custom_names: impl IntoIterator<Item = &'a str>,
@@ -747,7 +745,7 @@ pub(crate) fn declared_agent<'a>(
 /// or `None` when no active plugin declares the name or a configured custom
 /// agent claims it. Empty markers mean the input box cannot be told from a
 /// dialog.
-pub(crate) fn declared_launch<'a>(
+pub fn declared_launch<'a>(
     tool: &str,
     custom_names: impl IntoIterator<Item = &'a str>,
 ) -> Option<(String, Vec<String>)> {
@@ -876,7 +874,7 @@ fn quoted(value: &str) -> String {
 /// Whether `tool` always runs in Yolo mode in `view`. A plugin agent's `launch`
 /// declaration decides a terminal launch itself; anything else follows
 /// [`crate::acp::runs_always_yolo`].
-pub(crate) fn runs_always_yolo(
+pub fn runs_always_yolo(
     launch: Option<&aoe_plugin_api::agent_integration::AgentLaunchDeclaration>,
     tool: &str,
     view: crate::session::View,
@@ -1487,7 +1485,7 @@ fn execution_consent_lines(profile: &AgentProfileDeclaration) -> Vec<String> {
 }
 
 /// Tools of active declarations that carry hooks or trust, in plugin order.
-pub(crate) fn hook_declaring_tools(registry: &super::PluginRegistry) -> Vec<String> {
+pub fn hook_declaring_tools(registry: &super::PluginRegistry) -> Vec<String> {
     registry
         .active()
         .flat_map(|plugin| &plugin.manifest.agent_integrations)
@@ -2437,7 +2435,7 @@ pub fn wake_pane(instance: &Instance, reply_keys: &[String]) -> Result<()> {
 ///
 /// The reply is written before the broker records the decision, so reading it
 /// recovers the accepted choice when that record was lost across a restart.
-pub(crate) fn published_reply_choice(
+pub fn published_reply_choice(
     instance: &Instance,
     snapshot: &AgentIntegrationSnapshot,
     prompt: &AgentIntegrationPrompt,

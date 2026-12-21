@@ -101,25 +101,17 @@ jobs:
         with:
           ref: ${{ needs.prepare.outputs.sha }}
           persist-credentials: false
-      - uses: actions/setup-node@v7.1.0
-        with:
-          node-version: '22'
-          cache: npm
-          cache-dependency-path: web/package-lock.json
-      - name: Build web frontend
-        working-directory: web
-        run: |
-          npm ci
-          npm run build
       - uses: $/.github/actions/rust-toolchain
-      - uses: taiki-e/install-action@v2.90.11
+      - uses: taiki-e/install-action@v2.91.1
         with:
           tool: cargo-nextest
       - name: Install tmux
         run: sudo apt-get update && sudo apt-get install -y tmux
+      # Only aoe-core: a release build of it has no test helpers, which the root
+      # crate's tests need.
       - name: Run release-profile tests
         run: >
-          cargo nextest run --lib --cargo-profile dev-release --features web --no-tests=fail
+          cargo nextest run -p aoe-core --features vendored --lib --cargo-profile dev-release --no-tests=fail
           -E 'test(resolve_socket) | test(control_protocol)'
 
   build:
@@ -179,7 +171,7 @@ jobs:
           cat release-notes.md
 
       - name: Create prerelease
-        uses: softprops/action-gh-release@v3.0.5
+        uses: softprops/action-gh-release@v3.0.6
         with:
           tag_name: ${{ needs.prepare.outputs.tag }}
           target_commitish: ${{ needs.prepare.outputs.sha }}
@@ -223,7 +215,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: $/.github/actions/rust-toolchain
-      - uses: taiki-e/install-action@v2.90.11
+      - uses: taiki-e/install-action@v2.91.1
         with:
           tool: cargo-nextest
       - name: Install runtime test prerequisites
@@ -265,7 +257,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: $/.github/actions/rust-toolchain
-      - uses: taiki-e/install-action@v2.90.11
+      - uses: taiki-e/install-action@v2.91.1
         with:
           tool: cargo-nextest
       - name: Cache tmux ${{ matrix.tmux }}

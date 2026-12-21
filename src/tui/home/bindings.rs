@@ -127,10 +127,9 @@ pub enum ActionId {
     /// `sandbox.shared_credential = "separate_login"`.
     SandboxLogin,
     McpLogin,
-    /// Open the selected session the way `default_attach_mode` says, or toggle the
-    /// group under the cursor.
+    /// Open the selected session in live mode, or toggle the group under the cursor.
     Activate,
-    /// Whichever of live-send and tmux attach [`ActionId::Activate`] does not do.
+    /// Attach the selected session's tmux pane.
     ActivateAlt,
 }
 
@@ -1519,7 +1518,7 @@ pub static BINDINGS: &[Binding] = &[
             group: PaletteGroup::Actions,
         }),
     },
-    // Help lists these first itself, since their descriptions follow the attach mode.
+    // Help lists these first itself.
     Binding {
         id: ActionId::Activate,
         non_strict: &[code(KeyCode::Enter)],

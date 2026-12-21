@@ -10,7 +10,7 @@ use crate::events::{self, Order, SeqBound};
 use crate::time::Timestamp;
 
 /// The first event after the last gap in this batch, including a gap after the cursor.
-pub(crate) fn last_replay_gap_end(mut previous: u64, rows: &[(u64, Event)]) -> Option<u64> {
+pub fn last_replay_gap_end(mut previous: u64, rows: &[(u64, Event)]) -> Option<u64> {
     let mut gap_end = None;
     for &(seq, _) in rows {
         if seq > previous.saturating_add(1) {
@@ -92,7 +92,7 @@ impl EventStore {
             Order::Asc,
             None,
         );
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         self.count_read(rows.len());
         decode_rows(session_id, rows, None).0
     }
@@ -105,12 +105,7 @@ impl EventStore {
 
     /// Events with `since < seq <= through`, oldest first; none when the read fails.
     #[track_caller]
-    pub(crate) fn replay_through(
-        &self,
-        session_id: &str,
-        since: u64,
-        through: u64,
-    ) -> Vec<(u64, Event)> {
+    pub fn replay_through(&self, session_id: &str, since: u64, through: u64) -> Vec<(u64, Event)> {
         self.try_replay_through(session_id, since, through)
             .unwrap_or_else(|e| {
                 warn!(target: "acp.event_store", "replay {session_id} through {through}: {e}");
@@ -138,7 +133,7 @@ impl EventStore {
             Order::Asc,
             None,
         )?;
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         self.count_read(rows.len());
         Ok(decode_rows(session_id, rows, None).0)
     }
@@ -204,7 +199,7 @@ impl EventStore {
             Order::Asc,
             limit,
             |conn| {
-                #[cfg(test)]
+                #[cfg(any(test, debug_assertions))]
                 if self.floor_fails.load(std::sync::atomic::Ordering::SeqCst) {
                     return Err(rusqlite::Error::InvalidQuery);
                 }
@@ -282,7 +277,7 @@ impl EventStore {
 
     /// Read one coherent retained page; `None` means the expected identity changed.
     #[track_caller]
-    pub(crate) fn retained_page(
+    pub fn retained_page(
         &self,
         session_id: &str,
         since: u64,
@@ -408,7 +403,7 @@ impl EventStore {
         let recorded_at = read_recorded_at(&conn, &self.schema, session_id, &rows)?;
         let extra = extra(&conn)?;
         drop(snapshot);
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         self.count_read(rows.len());
         let (events, last_scanned_seq, has_more) = decode_rows(session_id, rows, limit);
         let page = ReplayPage {

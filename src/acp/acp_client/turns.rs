@@ -64,7 +64,7 @@ impl Default for TurnTracker {
 }
 
 impl TurnTracker {
-    pub(crate) fn set_generation(&self, generation: u64) {
+    pub fn set_generation(&self, generation: u64) {
         self.generation.store(generation, Ordering::Relaxed);
     }
 
@@ -82,13 +82,13 @@ impl TurnTracker {
         identity
     }
 
-    #[cfg(test)]
-    pub(crate) fn begin_for_test(&self) -> TurnIdentity {
+    #[cfg(any(test, debug_assertions))]
+    pub fn begin_for_test(&self) -> TurnIdentity {
         self.begin()
     }
 
-    #[cfg(test)]
-    pub(crate) fn is_cancelling(&self, identity: TurnIdentity) -> bool {
+    #[cfg(any(test, debug_assertions))]
+    pub fn is_cancelling(&self, identity: TurnIdentity) -> bool {
         *self.live() == Some((identity, Phase::Cancelling))
     }
 

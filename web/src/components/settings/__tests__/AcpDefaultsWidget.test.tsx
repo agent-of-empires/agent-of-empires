@@ -95,7 +95,7 @@ it("renders a model dropdown from the catalog, saves the selection, and prunes a
     />,
   );
   const select = await controlByLabel<HTMLSelectElement>("Default model", "select");
-  // Adapter default + two advertised models.
+  // Connector default + two advertised models.
   expect(Array.from(select.options).map((o) => o.value)).toEqual(["", "openai/gpt-5.5", "anthropic/opus"]);
   fireEvent.change(select, { target: { value: "anthropic/opus" } });
   expect(save).toHaveBeenCalledWith({ opencode: { model: "anthropic/opus" } });

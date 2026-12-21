@@ -1,5 +1,5 @@
 //! Manifest-driven pane status detection: each agent's rules
-//! (`manifests/<agent>.toml`) name a state, a screen [`region`], a priority and
+//! (`manifests/<agent>.toml`) name a state, a screen `region`, a priority and
 //! a matcher; the highest matching priority wins. The hook file is a rule too.
 
 mod adapter;
@@ -154,7 +154,7 @@ impl Detector {
         self.manifest.mode_label(screen)
     }
 
-    pub(super) fn detect<'a>(
+    pub fn detect<'a>(
         &'static self,
         screen: &'a str,
         observation: &Observation<'a>,
@@ -305,8 +305,8 @@ pub fn detect_with_manifest_source(
     })
 }
 
-#[cfg(test)]
-pub(crate) fn submitted_prompt_from_source<'a>(source: &str, line: &'a str) -> Option<&'a str> {
+#[cfg(any(test, debug_assertions))]
+pub fn submitted_prompt_from_source<'a>(source: &str, line: &'a str) -> Option<&'a str> {
     let manifest = Manifest::parse(source, adapter::PLAIN.evidence_names).expect("manifest");
     strip_prompt(&manifest, line)
 }

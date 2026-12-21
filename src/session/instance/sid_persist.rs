@@ -53,7 +53,7 @@ pub(super) mod test_support {
 /// Outcome of a CAS-guarded `agent_session_id` or `resume_intent` write.
 #[must_use]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SidWrite {
+pub enum SidWrite {
     /// Disk matched `expected_prior`; new value committed.
     Applied,
     /// Disk diverged (peer wrote between caller's read and this write);
@@ -76,7 +76,7 @@ pub(crate) enum SidWrite {
 /// Result of a capture transaction, including its committed loop breaker.
 #[must_use]
 #[derive(Debug)]
-pub(crate) struct CaptureCommit {
+pub struct CaptureCommit {
     pub(crate) outcome: SidWrite,
     /// Meaningful only when `outcome` is `Applied`; otherwise do not adopt it.
     pub(crate) failed_sid: Option<String>,
@@ -100,13 +100,13 @@ impl CaptureCommit {
 /// Caller must not touch env.
 #[must_use]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SidPersistOutcome {
+pub enum SidPersistOutcome {
     Published,
     Skip,
 }
 
 /// Compare a captured conversation with the complete snapshot read before capture.
-pub(crate) fn persist_session_to_storage(
+pub fn persist_session_to_storage(
     profile: &str,
     instance_id: &str,
     observation: &crate::session::poller::SessionIdObservation,
@@ -440,7 +440,7 @@ pub(crate) fn fork_capture_gate(
     }
 }
 
-pub(crate) fn persist_session_with_storage(
+pub fn persist_session_with_storage(
     storage: &dyn crate::session::SessionStore,
     instance_id: &str,
     observation: &crate::session::poller::SessionIdObservation,

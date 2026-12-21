@@ -46,16 +46,16 @@ mod watchdog;
 
 pub use close::CloseSessionOutcome;
 pub(crate) use commands::PromptInput;
-pub(crate) use connection::CANCEL_ESCALATION_GRACE;
+pub use connection::CANCEL_ESCALATION_GRACE;
 pub(crate) use control::ControlLoss;
 pub use delete::DeleteSessionOutcome;
 pub use errors::{is_authentication_failure, AcpError, IncompatibleAgentError};
 pub use list::{list_native_sessions, ListSessionsError};
-pub(crate) use pre_assignment::CarriedPrompts;
-pub(crate) use rate_limit::{refine_from_status, Observation, FIVE_HOUR_WINDOW_SECS};
+pub use pre_assignment::CarriedPrompts;
+pub use rate_limit::{refine_from_status, Observation, FIVE_HOUR_WINDOW_SECS};
 pub use reset::ResetSessionOutcome;
-#[cfg(test)]
-pub(crate) use resolve_command::skip_fixed_search_dirs;
+#[cfg(any(test, debug_assertions))]
+pub use resolve_command::skip_fixed_search_dirs;
 pub use resolve_command::{
     adapter_needing_setup, find_agent_binary, inject_agent_cli_env, install_pinned_adapter,
     is_bare_command, on_agent_path, resolve_agent_command, ResolvedAgentCommand, Unresolved,
@@ -140,7 +140,7 @@ pub struct AcpClient {
     _adapter_lease: Option<spawn::AdapterLease>,
     /// The detached runner this client launched, which its lease owns.
     runner_pid: Option<u32>,
-    pub(crate) native_store: Option<crate::session::ExecutionBinding>,
+    pub native_store: Option<crate::session::ExecutionBinding>,
     connection_shutdown: tokio_util::sync::CancellationToken,
     connection_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     _prime_runtime: Option<crate::process::prime::PrimeCleanupGuard>,
@@ -459,7 +459,7 @@ impl AcpClient {
     }
 
     /// A client whose command consumer runs `handle` on every command.
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     fn fake_with_consumer(
         session_id: AcpSessionId,
         mut handle: impl FnMut(ClientCmd) + Send + 'static,
@@ -505,7 +505,7 @@ impl AcpClient {
         (client, close, deletion)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     pub(crate) async fn test_flush_commands(&self) {
         let (done, flushed) = oneshot::channel();
         self.cmd_tx
@@ -525,7 +525,7 @@ impl AcpClient {
         self.runner_pid
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     pub fn with_runner_pid(mut self, pid: u32) -> Self {
         self.runner_pid = Some(pid);
         self
@@ -545,7 +545,7 @@ impl AcpClient {
     }
 
     /// Every named cancel fails its runner write.
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     pub fn fake_for_test_cancel_write_fails(
         session_id: AcpSessionId,
     ) -> (Self, mpsc::Sender<Event>) {
@@ -558,7 +558,7 @@ impl AcpClient {
 
     /// Flags whether `session/delete` was issued, answering it immediately
     /// (#1710).
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     pub fn fake_for_test_recording(
         session_id: AcpSessionId,
     ) -> (Self, mpsc::Sender<Event>, Arc<AtomicBool>) {
@@ -573,9 +573,9 @@ impl AcpClient {
         (client, event_tx, saw_delete)
     }
 
-    /// Records command names in order, answering resets with `"fresh-id"` and
-    /// deletes as unsupported (#2979).
-    #[cfg(test)]
+    /// Records command names in order, answering resets with `"fresh-id"`, deletes as
+    /// unsupported (#2979), and refuses only the mode `"refused"`.
+    #[cfg(any(test, debug_assertions))]
     pub fn fake_for_test_cmd_recording(
         session_id: AcpSessionId,
     ) -> (
@@ -587,7 +587,7 @@ impl AcpClient {
     }
 
     /// [`Self::fake_for_test_cmd_recording`] that also appends each prompt's text to `prompts`.
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     pub fn fake_for_test_cmd_recording_with_prompts(
         session_id: AcpSessionId,
         prompts: Arc<std::sync::Mutex<Vec<String>>>,
@@ -613,9 +613,13 @@ impl AcpClient {
                 }
                 ClientCmd::CancelChild { .. } => "cancel_child",
                 ClientCmd::ForceStop => "force_stop",
-                ClientCmd::SetMode { confirmed, .. } => {
+                ClientCmd::SetMode { mode_id, confirmed } => {
                     if let Some(confirmed) = confirmed {
-                        let _ = confirmed.send(Ok(()));
+                        let _ = confirmed.send(if mode_id == "refused" {
+                            Err(ModeFailure::Refused("refused".into()))
+                        } else {
+                            Ok(())
+                        });
                     }
                     "set_mode"
                 }
@@ -648,7 +652,7 @@ impl AcpClient {
     }
 
     /// Answers driven resets with the requested failure outcome.
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     pub fn fake_for_test_reset_error(
         session_id: AcpSessionId,
         outcome: ResetSessionOutcome,
@@ -1138,13 +1142,13 @@ impl AcpClient {
     }
 
     /// A client whose session is not assigned yet, as a fresh start is.
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     pub(crate) fn unassigned_for_test(mut self) -> Self {
         self.pre_assignment = Arc::new(PreAssignment::new(false));
         self
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     pub(crate) fn mark_assigned_for_test(&self) {
         self.pre_assignment.mark_assigned();
     }
@@ -1315,7 +1319,7 @@ impl AcpClient {
 
     /// Parks an approval as a permission request does, and yields what it was answered with:
     /// the decision and named option, or `None` for a cancel.
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     pub(crate) async fn test_park_approval(
         &self,
         nonce: Nonce,

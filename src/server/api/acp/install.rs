@@ -303,20 +303,20 @@ fn refusal(block: InstallBlock, adapter: Option<&str>) -> Response {
         InstallBlock::Managed => api_error(
             StatusCode::BAD_REQUEST,
             "not_npm_installable",
-            "aoe installs its own copy of this adapter when the Session starts. Retry instead.",
+            "aoe installs its own copy of this connector when the Session starts. Retry instead.",
         ),
         InstallBlock::AutoInstallOff => api_error(
             StatusCode::BAD_REQUEST,
             "not_npm_installable",
             format!(
-                "aoe runs its own copy of this adapter, and acp.auto_install_adapters is off. Run {}, then retry.",
+                "aoe runs its own copy of this connector, and acp.auto_install_adapters is off. Run {}, then retry.",
                 doctor_command(adapter.unwrap_or("<adapter>"))
             ),
         ),
         InstallBlock::Prebuilt => api_error(
             StatusCode::BAD_REQUEST,
             "not_npm_installable",
-            "aoe runs this adapter from AOE_ACP_ADAPTERS_DIR. Replace it there, or unset the variable, then retry.",
+            "aoe runs this connector from AOE_ACP_ADAPTERS_DIR. Replace it there, or unset the variable, then retry.",
         ),
     }
 }
@@ -461,8 +461,10 @@ mod tests {
         })
         .unwrap();
         let claude_npm = "npm install -g @agentclientprotocol/claude-agent-acp@latest";
-        let in_container =
-            "podman exec aoe-sandbox-sandboxe npm install -g @agentclientprotocol/claude-agent-acp@0.103.0";
+        let in_container = format!(
+            "podman exec aoe-sandbox-sandboxe npm install -g {}",
+            crate::acp::adapters::pinned_npm_spec("claude-agent-acp").unwrap()
+        );
         // Installs are off; the sandboxed session's container never ran, which wins, and aoe
         // installs its own copy of a pinned adapter for a host Session.
         for (id, agent, name, command, npm, sandboxed, container) in [
@@ -493,7 +495,7 @@ mod tests {
                 Some(claude_npm),
                 true,
                 true,
-                Some(in_container),
+                Some(in_container.as_str()),
             ),
         ] {
             let (status, body) = get(id).await;
