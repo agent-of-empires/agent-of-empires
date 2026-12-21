@@ -1008,16 +1008,28 @@ fn validate_config_dir_var(
         ),
     );
     check(
-        !integration
-            .launch
-            .as_ref()
-            .is_some_and(|launch| launch.env.contains_key(var)),
+        !launch_env_sets(integration, var),
         format!(
             "agent_integrations[{i}].{table}.config_dir_env_var must not also be a launch.env \
-             key; launch.env would move the directory the host writes hooks, trust and \
-             extension files under"
+             key or a provider env key; either would move the directory the host writes hooks, \
+             trust and extension files under"
         ),
     );
+}
+
+/// Whether `launch.env` or any provider's `env` sets `var` at launch.
+fn launch_env_sets(
+    integration: &crate::agent_integration::AgentIntegrationContribution,
+    var: &str,
+) -> bool {
+    integration
+        .launch
+        .as_ref()
+        .is_some_and(|launch| launch.env.contains_key(var))
+        || integration
+            .providers
+            .iter()
+            .any(|provider| provider.env.contains_key(var))
 }
 
 /// A reset or compact alias: `/` then ASCII letters, digits, `-` or `_`, one token.
@@ -1980,12 +1992,9 @@ fn validate_agent_extension(
             ),
         );
         check(
-            !integration
-                .launch
-                .as_ref()
-                .is_some_and(|launch| launch.env.contains_key(var)),
+            !launch_env_sets(integration, var),
             format!(
-                "agent_integrations[{i}].extension.config_dir_env_var must not also be a launch.env key"
+                "agent_integrations[{i}].extension.config_dir_env_var must not also be a launch.env key or a provider env key"
             ),
         );
     }

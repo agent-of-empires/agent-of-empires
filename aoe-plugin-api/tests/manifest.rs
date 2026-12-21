@@ -2536,6 +2536,13 @@ fn providers_share_routing_keys_and_name_safe_keys_and_paths_from_api_70() {
              mounts = [{ host_path = \"../creds\", container_path = \"c\" }]\n",
             "mounts[0]",
         ),
+        (
+            &*format!(
+                "id = \"cloud\"\nenv = {{ USE_CLOUD = \"1\", EXAMPLE_CONFIG_DIR = \"/tmp\" }}\n\
+                 [agent_integrations.launch.container_env]\nEXAMPLE_CONFIG_DIR = \"/opt/example\"\n{HOOKS}"
+            ),
+            "or a provider env key",
+        ),
     ] {
         assert!(
             invalid(70, &body(second)).iter().any(|m| m.contains(want)),
