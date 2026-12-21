@@ -188,16 +188,27 @@ const ACTIVE_SUBAGENTS_SQL: &str = "WITH g AS (
      ORDER BY g.first ASC";
 
 /// The latest snapshot of every subagent, by first announcement, after the
-/// last `AgentSwitched`, `SessionCleared` or `SessionContextReset`.
-const LATEST_SUBAGENTS_SQL: &str = "WITH g AS (
+/// last `AgentSwitched`, `SessionCleared` or `SessionContextReset`. Only while
+/// the log's last `AcpSessionAssigned` is `?2` and follows that cut: a
+/// forwarded `/clear` never changes the id, so the id alone is not enough.
+const LATEST_SUBAGENTS_SQL: &str = "WITH cut AS (
+       SELECT COALESCE(MAX(seq), 0) AS seq FROM acp_events
+       WHERE session_id = ?1
+         AND discriminant IN ('AgentSwitched', 'SessionCleared', 'SessionContextReset')),
+     g AS (
        SELECT MIN(seq) AS first, MAX(seq) AS last
        FROM acp_events
        WHERE session_id = ?1
          AND discriminant = 'SubagentUpdated'
-         AND seq > COALESCE((SELECT MAX(seq) FROM acp_events
-                             WHERE session_id = ?1
-                               AND discriminant IN ('AgentSwitched', 'SessionCleared',
-                                                    'SessionContextReset')), 0)
+         AND seq > (SELECT seq FROM cut)
+         AND EXISTS (SELECT 1 FROM acp_events a
+                     WHERE a.session_id = ?1
+                       AND a.discriminant = 'AcpSessionAssigned'
+                       AND a.seq > (SELECT seq FROM cut)
+                       AND json_extract(a.event_json, '$.AcpSessionAssigned.acp_session_id') = ?2
+                       AND a.seq = (SELECT MAX(seq) FROM acp_events
+                                    WHERE session_id = ?1
+                                      AND discriminant = 'AcpSessionAssigned'))
        GROUP BY json_extract(event_json, '$.SubagentUpdated.subagent.session_id'))
      SELECT e.event_json
      FROM g JOIN acp_events e ON e.session_id = ?1 AND e.seq = g.last
@@ -670,9 +681,17 @@ impl EventStore {
         .collect()
     }
 
-    /// Each subagent's latest snapshot, oldest first, for a fork to copy.
-    pub fn latest_subagents(&self, session_id: &str) -> rusqlite::Result<Vec<SubagentRecord>> {
-        let rows = try_query_strings(&self.conn(), LATEST_SUBAGENTS_SQL, session_id)?;
+    /// Each subagent's latest snapshot, oldest first, for a fork of ACP session `fork_from`.
+    pub fn latest_subagents(
+        &self,
+        session_id: &str,
+        fork_from: &str,
+    ) -> rusqlite::Result<Vec<SubagentRecord>> {
+        let rows = try_query_strings(
+            &self.conn(),
+            LATEST_SUBAGENTS_SQL,
+            params![session_id, fork_from],
+        )?;
         Ok(rows
             .iter()
             .filter_map(
@@ -1462,6 +1481,9 @@ mod tests {
             to: "codex".into(),
             reason: "user".into(),
         };
+        let assigned = Event::AcpSessionAssigned {
+            acp_session_id: "acp-1".into(),
+        };
         record_from(
             &store,
             "parent",
@@ -1469,13 +1491,14 @@ mod tests {
             [
                 child("old", SubagentState::Idle),
                 switched,
+                assigned.clone(),
                 child("a", SubagentState::Running),
                 child("b", SubagentState::Idle),
                 child("a", SubagentState::Idle),
             ],
         );
         let latest: Vec<_> = store
-            .latest_subagents("parent")
+            .latest_subagents("parent", "acp-1")
             .unwrap()
             .into_iter()
             .map(|c| (c.session_id, c.state))
@@ -1487,7 +1510,7 @@ mod tests {
                 ("b".to_string(), SubagentState::Idle)
             ]
         );
-        assert!(store.latest_subagents("other").unwrap().is_empty());
+        assert!(store.latest_subagents("other", "acp-1").unwrap().is_empty());
         record_from(
             &store,
             "cleared",
@@ -1495,16 +1518,49 @@ mod tests {
             [
                 child("before", SubagentState::Idle),
                 Event::SessionCleared,
+                assigned,
                 child("after", SubagentState::Idle),
             ],
         );
         let ids: Vec<_> = store
-            .latest_subagents("cleared")
+            .latest_subagents("cleared", "acp-1")
             .unwrap()
             .into_iter()
             .map(|c| c.session_id)
             .collect();
         assert_eq!(ids, ["after"]);
+    }
+
+    /// Children come back only while the parent's last assigned session is the one forked.
+    #[test]
+    fn latest_subagents_need_the_forked_conversation_to_be_current() {
+        let (_tmp, store) = open_store(1000);
+        let assigned = |id: &str| Event::AcpSessionAssigned {
+            acp_session_id: id.into(),
+        };
+        let child = Event::SubagentUpdated {
+            subagent: serde_json::from_value(serde_json::json!({
+                "session_id": "c", "parent_session_id": "root", "state": "idle"
+            }))
+            .unwrap(),
+            at: crate::time::Timestamp::now(),
+        };
+        let cases = [
+            (vec![assigned("acp-1"), child.clone()], 1),
+            (vec![assigned("acp-2"), child.clone()], 0),
+            (vec![assigned("acp-1"), child.clone(), assigned("acp-2")], 0),
+            (
+                vec![assigned("acp-1"), child.clone(), Event::SessionCleared],
+                0,
+            ),
+            (vec![child.clone()], 0),
+        ];
+        for (i, (events, expected)) in cases.into_iter().enumerate() {
+            let id = format!("p-{i}");
+            record_from(&store, &id, 1, events);
+            let found = store.latest_subagents(&id, "acp-1").unwrap().len();
+            assert_eq!(found, expected, "case {i}");
+        }
     }
 
     /// Only working children come back, in announcement order, without a

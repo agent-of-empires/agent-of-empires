@@ -403,8 +403,8 @@ impl<S: BroadcastSink> Supervisor<S> {
             self.publish_next(session_id, notice);
         }
 
-        if let (Some(_), Some(parent)) = (&config.fork_from, &req.fork_parent_session_id) {
-            match self.sink.latest_subagents(parent) {
+        if let (Some(fork_from), Some(parent)) = (&config.fork_from, &req.fork_parent_session_id) {
+            match self.sink.latest_subagents(parent, fork_from) {
                 Ok(children) => config.fork_children = children,
                 Err(error) => {
                     let error =

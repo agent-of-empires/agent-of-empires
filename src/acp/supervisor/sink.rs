@@ -118,7 +118,11 @@ pub trait BroadcastSink: Send + Sync + 'static {
         Vec::new()
     }
     /// Each subagent's latest snapshot, oldest first, for a fork to copy.
-    fn latest_subagents(&self, _session_id: &str) -> rusqlite::Result<Vec<SubagentRecord>> {
+    fn latest_subagents(
+        &self,
+        _session_id: &str,
+        _fork_from: &str,
+    ) -> rusqlite::Result<Vec<SubagentRecord>> {
         Ok(Vec::new())
     }
     /// Every subagent the log holds, read before each launch.
@@ -620,8 +624,12 @@ impl BroadcastSink for ChannelSink {
         self.flushed_store().open_subagents(session_id)
     }
 
-    fn latest_subagents(&self, session_id: &str) -> rusqlite::Result<Vec<SubagentRecord>> {
-        self.flushed_store().latest_subagents(session_id)
+    fn latest_subagents(
+        &self,
+        session_id: &str,
+        fork_from: &str,
+    ) -> rusqlite::Result<Vec<SubagentRecord>> {
+        self.flushed_store().latest_subagents(session_id, fork_from)
     }
 
     fn logged_subagent_ids(&self, session_id: &str) -> std::collections::HashSet<String> {
