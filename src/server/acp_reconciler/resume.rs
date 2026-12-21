@@ -442,9 +442,8 @@ async fn report_spawn_failure(
         &target.source_profile,
         target.lifecycle_generation,
         message,
-        target
-            .scheduled_wake
-            .then_some(crate::acp::state::StartupCause::ScheduledWakeFailed),
+        None,
+        target.scheduled_wake,
     )
     .await;
 }
@@ -569,10 +568,8 @@ async fn build_spawn_request(
                 &target.source_profile,
                 target.lifecycle_generation,
                 message,
-                target
-                    .scheduled_wake
-                    .then_some(crate::acp::state::StartupCause::ScheduledWakeFailed)
-                    .or_else(|| crate::session::SandboxLoginUnsupported::cause_of(&e)),
+                crate::session::SandboxLoginUnsupported::cause_of(&e),
+                target.scheduled_wake,
             )
             .await;
             return Err(if published {

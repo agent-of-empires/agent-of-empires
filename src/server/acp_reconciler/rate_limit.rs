@@ -670,7 +670,7 @@ async fn release_for_due_schedule(
 #[cfg(test)]
 mod tests {
     use super::super::test_fixtures::{
-        enable_auto_resume, queued_prompt, startup_errors, test_state, Tick,
+        enable_auto_resume, newest_startup_cause, queued_prompt, startup_errors, test_state, Tick,
     };
     use super::*;
     use crate::acp::Event;
@@ -921,11 +921,9 @@ mod tests {
                     .get(id)
                     == Some(&ParkRelease::Scheduled)
             );
-            state.acp_supervisor.publish_startup_error_with_cause(
-                id,
-                "adapter failed".into(),
-                Some(crate::acp::state::StartupCause::ScheduledWakeFailed),
-            );
+            state
+                .acp_supervisor
+                .publish_launch_error(id, "adapter failed".into(), None, true);
             let park = state.acp_event_store.rate_limit_park(id).unwrap();
             assert_eq!(park.scheduled_wake_failures, count);
             assert!(park.last_scheduled_wake_failure_ms.is_some());
@@ -1029,6 +1027,33 @@ mod tests {
         let park = state.acp_event_store.rate_limit_park(id).unwrap();
         assert_eq!(park.scheduled_wake_failures, 1, "{log}");
         assert!(park.last_scheduled_wake_failure_ms.is_some());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_scheduled_wake_keeps_its_cause_and_charges_the_budget() {
+        use crate::session::test_support::{sandbox_needing_login, unset_claude_auth_routes};
+
+        let id = "scheduled-login-unsupported";
+        let (home, state, _project) = parked(id, 0).await;
+        let _auth = unset_claude_auth_routes();
+        enable_auto_resume(false);
+        sandbox_needing_login(home.path(), &mut state.instances.write().await[0]);
+        crate::session::config::update_config(|c| {
+            c.sandbox.container_runtime = crate::session::ContainerRuntimeName::AppleContainer;
+        })
+        .unwrap();
+        save_due_schedule(&state).await;
+        crate::server::test_support::seed_native_rows_for_test(&state).await;
+        let mut tick = Tick::default();
+        tick.attempted.insert(id.into());
+        tick.run_with_rate_limit_pass_due(&state).await;
+        assert_eq!(
+            newest_startup_cause(&state, id),
+            Some(crate::acp::state::StartupCause::SandboxLoginUnsupported)
+        );
+        let park = state.acp_event_store.rate_limit_park(id).unwrap();
+        assert_eq!(park.scheduled_wake_failures, 1);
     }
 
     #[tokio::test]

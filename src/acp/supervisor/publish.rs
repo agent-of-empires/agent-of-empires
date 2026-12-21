@@ -45,7 +45,26 @@ impl<S: BroadcastSink> Supervisor<S> {
         message: String,
         cause: Option<StartupCause>,
     ) {
-        self.publish_next(session_id, &Event::AgentStartupError { message, cause });
+        self.publish_launch_error(session_id, message, cause, false);
+    }
+
+    /// As [`Self::publish_startup_error_with_cause`]; `scheduled_wake` marks a launch that ran
+    /// only to deliver a due scheduled prompt.
+    pub fn publish_launch_error(
+        &self,
+        session_id: &str,
+        message: String,
+        cause: Option<StartupCause>,
+        scheduled_wake: bool,
+    ) {
+        self.publish_next(
+            session_id,
+            &Event::AgentStartupError {
+                message,
+                cause,
+                scheduled_wake,
+            },
+        );
     }
 
     /// Allocate a startup error's seq and queue it while `claim` holds, checked under the
@@ -59,7 +78,11 @@ impl<S: BroadcastSink> Supervisor<S> {
         cause: Option<StartupCause>,
         claim: crate::acp::startup_claim::StartupErrorClaim<'_>,
     ) -> Option<Persisted> {
-        let event = Event::AgentStartupError { message, cause };
+        let event = Event::AgentStartupError {
+            message,
+            cause,
+            scheduled_wake: false,
+        };
         #[cfg(any(test, debug_assertions))]
         super::sink::blocking_io(|| {
             crate::acp::startup_claim::retry_test_gate::BlockingGate::wait(&format!(

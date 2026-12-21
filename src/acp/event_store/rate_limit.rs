@@ -151,7 +151,9 @@ impl EventStore {
             return Some(None);
         };
         match decode_logged(&json, session_id, "unassigned_startup_error")? {
-            Event::AgentStartupError { message, cause } => Some(Some((message, created_at, cause))),
+            Event::AgentStartupError { message, cause, .. } => {
+                Some(Some((message, created_at, cause)))
+            }
             _ => None,
         }
     }
@@ -242,16 +244,15 @@ impl EventStore {
             params![session_id, anchor_seq],
             |row| row.get::<_, Option<i64>>(0),
         )?;
-        let (last_scheduled_wake_failure_ms, scheduled_wake_failures) = conn
-            .query_row(
-                "SELECT MAX(created_at), COUNT(*)
+        let (last_scheduled_wake_failure_ms, scheduled_wake_failures) = conn.query_row(
+            "SELECT MAX(created_at), COUNT(*)
                  FROM acp_events
                  WHERE session_id = ?1 AND seq > ?2
                    AND discriminant = 'AgentStartupError'
-                   AND json_extract(event_json, '$.AgentStartupError.cause.kind') = 'scheduled_wake_failed'",
-                params![session_id, park_seq],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )?;
+                   AND json_extract(event_json, '$.AgentStartupError.scheduled_wake') = 1",
+            params![session_id, park_seq],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
         let provenance = latest_reset_provenance(&conn, session_id)?;
         let observed_at_ms = provenance
             .as_ref()
