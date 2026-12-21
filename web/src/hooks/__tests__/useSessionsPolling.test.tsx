@@ -14,7 +14,7 @@ import {
   setServerDown,
   useAuthLockout,
 } from "../../lib/connectionState";
-import { RESUME_HIDDEN_MIN_MS } from "../domEvents";
+import { RESUME_DIAL_GRACE_MS, RESUME_HIDDEN_MIN_MS } from "../domEvents";
 
 const GAP = 3000;
 const DEADLINE = 15000;
@@ -170,11 +170,12 @@ describe("useSessions polling", () => {
     },
   );
 
-  it("a page returning from a short hide leaves a hanging read in flight", async () => {
+  it("a page returning from a short hide drops the hanging read and reads now", async () => {
     vi.mocked(fetchSessions)
       .mockResolvedValueOnce(envelope(["initial"], 1n))
-      .mockImplementationOnce(() => new Promise(() => {}));
-    renderHook(() => useSessions());
+      .mockImplementationOnce(() => new Promise(() => {}))
+      .mockResolvedValue(envelope(["fresh"], 3n));
+    const { result } = renderHook(() => useSessions());
     await settle();
     await settle(GAP);
     expect(fetchSessions).toHaveBeenCalledTimes(2);
@@ -186,9 +187,76 @@ describe("useSessions polling", () => {
     });
     await settle(RESUME_HIDDEN_MIN_MS - 1);
     act(() => document.dispatchEvent(new Event("visibilitychange")));
-    window.dispatchEvent(new Event("pageshow"));
+    expect(fetchSessions).toHaveBeenCalledTimes(3);
+    expect(vi.mocked(fetchSessions).mock.calls[1]![0]!.aborted).toBe(true);
+    await settle();
+    expect(ids(result)).toEqual(["fresh"]);
+  });
+
+  it("a resume burst within RESUME_DIAL_GRACE_MS yields exactly one new read", async () => {
+    vi.mocked(fetchSessions)
+      .mockResolvedValueOnce(envelope(["initial"], 1n))
+      .mockImplementation(() => new Promise(() => {}));
+    renderHook(() => useSessions());
+    await settle();
+    await settle(GAP);
     expect(fetchSessions).toHaveBeenCalledTimes(2);
-    expect(vi.mocked(fetchSessions).mock.calls[1]![0]!.aborted).toBe(false);
+    await settle(RESUME_DIAL_GRACE_MS);
+    expect(fetchSessions).toHaveBeenCalledTimes(2);
+
+    act(() => {
+      Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+      document.dispatchEvent(new Event("visibilitychange"));
+      Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    expect(fetchSessions).toHaveBeenCalledTimes(3);
+    expect(vi.mocked(fetchSessions).mock.calls[1]![0]!.aborted).toBe(true);
+    await settle(RESUME_DIAL_GRACE_MS - 1);
+    act(() => window.dispatchEvent(new Event("pageshow")));
+    expect(fetchSessions).toHaveBeenCalledTimes(3);
+  });
+
+  it("a resume with no read in flight and the Daemon up starts a fresh read", async () => {
+    vi.mocked(fetchSessions)
+      .mockResolvedValueOnce(envelope(["initial"], 1n))
+      .mockResolvedValue(envelope(["fresh"], 2n));
+    const { result } = renderHook(() => useSessions());
+    await settle();
+    expect(fetchSessions).toHaveBeenCalledTimes(1);
+    await settle(RESUME_DIAL_GRACE_MS);
+
+    act(() => window.dispatchEvent(new Event("pageshow")));
+    expect(fetchSessions).toHaveBeenCalledTimes(2);
+    await settle();
+    expect(ids(result)).toEqual(["fresh"]);
+  });
+
+  it("dedupes a resume right after a read started", async () => {
+    vi.mocked(fetchSessions).mockResolvedValue(envelope(["initial"], 1n));
+    renderHook(() => useSessions());
+    await settle();
+    expect(fetchSessions).toHaveBeenCalledTimes(1);
+
+    act(() => window.dispatchEvent(new Event("pageshow")));
+    expect(fetchSessions).toHaveBeenCalledTimes(1);
+  });
+
+  it("an online event within RESUME_DIAL_GRACE_MS of a read starting drops it and reads now", async () => {
+    vi.mocked(fetchSessions)
+      .mockResolvedValueOnce(envelope(["initial"], 1n))
+      .mockImplementationOnce(() => new Promise(() => {}))
+      .mockResolvedValue(envelope(["fresh"], 3n));
+    const { result } = renderHook(() => useSessions());
+    await settle();
+    await settle(GAP);
+    expect(fetchSessions).toHaveBeenCalledTimes(2);
+
+    act(() => window.dispatchEvent(new Event("online")));
+    expect(fetchSessions).toHaveBeenCalledTimes(3);
+    expect(vi.mocked(fetchSessions).mock.calls[1]![0]!.aborted).toBe(true);
+    await settle();
+    expect(ids(result)).toEqual(["fresh"]);
   });
 
   it("retries an unreachable read whose deadline expired while the page was hidden", async () => {
@@ -341,6 +409,7 @@ describe("useSessions polling", () => {
     await settle(GAP);
     expect(fetchSessions).toHaveBeenCalledTimes(2);
     expect(isServerDown()).toBe(false);
+    await settle(RESUME_DIAL_GRACE_MS);
 
     act(() => window.dispatchEvent(new Event("offline")));
     expect(fetchSessions).toHaveBeenCalledTimes(2);

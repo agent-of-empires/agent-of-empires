@@ -164,6 +164,9 @@ pub enum SupervisorError {
     Acp(#[from] AcpError),
     #[error("agent {0:?} not in registry")]
     UnknownAgent(String),
+    /// The bundled `aoe-agent` adapter was retired; the user picks another agent.
+    #[error("the bundled agent {0:?} was retired; pick another agent for this session")]
+    AgentRetired(String),
     /// Registered, but refused by `[acp] allowed_agents` (a 403, not a 400).
     #[error(
         "agent {0:?} is not permitted by [acp] allowed_agents; ask the operator to allow it or pick a permitted agent"
@@ -339,6 +342,8 @@ pub struct Supervisor<S: BroadcastSink> {
     incompatible_binaries: Arc<std::sync::Mutex<HashMap<String, String>>>,
     /// Sessions the reconciler must fresh-spawn next tick, bypassing its `attempted` guard.
     force_respawn: SharedSet,
+    /// Successful restarts reset the reconciler budget without scheduling a launch.
+    restart_budget_resets: std::sync::Mutex<HashSet<String>>,
     /// Sessions whose worker failed before establishing a session.
     startup_failures: SharedSet,
     /// Explicit starts that ended in a retry; the reconciler lets them past the container hold once more.
@@ -357,6 +362,8 @@ pub struct Supervisor<S: BroadcastSink> {
 pub struct ResumeReservation {
     lease: Lease,
     pub expected_lifecycle_generation: Option<u64>,
+    /// Set only after the explicit restart has secured the next turn on disk.
+    pub manual_rate_limit_resume: Option<crate::time::Timestamp>,
     attach_record: Option<Box<crate::process::worker_registry::WorkerRecord>>,
     lifecycle: Arc<std::sync::Mutex<LifecycleTable>>,
     notify: Arc<tokio::sync::Notify>,
@@ -668,6 +675,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             respawn_pending: Arc::default(),
             incompatible_binaries: Arc::default(),
             force_respawn: Arc::default(),
+            restart_budget_resets: Default::default(),
             startup_failures: Arc::default(),
             explicit_retries: Arc::default(),
             rate_limit_wake: Arc::default(),
@@ -723,6 +731,14 @@ impl<S: BroadcastSink> Supervisor<S> {
     /// Resolves after a worker ended on a rate limit; one wake is kept if nobody was waiting.
     pub async fn rate_limit_parked(&self) {
         self.rate_limit_wake.notified().await;
+    }
+
+    pub fn note_restart_succeeded(&self, session_id: &str) {
+        lock_recover(&self.restart_budget_resets).insert(session_id.to_owned());
+    }
+
+    pub fn take_restart_budget_resets(&self) -> HashSet<String> {
+        std::mem::take(&mut *lock_recover(&self.restart_budget_resets))
     }
 
     pub fn take_startup_failures(&self) -> Vec<String> {
@@ -1270,6 +1286,10 @@ impl<S: BroadcastSink> Supervisor<S> {
             carried,
             requests: Arc::clone(&self.restart_requests),
         })
+    }
+
+    pub fn restart_in_progress(&self, session_id: &str) -> bool {
+        lock_recover(&self.restart_requests).contains_key(session_id)
     }
 
     /// Serialize with resume admission, then cancel any restart that has not settled yet.

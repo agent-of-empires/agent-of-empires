@@ -120,12 +120,11 @@ impl HomeView {
             }
         }
         let Some(input_pane) = input_pane else {
-            let message = if self.session_feed.version_mismatch().is_some() {
-                "Restart the Daemon to use Live Send with this version of AoE."
-            } else {
-                "Could not confirm the terminal pane. Open live send again."
-            };
-            self.info_dialog = Some(InfoDialog::new("Live send failed", message));
+            let message = self.session_feed.version_mismatch().map_or_else(
+                || "Could not confirm the terminal pane. Open live send again.".to_owned(),
+                |m| m.advice(),
+            );
+            self.info_dialog = Some(InfoDialog::new("Live send failed", &message));
             return Err(());
         };
         let inst = match self.get_instance(session_id) {

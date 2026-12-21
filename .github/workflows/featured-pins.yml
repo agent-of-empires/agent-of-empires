@@ -105,7 +105,7 @@ jobs:
     name: Open or update the pin PR for ${{ matrix.id }}
     needs: pin
     if: github.repository == 'agent-of-empires/agent-of-empires' && github.ref == 'refs/heads/main'
-    runs-on: ${{ vars.RUNS_ON_DISABLED == 'true' && 'ubuntu-latest' || format('runs-on={0}-featured-pins-publish-{1}/runner=2cpu-linux-x64/family=m8a+c8i+m8i+c7i+m7i/image=ubuntu26-full-x64/volume=80gb:125mbs/extras=s3-cache', github.run_id, github.run_attempt) }}
+    runs-on: ${{ vars.RUNS_ON_DISABLED == 'true' && 'ubuntu-latest' || format('runs-on={0}-featured-pins-publish-{1}/runner=1cpu-linux-x64/family=m8a+c8i+m8i+c7i+m7i/image=ubuntu26-full-x64/volume=125mbs', github.run_id, github.run_attempt) }}
     permissions:
       contents: read
     strategy:
@@ -116,7 +116,6 @@ jobs:
       group: featured-pins-${{ matrix.id }}
       cancel-in-progress: false
     steps:
-      - uses: runs-on/action@v2.7.1
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false

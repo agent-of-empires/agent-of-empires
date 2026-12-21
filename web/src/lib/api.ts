@@ -1420,6 +1420,8 @@ export interface PluginPage {
   placement?: "header" | "sidebar";
   /** The page's `openSession` opens a split view with that session. Absent on older daemons. */
   split_view?: boolean;
+  /** The page may load `https:` images, as a featured plugin's may. Absent on older daemons. */
+  web_images?: boolean;
   /** The page's `visible_when` setting is off: no list shows it, and its URL still opens it. Absent on older daemons. */
   hidden?: boolean;
   /** Changes when an update replaces the page's file. Absent on older daemons, or when the file can't be read. */
@@ -4841,8 +4843,15 @@ export interface SpeechConnectRequest {
 export type SpeechRefusal = { ok: false; code: string | null; message: string | null };
 export type SpeechConnectResult = { ok: true; connection: SpeechConnection; seconds: number } | SpeechRefusal;
 
-export function fetchSpeech(): Promise<SpeechStatus | null> {
-  return fetchJson<SpeechStatus>("/api/speech");
+/** `"refused"` where this Daemon offers no speech, as in CityHall mode; `null` when it did not answer. */
+export async function fetchSpeech(): Promise<SpeechStatus | "refused" | null> {
+  try {
+    const reply = await fetch("/api/speech");
+    if (reply.status === 403) return "refused";
+    return reply.ok ? ((await reply.json()) as SpeechStatus) : null;
+  } catch {
+    return null;
+  }
 }
 
 export async function fetchSpeechModels(): Promise<string[] | null> {
@@ -4851,16 +4860,27 @@ export async function fetchSpeechModels(): Promise<string[] | null> {
 
 /** Tests the connection; the Daemon saves it only when it works. */
 export function connectSpeech(request: SpeechConnectRequest): Promise<SpeechConnectResult> {
-  return changeSpeech(jsonInit("PUT", request));
+  return askSpeech("/api/speech", jsonInit("PUT", request));
 }
 
 export function forgetSpeech(): Promise<{ ok: true } | SpeechRefusal> {
-  return changeSpeech({ method: "DELETE" });
+  return askSpeech("/api/speech", { method: "DELETE" });
 }
 
-async function changeSpeech<T>(init: RequestInit): Promise<({ ok: true } & T) | SpeechRefusal> {
+export type SpeechText = { ok: true; text: string } | SpeechRefusal;
+
+/** `hints` are words to expect, such as names. */
+export function transcribeSpeech(wav: Blob, hints: string[]): Promise<SpeechText> {
+  return askSpeech("/api/speech/transcriptions", {
+    method: "POST",
+    headers: { "Content-Type": "audio/wav", "AoE-Speech-Hints": encodeURIComponent(hints.join("\n")) },
+    body: wav,
+  });
+}
+
+async function askSpeech<T>(url: string, init: RequestInit): Promise<({ ok: true } & T) | SpeechRefusal> {
   try {
-    const reply = await fetch("/api/speech", init);
+    const reply = await fetch(url, init);
     const payload = ((await reply.json().catch(() => null)) as Payload | null) ?? {};
     if (reply.ok) return { ok: true, ...(payload as unknown as T) };
     const code = reply.headers.get("aoe-error-code") ?? stringField(payload, "error") ?? null;

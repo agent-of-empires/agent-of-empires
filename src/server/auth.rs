@@ -926,11 +926,15 @@ pub async fn auth_middleware(
         if let Some(remaining_secs) = state.rate_limiter.check_locked_any(client_ip).await {
             return rate_limited_response(remaining_secs);
         }
-        tracing::trace!(target: "auth.middleware", path = %request.uri().path(), why, "credential-free route");
+        tracing::trace!(target: "auth.middleware", path = %super::router::log_route(&request), why, "credential-free route");
         request
             .extensions_mut()
             .insert(CredentialFreeCaller(client_ip));
         return next.run(request).await;
+    }
+    // The refusals below log the path, and this one may hold a key.
+    if super::api::plugin_files::is_page_file_path(request.uri().path()) {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
     }
 
     // Trace structured view ws specifically so we can see whether the browser ever reached

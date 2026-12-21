@@ -165,9 +165,8 @@ export function SwitchAgentModal({
           </>
         ) : (
           <>
-            Hand this session off from {currentAgent ?? "the current agent"} to a different installed ACP backend,
-            keeping the transcript. We will pre-fill the composer with a recap of the recent turns for you to review
-            before sending.
+            Hand this session off from {currentAgent ?? "the current agent"} to a different installed Agent, keeping the
+            transcript. We will pre-fill the composer with a recap of the recent turns for you to review before sending.
           </>
         )}
       </p>

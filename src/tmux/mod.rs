@@ -4659,7 +4659,7 @@ pub(crate) mod tests {
             ["claude", "codex", "plugin-agent"]
         );
 
-        let bundle = crate::acp::quickstart::BUNDLED_AGENT;
+        let bundle = "custom";
         let custom = |command: &str| crate::session::config::SessionConfig {
             custom_agents: [bundle, "other"]
                 .map(|name| (name.to_owned(), command.to_owned()))

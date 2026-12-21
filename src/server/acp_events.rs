@@ -1900,6 +1900,7 @@ impl RetryStartingGuard {
             E::Acp(_) | E::InvalidAgentCommand(_) => true,
             E::UnknownSession(_)
             | E::UnknownAgent(_)
+            | E::AgentRetired(_)
             | E::AgentNotAllowed(_)
             | E::AlreadyRunning(_)
             | E::RestartInProgress(_)

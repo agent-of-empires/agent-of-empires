@@ -380,7 +380,7 @@ fn spawn_enabled_worker(
                 tracing::warn!(target: "acp.switch", session = %session_id, %message,
                     "deferred structured launch failed");
                 publish_startup_error_with_cause_if_current(&state, &session_id,
-                    &expected.source_profile, expected.lifecycle_generation, message, cause)
+                    &expected.source_profile, expected.lifecycle_generation, message, cause, false)
                     .await;
                 return;
             }
@@ -2455,12 +2455,13 @@ pub(crate) async fn publish_startup_error_if_current(
     message: String,
 ) -> bool {
     publish_startup_error_with_cause_if_current(
-        state, session_id, profile, generation, message, None,
+        state, session_id, profile, generation, message, None, false,
     )
     .await
 }
 
-/// As [`publish_startup_error_if_current`], naming the cause for clients that act on it.
+/// As [`publish_startup_error_if_current`], naming the cause for clients that act on it;
+/// `scheduled_wake` marks a launch that ran only to deliver a due scheduled prompt.
 pub(crate) async fn publish_startup_error_with_cause_if_current(
     state: &Arc<AppState>,
     session_id: &str,
@@ -2468,6 +2469,7 @@ pub(crate) async fn publish_startup_error_with_cause_if_current(
     generation: u64,
     message: String,
     cause: Option<StartupCause>,
+    scheduled_wake: bool,
 ) -> bool {
     let _namespace = state.profile_namespace.read().await;
     let _instance = state.instance_lock(session_id).await.lock_owned().await;
@@ -2484,7 +2486,7 @@ pub(crate) async fn publish_startup_error_with_cause_if_current(
     if current {
         state
             .acp_supervisor
-            .publish_startup_error_with_cause(session_id, message, cause);
+            .publish_launch_error(session_id, message, cause, scheduled_wake);
     }
     current
 }
@@ -2505,6 +2507,7 @@ pub(crate) async fn publish_login_required_if_current(
         generation,
         blocked.to_string(),
         Some(blocked.startup_cause()),
+        false,
     )
     .await
 }

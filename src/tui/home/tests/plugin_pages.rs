@@ -150,20 +150,32 @@ fn a_page_takes_keys_only_while_its_row_is_selected() {
 }
 
 /// Without a question, Restart must not end a program that runs by now.
-#[test]
+#[tokio::test]
 #[serial]
-fn restart_on_a_row_shown_as_not_running_only_opens_the_page() {
-    require_tmux!();
+async fn restart_on_a_row_shown_as_not_running_only_opens_the_page() {
+    use crate::daemon::{DaemonClient, PluginPageTerminalBody};
+    let (sent, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let open = axum::routing::post(
+        |axum::Json(body): axum::Json<PluginPageTerminalBody>| async move {
+            sent.send(body.restart).unwrap();
+        },
+    );
+    let app = axum::Router::new().route("/api/plugins/{id}/pages/{page}/terminal", open);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
     let mut env = env_with_rows();
+    let client = DaemonClient::new(&url, None).unwrap();
+    env.view.session_feed.connect_for_test(client);
     env.view.refresh_projection_presentation();
-    let pane = running_program();
-    open_desks(&mut env, &pane);
+    select_row(&mut env, "Desks");
     env.view.restart_plugin_view();
     assert!(env.view.confirm_dialog.is_none());
-    // A restart would have replaced the opening that is under way.
-    env.view.take_plugin_page();
-    let live = env.view.live_send.as_ref().expect("the running view opens");
-    assert_eq!(live.tmux_name, pane.name());
+    let wait = std::time::Duration::from_secs(10);
+    let restart = tokio::time::timeout(wait, requests.recv()).await;
+    assert_eq!(restart.unwrap(), Some(false));
+    server.abort();
 }
 
 #[test]

@@ -2,7 +2,7 @@
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useState } from "react";
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 
 import type {
   PluginInstallPreviewResult,
@@ -179,6 +179,22 @@ describe("installed plugins", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
     await screen.findByTestId("plugin-aoe.status");
     expect(screen.queryByText("Failed to load plugins.")).toBeNull();
+  });
+
+  it("a read still on its way when a toggle lands does not bring back the old list", async () => {
+    api.fetchPlugins.mockResolvedValueOnce(list([EXAMPLE]));
+    const { result } = renderHook(() => usePluginList());
+    await waitFor(() => expect(result.current.data).not.toBeNull());
+    const old = Promise.withResolvers<PluginListResponse>();
+    api.fetchPlugins.mockReturnValueOnce(old.promise);
+    let read: Promise<unknown> = Promise.resolve();
+    act(() => void (read = result.current.reload()));
+    act(() => result.current.setData(list([{ ...EXAMPLE, enabled: true }])));
+    await act(async () => {
+      old.resolve(list([EXAMPLE]));
+      await read;
+    });
+    expect(result.current.data?.plugins[0].enabled).toBe(true);
   });
 
   it("a row opens the plugin's own page with only its settings", async () => {

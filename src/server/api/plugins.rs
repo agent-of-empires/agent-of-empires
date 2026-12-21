@@ -17,6 +17,7 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use super::plugin_files::{page_files_address, page_files_source, PAGE_FILES_PREFIX};
 use super::{api_error, AppState};
 use crate::daemon::{
     ApplyUpdateBody, InstallPreviewBody, PluginJob, PluginJobAccepted, PluginJobKind, PluginJobLog,
@@ -205,11 +206,25 @@ const PLUGIN_PAGE_CSP: &str = "sandbox allow-scripts allow-downloads; default-sr
 /// Lets a link the user clicks open a normal tab. The dashboard gives its iframe the same tokens.
 const PLUGIN_PAGE_LINK_TOKENS: &str = "allow-popups allow-popups-to-escape-sandbox";
 
-fn plugin_page_csp(opens_links: bool) -> Cow<'static, str> {
-    if !opens_links {
-        return Cow::Borrowed(PLUGIN_PAGE_CSP);
+fn plugin_page_csp(opens_links: bool, files: Option<&str>, web_images: bool) -> Cow<'static, str> {
+    let mut csp = Cow::Borrowed(PLUGIN_PAGE_CSP);
+    if opens_links {
+        csp = Cow::Owned(csp.replacen(';', &format!(" {PLUGIN_PAGE_LINK_TOKENS};"), 1));
     }
-    Cow::Owned(PLUGIN_PAGE_CSP.replacen(';', &format!(" {PLUGIN_PAGE_LINK_TOKENS};"), 1))
+    if let Some(files) = files {
+        let csp_with_files = csp
+            .replace("'unsafe-inline'", &format!("'unsafe-inline' {files}"))
+            .replacen(
+                "img-src ",
+                &format!("font-src {files}; img-src {files} "),
+                1,
+            );
+        csp = Cow::Owned(csp_with_files);
+    }
+    if web_images {
+        csp = Cow::Owned(csp.replacen("img-src ", "img-src https: ", 1));
+    }
+    csp
 }
 
 fn declares_browser_open(manifest: &aoe_plugin_api::PluginManifest) -> bool {
@@ -490,17 +505,43 @@ pub async fn serve_plugin_page(
     ) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let csp = plugin_page_csp(declares_browser_open(&plugin.manifest));
-    let resolved = tokio::task::spawn_blocking(move || {
-        resolve_plugin_file(&dir, &rel, aoe_plugin_api::page_entry_path_ok)
+    let opens_links = declares_browser_open(&plugin.manifest);
+    // Featured vouches for the files hashed at load: a page changed in place since is not that release.
+    let vouched = plugin
+        .loads_web_images(&page_id)
+        .then(|| registry.page_revision(&plugin::view::page_url(&id, &page_id)))
+        .flatten()
+        .map(str::to_string);
+    let resolved = tokio::task::spawn_blocking({
+        let registry = registry.clone();
+        let page_id = page_id.clone();
+        move || {
+            let path = resolve_plugin_file(&dir, &rel, aoe_plugin_api::page_entry_path_ok)?;
+            let plugin = registry.get(&id)?;
+            let files = plugin
+                .manifest
+                .page_files(&page_id)
+                .and_then(|folder| registry.page_folder(plugin, folder))
+                .map(|folder| page_files_address(&id, folder.key()));
+            Some((path, files))
+        }
     })
     .await;
-    let Ok(Some(path)) = resolved else {
+    let Ok(Some((path, files))) = resolved else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    let files_source = files
+        .as_deref()
+        .and_then(|address| page_files_source(&headers, &uri, address));
     match tokio::fs::read(&path).await {
         Ok(mut bytes) => {
+            let web_images = vouched
+                .is_some_and(|revision| revision == plugin.page_revision_of(&page_id, &bytes));
+            let csp = plugin_page_csp(opens_links, files_source.as_deref(), web_images);
             inline_page_bridge(&mut bytes);
+            if let (Some(address), Ok(html)) = (files, std::str::from_utf8(&bytes)) {
+                bytes = html.replace(PAGE_FILES_PREFIX, &address).into_bytes();
+            }
             // With a ticket every address is new, so a copy would never be used again.
             if uri.query().is_some() {
                 plugin_page_response_with(bytes, &csp)
@@ -2680,13 +2721,19 @@ mod tests {
             .route(
                 "/page",
                 axum::routing::get(|| async {
-                    plugin_page_response_with(b"<p>hi</p>".to_vec(), &plugin_page_csp(false))
+                    plugin_page_response_with(
+                        b"<p>hi</p>".to_vec(),
+                        &plugin_page_csp(false, None, false),
+                    )
                 }),
             )
             .route(
-                "/page-with-links",
+                "/page-with-both",
                 axum::routing::get(|| async {
-                    plugin_page_response_with(b"<p>hi</p>".to_vec(), &plugin_page_csp(true))
+                    plugin_page_response_with(
+                        b"<p>hi</p>".to_vec(),
+                        &plugin_page_csp(true, None, true),
+                    )
                 }),
             )
             .route("/other", axum::routing::get(|| async { "ok" }))
@@ -2702,10 +2749,10 @@ mod tests {
                 "SAMEORIGIN",
             ),
             (
-                "/page-with-links",
+                "/page-with-both",
                 "sandbox allow-scripts allow-downloads allow-popups allow-popups-to-escape-sandbox; \
                  default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; \
-                 img-src data: blob:; media-src data: blob:; connect-src 'none'; form-action 'none'; \
+                 img-src https: data: blob:; media-src data: blob:; connect-src 'none'; form-action 'none'; \
                  base-uri 'none'; frame-ancestors 'self'",
                 "SAMEORIGIN",
             ),
@@ -2904,15 +2951,20 @@ id = "voice"
 
     /// Install each `(id, granted)` plugin declaring `pages`, each served as `<p>{id}</p>`.
     fn install_page_plugins(plugins: &[(&str, bool)], pages: &[&str]) {
+        install_pages(plugins, pages, 16, "");
+    }
+
+    fn install_pages(plugins: &[(&str, bool)], pages: &[&str], api: u32, page_keys: &str) {
         let mut config = Config::default();
         for &(id, granted) in plugins {
-            let mut manifest =
-                format!("id = \"{id}\"\nname = \"Board\"\nversion = \"1.0.0\"\napi_version = 16\n");
+            let mut manifest = format!(
+                "id = \"{id}\"\nname = \"Board\"\nversion = \"1.0.0\"\napi_version = {api}\n"
+            );
             let dir = crate::plugin::plugins_dir().unwrap().join(id);
             std::fs::create_dir_all(dir.join("dist")).unwrap();
             for page in pages {
                 manifest.push_str(&format!(
-                    "\n[[ui]]\nslot = \"page\"\nid = \"{page}\"\ntitle = \"Board\"\nentry = \"dist/{page}.html\"\n"
+                    "\n[[ui]]\nslot = \"page\"\nid = \"{page}\"\ntitle = \"Board\"\nentry = \"dist/{page}.html\"\n{page_keys}"
                 ));
                 std::fs::write(
                     dir.join(format!("dist/{page}.html")),
@@ -3470,6 +3522,208 @@ id = "voice"
         assert_eq!(ticketed[header::CACHE_CONTROL], "private, no-store");
     }
 
+    /// Asks the real router for `path`, as a signed-in browser or without any sign-in.
+    async fn ask(
+        app: &axum::Router,
+        signed_in: bool,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+    ) -> (StatusCode, axum::http::HeaderMap, String) {
+        use tower::ServiceExt;
+        let mut req = axum::http::Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", "127.0.0.1:8080");
+        if signed_in {
+            req = req.header("cookie", "aoe_token=secret-token");
+        }
+        for (name, value) in headers {
+            req = req.header(*name, *value);
+        }
+        let peer = std::net::SocketAddr::from(([203, 0, 113, 7], 5555));
+        let req = req
+            .extension(axum::extract::ConnectInfo(peer))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let (parts, body) = app.clone().oneshot(req).await.unwrap().into_parts();
+        let body = axum::body::to_bytes(body, 64 * 1024).await.unwrap();
+        let body = String::from_utf8_lossy(&body).into_owned();
+        (parts.status, parts.headers, body)
+    }
+
+    const FOLDER_PAGE: &str = "/api/plugins/acme.board/pages/board";
+
+    /// A page with a folder of files, and a router that needs the sign-in of [`ask`].
+    fn page_with_folder() -> (axum::Router, PathBuf) {
+        install_pages(
+            &[("acme.board", true), ("acme.other", true)],
+            &["board"],
+            63,
+            "files = \"dist/board\"\n",
+        );
+        for id in ["acme.board", "acme.other"] {
+            let dist = plugin::plugins_dir().unwrap().join(id).join("dist");
+            std::fs::create_dir(dist.join("board")).unwrap();
+            std::fs::write(dist.join("board/a.js"), "let a").unwrap();
+            let html = "<script src=/plugin-page-files/a.js></script>";
+            std::fs::write(dist.join("board.html"), html).unwrap();
+        }
+        plugin::reload_registry();
+        let state = crate::server::test_support::build_test_app_state_with_policy(
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Some("secret-token".to_string()),
+        );
+        let dist = plugin::plugins_dir().unwrap().join("acme.board/dist");
+        (
+            crate::server::test_support::build_router_for_test(state),
+            dist,
+        )
+    }
+
+    fn file_address(html: &str) -> String {
+        let (_, rest) = html.split_once("src=").expect(html);
+        rest.split_once('>').unwrap().0.to_string()
+    }
+
+    const FROM_PAGE: &[(&str, &str)] = &[
+        ("origin", "null"),
+        ("sec-fetch-site", "cross-site"),
+        ("sec-fetch-dest", "script"),
+    ];
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_page_file_needs_only_its_key_which_is_never_logged() {
+        let _app_dir = AppDirEnvGuard::new();
+        let (app, _) = page_with_folder();
+        let (_logs, log) = crate::server::test_helpers::capture_logs();
+        let (_, headers, html) = ask(&app, true, "GET", FOLDER_PAGE, &[]).await;
+        let file = file_address(&html);
+        let folder = file.strip_suffix("a.js").unwrap();
+        let csp = headers["content-security-policy"].to_str().unwrap();
+        for source in ["script-src 'unsafe-inline'", "img-src", "font-src"] {
+            let allowed = format!("{source} 127.0.0.1:8080{folder}");
+            assert!(csp.contains(&allowed), "{csp}");
+        }
+
+        let (status, headers, body) = ask(&app, false, "GET", &file, FROM_PAGE).await;
+        assert_eq!((status, &body[..]), (StatusCode::OK, "let a"));
+        assert_eq!(headers["access-control-allow-origin"], "*");
+
+        let key = folder.trim_end_matches('/').rsplit_once('/').unwrap().1;
+        let dashboard = &[("sec-fetch-site", "same-origin")];
+        let opened = &[("sec-fetch-dest", "document")];
+        let website = &[("origin", "https://example.org")];
+        for (method, path, headers) in [
+            ("GET", format!("{folder}b.js"), FROM_PAGE),
+            ("GET", format!("{folder}../board.html"), FROM_PAGE),
+            ("GET", format!("{folder}%2e%2e/board.html"), FROM_PAGE),
+            ("GET", file.replace("acme.board", "acme.other"), FROM_PAGE),
+            ("GET", file.replace("acme.board", "acme.none"), FROM_PAGE),
+            ("GET", file.replace(key, &"0".repeat(64)), FROM_PAGE),
+            ("GET", format!("{file}?x=1"), FROM_PAGE),
+            ("GET", file.clone(), dashboard),
+            ("GET", file.clone(), opened),
+            ("GET", file.clone(), website),
+            ("POST", file.clone(), FROM_PAGE),
+        ] {
+            let (status, _, body) = ask(&app, false, method, &path, headers).await;
+            assert!(status.is_client_error(), "{method} {path}: {status}");
+            assert!(!body.contains(key), "{method} {path}: {body}");
+        }
+        let log = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+        assert!(
+            log.contains("/api/plugins/{id}/files/{key}/{*path}"),
+            "{log}"
+        );
+        assert!(!log.contains(key), "{log}");
+
+        update_config(|c| c.plugins.get_mut("acme.board").unwrap().enabled = false).unwrap();
+        plugin::reload_registry();
+        let (status, ..) = ask(&app, false, "GET", &file, FROM_PAGE).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "a disabled plugin");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_stored_page_gives_its_key_only_to_a_sign_in_and_while_it_works() {
+        let _app_dir = AppDirEnvGuard::new();
+        let (app, dist) = page_with_folder();
+        let (_, headers, html) = ask(&app, true, "GET", FOLDER_PAGE, &[]).await;
+        let tag = headers["etag"].to_str().unwrap().to_string();
+        let again: &[(&str, &str)] = &[("if-none-match", &tag)];
+        let (status, ..) = ask(&app, true, "GET", FOLDER_PAGE, again).await;
+        assert_eq!(status, StatusCode::NOT_MODIFIED);
+
+        let (status, headers, body) = ask(&app, false, "GET", FOLDER_PAGE, again).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        assert!(headers.get("etag").is_none() && !body.contains("/files/"));
+
+        std::fs::write(dist.join("board/a.js"), "let b").unwrap();
+        plugin::reload_registry();
+        let (status, _, updated) = ask(&app, true, "GET", FOLDER_PAGE, again).await;
+        assert_eq!(status, StatusCode::OK, "only the folder changed");
+        let (old, new) = (file_address(&html), file_address(&updated));
+        assert_eq!(ask(&app, false, "GET", &new, FROM_PAGE).await.2, "let b");
+        let (status, ..) = ask(&app, false, "GET", &old, FROM_PAGE).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "the old key");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_featured_page_gets_web_images_only_when_it_asks_and_while_unchanged() {
+        use tower::ServiceExt;
+        let _app_dir = AppDirEnvGuard::new();
+        let pins = tempfile::tempdir().unwrap();
+        let index = pins.path().join("featured.toml");
+        let _featured =
+            crate::session::test_support::EnvGuard::set(&[("AOE_FEATURED_INDEX_PATH", &index)]);
+        let dir = crate::plugin::plugins_dir().unwrap().join("acme.board");
+        let pinned = |keys: &str| {
+            install_pages(&[("acme.board", true)], &["board"], 64, keys);
+            let hash = crate::plugin::integrity::tree_hash(&dir).unwrap();
+            let pin = format!("[plugins.\"acme.board\"]\nsource = \"gh:acme/board\"\nversions = {{ \"1.0.0\" = \"{hash}\" }}\n");
+            std::fs::write(&index, pin).unwrap();
+            crate::plugin::reload_registry();
+        };
+        let state = crate::server::test_support::build_test_app_state_with_policy(
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Some("secret-token".to_string()),
+        );
+        let app = crate::server::test_support::build_router_for_test(state);
+        let web_images =
+            async || {
+                let mut req = axum::http::Request::get("/api/plugins/acme.board/pages/board")
+                    .header("host", "127.0.0.1")
+                    .header("cookie", "aoe_token=secret-token")
+                    .body(axum::body::Body::empty())
+                    .unwrap();
+                req.extensions_mut().insert(axum::extract::ConnectInfo(
+                    std::net::SocketAddr::from(([203, 0, 113, 7], 5555)),
+                ));
+                let resp = app.clone().oneshot(req).await.unwrap();
+                resp.headers()["content-security-policy"]
+                    .to_str()
+                    .unwrap()
+                    .contains("img-src https: ")
+            };
+        pinned("");
+        assert!(!web_images().await, "a pinned release that does not ask");
+        pinned("web_images = true\nfiles = \"dist\"\n");
+        assert!(web_images().await);
+        std::fs::write(
+            dir.join("dist/board.html"),
+            "<img src=\"https://x.example/a\">",
+        )
+        .unwrap();
+        assert!(!web_images().await, "a page file changed in place");
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn an_active_plugins_page_is_delivered_through_the_real_route() {
@@ -3537,6 +3791,7 @@ id = "voice"
                 "deep_link": false,
                 "placement": "header",
                 "split_view": false,
+                "web_images": false,
                 "hidden": false,
                 "revision": PluginManifest::hash_bytes(b"<p>acme.board</p>"),
             }])

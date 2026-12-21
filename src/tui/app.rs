@@ -213,12 +213,10 @@ pub struct App {
     last_installed_version_in_session: Option<String>,
 }
 
-/// What the detection worker reports: the terminal tools, and whether the
-/// bundled adapter could start a turn.
+/// What the detection worker reports: the terminal tools.
 #[derive(Debug)]
 struct DetectedTools {
     tools: AvailableTools,
-    detection: crate::acp::quickstart::Detection,
 }
 
 struct ToolDetection {
@@ -478,9 +476,6 @@ impl App {
             return false;
         }
         self.startup_dialogs_pending = false;
-        // The no-agents screen is a dead end for a first run: the wizard can
-        // still deliver the bundled adapter, which needs no terminal agent. Only
-        // fall back to it when the Structured view is off.
         let structured_off = crate::session::config::Config::load().is_ok_and(|config| {
             config.acp.structured_view == crate::session::config::StructuredView::Off
         });
@@ -539,17 +534,10 @@ impl App {
         let cancel = tokio_util::sync::CancellationToken::new();
         let worker_cancel = cancel.clone();
         match std::thread::Builder::new()
-            .name("aoe-agent-detection".into())
+            .name("aoe-tool-detection".into())
             .spawn(move || {
                 let tools = AvailableTools::detect_cancellable(&worker_cancel, force);
-                // The node probe behind this spawns a process and can time out, so it
-                // runs here once and the wizard and dialog read the cached answer.
-                let app_dir = crate::session::get_app_dir().ok();
-                let detection =
-                    crate::acp::quickstart::Detection::detect(app_dir.as_deref(), &|name| {
-                        std::env::var(name).ok()
-                    });
-                let _ = tx.send(DetectedTools { tools, detection });
+                let _ = tx.send(DetectedTools { tools });
             }) {
             Ok(thread) => {
                 self.tool_detection = Some(ToolDetection {
@@ -566,7 +554,7 @@ impl App {
     fn poll_tool_detection(&mut self) -> bool {
         if let Some(rx) = self.available_tools_rx.as_mut() {
             match rx.try_recv() {
-                Ok(DetectedTools { tools, detection }) => {
+                Ok(DetectedTools { tools }) => {
                     if self.home.no_agents_dialog.is_some() {
                         if tools.any_in_profiles() {
                             self.home.no_agents_dialog = None;
@@ -575,8 +563,6 @@ impl App {
                         }
                     }
                     self.home.set_available_tools(tools);
-                    self.home.set_bundled_ready(detection.bundled_installed);
-                    self.home.set_detection(detection);
                 }
                 Err(tokio::sync::oneshot::error::TryRecvError::Empty) => return false,
                 Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {}
@@ -772,12 +758,20 @@ impl App {
         self.needs_redraw = true;
     }
 
-    pub async fn run(
+    pub(super) async fn run(
         &mut self,
         terminal: &mut Terminal<TuiBackend>,
-        prepared: Option<crate::tui::session_feed::Prepared>,
+        startup_runtime: super::StartupRuntime,
     ) -> Result<()> {
-        self.home.connect_runtime_prepared(prepared);
+        match startup_runtime {
+            Ok(prepared) => self.home.connect_runtime_prepared(prepared),
+            Err(error) => {
+                self.home.set_offline_attention(
+                    crate::tui::dialogs::DaemonAttention::Offline,
+                    Some(&error.to_string()),
+                );
+            }
+        }
         // Display snapshots are refreshed off the paint thread. Don't warm the
         // cache here: startup must paint before any tmux deadline.
         crate::tmux::spawn_snapshot_poller();
@@ -5883,7 +5877,6 @@ mod tests {
             }
             tx.send(DetectedTools {
                 tools: AvailableTools::with_tools(&["claude"]),
-                detection: Default::default(),
             })
             .unwrap();
             assert!(app.poll_tool_detection());
@@ -6014,7 +6007,6 @@ mod tests {
             app.available_tools_rx = Some(rx);
             tx.send(DetectedTools {
                 tools: AvailableTools::with_tools(tools),
-                detection: Default::default(),
             })
             .unwrap();
             assert!(app.poll_tool_detection());
@@ -6067,7 +6059,6 @@ mod tests {
             app.available_tools_rx = Some(rx);
             tx.send(DetectedTools {
                 tools: AvailableTools::with_tools(&["claude"]),
-                detection: Default::default(),
             })
             .unwrap();
             assert!(app.poll_tool_detection());
@@ -6091,7 +6082,6 @@ mod tests {
         app.available_tools_rx = Some(rx);
         tx.send(DetectedTools {
             tools: AvailableTools::with_tools(&["claude"]),
-            detection: Default::default(),
         })
         .unwrap();
         assert!(app.poll_tool_detection());
