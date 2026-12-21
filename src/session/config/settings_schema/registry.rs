@@ -104,7 +104,7 @@ mod tests {
             (
                 "systemd.tasks_max",
                 U::Processes,
-                Some(Z::Unlimited),
+                Some(Z::Default),
                 Some(4096),
             ),
             ("session.narrow_breakpoint", U::Columns, None, None),

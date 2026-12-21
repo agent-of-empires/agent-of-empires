@@ -4074,13 +4074,13 @@ pub struct SystemdSettings {
     )]
     pub memory_max: Option<String>,
 
-    /// Per-session task cap. 0 means unlimited.
+    /// Per-session task cap. 0 sets none, so systemd's default `TasksMax` applies.
     #[serde(default)]
     #[setting(
         label = "Limit processes per Session",
         widget = "number",
         unit = "processes",
-        zero = "unlimited",
+        zero = "default",
         on_default = 4096,
         restart,
         min = 0,
