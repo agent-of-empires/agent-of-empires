@@ -108,7 +108,7 @@ pub fn strip_startup_messages(
     command: &[String],
     extra_args: &str,
     delivered: Option<&[String]>,
-    switches: &[&str],
+    declared: &DeclaredOptions,
 ) -> Option<String> {
     let words = inspect_shell_syntax(extra_args).ok()?;
     let argv = shell_words::split(extra_args).ok()?;
@@ -124,7 +124,7 @@ pub fn strip_startup_messages(
         let (word, raw) = boundary_word(command, extra_args, &argv, &words, index);
         if let Some(flag) = pending {
             pending = None;
-            if omp_flag_takes_value(flag, Some(word), switches) {
+            if omp_flag_takes_value(flag, Some(word), declared) {
                 if index >= boundary {
                     kept.push(raw);
                 }
@@ -184,7 +184,7 @@ pub fn strip_startup_prompt(
     command: &str,
     program: &str,
     delivered: Option<&[String]>,
-    switches: &[&str],
+    declared: &DeclaredOptions,
 ) -> Option<String> {
     let words = inspect_shell_syntax(command).ok()?;
     let argv = shell_words::split(command).ok()?;
@@ -211,7 +211,7 @@ pub fn strip_startup_prompt(
         let word = argv[index].as_str();
         if let Some(flag) = pending {
             pending = None;
-            if omp_flag_takes_value(flag, Some(word), switches) {
+            if omp_flag_takes_value(flag, Some(word), declared) {
                 kept.push(raw(index));
                 index += 1;
                 continue;
@@ -237,6 +237,19 @@ pub fn strip_startup_prompt(
     Some(kept.join(" "))
 }
 
+/// The options a plugin declares for this agent, which the legacy flag tables do not know.
+#[derive(Clone, Default)]
+pub struct DeclaredOptions {
+    pub switches: Vec<String>,
+    pub value_options: Vec<String>,
+}
+
+impl DeclaredOptions {
+    fn lists(list: &[String], flag: &str) -> bool {
+        list.iter().any(|declared| declared == flag)
+    }
+}
+
 /// The two halves that make up a launch's argv: the stored command and the arguments appended
 /// to it.
 pub(crate) type LaunchText<'a> = (&'a str, &'a str);
@@ -246,11 +259,11 @@ type LaunchTurns = (Vec<String>, Vec<String>);
 fn joined_turns(
     previous: LaunchText<'_>,
     candidate: LaunchText<'_>,
-    switches: &[&str],
+    declared: &DeclaredOptions,
 ) -> Option<(LaunchTurns, LaunchTurns)> {
     Some((
-        launch_startup_turns(previous.0, previous.1, switches)?,
-        launch_startup_turns(candidate.0, candidate.1, switches)?,
+        launch_startup_turns(previous.0, previous.1, declared)?,
+        launch_startup_turns(candidate.0, candidate.1, declared)?,
     ))
 }
 
@@ -265,9 +278,9 @@ fn joined_turns(
 pub fn replaces_startup_turn(
     previous: LaunchText<'_>,
     candidate: LaunchText<'_>,
-    switches: &[&str],
+    declared: &DeclaredOptions,
 ) -> bool {
-    match joined_turns(previous, candidate, switches) {
+    match joined_turns(previous, candidate, declared) {
         Some(((before_command, before_extra), (after_command, after_extra))) => !before_command
             .iter()
             .chain(&before_extra)
@@ -287,10 +300,10 @@ pub fn replaces_startup_turn(
 pub fn delivered_startup_turns(
     previous: LaunchText<'_>,
     candidate: LaunchText<'_>,
-    switches: &[&str],
+    declared: &DeclaredOptions,
 ) -> (Option<Vec<String>>, Option<Vec<String>>) {
     let Some(((before_command, before_extra), (after_command, after_extra))) =
-        joined_turns(previous, candidate, switches)
+        joined_turns(previous, candidate, declared)
     else {
         return (
             (previous.1 != candidate.1).then(Vec::new),
@@ -331,7 +344,7 @@ fn is_delivered(delivered: Option<&[String]>, position: usize, word: &str) -> bo
 fn launch_startup_turns(
     command: &str,
     extra_args: &str,
-    switches: &[&str],
+    declared: &DeclaredOptions,
 ) -> Option<(Vec<String>, Vec<String>)> {
     let mut argv = split_argv(command)?;
     let mut program = 0;
@@ -341,7 +354,7 @@ fn launch_startup_turns(
     argv.get(program)?;
     let boundary = argv.len();
     argv.extend(split_argv(extra_args)?);
-    Some(positional_turns(&argv, program + 1, boundary, switches))
+    Some(positional_turns(&argv, program + 1, boundary, declared))
 }
 
 fn split_argv(text: &str) -> Option<Vec<String>> {
@@ -357,7 +370,7 @@ fn positional_turns(
     argv: &[String],
     first: usize,
     boundary: usize,
-    switches: &[&str],
+    declared: &DeclaredOptions,
 ) -> (Vec<String>, Vec<String>) {
     let mut indices = Vec::new();
     let mut pending: Option<&str> = None;
@@ -366,7 +379,7 @@ fn positional_turns(
         let word = argv[index].as_str();
         if let Some(flag) = pending {
             pending = None;
-            if omp_flag_takes_value(flag, Some(word), switches) {
+            if omp_flag_takes_value(flag, Some(word), declared) {
                 index += 1;
                 continue;
             }
@@ -434,9 +447,14 @@ fn boundary_word<'a>(
 /// Whether `flag` takes the next word as its value, including the store flags
 /// `OmpCliCaptureOptions::parse` consumes unconditionally: reading a flag-shaped
 /// value as an option would leave the message behind it in the relaunch.
-pub(super) fn omp_flag_takes_value(flag: &str, next: Option<&str>, switches: &[&str]) -> bool {
+pub(super) fn omp_flag_takes_value(
+    flag: &str,
+    next: Option<&str>,
+    declared: &DeclaredOptions,
+) -> bool {
     match flag {
-        _ if switches.contains(&flag) => false,
+        _ if DeclaredOptions::lists(&declared.switches, flag) => false,
+        _ if DeclaredOptions::lists(&declared.value_options, flag) => next.is_some(),
         "--cwd" | "--session-dir" => next.is_some(),
         "--profile" => next.is_some_and(|value| !value.starts_with('-')),
         _ => omp_flag_consumes_next(flag, next),
@@ -650,12 +668,30 @@ mod tests {
     fn a_declared_switch_does_not_swallow_the_turn_after_it() {
         let command = "omp --custom 'hi'";
         assert_eq!(
-            strip_startup_prompt(command, "omp", None, &[]).as_deref(),
+            strip_startup_prompt(command, "omp", None, &DeclaredOptions::default()).as_deref(),
             Some("omp --custom 'hi'")
         );
         assert_eq!(
-            strip_startup_prompt(command, "omp", None, &["--custom"]).as_deref(),
+            strip_startup_prompt(
+                command,
+                "omp",
+                None,
+                &DeclaredOptions {
+                    switches: vec!["--custom".into()],
+                    value_options: vec![]
+                }
+            )
+            .as_deref(),
             Some("omp --custom")
+        );
+        // A declared value option keeps its value, even a short one the legacy table lacks.
+        let declared = DeclaredOptions {
+            value_options: vec!["-t".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            strip_startup_prompt("omp -t config 'hi'", "omp", None, &declared).as_deref(),
+            Some("omp -t config")
         );
     }
 
@@ -680,7 +716,7 @@ mod tests {
             ("omp -- 'hi'", "omp"),
         ] {
             assert_eq!(
-                strip_startup_prompt(command, "omp", None, &[]).as_deref(),
+                strip_startup_prompt(command, "omp", None, &DeclaredOptions::default()).as_deref(),
                 Some(expected),
                 "{command}"
             );
@@ -688,8 +724,13 @@ mod tests {
         // A path-valued declaration command is the same program as its bare name.
         for program in ["/opt/bin/omp", "omp"] {
             assert_eq!(
-                strip_startup_prompt("/opt/bin/omp --yolo 'review this'", program, None, &[])
-                    .as_deref(),
+                strip_startup_prompt(
+                    "/opt/bin/omp --yolo 'review this'",
+                    program,
+                    None,
+                    &DeclaredOptions::default()
+                )
+                .as_deref(),
                 Some("/opt/bin/omp --yolo"),
                 "{program}"
             );
@@ -706,7 +747,7 @@ mod tests {
             "wrapper --yolo 'hi'",
         ] {
             assert_eq!(
-                strip_startup_prompt(unchanged, "omp", None, &[]),
+                strip_startup_prompt(unchanged, "omp", None, &DeclaredOptions::default()),
                 None,
                 "{unchanged}"
             );
@@ -755,7 +796,11 @@ mod tests {
             ("omp", "--model $MODEL 'hi'", "--model $MODEL 'there'", true),
         ] {
             assert_eq!(
-                replaces_startup_turn((command, previous), (command, candidate), &[]),
+                replaces_startup_turn(
+                    (command, previous),
+                    (command, candidate),
+                    &DeclaredOptions::default()
+                ),
                 replaced,
                 "{command} + {previous} -> {candidate}"
             );
@@ -776,7 +821,11 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                replaces_startup_turn((previous, extra_args), (candidate, extra_args), &[]),
+                replaces_startup_turn(
+                    (previous, extra_args),
+                    (candidate, extra_args),
+                    &DeclaredOptions::default()
+                ),
                 replaced,
                 "{previous} -> {candidate} + {extra_args}"
             );
@@ -885,17 +934,27 @@ mod tests {
         ];
         for (label, outgoing, candidate, (command, extra_args)) in rows {
             let (extra_delivered, command_delivered) =
-                delivered_startup_turns(outgoing, candidate, &[]);
+                delivered_startup_turns(outgoing, candidate, &DeclaredOptions::default());
             let words = shell_words::split(candidate.0).unwrap();
             assert_eq!(
-                strip_startup_prompt(candidate.0, "omp", command_delivered.as_deref(), &[])
-                    .as_deref(),
+                strip_startup_prompt(
+                    candidate.0,
+                    "omp",
+                    command_delivered.as_deref(),
+                    &DeclaredOptions::default()
+                )
+                .as_deref(),
                 Some(command),
                 "{label}: command"
             );
             assert_eq!(
-                strip_startup_messages(&words, candidate.1, extra_delivered.as_deref(), &[])
-                    .as_deref(),
+                strip_startup_messages(
+                    &words,
+                    candidate.1,
+                    extra_delivered.as_deref(),
+                    &DeclaredOptions::default()
+                )
+                .as_deref(),
                 Some(extra_args),
                 "{label}: extra args"
             );

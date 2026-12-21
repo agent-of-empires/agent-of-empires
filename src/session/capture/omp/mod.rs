@@ -25,7 +25,7 @@ pub(crate) use layout::{
 };
 pub use options::{
     delivered_startup_turns, reject_omp_secret_args, replaces_startup_turn, strip_startup_messages,
-    strip_startup_prompt, OmpCliCaptureOptions,
+    strip_startup_prompt, DeclaredOptions, OmpCliCaptureOptions,
 };
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);

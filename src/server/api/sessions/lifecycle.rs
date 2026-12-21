@@ -3174,7 +3174,7 @@ fn replaced_launch_fields(
     stored_command: &str,
     default_command: &str,
     body: &crate::daemon::RestartSessionBody,
-    switches: &[&str],
+    declared: &crate::session::capture::DeclaredOptions,
 ) -> ReplacedLaunch {
     if body.command_override.is_none() && body.extra_args.is_none() {
         return ReplacedLaunch::default();
@@ -3185,11 +3185,11 @@ fn replaced_launch_fields(
         Some(command) => command,
     };
     let candidate = (command, body.extra_args.as_deref().unwrap_or(outgoing.1));
-    if !crate::session::capture::replaces_startup_turn(outgoing, candidate, switches) {
+    if !crate::session::capture::replaces_startup_turn(outgoing, candidate, declared) {
         return ReplacedLaunch::default();
     }
     let (delivered_extra_args, delivered_command) =
-        crate::session::capture::delivered_startup_turns(outgoing, candidate, switches);
+        crate::session::capture::delivered_startup_turns(outgoing, candidate, declared);
     ReplacedLaunch {
         delivered_extra_args,
         delivered_command,
@@ -4732,13 +4732,13 @@ async fn prepare_agent_session_inner(
             if probe.launches_omp_argv() {
                 let outgoing_command = outgoing.get_tool_command();
                 let default_command = outgoing.get_default_tool_command();
-                let switches = probe.declared_switches();
+                let declared = probe.declared_options();
                 replaced = replaced_launch_fields(
                     (outgoing_command.as_ref(), outgoing.extra_args.as_str()),
                     &outgoing.command,
                     default_command.as_ref(),
                     body,
-                    &switches.iter().map(String::as_str).collect::<Vec<_>>(),
+                    &declared,
                 );
             }
             if probe.is_sandboxed() && !instance.is_structured() {
@@ -6850,7 +6850,7 @@ mod restore_replaced_tests {
                 extra_args: Some("--model haiku 'first' 'newer turn'".into()),
                 ..Default::default()
             },
-            &[],
+            &Default::default(),
         );
         assert_eq!(retry.delivered_extra_args, Some(vec!["first".to_string()]));
         Ok(())
@@ -6881,7 +6881,13 @@ mod replaced_launch_tests {
     ) -> (Option<Vec<String>>, Option<Vec<String>>) {
         // The delivered words do not depend on what a rollback would restore, so the stored
         // command here is the effective one.
-        let replaced = replaced_launch_fields(outgoing, outgoing.0, default_command, body, &[]);
+        let replaced = replaced_launch_fields(
+            outgoing,
+            outgoing.0,
+            default_command,
+            body,
+            &Default::default(),
+        );
         (replaced.delivered_extra_args, replaced.delivered_command)
     }
 
@@ -6943,7 +6949,7 @@ mod replaced_launch_tests {
             "omp --model",
             "omp",
             &restart(Some("omp --model sonnet"), None),
-            &[],
+            &Default::default(),
         );
         assert_eq!(replaced.delivered_extra_args, Some(Vec::new()));
         assert_eq!(replaced.delivered_command, None);
