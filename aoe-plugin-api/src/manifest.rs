@@ -3128,13 +3128,13 @@ impl PluginManifest {
                     ),
                 );
                 check(
-                    self.api_version >= 73
+                    self.api_version >= 75
                         || acp
                             .adapter
                             .as_ref()
                             .is_none_or(|adapter| adapter.agent_cli.is_none()),
                     format!(
-                        "agent_integrations[{i}].acp.adapter.agent_cli requires api_version >= 73"
+                        "agent_integrations[{i}].acp.adapter.agent_cli requires api_version >= 75"
                     ),
                 );
                 check(
