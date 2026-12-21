@@ -649,8 +649,8 @@ async fn auxiliary_ensure_returns_the_pane_it_prepared() -> anyhow::Result<()> {
     crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
     let state = crate::server::test_support::build_test_app_state(vec![row]);
     crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-    for tool in [false, true] {
-        let response = if tool {
+    let ensure = async |tool: bool, only_if_running: bool| {
+        if tool {
             ensure_tool(
                 State(state.clone()),
                 Path(id.clone()),
@@ -658,6 +658,7 @@ async fn auxiliary_ensure_returns_the_pane_it_prepared() -> anyhow::Result<()> {
                     tool_name: "proof".into(),
                     size: None,
                     adoption: None,
+                    only_if_running,
                 })),
             )
             .await
@@ -667,16 +668,35 @@ async fn auxiliary_ensure_returns_the_pane_it_prepared() -> anyhow::Result<()> {
                 State(state.clone()),
                 Path(id.clone()),
                 axum::extract::Query(crate::server::live_ws::TerminalIndexQuery { index: 0 }),
-                Ok(None),
+                Ok(Some(Json(crate::daemon::StartSessionBody {
+                    size: None,
+                    only_if_running,
+                }))),
             )
             .await
             .into_response()
-        };
+        }
+    };
+    for tool in [false, true] {
+        let refused = ensure(tool, true).await;
+        assert_eq!(
+            refused.headers()[crate::daemon::ERROR_CODE_HEADER],
+            "session_not_running"
+        );
+        let response = ensure(tool, false).await;
         let status = response.status();
         let body = to_bytes(response.into_body(), 16_384).await?;
         assert!(status.is_success(), "{tool}: {status} {body:?}");
         let prepared: crate::daemon::TerminalTarget = serde_json::from_slice(&body)?;
         let _owned = crate::tmux::test_helpers::TmuxTestSession::from_name(&prepared.tmux_session);
+        assert!(
+            matches!(
+                prepared.status,
+                crate::daemon::TerminalTargetStatus::Created
+            ),
+            "the refusal started it"
+        );
+        assert!(ensure(tool, true).await.status().is_success());
         let receipt = prepared
             .input_pane
             .expect("auxiliary Ensure must return its proof");
@@ -687,6 +707,50 @@ async fn auxiliary_ensure_returns_the_pane_it_prepared() -> anyhow::Result<()> {
         );
     }
     Ok(())
+}
+
+/// The refusal comes before the container, which this row doesn't have.
+#[tokio::test]
+#[serial_test::serial]
+async fn only_if_running_starts_no_container_for_its_terminal() {
+    if !crate::tmux::is_tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
+        return;
+    }
+    let _home = crate::session::test_support::isolate_app_dir();
+    let mut row = make_test_instance();
+    row.source_profile = "default".into();
+    row.sandbox_info = Some(crate::session::SandboxInfo {
+        provider: None,
+        enabled: true,
+        container_id: None,
+        image: "ubuntu:latest".to_string(),
+        container_name: "aoe-7528-never-started".to_string(),
+        extra_env: None,
+        custom_instruction: None,
+        before_start_env: Vec::new(),
+        before_start_hook_env: Vec::new(),
+        container_workdir: None,
+        workspace_root_identity: None,
+    });
+    let id = row.id.clone();
+    crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+    let state = crate::server::test_support::build_test_app_state(vec![row]);
+    let response = ensure_container_terminal(
+        State(state),
+        Path(id),
+        axum::extract::Query(crate::server::live_ws::TerminalIndexQuery { index: 0 }),
+        Ok(Some(Json(crate::daemon::StartSessionBody {
+            size: None,
+            only_if_running: true,
+        }))),
+    )
+    .await
+    .into_response();
+    assert_eq!(
+        response.headers()[crate::daemon::ERROR_CODE_HEADER],
+        "session_not_running"
+    );
 }
 
 #[tokio::test]
@@ -730,6 +794,7 @@ async fn tool_ensure_refuses_restricted_or_degraded_runtime() {
                 tool_name: "probe".into(),
                 size: None,
                 adoption: None,
+                only_if_running: false,
             })),
         )
         .await
@@ -2450,10 +2515,14 @@ mod restored_shell_recovery {
         }
 
         async fn refuse_ensure(&self, code: &str) {
+            self.refuse_ensure_with(Default::default(), code).await;
+        }
+
+        async fn refuse_ensure_with(&self, body: crate::daemon::StartSessionBody, code: &str) {
             let response = ensure_session(
                 State(self.state.clone()),
                 Path(self.row.id.clone()),
-                Ok(None),
+                Ok(Some(Json(body))),
             )
             .await
             .into_response();
@@ -2561,6 +2630,36 @@ mod restored_shell_recovery {
         assert_eq!(only_pane_id(&neighbor_name), neighbor_pane);
         assert!(crate::tmux::unique_agent_session_name(&fixture.row.id)?.is_none());
         assert_eq!(std::fs::read(fixture.storage.sessions_path())?, before);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn only_if_running_leaves_a_restored_shell_and_a_gone_agent_alone() -> anyhow::Result<()>
+    {
+        let Some(fixture) = Fixture::new().await? else {
+            return Ok(());
+        };
+        let before = std::fs::read(fixture.storage.sessions_path())?;
+        let shell = fixture.identity();
+        for gone in [false, true] {
+            if gone {
+                tmux(&["kill-session", "-t", fixture.target.name()])?;
+            }
+            let body = crate::daemon::StartSessionBody {
+                only_if_running: true,
+                ..Default::default()
+            };
+            fixture
+                .refuse_ensure_with(body, "session_not_running")
+                .await;
+            let name = crate::tmux::unique_agent_session_name(&fixture.row.id)?;
+            assert_eq!(name.is_none(), gone);
+            if !gone {
+                assert_eq!(fixture.identity(), shell);
+            }
+            assert_eq!(std::fs::read(fixture.storage.sessions_path())?, before);
+        }
         Ok(())
     }
 

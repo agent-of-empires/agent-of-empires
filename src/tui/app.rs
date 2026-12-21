@@ -1491,7 +1491,7 @@ impl App {
                 match ready.intent {
                     PaneIntent::Preview => self.needs_redraw = true,
                     PaneIntent::Attach => self.attach_native_target(ready, terminal)?,
-                    PaneIntent::LiveSend(target) => {
+                    PaneIntent::LiveSend(target) | PaneIntent::Focus(target) => {
                         // The toast that covered the revive settles with the
                         // receipt, exactly as the blocking path used to.
                         self.update_status = None;

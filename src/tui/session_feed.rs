@@ -165,9 +165,11 @@ pub(crate) enum SessionRequest {
         target: AuxiliaryTarget,
         size: Option<TerminalSize>,
         adoption: Option<crate::session::LegacyToolAdoption>,
+        only_if_running: bool,
     },
     EnsureAgent {
         size: Option<TerminalSize>,
+        only_if_running: bool,
     },
     StartAgent {
         size: Option<TerminalSize>,
@@ -866,21 +868,19 @@ async fn run_queued_command(
                     target,
                     size,
                     adoption,
+                    only_if_running,
                 } => {
+                    let body = StartSessionBody {
+                        size,
+                        only_if_running,
+                    };
                     let receipt = match target {
                         AuxiliaryTarget::Host { index } => {
-                            client
-                                .ensure_terminal(&id, index, &StartSessionBody { size }, epoch)
-                                .await
+                            client.ensure_terminal(&id, index, &body, epoch).await
                         }
                         AuxiliaryTarget::Container { index } => {
                             client
-                                .ensure_container_terminal(
-                                    &id,
-                                    index,
-                                    &StartSessionBody { size },
-                                    epoch,
-                                )
+                                .ensure_container_terminal(&id, index, &body, epoch)
                                 .await
                         }
                         AuxiliaryTarget::Tool { tool_name } => {
@@ -891,6 +891,7 @@ async fn run_queued_command(
                                         tool_name,
                                         size,
                                         adoption,
+                                        only_if_running,
                                     },
                                     epoch,
                                 )
@@ -899,14 +900,27 @@ async fn run_queued_command(
                     };
                     receipt.map(CommandReply::Terminal)
                 }
-                SessionRequest::EnsureAgent { size } => client
-                    .ensure_agent(&id, &StartSessionBody { size }, epoch)
+                SessionRequest::EnsureAgent {
+                    size,
+                    only_if_running,
+                } => client
+                    .ensure_agent(
+                        &id,
+                        &StartSessionBody {
+                            size,
+                            only_if_running,
+                        },
+                        epoch,
+                    )
                     .await
                     .map(CommandReply::Terminal),
                 SessionRequest::StartAgent { size } => match client
                     .mutate_session(
                         &id,
-                        &SessionMutation::Start(StartSessionBody { size }),
+                        &SessionMutation::Start(StartSessionBody {
+                            size,
+                            ..Default::default()
+                        }),
                         epoch,
                     )
                     .await
@@ -1928,8 +1942,9 @@ impl SessionFeed {
         &mut self,
         id: String,
         size: Option<(u16, u16)>,
+        only_if_running: bool,
     ) -> anyhow::Result<NativePreparation> {
-        self.prepare_agent(id, size, false)
+        self.prepare_agent(id, size, false, only_if_running)
     }
 
     pub(crate) fn start_agent(
@@ -1937,7 +1952,7 @@ impl SessionFeed {
         id: String,
         size: Option<(u16, u16)>,
     ) -> anyhow::Result<NativePreparation> {
-        self.prepare_agent(id, size, true)
+        self.prepare_agent(id, size, true, false)
     }
 
     fn prepare_agent(
@@ -1945,6 +1960,7 @@ impl SessionFeed {
         id: String,
         size: Option<(u16, u16)>,
         start: bool,
+        only_if_running: bool,
     ) -> anyhow::Result<NativePreparation> {
         let generation = self.native_grant.load(Ordering::SeqCst);
         anyhow::ensure!(generation & 1 == 1, "Native interaction is unavailable");
@@ -1984,7 +2000,10 @@ impl SessionFeed {
             if start {
                 SessionRequest::StartAgent { size }
             } else {
-                SessionRequest::EnsureAgent { size }
+                SessionRequest::EnsureAgent {
+                    size,
+                    only_if_running,
+                }
             },
             Some(lease.clone()),
             Some(PendingTerminal {
@@ -2045,6 +2064,7 @@ impl SessionFeed {
         target: AuxiliaryTarget,
         size: Option<(u16, u16)>,
         adoption: Option<crate::session::LegacyToolAdoption>,
+        only_if_running: bool,
     ) -> anyhow::Result<NativePreparation> {
         anyhow::ensure!(
             adoption.is_none() || matches!(&target, AuxiliaryTarget::Tool { .. }),
@@ -2081,6 +2101,7 @@ impl SessionFeed {
                 target: target.clone(),
                 size,
                 adoption,
+                only_if_running,
             },
             Some(lease.clone()),
             Some(PendingTerminal {
@@ -2101,6 +2122,7 @@ impl SessionFeed {
         page_id: String,
         size: Option<(u16, u16)>,
         restart: bool,
+        only_if_running: bool,
     ) -> anyhow::Result<NativePreparation> {
         let generation = self.native_grant.load(Ordering::SeqCst);
         anyhow::ensure!(generation & 1 == 1, "Native interaction is unavailable");
@@ -2122,7 +2144,11 @@ impl SessionFeed {
             })
         });
         let (ready, result) = tokio::sync::oneshot::channel();
-        let body = crate::daemon::PluginPageTerminalBody { size, restart };
+        let body = crate::daemon::PluginPageTerminalBody {
+            size,
+            restart,
+            only_if_running,
+        };
         tokio::spawn(crate::task_util::supervise(
             "tui.plugin_page",
             crate::task_util::PanicPolicy::Log,
@@ -3376,17 +3402,18 @@ mod tests {
                 feed.submit("session".into(), engagement).unwrap();
                 let parent = requests.try_recv().unwrap();
                 let mut prepared = if agent {
-                    feed.ensure_agent("session".into(), Some((80, 24)))
+                    feed.ensure_agent("session".into(), Some((80, 24)), false)
                 } else {
                     feed.ensure_auxiliary(
                         "session".into(),
                         AuxiliaryTarget::Host { index: 0 },
                         Some((80, 24)),
                         None,
+                        false,
                     )
                 }
                 .unwrap();
-                assert!(feed.ensure_agent("session".into(), None).is_err());
+                assert!(feed.ensure_agent("session".into(), None, false).is_err());
                 assert!(feed.start_agent("session".into(), None).is_err());
                 assert!(feed
                     .restart_agent("session".into(), Default::default())
@@ -3505,6 +3532,7 @@ mod tests {
                     AuxiliaryTarget::Host { index: 0 },
                     None,
                     None,
+                    false,
                 )
                 .unwrap();
             let mut next = native_identity_snapshot(2);
@@ -3588,7 +3616,7 @@ mod tests {
             feed.mark_snapshot_applied(current);
             feed.submit("session".into(), parent).unwrap();
             let _parent = requests.try_recv().unwrap();
-            assert!(feed.ensure_agent("session".into(), None).is_err());
+            assert!(feed.ensure_agent("session".into(), None, false).is_err());
             assert!(requests.try_recv().is_err());
         }
         for parent in 0..3 {
@@ -3599,7 +3627,7 @@ mod tests {
             let _preparation = match parent {
                 0 => feed.start_agent("session".into(), None),
                 1 => feed.restart_agent("session".into(), Default::default()),
-                _ => feed.ensure_agent("session".into(), None),
+                _ => feed.ensure_agent("session".into(), None, false),
             }
             .unwrap();
             let _parent = requests.try_recv().unwrap();
@@ -3608,7 +3636,8 @@ mod tests {
                     "session".into(),
                     AuxiliaryTarget::Host { index: 0 },
                     None,
-                    None
+                    None,
+                    false
                 )
                 .is_err());
             assert!(requests.try_recv().is_err());
@@ -3624,7 +3653,7 @@ mod tests {
             "session".into(),
             SessionRequest::Mutation(SessionMutation::Stop),
         ));
-        assert!(feed.ensure_agent("session".into(), None).is_err());
+        assert!(feed.ensure_agent("session".into(), None, false).is_err());
         assert!(requests.try_recv().is_err());
     }
 
@@ -4506,7 +4535,7 @@ mod tests {
             let (commands, mut requests) = tokio::sync::mpsc::channel(COMMAND_CAPACITY);
             feed.commands = Some(commands);
             set_grant(&feed.native_grant, true);
-            let mut prepared = feed.ensure_agent("session".into(), None).unwrap();
+            let mut prepared = feed.ensure_agent("session".into(), None, false).unwrap();
             let command = requests.try_recv().unwrap();
             command
                 .result
@@ -4599,12 +4628,12 @@ mod tests {
             let mut respond = feed.terminal_driver_for_test();
             set_grant(&feed.native_grant, false);
             assert!(feed
-                .ensure_auxiliary("session".into(), target.clone(), None, None)
+                .ensure_auxiliary("session".into(), target.clone(), None, None, false)
                 .is_err());
             assert!(feed.can_submit("session"));
             set_grant(&feed.native_grant, true);
             let mut prepared = feed
-                .ensure_auxiliary("session".into(), target, None, None)
+                .ensure_auxiliary("session".into(), target, None, None, false)
                 .unwrap();
             let mut next = initial;
             Arc::make_mut(&mut next).cursor.revision = 2;

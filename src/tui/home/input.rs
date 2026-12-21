@@ -4248,11 +4248,17 @@ impl HomeView {
     pub(super) fn entering_live(&self) -> bool {
         self.pending_native_attachment
             .as_ref()
-            .is_some_and(|pending| matches!(pending.intent, super::panes::PaneIntent::LiveSend(_)))
+            .is_some_and(|pending| {
+                use super::panes::PaneIntent;
+                matches!(
+                    pending.intent,
+                    PaneIntent::LiveSend(_) | PaneIntent::Focus(_)
+                )
+            })
             || self
                 .pending_plugin_page
                 .as_ref()
-                .is_some_and(|pending| pending.intent == PageIntent::Live)
+                .is_some_and(|pending| pending.intent != PageIntent::Attach)
     }
 
     /// A left press away from the live preview leaves live mode. The divider only resizes,

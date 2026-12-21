@@ -29,6 +29,8 @@ impl PageKey {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PageIntent {
     Live,
+    /// Live by a click, which must not start the view.
+    Focus,
     Attach,
 }
 
@@ -132,7 +134,7 @@ impl HomeView {
         }
         self.cancel_native_attachment();
         let size = match intent {
-            PageIntent::Live => self.live_send_boot_size(),
+            PageIntent::Live | PageIntent::Focus => self.live_send_boot_size(),
             PageIntent::Attach => crate::terminal::get_size(),
         };
         let opening = self.session_feed.open_plugin_page(
@@ -140,6 +142,7 @@ impl HomeView {
             page.id.clone(),
             size,
             restart,
+            intent == PageIntent::Focus,
         );
         match opening {
             Ok(preparation) => {

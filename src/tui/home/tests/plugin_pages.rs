@@ -149,15 +149,16 @@ fn a_page_takes_keys_only_while_its_row_is_selected() {
     assert!(env.view.selected_session.is_some());
 }
 
-/// Without a question, Restart must not end a program that runs by now.
+/// Without a question, Restart must not end a program that runs by now, and a click must not start
+/// one that ended.
 #[tokio::test]
 #[serial]
-async fn restart_on_a_row_shown_as_not_running_only_opens_the_page() {
+async fn restart_and_a_click_ask_for_no_more_than_they_may() {
     use crate::daemon::{DaemonClient, PluginPageTerminalBody};
     let (sent, mut requests) = tokio::sync::mpsc::unbounded_channel();
     let open = axum::routing::post(
         |axum::Json(body): axum::Json<PluginPageTerminalBody>| async move {
-            sent.send(body.restart).unwrap();
+            sent.send((body.restart, body.only_if_running)).unwrap();
         },
     );
     let app = axum::Router::new().route("/api/plugins/{id}/pages/{page}/terminal", open);
@@ -174,7 +175,12 @@ async fn restart_on_a_row_shown_as_not_running_only_opens_the_page() {
     assert!(env.view.confirm_dialog.is_none());
     let wait = std::time::Duration::from_secs(10);
     let restart = tokio::time::timeout(wait, requests.recv()).await;
-    assert_eq!(restart.unwrap(), Some(false));
+    assert_eq!(restart.unwrap(), Some((false, false)));
+
+    env.view.cancel_native_attachment();
+    assert!(env.view.activate_plugin_page(PageIntent::Focus));
+    let click = tokio::time::timeout(wait, requests.recv()).await;
+    assert_eq!(click.unwrap(), Some((false, true)));
     server.abort();
 }
 

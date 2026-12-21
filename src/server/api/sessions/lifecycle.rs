@@ -1581,6 +1581,12 @@ pub(crate) fn lifecycle_rejection(
     if error.is::<crate::session::SessionGone>() {
         return Some(crate::server::api::session_not_found());
     }
+    if error.is::<crate::session::PaneNotRunning>() {
+        return Some(crate::server::api::api_error_with_code_header(
+            ApiErrorCode::SessionNotRunning,
+            error.to_string(),
+        ));
+    }
     let (code, operation, message) = match error
         .downcast_ref::<crate::session::LifecycleReservationError>()
     {
@@ -4262,6 +4268,10 @@ async fn prepare_agent_session_inner(
     }
     if state.read_only {
         return crate::server::api::read_only_response();
+    }
+    let only_if_running = matches!(&body, Ok(Some(Json(body))) if body.only_if_running);
+    if only_if_running && preparation == AgentPreparation::Ensure {
+        return super::ensure::agent_target_response(&state, &id, None).await;
     }
     if let Some(body) = restart
         .as_deref()

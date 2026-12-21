@@ -98,9 +98,16 @@ fn a_click_focuses_a_running_pane_and_starts_nothing_else() {
         assert_eq!(view.focus_pressed_pane(cell.0, cell.1), focuses, "{name}");
 
         let target = sent().map(|command| match command.request {
-            SessionRequest::EnsureAgent { .. } => None,
-            SessionRequest::EnsureAuxiliary { target, .. } => Some(target),
-            _ => panic!("{name}: not a pane preparation"),
+            SessionRequest::EnsureAgent {
+                only_if_running: true,
+                ..
+            } => None,
+            SessionRequest::EnsureAuxiliary {
+                target,
+                only_if_running: true,
+                ..
+            } => Some(target),
+            _ => panic!("{name}: not a request for a running pane"),
         });
         let wanted = lower.then_some(AuxiliaryTarget::Host { index: 0 });
         assert_eq!(target, focuses.then_some(wanted), "{name}");

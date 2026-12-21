@@ -62,8 +62,7 @@ impl HomeView {
                     ViewMode::Structured | ViewMode::Terminal => self.paired_terminal_target(inst),
                     ViewMode::Tool(name) => LiveSendTarget::Tool(name.clone()),
                 };
-                // Preparing any other pane would start it. An agent still coming up already
-                // has its pane.
+                // An agent still coming up already has its pane.
                 let runs = if target == LiveSendTarget::Agent {
                     !inst.is_structured()
                         && inst.agent_pane.state == PanePresence::Alive
@@ -143,10 +142,10 @@ impl HomeView {
         // The keys must not stay with the pane left behind while this one prepares.
         self.exit_live_send_if_active();
         if let LiveSendTarget::Page(_) = target {
-            self.activate_plugin_page(PageIntent::Live);
+            self.activate_plugin_page(PageIntent::Focus);
         } else if let Some(id) = self.selected_session.clone() {
             let size = self.live_send_boot_size();
-            if let Err(error) = self.prepare_live_send_target(&id, target, size) {
+            if let Err(error) = self.prepare_focus_target(&id, target, size) {
                 self.info_dialog = Some(InfoDialog::new("Live send failed", &error.to_string()));
             }
         }

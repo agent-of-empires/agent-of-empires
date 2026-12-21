@@ -1407,7 +1407,7 @@ pub async fn open_plugin_page_terminal(
     let size = body.size.map(|s| (s.cols.get(), s.rows.get()));
     let plugin = id.clone();
     let opened = tokio::task::spawn_blocking(move || {
-        open(&id, &page_id, size, body.restart).map(|(name, created)| {
+        open(&id, &page_id, size, body.restart, body.only_if_running).map(|(name, created)| {
             let pane = input_pane(&name);
             (name, created, pane)
         })
@@ -1428,6 +1428,9 @@ pub async fn open_plugin_page_terminal(
         }
         Ok(Err(e @ OpenError::Inactive)) => {
             super::api_error_with_code_header(ApiErrorCode::PluginInactive, e.to_string())
+        }
+        Ok(Err(e @ OpenError::NotRunning(_))) => {
+            super::api_error_with_code_header(ApiErrorCode::SessionNotRunning, e.to_string())
         }
         Ok(Err(OpenError::Failed(e))) => {
             tracing::warn!(target: "plugin.host", %plugin, "plugin terminal view failed: {e:#}");
@@ -2625,6 +2628,7 @@ mod tests {
                 Json(PluginPageTerminalBody {
                     size: None,
                     restart: false,
+                    only_if_running: false,
                 }),
             )
             .await;

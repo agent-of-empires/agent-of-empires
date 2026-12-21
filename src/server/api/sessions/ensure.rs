@@ -104,6 +104,7 @@ pub async fn ensure_tool(
             &native,
             body.adoption.as_ref(),
             legacy_scope.as_ref(),
+            body.only_if_running,
         )?;
         Ok((tool, created, instance, body.tool_name))
     })
@@ -543,11 +544,10 @@ fn agent_target_error(state: &AppState, error: anyhow::Error) -> axum::response:
         return if state.read_only {
             crate::server::api::read_only_response()
         } else {
-            (
-                StatusCode::CONFLICT,
-                Json(serde_json::json!({"error":"agent_not_ready"})),
+            crate::server::api::api_error_with_code_header(
+                crate::daemon::ApiErrorCode::SessionNotRunning,
+                "The agent is not running in its pane",
             )
-                .into_response()
         };
     }
     tracing::warn!(target: "http.api.sessions", %error, "agent preparation failed");
@@ -609,6 +609,7 @@ pub async fn ensure_terminal(
             body.size.map(|size| (size.cols.get(), size.rows.get())),
             &native,
             None,
+            body.only_if_running,
         )?;
         Ok((terminal, created, instance))
     })
@@ -711,8 +712,15 @@ pub async fn ensure_container_terminal(
     let size = body.size.map(|size| (size.cols.get(), size.rows.get()));
     drop(guard);
     drop(namespace);
-    match crate::server::pane::ensure_native_container_terminal(&state, &id, q.index, size, None)
-        .await
+    match crate::server::pane::ensure_native_container_terminal(
+        &state,
+        &id,
+        q.index,
+        size,
+        body.only_if_running,
+        None,
+    )
+    .await
     {
         Ok((target, cursor)) => {
             let status = if matches!(&target.status, crate::daemon::TerminalTargetStatus::Created) {

@@ -33,6 +33,8 @@ pub enum OpenError {
     #[error("The plugin is off or needs approval")]
     Inactive,
     #[error(transparent)]
+    NotRunning(crate::session::PaneNotRunning),
+    #[error(transparent)]
     Failed(#[from] anyhow::Error),
 }
 
@@ -82,12 +84,13 @@ fn session_name(prefix: &str, plugin_id: &str, page_id: &str) -> String {
 }
 
 /// The page's tmux session, and whether this call started it. A view that ended starts again, and
-/// with `restart` so does a running one.
+/// with `restart` so does a running one; with `only_if_running` nothing starts.
 pub fn open(
     plugin_id: &str,
     page_id: &str,
     size: Option<(u16, u16)>,
     restart: bool,
+    only_if_running: bool,
 ) -> Result<(String, bool), OpenError> {
     let mut may_run = lock();
     let (config, registry) = plugins_on_disk()?;
@@ -106,6 +109,7 @@ pub fn open(
     match pane {
         PaneProbe::Alive if !restart => return Ok((name, false)),
         PaneProbe::Unknown => return Err(anyhow::anyhow!("tmux did not answer").into()),
+        _ if only_if_running => return Err(OpenError::NotRunning(crate::session::PaneNotRunning)),
         _ => {}
     }
     // Accepted: tmux runs the path, so an update landing after this check gets its new, approved

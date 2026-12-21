@@ -767,8 +767,13 @@ pub(crate) async fn respawn_paired_if_dead(
             &instance.source_profile,
             None,
         )?;
-        let (terminal, _) =
-            instance.start_terminal_with_size_indexed_in(index, None, &native, Some(selected))?;
+        let (terminal, _) = instance.start_terminal_with_size_indexed_in(
+            index,
+            None,
+            &native,
+            Some(selected),
+            false,
+        )?;
         let (_ownership, receipt) = sample_auxiliary_after_ensure(
             &native,
             &mut instance,
@@ -819,7 +824,8 @@ pub(crate) async fn respawn_container_if_dead(
         });
     }
 
-    let (target, _) = ensure_native_container_terminal(state, id, index, None, Some(inst)).await?;
+    let (target, _) =
+        ensure_native_container_terminal(state, id, index, None, false, Some(inst)).await?;
     Ok(LiveShellTarget {
         name: target.tmux_session,
         receipt: target.input_pane,
@@ -831,6 +837,7 @@ pub(crate) async fn ensure_native_container_terminal(
     id: &str,
     index: u32,
     size: Option<(u16, u16)>,
+    only_if_running: bool,
     selected: Option<&crate::session::Instance>,
 ) -> anyhow::Result<(crate::daemon::TerminalTarget, crate::daemon::RuntimeCursor)> {
     let selection = selected.map(|row| {
@@ -868,6 +875,7 @@ pub(crate) async fn ensure_native_container_terminal(
             index,
             size,
             &native,
+            only_if_running,
             |row| {
                 anyhow::ensure!(
                     selection.is_none_or(|(profile, created, generation)| {
@@ -1740,7 +1748,7 @@ mod tests {
             .status()?
             .success());
         assert!(row
-            .start_tool_with_size_in("probe", None, &store, None, None)
+            .start_tool_with_size_in("probe", None, &store, None, None, false)
             .is_err());
         assert!(!original.all_exited()?);
         assert!(crate::tmux::ToolSession::has_pending_retirement(
@@ -1751,7 +1759,7 @@ mod tests {
             .status()?
             .success());
         crate::tmux::test_helpers::settle_server();
-        let (_, created) = row.start_tool_with_size_in("probe", None, &store, None, None)?;
+        let (_, created) = row.start_tool_with_size_in("probe", None, &store, None, None, false)?;
         assert!(created);
         assert!(original.all_exited()?);
         assert!(!crate::tmux::ToolSession::has_pending_retirement(

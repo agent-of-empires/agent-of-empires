@@ -773,7 +773,15 @@ async fn start_session(profile: &str, args: SessionIdArgs) -> Result<()> {
         })
     });
     let receipt = daemon
-        .start_terminal_session(&row.id, StartSessionBody { size }, row.profile, &info.epoch)
+        .start_terminal_session(
+            &row.id,
+            StartSessionBody {
+                size,
+                ..Default::default()
+            },
+            row.profile,
+            &info.epoch,
+        )
         .await
         .map_err(|error| start_refusal(error, &row.id))?;
     let title = super::terminal_text(&row.title);

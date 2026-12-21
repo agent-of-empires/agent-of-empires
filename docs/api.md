@@ -463,7 +463,10 @@ Opening `/sessions/{id}/acp/ws` requires `protocol=<runtime protocol version>`; 
 
 `POST /api/plugins/{id}/pages/{page_id}/terminal` opens the [terminal view](plugin-api.md#terminal-view)
 of a plugin's page. The body is `{}` or `{"size": {"cols": 120, "rows": 40}}`; the answer is
-`{"tmux_session": "…", "status": "created"}`, or `"exists"` when it still runs. Errors, as
+`{"tmux_session": "…", "status": "created"}`, or `"exists"` when it still runs. With
+`"only_if_running": true` it starts nothing and answers 409 `session_not_running` when the program has
+ended; `/ensure`, `/terminal`, `/container-terminal` and `/tools/ensure` of a session take the same
+field. Errors, as
 `AoE-Error-Code` too: 403 `local_owner_required` for any caller but the Daemon's owner on its Unix
 socket, 403 `read_only` and `cityhall_mode`, 404 `plugin_terminal_not_found`, 409 `plugin_inactive` when the
 plugin is off or not approved, and 500 `terminal_failed`.
@@ -583,7 +586,7 @@ Loopback HTTP does not verify the listener's OS user. If another local user bind
 
 Runtime snapshots include stored launch commands on both transports to preserve CLI output. Commands may contain inline secrets; treat clients allowed to read snapshots as trusted, and do not expose `--auth none` to untrusted peers. Human output from served reads strips C0/C1 control characters from daemon-provided fields; JSON retains the original values.
 
-Wire protocol **version 7** sends a `Hello` followed by a `Snapshot`. Projects carry `default_tool`, the override stored on that row, or `null` when the row sets none. When a global and a profile row share a path, sessions created in that profile use the profile row. An explicit tool choice, `--cmd`, or a fork's inherited agent wins over both. Rows synthesized from sessions (`registered: false`) always carry `null`, so check `registered` to tell the two apart. Sessions and their workspace repos carry `base_branch_override` and `diff_base_generation`. Profiles carry `name`, `listed` and `aliases`; aliases select the same physical store while preserving the requested spelling. Alias-only external stores are available through scoped reads but excluded from ordinary profile inventories and all-profile lists.
+Wire protocol **version 8** sends a `Hello` followed by a `Snapshot`. Projects carry `default_tool`, the override stored on that row, or `null` when the row sets none. When a global and a profile row share a path, sessions created in that profile use the profile row. An explicit tool choice, `--cmd`, or a fork's inherited agent wins over both. Rows synthesized from sessions (`registered: false`) always carry `null`, so check `registered` to tell the two apart. Sessions and their workspace repos carry `base_branch_override` and `diff_base_generation`. Profiles carry `name`, `listed` and `aliases`; aliases select the same physical store while preserving the requested spelling. Alias-only external stores are available through scoped reads but excluded from ordinary profile inventories and all-profile lists.
 
 Eligible verified-local CLI JSON listings include the display-only scope glob
 `aoe-session-<escaped-id>-*.scope` when local systemd scopes are enabled and
