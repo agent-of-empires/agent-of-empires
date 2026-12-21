@@ -1821,14 +1821,22 @@ function AppContent({
         const latestIdentity = sessionSurfaceIdentity(latest);
         const latestCapability = readSurfaceCapability();
         session = latest;
-        if (latestIdentity === identity && latestCapability === capability) {
+        if (latestIdentity !== identity || latestCapability !== capability) {
+          identity = latestIdentity;
+          capability = latestCapability;
+          continue;
+        }
+        if (surfaces) {
           settled = true;
           break;
         }
-        identity = latestIdentity;
-        capability = latestCapability;
       }
-      if (!settled) return;
+      if (!settled) {
+        if (surfaces === null) {
+          toastBus.handler?.error("Couldn't read this Session's view options. Please try again.");
+        }
+        return;
+      }
       if (surfaces && surfaceSwitchIsDeviceLocal(session, surfaces, target)) {
         publishSessionSurfaces(session, surfaces, capability);
         const runtimeView = surfaces.runtime === "worker" ? "structured" : "terminal";
