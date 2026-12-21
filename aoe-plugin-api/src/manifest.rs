@@ -2198,7 +2198,8 @@ fn validate_agent_providers(
         providers.len() <= AGENT_PROVIDERS_MAX,
         format!("agent_integrations[{i}].providers must declare at most {AGENT_PROVIDERS_MAX} providers"),
     );
-    // Only a launch declaration can be the active agent, so providers elsewhere would do nothing.
+    // A bundled tool's entry is active only with a launch table, and the manifest cannot tell
+    // which tools are bundled, so every entry with providers needs one.
     check(
         providers.is_empty() || integration.launch.is_some(),
         format!("agent_integrations[{i}].providers requires a launch table"),
