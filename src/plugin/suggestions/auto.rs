@@ -145,6 +145,13 @@ pub fn release_auto(
          WHERE profile = ?1 AND provider_id = ?2 AND item_id = ?3",
         params![profile, provider_id, item_id],
     )?;
+    clear_blocked_source(
+        conn,
+        profile,
+        provider_id,
+        &item_id,
+        "suggestion_auto_started",
+    )?;
     Ok(())
 }
 
@@ -171,11 +178,28 @@ pub fn release_auto_attempt(
     provider_id: &str,
     attempt: i64,
 ) -> rusqlite::Result<()> {
+    let item_id: Option<String> = conn
+        .query_row(
+            "SELECT item_id FROM suggestion_auto_started
+             WHERE profile = ?1 AND provider_id = ?2 AND rowid = ?3",
+            params![profile, provider_id, attempt],
+            |row| row.get(0),
+        )
+        .optional()?;
     conn.execute(
         "DELETE FROM suggestion_auto_started
          WHERE profile = ?1 AND provider_id = ?2 AND rowid = ?3",
         params![profile, provider_id, attempt],
     )?;
+    if let Some(item_id) = item_id {
+        clear_blocked_source(
+            conn,
+            profile,
+            provider_id,
+            &item_id,
+            "suggestion_auto_started",
+        )?;
+    }
     Ok(())
 }
 

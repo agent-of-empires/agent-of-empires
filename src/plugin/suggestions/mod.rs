@@ -38,7 +38,7 @@ const MAX_CHECK_TEXT_BYTES: usize = 2048;
 /// The payload `api_version` a suggestion's `author` field needs.
 const AUTHOR_API_VERSION: u32 = 33;
 /// The payload `api_version` a suggestion's `previous_ids` field needs.
-const PREVIOUS_IDS_API_VERSION: u32 = 73;
+const PREVIOUS_IDS_API_VERSION: u32 = 74;
 const MAX_PREVIOUS_IDS: usize = 32;
 pub const MAX_MAPPING_PROJECTS: usize = 16;
 

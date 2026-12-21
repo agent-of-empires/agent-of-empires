@@ -1738,6 +1738,43 @@ mod tests {
     }
 
     #[test]
+    fn a_blocked_rename_drops_its_marker_when_the_source_attempt_is_released() {
+        let conn = store();
+        const P: &str = "acme.github";
+        publish(&conn, "p", &[item("b", "assigned"), item("c", "assigned")]);
+        // c gets the lower row id, so a later claim on b reuses the released max
+        // row id. The attempt generation still must not match the blocked one.
+        assert!(claim_auto(&conn, "p", P, "c").unwrap());
+        assert!(claim_auto(&conn, "p", P, "b").unwrap());
+        publish(&conn, "p", &[renamed("c", &["b"])]);
+
+        release_auto(&conn, "p", P, "b").unwrap();
+        let fresh = claim_auto_attempt(&conn, "p", P, "b").unwrap().unwrap();
+        publish(&conn, "p", &[renamed("d", &["c"])]);
+        assert_eq!(
+            scalar::<String>(
+                &conn,
+                &format!("SELECT item_id FROM suggestion_auto_started WHERE rowid = {fresh}")
+            ),
+            "b"
+        );
+        assert_eq!(
+            scalar::<i64>(
+                &conn,
+                "SELECT COUNT(*) FROM suggestion_auto_started WHERE item_id = 'd'"
+            ),
+            1
+        );
+        assert_eq!(
+            scalar::<i64>(
+                &conn,
+                "SELECT COUNT(*) FROM suggestion_auto_started WHERE item_id = 'c'"
+            ),
+            0
+        );
+    }
+
+    #[test]
     fn cycle_swap_wins_over_an_alias_into_the_cycle() {
         let conn = store();
         const P: &str = "acme.github";

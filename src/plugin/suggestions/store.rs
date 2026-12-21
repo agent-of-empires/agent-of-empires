@@ -288,6 +288,34 @@ pub(crate) fn update_rename_blocked(
     Ok(())
 }
 
+/// Drops `table` from the blocked tables of every rename whose source is
+/// `item_id`: the source row it recorded is gone, so a later row at that ID is
+/// a new row and must not be moved by the retry.
+pub(crate) fn clear_blocked_source(
+    conn: &Connection,
+    profile: &str,
+    provider_id: &str,
+    item_id: &str,
+    table: &str,
+) -> rusqlite::Result<()> {
+    let rows: Vec<(i64, String)> = conn
+        .prepare(
+            "SELECT id, blocked FROM suggestion_item_renames
+             WHERE profile = ?1 AND provider_id = ?2 AND old_item_id = ?3 AND blocked <> ''",
+        )?
+        .query_map(params![profile, provider_id, item_id], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?
+        .collect::<Result<_, _>>()?;
+    for (id, raw) in rows {
+        let mut blocked = parse_blocked(&raw);
+        if blocked.remove(table).is_some() {
+            update_rename_blocked(conn, id, &blocked_json(&blocked))?;
+        }
+    }
+    Ok(())
+}
+
 /// A stable fingerprint of one item's row in a single-row state table, used to
 /// tell the original blocked source row from state a later publication or user
 /// put at the same ID. `None` when the table has no row for the item.
@@ -315,15 +343,17 @@ pub(crate) fn row_fingerprint(
                 },
             )
             .optional()?),
+        // The row id distinguishes attempt generations; `failure` changes on
+        // the same attempt and says nothing about which row was recorded.
         "suggestion_auto_started" => Ok(conn
             .query_row(
-                "SELECT failure FROM suggestion_auto_started
+                "SELECT rowid FROM suggestion_auto_started
                  WHERE profile = ?1 AND provider_id = ?2 AND item_id = ?3",
                 params![profile, provider_id, item_id],
-                |row| row.get::<_, Option<String>>(0),
+                |row| row.get::<_, i64>(0),
             )
             .optional()?
-            .map(|failure| format!("{failure:?}"))),
+            .map(|rowid| rowid.to_string())),
         "suggestion_auto_skips" => conn
             .query_row(
                 "SELECT note FROM suggestion_auto_skips
