@@ -30,6 +30,8 @@ pub(crate) enum AttachError {
     Unconfirmed,
     /// A turn is in flight.
     TurnInFlight,
+    /// `sandbox.required` refuses the restart, or the global config could not be read.
+    SandboxPolicy(anyhow::Error),
     /// Validation, git, or persistence failure from the session-domain half.
     Rejected(anyhow::Error),
 }
@@ -45,7 +47,7 @@ impl std::fmt::Display for AttachError {
                 "the agent is mid-turn; wait for it to finish or cancel the turn, \
                  then attach the project again"
             ),
-            AttachError::Rejected(m) => write!(f, "{m}"),
+            AttachError::Rejected(m) | AttachError::SandboxPolicy(m) => write!(f, "{m}"),
         }
     }
 }
@@ -134,13 +136,9 @@ pub(crate) async fn attach_project(
             }
         })?;
     // `sandbox.required` would refuse the restart after the move.
-    if restarts
-        && !instance.is_sandboxed()
-        && crate::session::config::enforce_sandbox(false).is_err()
-    {
-        return Err(AttachError::Refused(
-            crate::daemon::ApiErrorCode::SandboxRequired,
-        ));
+    if restarts {
+        crate::session::config::enforce_sandbox(instance.is_sandboxed())
+            .map_err(AttachError::SandboxPolicy)?;
     }
     if restarts && was_running {
         state
@@ -522,12 +520,10 @@ mod tests {
 
         let result =
             attach_project(&state, &row.id, added.path(), ExistingBranch::Refuse, false).await;
-        assert!(matches!(
-            result,
-            Err(AttachError::Refused(
-                crate::daemon::ApiErrorCode::SandboxRequired
-            ))
-        ));
+        let Err(AttachError::SandboxPolicy(error)) = result else {
+            panic!("attachment was not refused");
+        };
+        assert!(error.is::<crate::session::config::SandboxRequired>());
         assert!(state.acp_supervisor.is_running(&row.id).await);
         let stored = crate::session::Storage::open_unwatched("default").unwrap();
         assert!(stored.load().unwrap()[0].workspace_info.is_none());

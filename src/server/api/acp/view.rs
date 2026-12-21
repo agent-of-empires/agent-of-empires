@@ -5809,7 +5809,8 @@ mod tests {
     }
 
     /// `sandbox.required` turned on under a reserved switch: a running worker is kept and the switch
-    /// dropped, while one already stopped is retired as usual before the refused launch ends it.
+    /// dropped, even with its socket gone, while one already stopped is retired as usual before the
+    /// refused launch ends it.
     #[tokio::test]
     #[serial_test::serial]
     async fn sandbox_required_ends_a_switch_without_stopping_its_worker() -> anyhow::Result<()> {
@@ -5836,7 +5837,9 @@ mod tests {
             let state = handoff_test_app_state(vec![row.clone()]);
             seed_instances_on_disk_for_test("default", vec![row.clone()]);
             crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-            let _worker = runs.then(|| save_agent_record(&row.id, "claude", true));
+            if runs {
+                save_agent_record(&row.id, "claude", false);
+            }
             crate::session::update_config(|config| config.sandbox.required = true)?;
 
             let id = Path(row.id.clone());

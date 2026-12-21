@@ -260,7 +260,9 @@ pub(super) async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> Re
                 match timeout(Duration::from_secs(3), attach).await {
                     Ok(Ok(())) => {
                         // Flagged only once attached: a failed attach respawns on the current binary.
-                        if decision == AdoptDecision::AdoptStaleForDrain {
+                        // An old build kept for `sandbox.required` is flagged too, to be replaced
+                        // once the setting allows it.
+                        if !worker_registry::is_build_current(&record) {
                             state.acp_supervisor.mark_build_respawn_pending(&id);
                         }
                         tracing::info!(
@@ -745,10 +747,7 @@ pub(super) async fn respawn_drained_stale_workers(state: &Arc<AppState>) {
                 .find(|row| row.id == id)
                 .map(|row| (row.terminal_handoff.is_some(), row.is_sandboxed()))
         };
-        // `sandbox.required` can turn on during the drain and would refuse the replacement.
-        if row.is_some_and(|(handing_off, sandboxed)| {
-            handing_off || crate::session::config::enforce_sandbox(sandboxed).is_err()
-        }) {
+        if row.is_some_and(|(handing_off, _)| handing_off) {
             continue;
         }
         // A failed probe counts as busy so a live turn is never killed.
@@ -762,7 +761,11 @@ pub(super) async fn respawn_drained_stale_workers(state: &Arc<AppState>) {
         .await
         .flatten()
         .unwrap_or(true);
-        if busy {
+        // Checked after the probe's wait: `sandbox.required` would refuse the replacement.
+        let refused = row.is_some_and(|(_, sandboxed)| {
+            crate::session::config::enforce_sandbox(sandboxed).is_err()
+        });
+        if busy || refused {
             continue;
         }
         tracing::info!(target: "acp.supervisor", session = %id, reason = "build_stale", "stale structured view worker drained; respawning");

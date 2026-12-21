@@ -257,7 +257,12 @@ pub(crate) fn sandbox_login_required_response(
 /// The refusal of a launch that `sandbox.required` prohibits, checked before anything stops.
 pub(crate) fn refuse_host_launch(sandboxed: bool) -> Option<Response> {
     let error = crate::session::config::enforce_sandbox(sandboxed).err()?;
-    Some(match error.downcast_ref() {
+    Some(sandbox_policy_response(&error))
+}
+
+/// The response for an `enforce_sandbox` error: the setting's refusal, or a config read failure.
+pub(crate) fn sandbox_policy_response(error: &anyhow::Error) -> Response {
+    match error.downcast_ref() {
         Some(required) => sandbox_required_response(required),
         None => {
             tracing::error!(target: "http.api", %error, "cannot read sandbox.required");
@@ -267,7 +272,7 @@ pub(crate) fn refuse_host_launch(sandboxed: bool) -> Option<Response> {
                 "Failed to read the global config, which may require a sandbox",
             )
         }
-    })
+    }
 }
 
 pub(crate) fn sandbox_required_response(

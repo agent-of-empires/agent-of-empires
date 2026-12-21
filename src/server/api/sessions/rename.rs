@@ -1515,6 +1515,9 @@ pub async fn attach_session_project(
                 }
                 AttachError::NotFound => session_not_found(),
                 AttachError::Refused(code) => attach_project_refusal(*code),
+                AttachError::SandboxPolicy(cause) => {
+                    crate::server::api::sandbox_policy_response(cause)
+                }
                 AttachError::Unconfirmed => StatusCode::SERVICE_UNAVAILABLE.into_response(),
                 AttachError::TurnInFlight if strict => {
                     attach_project_refusal(ApiErrorCode::SessionRunning)
@@ -1604,11 +1607,6 @@ fn attach_project_diagnostic(
 }
 
 fn attach_project_refusal(code: ApiErrorCode) -> axum::response::Response {
-    if code == ApiErrorCode::SandboxRequired {
-        return crate::server::api::sandbox_required_response(
-            &crate::session::config::SandboxRequired,
-        );
-    }
     api_error_with_code_header(code, "Project attachment refused")
 }
 

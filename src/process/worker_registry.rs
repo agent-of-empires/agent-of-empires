@@ -725,6 +725,11 @@ pub fn update_stored_acp_session_id(session_id: &str, owner_pid: u32, acp_id: &s
 /// A live registry owner has the recorded birth, is still executing (not a zombie) and has
 /// its expected socket.
 pub fn is_record_live(rec: &WorkerRecord) -> bool {
+    is_record_executing(rec) && socket_exists(&expected_socket(rec))
+}
+
+/// Whether the record's runner process still executes, with or without its socket.
+pub fn is_record_executing(rec: &WorkerRecord) -> bool {
     let same_birth = rec.runner_identity.as_ref().is_none_or(|expected| {
         crate::process::process_birth_identity(rec.pid)
             .map(|actual| actual.as_ref() == Some(expected))
@@ -733,7 +738,7 @@ pub fn is_record_live(rec: &WorkerRecord) -> bool {
     // An unreadable state stays live: "not live" lets teardown and purge proceed.
     let executing =
         crate::process::process_executing(rec.pid).unwrap_or_else(|_| is_pid_alive(rec.pid));
-    same_birth && executing && socket_exists(&expected_socket(rec))
+    same_birth && executing
 }
 
 fn expected_socket(rec: &WorkerRecord) -> std::path::PathBuf {
