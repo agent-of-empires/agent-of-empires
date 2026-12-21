@@ -8,6 +8,7 @@ import {
   type ThreadMessageLike,
 } from "@assistant-ui/react";
 
+import { getScheduleAttempt } from "../../lib/acpDrafts";
 import { requestComposerPrefill } from "../../lib/composerPrefill";
 import type { PluginUiEntry, SpeechText } from "../../lib/api";
 import type { PromptAttachmentInput, QueuedPrompt } from "../../lib/acpTypes";
@@ -673,7 +674,12 @@ it.each(["before", "after"])("keeps Try again when a Send later answers %s a dic
   fireEvent.click(await screen.findByRole("button", { name: "Stop dictating" }));
   window.localStorage.setItem("acp:draft:later-dictated", "another tab's draft");
   const steps = [() => answer("saved"), () => fail()];
-  for (const step of at === "before" ? steps : steps.reverse()) await act(async () => step());
+  const [first, second] = at === "before" ? steps : steps.reverse();
+  await act(async () => first!());
+  // Until both are in, a reload would still find the text as one that was scheduled.
+  expect(getScheduleAttempt("later-dictated")?.text).toBe("Pick up here later");
+  await act(async () => second!());
+  expect(getScheduleAttempt("later-dictated")).toBeUndefined();
   // The saved text goes, so Send cannot send it a second time.
   expect([textarea().value, window.localStorage.getItem("acp:draft:later-dictated")]).toEqual([
     "",
@@ -929,6 +935,21 @@ describe("dictation", () => {
     act(() => requestComposerPrefill("sess", "I edited notes.txt."));
     unmount();
     expect(window.localStorage.getItem("acp:draft:sess")).toBe("I edited notes.txt.");
+  });
+
+  it("stores a primer loaded over dictated text, over another tab's draft", async () => {
+    vi.mocked(startRecorder).mockImplementation(async (_options, { onDraft }) => {
+      onDraft("fix the work tree");
+      return { levels: [], stop: () => null, cancel: () => {} };
+    });
+    const { textarea, rerender, unmount } = mount();
+    window.localStorage.setItem("acp:draft:sess", "theirs");
+    fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Stop dictating" }));
+    rerender(<Harness primerPrefill={{ id: "p", text: "Go on from here." }} />);
+    await waitFor(() => expect(textarea().value).toBe("Go on from here."));
+    unmount();
+    expect(window.localStorage.getItem("acp:draft:sess")).toBe("Go on from here.");
   });
 
   it("Escape on its buttons brings the old text back, and a blocked box ends the recording with the draft kept", async () => {

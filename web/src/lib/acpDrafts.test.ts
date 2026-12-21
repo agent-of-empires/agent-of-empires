@@ -133,15 +133,17 @@ describe("text drafts", () => {
     expect(getScheduleAttempt("s-1")).toBeUndefined();
   });
 
-  it("counts dictated text kept after another tab cleared the draft, until it is sent", () => {
+  it("keeps dictated text across what another tab does to its own draft, until it is sent", () => {
     setDraft("s-kept", "old");
     expect(loadDraft("s-kept")).toBe("old");
     localStorage.removeItem("acp:draft:s-kept");
     const cb = listen(["s-kept"]);
     saveOwnDraft("s-kept", "old words", true);
     expect([getDraft("s-kept"), hasDraft("s-kept"), cb.mock.calls.length]).toEqual(["", true, 1]);
+    localStorage.setItem("acp:draft:s-kept", "theirs");
+    expect(loadDraft("s-kept")).toBe("old words");
     clearSentDraft("s-kept");
-    expect([hasDraft("s-kept"), cb.mock.calls.length]).toEqual([false, 2]);
+    expect([loadDraft("s-kept"), cb.mock.calls.length]).toEqual(["theirs", 2]);
   });
 });
 

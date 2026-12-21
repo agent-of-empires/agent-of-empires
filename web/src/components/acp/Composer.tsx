@@ -19,6 +19,7 @@ import {
   getScheduleAttempt,
   saveScheduleAttempt,
   useScheduleAttempt,
+  type ScheduleAttempt,
 } from "../../lib/acpDrafts";
 import { newRandomId } from "../../lib/randomId";
 import type { ComposerField } from "./composerField";
@@ -239,7 +240,7 @@ export function Composer(props: Props) {
     scheduleLifetime.current = lifetime.signal;
     return () => lifetime.abort();
   }, [sessionId]);
-  const savedText = useRef<string | null>(null);
+  const savedAttempt = useRef<ScheduleAttempt | null>(null);
   const clearSaved = (text: string) => {
     if (client.getState().text !== text) return false;
     loadText("");
@@ -264,18 +265,22 @@ export function Composer(props: Props) {
     });
     // A replacement Composer may already have restored this draft. Let it resolve
     // the attempt with the same ID instead of clearing text from the old mount.
-    if (lifetime?.aborted || result === "unknown" || !clearScheduleAttempt(attempt)) return result === "saved";
-    if (result === "saved") {
-      // A dictation started meanwhile may still write into this text, and its Try again outlives the save.
-      if (dictation.running()) savedText.current = attempt.text;
-      else if (clearSaved(attempt.text) && !dictation.unfinished(dictated)) dictation.sent();
+    if (lifetime?.aborted || result === "unknown") return result === "saved";
+    // A dictation started meanwhile may still write into this text. Until it ends, the attempt stays, so that a reload
+    // still knows the text as scheduled.
+    if (result === "saved" && dictation.running()) {
+      savedAttempt.current = attempt;
+      return true;
     }
-    return result === "saved";
+    if (!clearScheduleAttempt(attempt) || result !== "saved") return result === "saved";
+    if (clearSaved(attempt.text) && !dictation.unfinished(dictated)) dictation.sent();
+    return true;
   };
   // Text the dictation left as it was is scheduled already: another Send would send it twice.
   const settleSaved = useEffectEvent(() => {
-    if (savedText.current !== null) clearSaved(savedText.current);
-    savedText.current = null;
+    const attempt = savedAttempt.current;
+    savedAttempt.current = null;
+    if (attempt && clearScheduleAttempt(attempt)) clearSaved(attempt.text);
   });
   useEffect(() => {
     if (!dictation.busy) settleSaved();
@@ -373,7 +378,7 @@ export function Composer(props: Props) {
     completePendingSend();
   }, [props.active, props.blockedReason, props.queueClearState, dictation.busy]);
 
-  usePluginDraftOperations(sessionId, client, taRef);
+  usePluginDraftOperations(sessionId, client, taRef, dictated);
   const { composerFieldRef } = props;
   useEffect(() => {
     if (!composerFieldRef) return;
@@ -386,7 +391,14 @@ export function Composer(props: Props) {
       if (composerFieldRef.current === field) composerFieldRef.current = null;
     };
   }, [composerFieldRef, client, loadText, recallRef]);
-  usePrimerPrefill(props.primerPrefill, loadText);
+  const loadPrimer = useCallback(
+    (text: string) => {
+      dictated.current = false;
+      loadText(text);
+    },
+    [loadText],
+  );
+  usePrimerPrefill(props.primerPrefill, loadPrimer);
   const readDraftText = useCallback(
     () => recallRef.current?.stashedDraft ?? draftTextRef.current,
     [draftTextRef, recallRef],
@@ -976,9 +988,11 @@ function usePluginDraftOperations(
   sessionId: string,
   client: ComposerClient,
   taRef: React.RefObject<HTMLTextAreaElement | null>,
+  dictatedRef: { current: boolean },
 ) {
   const apply = useCallback(
     (operation: ComposerDraftOperation) => {
+      dictatedRef.current = false;
       const ta = taRef.current;
       if (operation.kind === "set-text") {
         client.setText(operation.text);
@@ -996,7 +1010,7 @@ function usePluginDraftOperations(
         insertRawTextAtCaret(ta, operation.text, operation.kind === "replace-selection");
       }
     },
-    [client, taRef],
+    [client, taRef, dictatedRef],
   );
   const pluginUiEntries = usePluginUiEntries();
   const entries = useMemo(
