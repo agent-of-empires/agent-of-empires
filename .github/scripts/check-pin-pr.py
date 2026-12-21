@@ -14,10 +14,12 @@ was opened by `--author` (the token the Featured pins workflow pushes with),
 changes only `plugins/featured.toml`, and there only adds versions to the
 `<id>` entry, each a published stable release of that entry's
 `gh:agent-of-empires/...` source. Every other byte of the file must stay as it was.
-`--recompute` also hashes each added release's tag with aoe-featured-pins, from
-the merge base's index, and needs every hash to match; it runs in a job without
-the merge token. `--author` also needs the branch's newest push to be the head,
-pushed by that user, so a commit anyone else pushed never merges itself.
+The index is compared with main's tip, not the merge base, so what is checked
+is what the squash merge writes. `--recompute` also hashes each added release's
+tag with aoe-featured-pins, from main's index, and needs every hash to match; it
+runs in a job without the merge token. `--author` also needs the branch's newest
+push to be the head, pushed by that user, so a commit anyone else pushed never
+merges itself.
 """
 import argparse
 import json
@@ -75,12 +77,15 @@ def index_changes(base, head, plugin):
 
 def check_states(required, runs):
     """'ok', 'wait' or the first failure, from the required contexts and the head's check runs."""
+    if not required:
+        return "main requires no checks, so nothing was evaluated"
     for ctx in required:
         mine = [r for r in runs if r["name"] == ctx["context"]
                 and ctx.get("integration_id") in (None, (r.get("app") or {}).get("id"))]
         if not mine:
             return "wait"
-        latest = max(mine, key=lambda r: r.get("started_at") or "")
+        # A queued rerun has no start time yet, but the newest id.
+        latest = max(mine, key=lambda r: r["id"])
         if latest["status"] != "completed":
             return "wait"
         if latest["conclusion"] not in PASSING:
@@ -109,7 +114,7 @@ def mismatched(added, head, recomputed):
 
 
 def recompute(tool, base_text, plugin):
-    """The plugin's versions after aoe-featured-pins pins its releases onto the merge base's index."""
+    """The plugin's versions after aoe-featured-pins pins its releases onto main's index."""
     with tempfile.TemporaryDirectory() as d:
         index = Path(d) / "featured.toml"
         index.write_text(base_text)
@@ -144,7 +149,8 @@ def decide(repo, number, sha, author=None, tool=None):
     files = api(f"repos/{repo}/pulls/{number}/files")
     if [f["filename"] for f in files] != [INDEX]:
         return 1, f"changes files other than {INDEX}"
-    base = api(f"repos/{repo}/compare/main...{sha}")[0]["merge_base_commit"]["sha"]
+    # A branch cut before main changed the file would be judged on stale text.
+    base = api(f"repos/{repo}/commits/main", paginate=False)[0]["sha"]
     added, problems = index_changes(raw(repo, base), raw(repo, sha), plugin)
     if problems:
         return 1, "; ".join(problems)
@@ -204,17 +210,20 @@ def self_test():
             bad.append(f"{name}: {got_added} {got}")
     ok = {"context": "Clippy"}
     app = {"context": "Vitest", "integration_id": 15368}
-    run = lambda name, status="completed", conclusion="success", app_id=15368, at="1": {
-        "name": name, "status": status, "conclusion": conclusion, "app": {"id": app_id}, "started_at": at}
+    run = lambda name, status="completed", conclusion="success", app_id=15368, id=1: {
+        "name": name, "status": status, "conclusion": conclusion, "app": {"id": app_id}, "id": id}
     states = [
         ("all green", [ok, app], [run("Clippy"), run("Vitest", conclusion="skipped")], "ok"),
         ("one missing", [ok, app], [run("Clippy")], "wait"),
         ("one running", [ok], [run("Clippy", status="in_progress", conclusion=None)], "wait"),
-        ("a rerun wins", [ok], [run("Clippy", conclusion="failure"), run("Clippy", at="2")], "ok"),
+        ("a rerun wins", [ok], [run("Clippy", conclusion="failure"), run("Clippy", id=2)], "ok"),
+        ("a queued rerun waits", [ok], [run("Clippy", status="queued", conclusion=None, id=2), run("Clippy")], "wait"),
+        ("no required checks", [], [run("Clippy")], "main requires no checks"),
         ("one failed", [ok], [run("Clippy", conclusion="failure")], "Clippy is failure"),
         ("another app's run", [app], [run("Vitest", app_id=1)], "wait"),
     ]
-    bad += [f"{name}: {check_states(req, runs)}" for name, req, runs, want in states if check_states(req, runs) != want]
+    bad += [f"{name}: {check_states(req, runs)}" for name, req, runs, want in states
+            if not check_states(req, runs).startswith(want)]
     pushed = lambda kind="force_push", who="bot", after="s1": [{"activity_type": kind, "actor": {"login": who}, "after": after}]
     pushes = [
         ("the bot's push", pushed(), None),
@@ -235,9 +244,35 @@ def self_test():
     ]
     bad += [f"{name}: {mismatched(['1.1.0'], head, again)}" for name, head, again, want in hashes
             if mismatched(["1.1.0"], head, again) != want]
+    pr = {"state": "open", "draft": False, "user": {"login": "bot"}, "base": {"ref": "main"},
+          "head": {"ref": "featured-pin/acme.a", "sha": "s1", "repo": {"full_name": "o/r"}}}
+    checks = [{"type": "required_status_checks", "parameters": {"required_status_checks": [ok]}}]
+    # Each branch was cut from `base`; main is where it is now.
+    prs = [
+        ("main is where the branch started", base, 0),
+        ("main changed the source since the branch", base.replace("plugin-a", "plugin-new"), 1),
+    ]
+    real = api, raw
+    for name, main_text, want in prs:
+        responses = {
+            "repos/o/r/pulls/1": pr, "repos/o/r/pulls/1/files": [{"filename": INDEX}],
+            "repos/o/r/commits/main": {"sha": "m1"},
+            "repos/agent-of-empires/plugin-a/releases": [{"tag_name": "v1.1.0", "draft": False, "prerelease": False}],
+            "repos/o/r/pulls/1/reviews": [], "repos/o/r/rules/branches/main": checks,
+            "repos/o/r/commits/s1/check-runs?per_page=100": {"check_runs": [run("Clippy")]},
+        }
+        texts = {"m1": main_text, "s1": added}
+        globals()["api"] = lambda path, paginate=True: (lambda v: v if isinstance(v, list) else [v])(responses[path])
+        globals()["raw"] = lambda repo, ref: texts[ref]
+        try:
+            got = decide("o/r", 1, "s1")
+        finally:
+            globals()["api"], globals()["raw"] = real
+        if got[0] != want:
+            bad.append(f"{name}: {got}")
     for line in bad:
         print(f"FAIL {line}")
-    total = len(cases) + len(states) + len(pushes) + len(hashes)
+    total = len(cases) + len(states) + len(pushes) + len(hashes) + len(prs)
     print(f"{total - len(bad)} of {total} cases pass")
     return 1 if bad else 0
 
