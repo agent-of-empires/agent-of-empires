@@ -248,7 +248,13 @@ export function Composer(props: Props) {
     // A replacement Composer may already have restored this draft. Let it resolve
     // the attempt with the same ID instead of clearing text from the old mount.
     if (lifetime?.aborted || result === "unknown" || !clearScheduleAttempt(attempt)) return result === "saved";
-    if (result === "saved" && client.getState().text === attempt.text && getDraft(sessionId) === attempt.text) {
+    // A dictation started meanwhile is writing into this text, so it stays.
+    if (
+      result === "saved" &&
+      !dictation.working() &&
+      client.getState().text === attempt.text &&
+      getDraft(sessionId) === attempt.text
+    ) {
       loadText("");
       clearDraft(sessionId);
       dictation.sent();
@@ -309,7 +315,8 @@ export function Composer(props: Props) {
       pendingSend.current = null;
       return;
     }
-    if (clearing) return;
+    // A dictation keeps a waiting Send until it ends: unchanged text then still goes.
+    if (clearing || dictation.busy) return;
     const pending = pendingSend.current;
     pendingSend.current = null;
     if (
@@ -323,7 +330,7 @@ export function Composer(props: Props) {
   });
   useEffect(() => {
     completePendingSend();
-  }, [props.active, props.blockedReason, props.queueClearState]);
+  }, [props.active, props.blockedReason, props.queueClearState, dictation.busy]);
 
   usePluginDraftOperations(sessionId, client, taRef);
   const { composerFieldRef } = props;

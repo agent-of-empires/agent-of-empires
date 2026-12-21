@@ -175,6 +175,20 @@ describe("toolbar and send", () => {
     },
   );
 
+  it("sends a waiting draft once a dictation started during Clear ends having written nothing", async () => {
+    vi.mocked(startRecorder).mockResolvedValue({ levels: [], stop: () => null, cancel: () => {} });
+    const enqueuePrompt = vi.fn();
+    const { textarea, rerender } = mount({ enqueuePrompt, queueClearState: "pending" });
+    fireEvent.change(textarea(), { target: { value: "waiting draft" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+    const stop = await screen.findByRole("button", { name: "Stop dictating" });
+    rerender(<Harness enqueuePrompt={enqueuePrompt} />);
+    expect(enqueuePrompt).not.toHaveBeenCalled();
+    fireEvent.click(stop);
+    await waitFor(() => expect(enqueuePrompt).toHaveBeenCalledExactlyOnceWith("waiting draft", undefined));
+  });
+
   it("keeps a waiting draft when Clear settles while a selected file still loads", async () => {
     const readAsDataURL = FileReader.prototype.readAsDataURL;
     let finishReading!: () => void;
@@ -595,6 +609,32 @@ describe("queue recall", () => {
     await waitFor(() => expect(enqueuePrompt).toHaveBeenCalledWith(...sent));
     expect(editQueuedPrompt).not.toHaveBeenCalled();
   });
+});
+
+it("leaves the box and Try again to a recording when a Send later answers meanwhile", async () => {
+  let answer!: (result: "saved") => void;
+  const update = vi.fn(() => new Promise<"saved">((resolve) => (answer = resolve)));
+  let fail!: () => void;
+  const finals = [
+    () => new Promise<SpeechText>((resolve) => (fail = () => resolve({ ok: false, code: null, message: "No answer" }))),
+    async (): Promise<SpeechText> => ({ ok: true, text: "and tomorrow" }),
+  ];
+  vi.mocked(startRecorder).mockResolvedValue({ levels: [], stop: () => () => finals.shift()!(), cancel: () => {} });
+  const { textarea } = mount({
+    sessionId: "later-dictated",
+    enqueuePrompt: vi.fn(),
+    scheduled: { prompts: [], readAt: 0, pending: false, error: "", update },
+  });
+  fireEvent.change(textarea(), { target: { value: "Pick up here later" } });
+  fireEvent.click(screen.getByRole("button", { name: "Send options" }));
+  fireEvent.click(screen.getByRole("button", { name: /In 15 min/ }));
+  await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
+  fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Stop dictating" }));
+  await act(async () => answer("saved"));
+  await act(async () => fail());
+  fireEvent.click(await screen.findByRole("button", { name: "Try again" }));
+  await waitFor(() => expect(textarea().value).toBe("Pick up here later and tomorrow"));
 });
 
 it("retries an unconfirmed scheduled draft with its original ID and time after remount", async () => {

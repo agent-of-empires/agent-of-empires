@@ -7613,9 +7613,9 @@
       "id": "acp.dictation",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/components/acp/Composer.test.tsx"],
+      "specs": ["src/components/acp/Composer.test.tsx", "src/lib/acpDrafts.test.ts"],
       "components": ["web/src/components/acp/Composer.tsx", "web/src/hooks/useDictation.ts"],
-      "notes": "While the composer's microphone listens and until the final text is in the field, neither Enter nor Send sends, also mid-turn. Sending takes a failed dictation's Try again away. The agent's Stop stays, Escape ends dictation before it leaves a recalled message, leaving it or a Clear drops a pending final text and Try again, submitting the Speech server's setup saves no recalled message, and dictated text leaves a newer draft another tab stored, kept on the page until Send. terminal.dictation covers the recording itself."
+      "notes": "While the composer's microphone listens and until the final text is in the field, neither Enter nor Send sends, also mid-turn. Sending takes a failed dictation's Try again away. The agent's Stop stays, Escape ends dictation before it leaves a recalled message, leaving it or a Clear drops a pending final text and Try again, submitting the Speech server's setup saves no recalled message, and dictated text leaves a newer draft another tab stored, kept on the page and counted as a draft until Send. A Send later saved during a recording leaves the box and Try again to it, and a Send waiting on Clear goes once a dictation that changed nothing ends. terminal.dictation covers the recording itself."
     },
     {
       "id": "acp.voice-mode-read-only",
