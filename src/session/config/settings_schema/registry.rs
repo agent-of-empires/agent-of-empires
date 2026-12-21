@@ -133,12 +133,7 @@ mod tests {
                 Some(Z::Off),
                 Some(5),
             ),
-            (
-                "systemd.tasks_max",
-                U::Processes,
-                Some(Z::Default),
-                Some(4096),
-            ),
+            ("systemd.tasks_max", U::Tasks, Some(Z::Default), Some(4096)),
             ("session.narrow_breakpoint", U::Columns, None, None),
             (
                 "session.split_terminal_height_percent",

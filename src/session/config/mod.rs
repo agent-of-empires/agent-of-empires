@@ -4190,7 +4190,7 @@ pub struct SystemdSettings {
     #[setting(
         label = "Limit processes per Session",
         widget = "number",
-        unit = "processes",
+        unit = "tasks",
         zero = "default",
         on_default = 4096,
         restart,
