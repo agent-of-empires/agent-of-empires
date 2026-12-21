@@ -143,7 +143,11 @@ impl LoadedPlugin {
                 deep_link: u.deep_link,
                 placement: u.placement.unwrap_or_default().as_str(),
                 split_view: u.split_view,
-                web_images: self.loads_web_images(&u.id),
+                // The page is served with them only while its file matches the revision.
+                web_images: self.loads_web_images(&u.id)
+                    && registry
+                        .page_revision(&page_url(self.id(), &u.id))
+                        .is_some(),
                 hidden: self.hides(u, config),
                 revision: registry
                     .page_revision(&page_url(self.id(), &u.id))
