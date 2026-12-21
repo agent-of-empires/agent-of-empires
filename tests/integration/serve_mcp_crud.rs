@@ -108,7 +108,9 @@ async fn global_servers_are_writable_and_other_layers_are_not() {
 #[tokio::test]
 #[serial_test::serial]
 async fn an_omitted_agent_lists_the_servers_of_the_default_agent_create_picks() {
-    let home = crate::common::setup_temp_home();
+    let mut home = crate::common::setup_temp_home();
+    let claude_dir = home.path().to_path_buf();
+    home.env.set("CLAUDE_CONFIG_DIR", claude_dir);
     std::fs::write(
         home.path().join(".claude.json"),
         r#"{ "mcpServers": { "native": { "command": "n" } } }"#,
