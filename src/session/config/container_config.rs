@@ -8587,10 +8587,17 @@ volume_ignores = ["target", "node_modules"]
         let temp_home = TempDir::new().unwrap();
         let _home_guard = crate::session::test_support::isolate_home(temp_home.path());
         write_adc_at(temp_home.path());
-        let project_dir = TempDir::new().unwrap();
-        let config =
-            run_build_for_vertex_test("claude", Some("codex"), Some("vertex"), project_dir.path());
-        assert!(!config.volumes.iter().any(|v| v.container_path == TARGET));
+        for (agent, mounted) in [("codex", false), ("claude", true)] {
+            let project_dir = TempDir::new().unwrap();
+            let config = run_build_for_vertex_test(
+                "claude",
+                Some(agent),
+                Some("vertex"),
+                project_dir.path(),
+            );
+            let mount = config.volumes.iter().any(|v| v.container_path == TARGET);
+            assert_eq!(mount, mounted, "{agent}");
+        }
     }
 
     // --- named_volume_for tests ---

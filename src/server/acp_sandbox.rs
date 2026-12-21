@@ -151,9 +151,9 @@ pub(crate) async fn ensure_container_for_session(
 /// [`ensure_container_for_session`] for a launch that carries a request's `provider_env` and
 /// the agent the request selected. The sandbox login admission counts a credential the
 /// request supplies for this launch, as the launch forwards it, and reads the allowlist of
-/// `launch_agent`'s adapter, the one the launch forwards host variables by (`None` is the
-/// stored agent). Both live in memory for the check only: they are neither stored nor
-/// logged, and a later launch without the request is admitted on what is stored.
+/// `launch_agent`'s adapter, the one the launch forwards host variables by and the container
+/// is built for (`None` is the stored agent). Neither is stored or logged, and a later
+/// launch without the request is admitted on what is stored.
 pub(crate) async fn ensure_container_for_session_with_request_env(
     store: Arc<NativeSessionStore>,
     mut instance: Instance,
@@ -172,6 +172,11 @@ pub(crate) async fn ensure_container_for_session_with_request_env(
             &request_env,
             &mut exclusion.before_start_hook(&store),
         )?;
+        // Build for the agent this launch runs. This copy is never stored whole, so the
+        // stored agent still changes only after the spawn.
+        if let Some(agent) = &launch_agent {
+            instance.agent_name = Some(agent.clone());
+        }
         let provider_swap = instance
             .sandbox_info
             .as_ref()
