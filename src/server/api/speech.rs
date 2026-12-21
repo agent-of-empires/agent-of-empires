@@ -13,7 +13,7 @@ use serde_json::json;
 use super::mutation_guard::ElevatedMutationGuard;
 use super::{api_error, api_error_with_code_header, cityhall_block, AppState};
 use crate::daemon::ApiErrorCode;
-use crate::server::speech::{self, ConnectRequest, Connection, Provider, SignIn, SpeechError};
+use crate::server::speech::{self, ConnectRequest, Connection, SignIn, SpeechError};
 
 const HINTS_HEADER: &str = "aoe-speech-hints";
 
@@ -56,7 +56,7 @@ fn describe(connection: &Connection) -> serde_json::Value {
         "address": connection.address,
         "model": connection.model,
         "signed_in": !matches!(connection.sign_in, SignIn::None),
-        "live_drafts": connection.live_drafts(),
+        "live_drafts": connection.strategy().live_drafts(),
     })
 }
 
@@ -75,7 +75,7 @@ pub async fn get_speech(State(state): State<Arc<AppState>>) -> Response {
     Json(json!({
         "connection": connection.as_ref().map(describe),
         "local_server": local,
-        "cloud_providers": speech::CLOUD_PROVIDERS,
+        "cloud_providers": speech::cloud_providers(),
     }))
     .into_response()
 }
@@ -88,7 +88,7 @@ pub async fn get_speech_models(State(state): State<Arc<AppState>>) -> Response {
         Ok(connection) => connection,
         Err(response) => return response,
     };
-    if connection.provider != Provider::Own {
+    if !connection.strategy().lists_models() {
         return Json(json!({ "models": [connection.model] })).into_response();
     }
     match speech::models(&connection).await {
