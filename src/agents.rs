@@ -2355,8 +2355,18 @@ fn named_default(
     })
 }
 
+/// The agent a session inherits from its parent. Unlike a default, an unknown name is kept,
+/// and a blank one gives the first available agent.
+pub fn resolve_inherited_tool(
+    session: &crate::session::config::SessionConfig,
+    tool: String,
+    available: &[String],
+) -> anyhow::Result<String> {
+    resolve_default_tool(Some(tool), available).map(|tool| canonical_tool(session, tool))
+}
+
 /// The bundled agent `tool` names exactly, by name or alias; any custom agent keeps its name.
-pub fn canonical_tool(session: &crate::session::config::SessionConfig, tool: String) -> String {
+fn canonical_tool(session: &crate::session::config::SessionConfig, tool: String) -> String {
     if session.custom_agents.contains_key(&tool) {
         return tool;
     }
@@ -2434,12 +2444,13 @@ mod tests {
         let available = vec!["first".to_string(), "second".to_string()];
         let unresolved = |name: &str| Err((name.to_string(), None));
         let custom_claude = Some(("Claude", "my-claude"));
-        let cases: [(Option<&str>, _, Result<String, (String, Option<String>)>); 9] = [
+        let cases: [(Option<&str>, _, Result<String, (String, Option<String>)>); 10] = [
             (Some("Claude"), None, Ok("claude".into())),
             (Some("open-code"), None, Ok("opencode".into())),
             (Some(" my-agent "), None, Ok("my-agent".into())),
             (Some("Claude"), custom_claude, Ok("Claude".into())),
             (Some("zz-helper"), None, Ok("zz".into())),
+            (Some("second"), None, Ok("second".into())),
             (Some(" "), None, Ok("first".into())),
             (None, None, Ok("first".into())),
             (Some(" nope "), None, unresolved("nope")),

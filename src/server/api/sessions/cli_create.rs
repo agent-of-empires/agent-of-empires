@@ -299,13 +299,11 @@ pub(crate) fn resolve_offer_tool(
     }
     let available = crate::tmux::AvailableTools::detect_with_custom_agents(&config.session);
     let resolved = match inherited_tool {
-        Some(tool) => {
-            let tool = crate::agents::resolve_default_tool(
-                Some(tool.to_owned()),
-                available.available_list(),
-            )?;
-            crate::agents::canonical_tool(&config.session, tool)
-        }
+        Some(tool) => crate::agents::resolve_inherited_tool(
+            &config.session,
+            tool.to_owned(),
+            available.available_list(),
+        )?,
         None => match crate::agents::resolve_session_default(
             &config.session,
             available.available_list(),
@@ -648,11 +646,11 @@ fn resolve_host_creation(
     } else {
         let available = crate::tmux::AvailableTools::detect_with_custom_agents(&config.session);
         body.tool = match inherited_tool {
-            Some(tool) => {
-                let tool =
-                    crate::agents::resolve_default_tool(Some(tool), available.available_list())?;
-                crate::agents::canonical_tool(&config.session, tool)
-            }
+            Some(tool) => crate::agents::resolve_inherited_tool(
+                &config.session,
+                tool,
+                available.available_list(),
+            )?,
             None => {
                 crate::agents::resolve_session_default(&config.session, available.available_list())
                     .map_err(|error| match error {
