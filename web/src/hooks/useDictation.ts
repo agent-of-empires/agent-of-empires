@@ -144,8 +144,8 @@ export function useDictation(box: DictationBox, { hints, enabled }: { hints: str
   };
 
   const stop = () => {
+    // The recorder stays, so a cancel while the final text comes still stops it sending.
     transcribe.current = recorder.current?.stop() ?? null;
-    recorder.current = null;
     if (transcribe.current) return void finish();
     setPhase("idle");
     setProblem({ text: NOTHING_HEARD, retry: false });

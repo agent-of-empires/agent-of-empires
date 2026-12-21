@@ -1,5 +1,8 @@
 import { afterEach, expect, it, vi } from "vitest";
+import { transcribeSpeech, type SpeechText } from "../api";
 import { settledLength, startRecorder } from "../speechRecorder";
+
+vi.mock("../api");
 
 afterEach(() => {
   vi.useRealTimers();
@@ -57,6 +60,75 @@ it("closes the microphone at once when cancelled while it opens", async () => {
   loading.resolve();
   await expect(started).rejects.toThrow();
   expect(close).toHaveBeenCalledOnce();
+});
+
+it("starts no request after cancel: not for a piece still being encoded, nor to resend one that fails later", async () => {
+  // The recorder sets its handler on the node's port; all nodes share this one.
+  const port = { onmessage: (_: { data: Float32Array }) => {} };
+  let encoded = Promise.resolve();
+  const media = { getTracks: () => [], getAudioTracks: () => [] };
+  vi.stubGlobal("navigator", { mediaDevices: { getUserMedia: async () => media } });
+  vi.stubGlobal("document", { addEventListener: () => {}, removeEventListener: () => {} });
+  vi.stubGlobal(
+    "AudioContext",
+    class {
+      sampleRate = 16_000;
+      audioWorklet = { addModule: async () => {} };
+      resume = async () => {};
+      close = async () => {};
+      createMediaStreamSource = () => ({ connect: () => ({ connect: () => {} }) });
+    },
+  );
+  vi.stubGlobal(
+    "AudioWorkletNode",
+    class {
+      port = port;
+    },
+  );
+  vi.stubGlobal(
+    "OfflineAudioContext",
+    class {
+      createBuffer = () => ({ copyToChannel: () => {} });
+      createBufferSource = () => ({ connect: () => {}, start: () => {} });
+      startRendering = () => encoded.then(() => ({ getChannelData: () => new Float32Array(1) }));
+    },
+  );
+  const answers: PromiseWithResolvers<SpeechText>[] = [];
+  vi.mocked(transcribeSpeech).mockImplementation(() => {
+    answers.push(Promise.withResolvers());
+    // Only the first two are held; a third would be a resend.
+    if (answers.length > 2) answers.at(-1)!.resolve({ ok: false, code: null, message: null });
+    return answers.at(-1)!.promise;
+  });
+  const open = () =>
+    startRecorder(
+      { hints: [], live: () => false, signal: new AbortController().signal },
+      { onDraft: () => {}, onEnded: () => {} },
+    );
+  /** A second of speech, then a pause that ends a piece when `pause`. */
+  const speak = (pause: boolean) =>
+    [...Array(8).fill(0.2), ...Array(pause ? 6 : 0).fill(0)].forEach((level) =>
+      port.onmessage({ data: new Float32Array(2048).fill(level) }),
+    );
+
+  const encoding = Promise.withResolvers<void>();
+  encoded = encoding.promise;
+  const cancelled = await open();
+  speak(true);
+  cancelled.cancel();
+  encoding.resolve();
+  await new Promise((done) => setTimeout(done));
+  expect(transcribeSpeech).not.toHaveBeenCalled();
+
+  const stopped = await open();
+  speak(true);
+  speak(false);
+  const final = stopped.stop()!();
+  await vi.waitFor(() => expect(transcribeSpeech).toHaveBeenCalledTimes(2));
+  stopped.cancel();
+  answers[0]!.resolve({ ok: false, code: "speech_unreachable", message: null });
+  await final;
+  expect(transcribeSpeech).toHaveBeenCalledTimes(2);
 });
 
 it.each([

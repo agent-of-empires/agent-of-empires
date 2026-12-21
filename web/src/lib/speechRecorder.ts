@@ -113,7 +113,7 @@ export interface Recorder {
   levels: readonly number[];
   /** Ends the recording. Null when nobody spoke. */
   stop: () => (() => Promise<SpeechText>) | null;
-  /** Ends it and forgets the sound. */
+  /** Ends it and forgets the sound; also after `stop`, so no request starts after it. */
   cancel: () => void;
 }
 
@@ -184,9 +184,10 @@ export async function startRecorder(
   let silent = false;
   /** The cut pieces in order; with a cloud provider they make the final text. */
   const pieces: { sound: Float32Array<ArrayBuffer>[]; answer?: Promise<SpeechText> }[] = [];
+  let cancelled = false;
   const hear = (sound: Float32Array<ArrayBuffer>[]): Promise<SpeechText> =>
     wav(sound, rate).then(
-      (it) => transcribeSpeech(it, hints),
+      (it) => (cancelled ? { ok: false, code: null, message: null } : transcribeSpeech(it, hints)),
       () => ({ ok: false, code: null, message: "The browser could not read the recording." }),
     );
   const hearPiece = (piece: (typeof pieces)[number]) => (piece.answer = hear(piece.sound));
@@ -267,7 +268,10 @@ export async function startRecorder(
 
   return {
     levels,
-    cancel: end,
+    cancel: () => {
+      cancelled = true;
+      end();
+    },
     stop: () => {
       end();
       if (!cutter.heard || blocks.length < SHORTEST_S * perSecond) return null;
@@ -276,14 +280,14 @@ export async function startRecorder(
       // A cloud provider bills each second it hears, so it gets only the rest.
       if (cutter.spoke || cut !== null) pieces.push({ sound: blocks.slice(from) });
       return async () => {
-        // A failed piece goes once more, also one still out at Stop; if only its answer was lost, that bills it twice.
-        const answers = pieces.map(async (piece) => {
-          const sent = piece.answer;
-          const answer = await (sent ?? hearPiece(piece));
-          return answer.ok || !sent ? answer : hearPiece(piece);
-        });
+        const unsent = pieces.filter((piece) => !piece.answer);
+        unsent.forEach(hearPiece);
         const texts: string[] = [];
-        for (const answer of await Promise.all(answers)) {
+        for (const piece of pieces) {
+          let answer = await piece.answer!;
+          // A failed piece goes once more, one at a time, since the Daemon takes only a few at once. If only its
+          // answer was lost, that bills it twice.
+          if (!answer.ok && !unsent.includes(piece)) answer = await hearPiece(piece);
           if (!answer.ok) return answer;
           if (answer.text) texts.push(answer.text);
         }

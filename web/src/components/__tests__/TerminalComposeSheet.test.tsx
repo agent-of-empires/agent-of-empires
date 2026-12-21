@@ -22,9 +22,10 @@ const MINIMIZE = "Minimize. Your draft is kept";
 function renderSheet(draftKey: string, delivered = true) {
   const onSubmit = vi.fn<(text: string) => boolean>(() => delivered);
   const onClose = vi.fn<(refocusTerminal: boolean) => void>();
-  const utils = render(
+  const sheet = (secretPrompt: boolean) => (
     <TerminalComposeSheet
       readOnly={false}
+      secretPrompt={secretPrompt}
       draftKey={draftKey}
       title="api"
       bottomInset={0}
@@ -32,11 +33,13 @@ function renderSheet(draftKey: string, delivered = true) {
       notSentReason="Not sent: terminal not connected."
       canSend={false}
       onClose={onClose}
-    />,
+    />
   );
+  const utils = render(sheet(false));
   const text = screen.getByLabelText<HTMLTextAreaElement>("Message");
   const type = (value: string) => fireEvent.input(text, { target: { value } });
-  return { ...utils, onSubmit, onClose, text, type };
+  const passwordPrompt = () => utils.rerender(sheet(true));
+  return { ...utils, onSubmit, onClose, text, type, passwordPrompt };
 }
 
 describe("TerminalComposeSheet", () => {
@@ -249,6 +252,22 @@ describe("TerminalComposeSheet", () => {
     renderSheet("refused");
     await vi.waitFor(() => expect(screen.queryByRole("button", { name: "Dictate" })).toBeNull());
     expect(screen.getByRole("button", { name: "Send" })).toBeTruthy();
+  });
+
+  it("Cancel stops a recording also while its final text comes, and a password prompt ends one and hides the microphone", async () => {
+    const cancel = vi.fn();
+    vi.mocked(startRecorder).mockResolvedValue({ levels: [], stop: () => () => new Promise(() => {}), cancel });
+    const { passwordPrompt } = renderSheet("secret");
+    fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Stop dictating" }));
+    fireEvent.click(screen.getByRole("button", { name: "Cancel dictation" }));
+    expect(cancel).toHaveBeenCalledOnce();
+
+    fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+    await screen.findByRole("button", { name: "Stop dictating" });
+    passwordPrompt();
+    expect(cancel).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole("button", { name: /Dictat/ })).toBeNull();
   });
 
   it("a tap while the microphone opens cancels, and one that opens later is closed", async () => {

@@ -20,6 +20,8 @@ const HEADER_BUTTON =
 
 interface Props {
   readOnly: boolean;
+  /** The terminal waits for a password: no dictation, and one under way ends. */
+  secretPrompt: boolean;
   /** The Session terminal's draft, from `composeDraftKey`. */
   draftKey: string;
   /** The Session's title, as its header shows it. */
@@ -45,6 +47,7 @@ export function TerminalComposeSheet({
   title,
   bottomInset,
   readOnly,
+  secretPrompt,
   onSubmit,
   notSentReason,
   canSend,
@@ -94,7 +97,7 @@ export function TerminalComposeSheet({
         ta.scrollTop = ta.scrollHeight;
       },
     },
-    { hints: [title], enabled: !readOnly },
+    { hints: [title], enabled: !readOnly && !secretPrompt },
   );
 
   // The terminal controls behind the sheet stay mounted, so Tab wraps instead of leaving.
@@ -220,7 +223,7 @@ export function TerminalComposeSheet({
               {stored ? "Draft saved" : "Draft kept until you reload"}
             </span>
           )}
-          {!readOnly && <DictationControls dictation={dictation} />}
+          {!readOnly && !secretPrompt && <DictationControls dictation={dictation} />}
           <button
             type="button"
             disabled={readOnly || dictation.busy || empty}
