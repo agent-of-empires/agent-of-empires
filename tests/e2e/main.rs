@@ -30,6 +30,7 @@ mod errors;
 mod filewatch_config_malformed;
 mod filewatch_tui_reload;
 mod force_remove_tmux_teardown_e2e;
+mod fork_neutral;
 mod fork_refusals;
 mod ignore_direct_input;
 mod kiro_launch;
