@@ -1617,6 +1617,7 @@ fn profile_consent_lines(profile: &AgentProfileDeclaration) -> Vec<String> {
     .collect();
     let cards = &profile.card_aliases;
     let titles = &profile.special_titles;
+    let presented: Vec<String> = profile.tool_presentations.keys().cloned().collect();
     let mut lines = vec![format!(
         "  profile: {}",
         if flags.is_empty() {
@@ -1637,9 +1638,8 @@ fn profile_consent_lines(profile: &AgentProfileDeclaration) -> Vec<String> {
         ("fetch cards", &cards.fetch),
         ("think cards", &cards.think),
         ("skill titles", &titles.skill_names),
-        ("schedule titles", &titles.schedule_names),
-        ("harness titles", &titles.harness_names),
         ("workflow titles", &titles.workflow_names),
+        ("tool card headers", &presented),
     ] {
         if !values.is_empty() {
             lines.push(format!(

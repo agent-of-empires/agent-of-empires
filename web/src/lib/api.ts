@@ -1095,7 +1095,7 @@ export interface PluginAgentProfile {
   mcp_prefixes?: string[];
   mcp_title_separator?: string | null;
   card_aliases?: Partial<Record<"execute" | "read" | "edit" | "delete" | "search" | "fetch" | "think", string[]>>;
-  special_titles?: Partial<Record<"skill_names" | "schedule_names" | "harness_names" | "workflow_names", string[]>>;
+  special_titles?: Partial<Record<"skill_names" | "workflow_names", string[]>>;
   memory_path_regex?: string | null;
   mobile_monitor_only?: boolean;
   free_text_options?: FreeTextOptions | null;

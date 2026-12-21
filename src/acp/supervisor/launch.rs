@@ -1220,6 +1220,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 record.proxy.clone(),
                 record.degraded.is_some(),
                 record.adapter_compat.clone(),
+                Some(&pinned.execution),
             ),
         )
         .await;
@@ -2574,7 +2575,7 @@ time.sleep(60)
     }
 
     /// The execution the worker is pinned with comes back with the config, before any worker
-    /// is installed.
+    /// is installed, and carries the declared card headers to the tool calls.
     #[tokio::test]
     #[serial_test::serial]
     async fn a_featured_plugin_agent_spawns_in_its_declared_yolo_mode() {
@@ -2582,9 +2583,11 @@ time.sleep(60)
         std::fs::create_dir_all(temp.path().join("bin")).unwrap();
         std::fs::write(temp.path().join("bin/proxy"), "").unwrap();
         let manifest = "id = \"aoe.zeta\"\nname = \"Zeta\"\nversion = \"1.0.0\"\n\
-             api_version = 57\ncapabilities = [\"acp.agent.provide\"]\n\
+             api_version = 74\ncapabilities = [\"acp.agent.provide\"]\n\
              [[agent_integrations]]\ntool = \"zeta\"\n\
              [agent_integrations.profile]\nyolo_mode_id = \"zeta-yolo\"\n\
+             [agent_integrations.profile.tool_presentations.Deploy]\nlabel = \"deploy\"\n\
+             primary_args = [\"target\"]\n\
              [agent_integrations.acp]\nid = \"zeta\"\ndisplay_name = \"Zeta\"\n\
              failure_policy = \"neutral_boot\"\n[agent_integrations.acp.proxy]\n\
              command = \"bin/proxy\"\nprotocol_version = 2\nprimitive_schema_version = 3\n";
@@ -2601,10 +2604,21 @@ time.sleep(60)
         let supervisor = Supervisor::new(VecSink::new());
         let mut request = spawn_request("featured-yolo");
         request.agent = "zeta".into();
-        let (.., resolved) = supervisor.spawn_config(&request, 1).await.unwrap();
+        let (config, .., resolved) = supervisor.spawn_config(&request, 1).await.unwrap();
         assert_eq!(
             resolved.execution.yolo_mode_id.as_deref(),
             Some("zeta-yolo")
+        );
+        let pinned = &config.execution.expect("pinned").tool_presentations;
+        let header = crate::acp::agent_profiles::tool_presentation(
+            pinned,
+            "Deploy",
+            Some(&serde_json::json!({"target": "prod"})),
+        )
+        .expect("declared header");
+        assert_eq!(
+            (header.label.as_deref(), header.primary.as_deref()),
+            (Some("deploy"), Some("prod"))
         );
         // A neutral boot runs the adapter raw, so it pins core's fields instead.
         assert!(resolved.profile.execution.yolo_mode_id.is_none());
@@ -4748,6 +4762,7 @@ time.sleep(60)
                 started_at: crate::time::Timestamp::now(),
                 parent_tool_call_id: None,
                 memory_recall: None,
+                tool_presentation: None,
                 diffs: Vec::new(),
             },
             destructive: false,

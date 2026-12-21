@@ -8,6 +8,10 @@ pub mod lease;
 pub mod lint;
 pub mod ordering;
 
+use aoe_plugin_api::agent_integration::{
+    TOOL_PRESENTATION_CHIPS_MAX, TOOL_PRESENTATION_CHIP_MAX, TOOL_PRESENTATION_ICON_MAX,
+    TOOL_PRESENTATION_LABEL_MAX, TOOL_PRESENTATION_PRIMARY_MAX,
+};
 use std::collections::BTreeSet;
 
 use schemars::JsonSchema;
@@ -16,6 +20,15 @@ use serde::{Deserialize, Serialize};
 /// Version of the `_meta.aoe` primitive wire shape.
 pub const PRIMITIVE_SCHEMA_VERSION: u32 =
     aoe_plugin_api::agent_integration::ACP_PRIMITIVE_SCHEMA_VERSION;
+
+/// The oldest shape still accepted. A v3 frame has no `tool_presentation.role`
+/// and is not held to the `tool_presentation` limits.
+pub const PRIMITIVE_SCHEMA_MIN_VERSION: u32 =
+    aoe_plugin_api::agent_integration::ACP_PRIMITIVE_SCHEMA_MIN_VERSION;
+
+fn speaks(version: u32) -> bool {
+    (PRIMITIVE_SCHEMA_MIN_VERSION..=PRIMITIVE_SCHEMA_VERSION).contains(&version)
+}
 
 /// Version of the proxy hello and process contract.
 pub const PROXY_PROTOCOL_VERSION: u32 =
@@ -39,7 +52,7 @@ pub struct ProxyHello {
     pub plugin_id: String,
     #[schemars(range(min = 2, max = 2))]
     pub protocol_version: u32,
-    #[schemars(range(min = 3, max = 3))]
+    #[schemars(range(min = 3, max = 4))]
     pub primitive_schema_version: u32,
     /// The primitives the proxy owns for this connection: core skips its own
     /// agent-specific parsing for each. Empty hands every one to core.
@@ -113,7 +126,7 @@ pub enum HelloError {
     EmptyPluginId,
     #[error("unsupported proxy protocol_version {0} (core speaks {PROXY_PROTOCOL_VERSION})")]
     UnsupportedProtocol(u32),
-    #[error("unsupported primitive_schema_version {0} (core speaks {PRIMITIVE_SCHEMA_VERSION})")]
+    #[error("unsupported primitive_schema_version {0} (core speaks {PRIMITIVE_SCHEMA_MIN_VERSION} to {PRIMITIVE_SCHEMA_VERSION})")]
     UnsupportedSchema(u32),
     #[error("proxy hello handles monitor without background_task, which ends it")]
     MonitorWithoutBackgroundTask,
@@ -138,7 +151,7 @@ impl ProxyHello {
         if self.protocol_version != PROXY_PROTOCOL_VERSION {
             return Err(HelloError::UnsupportedProtocol(self.protocol_version));
         }
-        if self.primitive_schema_version != PRIMITIVE_SCHEMA_VERSION {
+        if !speaks(self.primitive_schema_version) {
             return Err(HelloError::UnsupportedSchema(self.primitive_schema_version));
         }
         if self.handles.contains(&Primitive::Monitor)
@@ -288,21 +301,98 @@ pub struct PlanProposal {
     pub markdown: String,
 }
 
-/// A card header hint. Validated and carried; no surface renders it yet.
+/// The card a tool call asks for where a header is not enough.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolRole {
+    TodoList,
+    Workflow,
+}
+
+/// A tool card header. `icon` is a name; a client draws its default icon for
+/// one it does not know.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ToolPresentation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(max = TOOL_PRESENTATION_ICON_MAX))]
     pub icon: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(max = TOOL_PRESENTATION_LABEL_MAX))]
     pub label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(max = TOOL_PRESENTATION_PRIMARY_MAX))]
     pub primary: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = TOOL_PRESENTATION_CHIPS_MAX), inner(length(max = TOOL_PRESENTATION_CHIP_MAX)))]
     pub chips: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<ToolRole>,
 }
 
-/// Preview text for one option of a form elicitation. Validated and carried.
+impl ToolPresentation {
+    /// The first field over its character limit.
+    fn over_limit(&self) -> Option<&'static str> {
+        let over = |s: &Option<String>, max| s.as_ref().is_some_and(|s| s.chars().count() > max);
+        if over(&self.icon, TOOL_PRESENTATION_ICON_MAX) {
+            Some("icon")
+        } else if over(&self.label, TOOL_PRESENTATION_LABEL_MAX) {
+            Some("label")
+        } else if over(&self.primary, TOOL_PRESENTATION_PRIMARY_MAX) {
+            Some("primary")
+        } else if self.chips.len() > TOOL_PRESENTATION_CHIPS_MAX
+            || self
+                .chips
+                .iter()
+                .any(|c| c.chars().count() > TOOL_PRESENTATION_CHIP_MAX)
+        {
+            Some("chips")
+        } else {
+            None
+        }
+    }
+}
+
+impl From<aoe_plugin_api::agent_integration::AgentToolRole> for ToolRole {
+    fn from(role: aoe_plugin_api::agent_integration::AgentToolRole) -> Self {
+        use aoe_plugin_api::agent_integration::AgentToolRole;
+        match role {
+            AgentToolRole::TodoList => Self::TodoList,
+            AgentToolRole::Workflow => Self::Workflow,
+        }
+    }
+}
+
+/// `s` cut to `max` characters.
+fn clamp(s: String, max: usize) -> String {
+    match s.char_indices().nth(max) {
+        Some((end, _)) => s[..end].to_string(),
+        None => s,
+    }
+}
+
+/// Carries a header to state, clamped to the limits a v3 frame is not validated against.
+impl From<ToolPresentation> for crate::acp::state::ToolPresentation {
+    fn from(p: ToolPresentation) -> Self {
+        Self {
+            icon: p.icon.map(|s| clamp(s, TOOL_PRESENTATION_ICON_MAX)),
+            label: p.label.map(|s| clamp(s, TOOL_PRESENTATION_LABEL_MAX)),
+            primary: p.primary.map(|s| clamp(s, TOOL_PRESENTATION_PRIMARY_MAX)),
+            chips: p
+                .chips
+                .into_iter()
+                .take(TOOL_PRESENTATION_CHIPS_MAX)
+                .map(|c| clamp(c, TOOL_PRESENTATION_CHIP_MAX))
+                .collect(),
+            role: p.role,
+            omit_args: Vec::new(),
+            synthesized: false,
+        }
+    }
+}
+
+/// Markdown previewing one option of a permission request or form elicitation,
+/// matched by `option_id` (a permission option's id, an elicitation option's value).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct OptionPreview {
@@ -318,7 +408,7 @@ pub struct OptionPreview {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Envelope {
-    #[schemars(range(min = 3, max = 3))]
+    #[schemars(range(min = 3, max = 4))]
     pub v: u32,
     #[schemars(length(min = 1))]
     pub key: String,
@@ -355,7 +445,7 @@ pub struct Envelope {
 pub enum EnvelopeError {
     #[error("malformed _meta.aoe: {0}")]
     Malformed(String),
-    #[error("unsupported primitive schema version {0} (core speaks {PRIMITIVE_SCHEMA_VERSION})")]
+    #[error("unsupported primitive schema version {0} (core speaks {PRIMITIVE_SCHEMA_MIN_VERSION} to {PRIMITIVE_SCHEMA_VERSION})")]
     UnsupportedVersion(u32),
     #[error("_meta.aoe.key must not be empty")]
     EmptyKey,
@@ -375,6 +465,8 @@ pub enum EnvelopeError {
     BadWakeupAt(String),
     #[error("background_task, workflow_run, wakeup and monitor are not allowed with ephemeral")]
     EphemeralLifecycle,
+    #[error("tool_presentation.{0} is over its limit")]
+    ToolPresentationTooLong(&'static str),
 }
 
 impl Envelope {
@@ -429,7 +521,7 @@ impl Envelope {
     }
 
     pub fn validate(&self) -> Result<(), EnvelopeError> {
-        if self.v != PRIMITIVE_SCHEMA_VERSION {
+        if !speaks(self.v) {
             return Err(EnvelopeError::UnsupportedVersion(self.v));
         }
         if self.key.is_empty() {
@@ -443,6 +535,17 @@ impl Envelope {
             };
             if !ttl_ok {
                 return Err(EnvelopeError::BadLeaseTtl(lease.id.clone()));
+            }
+        }
+        if let Some(presentation) = &self.tool_presentation {
+            if self.v < 4 {
+                if presentation.role.is_some() {
+                    return Err(EnvelopeError::Malformed(
+                        "tool_presentation.role needs v 4".into(),
+                    ));
+                }
+            } else if let Some(field) = presentation.over_limit() {
+                return Err(EnvelopeError::ToolPresentationTooLong(field));
             }
         }
         if let Some(task) = &self.background_task {
@@ -533,6 +636,25 @@ pub fn envelope_of(meta: &Option<Meta>) -> Option<Envelope> {
         .and_then(|m| Envelope::from_meta(m).ok().flatten())
 }
 
+/// The `option_preview` of each envelope in `metas`. Requests bypass ingress, so
+/// a malformed envelope there reads as absent instead of failing the integration.
+pub fn option_previews<'a>(
+    metas: impl IntoIterator<Item = &'a Option<Meta>>,
+) -> Vec<OptionPreview> {
+    metas
+        .into_iter()
+        .filter_map(|meta| envelope_of(meta)?.option_preview)
+        .collect()
+}
+
+/// The markdown `previews` holds for `option_id`.
+pub fn preview_for(previews: &[OptionPreview], option_id: &str) -> Option<String> {
+    previews
+        .iter()
+        .find(|p| p.option_id == option_id)
+        .map(|p| p.markdown.clone())
+}
+
 /// The published schema: `proxy` is the hello, `primitive` an update's
 /// `_meta.aoe`.
 #[derive(JsonSchema)]
@@ -542,10 +664,38 @@ pub struct Contract {
 }
 
 pub fn schema_json() -> String {
-    let schema = schemars::schema_for!(Contract);
+    let mut schema =
+        serde_json::to_value(schemars::schema_for!(Contract)).expect("schema serializes");
+    split_v3_presentation(&mut schema);
     let mut out = serde_json::to_string_pretty(&schema).expect("schema serializes");
     out.push('\n');
     out
+}
+
+/// Matches `Envelope::validate`: a v3 `tool_presentation` has no `role` and no limits.
+fn split_v3_presentation(schema: &mut serde_json::Value) {
+    let defs = &mut schema["$defs"];
+    let mut v3 = defs["ToolPresentation"].clone();
+    let props = v3["properties"]
+        .as_object_mut()
+        .expect("presentation properties");
+    props.remove("role");
+    for prop in props.values_mut().filter_map(|p| p.as_object_mut()) {
+        prop.remove("maxLength");
+        prop.remove("maxItems");
+        if let Some(items) = prop.get_mut("items").and_then(|i| i.as_object_mut()) {
+            items.remove("maxLength");
+        }
+    }
+    defs["ToolPresentationV3"] = v3;
+    let envelope = &mut defs["Envelope"];
+    let v4 = envelope["properties"]["tool_presentation"].take();
+    let v3 =
+        serde_json::json!({"anyOf": [{"$ref": "#/$defs/ToolPresentationV3"}, {"type": "null"}]});
+    envelope["properties"]["tool_presentation"] = serde_json::json!(true);
+    envelope["if"] = serde_json::json!({"properties": {"v": {"const": 3}}});
+    envelope["then"] = serde_json::json!({"properties": {"tool_presentation": v3}});
+    envelope["else"] = serde_json::json!({"properties": {"tool_presentation": v4}});
 }
 
 #[cfg(test)]
@@ -623,127 +773,152 @@ mod tests {
     fn envelope_cases() {
         // (name, aoe object, error substring or None)
         let cases = [
-            ("minimal", json!({"v": 3, "key": "k"}), None),
+            ("minimal", json!({"v": 4, "key": "k"}), None),
             (
                 "wrong version",
                 json!({"v": 2, "key": "k"}),
                 Some("version"),
             ),
-            ("empty key", json!({"v": 3, "key": ""}), Some("key")),
+            ("empty key", json!({"v": 4, "key": ""}), Some("key")),
             (
                 "unknown field",
-                json!({"v": 3, "key": "k", "nope": 1}),
+                json!({"v": 4, "key": "k", "nope": 1}),
                 Some("malformed"),
             ),
             (
                 "acquire needs ttl",
-                json!({"v": 3, "key": "k", "lease": {"id": "a", "kind": "busy"}}),
+                json!({"v": 4, "key": "k", "lease": {"id": "a", "kind": "busy"}}),
                 Some("ttl_ms"),
             ),
             (
                 "ttl over cap",
-                json!({"v": 3, "key": "k", "lease": {"id": "a", "kind": "busy", "ttl_ms": MAX_LEASE_TTL_MS + 1}}),
+                json!({"v": 4, "key": "k", "lease": {"id": "a", "kind": "busy", "ttl_ms": MAX_LEASE_TTL_MS + 1}}),
                 Some("ttl_ms"),
             ),
             (
                 "release without ttl",
-                json!({"v": 3, "key": "k", "lease": {"id": "a", "kind": "task", "op": "release"}}),
+                json!({"v": 4, "key": "k", "lease": {"id": "a", "kind": "task", "op": "release"}}),
                 None,
             ),
             (
                 "task started with a ttl",
-                json!({"v": 3, "key": "k", "background_task": {"id": "t", "state": "started", "ttl_ms": 5}}),
+                json!({"v": 4, "key": "k", "background_task": {"id": "t", "state": "started", "ttl_ms": 5}}),
                 None,
             ),
             (
                 "task ended",
-                json!({"v": 3, "key": "k", "background_task": {"id": "t", "state": "ended"}}),
+                json!({"v": 4, "key": "k", "background_task": {"id": "t", "state": "ended"}}),
                 None,
             ),
             (
                 "task ended with an outcome",
-                json!({"v": 3, "key": "k", "background_task": {"id": "t", "state": "ended", "status": "failed", "exit_code": 2}}),
+                json!({"v": 4, "key": "k", "background_task": {"id": "t", "state": "ended", "status": "failed", "exit_code": 2}}),
                 None,
             ),
             (
                 "task started with a status",
-                json!({"v": 3, "key": "k", "background_task": {"id": "t", "state": "started", "ttl_ms": 5, "status": "failed"}}),
+                json!({"v": 4, "key": "k", "background_task": {"id": "t", "state": "started", "ttl_ms": 5, "status": "failed"}}),
                 Some("only allowed on ended"),
             ),
             (
                 "task started with an exit code",
-                json!({"v": 3, "key": "k", "background_task": {"id": "t", "state": "started", "ttl_ms": 5, "exit_code": 0}}),
+                json!({"v": 4, "key": "k", "background_task": {"id": "t", "state": "started", "ttl_ms": 5, "exit_code": 0}}),
                 Some("only allowed on ended"),
             ),
             (
                 "unknown task status",
-                json!({"v": 3, "key": "k", "background_task": {"id": "t", "state": "ended", "status": "running"}}),
+                json!({"v": 4, "key": "k", "background_task": {"id": "t", "state": "ended", "status": "running"}}),
                 Some("malformed"),
             ),
             (
                 "blank task id",
-                json!({"v": 3, "key": "k", "background_task": {"id": " ", "state": "ended"}}),
+                json!({"v": 4, "key": "k", "background_task": {"id": " ", "state": "ended"}}),
                 Some("must not be blank"),
             ),
             (
                 "task started without a ttl",
-                json!({"v": 3, "key": "k", "background_task": {"id": "t", "state": "started"}}),
+                json!({"v": 4, "key": "k", "background_task": {"id": "t", "state": "started"}}),
                 Some("ttl_ms"),
             ),
             (
                 "task started over the cap",
-                json!({"v": 3, "key": "k", "background_task": {"id": "t", "state": "started", "ttl_ms": MAX_LEASE_TTL_MS + 1}}),
+                json!({"v": 4, "key": "k", "background_task": {"id": "t", "state": "started", "ttl_ms": MAX_LEASE_TTL_MS + 1}}),
                 Some("ttl_ms"),
             ),
             (
                 "task ended with a ttl",
-                json!({"v": 3, "key": "k", "background_task": {"id": "t", "state": "ended", "ttl_ms": 5}}),
+                json!({"v": 4, "key": "k", "background_task": {"id": "t", "state": "ended", "ttl_ms": 5}}),
                 Some("ttl_ms"),
             ),
             (
                 "unknown state",
-                json!({"v": 3, "key": "k", "background_task": {"id": "t", "state": "paused"}}),
+                json!({"v": 4, "key": "k", "background_task": {"id": "t", "state": "paused"}}),
                 Some("malformed"),
             ),
             (
                 "run with progress",
-                json!({"v": 3, "key": "k", "workflow_run": {"id": "w", "state": "started", "ttl_ms": 5, "progress": {"label": "a", "completed": 2, "total": 2}}}),
+                json!({"v": 4, "key": "k", "workflow_run": {"id": "w", "state": "started", "ttl_ms": 5, "progress": {"label": "a", "completed": 2, "total": 2}}}),
                 None,
             ),
             (
                 "progress past its total",
-                json!({"v": 3, "key": "k", "workflow_run": {"id": "w", "state": "started", "ttl_ms": 5, "progress": {"completed": 3, "total": 2}}}),
+                json!({"v": 4, "key": "k", "workflow_run": {"id": "w", "state": "started", "ttl_ms": 5, "progress": {"completed": 3, "total": 2}}}),
                 Some("exceeds"),
             ),
             (
                 "run ended with a ttl",
-                json!({"v": 3, "key": "k", "workflow_run": {"id": "w", "state": "ended", "ttl_ms": 5}}),
+                json!({"v": 4, "key": "k", "workflow_run": {"id": "w", "state": "ended", "ttl_ms": 5}}),
                 Some("ttl_ms"),
             ),
             (
                 "wakeup",
-                json!({"v": 3, "key": "k", "wakeup": {"at": "2026-01-01T00:00:00+02:00", "reason": "r"}}),
+                json!({"v": 4, "key": "k", "wakeup": {"at": "2026-01-01T00:00:00+02:00", "reason": "r"}}),
                 None,
             ),
             (
                 "wakeup that is not a time",
-                json!({"v": 3, "key": "k", "wakeup": {"at": "tomorrow"}}),
+                json!({"v": 4, "key": "k", "wakeup": {"at": "tomorrow"}}),
                 Some("RFC 3339"),
             ),
-            ("monitor", json!({"v": 3, "key": "k", "monitor": {}}), None),
+            ("monitor", json!({"v": 4, "key": "k", "monitor": {}}), None),
             (
                 "lifecycle primitive with ephemeral",
-                json!({"v": 3, "key": "k", "ephemeral": true, "monitor": {}}),
+                json!({"v": 4, "key": "k", "ephemeral": true, "monitor": {}}),
                 Some("ephemeral"),
             ),
             (
                 "ephemeral false with a lifecycle primitive",
-                json!({"v": 3, "key": "k", "ephemeral": false, "monitor": {}}),
+                json!({"v": 4, "key": "k", "ephemeral": false, "monitor": {}}),
                 None,
             ),
             (
+                "tool presentation",
+                json!({"v": 4, "key": "k", "tool_presentation": {"icon": "clock", "label": "l", "primary": "p", "chips": ["c"], "role": "todo_list"}}),
+                None,
+            ),
+            (
+                "tool presentation label over its limit",
+                json!({"v": 4, "key": "k", "tool_presentation": {"label": "x".repeat(TOOL_PRESENTATION_LABEL_MAX + 1)}}),
+                Some("tool_presentation.label"),
+            ),
+            (
+                "v3 tool presentation is accepted and clamped when carried",
+                json!({"v": 3, "key": "k", "tool_presentation": {"label": "é".repeat(TOOL_PRESENTATION_LABEL_MAX + 1), "chips": vec!["c"; TOOL_PRESENTATION_CHIPS_MAX + 1]}}),
+                None,
+            ),
+            (
+                "role on a v3 frame",
+                json!({"v": 3, "key": "k", "tool_presentation": {"role": "workflow"}}),
+                Some("needs v 4"),
+            ),
+            (
+                "unknown tool role",
+                json!({"v": 4, "key": "k", "tool_presentation": {"role": "kanban"}}),
+                Some("malformed"),
+            ),
+            (
                 "hello on an update",
-                json!({"v": 3, "key": "k", "proxy": {}}),
+                json!({"v": 4, "key": "k", "proxy": {}}),
                 Some("initialize"),
             ),
         ];
@@ -757,13 +932,23 @@ mod tests {
                 }
             }
         }
+        let v3 = json!({"aoe": {"v": 3, "key": "k", "tool_presentation": {"label": "é".repeat(TOOL_PRESENTATION_LABEL_MAX + 1), "chips": vec!["c"; TOOL_PRESENTATION_CHIPS_MAX + 1]}}});
+        let carried: crate::acp::state::ToolPresentation = Envelope::from_meta(&meta(v3))
+            .unwrap()
+            .and_then(|e| e.tool_presentation)
+            .unwrap()
+            .into();
+        assert_eq!(
+            (carried.label.unwrap().chars().count(), carried.chips.len()),
+            (TOOL_PRESENTATION_LABEL_MAX, TOOL_PRESENTATION_CHIPS_MAX)
+        );
     }
 
     #[test]
     fn published_schema_is_current() {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../assets/aoe-meta-v3.schema.json"
+            "/../assets/aoe-meta-v4.schema.json"
         );
         let on_disk = std::fs::read_to_string(path).expect("schema file present");
         assert_eq!(on_disk, schema_json(), "run `cargo xtask gen-meta-schema`");

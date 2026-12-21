@@ -150,6 +150,7 @@ pub fn lint(reader: impl BufRead, opts: LintOptions) -> Vec<Finding> {
                     EnvelopeError::BadProgress => "bad_progress",
                     EnvelopeError::BadWakeupAt(_) => "bad_wakeup_at",
                     EnvelopeError::EphemeralLifecycle => "ephemeral_lifecycle",
+                    EnvelopeError::ToolPresentationTooLong(_) => "tool_presentation_too_long",
                     EnvelopeError::Malformed(_) => "bad_envelope",
                 };
                 add(n, code, e.to_string());
@@ -214,12 +215,13 @@ pub fn lint(reader: impl BufRead, opts: LintOptions) -> Vec<Finding> {
             if seen.update_kind != "tool_call"
                 && (env.parent_tool_call.is_some()
                     || env.memory_recall.is_some()
-                    || env.plan_proposal.is_some())
+                    || env.plan_proposal.is_some()
+                    || env.tool_presentation.is_some())
             {
                 add(
                     seen.line,
                     "primitive_on_wrong_update",
-                    "parent_tool_call, memory_recall and plan_proposal are read on tool_call updates only"
+                    "parent_tool_call, memory_recall, plan_proposal and tool_presentation are read on tool_call updates only"
                         .into(),
                 );
             }
@@ -303,15 +305,15 @@ mod tests {
             }}})
             .to_string()
         };
-        let ended = |key: &str, id: &str| json!({"v": 3, "key": key, "background_task": {"id": id, "state": "ended"}});
+        let ended = |key: &str, id: &str| json!({"v": 4, "key": key, "background_task": {"id": id, "state": "ended"}});
         let stream = [
-            update("call-a", json!({"v": 3, "key": "k1", "monitor": {}})),
+            update("call-a", json!({"v": 4, "key": "k1", "monitor": {}})),
             update("stop-1", ended("k2", "call-a")),
             update("stop-2", ended("k3", "call-b")),
             // Armed and ended at once, in that order: the second end has nothing left to name.
             update(
                 "call-c",
-                json!({"v": 3, "key": "k4", "monitor": {},
+                json!({"v": 4, "key": "k4", "monitor": {},
                        "background_task": {"id": "call-c", "state": "ended"}}),
             ),
             update("stop-3", ended("k5", "call-c")),
