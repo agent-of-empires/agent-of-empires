@@ -20,4 +20,4 @@ toml = "1.1"
 [target.'cfg(unix)'.dependencies]
 ctrlc = "3"
 nix = { version = "0.32", features = ["signal"] }
-notify = "8.2"
+notify = "9.0"

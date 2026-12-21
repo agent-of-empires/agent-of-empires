@@ -54,13 +54,13 @@ serde_json = { version = "1.0", features = ["float_roundtrip", "preserve_order"]
 # Only debug builds use it (`cargo xtask gen-live-wire`). Not optional: a feature would compile core twice.
 ts-rs = "12"
 serde-saphyr = "2.1"
-granit-parser = { version = "1.3", features = ["std"] }
+granit-parser = { version = "2.2", features = ["std"] }
 toml = "1.1"
 toml_edit = "0.25"
 dotenv-ng-core = "1.0"
 
 # File watching
-notify = "8.2"
+notify = "9.0"
 
 # Shell-style splitting of custom-agent ACP command strings into argv
 shell-words = "1.1"

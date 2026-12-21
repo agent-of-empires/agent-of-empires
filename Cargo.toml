@@ -52,7 +52,7 @@ toml = "1.1"
 toml_edit = "0.25"
 
 # File watching
-notify = "8.2"
+notify = "9.0"
 
 # Fuzzy matching
 nucleo-matcher = "0.3"
@@ -137,12 +137,12 @@ rust-embed = { version = "8", features = ["debug-embed"], optional = true }
 mime_guess = "2.0"
 # QR of the dashboard URL (TUI serve dialog, tunnel startup). Behind `web`:
 # scanning it is only useful when there is a dashboard to open.
-qrcode = { version = "0.14", optional = true }
+qrcode = { version = "0.15", optional = true }
 argon2 = "0.6"
 subtle = "2"
 # Passkey (WebAuthn) sign-in for the web dashboard. Links OpenSSL: vendored by the default
 # `vendored` feature, from the system otherwise.
-webauthn-rs = "0.5"
+webauthn-rs = "0.6"
 
 # TUI OSC 52 clipboard writes and Web Push payload encoding.
 base64 = "0.23"
@@ -151,7 +151,7 @@ base64 = "0.23"
 p256 = { version = "0.14", features = ["pem", "pkcs8", "ecdsa", "ecdh"] }
 hkdf = "0.13"
 aes-gcm = "0.11"
-jsonwebtoken = { version = "11.0", features = ["aws_lc_rs"] }
+jsonwebtoken = { version = "12.0", features = ["aws_lc_rs"] }
 getrandom = "0.4"
 
 # Agent Client Protocol — drives the structured view surface.
@@ -203,7 +203,7 @@ serve = ["web"]
 ctor = "1"
 hyper = { version = "1", features = ["http1"] }
 serial_test = "4.0"
-jsonschema = { version = "0.61.2", default-features = false }
+jsonschema = { version = "0.64.1", default-features = false }
 syn = { version = "3.0", features = ["full", "visit"] }
 proc-macro2 = { version = "1.0", features = ["span-locations"] }
 # Integration tests are separate crates and don't inherit the normal
@@ -218,7 +218,7 @@ cargo-husky = { version = "1", default-features = false, features = ["precommit-
 # (#2735) can be driven through the real router without binding a socket.
 tower = { version = "0.5", features = ["util"] }
 # Software authenticator that drives the passkey ceremonies in tests.
-webauthn-authenticator-rs = { version = "0.5", default-features = false, features = ["softpasskey"] }
+webauthn-authenticator-rs = { version = "0.6", default-features = false, features = ["softpasskey"] }
 
 [profile.dev]
 # Full DWARF is cargo's `dev` default and it dominates `target/`: this table and
