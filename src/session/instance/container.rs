@@ -2132,6 +2132,35 @@ mod tests {
         assert_eq!(stored.provider_agent(), Some("claude"));
     }
 
+    /// #7723: a switch's container gets the providers of the agent it was admitted for.
+    #[test]
+    #[serial_test::serial]
+    fn a_switch_builds_its_container_for_the_target_agents_provider() {
+        const ADC: &str = ".config/gcloud/application_default_credentials.json";
+        let app = crate::session::test_support::isolate_app_dir();
+        std::env::remove_var("GOOGLE_APPLICATION_CREDENTIALS");
+        let home = dirs::home_dir().unwrap();
+        std::fs::create_dir_all(home.join(".config/gcloud")).unwrap();
+        std::fs::write(home.join(ADC), "{}").unwrap();
+        let project = app.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        for (stored, target, mounted) in [("codex", "claude", true), ("claude", "codex", false)] {
+            let mut inst = sandboxed_instance("claude");
+            inst.project_path = project.to_string_lossy().into_owned();
+            inst.view = View::Structured;
+            inst.agent_name = Some(stored.to_string());
+            inst.sandbox_info.as_mut().unwrap().provider = Some("vertex".to_string());
+            inst.launch_admission = Some(LaunchAdmission {
+                agent: Some(target.to_string()),
+                request_env: Vec::new(),
+            });
+            let config = inst.build_container_config_for_test().unwrap();
+            let adc = format!("{}/{ADC}", container_config::CONTAINER_HOME);
+            let mount = config.volumes.iter().any(|v| v.container_path == adc);
+            assert_eq!(mount, mounted, "{stored} -> {target}");
+        }
+    }
+
     fn sandboxed_instance(tool: &str) -> Instance {
         let mut inst = Instance::new("login gate", "/tmp/aoe-login-gate");
         inst.tool = tool.to_string();
