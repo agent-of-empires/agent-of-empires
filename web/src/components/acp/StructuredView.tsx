@@ -775,6 +775,8 @@ function ComposerDock({
           activity={state.activity}
           turnActive={state.turnActive}
           active={view.active !== false}
+          approvals={state.pendingApprovals}
+          resolveApproval={ctx.resolveApproval}
           sessionError={state.lastError}
           disabledReason={
             status !== "open" || state.workerStopped || state.workerRestarting

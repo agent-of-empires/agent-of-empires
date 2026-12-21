@@ -318,6 +318,7 @@
         "browser_error_enabled": "boolean",
         "browser_idle_enabled": "boolean",
         "browser_scope": "string",
+        "browser_voice": "string",
         "browser_volume": "number",
         "browser_waiting_enabled": "boolean",
         "enabled": "boolean",

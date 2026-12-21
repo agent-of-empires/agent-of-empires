@@ -10,6 +10,7 @@ browser_enabled = true    # play status sounds in the web dashboard
 server_volume = 1.0       # 0.1 to 1.5
 browser_volume = 1.0      # 0.1 to 1.5
 browser_scope = "all"     # all, other_sessions or hidden_tab
+browser_voice = ""        # Voice mode read-aloud voice; empty is the browser default
 server_idle_enabled = true    # also server_{start,running,waiting,error}_enabled
 browser_idle_enabled = true   # also browser_{approval,waiting,error}_enabled
 ```
@@ -35,5 +36,7 @@ Each event has an on/off switch per target (under Advanced in settings), all on 
 If the dashboard runs on the same machine as aoe, both targets play each sound; turn off `server_enabled` or `browser_enabled`. The server pushes sound cues to the dashboard over a WebSocket, so a hidden tab sounds on time even though browsers slow its timers. Browsers only play sound once you have clicked or typed in the page, so after a reload the dashboard asks for a click if a sound comes first; the push notification still fires when no dashboard is in the foreground.
 
 If nothing plays on the server, run `aoe sounds test` there. The daemon logs its first playback failure as a warning in `aoe logs`; `aoe log-level debug` logs every one.
+
+Voice mode reads finished replies aloud with the browser's speech synthesis. `sound.browser_voice` picks the voice by its name in the dashboard's Sounds settings. The voice list comes from the browser, so a voice picked in one browser may not exist in another; when it is missing, the browser default for the page's language is used.
 
 The sounds are from the CC0 [80 CC0 RPG SFX](https://opengameart.org/content/80-cc0-rpg-sfx) pack by SubspaceAudio (public domain; no attribution required).

@@ -6,11 +6,14 @@ import { useEffect, useRef, useState } from "react";
 import { Check, Mic, Volume2, X } from "lucide-react";
 
 import { subscribeQueueDrops, type PromptSendOutcome } from "../../hooks/useAcpSession";
-import type { ActivityRow } from "../../lib/acpTypes";
+import type { ActivityRow, Approval, ApprovalDecision } from "../../lib/acpTypes";
 import { initialVoiceState, voiceTransition, type VoiceAction, type VoiceEvent } from "../../lib/voiceLoop";
 import { recognitionCtor, type SpeechRecognitionLike } from "../../lib/voiceSupport";
 import { holdScreenWakeLock } from "../../lib/wakeLock";
 import { promptTurn } from "../../lib/voiceScript";
+import { fetchSettings } from "../../lib/api";
+import { onSettingsChanged } from "../../lib/settingsEvents";
+import { playSoundFor } from "../../lib/soundPlayer";
 import { usePersistedFlag } from "../usePersistedFlag";
 
 const AUTO_SEND_FLAG = "aoe:voice-auto-send:v1";
@@ -63,6 +66,10 @@ interface Props {
   /** Sends the confirmed command through the same path as the composer, resolving with the
    *  id it was submitted under, or with the reason nothing was submitted. */
   onSend: (text: string) => PromptSendOutcome | Promise<PromptSendOutcome>;
+  /** Pending approvals for this session; voice mode speaks and resolves them hands-free. */
+  approvals?: Approval[];
+  /** Resolve a pending approval; mirrors the card's resolver. */
+  resolveApproval?: (nonce: string, decision: ApprovalDecision, optionId?: string) => Promise<void>;
   onClose: () => void;
 }
 
@@ -87,6 +94,8 @@ export function VoiceMode({
   disabledReason,
   active = true,
   sessionError = null,
+  approvals = [],
+  resolveApproval,
   onSend,
   onClose,
 }: Props) {
@@ -114,6 +123,10 @@ export function VoiceMode({
   const sessionTextRef = useRef("");
   const chunksRef = useRef<string[]>([]);
   const chunkIndexRef = useRef(0);
+  const voiceRef = useRef("");
+  const approvingRef = useRef<string | null>(null);
+  const approvalsRef = useRef<Approval[]>(approvals);
+  const resolveApprovalRef = useRef(resolveApproval);
   const deferredSpeechRef = useRef<string[] | null>(null);
   const applyRef = useRef<(event: VoiceEvent) => void>(() => {});
   const runActionRef = useRef<(action: VoiceAction) => void>(() => {});
@@ -127,6 +140,43 @@ export function VoiceMode({
   const resetTranscript = () => {
     settledTextRef.current = "";
     sessionTextRef.current = "";
+  };
+
+  const handleApprovalAnswer = async (text: string) => {
+    const nonce = approvingRef.current;
+    if (!nonce || !resolveApprovalRef.current) return;
+    const approval = approvalsRef.current.find((a) => a.nonce === nonce);
+    const lowered = text.toLowerCase();
+    let decision: ApprovalDecision = "Cancelled";
+    let optionId: string | undefined;
+    if (approval?.options?.length) {
+      const match = approval.options.find(
+        (o) => lowered.includes(o.name.toLowerCase()) || lowered.includes(o.option_id.toLowerCase()),
+      );
+      if (match) {
+        optionId = match.option_id;
+        decision = "Allow";
+      }
+    }
+    if (!optionId) {
+      if (lowered.includes("always")) decision = "AllowAlways";
+      else if (lowered.includes("deny") || lowered.includes("no") || lowered.includes("reject")) decision = "Deny";
+      else if (
+        lowered.includes("allow") ||
+        lowered.includes("yes") ||
+        lowered.includes("approve") ||
+        lowered.includes("ok")
+      )
+        decision = "Allow";
+      else decision = "Cancelled";
+    }
+    approvingRef.current = null;
+    try {
+      await resolveApprovalRef.current(nonce, decision, optionId);
+      speakText(decision === "Deny" ? "Denied." : "Allowed.");
+    } catch {
+      speakText("Could not submit the answer.");
+    }
   };
 
   const disarmQuietTimer = () => {
@@ -158,6 +208,36 @@ export function VoiceMode({
     window.speechSynthesis?.cancel();
   };
 
+  /** Sets the language and the chosen voice, when this browser has that voice. */
+  const configureUtterance = (utterance: SpeechSynthesisUtterance, synth: SpeechSynthesis, language: string) => {
+    utterance.lang = language;
+    utterance.rate = 1.05;
+    const wanted = voiceRef.current;
+    if (!wanted) return;
+    const voices = typeof synth.getVoices === "function" ? synth.getVoices() : [];
+    const match = voices.find((voice) => voice.name === wanted);
+    if (match) {
+      utterance.voice = match;
+      utterance.lang = match.lang;
+    }
+  };
+
+  const speakText = (text: string) => {
+    if (!("speechSynthesis" in window) || typeof SpeechSynthesisUtterance === "undefined") return;
+    if (!canPlayAudio()) return;
+    speakingRef.current = true;
+    const synth = window.speechSynthesis;
+    const utterance = new SpeechSynthesisUtterance(text);
+    configureUtterance(utterance, synth, speechLanguage());
+    utterance.onend = () => {
+      speakingRef.current = false;
+    };
+    utterance.onerror = () => {
+      speakingRef.current = false;
+    };
+    synth.speak(utterance);
+  };
+
   const speak = (chunks: string[]) => {
     if (!("speechSynthesis" in window) || typeof SpeechSynthesisUtterance === "undefined") {
       // Without playback the loop still moves on to the next command.
@@ -185,8 +265,7 @@ export function VoiceMode({
         return;
       }
       const utterance = new SpeechSynthesisUtterance(chunk);
-      utterance.lang = language;
-      utterance.rate = 1.05;
+      configureUtterance(utterance, synth, language);
       utterance.onend = () => speakAt(index + 1);
       // A failed chunk must not strand the loop before its last chunk.
       utterance.onerror = () => speakAt(index + 1);
@@ -214,6 +293,24 @@ export function VoiceMode({
       recognition.interimResults = true;
       recognition.lang = speechLanguage();
       recognition.onresult = (event) => {
+        // While an approval is pending, a recognized phrase answers it instead of
+        // becoming a command.
+        if (approvingRef.current) {
+          let settledText = "";
+          let provisionalText = "";
+          for (let i = 0; i < event.results.length; i += 1) {
+            const result = event.results[i];
+            if (!result) continue;
+            if (result.isFinal) settledText += result[0].transcript;
+            else provisionalText += result[0].transcript;
+          }
+          const pendingSuffix = provisionalText.trim().length > 0;
+          const last = event.results[event.results.length - 1];
+          const settled = !pendingSuffix && Boolean(last?.isFinal) && settledText.trim().length > 0;
+          if (!settled) return;
+          void handleApprovalAnswer(settledText.trim());
+          return;
+        }
         // A result can land after the command was sent; it belongs to no command.
         if (stateRef.current.phase !== "listening") return;
         // A recognition session carries the whole utterance, so it is joined as a
@@ -357,6 +454,24 @@ export function VoiceMode({
     }
   };
 
+  // The read-aloud voice is a Daemon setting; read it again after a settings save.
+  useEffect(() => {
+    let alive = true;
+    const load = () => {
+      void fetchSettings().then((settings) => {
+        if (!alive) return;
+        const raw = settings?.sound?.browser_voice;
+        voiceRef.current = typeof raw === "string" ? raw : "";
+      });
+    };
+    load();
+    const stop = onSettingsChanged(load);
+    return () => {
+      alive = false;
+      stop();
+    };
+  }, []);
+
   // Speech handlers outlive a render, so they read the latest callbacks from here.
   useEffect(() => {
     applyRef.current = apply;
@@ -365,6 +480,8 @@ export function VoiceMode({
     resumeRef.current = resumeAudio;
     autoSendRef.current = autoSend;
     activeRef.current = active;
+    approvalsRef.current = approvals;
+    resolveApprovalRef.current = resolveApproval;
   });
 
   // A call keeps the screen on; the browser still drops the lock when the page
@@ -397,6 +514,23 @@ export function VoiceMode({
     else resumeRef.current();
   }, [active, disabledReason]);
 
+  // Speak and answer pending approvals by voice.
+  useEffect(() => {
+    if (approvals.length === 0) {
+      if (approvingRef.current) {
+        approvingRef.current = null;
+      }
+      return;
+    }
+    const first = approvals[0];
+    if (!first) return;
+    if (approvingRef.current === first.nonce) return;
+    approvingRef.current = first.nonce;
+    const label = first.tool_call?.name ? first.tool_call.name : "approval";
+    void playSoundFor("approval", { sessionIds: [sessionId], activeSessionId: () => sessionId });
+    speakText(`Approval needed: ${label}. Say allow, deny, or always.`);
+  }, [approvals, sessionId]);
+
   useEffect(() => {
     const onVisibility = () => {
       if (document.visibilityState === "hidden") suspendRef.current();
@@ -413,6 +547,13 @@ export function VoiceMode({
     disarmQuietTimer();
     applyRef.current({ kind: "settle" });
   }, [autoSend]);
+
+  // Tone when a turn is in progress.
+  useEffect(() => {
+    if (state.phase === "waiting") {
+      void playSoundFor("waiting", { sessionIds: [sessionId], activeSessionId: () => sessionId });
+    }
+  }, [state.phase, sessionId]);
 
   // The turn is over once its rows are in and the agent is idle again. The transcript is a
   // store owned by the daemon, not a local prop event, so an effect is where it is observed.

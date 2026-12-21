@@ -124,6 +124,42 @@ export function SmartRenameAgentWidget({ descriptor, value, save, row }: CustomW
   );
 }
 
+/** Voices the browser offers for speech synthesis, loaded on demand. */
+function speechVoices(): { name: string; lang: string }[] {
+  if (typeof window === "undefined" || !("speechSynthesis" in window)) return [];
+  const synth = window.speechSynthesis;
+  if (typeof synth.getVoices !== "function") return [];
+  return synth.getVoices().map((voice) => ({ name: voice.name, lang: voice.lang }));
+}
+
+/** Voice mode read-aloud voice. The choices are this browser's voices; empty is the browser default. */
+export function SpeechVoiceWidget({ descriptor, value, save, row }: CustomWidgetProps) {
+  const [voices, setVoices] = useState(() => speechVoices());
+  useEffect(() => {
+    if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
+    const synth = window.speechSynthesis;
+    const load = () => setVoices(speechVoices());
+    // Some browsers fill the voice list after the first call.
+    load();
+    if (typeof synth.addEventListener === "function") {
+      synth.addEventListener("voiceschanged", load);
+      return () => synth.removeEventListener("voiceschanged", load);
+    }
+  }, []);
+  const current = typeof value === "string" ? value : "";
+  const options = [{ value: "", label: "Browser default" }];
+  const listed = new Set<string>();
+  for (const voice of voices) {
+    if (listed.has(voice.name)) continue;
+    listed.add(voice.name);
+    options.push({ value: voice.name, label: `${voice.name} (${voice.lang})` });
+  }
+  if (current && !listed.has(current)) {
+    options.push({ value: current, label: `${current} (not available in this browser)` });
+  }
+  return <SelectField label={descriptor.label} row={row} value={current} onChange={(v) => save(v)} options={options} />;
+}
+
 /** Float volume slider; the generic slider is integer-only. */
 export function SoundVolumeWidget({ value, save, row }: CustomWidgetProps) {
   return (

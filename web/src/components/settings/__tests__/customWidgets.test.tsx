@@ -7,6 +7,7 @@ import {
   DefaultToolWidget,
   LoggingTargetsWidget,
   SmartRenameModelWidget,
+  SpeechVoiceWidget,
   ThemeNameWidget,
   WebThemeWidget,
   type CustomWidgetProps,
@@ -141,6 +142,39 @@ it("an unset terminal theme shows the default as checked, not the web's own them
   mount(ThemeNameWidget, "Theme", "");
   expect((await screen.findByRole("radio", { name: "zinc" })).getAttribute("aria-checked")).toBe("true");
   expect(screen.getByRole("radio", { name: "light" }).getAttribute("aria-checked")).toBe("false");
+});
+
+it("SpeechVoiceWidget lists the browser's voices and saves the chosen name", () => {
+  const synth = {
+    getVoices: () => [
+      { name: "Samantha", lang: "en-US" },
+      { name: "Thomas", lang: "fr-FR" },
+    ],
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
+  };
+  Object.defineProperty(window, "speechSynthesis", { value: synth, configurable: true });
+  try {
+    const { save, container } = mount(SpeechVoiceWidget, "Voice mode voice", "");
+    const select = container.querySelector("select")!;
+    expect(Array.from(select.options).map((o) => o.value)).toEqual(["", "Samantha", "Thomas"]);
+    fireEvent.change(select, { target: { value: "Thomas" } });
+    expect(save).toHaveBeenLastCalledWith("Thomas");
+  } finally {
+    delete (window as unknown as { speechSynthesis?: unknown }).speechSynthesis;
+  }
+});
+
+it("SpeechVoiceWidget keeps a saved voice this browser does not have", () => {
+  Object.defineProperty(window, "speechSynthesis", { value: { getVoices: () => [] }, configurable: true });
+  try {
+    const { container } = mount(SpeechVoiceWidget, "Voice mode voice", "Nova");
+    const select = container.querySelector("select")!;
+    expect(Array.from(select.options).map((o) => o.value)).toEqual(["", "Nova"]);
+    expect(select.options[1]?.label).toContain("not available");
+  } finally {
+    delete (window as unknown as { speechSynthesis?: unknown }).speechSynthesis;
+  }
 });
 
 it("the web theme's switch waits for the painted theme it starts from, but can always be turned off", () => {

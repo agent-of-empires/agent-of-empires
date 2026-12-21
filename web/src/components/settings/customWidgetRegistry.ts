@@ -6,6 +6,7 @@ import {
   SmartRenameAgentWidget,
   SmartRenameModelWidget,
   SoundVolumeWidget,
+  SpeechVoiceWidget,
   ThemeNameWidget,
   WebThemeWidget,
 } from "./customWidgets";
@@ -19,6 +20,7 @@ export const CUSTOM_SETTINGS_WIDGETS: Record<string, CustomSettingsWidget> = {
   "smart-rename-agent": SmartRenameAgentWidget,
   "smart-rename-model": SmartRenameModelWidget,
   "sound-volume": SoundVolumeWidget,
+  "speech-voice": SpeechVoiceWidget,
   "logging-targets": LoggingTargetsWidget,
   "acp-defaults": AcpDefaultsWidget,
   "plugin-notifications": PluginNotificationsWidget,

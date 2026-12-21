@@ -102,6 +102,17 @@ pub struct SoundConfig {
     #[setting(label = "Server: Error", widget = "toggle", advanced)]
     pub server_error_enabled: bool,
 
+    /// The voice that reads replies aloud in Voice mode in the web dashboard.
+    /// Empty uses the browser's default voice for its language.
+    #[serde(default)]
+    #[setting(
+        label = "Voice mode voice",
+        widget = "custom:speech-voice",
+        web_only,
+        summary = "The voice that reads replies aloud in Voice mode. Empty uses the browser's default voice. The voices come from the browser, so a voice picked in one browser may not exist in another."
+    )]
+    pub browser_voice: String,
+
     /// Play the approval chime in the web dashboard when a Structured view
     /// Session asks for permission or a question.
     #[serde(default = "default_true")]
@@ -139,6 +150,7 @@ impl Default for SoundConfig {
             server_idle_enabled: true,
             server_error_enabled: true,
             browser_approval_enabled: true,
+            browser_voice: String::new(),
             browser_waiting_enabled: true,
             browser_idle_enabled: true,
             browser_error_enabled: true,

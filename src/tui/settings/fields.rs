@@ -611,6 +611,14 @@ fn custom_value_from_json(id: &str, current: &Value) -> FieldValue {
             let name = current.as_str().filter(|name| !name.is_empty());
             FieldValue::Text(name.unwrap_or("same as Theme").to_string())
         }
+        "speech-voice" => {
+            let name = current.as_str().unwrap_or("");
+            FieldValue::Text(if name.is_empty() {
+                "Browser default".to_string()
+            } else {
+                name.to_string()
+            })
+        }
         // logging-targets expands into per-target rows during build.
         _ => FieldValue::Text(String::new()),
     }

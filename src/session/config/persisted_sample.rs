@@ -77,7 +77,7 @@ pub(crate) fn config() -> Value {
         "web": {"notify_muted_plugins": ["acme.desks"]},
         "hooks": {"on_create": ["make"], "on_launch": ["make"], "on_destroy": ["make"]},
         "host_hooks": {"before_start": ["a"], "before_session": ["b"], "before_destroy": ["c"]},
-        "sound": {"server_volume": 0.5, "browser_volume": 0.5, "browser_scope": "hidden_tab"},
+        "sound": {"server_volume": 0.5, "browser_volume": 0.5, "browser_scope": "hidden_tab", "browser_voice": "Samantha"},
         "status_hooks": {
             "on_starting": "a", "on_running": "b", "on_waiting": "c",
             "on_idle": "d", "on_error": "e", "on_change": "f",
