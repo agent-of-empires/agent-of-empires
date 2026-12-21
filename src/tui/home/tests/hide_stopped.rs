@@ -225,6 +225,25 @@ fn needs_you_counts_on_headers_and_filters_the_list() {
     assert_eq!(shown, ["ops-stopped-b", "util-live"]);
 }
 
+/// The filter reads Hide from the stored row, not from Repository grouping's display path, and
+/// leaves out a hidden row even while it is the selection kept.
+#[test]
+#[serial]
+fn needs_you_reads_hide_from_the_stored_row() {
+    let mut env = env_with_stopped(true);
+    let waiting = select_session(&mut env, "util-stopped-a");
+    publish_statuses(&mut env.view, &[(&waiting, Status::Waiting)]);
+    let tree = env.view.group_trees.get_mut("test").unwrap();
+    tree.set_hidden("ops", true);
+    let mut shown = env.view.get_instance(&waiting).unwrap().clone();
+    shown.group_path = "ops/util".into();
+    assert!(env.view.listed_by_needs_you(&shown));
+
+    env.view.mutate_instance(&waiting, |inst| inst.hide());
+    env.view.needs_you_kept = Some(waiting.clone());
+    assert!(!env.view.listed_by_needs_you(&shown));
+}
+
 /// Right-clicking another row under the needs-you filter drops the kept row above it, and
 /// the menu opens on the row clicked.
 #[test]

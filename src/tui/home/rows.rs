@@ -484,15 +484,22 @@ impl HomeView {
         }
     }
 
-    /// Whether the needs-you filter lists `inst`: it needs you, or it is the selection kept.
+    /// Whether the needs-you filter lists `inst`: it needs you, or it is the selection kept,
+    /// and it is not hidden.
     pub(super) fn listed_by_needs_you(&self, inst: &Instance) -> bool {
-        self.needs_you_outside_hidden(inst)
-            || (self.needs_you_kept.as_deref() == Some(inst.id.as_str()) && !inst.is_dismissed())
+        let kept = self.needs_you_kept.as_deref() == Some(inst.id.as_str()) && !inst.is_dismissed();
+        (inst.needs_you() || kept) && !self.stored_row_hidden(inst)
     }
 
     /// A hidden row needs you nowhere: no header counts it and the filter does not list it.
     fn needs_you_outside_hidden(&self, inst: &Instance) -> bool {
-        inst.needs_you() && !self.in_hidden_section(inst)
+        inst.needs_you() && !self.stored_row_hidden(inst)
+    }
+
+    /// Repository grouping hands over a copy whose `group_path` is a display path, so the
+    /// Hidden section is read from the stored row.
+    fn stored_row_hidden(&self, inst: &Instance) -> bool {
+        self.in_hidden_section(self.get_instance(&inst.id).unwrap_or(inst))
     }
 
     /// Keep the selected session listed under the needs-you filter until the selection leaves
