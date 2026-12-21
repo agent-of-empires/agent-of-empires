@@ -215,13 +215,14 @@ function DrawerPageRow({ page }: { page: PluginPage }) {
   );
 }
 
-/** A phone's drawer lists every plugin page above its footer controls. */
+/** A phone's drawer lists every plugin page above its footer controls. The rows scroll by themselves, so many pages
+ *  leave room for the Sessions. */
 export function PluginPageDrawerRows() {
   const pages = listedPluginPages(usePluginPages());
 
   if (!pages.length) return null;
   return (
-    <nav aria-label="Plugin pages" className="flex w-full flex-col">
+    <nav aria-label="Plugin pages" className="flex max-h-[30dvh] w-full flex-col overflow-y-auto overscroll-contain">
       {pages.map((page) => (
         <DrawerPageRow key={pluginPagePath(page)} page={page} />
       ))}
