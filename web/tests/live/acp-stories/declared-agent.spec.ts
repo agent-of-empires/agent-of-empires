@@ -64,7 +64,7 @@ const failingTurn = (turnError: object) => ({
     ],
     error: { code: -32603, message: "Internal error" },
   }),
-  proxy: { handles: ["turn_error"] },
+  proxy: { handles: ["ephemeral", "turn_error"] },
 });
 
 test("a rate_limit turn_error with no reset shows the declared wording, not the Agent's", async ({

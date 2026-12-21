@@ -2315,7 +2315,7 @@ async fn proxy_hello_and_primitives_shape_the_event_stream() {
         "s-h",
         None,
         false,
-        r#","_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":2,"primitive_schema_version":3,"handles":["ephemeral"]}}}"#,
+        r#","_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":2,"primitive_schema_version":4,"handles":["ephemeral"]}}}"#,
         None,
         None,
         None,
@@ -2362,7 +2362,7 @@ async fn proxy_hello_and_primitives_shape_the_event_stream() {
 /// frame adds no second event, and a primitive it left unclaimed keeps core's.
 #[tokio::test]
 async fn claimed_primitives_are_not_parsed_twice() {
-    const HELLO: &str = r#","agentInfo":{"name":"@agentclientprotocol/claude-agent-acp","version":"0.103.0"},"_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":2,"primitive_schema_version":3,"handles":["parent_tool_call","wakeup"]}}}"#;
+    const HELLO: &str = r#","agentInfo":{"name":"@agentclientprotocol/claude-agent-acp","version":"0.103.0"},"_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":2,"primitive_schema_version":4,"handles":["parent_tool_call","wakeup"]}}}"#;
     let (ready, mut fake) = spawn_fake_connection_for(
         &crate::acp::agent_profiles::CLAUDE,
         ExpectedAgent::ClaudeAgentAcp,
@@ -2383,8 +2383,8 @@ async fn claimed_primitives_are_not_parsed_twice() {
             r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s-h","update":{u}}}}}"#
         )
     };
-    let wake = r#"{"sessionUpdate":"tool_call","toolCallId":"w1","title":"ScheduleWakeup","rawInput":{"delaySeconds":60},"_meta":{"aoe":{"v":3,"key":"k1","wakeup":{"at":"2099-01-01T00:00:00Z"}}}}"#;
-    let child = r#"{"sessionUpdate":"tool_call","toolCallId":"c1","title":"Read","_meta":{"aoe":{"v":3,"key":"k2"},"claudeCode":{"parentToolUseId":"w1"}}}"#;
+    let wake = r#"{"sessionUpdate":"tool_call","toolCallId":"w1","title":"ScheduleWakeup","rawInput":{"delaySeconds":60},"_meta":{"aoe":{"v":4,"key":"k1","wakeup":{"at":"2099-01-01T00:00:00Z"}}}}"#;
+    let child = r#"{"sessionUpdate":"tool_call","toolCallId":"c1","title":"Read","_meta":{"aoe":{"v":4,"key":"k2"},"claudeCode":{"parentToolUseId":"w1"}}}"#;
     let last = r#"{"sessionUpdate":"tool_call","toolCallId":"last","title":"Read"}"#;
     for frame in [wake, child, last] {
         write_line(&fake.agent_write, &update(frame)).await;
@@ -2417,7 +2417,7 @@ async fn claimed_primitives_are_not_parsed_twice() {
 /// start, so the proxy's parent survives, and its arguments arrive as an update.
 #[tokio::test]
 async fn approval_keeps_the_parent_a_proxy_claimed() {
-    const HELLO: &str = r#","agentInfo":{"name":"@agentclientprotocol/claude-agent-acp","version":"0.103.0"},"_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":2,"primitive_schema_version":3,"handles":["parent_tool_call"]}}}"#;
+    const HELLO: &str = r#","agentInfo":{"name":"@agentclientprotocol/claude-agent-acp","version":"0.103.0"},"_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":2,"primitive_schema_version":4,"handles":["parent_tool_call"]}}}"#;
     let (ready, mut fake) = spawn_fake_connection_for(
         &crate::acp::agent_profiles::CLAUDE,
         ExpectedAgent::ClaudeAgentAcp,
@@ -2433,7 +2433,7 @@ async fn approval_keeps_the_parent_a_proxy_claimed() {
     )
     .await;
     ready.expect("claimed hello accepted");
-    let start = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-a","update":{"sessionUpdate":"tool_call","toolCallId":"c1","title":"Read","_meta":{"aoe":{"v":3,"key":"k1","parent_tool_call":"proxy-parent"}}}}}"#;
+    let start = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-a","update":{"sessionUpdate":"tool_call","toolCallId":"c1","title":"Read","_meta":{"aoe":{"v":4,"key":"k1","parent_tool_call":"proxy-parent"}}}}}"#;
     let ask = r#"{"jsonrpc":"2.0","id":900,"method":"session/request_permission","params":{"sessionId":"s-a","toolCall":{"toolCallId":"c1","rawInput":{"command":"ls"},"_meta":{"claudeCode":{"parentToolUseId":"claude-parent"}}},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}]}}"#;
     write_line(&fake.agent_write, start).await;
     write_line(&fake.agent_write, ask).await;
@@ -2468,7 +2468,7 @@ async fn approval_keeps_the_parent_a_proxy_claimed() {
 /// A parent the proxy does not claim and only the request carries still reaches the tool.
 #[tokio::test]
 async fn approval_applies_an_unclaimed_parent_on_a_proxied_stream() {
-    const HELLO: &str = r#","agentInfo":{"name":"@agentclientprotocol/claude-agent-acp","version":"0.103.0"},"_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":2,"primitive_schema_version":3,"handles":["wakeup"]}}}"#;
+    const HELLO: &str = r#","agentInfo":{"name":"@agentclientprotocol/claude-agent-acp","version":"0.103.0"},"_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":2,"primitive_schema_version":4,"handles":["wakeup"]}}}"#;
     let (ready, mut fake) = spawn_fake_connection_for(
         &crate::acp::agent_profiles::CLAUDE,
         ExpectedAgent::ClaudeAgentAcp,
@@ -2484,7 +2484,7 @@ async fn approval_applies_an_unclaimed_parent_on_a_proxied_stream() {
     )
     .await;
     ready.expect("hello accepted");
-    let start = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-p","update":{"sessionUpdate":"tool_call","toolCallId":"c1","title":"Read","_meta":{"aoe":{"v":3,"key":"k1"}}}}}"#;
+    let start = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-p","update":{"sessionUpdate":"tool_call","toolCallId":"c1","title":"Read","_meta":{"aoe":{"v":4,"key":"k1"}}}}}"#;
     let ask = r#"{"jsonrpc":"2.0","id":900,"method":"session/request_permission","params":{"sessionId":"s-p","toolCall":{"toolCallId":"c1","rawInput":{"command":"ls"},"_meta":{"claudeCode":{"parentToolUseId":"req-parent"}}},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}]}}"#;
     write_line(&fake.agent_write, start).await;
     write_line(&fake.agent_write, ask).await;

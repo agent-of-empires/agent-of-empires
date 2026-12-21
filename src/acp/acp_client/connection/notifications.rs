@@ -903,7 +903,7 @@ impl Shared {
                     .is_some();
                 if limit.is_some()
                     || sent
-                    || !self.aoe.handles(Handled::RateLimit)
+                    || !self.aoe.handles(Primitive::RateLimit)
                     || self.prompt_needs_auth(error)
                     || is_unsupported_session_error(error)
                 {
@@ -981,6 +981,7 @@ impl Shared {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::acp::aoe_meta::Handled;
     use agent_client_protocol::v1::schema::{ContentChunk, SessionNotification, TextContent};
 
     fn echo_shared(prompt_in_flight: bool) -> (Shared, mpsc::Receiver<Event>) {
@@ -1065,25 +1066,30 @@ mod tests {
         store.awaits_background_wake("s", 0)
     }
 
-    /// A proxy that handles `rate_limit` replaces core's Claude meta reading; either way the
-    /// windows share one capture map, so the turn parks once on the latest reset.
+    /// A proxy that claims `rate_limit` replaces core's Claude meta reading; either way the
+    /// turn parks once.
     #[tokio::test]
     async fn a_handled_rate_limit_skips_the_claude_meta_and_parks_once() {
         use serde_json::json;
-        let claude_reset = 4_070_905_200_i64; // An hour before the primitive's reset.
-        for (handles, want) in [
-            (&[Handled::RateLimit][..], vec!["seven_day"]),
-            (&[][..], vec!["five_hour", "seven_day"]),
+        let claude = json!({"status": "rejected", "rateLimitType": "five_hour", "resetsAt": 4_070_905_200_i64});
+        let primitive = json!({"v": 4, "key": "k", "rate_limit":
+            {"status": "rejected", "resets_at": "2099-01-01T00:00:00Z", "window": "seven_day"}});
+        for (claimed, meta, want) in [
+            (
+                true,
+                json!({"_claude/rateLimit": claude.clone(), "aoe": primitive}),
+                "seven_day",
+            ),
+            (false, json!({"_claude/rateLimit": claude}), "five_hour"),
         ] {
             let (shared, _event_rx) = echo_shared(false);
-            shared.aoe.begin_connection(true, handles);
+            let handled = claimed
+                .then_some(Primitive::RateLimit)
+                .into_iter()
+                .collect();
+            shared.aoe.begin_connection(true, handled);
             let update: SessionUpdate = serde_json::from_value(json!({
-                "sessionUpdate": "usage_update", "used": 1, "size": 2,
-                "_meta": {
-                    "_claude/rateLimit": {"status": "rejected", "rateLimitType": "five_hour", "resetsAt": claude_reset},
-                    "aoe": {"v": 4, "key": "k", "rate_limit":
-                        {"status": "rejected", "resets_at": "2099-01-01T00:00:00Z", "window": "seven_day"}},
-                },
+                "sessionUpdate": "usage_update", "used": 1, "size": 2, "_meta": meta,
             }))
             .unwrap();
             let admitted = Admitted {
@@ -1093,20 +1099,19 @@ mod tests {
                 delegation: None,
             };
             shared.handle_notification(admitted, true).await;
-            let mut got: Vec<_> = shared
+            let got: Vec<_> = shared
                 .rate_limit_rejections
                 .lock()
                 .unwrap()
                 .keys()
                 .cloned()
                 .collect();
-            got.sort();
-            assert_eq!(got, want);
+            assert_eq!(got, [want]);
             let now = crate::time::Timestamp::now();
             let take =
                 || take_rate_limit_from_captured_rejection(&shared.rate_limit_rejections, now);
-            assert_eq!(take().map(|info| info.kind).as_deref(), Some("seven_day"));
-            assert!(take().is_none(), "{handles:?}: parks once");
+            assert_eq!(take().map(|info| info.kind).as_deref(), Some(want));
+            assert!(take().is_none(), "{claimed}: parks once");
         }
     }
 
@@ -1124,7 +1129,7 @@ mod tests {
         let mut auth_err = agent_client_protocol::Error::internal_error();
         auth_err.message = "Authentication required".into();
         auth_err.code = agent_client_protocol::ErrorCode::AUTH_REQUIRED;
-        let rl = &[Handled::RateLimit][..];
+        let rl = Handled::from_iter([Primitive::RateLimit]);
         let limited = || {
             Some(TurnError {
                 kind: TurnErrorKind::RateLimit,
@@ -1133,7 +1138,7 @@ mod tests {
         };
         for (handles, sent, cancelled, error, parks) in [
             (rl, None, false, &plain, true),
-            (&[][..], None, false, &plain, false),
+            (Handled::default(), None, false, &plain, false),
             (rl, auth(), false, &plain, false),
             (rl, None, true, &plain, false),
             (rl, limited(), true, &plain, false),
@@ -1178,9 +1183,14 @@ mod tests {
     #[tokio::test]
     async fn an_adopted_turn_reads_the_held_turn_error() {
         let (shared, _event_rx) = echo_shared(true);
-        shared
-            .aoe
-            .begin_connection(true, &[Handled::TurnError, Handled::RateLimit]);
+        shared.aoe.begin_connection(
+            true,
+            Handled::from_iter([
+                Primitive::Ephemeral,
+                Primitive::TurnError,
+                Primitive::RateLimit,
+            ]),
+        );
         shared.adopted_turn_active.store(true, Ordering::Relaxed);
         let update: SessionUpdate = serde_json::from_value(serde_json::json!({
             "sessionUpdate": "agent_message_chunk",
@@ -1205,7 +1215,9 @@ mod tests {
     #[tokio::test]
     async fn a_sign_in_failure_is_not_reported_as_a_limit() {
         let (shared, mut event_rx) = echo_shared(false);
-        shared.aoe.begin_connection(true, &[Handled::TurnError]);
+        shared
+            .aoe
+            .begin_connection(true, Handled::from_iter([Primitive::TurnError]));
         *shared.turn_error.lock().unwrap() = Some(TurnError {
             kind: TurnErrorKind::AuthRequired,
             message: None,
@@ -1221,7 +1233,7 @@ mod tests {
     }
 
     /// A `turn_error` decides a missing login and a limit; without one, only a proxy that does
-    /// not handle turn errors has core read the error itself.
+    /// not claim turn errors has core read the error itself.
     #[tokio::test]
     async fn a_turn_error_decides_auth_and_limits() {
         let mut claude_auth = agent_client_protocol::Error::internal_error();
@@ -1242,14 +1254,7 @@ mod tests {
             (true, None, &claude_auth, false, false),
             (true, sent(TurnErrorKind::AuthRequired), &plain, true, false),
             (
-                false,
-                sent(TurnErrorKind::AuthRequired),
-                &plain,
                 true,
-                false,
-            ),
-            (
-                false,
                 sent(TurnErrorKind::Overloaded),
                 &claude_auth,
                 false,
@@ -1259,7 +1264,7 @@ mod tests {
             (true, None, &claude_limit, false, false),
             (true, sent(TurnErrorKind::RateLimit), &plain, false, true),
             (
-                false,
+                true,
                 sent(TurnErrorKind::Overloaded),
                 &claude_limit,
                 false,
@@ -1268,8 +1273,11 @@ mod tests {
         ];
         for (handled, turn_error, error, auth, parks) in cases {
             let (shared, _event_rx) = echo_shared(false);
-            let handles: &[Handled] = if handled { &[Handled::TurnError] } else { &[] };
-            shared.aoe.begin_connection(true, handles);
+            let claims = handled
+                .then_some(Primitive::TurnError)
+                .into_iter()
+                .collect();
+            shared.aoe.begin_connection(true, claims);
             *shared.turn_error.lock().unwrap() = turn_error.clone();
             let now = crate::time::Timestamp::now();
             let got = (

@@ -6,7 +6,7 @@
 // updates: wait_for_release (waits for `<script>.release`), wait_ms, permission_request and
 // elicitation_request (real client requests; waitForResponse:false leaves them pending).
 // `_meta.aoe` primitives go on an update's own `_meta`. `proxy: {handles}` makes initialize send a
-// proxy hello, so core reads the primitives it handles instead of the agent's own limit data.
+// proxy hello; list every primitive the script emits, as core reads those instead of the agent's own data.
 
 import { createInterface } from "node:readline";
 import { readFileSync, existsSync, appendFileSync, writeFileSync } from "node:fs";
@@ -474,7 +474,7 @@ async function handleRequest(msg) {
           aoe: {
             proxy: {
               plugin_id: "fake-proxy",
-              protocol_version: 1,
+              protocol_version: 2,
               primitive_schema_version: 4,
               handles: script.proxy.handles ?? [],
             },
