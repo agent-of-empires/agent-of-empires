@@ -4267,6 +4267,15 @@ async fn prepare_agent_session_inner(
     failover_claim: Option<Arc<FailoverClaim>>,
     send_admission: Option<Arc<super::send::SendAdmission>>,
 ) -> axum::response::Response {
+    if preparation == AgentPreparation::Ensure && state.cityhall_mode {
+        return crate::server::api::cityhall_response();
+    }
+    if state.read_only && preparation == AgentPreparation::Ensure {
+        return super::ensure::agent_target_response(&state, &id, None).await;
+    }
+    if state.read_only {
+        return crate::server::api::read_only_response();
+    }
     let report_start = guarded_start.is_some();
     let local_start_owner = guarded_start
         .as_ref()
@@ -4278,15 +4287,6 @@ async fn prepare_agent_session_inner(
     let expected_terminal_profile = guarded_start
         .map(|start| start.profile)
         .or_else(|| guarded_restart.cloned());
-    if preparation == AgentPreparation::Ensure && state.cityhall_mode {
-        return crate::server::api::cityhall_response();
-    }
-    if state.read_only && preparation == AgentPreparation::Ensure {
-        return super::ensure::agent_target_response(&state, &id, None).await;
-    }
-    if state.read_only {
-        return crate::server::api::read_only_response();
-    }
     if let Some(body) = restart
         .as_deref()
         .filter(|_| matches!(restart_origin, RestartOrigin::Explicit))
