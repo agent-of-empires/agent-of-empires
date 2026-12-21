@@ -5438,11 +5438,21 @@ async fn prepare_agent_session_inner(
         let Some((generation, profile)) = restart_identity else {
             return StatusCode::CONFLICT.into_response();
         };
+        let receipt_unavailable = || {
+            if report_restart {
+                crate::server::api::api_error_with_code_header(
+                    ApiErrorCode::OutcomeUnconfirmed,
+                    "The restart may have taken effect, but no receipt could be published",
+                )
+            } else {
+                StatusCode::CONFLICT.into_response()
+            }
+        };
         let rows = state.instances.read().await;
         let Some(row) = rows.iter().find(|row| {
             row.id == id && row.lifecycle_generation == generation && row.source_profile == profile
         }) else {
-            return StatusCode::CONFLICT.into_response();
+            return receipt_unavailable();
         };
         let target = if row.is_structured() {
             None
@@ -5453,7 +5463,7 @@ async fn prepare_agent_session_inner(
                 .as_ref()
                 .filter(|_| row.agent_pane.state == crate::session::PanePresence::Alive)
             else {
-                return StatusCode::CONFLICT.into_response();
+                return receipt_unavailable();
             };
             Some(crate::daemon::TerminalTarget {
                 tmux_session: name.clone(),
@@ -5487,10 +5497,7 @@ async fn prepare_agent_session_inner(
         )
         .await;
         if report_restart && response.status() == StatusCode::NOT_FOUND {
-            return crate::server::api::api_error_with_code_header(
-                ApiErrorCode::OutcomeUnconfirmed,
-                "The session disappeared before the restart receipt could be published",
-            );
+            return receipt_unavailable();
         }
         return response;
     }
