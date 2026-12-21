@@ -99,6 +99,14 @@ function approvalAnswer(approval: Approval, text: string): ApprovalAnswer | null
     if (standard === "denyAlways") return pick("reject_always");
     const once = pick("reject_once");
     if (once) return once;
+    const exactReject = options.filter(
+      (candidate) =>
+        candidate.kind.startsWith("reject") &&
+        (normalizePhrase(candidate.name) === phrase || normalizePhrase(candidate.option_id) === phrase),
+    );
+    if (exactReject.length === 1 && exactReject[0]) {
+      return { decision: "Allow", optionId: exactReject[0].option_id };
+    }
     const rejects = options.filter((candidate) => candidate.kind.startsWith("reject"));
     if (rejects.length === 0) return { decision: "Deny" };
     return pick("reject_always");
@@ -499,7 +507,7 @@ export function VoiceMode({
       activeRef.current
     ) {
       runActionRef.current({ kind: "start-listening" });
-      if (stateRef.current.candidate) armQuietTimer();
+      if (stateRef.current.candidate && stateRef.current.heard === stateRef.current.candidate) armQuietTimer();
     }
   };
 
@@ -532,7 +540,9 @@ export function VoiceMode({
         resetRecognition();
         if (stateRef.current.phase === "listening" && activeRef.current && canPlayAudio()) {
           runActionRef.current({ kind: "start-listening" });
-          if (stateRef.current.candidate) armQuietTimer();
+          if (stateRef.current.candidate && stateRef.current.heard === stateRef.current.candidate) {
+            armQuietTimer();
+          }
         }
       }
       return;
