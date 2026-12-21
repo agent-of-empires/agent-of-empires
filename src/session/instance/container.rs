@@ -1695,7 +1695,12 @@ impl Instance {
                 Some(&self.get_tool_command()),
             )
             .with_selected_agent(selected_agent.as_deref())
-            .with_credential_fold(fold),
+            .with_credential_fold(fold)
+            .with_provider_agent(
+                (self.view == View::Structured)
+                    .then_some(self.agent_name.as_deref())
+                    .flatten(),
+            ),
             container_config::SandboxYolo {
                 enabled: self.is_yolo_mode(),
             },

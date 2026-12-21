@@ -2876,6 +2876,9 @@ pub(crate) struct ContainerAgentSelection<'a> {
     selected_agent: Option<&'a str>,
     /// How the launch treats the credential file the agent's sandboxes share.
     credential_fold: CredentialFold,
+    /// The ACP agent a structured session runs, whose providers the container
+    /// applies; `None` applies the tool's.
+    provider_agent: Option<&'a str>,
 }
 
 impl<'a> ContainerAgentSelection<'a> {
@@ -2885,7 +2888,14 @@ impl<'a> ContainerAgentSelection<'a> {
             command,
             selected_agent: None,
             credential_fold: CredentialFold::Freshest,
+            provider_agent: None,
         }
+    }
+
+    /// Set the ACP agent whose providers apply (see [`Self::provider_agent`]).
+    pub(crate) fn with_provider_agent(mut self, agent: Option<&'a str>) -> Self {
+        self.provider_agent = agent;
+        self
     }
 
     /// Set how the launch treats the shared credential file (see
@@ -3629,11 +3639,18 @@ pub(crate) fn build_container_config(
 
     let sandbox_config = launch_config.sandbox();
 
-    let providers = crate::plugin::agent_integration::session_agent_providers(
-        agent_selection.tool,
-        agent_selection.command,
-        profile_session_config,
-    );
+    let providers = match agent_selection.provider_agent {
+        Some(agent) => crate::plugin::agent_integration::session_agent_providers(
+            agent,
+            None,
+            profile_session_config,
+        ),
+        None => crate::plugin::agent_integration::session_agent_providers(
+            agent_selection.tool,
+            agent_selection.command,
+            profile_session_config,
+        ),
+    };
     let mut environment = collect_environment(sandbox_config, sandbox_info, &providers);
     // Pin the home used to place agent hooks. Container images may declare a
     // different ENV HOME, so absence is not proof that `/root` is effective.
@@ -8494,6 +8511,7 @@ volume_ignores = ["target", "node_modules"]
 
     fn run_build_for_vertex_test(
         tool: &str,
+        provider_agent: Option<&str>,
         provider: Option<&str>,
         project_dir: &std::path::Path,
     ) -> ContainerConfig {
@@ -8503,7 +8521,7 @@ volume_ignores = ["target", "node_modules"]
         build_container_config(
             project_dir.to_str().unwrap(),
             &info,
-            ContainerAgentSelection::new(tool, None),
+            ContainerAgentSelection::new(tool, None).with_provider_agent(provider_agent),
             SandboxYolo { enabled: false },
             "test-instance-id",
             None,
@@ -8553,7 +8571,7 @@ volume_ignores = ["target", "node_modules"]
             }
 
             let project_dir = TempDir::new().unwrap();
-            let config = run_build_for_vertex_test(tool, provider, project_dir.path());
+            let config = run_build_for_vertex_test(tool, None, provider, project_dir.path());
             let mount = config.volumes.iter().find(|v| v.container_path == TARGET);
             assert_eq!(mount.is_some(), mounted, "{label}");
             if let Some(mount) = mount {
@@ -8564,6 +8582,15 @@ volume_ignores = ["target", "node_modules"]
             std::env::remove_var("CLAUDE_CODE_USE_VERTEX");
             std::env::remove_var("GOOGLE_APPLICATION_CREDENTIALS");
         }
+
+        // A structured session switched to another agent gets that agent's providers.
+        let temp_home = TempDir::new().unwrap();
+        let _home_guard = crate::session::test_support::isolate_home(temp_home.path());
+        write_adc_at(temp_home.path());
+        let project_dir = TempDir::new().unwrap();
+        let config =
+            run_build_for_vertex_test("claude", Some("codex"), Some("vertex"), project_dir.path());
+        assert!(!config.volumes.iter().any(|v| v.container_path == TARGET));
     }
 
     // --- named_volume_for tests ---
