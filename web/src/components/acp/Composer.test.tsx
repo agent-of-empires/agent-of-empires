@@ -716,21 +716,31 @@ it.each([
   expect(screen.queryAllByRole("button", { name: "Try again" })).toHaveLength(1 - sent);
 });
 
-it("clears a confirmed Send later that another tab settled first", async () => {
+it.each(["in the box", "beneath a recalled message"])("clears a Send later settled by another tab, %s", async (at) => {
+  const text = "Pick up here later";
   let answer!: (result: "saved") => void;
   const update = vi.fn(() => new Promise<"saved">((resolve) => (answer = resolve)));
-  const { textarea } = mount({
+  const { textarea, unmount } = mount({
     sessionId: "later-settled",
     enqueuePrompt: vi.fn(),
+    queuedPrompts: [{ id: "q", text, queuedAt: "2026-01-01T00:00:00Z" }],
     scheduled: { prompts: [], readAt: 0, pending: false, error: "", update },
   });
-  fireEvent.change(textarea(), { target: { value: "Pick up here later" } });
+  fireEvent.change(textarea(), { target: { value: text } });
   fireEvent.click(screen.getByRole("button", { name: "Send options" }));
   fireEvent.click(screen.getByRole("button", { name: /In 15 min/ }));
   await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
+  if (at !== "in the box") {
+    textarea().setSelectionRange(0, 0);
+    fireEvent.keyDown(textarea(), { key: "ArrowUp" });
+    await screen.findByText(/Editing queued message/);
+  }
   clearScheduleAttempt(getScheduleAttempt("later-settled")!);
   await act(async () => answer("saved"));
-  expect(textarea().value).toBe("");
+  expect(textarea().value).toBe(at === "in the box" ? "" : text);
+  // What a reload would find.
+  unmount();
+  expect(window.localStorage.getItem("acp:draft:later-settled")).toBeNull();
 });
 
 it("retries an unconfirmed scheduled draft with its original ID and time after remount", async () => {

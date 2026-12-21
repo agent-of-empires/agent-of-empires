@@ -257,9 +257,12 @@ export function Composer(props: Props) {
     return () => lifetime.abort();
   }, [sessionId]);
   const savedAttempt = useRef<ScheduleAttempt | null>(null);
+  /** Clears the draft if it still is `text`: in the box, or beneath a recalled message, which stays. */
   const clearSaved = (text: string) => {
-    if (client.getState().text !== text) return false;
-    loadText("");
+    const cursor = recallRef.current;
+    if ((cursor ? cursor.stashedDraft : client.getState().text) !== text) return false;
+    if (cursor) cursor.stashedDraft = "";
+    else loadText("");
     clearSentDraft(sessionId);
     return true;
   };
