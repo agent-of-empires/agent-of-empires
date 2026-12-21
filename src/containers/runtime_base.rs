@@ -441,6 +441,18 @@ impl RuntimeBase {
         self.probe_succeeds(self.daemon_check_args)
     }
 
+    /// Whether the binary is there: `Some(false)` only when it is missing, `None` when
+    /// `--version` fails or times out.
+    pub fn installed(&self) -> Option<bool> {
+        let mut cmd = self.command();
+        cmd.arg("--version");
+        match self.probe_output(&mut cmd) {
+            Ok(output) => output.status.success().then_some(true),
+            Err(DockerError::NotInstalled) => Some(false),
+            Err(_) => None,
+        }
+    }
+
     pub fn image_exists_locally(&self, image: &str) -> bool {
         self.probe_succeeds(&["image", "inspect", image])
     }
@@ -1116,6 +1128,28 @@ mod tests {
     };
 
     const DOCKER: RuntimeBase = RuntimeBase::DOCKER;
+
+    #[test]
+    fn installed_is_unknown_unless_the_binary_is_missing() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        for (script, want) in [
+            (None, Some(false)),
+            (Some("exit 1"), None),
+            (Some("echo 'Docker version 27'"), Some(true)),
+        ] {
+            let binary = dir.path().join(format!("docker-{want:?}"));
+            if let Some(body) = script {
+                std::fs::write(&binary, format!("#!/bin/sh\n{body}\n")).unwrap();
+                std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let runtime = RuntimeBase {
+                binary: Box::leak(binary.to_string_lossy().into_owned().into_boxed_str()),
+                ..RuntimeBase::DOCKER
+            };
+            assert_eq!(runtime.installed(), want, "{script:?}");
+        }
+    }
     const PODMAN: RuntimeBase = RuntimeBase::PODMAN;
     const APPLE: RuntimeBase = RuntimeBase::APPLE_CONTAINER;
 

@@ -2430,12 +2430,16 @@
       "id": "settings.sandbox-runtime-status",
       "kind": "vitest",
       "risk": "low",
-      "specs": ["src/components/settings/__tests__/sandboxRuntimeStatus.test.ts"],
+      "specs": [
+        "src/components/settings/__tests__/sandboxRuntimeStatus.test.ts",
+        "src/components/__tests__/SettingsView.sandboxRuntime.test.tsx"
+      ],
       "components": [
+        "web/src/components/SettingsView.tsx",
         "web/src/components/settings/RuntimeStatus.tsx",
         "web/src/components/settings/sandboxRuntimeStatus.ts"
       ],
-      "notes": "Settings > Sandbox reads /api/docker/status on opening the page and again after the Container runtime picker saves, and shows Running, Not running or Not installed before the picker, with what to do under the row when it isn't running. A Daemon whose answer has no installed field shows nothing."
+      "notes": "Settings > Sandbox reads /api/docker/status on opening the page and again after the Container runtime picker saves, and again when a fetch confirms an uncertain save, and shows Running, Not running, Not installed or Couldn't check before the picker, with what to do under the row when it isn't running. A Daemon whose answer has no installed field shows nothing."
     },
     {
       "id": "wizard.pull-latest-image",
