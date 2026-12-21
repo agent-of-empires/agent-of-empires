@@ -33,6 +33,12 @@ struct Listed {
 
 impl PageFolder {
     pub fn list(plugin_id: &str, dir: &Path, folder: &str) -> Result<Self> {
+        ensure!(
+            !folder
+                .split('/')
+                .any(|part| part.eq_ignore_ascii_case(".git")),
+            "it is in a .git folder"
+        );
         let root = dir.canonicalize()?.join(folder);
         ensure!(root.canonicalize()? == root, "it is a link");
         let mut files = BTreeMap::new();
@@ -182,5 +188,8 @@ mod tests {
         assert!(folder.read("parts/b.css").is_none(), "a link in its place");
         std::os::unix::fs::symlink(dir.join("dist"), dir.join("alias")).unwrap();
         assert!(PageFolder::list("acme.board", &dir, "alias").is_err());
+        std::fs::create_dir_all(dir.join("dist/.GIT")).unwrap();
+        write("dist/.GIT/a.js", "a");
+        assert!(PageFolder::list("acme.board", &dir, "dist/.GIT").is_err());
     }
 }

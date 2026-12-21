@@ -246,7 +246,7 @@ impl PluginRegistry {
         });
         load_external(config, &featured, &mut plugins, &mut load_errors);
 
-        let registry = Self {
+        let mut registry = Self {
             page_revisions: page_revisions(&plugins),
             page_folders: Default::default(),
             plugins,
@@ -260,6 +260,30 @@ impl PluginRegistry {
                     registry.page_folder(plugin, folder);
                 }
             }
+        }
+        // An update may replace the tree between the pin check and these reads; then the pin vouched for neither.
+        let replaced: Vec<String> = registry
+            .active()
+            .filter(|p| p.validation == ValidationState::Featured)
+            .filter(|p| p.manifest.ui.iter().any(|u| p.loads_web_images(&u.id)))
+            .filter(|p| {
+                let hash = p.dir.as_deref().map(integrity::tree_hash);
+                !featured
+                    .get(p.id())
+                    .is_some_and(|entry| hash.is_some_and(|h| h.is_ok_and(|h| entry.verifies(&h))))
+            })
+            .map(|p| p.id().to_string())
+            .collect();
+        for id in replaced {
+            let pages = super::view::page_url(&id, "");
+            registry
+                .page_revisions
+                .retain(|url, _| !url.starts_with(&pages));
+            registry
+                .page_folders
+                .get_mut()
+                .unwrap_or_else(|error| error.into_inner())
+                .retain(|(plugin, _), _| plugin != &id);
         }
         registry
     }
