@@ -2042,6 +2042,8 @@ function AppContent({
       if (!treeSessionActive()) return;
       // The open file's own row returns to its tab and keeps its edits.
       if (rootRelativeFile?.external && rootRelativeFile.path === path) {
+        // A transcript reference to the same file becomes the tree's, so a phone shows it over Files.
+        setSelectedFile((file) => (file && !file.fromTree ? { ...file, fromTree: true } : file));
         setAgentTabFor(null);
         revealMain();
       } else openInMain({ path, cited: true, external: true, fromTree: true });
