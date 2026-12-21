@@ -4601,6 +4601,9 @@ api_version = 34
 [[agent_integrations]]
 tool = "omp"
 command = "omp-next"
+[agent_integrations.launch.resume]
+kind = "flag"
+flag = "--continue"
 [agent_integrations.launch.capture]
 backend = "extension_sidecar"
 host = "pane_scoped"
@@ -4614,7 +4617,14 @@ sandbox = "pane_scoped"
         let prepared = fresh
             .prepare_launch_command(fresh.conversation_state())
             .expect("a blank-command launch prepares");
-        assert!(prepared.command.is_some_and(|c| c.contains("omp-next")));
+        assert!(
+            prepared
+                .command
+                .as_deref()
+                .is_some_and(|c| c.contains("omp-next")),
+            "{:?}",
+            prepared.command
+        );
         assert_eq!(
             prepared.launch_declaration.map(|owner| owner.command),
             Some("omp-next".to_owned())
