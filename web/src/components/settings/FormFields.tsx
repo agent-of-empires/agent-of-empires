@@ -113,39 +113,6 @@ export function CollapsibleSection({
   );
 }
 
-/** Checkbox row used by the per-browser preference panels. */
-export function CheckboxRow({
-  title,
-  description,
-  checked,
-  onChange,
-  anchor,
-}: {
-  title: string;
-  description: string;
-  checked: boolean;
-  onChange: (v: boolean) => void;
-  /** Marks the row for a settings-search jump. */
-  anchor?: string;
-}) {
-  return (
-    <div data-settings-anchor={anchor}>
-      <label className="flex items-center justify-between gap-3 cursor-pointer">
-        <div>
-          <div className="text-[15px] md:text-sm text-text-primary">{title}</div>
-          <p className="text-[13px] md:text-body leading-normal text-text-secondary mt-0.5">{description}</p>
-        </div>
-        <input
-          type="checkbox"
-          checked={checked}
-          onChange={(e) => onChange(e.target.checked)}
-          className="accent-brand-600 w-4 h-4 shrink-0"
-        />
-      </label>
-    </div>
-  );
-}
-
 export function ToggleField({
   label,
   description,

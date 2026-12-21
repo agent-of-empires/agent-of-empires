@@ -9,8 +9,7 @@ function readStored(): Record<string, unknown> {
   return raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
 }
 
-const boxes = (container: HTMLElement) =>
-  Array.from(container.querySelectorAll("input[type=checkbox]")) as HTMLInputElement[];
+const switches = (container: HTMLElement) => Array.from(container.querySelectorAll("[role=switch]"));
 
 beforeEach(() => {
   window.localStorage.clear();
@@ -19,9 +18,10 @@ beforeEach(() => {
 describe("PanelsSettings localStorage contract", () => {
   it("file editing defaults off and writes its own key", () => {
     const { container } = render(<PanelsSettings />);
-    const [editing] = boxes(container);
-    expect(boxes(container)).toHaveLength(1);
-    expect(editing!.checked).toBe(false);
+    const [editing] = switches(container);
+    expect(switches(container)).toHaveLength(1);
+    expect(container.querySelector("input[type=checkbox]")).toBeNull();
+    expect(editing!.getAttribute("aria-checked")).toBe("false");
     fireEvent.click(editing!);
     expect(readStored().fileEditing).toBe(true);
     fireEvent.click(editing!);

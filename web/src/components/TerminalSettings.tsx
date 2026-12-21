@@ -6,6 +6,7 @@ import {
   normalizePersistentTerminalLimit,
 } from "../lib/persistentTerminals";
 import { FontSizeControl } from "./settings/FontSizeControl";
+import { ToggleField } from "./settings/FormFields";
 import { MobileKeysSettings } from "./settings/MobileKeysSettings";
 
 export function TerminalSettings() {
@@ -34,42 +35,22 @@ export function TerminalSettings() {
         />
 
         <div>
-          <label className="flex items-center justify-between gap-3 cursor-pointer">
-            <div>
-              <div className="text-[13px] md:text-body text-text-secondary">Auto-open keyboard on mobile</div>
-              <p className="text-[11px] md:text-meta text-text-muted mt-1">
-                Open the soft keyboard when you select a session. Turn off for monitoring-first workflows.
-              </p>
-            </div>
-            <input
-              type="checkbox"
-              checked={settings.autoOpenKeyboard}
-              onChange={(e) => update({ autoOpenKeyboard: e.target.checked })}
-              className="accent-brand-600 w-4 h-4 shrink-0"
-            />
-          </label>
+          <ToggleField
+            label="Auto-open keyboard on mobile"
+            description="Open the soft keyboard when you select a session. Turn off for monitoring-first workflows."
+            checked={settings.autoOpenKeyboard}
+            onChange={(v) => update({ autoOpenKeyboard: v })}
+          />
         </div>
 
         <div>
           <div className="space-y-3">
-            <label className="flex items-center justify-between gap-3 cursor-pointer">
-              <div>
-                <div className="text-[13px] md:text-body text-text-secondary">
-                  Keep terminals alive{" "}
-                  <span className="font-mono text-[11px] md:text-meta text-text-muted">(Beta)</span>
-                </div>
-                <p className="text-[11px] md:text-meta text-text-muted mt-1">
-                  Keep recently viewed web terminals mounted for faster switching across many sessions. Uses more
-                  browser memory and keeps extra terminal connections open.
-                </p>
-              </div>
-              <input
-                type="checkbox"
-                checked={settings.persistentTerminals}
-                onChange={(e) => update({ persistentTerminals: e.target.checked })}
-                className="accent-brand-600 w-4 h-4 shrink-0"
-              />
-            </label>
+            <ToggleField
+              label="Keep terminals alive (Beta)"
+              description="Keep recently viewed web terminals mounted for faster switching across many sessions. Uses more browser memory and keeps extra terminal connections open."
+              checked={settings.persistentTerminals}
+              onChange={(v) => update({ persistentTerminals: v })}
+            />
 
             {settings.persistentTerminals && (
               <div>
@@ -113,21 +94,12 @@ export function TerminalSettings() {
           </div>
         </div>
 
-        <label className="flex items-center justify-between gap-3 cursor-pointer">
-          <div>
-            <div className="text-[13px] md:text-body text-text-secondary">Scrollbar for full-screen apps</div>
-            <p className="text-[11px] md:text-meta text-text-muted mt-1">
-              Show scroll arrows and a drag handle beside agents that use the whole screen and take mouse input. Uses a
-              few terminal columns; hidden on touch devices.
-            </p>
-          </div>
-          <input
-            type="checkbox"
-            checked={settings.showForwardScrollbar}
-            onChange={(e) => update({ showForwardScrollbar: e.target.checked })}
-            className="accent-brand-600 w-4 h-4 shrink-0"
-          />
-        </label>
+        <ToggleField
+          label="Scrollbar for full-screen apps"
+          description="Show scroll arrows and a drag handle beside agents that use the whole screen and take mouse input. Uses a few terminal columns; hidden on touch devices."
+          checked={settings.showForwardScrollbar}
+          onChange={(v) => update({ showForwardScrollbar: v })}
+        />
 
         <MobileKeysSettings />
       </div>

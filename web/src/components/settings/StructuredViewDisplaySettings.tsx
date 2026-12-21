@@ -13,6 +13,7 @@ import {
   normalizeStructuredHistoryWindow,
 } from "../../lib/structuredHistoryWindow";
 import { FontSizeControl } from "./FontSizeControl";
+import { ToggleField } from "./FormFields";
 import { isImeComposing } from "../../lib/ime";
 
 /** Structured view display preferences, stored in `aoe-web-settings` (already clamped). */
@@ -73,25 +74,12 @@ export function StructuredViewDisplaySettings() {
           />
         </div>
 
-        <label className="flex items-center justify-between gap-3 cursor-pointer">
-          <div>
-            <div className="text-[13px] md:text-body text-text-secondary">
-              Keep conversations alive{" "}
-              <span className="font-mono text-[11px] md:text-meta text-text-muted">(Beta)</span>
-            </div>
-            <p className="text-[11px] md:text-meta text-text-muted mt-1">
-              Keep recently viewed structured views mounted so switching back is instant. Each one stays connected and
-              uses more browser memory.
-            </p>
-          </div>
-          <input
-            type="checkbox"
-            data-testid="persistent-structured-views-toggle"
-            checked={settings.persistentStructuredViews}
-            onChange={(e) => update({ persistentStructuredViews: e.target.checked })}
-            className="accent-brand-600 w-4 h-4 shrink-0"
-          />
-        </label>
+        <ToggleField
+          label="Keep conversations alive (Beta)"
+          description="Keep recently viewed structured views mounted so switching back is instant. Each one stays connected and uses more browser memory."
+          checked={settings.persistentStructuredViews}
+          onChange={(v) => update({ persistentStructuredViews: v })}
+        />
 
         {settings.persistentStructuredViews && (
           <div>
