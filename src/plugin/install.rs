@@ -2231,12 +2231,12 @@ fn remove_external(id: &str) -> Result<()> {
         }
         Err(error) => bail!("the companion extension of {id} could not be removed: {error}; the plugin is still installed"),
     }
-    if let Ok(app_dir) = crate::session::get_app_dir() {
-        crate::acp::adapters::remove_plugin_adapters(&app_dir, id);
-    }
     let dir = super::plugins_dir()?.join(id);
     remove_owned_tree(&dir).with_context(|| format!("removing {}", dir.display()))?;
     update_config(|config| config.plugins.remove(id))?;
+    if let Ok(app_dir) = crate::session::get_app_dir() {
+        crate::acp::adapters::remove_plugin_adapters(&app_dir, id);
+    }
     let mut lock = Lockfile::load()?;
     if lock.remove(id) {
         lock.save()?;
