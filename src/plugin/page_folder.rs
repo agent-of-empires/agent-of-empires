@@ -11,6 +11,8 @@ use sha2::{Digest, Sha256};
 
 const MAX_FILES: usize = 2000;
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
+/// Bounds the walk, which also visits folders and files it does not serve.
+const MAX_ENTRIES: usize = 10_000;
 
 /// Part of every key, so nobody can compute one from a public plugin. Each Daemon has its own.
 static SECRET: LazyLock<[u8; 32]> = LazyLock::new(|| {
@@ -43,10 +45,16 @@ impl PageFolder {
         ensure!(root.canonicalize()? == root, "it is a link");
         let mut files = BTreeMap::new();
         let mut bytes = 0;
+        let mut entries = 0;
         let mut unread = vec![root.clone()];
         while let Some(dir) = unread.pop() {
             for entry in std::fs::read_dir(&dir)? {
                 let entry = entry?;
+                entries += 1;
+                ensure!(
+                    entries <= MAX_ENTRIES,
+                    "it holds more than {MAX_ENTRIES} entries"
+                );
                 let path = entry.path();
                 let kind = entry.file_type()?;
                 if kind.is_dir() {
@@ -191,5 +199,19 @@ mod tests {
         std::fs::create_dir_all(dir.join("dist/.GIT")).unwrap();
         write("dist/.GIT/a.js", "a");
         assert!(PageFolder::list("acme.board", &dir, "dist/.GIT").is_err());
+    }
+
+    #[test]
+    fn a_folder_with_too_many_entries_is_refused_even_unserved() {
+        let plugin = tempfile::tempdir().unwrap();
+        let dir = plugin.path().canonicalize().unwrap();
+        std::fs::create_dir_all(dir.join("dist/node_modules")).unwrap();
+        std::fs::write(dir.join("dist/a.js"), "a").unwrap();
+        assert!(PageFolder::list("acme.board", &dir, "dist").is_ok());
+        for i in 0..MAX_ENTRIES {
+            std::fs::write(dir.join(format!("dist/node_modules/{i}.txt")), "").unwrap();
+        }
+        let error = PageFolder::list("acme.board", &dir, "dist").err().unwrap();
+        assert!(error.to_string().contains("entries"), "{error:#}");
     }
 }

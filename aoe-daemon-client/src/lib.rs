@@ -76,6 +76,13 @@ impl fmt::Debug for DaemonClient {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ErrorDetails {
+    Default,
+    SetBase,
+    GuardedTerminalRestart,
+}
+
 /// Failure from constructing or calling a [`DaemonClient`].
 #[derive(Debug, Error)]
 pub enum DaemonClientError {
@@ -720,18 +727,27 @@ impl DaemonClient {
         struct Body {
             outcome: RestartOutcome,
         }
-        let receipt: MutationReceipt<Body> = self
-            .request_mutation_with_outcome(
+        let details = if body.expected_terminal_profile.is_some() {
+            ErrorDetails::GuardedTerminalRestart
+        } else {
+            ErrorDetails::Default
+        };
+        let response = self
+            .request_response_with_peer(
                 self.http
                     .post(url)
                     .json(body)
+                    .header(RUNTIME_EPOCH_HEADER, epoch)
                     .timeout(SANDBOX_PREPARATION_WINDOW),
-                epoch,
+                None,
+                details,
             )
             .await?;
+        let cursor = mutation_cursor(response.headers(), epoch)?;
+        let body: Body = decode_json(response).await?;
         Ok(MutationReceipt {
-            cursor: receipt.cursor,
-            outcome: receipt.outcome.outcome,
+            cursor,
+            outcome: body.outcome,
         })
     }
 
@@ -776,7 +792,7 @@ impl DaemonClient {
                     .get(url)
                     .header(RUNTIME_EPOCH_HEADER, &baseline.epoch),
                 None,
-                true,
+                ErrorDetails::SetBase,
             )
             .await?;
         let cursor = mutation_cursor(response.headers(), &baseline.epoch)?;
@@ -812,7 +828,7 @@ impl DaemonClient {
                     .json(body)
                     .header(RUNTIME_EPOCH_HEADER, &baseline.epoch),
                 None,
-                true,
+                ErrorDetails::SetBase,
             )
             .await?;
         let cursor = mutation_cursor(response.headers(), &baseline.epoch)?;
@@ -1400,14 +1416,15 @@ impl DaemonClient {
         &self,
         request: reqwest::RequestBuilder,
     ) -> Result<reqwest::Response, DaemonClientError> {
-        self.request_response_with_peer(request, None, false).await
+        self.request_response_with_peer(request, None, ErrorDetails::Default)
+            .await
     }
 
     async fn request_response_with_peer(
         &self,
         mut request: reqwest::RequestBuilder,
         expected_peer: Option<u32>,
-        set_base: bool,
+        details: ErrorDetails,
     ) -> Result<reqwest::Response, DaemonClientError> {
         for (name, value) in &self.credentials {
             request = request.header(name.clone(), value.clone());
@@ -1428,7 +1445,7 @@ impl DaemonClient {
             }
         };
         let response = self.execute(request, expected_peer).await?;
-        self.check_response(response, creating, expected_epoch.as_ref(), set_base)
+        self.check_response(response, creating, expected_epoch.as_ref(), details)
             .await
     }
 
@@ -1437,7 +1454,7 @@ impl DaemonClient {
         mut response: reqwest::Response,
         creating: bool,
         expected_epoch: Option<&HeaderValue>,
-        set_base: bool,
+        details: ErrorDetails,
     ) -> Result<reqwest::Response, DaemonClientError> {
         let status = response.status();
         if !status.is_success() {
@@ -1462,7 +1479,31 @@ impl DaemonClient {
                     {
                         let cursor = mutation_cursor(response.headers(), epoch)?;
                         let code = code.unwrap();
-                        let message = if code == ApiErrorCode::StartFailed
+                        let message = if code == ApiErrorCode::ResumeFailed
+                            && details == ErrorDetails::GuardedTerminalRestart
+                        {
+                            #[derive(serde::Deserialize)]
+                            struct Refusal {
+                                resume_session_id: String,
+                            }
+                            decode_json_bounded::<Refusal>(response, MAX_ERROR_BODY_BYTES)
+                                .await
+                                .ok()
+                                .map(|body| body.resume_session_id)
+                                .filter(|id| {
+                                    !id.is_empty()
+                                        && !id.starts_with('-')
+                                        && id.len() <= 256
+                                        && id.bytes().all(|b| {
+                                            b.is_ascii_alphanumeric() || b"-_.".contains(&b)
+                                        })
+                                })
+                                .map(|id| {
+                                    format!(
+                                        "Resume failed for sid {id}; preserved for explicit retry"
+                                    )
+                                })
+                        } else if code == ApiErrorCode::StartFailed
                             && self.is_unix()
                             && self.should_read_error_body(Some(code))
                         {
@@ -1524,11 +1565,13 @@ impl DaemonClient {
                 let body = decode_json_bounded(response, MAX_ERROR_BODY_BYTES).await?;
                 return Err(DaemonClientError::PinSelection(body));
             }
-            if set_base && code == Some(ApiErrorCode::SetBaseSelectionRefused) {
+            if details == ErrorDetails::SetBase
+                && code == Some(ApiErrorCode::SetBaseSelectionRefused)
+            {
                 let body = decode_json_bounded(response, MAX_ERROR_BODY_BYTES).await?;
                 return Err(DaemonClientError::SetBaseSelectionRefused(body));
             }
-            if set_base
+            if details == ErrorDetails::SetBase
                 && matches!(
                     code,
                     Some(ApiErrorCode::SetBaseRepoRefused | ApiErrorCode::DiffBaseSuperseded)
@@ -1588,7 +1631,7 @@ impl DaemonClient {
         expected_peer: Option<u32>,
     ) -> Result<T, DaemonClientError> {
         let mut response = self
-            .request_response_with_peer(request, expected_peer, false)
+            .request_response_with_peer(request, expected_peer, ErrorDetails::Default)
             .await?;
         let body = read_bounded_body(&mut response, MAX_SUCCESS_BODY_BYTES).await?;
         serde_json::from_slice(&body).map_err(|error| {

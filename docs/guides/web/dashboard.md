@@ -92,6 +92,8 @@ On a writable dashboard, the first visit to `/` opens the New Session form, and 
 
 A banner asks whether to share anonymous usage counts until you answer it; **Share** opts in and **×** declines. It never shows when `DO_NOT_TRACK` is set. Change the answer later in Settings > Usage data.
 
+An **Out of date** banner shows when the `aoe` binary was replaced by one that needs a newer schema than the running Daemon. **Restart** restarts the Daemon through the new binary, and Sessions keep running. On a Cloudflare quick tunnel it asks first, since the tunnel gets a new address. A read-only or CityHall dashboard, or a Daemon that can't restart itself, shows `aoe serve --restart` to run on the machine running AoE instead.
+
 The TUI's first-run welcome writes the same record. Picking the browser there starts the dashboard and opens the New Session form in the folder `aoe` ran in, unless that is your home folder, and ending first run on either surface ends it on both.
 
 The tip of the day opens on its own only once you have created five sessions, so a new user's first visits stay uninterrupted. **Tips** in the top bar menu opens it any time.

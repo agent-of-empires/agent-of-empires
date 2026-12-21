@@ -66,6 +66,8 @@ mod prime_capture;
 pub(crate) const SESSION_IDENTITY_EXTENSION: &str =
     include_str!("../../../assets/session/aoe-session-id.js");
 mod lifecycle;
+#[cfg(test)]
+mod managed_argv_parity;
 mod merge;
 mod omp;
 mod pane_status;
@@ -758,6 +760,11 @@ pub struct Instance {
     /// a path only; hook output is never recorded here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_executable: Option<std::path::PathBuf>,
+    /// The startup turns the last OMP-argv launch sent, classified under the declaration it ran
+    /// with. A restart reads the outgoing launch from this, not from its text under the live
+    /// declaration. Absent on rows that predate it, which fall back to classifying the text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launched_startup_turns: Option<crate::session::capture::LaunchedTurns>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_at: Option<Timestamp>,
 

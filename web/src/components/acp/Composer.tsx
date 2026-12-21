@@ -749,7 +749,7 @@ export function Composer(props: Props) {
 
               <div
                 data-testid="composer-actions"
-                className={`ml-auto flex items-center gap-2 ${dictation.busy ? "min-w-0 flex-1" : "shrink-0"}`}
+                className={`ml-auto flex items-center ${phoneLayout ? "gap-1" : "gap-2"} ${dictation.busy ? "min-w-0 flex-1" : "shrink-0"}`}
               >
                 {!dictation.busy && !phoneLayout && (
                   <PluginComposerActions sessionId={sessionId} getSnapshot={() => pluginSnapshot(client, taRef)} />
