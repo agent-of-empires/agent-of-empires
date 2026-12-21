@@ -344,8 +344,9 @@ function AcpChrome({
     <StructuredViewRoot active={view.active}>
       {/* A phone's header floats over the transcript; banners stay clear of it, and the transcript scrolls under. */}
       <div data-phone-banners className="max-md:mt-[var(--phone-overlay-top,0px)] max-md:empty:mt-0">
-        {view.selected !== false && !view.hidden && (
+        {view.selected !== false && (
           <AttentionChime
+            muted={view.hidden}
             sessionId={sessionId}
             approvals={state.pendingApprovals.length + (view.accessRequest ? 1 : 0) + (view.pluginPrompts?.length ?? 0)}
             elicitations={state.pendingElicitations.length}
