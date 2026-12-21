@@ -25,12 +25,22 @@ async fn wait_for(
     offset: usize,
     predicate: impl Fn(&RetainedView, &str) -> bool,
 ) {
+    wait_for_theme(view, terminal, offset, &Theme::default(), predicate).await;
+}
+
+async fn wait_for_theme(
+    view: &mut RetainedView,
+    terminal: &mut ratatui::Terminal<ratatui::backend::TestBackend>,
+    offset: usize,
+    theme: &Theme,
+    predicate: impl Fn(&RetainedView, &str) -> bool,
+) {
     tokio::time::timeout(Duration::from_secs(12), async {
         loop {
             view.tick();
             terminal
                 .draw(|frame| {
-                    view.render(frame, frame.area(), &Theme::default(), offset, true);
+                    view.render(frame, frame.area(), theme, offset, true);
                 })
                 .unwrap();
             if predicate(view, &painted(terminal)) {
@@ -161,6 +171,24 @@ async fn retained_reader_recovers_discovery_and_uses_pre_trash_roots() {
         view.effective_offset().is_some() && text.contains("READ-ONLY-CONTENT")
     })
     .await;
+    for color in [ratatui::style::Color::Red, ratatui::style::Color::Cyan] {
+        let theme = Theme {
+            text: color,
+            ..Theme::default()
+        };
+        wait_for_theme(&mut view, &mut terminal, 0, &theme, |view, text| {
+            view.window().is_some() && text.contains("RetainedTool")
+        })
+        .await;
+        let window = view.window().unwrap();
+        let title = window
+            .text
+            .lines
+            .iter()
+            .find(|line| line.to_string().contains("RetainedTool"))
+            .unwrap();
+        assert_eq!(title.spans[0].style.fg, Some(color));
+    }
     failing.store(true, Ordering::SeqCst);
     wait_for(&mut view, &mut terminal, 0, |view, text| {
         view.worker.is_none() && text.contains("503")
@@ -218,6 +246,51 @@ async fn retained_reader_recovers_discovery_and_uses_pre_trash_roots() {
     let preserved = painted(&terminal);
     assert!(preserved.contains("READ-ONLY-CONTENT"), "{preserved}");
     assert!(!preserved.contains("REPLACEMENT-CONTENT"));
+    drop(view);
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn retained_empty_history_still_discloses_known_loss() {
+    let mut instance = crate::session::Instance::new("retained empty history", "/tmp");
+    instance.trash();
+    let state = crate::server::test_support::build_test_app_state(vec![instance.clone()]);
+    state
+        .acp_event_store
+        .record(&instance.id, 3, &Event::ThinkingStarted)
+        .unwrap();
+    let (endpoint, server) = serve(
+        Router::new()
+            .route(
+                "/api/sessions/{id}/acp/retained-source",
+                get(crate::server::api::acp_retained_source),
+            )
+            .with_state(state.clone()),
+    )
+    .await;
+    let mut view = RetainedView::new(Some(endpoint), &instance);
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 12)).unwrap();
+    wait_for(&mut view, &mut terminal, 0, |view, _| {
+        view.window().is_some_and(|window| window.total == 0)
+    })
+    .await;
+    let text = painted(&terminal);
+    assert!(text.contains("history is incomplete"), "{text}");
+    assert!(text.contains("No readable retained ACP content"), "{text}");
+    state.acp_event_store.delete_session(&instance.id);
+    wait_for(&mut view, &mut terminal, 0, |view, _| {
+        view.window().is_some_and(|window| window.total == 0)
+            && view.result.as_deref().is_some_and(|result| {
+                result
+                    .as_ref()
+                    .is_ok_and(|snapshot| snapshot.highest_seq == 0)
+            })
+    })
+    .await;
+    let text = painted(&terminal);
+    assert!(text.contains("No readable retained ACP content"), "{text}");
+    assert!(!text.contains("history is incomplete"), "{text}");
     drop(view);
     server.abort();
     let _ = server.await;
@@ -475,6 +548,86 @@ async fn obsolete_initial_read_is_cancelled_without_publishing_a_snapshot() {
 }
 
 #[tokio::test]
+async fn dropping_a_mounted_reader_cancels_an_in_flight_reload() {
+    use crate::acp::protocol::RetainedSourceQuery;
+    let mut instance = crate::session::Instance::new("retained probe", "/tmp");
+    instance.trash();
+    let state = crate::server::test_support::build_test_app_state(vec![instance.clone()]);
+    state
+        .acp_event_store
+        .record(
+            &instance.id,
+            1,
+            &Event::AgentMessageChunk {
+                text: "KEPT-CONTENT".into(),
+                message_id: None,
+            },
+        )
+        .unwrap();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let block_reload = Arc::new(AtomicBool::new(false));
+    let app = Router::new()
+        .route(
+            "/api/sessions/{id}/acp/retained-source",
+            get(crate::server::api::acp_retained_source),
+        )
+        .with_state(state.clone())
+        .layer(middleware::from_fn_with_state(
+            (started.clone(), block_reload.clone()),
+            |axum::extract::State((started, blocked)): axum::extract::State<(
+                Arc<tokio::sync::Notify>,
+                Arc<AtomicBool>,
+            )>,
+             request: axum::extract::Request,
+             next: middleware::Next| async move {
+                let query =
+                    axum::extract::Query::<RetainedSourceQuery>::try_from_uri(request.uri())
+                        .unwrap()
+                        .0;
+                if blocked.load(Ordering::SeqCst) && query.after == 0 && query.seq.is_none() {
+                    started.notify_one();
+                    return std::future::pending::<axum::response::Response>().await;
+                }
+                next.run(request).await
+            },
+        ));
+    let (endpoint, server) = serve(app).await;
+    let mut view = RetainedView::new(Some(endpoint), &instance);
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 12)).unwrap();
+    wait_for(&mut view, &mut terminal, 0, |view, text| {
+        view.window().is_some() && text.contains("KEPT-CONTENT")
+    })
+    .await;
+    block_reload.store(true, Ordering::SeqCst);
+    state
+        .acp_event_store
+        .record(
+            &instance.id,
+            2,
+            &Event::AgentMessageChunk {
+                text: "REPLACEMENT".into(),
+                message_id: None,
+            },
+        )
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+    let mut results = view.worker.as_ref().unwrap().results.clone();
+    let previous = results.borrow_and_update().clone().unwrap();
+    drop(view);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), results.changed())
+            .await
+            .unwrap()
+            .is_err()
+    );
+    assert!(Arc::ptr_eq(results.borrow().as_ref().unwrap(), &previous));
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
 async fn selection_copy_rebuilds_an_evicted_width_without_losing_offscreen_content() {
     let text = format!(
         "```text\nSTART-MARKER\n{}END-MARKER\n```",
@@ -520,18 +673,11 @@ async fn selection_copy_rebuilds_an_evicted_width_without_losing_offscreen_conte
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 20)).unwrap();
         wait_for(&mut view, &mut terminal, 0, |view, text| {
-            view.effective_offset().is_some() && text.contains("END-MARKER")
+            view.window().is_some_and(|window| window.width == width) && text.contains("END-MARKER")
         })
         .await;
         if width == 32 {
-            terminal
-                .draw(|frame| {
-                    original_total = view
-                        .render(frame, frame.area(), &Theme::default(), 0, true)
-                        .0
-                        .total_lines;
-                })
-                .unwrap();
+            original_total = view.window().unwrap().total;
         }
     }
     assert_eq!(original_total, reference.lines.len());
@@ -1168,7 +1314,12 @@ async fn oversized_tool_output_copies_exactly_after_width_eviction() {
     let mut results = worker.results.clone();
     let mut end_row = 0;
     let mut identity = String::new();
-    for (epoch, width) in [(1, WIDTH), (2, 160), (3, 192)] {
+    for (epoch, width, offset) in [
+        (1, WIDTH, 0),
+        (2, 160, 0),
+        (3, 192, 0),
+        (4, 192, usize::MAX),
+    ] {
         worker.epoch.store(epoch, Ordering::Relaxed);
         worker.requests.send_replace(Some(Request {
             epoch,
@@ -1177,7 +1328,7 @@ async fn oversized_tool_output_copies_exactly_after_width_eviction() {
             message_day: None,
             width,
             height: 8,
-            offset: 0,
+            offset,
             anchor: None,
         }));
         let update = tokio::time::timeout(
@@ -1207,8 +1358,14 @@ async fn oversized_tool_output_copies_exactly_after_width_eviction() {
                     .position(|row| row.to_string() == END)
                     .unwrap();
             identity.clone_from(&snapshot.identity);
+            assert!(end_row > usize::from(u16::MAX));
         } else {
             assert_eq!(snapshot.identity, identity);
+        }
+        if offset == usize::MAX {
+            let window = snapshot.window.as_ref().unwrap();
+            assert_eq!(window.first, 0);
+            assert!(window.text.to_string().contains("RetainedTool"));
         }
     }
     let copy = |range| async {

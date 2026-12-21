@@ -4375,6 +4375,46 @@ mod tests {
 
     #[test]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn successful_status_hook_closes_its_descendants_socket() {
+        use std::io::{BufRead, BufReader};
+        use std::os::{fd::OwnedFd, unix::net::UnixStream};
+
+        let directory = tempfile::tempdir().unwrap();
+        let ready_pipe = directory.path().join("ready");
+        let (peer, child) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut command = Command::new("sh");
+        command
+            .args([
+                "-c",
+                r#"mkfifo "$1" || exit; exec 3<&0
+                   (printf 'ready\n'; printf 'ready\n' > "$1"; IFS= read -r release <&3) &
+                   IFS= read -r ready < "$1""#,
+                "sh",
+            ])
+            .arg(ready_pipe)
+            .stdin(Stdio::from(OwnedFd::from(child.try_clone().unwrap())))
+            .stdout(Stdio::from(OwnedFd::from(child)))
+            .stderr(Stdio::null());
+        let status =
+            run_status_with_timeout_process_group(&mut command, Duration::from_secs(5), None)
+                .unwrap()
+                .unwrap();
+        drop(command);
+        assert!(status.success());
+        let mut reader = BufReader::new(peer);
+        let mut ready = String::new();
+        reader.read_line(&mut ready).unwrap();
+        assert_eq!(ready, "ready\n");
+        assert_eq!(
+            reader.read_line(&mut String::new()).unwrap(),
+            0,
+            "a successful hook must close its background child's socket without release"
+        );
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn status_group_preserves_only_successful_uncancelled_owner_transfers() {
         use std::io::BufRead;
         use std::os::{fd::OwnedFd, unix::net::UnixStream};
