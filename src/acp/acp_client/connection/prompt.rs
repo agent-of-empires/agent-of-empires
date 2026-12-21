@@ -229,8 +229,6 @@ impl Session {
         shared.prompt_in_flight.store(true, Ordering::Release);
         let _scope = LocalPromptScope(shared.clone());
         shared.between_prompt.reset_for_prompt();
-        clear_captured_rejections(&shared.rate_limit_rejections);
-        *shared.turn_error.lock().expect("turn error mutex poisoned") = None;
         shared
             .agent_turn_text
             .lock()
@@ -240,8 +238,20 @@ impl Session {
         let identity = shared.start_turn().await;
         info!(target: "acp.protocol", "sending prompt ({} content blocks)", blocks.len());
         // Bump the epoch before sending so envelopes from a handler parked on
-        // the previous prompt are discarded.
-        let epoch = shared.prompt_epoch.fetch_add(1, Ordering::Relaxed) + 1;
+        // the previous prompt are discarded. Under the gate, so none refills the
+        // cleared limits.
+        let epoch = loop {
+            tokio::select! {
+                biased;
+                _gate = shared.aoe.lifecycle_gate.lock() => {
+                    clear_captured_rejections(&shared.rate_limit_rejections);
+                    *shared.turn_error.lock().expect("turn error mutex poisoned") = None;
+                    break shared.prompt_epoch.fetch_add(1, Ordering::Relaxed) + 1;
+                }
+                // The gate holder may wait on this channel; what it sends is stale.
+                Some(_) = self.lifecycle_rx.recv() => {}
+            }
+        };
         while self.lifecycle_rx.try_recv().is_ok() {}
 
         let base_grace = silent_orphan_grace(self.source_profile.as_deref());
