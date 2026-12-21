@@ -520,7 +520,8 @@ export function useSessions() {
     const onResume = (event: string) => {
       logLifecycle(event);
       if (document.visibilityState !== "visible") return;
-      if (Date.now() - lastReadStartedAt < RESUME_DIAL_GRACE_MS) {
+      // A read in flight across a network change may be hanging, so online always redials.
+      if (event !== "online" && Date.now() - lastReadStartedAt < RESUME_DIAL_GRACE_MS) {
         logLifecycle("resume skip deduped");
         return;
       }
@@ -535,18 +536,15 @@ export function useSessions() {
       onResume("visibility visible");
     };
     const onPageshow = () => onResume("pageshow");
-    const onFocus = () => onResume("focus");
     const onOnline = () => onResume("online");
     const stopVisibility = listen(onVisibility, [document, "visibilitychange"]);
     const stopPageshow = listen(onPageshow, [window, "pageshow"]);
-    const stopFocus = listen(onFocus, [window, "focus"]);
     const stopOnline = listen(onOnline, [window, "online"]);
     void readList(true);
     return () => {
       stopOnline();
       stopVisibility();
       stopPageshow();
-      stopFocus();
       refreshList.current = null;
       retryList.current = null;
       clearTimeout(timer);

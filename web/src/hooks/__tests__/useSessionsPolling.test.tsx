@@ -217,24 +217,6 @@ describe("useSessions polling", () => {
     expect(fetchSessions).toHaveBeenCalledTimes(3);
   });
 
-  it("a window focus return drops a hanging read and reads now", async () => {
-    vi.mocked(fetchSessions)
-      .mockResolvedValueOnce(envelope(["initial"], 1n))
-      .mockImplementationOnce(() => new Promise(() => {}))
-      .mockResolvedValue(envelope(["fresh"], 3n));
-    const { result } = renderHook(() => useSessions());
-    await settle();
-    await settle(GAP);
-    expect(fetchSessions).toHaveBeenCalledTimes(2);
-    await settle(RESUME_DIAL_GRACE_MS);
-
-    act(() => window.dispatchEvent(new Event("focus")));
-    expect(fetchSessions).toHaveBeenCalledTimes(3);
-    expect(vi.mocked(fetchSessions).mock.calls[1]![0]!.aborted).toBe(true);
-    await settle();
-    expect(ids(result)).toEqual(["fresh"]);
-  });
-
   it("a resume with no read in flight and the Daemon up starts a fresh read", async () => {
     vi.mocked(fetchSessions)
       .mockResolvedValueOnce(envelope(["initial"], 1n))
@@ -244,7 +226,7 @@ describe("useSessions polling", () => {
     expect(fetchSessions).toHaveBeenCalledTimes(1);
     await settle(RESUME_DIAL_GRACE_MS);
 
-    act(() => window.dispatchEvent(new Event("focus")));
+    act(() => window.dispatchEvent(new Event("pageshow")));
     expect(fetchSessions).toHaveBeenCalledTimes(2);
     await settle();
     expect(ids(result)).toEqual(["fresh"]);
@@ -256,8 +238,25 @@ describe("useSessions polling", () => {
     await settle();
     expect(fetchSessions).toHaveBeenCalledTimes(1);
 
-    act(() => window.dispatchEvent(new Event("focus")));
+    act(() => window.dispatchEvent(new Event("pageshow")));
     expect(fetchSessions).toHaveBeenCalledTimes(1);
+  });
+
+  it("an online event within RESUME_DIAL_GRACE_MS of a read starting drops it and reads now", async () => {
+    vi.mocked(fetchSessions)
+      .mockResolvedValueOnce(envelope(["initial"], 1n))
+      .mockImplementationOnce(() => new Promise(() => {}))
+      .mockResolvedValue(envelope(["fresh"], 3n));
+    const { result } = renderHook(() => useSessions());
+    await settle();
+    await settle(GAP);
+    expect(fetchSessions).toHaveBeenCalledTimes(2);
+
+    act(() => window.dispatchEvent(new Event("online")));
+    expect(fetchSessions).toHaveBeenCalledTimes(3);
+    expect(vi.mocked(fetchSessions).mock.calls[1]![0]!.aborted).toBe(true);
+    await settle();
+    expect(ids(result)).toEqual(["fresh"]);
   });
 
   it("retries an unreachable read whose deadline expired while the page was hidden", async () => {
