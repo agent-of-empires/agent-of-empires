@@ -711,12 +711,13 @@ impl Manifest {
     }
 
     /// A manifest carrying a plugin's declared pane rules: each matches the
-    /// whole capture that configured status rules also read, and declaration
-    /// order decides, so an earlier rule outranks a later one whatever status
-    /// the later one names.
+    /// recent window that built-in manifest rules also read, so historical
+    /// scrollback cannot outrank a live dialog, and declaration order decides,
+    /// so an earlier rule outranks a later one whatever status the later one
+    /// names.
     ///
     /// No rule is marked `visible`. That flag means "read off the state's own
-    /// chrome", and a whole-capture match may instead be scrollback an agent
+    /// chrome", and a recent-window match may instead be scrollback an agent
     /// that has since exited left behind. Claiming it would skip the shell check
     /// `status_update` applies to an inferred Waiting, so the session would read
     /// Waiting off that scrollback while a live shell owns the pane. Built-in
@@ -744,7 +745,7 @@ impl Manifest {
                     max_position: None,
                     state: Some(rule.status),
                     priority: (rules.len() - i) as i32,
-                    region: Region::WholeCapture,
+                    region: Region::WholeRecent,
                     visible: false,
                     skip_state_update: false,
                     max_age: None,

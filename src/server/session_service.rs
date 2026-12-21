@@ -4241,7 +4241,7 @@ fn pane_accepts_automatic_input(
             None
             | Some((None, _))
             | Some((_, crate::plugin::agent_integration::OWNED_UNAVAILABLE_RULE))
-                if crate::tmux::status_detection::builtin_retired_pane_detector(
+                if crate::tmux::builtin_retired_pane_detector(
                     &instance.source_profile,
                     &instance.tool,
                     &instance.detect_as,

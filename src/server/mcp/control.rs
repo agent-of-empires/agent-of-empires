@@ -1170,7 +1170,7 @@ fn readiness_in(
     let declared = screen.is_some_and(|screen| {
         TerminalPromptBlocker::declared(&instance.blocked_markers(), &screen).is_some()
     });
-    let retired = crate::tmux::status_detection::builtin_retired_pane_detector(
+    let retired = crate::tmux::builtin_retired_pane_detector(
         &instance.source_profile,
         &instance.tool,
         &instance.detect_as,

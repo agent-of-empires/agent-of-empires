@@ -28,7 +28,9 @@ pub use session::{
 };
 pub use status_bar::{get_session_info_for_current, get_status_for_current_session};
 pub(crate) use status_detection::has_pane_detector;
-pub use status_detection::{detect_status_from_content_in, detector_applies, DetectionPlan};
+pub use status_detection::{
+    builtin_retired_pane_detector, detect_status_from_content_in, detector_applies, DetectionPlan,
+};
 pub use terminal_session::{ContainerTerminalSession, TerminalSession};
 pub use tool_session::ToolSession;
 pub use tool_session::{LegacyToolScope, LegacyToolUnavailable};

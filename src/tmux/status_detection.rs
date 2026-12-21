@@ -7,8 +7,8 @@ use super::detect::{
 };
 use super::utils::strip_ansi;
 
-/// Whether a native definition actually reads the pane. Hook-only and native-only
-/// definitions report no pane-derived status.
+/// Whether a native definition actually reads the pane. Hook-only, native-only
+/// and retired definitions report no pane-derived status.
 pub(crate) fn has_builtin_pane_detector(agent: &crate::agents::AgentDef) -> bool {
     agent.pane_detection == crate::agents::PaneDetection::Manifest
 }
@@ -16,7 +16,7 @@ pub(crate) fn has_builtin_pane_detector(agent: &crate::agents::AgentDef) -> bool
 /// Whether `tool` is a built-in whose bundled pane detector left core, so a
 /// matching rule or plugin report must decide its screen before a send can rule
 /// out a dialog. Other hook-only and native-only definitions keep their allowance.
-pub(crate) fn builtin_retired_pane_detector(profile: &str, tool: &str, detect_as: &str) -> bool {
+pub fn builtin_retired_pane_detector(profile: &str, tool: &str, detect_as: &str) -> bool {
     let alias = super::status_rules::effective_detect_as(profile, tool, detect_as);
     let tool = if alias.is_empty() {
         tool

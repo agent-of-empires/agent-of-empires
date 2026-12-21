@@ -5,7 +5,6 @@ use std::sync::OnceLock;
 
 /// Capture rows before surface preprocessing and recent-window truncation.
 pub(super) struct Rows<'a> {
-    pub source: &'a str,
     pub non_empty: Vec<&'a str>,
     pub blank_before: Vec<bool>,
 }
@@ -24,7 +23,6 @@ impl<'a> Rows<'a> {
             blank_before.push(std::mem::take(&mut after_blank));
         }
         Self {
-            source,
             non_empty,
             blank_before,
         }
@@ -41,8 +39,6 @@ pub(super) struct Evidence<'a> {
 
 /// The pane, sliced lazily once per capture.
 pub(super) struct Screen<'a> {
-    /// The capture as the detector received it, before recent-window truncation.
-    source: &'a str,
     /// The most recent [`RECENT_LINES`] non-empty lines.
     recent: Vec<&'a str>,
     /// Whether a blank row sat above each [`Self::recent`] line.
@@ -135,8 +131,6 @@ impl Marker {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Region {
-    /// The whole capture the detector was given, before the recent-window truncation.
-    WholeCapture,
     WholeRecent,
     /// Recent lines with whitespace runs collapsed, so a wrapped hint reads whole.
     CollapsedRecent,
@@ -233,7 +227,6 @@ impl<'a> Screen<'a> {
         rows.non_empty.drain(..start);
         rows.blank_before.drain(..start);
         Self {
-            source: rows.source,
             recent: rows.non_empty,
             blank_before: rows.blank_before,
             osc_title,
@@ -258,7 +251,6 @@ impl<'a> Screen<'a> {
         markers: &std::collections::HashMap<String, Marker>,
     ) -> std::borrow::Cow<'_, str> {
         std::borrow::Cow::Borrowed(match region {
-            Region::WholeCapture => self.source,
             Region::WholeRecent => self.joined(),
             Region::CollapsedRecent => self
                 .collapsed

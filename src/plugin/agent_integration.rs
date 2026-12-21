@@ -1805,7 +1805,7 @@ pub(crate) fn session_status_override(
 pub(crate) const OWNED_RULE: &str = "agent_integration";
 
 /// Detection rule for an owned status with no readable report.
-pub(crate) const OWNED_UNAVAILABLE_RULE: &str = "agent_integration_unavailable";
+pub const OWNED_UNAVAILABLE_RULE: &str = "agent_integration_unavailable";
 
 /// Whether the launch is too recent for a provider to have published yet. A
 /// report older than [`REPORT_MAX_AGE`] is stale, so the same window bounds how
@@ -2445,7 +2445,7 @@ pub fn wake_pane(instance: &Instance, reply_keys: &[String]) -> Result<()> {
 ///
 /// The reply is written before the broker records the decision, so reading it
 /// recovers the accepted choice when that record was lost across a restart.
-pub(crate) fn published_reply_choice(
+pub fn published_reply_choice(
     instance: &Instance,
     snapshot: &AgentIntegrationSnapshot,
     prompt: &AgentIntegrationPrompt,

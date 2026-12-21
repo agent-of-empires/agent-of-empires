@@ -143,30 +143,39 @@ mod tests {
         assert!(detector("declared-agent").is_none());
     }
 
-    /// A declared rule reads the whole capture, unlike a built-in manifest rule's
-    /// recent window, so text high in the scrollback still matches.
+    /// A declared rule reads the same recent window as a built-in manifest, so
+    /// a historical running marker cannot outrank a live approval dialog below it.
     #[test]
     #[serial_test::serial(hook_base)]
-    fn a_declared_rule_reads_beyond_the_recent_window() {
+    fn a_declared_rule_ignores_text_beyond_the_recent_window() {
         install(vec![(
             "declared-window".to_string(),
-            vec![contains(Status::Waiting, "proceed?")],
+            vec![
+                contains(Status::Running, "esc to interrupt"),
+                super::DeclaredRule {
+                    status: Status::Waiting,
+                    contains: None,
+                    regex: Some("(?i)allow once\\s+allow always".to_string()),
+                },
+            ],
         )]);
         let declared = detector("declared-window").expect("detector");
-        let mut screen = String::from("proceed?\n");
+        let mut screen = String::from("esc to interrupt\n");
         for line in 0..40 {
             screen.push_str(&format!("log line {line}\n"));
         }
+        screen.push_str("allow once   allow always\n");
         assert_eq!(
             declared
                 .detect(&screen, &super::super::Observation::new("", None))
                 .status,
-            Some(Status::Waiting)
+            Some(Status::Waiting),
+            "a historical running line must not outrank the live dialog"
         );
         install(Vec::new());
     }
 
-    /// A whole-capture match may be scrollback an agent that has exited left
+    /// A recent-window match may be scrollback an agent that has exited left
     /// behind, so a declared rule must not claim the agent's live chrome: a
     /// `waiting` rule that did would skip the shell check in `status_update` and
     /// publish Waiting while a live shell owns the pane.
@@ -178,11 +187,10 @@ mod tests {
             vec![contains(Status::Waiting, "proceed?")],
         )]);
         let declared = detector("declared-not-chrome").expect("detector");
-        let mut screen = String::from("proceed?\n");
-        for line in 0..40 {
-            screen.push_str(&format!("log line {line}\n"));
-        }
-        let detection = declared.detect(&screen, &super::super::Observation::new("", None));
+        let detection = declared.detect(
+            "proceed?\nlog line\n",
+            &super::super::Observation::new("", None),
+        );
         assert_eq!(detection.status, Some(Status::Waiting));
         assert!(
             !detection.visible,
