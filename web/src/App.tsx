@@ -82,7 +82,7 @@ import { useResolvedTheme } from "./hooks/useResolvedTheme";
 import type { ResolvedTheme } from "./lib/theme";
 import { useAppFont } from "./hooks/useAppFont";
 import { useWebSettings } from "./hooks/useWebSettings";
-import { useDeviceSurface } from "./hooks/useSessionSurfaces";
+import { publishSessionSurfaces, useDeviceSurface } from "./hooks/useSessionSurfaces";
 import { useSwitchViewSeq } from "./hooks/useSwitchViewSeq";
 import {
   selectionRaisesKeyboard,
@@ -1082,6 +1082,8 @@ function AppContent({
   const deviceSurface = useDeviceSurface(activeSession ?? null);
   const setSurfacePreference = deviceSurface.setPreference;
   const surface = deviceSurface.surface;
+  const { canChoose: canChooseSurface, choose: chooseSurface } = deviceSurface;
+  const { begin: beginSwitchView, supersede: supersedeSwitchView, isCurrent: isCurrentSwitchView } = useSwitchViewSeq();
   // The views the panel keeps mounted: every worker's, plus the pane Sessions this device has
   // drawn as cards, so another Session becoming active does not unmount their feeds.
   const structuredSessions = useMemo(
@@ -1090,8 +1092,17 @@ function AppContent({
   );
   // Offered only where the runtime serves both, so the choice has something to change.
   const surfaceChoice = useMemo(
-    () => (deviceSurface.canChoose ? { surface, choose: deviceSurface.choose } : null),
-    [deviceSurface.canChoose, deviceSurface.choose, surface],
+    () =>
+      canChooseSurface
+        ? {
+            surface,
+            choose: (next: Surface) => {
+              supersedeSwitchView();
+              chooseSurface(next);
+            },
+          }
+        : null,
+    [canChooseSurface, chooseSurface, surface, supersedeSwitchView],
   );
   // The surface this device draws for a Session: the resolved one for the open Session, whose
   // document this dashboard reads, and for one it has not opened the surface it will actually
@@ -1493,7 +1504,6 @@ function AppContent({
     toStructured: boolean;
     preferenceAtOpen: SurfacePreference;
   } | null>(null);
-  const { begin: beginSwitchView, supersede: supersedeSwitchView, isCurrent: isCurrentSwitchView } = useSwitchViewSeq();
   // `serverAbout === null` conflates "not fetched yet" with "fetch failed", so
   // the tips auto-pop gates on an explicit loaded flag instead.
   const [serverAboutLoaded, setServerAboutLoaded] = useState(false);
@@ -1792,6 +1802,7 @@ function AppContent({
       const surfaces = await fetchSessionSurfaces(sessionId, AbortSignal.timeout(SWITCH_VIEW_SURFACES_DEADLINE_MS));
       if (!isCurrentSwitchView(seq)) return;
       if (session && surfaces && surfaceSwitchIsDeviceLocal(session, surfaces, target)) {
+        publishSessionSurfaces(session, surfaces);
         const runtimeView = surfaces.runtime === "worker" ? "structured" : "terminal";
         setSurfacePreference(preferenceFor(target, runtimeView));
         toastBus.handler?.info(

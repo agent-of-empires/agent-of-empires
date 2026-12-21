@@ -64,6 +64,22 @@ function pluginKey(entries: readonly { plugin_id: string }[]): string {
   return [...new Set(entries.map((entry) => entry.plugin_id))].sort().join("\u0000");
 }
 
+type SurfaceRecoveryListener = (identity: string, document: SessionSurfaces) => void;
+const surfaceRecoveryListeners = new Set<SurfaceRecoveryListener>();
+
+function sessionSurfaceIdentity(session: SessionResponse | null): string | null {
+  return session === null
+    ? null
+    : [session.id, session.view ?? "", session.tool ?? "", session.agent_profile?.v ?? ""].join("\u0000");
+}
+
+/** Hands a document a switch read just recovered to any mounted renderer holding that Session. */
+export function publishSessionSurfaces(session: SessionResponse, document: SessionSurfaces): void {
+  const identity = sessionSurfaceIdentity(session);
+  if (identity === null) return;
+  for (const listener of surfaceRecoveryListeners) listener(identity, document);
+}
+
 /**
  * One Session's surface document. The identity is the Session, its runtime and its agent, so
  * a poll that changes only the status cannot re-read and a read for another Session says
@@ -77,10 +93,7 @@ export function useSessionSurfaces(session: SessionResponse | null): SessionSurf
   const generation = usePluginUiGeneration();
   const registryRevision = usePluginUiRegistryRevision();
   const configRevision = usePluginUiConfigRevision();
-  const identity =
-    session === null
-      ? null
-      : [session.id, session.view ?? "", session.tool ?? "", session.agent_profile?.v ?? ""].join("\u0000");
+  const identity = sessionSurfaceIdentity(session);
   const expectedRuntime: SessionSurfaces["runtime"] =
     session !== null && sessionRuntime(session) === "structured" ? "worker" : "pane";
   const trigger = `${pluginKey(plugins)}\u0000${generation}\u0000${registryRevision}\u0000${configRevision}`;
@@ -125,6 +138,16 @@ export function useSessionSurfaces(session: SessionResponse | null): SessionSurf
       if (retry !== undefined) clearTimeout(retry);
     };
   }, [id, identity, expectedRuntime, trigger, cursor]);
+  useEffect(() => {
+    const listener: SurfaceRecoveryListener = (recoveredIdentity, document) => {
+      if (recoveredIdentity !== identity || document.runtime !== expectedRuntime) return;
+      setState({ identity, capability: trigger, read: "ready", document });
+    };
+    surfaceRecoveryListeners.add(listener);
+    return () => {
+      surfaceRecoveryListeners.delete(listener);
+    };
+  }, [identity, expectedRuntime, trigger]);
   // A lost connection is the usual cause of a failed read, so ask again when it returns
   // rather than leaving the panel on the runtime's surface until the next navigation.
   useEffect(() => {
