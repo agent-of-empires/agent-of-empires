@@ -141,7 +141,7 @@ describe("the Hidden section", () => {
       .filter(([url]) => url === "/api/groups/hide")
       .map(([, init]) => JSON.parse(init!.body as string));
 
-  it("folds hidden rows above the footer with their waiting count, and a filter opens it", () => {
+  it("folds hidden rows above the footer, counting none that need you, and a filter opens it", () => {
     const old = { group_path: "old", hidden: true, hidden_group: "old" };
     const { onCreateSession } = renderSidebar(
       [
@@ -156,7 +156,7 @@ describe("the Hidden section", () => {
     const toggle = () => screen.getByTestId("sidebar-hidden-toggle");
     expect(titles().map((t) => t.match(/kept|quiet|asks|done/)?.[0])).toEqual(["kept"]);
     expect(toggle().textContent).toContain("Hidden (2)");
-    expect(screen.getByTestId("sidebar-hidden-waiting").textContent).toBe("· 1 waiting");
+    expect(within(section()).queryAllByText(/waiting/)).toEqual([]);
     const sunk = screen.getByTestId("sidebar-sunk-section");
     expect(section().compareDocumentPosition(sunk) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 
@@ -178,6 +178,7 @@ describe("the Hidden section", () => {
     toggleFilter();
 
     fireEvent.click(toggle());
+    expect(within(section()).queryByTestId("sidebar-group-waiting-badge")).toBeNull();
     expect(
       within(section())
         .getAllByTestId("sidebar-session-row")
