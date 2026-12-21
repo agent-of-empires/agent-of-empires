@@ -5024,7 +5024,7 @@ primitive_schema_version = 3
 
         let policy = inherited_env_policy("aoe.claude", &manifest.agent_integrations);
         assert!(policy.is_some());
-        assert!(covers(&grant(policy), &manifest));
+        assert!(covers(&grant(policy.clone()), &manifest));
 
         // Same manifest bytes, but the grant was approved under a narrower bundled env.
         // Or under a bundled provider that forwarded one variable fewer.
@@ -5039,6 +5039,14 @@ primitive_schema_version = 3
             .unwrap()
             .forward
             .pop();
+        assert_eq!(
+            inherited_env_digest(vec![(
+                "claude".into(),
+                Some(env.clone()),
+                providers.clone()
+            )]),
+            policy
+        );
         for stale in [
             (Some(narrower_env), providers),
             (Some(env), narrower_providers),
