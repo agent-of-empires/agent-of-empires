@@ -888,7 +888,9 @@ impl Shared {
                     return limit;
                 }
             }
-            Ok(response) if matches!(response.stop_reason, StopReason::Cancelled) => return None,
+            Ok(response) if cancelled || matches!(response.stop_reason, StopReason::Cancelled) => {
+                return None;
+            }
             Ok(_) => {}
         }
         let info = take_rate_limit_from_captured_rejection(
@@ -1117,6 +1119,24 @@ mod tests {
                 .insert("seven_day".into(), 4_070_905_200);
             let got = shared.completion_rate_limit(&Err(error.clone()), cancelled);
             assert_eq!(got.is_some(), parks, "{handles:?}");
+        }
+    }
+
+    /// A cancelled turn that ends normally does not consume a kept rejected window.
+    #[tokio::test]
+    async fn a_cancelled_turn_ending_normally_does_not_park_on_a_kept_window() {
+        for (cancelled, parks) in [(false, true), (true, false)] {
+            let (shared, _event_rx) = echo_shared(false);
+            shared
+                .rate_limit_rejections
+                .lock()
+                .unwrap()
+                .insert("seven_day".into(), 4_070_905_200);
+            let ok = Ok(PromptResponse::new(StopReason::EndTurn));
+            assert_eq!(
+                shared.completion_rate_limit(&ok, cancelled).is_some(),
+                parks
+            );
         }
     }
 
