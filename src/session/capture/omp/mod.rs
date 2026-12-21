@@ -24,8 +24,9 @@ pub(crate) use layout::{
     resolve_omp_store_layout_with_environment,
 };
 pub use options::{
-    delivered_startup_turns, reject_omp_secret_args, replaces_startup_turn, strip_startup_messages,
-    strip_startup_prompt, DeclaredOptions, OmpCliCaptureOptions, OMP_RESUME_STYLE_FLAGS,
+    delivered_startup_turns, launched_startup_turns, reject_omp_secret_args, replaces_startup_turn,
+    strip_startup_messages, strip_startup_prompt, DeclaredOptions, LaunchedTurns,
+    OmpCliCaptureOptions, PreviousLaunch, OMP_RESUME_STYLE_FLAGS,
 };
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);

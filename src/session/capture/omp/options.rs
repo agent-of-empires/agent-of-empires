@@ -257,17 +257,51 @@ pub(crate) type LaunchText<'a> = (&'a str, &'a str);
 
 type LaunchTurns = (Vec<String>, Vec<String>);
 
-/// `previous` is read against `previous_declared`, the table of the agent that ran it, and
-/// `candidate` against `declared`, so a restart that swaps the tool classifies each launch by
-/// its own agent.
+/// The startup turns a launch sent, recorded when it ran so a later declaration change cannot
+/// reinterpret them.
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct LaunchedTurns {
+    pub command: Vec<String>,
+    pub extra_args: Vec<String>,
+}
+
+/// How restart reads the outgoing launch: from what it recorded, else by classifying its text
+/// under the options of the agent that ran it.
+#[derive(Clone, Copy)]
+pub enum PreviousLaunch<'a> {
+    Recorded(&'a LaunchedTurns),
+    Declared(&'a DeclaredOptions),
+}
+
+/// The startup turns of a launch, as `launched_startup_turns` records them. `None` means the
+/// argv could not be read.
+pub fn launched_startup_turns(
+    command: &str,
+    extra_args: &str,
+    declared: &DeclaredOptions,
+) -> Option<LaunchedTurns> {
+    let (command, extra_args) = launch_startup_turns(command, extra_args, declared)?;
+    Some(LaunchedTurns {
+        command,
+        extra_args,
+    })
+}
+
+/// `previous` is read as `reading` says, and `candidate` against `declared`, the table of the
+/// agent that will launch it, so neither a tool swap nor a later declaration update changes
+/// what the outgoing launch counted as delivered.
 fn joined_turns(
     previous: LaunchText<'_>,
-    previous_declared: &DeclaredOptions,
+    reading: PreviousLaunch<'_>,
     candidate: LaunchText<'_>,
     declared: &DeclaredOptions,
 ) -> Option<(LaunchTurns, LaunchTurns)> {
+    let before = match reading {
+        PreviousLaunch::Recorded(turns) => (turns.command.clone(), turns.extra_args.clone()),
+        PreviousLaunch::Declared(options) => launch_startup_turns(previous.0, previous.1, options)?,
+    };
     Some((
-        launch_startup_turns(previous.0, previous.1, previous_declared)?,
+        before,
         launch_startup_turns(candidate.0, candidate.1, declared)?,
     ))
 }
@@ -282,7 +316,7 @@ fn joined_turns(
 /// back to comparing the text, which keeps the turn.
 pub fn replaces_startup_turn(
     previous: LaunchText<'_>,
-    previous_declared: &DeclaredOptions,
+    previous_declared: PreviousLaunch<'_>,
     candidate: LaunchText<'_>,
     declared: &DeclaredOptions,
 ) -> bool {
@@ -305,7 +339,7 @@ pub fn replaces_startup_turn(
 /// none, which is also what a half whose text changed gets when either launch can't be read.
 pub fn delivered_startup_turns(
     previous: LaunchText<'_>,
-    previous_declared: &DeclaredOptions,
+    previous_declared: PreviousLaunch<'_>,
     candidate: LaunchText<'_>,
     declared: &DeclaredOptions,
 ) -> (Option<Vec<String>>, Option<Vec<String>>) {
@@ -806,7 +840,7 @@ mod tests {
             assert_eq!(
                 replaces_startup_turn(
                     (command, previous),
-                    &DeclaredOptions::default(),
+                    PreviousLaunch::Declared(&DeclaredOptions::default()),
                     (command, candidate),
                     &DeclaredOptions::default()
                 ),
@@ -832,7 +866,7 @@ mod tests {
             assert_eq!(
                 replaces_startup_turn(
                     (previous, extra_args),
-                    &DeclaredOptions::default(),
+                    PreviousLaunch::Declared(&DeclaredOptions::default()),
                     (candidate, extra_args),
                     &DeclaredOptions::default()
                 ),
@@ -945,7 +979,7 @@ mod tests {
         for (label, outgoing, candidate, (command, extra_args)) in rows {
             let (extra_delivered, command_delivered) = delivered_startup_turns(
                 outgoing,
-                &DeclaredOptions::default(),
+                PreviousLaunch::Declared(&DeclaredOptions::default()),
                 candidate,
                 &DeclaredOptions::default(),
             );
@@ -985,7 +1019,7 @@ mod tests {
         };
         let (extra, _) = delivered_startup_turns(
             ("omp", "--model haiku 'fix it'"),
-            &DeclaredOptions::default(),
+            PreviousLaunch::Declared(&DeclaredOptions::default()),
             ("myagent", "--model haiku 'fix it' 'more'"),
             &swapped,
         );
@@ -1005,5 +1039,33 @@ mod tests {
             OmpCliCaptureOptions::parse("-t --no-session hi", &DeclaredOptions::default()).is_err()
         );
         assert!(OmpCliCaptureOptions::parse("-t x --no-session", &declared).is_err());
+    }
+
+    /// What a launch delivered is read from its record, so a declaration update between the
+    /// launch and the restart does not change it.
+    #[test]
+    fn a_declaration_update_does_not_reinterpret_the_recorded_launch() {
+        let launch = ("omp", "--model haiku 'fix it'");
+        let recorded =
+            launched_startup_turns(launch.0, launch.1, &DeclaredOptions::default()).unwrap();
+        let updated = DeclaredOptions {
+            switches: vec!["--model".into()],
+            value_options: Vec::new(),
+        };
+        let candidate = ("omp", "--model haiku 'fix it' 'more'");
+        let (from_record, _) = delivered_startup_turns(
+            launch,
+            PreviousLaunch::Recorded(&recorded),
+            candidate,
+            &updated,
+        );
+        let (from_text, _) = delivered_startup_turns(
+            launch,
+            PreviousLaunch::Declared(&updated),
+            candidate,
+            &updated,
+        );
+        assert_eq!(from_record, Some(Vec::new()));
+        assert_eq!(from_text, Some(vec!["haiku".into(), "fix it".into()]));
     }
 }

@@ -760,6 +760,11 @@ pub struct Instance {
     /// a path only; hook output is never recorded here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_executable: Option<std::path::PathBuf>,
+    /// The startup turns the last OMP-argv launch sent, classified under the declaration it ran
+    /// with. A restart reads the outgoing launch from this, not from its text under the live
+    /// declaration. Absent on rows that predate it, which fall back to classifying the text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launched_startup_turns: Option<crate::session::capture::LaunchedTurns>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_at: Option<Timestamp>,
 

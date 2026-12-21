@@ -135,6 +135,7 @@ impl Instance {
             resume_intent: ResumeIntent::Default,
             force_fresh_next_launch: false,
             extra_args_delivered_turns: None,
+            launched_startup_turns: None,
             replaced_extra_args: None,
             command_delivered_turns: None,
             replaced_command: None,

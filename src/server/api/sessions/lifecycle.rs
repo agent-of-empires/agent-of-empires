@@ -3174,7 +3174,7 @@ fn replaced_launch_fields(
     stored_command: &str,
     default_command: &str,
     body: &crate::daemon::RestartSessionBody,
-    outgoing_declared: &crate::session::capture::DeclaredOptions,
+    outgoing_launch: crate::session::capture::PreviousLaunch<'_>,
     declared: &crate::session::capture::DeclaredOptions,
 ) -> ReplacedLaunch {
     if body.command_override.is_none() && body.extra_args.is_none() {
@@ -3188,7 +3188,7 @@ fn replaced_launch_fields(
     let candidate = (command, body.extra_args.as_deref().unwrap_or(outgoing.1));
     if !crate::session::capture::replaces_startup_turn(
         outgoing,
-        outgoing_declared,
+        outgoing_launch,
         candidate,
         declared,
     ) {
@@ -3197,7 +3197,7 @@ fn replaced_launch_fields(
     let (delivered_extra_args, delivered_command) =
         crate::session::capture::delivered_startup_turns(
             outgoing,
-            outgoing_declared,
+            outgoing_launch,
             candidate,
             declared,
         );
@@ -4744,12 +4744,17 @@ async fn prepare_agent_session_inner(
                 let outgoing_command = outgoing.get_tool_command();
                 let default_command = outgoing.get_default_tool_command();
                 let declared = probe.declared_options();
+                let outgoing_declared = outgoing.declared_options();
+                let outgoing_launch = match &outgoing.launched_startup_turns {
+                    Some(turns) => crate::session::capture::PreviousLaunch::Recorded(turns),
+                    None => crate::session::capture::PreviousLaunch::Declared(&outgoing_declared),
+                };
                 replaced = replaced_launch_fields(
                     (outgoing_command.as_ref(), outgoing.extra_args.as_str()),
                     &outgoing.command,
                     default_command.as_ref(),
                     body,
-                    &outgoing.declared_options(),
+                    outgoing_launch,
                     &declared,
                 );
                 // A tool swap parks this conversation and restores another, which a shared prefix
@@ -6869,7 +6874,7 @@ mod restore_replaced_tests {
                 extra_args: Some("--model haiku 'first' 'newer turn'".into()),
                 ..Default::default()
             },
-            &Default::default(),
+            crate::session::capture::PreviousLaunch::Declared(&Default::default()),
             &Default::default(),
         );
         assert_eq!(retry.delivered_extra_args, Some(vec!["first".to_string()]));
@@ -6906,7 +6911,7 @@ mod replaced_launch_tests {
             outgoing.0,
             default_command,
             body,
-            &Default::default(),
+            crate::session::capture::PreviousLaunch::Declared(&Default::default()),
             &Default::default(),
         );
         (replaced.delivered_extra_args, replaced.delivered_command)
@@ -6970,7 +6975,7 @@ mod replaced_launch_tests {
             "omp --model",
             "omp",
             &restart(Some("omp --model sonnet"), None),
-            &Default::default(),
+            crate::session::capture::PreviousLaunch::Declared(&Default::default()),
             &Default::default(),
         );
         assert_eq!(replaced.delivered_extra_args, Some(Vec::new()));
