@@ -5503,16 +5503,6 @@ async fn prepare_agent_session_inner(
                 }
                 _ => None,
             };
-            let restarted = match prior_session_id {
-                Some(_) => state
-                    .instances
-                    .read()
-                    .await
-                    .iter()
-                    .find(|row| row.id == id)
-                    .cloned(),
-                None => None,
-            };
             let response =
                 crate::server::runtime::session_mutation_response_with(&state, &id, |row| {
                     let name = row
@@ -5530,11 +5520,7 @@ async fn prepare_agent_session_inner(
                         lifecycle_generation: generation,
                         target: Some(target(name, &profile)),
                         profile,
-                        resume_command: prior_session_id.as_deref().and_then(|sid| {
-                            restarted
-                                .as_ref()
-                                .and_then(|instance| instance.resume_command(sid))
-                        }),
+                        resume_command: launch_resume_command,
                         prior_session_id,
                     }))
                 })
