@@ -46,8 +46,11 @@ fn racing_clients_start_exactly_one_daemon() {
 #[parallel]
 fn cold_tui_without_autostart_waits_for_explicit_reconnect() {
     require_tmux!();
-    for args in [&["--no-autostart"][..], &[]] {
-        let mut h = TuiTestHarness::new_in_tmp("cold_no_autostart");
+    for (name, args) in [
+        ("cold_no_autostart_flag", &["--no-autostart"][..]),
+        ("cold_no_autostart_env", &[][..]),
+    ] {
+        let mut h = TuiTestHarness::new_in_tmp(name);
         h.stop_daemon_on_drop();
         h.remove_env("AOE_CITYHALL_MODE");
         if args.is_empty() {
