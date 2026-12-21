@@ -4110,6 +4110,8 @@ pub(crate) enum TerminalPromptBlocker {
     /// The agent drew a dialog of its own over the input box; the declaration's
     /// `blocked_markers` name it.
     DeclaredBlock,
+    /// An owned Session's visible rows could not be read, so no dialog check ran.
+    PaneUnreadable,
 }
 
 impl TerminalPromptBlocker {
@@ -4158,6 +4160,7 @@ impl TerminalPromptBlocker {
             Self::AgentWaiting => ApiErrorCode::AgentWaiting,
             Self::InputLineBusy => ApiErrorCode::InputLineBusy,
             Self::DeclaredBlock => ApiErrorCode::AgentBlocked,
+            Self::PaneUnreadable => ApiErrorCode::AgentBlocked,
         }
     }
 }
@@ -4193,6 +4196,10 @@ impl std::fmt::Display for TerminalPromptBlocker {
                 "The agent is showing a dialog of its own, so the prompt was not typed. Answer it \
                  in the terminal and send the task yourself once the input box is back.",
             ),
+            Self::PaneUnreadable => f.write_str(
+                "The agent's terminal rows could not be read, so the prompt was not typed in case a \
+                 dialog is open. Send the task yourself once the session is readable.",
+            ),
         }
     }
 }
@@ -4226,13 +4233,14 @@ fn pane_accepts_automatic_input(
     if markers.is_empty() {
         // No marker says the box is drawn, but a status rule can still show the
         // agent parked on a question for a person: never type into that.
-        if let Some((Some(crate::session::Status::Waiting), _)) = instance.detect_pane_now(
-            &instance.source_profile,
-            tmux,
-            Some((&capture, 0)),
-            Some(pane),
-        ) {
-            return Err(TerminalPromptBlocker::AgentWaiting.into());
+        match instance.detect_pane_for_input(&instance.source_profile, tmux, (&capture, 0), pane) {
+            Some((Some(crate::session::Status::Waiting), _)) => {
+                return Err(TerminalPromptBlocker::AgentWaiting.into());
+            }
+            Some((None, crate::session::PANE_UNREADABLE_RULE)) => {
+                return Err(TerminalPromptBlocker::PaneUnreadable.into());
+            }
+            _ => {}
         }
         // No marker says the box is drawn, so the caller's own wait stood in for it.
         return Ok(true);
@@ -8774,7 +8782,8 @@ blocked_markers = ["reached the concurrent session limit"]
         }
     }
 
-    /// A refused mode keeps the queued attachment with the rejection, for Retry to reload.
+    /// A refused mode keeps the queued attachment with the rejection, for Retry to reload. A
+    /// clear that fails leaves the row to be refused again, and each rejection owns its copy.
     #[tokio::test]
     #[serial_test::serial]
     async fn a_mode_refused_queued_prompt_keeps_its_attachment() {
@@ -8783,6 +8792,7 @@ blocked_markers = ["reached the concurrent session limit"]
         let mut row = structured_idle_row(id, "claude");
         row.created_by_plugin = Some("cron".into());
         row.acp_mode_id = Some("refused".into());
+        let profile = row.source_profile.clone();
         let service = persisted_queue_service(row);
         service
             .acp_supervisor
@@ -8806,20 +8816,30 @@ blocked_markers = ["reached the concurrent session limit"]
         assert!(service
             .acp_event_store
             .record_pending_attachment(id, "a", &blob));
+        let storage = crate::session::Storage::new_unwatched(&profile).unwrap();
+        let fail_writes = storage.fail_writes_for_test();
+        service.drain_queued_prompts_once(id).await;
+        drop(fail_writes);
         service.drain_queued_prompts_once(id).await;
 
-        let rejected = service
+        let refs: Vec<_> = service
             .acp_event_store
             .replay_from(id, 0)
             .into_iter()
-            .find_map(|(_, e)| match e {
-                crate::acp::Event::PromptRejected { attachments, .. } => Some(attachments),
+            .filter_map(|(_, e)| match e {
+                crate::acp::Event::PromptRejected {
+                    mut attachments, ..
+                } => attachments.pop(),
                 _ => None,
-            });
-        assert_eq!(rejected, Some(vec![blob.to_ref()]));
+            })
+            .collect();
         assert!(service.queued_prompts_snapshot(id).await.is_empty());
-        let stored = service.acp_event_store.load_attachment(id, "att-1");
-        assert_eq!(stored.map(|(_, data)| data), Some(blob.data));
+        assert_eq!(refs.len(), 2, "{refs:?}");
+        assert_ne!(refs[0].id, refs[1].id);
+        for r in refs {
+            let stored = service.acp_event_store.load_attachment(id, &r.id);
+            assert_eq!(stored.map(|(_, data)| data), Some(blob.data.clone()));
+        }
         crate::process::worker_registry::delete(id).ok();
     }
 

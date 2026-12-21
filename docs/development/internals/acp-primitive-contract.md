@@ -1,6 +1,6 @@
 # ACP primitive contract (`_meta.aoe`)
 
-Core consumes generic `_meta.aoe` primitives plus standard ACP. Anything specific to one agent's own `_meta` is translated into these primitives outside core, usually by a plugin-shipped proxy sitting between the worker and the adapter. The wire shape is published as [`assets/aoe-meta-v3.schema.json`](../../../assets/aoe-meta-v3.schema.json), generated from `src/acp/aoe_meta/`.
+Core consumes generic `_meta.aoe` primitives plus standard ACP. Anything specific to one agent's own `_meta` is translated into these primitives outside core, usually by a plugin-shipped proxy sitting between the worker and the adapter. The wire shape is published as [`assets/aoe-meta-v4.schema.json`](../../../assets/aoe-meta-v4.schema.json) ([v3](../../../assets/aoe-meta-v3.schema.json)), generated from `src/acp/aoe_meta/`.
 
 ## Three versions
 
@@ -9,31 +9,49 @@ Each moves independently.
 | Version | Where | Meaning |
 |---|---|---|
 | Manifest `api_version` | plugin manifest | What the plugin may declare. |
-| Proxy protocol version | `_meta.aoe.proxy.protocol_version` | The proxy process and hello contract. Core speaks `1`. |
-| Primitive schema version | `_meta.aoe.v`, `_meta.aoe.proxy.primitive_schema_version` | The shape of the primitives below. Core speaks `3`. |
+| Proxy protocol version | `_meta.aoe.proxy.protocol_version` | The proxy process and hello contract. Core speaks `2`. |
+| Primitive schema version | `_meta.aoe.v`, `_meta.aoe.proxy.primitive_schema_version` | The shape of the primitives below. Core speaks `4` and still accepts `3`. |
 
-A frame or hello naming a version core does not speak is rejected. Every primitive rejects unknown fields, so adding a primitive or a field to one bumps the primitive schema version. Core speaks only the current one.
+A frame or hello naming a version core does not speak is rejected. Every primitive rejects unknown fields, so adding a primitive or a field to one bumps the primitive schema version. Core speaks the current version and the one before it.
 
 ## Hello
 
-A proxy adds `_meta.aoe.proxy = {plugin_id, protocol_version, primitive_schema_version}` to the `initialize` response, next to the adapter's own unchanged `agent_info`. No hello means a plain ACP agent: it is not held to this contract and a malformed `_meta.aoe` from it is ignored. A launched proxy that sends no hello, a different `plugin_id`, or an `agent_info` outside its declared compat is an invalid hello. Under the `refuse` failure policy that refuses the session with `StartupErrorDetail::InvalidProxyHello`; under `neutral_boot` the supervisor relaunches once without the proxy and posts a notice.
+A proxy adds `_meta.aoe.proxy = {plugin_id, protocol_version, primitive_schema_version, handles}` to the `initialize` response, next to the adapter's own unchanged `agent_info`. No hello means a plain ACP agent: it is not held to this contract and a malformed `_meta.aoe` from it is ignored. A launched proxy that sends no hello, a different `plugin_id`, or an `agent_info` outside its declared compat is an invalid hello. Under the `refuse` failure policy that refuses the session with `StartupErrorDetail::InvalidProxyHello`; under `neutral_boot` the supervisor relaunches once without the proxy and posts a notice.
+
+`handles` is required: the set of `parent_tool_call`, `memory_recall`, `ephemeral`, `wakeup`, `monitor`, `background_task` and `workflow_run` the proxy owns for the connection. An empty set is legal and hands everything to core. For each primitive in the set, core skips its own agent-specific parsing of that data, such as Claude's `_meta.claudeCode` fields or tool results, and the plugin owns the result, so a primitive it claims but does not emit is missing. A primitive left out keeps core's fallback. `ephemeral` has no core parsing to skip: claiming it only permits emitting it.
+
+`monitor` requires `background_task` in the same set, since a `background_task` `ended` is the only thing that ends a claimed monitor; a hello with one but not the other is invalid. `background_task` covers Bash background commands; Claude's `Workflow` launch parsing, which starts the workflow journal tailer, is dropped only by claiming `workflow_run`. Claude's `TaskStop` result, the only end signal for a killed task, is parsed unless `background_task`, `workflow_run` and `monitor` are all claimed, since core still starts tasks for any it lacks.
+
+A proxy must claim every one of those primitives it emits: a frame carrying one outside `handles` is a contract violation and the connection is lost with `ContractViolation`.
+
+A proxy that claims a primitive on a `tool_call` must rewrite the adapter's frame in place with `_meta.aoe` and must not replay the `tool_call` body as a separate annotation, or the call starts twice. `wakeup`, `background_task` and `monitor` are known only after the call, so anchor them to a later frame with `after_adapter_sequence`. A proxy that claims `wakeup` covers the pending window with a `lease`, since core no longer arms its between-prompt watchdog from the tool call.
 
 ## Envelope
 
-`_meta.aoe` on a `session/update` or tool call:
+`_meta.aoe` on a `session/update`, a tool call, or a permission or elicitation request (see [Option previews](#option-previews)):
 
 ```json
-{"v": 3, "key": "call-17", "parent_tool_call": "call-3"}
+{"v": 4, "key": "call-17", "parent_tool_call": "call-3"}
 ```
 
 - `key` is an idempotency key. A repeat is dropped, among the last 4096 keys of a native session; a reset starts a fresh key space. A proxy must not replay a key older than that window.
 - `after_adapter_sequence: N` marks a frame the proxy emitted itself, for example from a transcript tailer. It is not an adapter frame and takes no number; core delivers it after adapter frame `N`. Adapter frames are numbered from 1 per adapter process and keep counting across a conversation reset and a runner reattach, including frames the runner sheds from a full queue. At most 1024 frames may wait; a reset drops them.
 - `lease` is described below.
-- Primitives: `parent_tool_call`, `ephemeral` (drop before the reducer), `memory_recall`, `plan_proposal`, `tool_presentation`, `option_preview`, and the lifecycle primitives below. `parent_tool_call`, `memory_recall` and `plan_proposal` are read on `tool_call` updates only, where they produce the same events as the matching agent-specific path. `tool_presentation` and `option_preview` are validated and carried; no surface renders them yet.
+- Primitives: `parent_tool_call`, `ephemeral` (drop before the reducer), `memory_recall`, `plan_proposal`, `tool_presentation`, `option_preview`, and the lifecycle primitives below. `parent_tool_call`, `memory_recall`, `plan_proposal` and `tool_presentation` are read on `tool_call` updates only, where the first three produce the same events as the matching agent-specific path.
 
 Frames are consumed in arrival order before they are mapped to events (`src/acp/acp_client/aoe_ingress.rs`).
 
 A `session/update` with no `_meta.aoe` is an unanchored adapter frame: it is counted and delivered in arrival order, never held. A proxied agent may omit the envelope on any frame, which opts that frame out of `after_adapter_sequence` ordering and is not a contract violation.
+
+## Tool presentation
+
+`tool_presentation: {icon, label, primary, chips, role}` is the header of the call's card, carried as `ToolCall.tool_presentation`. `icon` is a name, preferably a lucide kebab-case one such as `calendar-plus`; a client draws its default icon for a name it does not know. `role` is `todo_list` or `workflow` and asks for the todo or workflow card. A client draws the header only for a tool call of kind `other`. `workflow` applies only to kind `other`; `todo_list` applies to any kind but needs a `todos` array in the call's input. Limits, in characters: `icon` 32, `label` 64, `primary` 256, at most 6 `chips` of 32 each. A header over a limit is a malformed frame, which for a proxied agent loses the integration. `role` and the limits are new in v4: a v3 frame with `role` is malformed, and a v3 header over a limit is accepted and clamped to it when carried.
+
+Without one, core builds the header from the agent profile's `tool_presentations`, keyed by tool title (plugin API 74), on the `tool_call` and again on the `tool_call_update` that brings the input, titled or not. That header never replaces one the agent sent, and only it carries `omit_args`, the input arguments the card hides.
+
+## Option previews
+
+`option_preview: {option_id, markdown}` previews one option of a `session/request_permission` (matched on the option's `optionId`) or a form `elicitation/create` (matched on the option's value). Core reads it from the request's `_meta.aoe` and from each option's own `_meta.aoe`, and carries it as `ApprovalOption.preview` or `ElicitationOption.preview`. Each envelope previews one option. In a form, a request-level preview applies only when exactly one option in the whole form has that value, and never replaces the option's own preview. Requests do not pass through the ordering and key checks above, so a malformed envelope on one is ignored.
 
 ## Leases
 
@@ -62,4 +80,4 @@ For a proxied agent, a frame that breaks the contract, an overfull hold buffer o
 
 ## Conformance
 
-`aoe acp lint-stream <ndjson|->` checks a recorded agent-to-client stream, one JSON-RPC frame per line, and exits 1 on any finding. `--require-hello` also fails a stream with no hello. Plugins run it in CI. It replays the stream through the same ordering as the runtime, starting a fresh key space whenever a result carries a new `sessionId`. An update for any other session than the latest result is skipped as the runtime drops it, but still takes its adapter number, so frames for a session that arrive before its `session/new` result are not checked. It checks the hello (on an initialize result only), envelope shape and version, empty keys, keys reused on a different update, lease ttl and unknown lease ids, the lifecycle primitives' rules, and a `background_task` or `workflow_run` that ends without a start (all applied at each frame's anchor), more than 1024 frames waiting on an anchor, anchors beyond the end of the stream, and the three `tool_call`-only primitives elsewhere. It does not count simultaneous leases: a recorded stream has no clock, so it cannot tell which have expired.
+`aoe acp lint-stream <ndjson|->` checks a recorded agent-to-client stream, one JSON-RPC frame per line, and exits 1 on any finding. `--require-hello` also fails a stream with no hello. Plugins run it in CI. It replays the stream through the same ordering as the runtime, starting a fresh key space whenever a result carries a new `sessionId`. An update for any other session than the latest result is skipped as the runtime drops it, but still takes its adapter number, so frames for a session that arrive before its `session/new` result are not checked. It checks the hello (on an initialize result only), envelope shape and version, empty keys, keys reused on a different update, lease ttl and unknown lease ids, the lifecycle primitives' rules, and a `background_task` or `workflow_run` that ends without a start (all applied at each frame's anchor), more than 1024 frames waiting on an anchor, anchors beyond the end of the stream, and the four `tool_call`-only primitives elsewhere, and a primitive outside the hello's `handles` (`unclaimed_primitive`). It does not count simultaneous leases: a recorded stream has no clock, so it cannot tell which have expired.

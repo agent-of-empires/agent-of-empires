@@ -176,6 +176,7 @@ impl Instance {
             unproven_native_birth_generation: None,
             native_birth_checkpoint: None,
             launch_executable: None,
+            launch_declaration: None,
             pi_extension_launched: false,
             identity_publisher_launched: false,
             pi_session_path: None,
@@ -375,6 +376,11 @@ impl Instance {
     }
 
     pub fn declared_agent(&self) -> Option<crate::plugin::agent_integration::DeclaredAgent> {
+        self.tool_declaration()
+            .filter(|agent| self.matches_declared_command(agent))
+    }
+
+    fn tool_declaration(&self) -> Option<crate::plugin::agent_integration::DeclaredAgent> {
         if !self.may_be_declared() {
             return None;
         }
@@ -383,7 +389,7 @@ impl Instance {
             Path::new(&self.project_path),
         )
         .ok()?;
-        self.declared_agent_in(&config.session)
+        self.tool_declaration_in(&config.session)
     }
 
     /// The in-agent command that reopens prior conversation `sid`, resolved through the
@@ -399,6 +405,22 @@ impl Instance {
 
     /// As [`Self::declared_agent`], with the caller's resolved `config`.
     pub fn declared_agent_in(
+        &self,
+        config: &crate::session::config::SessionConfig,
+    ) -> Option<crate::plugin::agent_integration::DeclaredAgent> {
+        self.tool_declaration_in(config)
+            .filter(|agent| self.matches_declared_command(agent))
+    }
+
+    fn matches_declared_command(
+        &self,
+        agent: &crate::plugin::agent_integration::DeclaredAgent,
+    ) -> bool {
+        self.command.is_empty()
+            || agent.contribution().command.as_deref() == Some(self.command.as_str())
+    }
+
+    fn tool_declaration_in(
         &self,
         config: &crate::session::config::SessionConfig,
     ) -> Option<crate::plugin::agent_integration::DeclaredAgent> {
@@ -421,10 +443,38 @@ impl Instance {
                 .filter(|(_, command)| !command.trim().is_empty())
                 .map(|(name, _)| name.as_str()),
         )
-        .filter(|agent| {
-            self.command.is_empty()
-                || agent.contribution().command.as_deref() == Some(self.command.as_str())
+    }
+
+    /// The owner a launch through `declared` records: only a bundled tool's takeover has one.
+    pub(crate) fn launch_owner(
+        &self,
+        declared: &crate::plugin::agent_integration::DeclaredAgent,
+    ) -> Option<LaunchDeclaration> {
+        if !crate::plugin::bundled_agents::contains(&self.tool) {
+            return None;
+        }
+        Some(LaunchDeclaration {
+            plugin: declared.plugin_id().to_string(),
+            command: declared.contribution().command.clone()?,
         })
+    }
+
+    /// Whether the declaration that launched this session still stands and has its pane rules
+    /// installed, so they outrank core's detector (ADR 0008). Reads no config for a session
+    /// without a declaration.
+    pub(crate) fn declared_detection_wins(&self) -> bool {
+        let Some(owner) = &self.launch_declaration else {
+            return false;
+        };
+        let Ok(config) = crate::plugin::agent_integration::effective_config(self) else {
+            return false;
+        };
+        self.declared_agent_in(&config.session)
+            .is_some_and(|declared| {
+                declared.plugin_id() == owner.plugin
+                    && declared.contribution().command.as_deref() == Some(owner.command.as_str())
+            })
+            && crate::tmux::detect::declares_pane_rules(&self.tool, &owner.plugin)
     }
 
     /// Cheap config-free check: only a non-builtin tool the plugin registry declares can match.
@@ -512,15 +562,69 @@ impl Instance {
         &self,
         declared: impl FnOnce() -> Option<crate::plugin::agent_integration::DeclaredAgent>,
     ) -> bool {
+        self.launches_agent_matching(None, declared)
+    }
+
+    /// Classify a Terminal launch for pane readiness and restored-shell recovery only.
+    /// This does not grant plugin ownership or permission to type startup prompts.
+    pub fn launches_agent_for_terminal_pane(&self) -> bool {
+        let prefixed =
+            if !self.is_structured() && !self.is_sandboxed() && self.command.contains('=') {
+                self.env_prefixed_terminal_program()
+            } else {
+                None
+            };
+        self.launches_agent_matching(prefixed, || self.tool_declaration())
+    }
+
+    fn launches_agent_matching(
+        &self,
+        prefixed: Option<&str>,
+        declared: impl FnOnce() -> Option<crate::plugin::agent_integration::DeclaredAgent>,
+    ) -> bool {
         if self.command.is_empty() {
             return true;
         }
+        let matches = |command: &str| self.command == command || prefixed == Some(command);
         if let Some(agent) = crate::agents::execution_definition(&self.tool, &self.command) {
-            return self.command == agent.binary;
+            return matches(agent.binary);
         }
-        declared().is_some_and(|agent| {
-            agent.contribution().command.as_deref() == Some(self.command.as_str())
-        })
+        declared().is_some_and(|agent| agent.contribution().command.as_deref().is_some_and(matches))
+    }
+
+    fn env_prefixed_terminal_program(&self) -> Option<&str> {
+        use aoe_plugin_api::agent_integration::{acp_env_denied, direct_launch_words};
+
+        let (words, assignments) = direct_launch_words(&self.command)?;
+        let [program] = &words[assignments..] else {
+            return None;
+        };
+        if assignments == 0
+            || program.contains('/')
+            || crate::tmux::utils::is_shell_command(program)
+            || matches!(*program, "ash" | "env" | "exec" | "command" | "builtin")
+            || self.command.contains(['^', '!'])
+            || self.command.contains("==")
+            || words[..assignments].iter().any(|word| {
+                word.split_once('=')
+                    .is_some_and(|(key, _)| acp_env_denied(key))
+            })
+        {
+            return None;
+        }
+        if !self.extra_args.is_empty() {
+            let launch = format!("{} {}", self.command, self.extra_args);
+            let (words, _) = direct_launch_words(&launch)?;
+            // zsh can expand '=' after an assignment and '^' in extended globs.
+            if self.extra_args.contains(['^', '!'])
+                || words[assignments + 1..]
+                    .iter()
+                    .any(|word| word.starts_with('=') || word.contains("=="))
+            {
+                return None;
+            }
+        }
+        Some(program)
     }
 
     fn declared_session_support(
@@ -622,8 +726,16 @@ impl Instance {
         &self,
         agent: &crate::agents::AgentDef,
     ) -> bool {
+        self.launch_invokes_agent_directly_from(agent, None)
+    }
+
+    pub(super) fn launch_invokes_agent_directly_from(
+        &self,
+        agent: &crate::agents::AgentDef,
+        selected_command: Option<&str>,
+    ) -> bool {
         let contains_active_shell_syntax = Self::contains_active_shell_syntax;
-        let raw_command = self.get_tool_command();
+        let raw_command = self.tool_command_from(selected_command);
         let launch_extra_args = if self.command.is_empty() {
             crate::session::config::quote_model_value_in_args(&self.extra_args)
         } else {

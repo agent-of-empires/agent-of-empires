@@ -41,6 +41,7 @@
         "web/src/components/acp/SessionBanners.tsx",
         "web/src/components/acp/ApprovalCard.tsx",
         "web/src/components/acp/AskUserQuestionCard.tsx",
+        "web/src/components/acp/OptionPreview.tsx",
         "web/src/lib/types.ts",
         "web/src/components/acp/SystemNotices.tsx"
       ],
@@ -478,13 +479,15 @@
       "id": "mobile.session-stack",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": ["tests/dashboard.spec.ts", "tests/mobile-panes.spec.ts"],
+      "specs": ["tests/dashboard.spec.ts", "tests/mobile-panes.spec.ts", "tests/phone-session-header.spec.ts"],
       "components": [
         "web/src/components/TopBar.tsx",
         "web/src/components/OverflowMenu.tsx",
         "web/src/components/WorkspaceSidebar.tsx",
-        "web/src/App.tsx"
-      ]
+        "web/src/App.tsx",
+        "web/src/lib/headerStatusLine.ts"
+      ],
+      "notes": "The phone Session header heads the card in its flow, so the first transcript line and the first terminal row start under it. Its second line's wording is a Vitest table in src/lib/__tests__/headerStatusLine.test.ts."
     },
     {
       "id": "app-shell.dashboard-update-banner",
@@ -669,6 +672,7 @@
       "specs": [
         "tests/live-terminal-dictation.spec.ts",
         "src/components/__tests__/TerminalComposeSheet.test.tsx",
+        "src/lib/__tests__/terminalComposeDrafts.test.ts",
         "src/lib/__tests__/speechRecorder.test.ts"
       ],
       "components": [
@@ -678,7 +682,7 @@
         "web/src/lib/speechWorklet.js",
         "web/src/components/TerminalComposeSheet.tsx"
       ],
-      "notes": "The compose sheet's microphone writes a draft at the caret after each pause, with an own Speech server also about every second, and the final text replaces it. A cloud provider hears each second once: at Stop it gets only the rest, and the final text waits for a piece still out and sends a failed one again. Cancel brings the old text back. Send waits for the final text, which dictation never sends by itself. A failed final text keeps the draft and offers Try again, which replaces only that draft and goes away once it is edited. A sound input that never starts ends with a message, and a tap cancels the opening. After Cancel, also while the final text comes, no request starts, and a password prompt ends dictation and hides the microphone. Cancel during Try again keeps edits made after the failure, also after a failure that wrote nothing. A Session switch that hides a kept terminal ends its dictation. A late dictation write leaves a newer draft another tab stored and keeps its own text until a reload, through later saves from that tab, and at Stop failed pieces go again one at a time."
+      "notes": "The compose sheet's microphone writes a draft at the caret after each pause, with an own Speech server also about every second, and the final text replaces it. No sound leaves before the provider is known; if it stays unknown, only Try again asks again. A switch to another provider ends the recording: the new one gets only the sound without text, at Try again. A new address for an own server applies at once. A cloud provider hears each second once: at Stop it gets only the rest, and the final text waits for a piece still out and sends a failed one again. Cancel brings the old text back. Send waits for the final text, which dictation never sends by itself. A failed final text keeps the draft and offers Try again, which replaces only that draft and goes away once it is edited. A sound input that never starts ends with a message, and a tap cancels the opening. After Cancel, also while the final text comes, no request starts, and a password prompt ends dictation and hides the microphone. Cancel during Try again keeps edits made after the failure, also after a failure that wrote nothing. A Session switch that hides a kept terminal ends its dictation. A late dictation write leaves a newer draft another tab stored and keeps its own text until a reload, through later saves from that tab, and Undo of its discard brings that text back over theirs. An edit dictation took back never makes the draft look like another tab's. At Stop failed pieces go again one at a time."
     },
     {
       "id": "terminal.compose-and-keys",
@@ -3586,7 +3590,7 @@
         "web/src/components/TopBar.tsx",
         "web/src/App.tsx"
       ],
-      "notes": "Plugin page buttons and status-bar badges share one TopBar strip after the session title; a phone's floating header leaves the pages to the session drawer, so one page there never hides a badge. On a portrait (390x844) and a landscape (844x390) phone, the items that do not fit move from the end into a +N popover, the menu, title and More options stay fully on screen beside the strip, and every item sits whole in the row or is listed in the popover, with +N counting them; at 800px every page is reached from the row or the popover. Beside a 480px sidebar at 800 and 768px, in a Session and on a sidebar page with its split Session, +N and the terminal button sit apart, each takes its own click, and Tab moves from one to the other. A link in the popover navigates in the app without a reload."
+      "notes": "Plugin page buttons and status-bar badges share one TopBar strip after the session title; a phone's header leaves the pages to the session drawer, so one page there never hides a badge. On a portrait (390x844) and a landscape (844x390) phone, the items that do not fit move from the end into a +N popover, the menu, title and More options stay fully on screen beside the strip, and every item sits whole in the row or is listed in the popover, with +N counting them; at 800px every page is reached from the row or the popover. Beside a 480px sidebar at 800 and 768px, in a Session and on a sidebar page with its split Session, +N and the terminal button sit apart, each takes its own click, and Tab moves from one to the other. A link in the popover navigates in the app without a reload."
     },
     {
       "id": "sidebar.plugin-row-slots",
@@ -4759,7 +4763,7 @@
         "web/src/components/plugin/PluginSlots.tsx",
         "web/src/lib/acpConfigOptions.ts"
       ],
-      "notes": "#6990: on a touch-only phone width (under 768px) the footer collapses Mode and the config controls into a mode chip and an Options chip that open bottom sheets, and a + button opens an Add to your message sheet: Attach (enabled while the agent takes attachments, with the accepted kinds), Mention a file and Run a command (both insert @ or / at the caret), then a From plugins group of the plugin composer actions. The desktop footer keeps @, / and the paperclip, and the mic stays beside + on a phone. Sheets render in a portal on body, so the composer collapse tab neither stacks over them nor makes them inert. Mode and Options sheets reuse the mode channel and config option setters, keep the confirmed value while a pick is pending, lock the provider mid-turn, show the plan line with usage and sign-in, and link to Settings > New Sessions. Each Session seeds a baseline from the first reported values seen in this page load; rows that differ read Changed since you opened this and the Options chip carries a dot until they return; permanent deletion clears the baseline. Chips, the + and mic buttons, and the defaults link meet the 44px phone tap target; at 390px the footer stays on one row with a long mode name and a mid-turn Stop and Send, and the mode chip truncates to fit. A logged-out Agent keeps its sign-in button in the footer, and the sign-in panel stays inside the viewport over a short sheet. The Send/Stop slot swap and 320px mid-turn layout are deferred to the rest of the + menu part of #6990. Sheets close on swipe down, backdrop tap and Escape, and return focus to their chip. Desktop, fine-pointer and wide touch layouts keep the existing footer; the pure row and baseline model is unit tested."
+      "notes": "#6990: on a touch-only phone width (under 768px) the footer collapses Mode and the config controls into a mode chip and an Options chip that open bottom sheets, and a + button opens an Add to your message sheet: Attach (enabled while the agent takes attachments, with the accepted kinds), Mention a file and Run a command (both insert @ or / at the caret), Voice mode, then a From plugins group of the plugin composer actions. The desktop footer keeps @, / and the paperclip, and Voice mode sits in the + sheet on a phone, so that dictation fits the row beside Stop. Sheets render in a portal on body, so the composer collapse tab neither stacks over them nor makes them inert. Mode and Options sheets reuse the mode channel and config option setters, keep the confirmed value while a pick is pending, lock the provider mid-turn, show the plan line with usage and sign-in, and link to Settings > New Sessions. Each Session seeds a baseline from the first reported values seen in this page load; rows that differ read Changed since you opened this and the Options chip carries a dot until they return; permanent deletion clears the baseline. Chips, the + and mic buttons, and the defaults link meet the 44px phone tap target; at 390px and 360px the footer stays on one row with a long mode name and a mid-turn Stop, microphone and Send, with the Send later arrow left out mid-turn, and the mode chip truncates to fit. A logged-out Agent keeps its sign-in button in the footer, and the sign-in panel stays inside the viewport over a short sheet. The Send/Stop slot swap and 320px mid-turn layout are deferred to the rest of the + menu part of #6990. Sheets close on swipe down, backdrop tap and Escape, and return focus to their chip. Desktop, fine-pointer and wide touch layouts keep the existing footer; the pure row and baseline model is unit tested."
     },
     {
       "id": "acp.model-default",
@@ -5575,7 +5579,7 @@
         "web/src/components/acp/AdapterCard.tsx",
         "web/src/components/acp/StructuredView.tsx"
       ],
-      "notes": "On the iPhone 13 profile the stopped and out-of-date adapter cards each show as the transcript's last item, below the floating header and above the composer, with no sideways scroll, and Start spawns the Worker there. The adapter card, installable or not, shows its title and both actions in one row between header and composer on arrival without scrolling, and its steps open under Details and scroll into view. A refused Start still says so when the card comes back (#6872)."
+      "notes": "On the iPhone 13 profile the stopped and out-of-date adapter cards each show as the transcript's last item, below the header and above the composer, with no sideways scroll, and Start spawns the Worker there. The adapter card, installable or not, shows its title and both actions in one row between header and composer on arrival without scrolling, and its steps open under Details and scroll into view. A refused Start still says so when the card comes back (#6872)."
     },
     {
       "id": "acp.state-card-offline",
@@ -7626,7 +7630,15 @@
         "src/lib/__tests__/wakeLock.test.ts"
       ],
       "components": ["web/src/components/acp/VoiceMode.tsx", "web/src/lib/wakeLock.ts"],
-      "notes": "The composer microphone opens a foreground hands-free loop over the Web Speech API: recognized speech is sent once the speaker has been quiet briefly, with an optional remember-in-browser Send when I pause toggle that restores the review-and-tap confirm step, the finished turn's reply is filtered (code, tables, links and paths become short cues) and chunked before speaking, and speaking returns the loop to listening. Auto-send stays suspended while the words on screen still end in a provisional suffix, and a phrase the engine never finalized is offered for review instead of being sent as its prefix. A blocked microphone, an offline session, a refused send, a cleared receipt, a removed or cleared queued command, or a turn with nothing speakable ends or re-arms the loop with the right state; a refusal after the send cleared the banner it replaced is reported as this turn's failure. The loop goes quiet while the page is hidden or the session view is covered, holding the reply until the panel is back in front, and a command queued behind a running turn waits for its own prompt to land and finish instead of reading the earlier turn, reading only the turn its own prompt starts even when a later prompt's reply lands first or replay renumbers the transcript. The panel holds a screen wake lock while the loop runs and its session is on screen, taken again after the page hides and returns, and a browser without the API or one that rejects the request still runs the loop. See docs/structured-view/interface.md#voice-mode."
+      "notes": "The composer's waveform button, on a phone Voice mode in the + sheet, opens a foreground hands-free loop over the Web Speech API: recognized speech is sent once the speaker has been quiet briefly, with an optional remember-in-browser Send when I pause toggle that restores the review-and-tap confirm step, the finished turn's reply is filtered (code, tables, links and paths become short cues) and chunked before speaking, and speaking returns the loop to listening. Auto-send stays suspended while the words on screen still end in a provisional suffix, and a phrase the engine never finalized is offered for review instead of being sent as its prefix. A blocked microphone, an offline session, a refused send, a cleared receipt, a removed or cleared queued command, or a turn with nothing speakable ends or re-arms the loop with the right state; a refusal after the send cleared the banner it replaced is reported as this turn's failure. The loop goes quiet while the page is hidden or the session view is covered, holding the reply until the panel is back in front, and a command queued behind a running turn waits for its own prompt to land and finish instead of reading the earlier turn, reading only the turn its own prompt starts even when a later prompt's reply lands first or replay renumbers the transcript. The panel holds a screen wake lock while the loop runs and its session is on screen, taken again after the page hides and returns, and a browser without the API or one that rejects the request still runs the loop. See docs/structured-view/interface.md#voice-mode."
+    },
+    {
+      "id": "acp.dictation",
+      "kind": "vitest",
+      "risk": "medium",
+      "specs": ["src/components/acp/Composer.test.tsx", "src/lib/acpDrafts.test.ts"],
+      "components": ["web/src/components/acp/Composer.tsx", "web/src/hooks/useDictation.ts"],
+      "notes": "While the composer's microphone listens and until the final text is in the field, neither Enter nor Send sends, also mid-turn. Sending takes a failed dictation's Try again away. The agent's Stop stays, Escape ends dictation before it leaves a recalled message, leaving it or a Clear drops a pending final text and Try again, submitting the Speech server's setup saves no recalled message, and dictated text leaves a newer draft another tab stored, kept on the page and counted as a draft until Send. A Send later saved during a recording leaves the box and Try again to it, and a Send waiting on Clear goes once a dictation that changed nothing ends. terminal.dictation covers the recording itself."
     },
     {
       "id": "acp.voice-mode-read-only",
@@ -7634,7 +7646,7 @@
       "risk": "medium",
       "specs": ["tests/voice-read-only.spec.ts"],
       "components": ["web/src/components/acp/StructuredView.tsx", "web/src/components/acp/VoiceMode.tsx"],
-      "notes": "A read-only server still draws the composer microphone, and opening the panel says the dashboard cannot send a command instead of listening: recognition is never started and no prompt is sent. acp.voice-mode covers the loop itself."
+      "notes": "A read-only server still draws the composer's voice mode button, and opening the panel says the dashboard cannot send a command instead of listening: recognition is never started and no prompt is sent. acp.voice-mode covers the loop itself."
     },
     {
       "id": "acp.voice-mode-refused-send",

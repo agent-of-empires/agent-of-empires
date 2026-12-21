@@ -12,7 +12,9 @@ use super::notifications::{now_ms, Shared};
 use crate::acp::acp_client::config_options::map_acp_config_option;
 use crate::acp::acp_client::lifecycle::ASYNC_AGENT_LAUNCHED;
 use crate::acp::acp_client::session_identity::Delegation;
-use crate::acp::acp_client::tool_context::update_tool_context_cache;
+use crate::acp::acp_client::tool_context::{
+    apply_restored_presentation, restore_presentation, update_tool_context_cache,
+};
 use crate::acp::acp_client::tool_output::preview_args;
 use crate::acp::acp_client::update_events::map_update_to_events;
 use crate::acp::acp_client::watchdog::OFF_PROTOCOL_WORK_GRACE_FLOOR;
@@ -426,6 +428,7 @@ impl Shared {
                 started_at: crate::time::Timestamp::now(),
                 parent_tool_call_id: outer,
                 memory_recall: None,
+                tool_presentation: None,
                 diffs: Vec::new(),
             },
         })
@@ -536,7 +539,19 @@ impl Shared {
                     .get(child.0.as_ref())
                     .and_then(|record| record.parent_tool_call_id.clone());
                 let source = tool.clone();
-                for mut event in map_update_to_events(tool, self.profile) {
+                let restored = restore_presentation(
+                    &self.tool_context_cache,
+                    &self.tool_presentations,
+                    &source,
+                );
+                let mut events = map_update_to_events(
+                    tool,
+                    self.profile,
+                    self.aoe.handled(),
+                    &self.tool_presentations,
+                );
+                apply_restored_presentation(&mut events, restored);
+                for mut event in events {
                     match &mut event {
                         Event::ToolCallStarted { tool_call } => {
                             if tool_call.parent_tool_call_id.is_none() {

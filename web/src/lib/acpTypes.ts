@@ -35,8 +35,31 @@ export interface ToolCall {
   /** Parent `Task` call for sub-agent tool calls. */
   parent_tool_call_id?: string;
   memory_recall?: MemoryRecall | null;
+  /** Header the card renders from; absent for a tool no profile or agent described. */
+  tool_presentation?: ToolPresentation | null;
   /** Structured diffs from ACP `ToolCallContent::Diff` (Codex `apply_patch`); preferred over the args shape. */
   diffs?: DiffPreview[] | null;
+}
+
+export interface ToolPresentation {
+  /** A lucide kebab-case name; an unknown one renders the default icon. */
+  icon?: string;
+  label?: string;
+  primary?: string;
+  chips?: string[];
+  role?: "todo_list" | "workflow";
+  /** Input arguments the card leaves out of its input block. */
+  omit_args?: string[];
+  /** Built by AoE rather than sent by the agent; never replaces the agent's own header. */
+  synthesized?: true;
+}
+
+/** Newer wins, except a synthesized header never replaces one the agent sent. */
+export function mergeToolPresentation(
+  incoming: ToolPresentation | null | undefined,
+  prev: ToolPresentation | null | undefined,
+): ToolPresentation | null | undefined {
+  return incoming?.synthesized && prev && !prev.synthesized ? prev : (incoming ?? prev);
 }
 
 export interface MemoryRecall {
@@ -131,6 +154,8 @@ export interface ApprovalOption {
   option_id: string;
   name: string;
   kind: ApprovalOptionKind;
+  /** Markdown shown while the option is focused. */
+  preview?: string | null;
 }
 
 export interface Approval {
@@ -379,6 +404,9 @@ export type AcpEvent =
         started_at?: string | null;
         /** A non-empty list replaces the card's diffs; null leaves them untouched. */
         diffs?: DiffPreview[] | null;
+        /** Adopted only while the call has no parent yet. */
+        parent_tool_call_id?: string | null;
+        tool_presentation?: ToolPresentation | null;
       };
     }
   | { ApprovalRequested: { approval: Approval } }
@@ -2266,6 +2294,7 @@ function mergeToolStart(prev: ToolCall, incoming: ToolCall): ToolCall {
     diffs: incoming.diffs && incoming.diffs.length > 0 ? incoming.diffs : prev.diffs,
     parent_tool_call_id: incoming.parent_tool_call_id ?? prev.parent_tool_call_id,
     memory_recall: incoming.memory_recall ?? prev.memory_recall,
+    tool_presentation: mergeToolPresentation(incoming.tool_presentation, prev.tool_presentation),
   };
 }
 

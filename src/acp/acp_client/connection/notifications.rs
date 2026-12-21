@@ -23,8 +23,8 @@ use crate::acp::acp_client::rate_limit::{record_rate_limit_report, AgentTurnText
 use crate::acp::acp_client::session_identity::{Admitted, SessionIngress};
 use crate::acp::acp_client::session_sandbox::SessionSandbox;
 use crate::acp::acp_client::tool_context::{
-    restore_wake_tool_title, shell_command, update_tool_context_cache, ToolCallContextCache,
-    ToolContextCache,
+    apply_restored_presentation, restore_presentation, restore_wake_tool_title, shell_command,
+    update_tool_context_cache, ToolCallContextCache, ToolContextCache,
 };
 use crate::acp::acp_client::transcript_filter::{is_transcript_event, transcript_event_kind};
 use crate::acp::acp_client::turns::TurnTracker;
@@ -110,6 +110,8 @@ pub(super) struct Shared {
     pub(super) agent_turn_text: std::sync::Mutex<AgentTurnText>,
     compaction: std::sync::Mutex<CompactionTracker>,
     pub(super) tool_context_cache: ToolContextCache,
+    /// Card headers for calls whose envelope carries none.
+    pub(super) tool_presentations: Arc<crate::acp::agent_profiles::ToolPresentations>,
     /// Merged snapshot per subagent session; see `subagents.rs`.
     pub(super) subagents: std::sync::Mutex<HashMap<String, SubagentRecord>>,
     /// Children the load replayed, in order, merged into `subagents` and
@@ -190,6 +192,11 @@ impl Shared {
             agent_turn_text: Default::default(),
             compaction: Default::default(),
             tool_context_cache: Arc::new(std::sync::Mutex::new(ToolCallContextCache::default())),
+            tool_presentations: state
+                .tool_presentations
+                .get()
+                .cloned()
+                .unwrap_or_else(|| Arc::new(profile.execution.tool_presentations.clone())),
             subagents: Default::default(),
             replayed_children: Default::default(),
             logged_subagents: Default::default(),
@@ -572,15 +579,23 @@ impl Shared {
         }
         let restored_title =
             restore_wake_tool_title(&self.tool_context_cache, &notification.update);
-        let restored_wake_event = restored_title
-            .as_deref()
-            .and_then(|title| restored_wake_tool_event(self.profile, &notification.update, title));
+        let handled = self.aoe.handled();
+        // An untitled update may bring the input a declared card header reads.
+        let restored_presentation = restore_presentation(
+            &self.tool_context_cache,
+            &self.tool_presentations,
+            &notification.update,
+        );
+        let restored_wake_event = restored_title.as_deref().and_then(|title| {
+            restored_wake_tool_event(self.profile, handled, &notification.update, title)
+        });
         // `epoch` is the prompt current when the frame arrived, so its signals
         // belong to that prompt even if the frame was held.
         let (lifecycle, wakeup) = classify_watchdog_notification_signals(
             &notification.update,
             restored_title.as_deref(),
             self.profile,
+            handled,
             suppressing,
         );
         if lifecycle.is_some() || wakeup.is_some() {
@@ -621,8 +636,14 @@ impl Shared {
             || !user_echo
             || self.seed_user_replay.load(Ordering::Relaxed)
         {
-            events.extend(map_update_to_events(notification.update, self.profile));
+            events.extend(map_update_to_events(
+                notification.update,
+                self.profile,
+                handled,
+                &self.tool_presentations,
+            ));
         }
+        apply_restored_presentation(&mut events, restored_presentation);
         // The event log is seeded from a conversation that predates it. The replay may
         // outlast the reply, so this holds until the first local prompt.
         if self.seed_user_replay.load(Ordering::Relaxed) {
@@ -645,10 +666,6 @@ impl Shared {
         .await;
         for mut event in events {
             if failed_main_turn && matches!(event, Event::ThinkingStarted) {
-                continue;
-            }
-            // A proxy ends a monitor by its call id, which Claude's own task id must not replace.
-            if self.aoe.is_proxied() && matches!(event, Event::MonitorTaskStarted { .. }) {
                 continue;
             }
             if let Event::BackgroundAgentLaunched {
@@ -809,6 +826,7 @@ impl Shared {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::acp::aoe_meta::Primitive;
     use agent_client_protocol::v1::schema::{ContentChunk, SessionNotification, TextContent};
 
     fn echo_shared(prompt_in_flight: bool) -> (Shared, mpsc::Receiver<Event>) {
@@ -903,7 +921,12 @@ mod tests {
             json!({"command": "tail -f log", "persistent": true}),
         ] {
             let (shared, mut event_rx) = echo_shared(false);
-            shared.aoe.begin_connection(true);
+            shared.aoe.begin_connection(
+                true,
+                [Primitive::Monitor, Primitive::BackgroundTask]
+                    .into_iter()
+                    .collect(),
+            );
             let tmp = tempfile::tempdir().unwrap();
             let store = crate::acp::event_store::EventStore::open(&tmp.path().join("acp.db"), 1000)
                 .unwrap();
@@ -916,14 +939,14 @@ mod tests {
             let end = |id: &str| json!({"id": id, "state": "ended"});
             let mut waits = Vec::new();
             for update in [
-                call("other", json!({"v": 3, "key": "k1", "monitor": {}})),
+                call("other", json!({"v": 4, "key": "k1", "monitor": {}})),
                 call(
                     "short",
-                    json!({"v": 3, "key": "k2", "monitor": {}, "background_task": end("short")}),
+                    json!({"v": 4, "key": "k2", "monitor": {}, "background_task": end("short")}),
                 ),
                 json!({
                     "sessionUpdate": "tool_call_update", "toolCallId": "other",
-                    "_meta": {"aoe": {"v": 3, "key": "k3", "background_task": end("other")}},
+                    "_meta": {"aoe": {"v": 4, "key": "k3", "background_task": end("other")}},
                 }),
             ] {
                 waits.push(waits_after(&shared, &mut event_rx, &store, [update]).await);
@@ -945,7 +968,14 @@ mod tests {
         use serde_json::json;
         for proxied in [true, false] {
             let (shared, mut event_rx) = echo_shared(false);
-            shared.aoe.begin_connection(proxied);
+            shared.aoe.begin_connection(
+                proxied,
+                proxied
+                    .then_some([Primitive::Monitor, Primitive::BackgroundTask])
+                    .into_iter()
+                    .flatten()
+                    .collect(),
+            );
             let tmp = tempfile::tempdir().unwrap();
             let store = crate::acp::event_store::EventStore::open(&tmp.path().join("acp.db"), 1000)
                 .unwrap();
@@ -956,7 +986,7 @@ mod tests {
                 });
                 if proxied {
                     update["_meta"] = json!({"aoe": {
-                        "v": 3, "key": format!("arm-{call}"), "monitor": {"description": "log"},
+                        "v": 4, "key": format!("arm-{call}"), "monitor": {"description": "log"},
                     }});
                 }
                 update
@@ -976,7 +1006,7 @@ mod tests {
                     return json!({
                         "sessionUpdate": "tool_call_update", "toolCallId": call,
                         "_meta": {"aoe": {
-                            "v": 3, "key": format!("end-{call}"),
+                            "v": 4, "key": format!("end-{call}"),
                             "background_task": {"id": call, "state": "ended"},
                         }},
                     });

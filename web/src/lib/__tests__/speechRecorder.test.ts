@@ -1,8 +1,11 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { transcribeSpeech, type SpeechText } from "../api";
-import { settledLength, startRecorder } from "../speechRecorder";
+import { settledLength, startRecorder, type SpeechPolicy } from "../speechRecorder";
 
 vi.mock("../api");
+
+const CLOUD: SpeechPolicy = { provider: "elevenlabs", live: false };
+const OWN: SpeechPolicy = { provider: "own", live: true };
 
 afterEach(() => {
   vi.useRealTimers();
@@ -24,7 +27,7 @@ it("gives up on a sound input that never starts, and closes the microphone", asy
   );
   const started = expect(
     startRecorder(
-      { hints: [], live: () => false, signal: new AbortController().signal },
+      { hints: [], policy: async () => CLOUD, signal: new AbortController().signal },
       { onDraft: () => {}, onEnded: () => {} },
     ),
   ).rejects.toThrow("The sound did not start.");
@@ -50,7 +53,7 @@ it("closes the microphone at once when cancelled while it opens", async () => {
   );
   const abort = new AbortController();
   const started = startRecorder(
-    { hints: [], live: () => false, signal: abort.signal },
+    { hints: [], policy: async () => CLOUD, signal: abort.signal },
     { onDraft: () => {}, onEnded: () => {} },
   );
   await vi.waitFor(() => expect(addModule).toHaveBeenCalled());
@@ -68,6 +71,8 @@ function fakeMicrophone() {
   const port = { onmessage: (_: { data: Float32Array }) => {} };
   let encoded = Promise.resolve();
   const answers: PromiseWithResolvers<SpeechText>[] = [];
+  /** How many blocks each request holds. */
+  const sizes: number[] = [];
   const media = { getTracks: () => [], getAudioTracks: () => [] };
   vi.stubGlobal("navigator", { mediaDevices: { getUserMedia: async () => media } });
   vi.stubGlobal("document", { addEventListener: () => {}, removeEventListener: () => {} });
@@ -90,7 +95,10 @@ function fakeMicrophone() {
   vi.stubGlobal(
     "OfflineAudioContext",
     class {
-      createBuffer = () => ({ copyToChannel: () => {} });
+      createBuffer = (_: number, samples: number) => {
+        sizes.push(samples / 2048);
+        return { copyToChannel: () => {} };
+      };
       createBufferSource = () => ({ connect: () => {}, start: () => {} });
       startRendering = () => encoded.then(() => ({ getChannelData: () => new Float32Array(1) }));
     },
@@ -98,13 +106,11 @@ function fakeMicrophone() {
   vi.mocked(transcribeSpeech).mockImplementation(() => answers[answers.push(Promise.withResolvers()) - 1]!.promise);
   return {
     answers,
+    sizes,
     /** Holds the encoding of every piece until `done`. */
     hold: (done: Promise<void>) => (encoded = done),
-    open: () =>
-      startRecorder(
-        { hints: [], live: () => false, signal: new AbortController().signal },
-        { onDraft: () => {}, onEnded: () => {} },
-      ),
+    open: (policy = async (): Promise<SpeechPolicy | null> => CLOUD, onEnded = () => {}) =>
+      startRecorder({ hints: [], policy, signal: new AbortController().signal }, { onDraft: () => {}, onEnded }),
     /** A second of speech, then a pause that ends a piece when `pause`. */
     speak: (pause: boolean) =>
       [...Array(8).fill(0.2), ...Array(pause ? 6 : 0).fill(0)].forEach((level) =>
@@ -131,6 +137,7 @@ it("refuses a second recording until the first ends, and starts no request after
 
   const stopped = await mic.open();
   mic.speak(true);
+  await settle();
   mic.speak(false);
   const final = stopped.stop()!();
   await vi.waitFor(() => expect(transcribeSpeech).toHaveBeenCalledTimes(2));
@@ -159,6 +166,68 @@ it("at Stop a cloud provider gets the rest at once and failed pieces again one a
   mic.answers[4]!.resolve({ ok: true, text: "clippy" });
   mic.answers[2]!.resolve({ ok: true, text: "now" });
   expect(await final).toEqual({ ok: true, text: "run clippy now" });
+});
+
+it("sends nothing before it knows the provider, then each second once to a cloud one", async () => {
+  const mic = fakeMicrophone();
+  const known = Promise.withResolvers<SpeechPolicy>();
+  const recorder = await mic.open(() => known.promise);
+  mic.speak(true);
+  mic.speak(true);
+  await settle();
+  expect(transcribeSpeech).not.toHaveBeenCalled();
+
+  known.resolve(CLOUD);
+  await vi.waitFor(() => expect(transcribeSpeech).toHaveBeenCalledOnce());
+  mic.answers[0]!.resolve({ ok: true, text: "run clippy" });
+  mic.speak(false);
+  const final = recorder.stop()!();
+  await vi.waitFor(() => expect(transcribeSpeech).toHaveBeenCalledTimes(2));
+  mic.answers[1]!.resolve({ ok: true, text: "now" });
+  expect(await final).toEqual({ ok: true, text: "run clippy now" });
+  expect(mic.sizes).toEqual([27, 9]);
+});
+
+it("sends nothing at Stop when the provider stayed unknown; only Try again asks for it", async () => {
+  const mic = fakeMicrophone();
+  const recorder = await mic.open(vi.fn(async () => CLOUD as SpeechPolicy | null).mockResolvedValueOnce(null));
+  mic.speak(true);
+  const final = recorder.stop()!;
+  expect(await final()).toMatchObject({ ok: false });
+  expect(transcribeSpeech).not.toHaveBeenCalled();
+
+  const again = final();
+  await vi.waitFor(() => expect(transcribeSpeech).toHaveBeenCalledOnce());
+  mic.answers[0]!.resolve({ ok: true, text: "run clippy" });
+  expect(await again).toEqual({ ok: true, text: "run clippy" });
+});
+
+it("ends at a switch of the provider; only Try again asks the new one, for the sound without text", async () => {
+  const CHANGED = { ok: false, code: "speech_changed", message: null } as const;
+  const mic = fakeMicrophone();
+  const onEnded = vi.fn();
+  const recorder = await mic.open(vi.fn(async () => CLOUD).mockResolvedValueOnce(OWN), onEnded);
+  const askedOf = () => vi.mocked(transcribeSpeech).mock.calls.map(([, , provider]) => provider);
+  mic.speak(true);
+  await vi.waitFor(() => expect(askedOf()).toEqual(["own"]));
+  mic.answers[0]!.resolve({ ok: true, text: "run" });
+  await settle();
+  mic.speak(true);
+  await vi.waitFor(() => expect(askedOf()).toEqual(["own", "own"]));
+  mic.answers[1]!.resolve(CHANGED);
+  await vi.waitFor(() => expect(onEnded).toHaveBeenCalledOnce());
+
+  const final = recorder.stop()!;
+  const refused = final();
+  await vi.waitFor(() => expect(askedOf()).toEqual(["own", "own", "own"]));
+  mic.answers[2]!.resolve(CHANGED);
+  expect(await refused).toEqual(CHANGED);
+
+  const again = final();
+  await vi.waitFor(() => expect(askedOf().slice(3)).toEqual(["elevenlabs"]));
+  mic.answers[3]!.resolve({ ok: true, text: "clippy" });
+  expect(await again).toEqual({ ok: true, text: "run clippy" });
+  expect(mic.sizes[3]).toBe(mic.sizes[1]);
 });
 
 it.each([
