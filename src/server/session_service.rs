@@ -345,24 +345,41 @@ pub(crate) enum QueueRoom {
     Full,
 }
 
-/// How many withdrawn removal tokens the Daemon remembers, across Sessions.
-const WITHDRAWN_REMOVALS_KEPT: usize = 4096;
+/// How many removal tokens the Daemon remembers, across Sessions.
+const REMOVAL_TOKENS_KEPT: usize = 4096;
 
-/// The newest withdrawn removal tokens. A token names one DELETE, so it is refused whatever row
-/// or Session it names.
+/// What became of a removal token, by (Session, token).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RemovalToken {
+    /// Withdrawn by keep: a DELETE carrying it is refused.
+    Withdrawn,
+    /// Its DELETE took the row out of the queue.
+    Removed,
+}
+
+/// The newest removal tokens.
 #[derive(Default)]
 pub(crate) struct WithdrawnRemovals {
-    order: std::collections::VecDeque<String>,
-    tokens: std::collections::HashSet<String>,
+    order: std::collections::VecDeque<(String, String)>,
+    tokens: HashMap<(String, String), RemovalToken>,
 }
 
 impl WithdrawnRemovals {
-    fn withdraw(&mut self, token: String) {
-        if !self.tokens.insert(token.clone()) {
+    fn get(&self, session: &str, token: &str) -> Option<RemovalToken> {
+        self.tokens
+            .get(&(session.to_owned(), token.to_owned()))
+            .copied()
+    }
+
+    /// Records what became of a token the Daemon has not seen.
+    fn record(&mut self, session: &str, token: String, what: RemovalToken) {
+        let key = (session.to_owned(), token);
+        if self.tokens.contains_key(&key) {
             return;
         }
-        self.order.push_back(token);
-        if self.order.len() > WITHDRAWN_REMOVALS_KEPT {
+        self.tokens.insert(key.clone(), what);
+        self.order.push_back(key);
+        if self.order.len() > REMOVAL_TOKENS_KEPT {
             if let Some(oldest) = self.order.pop_front() {
                 self.tokens.remove(&oldest);
             }
@@ -3016,8 +3033,8 @@ impl SessionService {
             self.withdrawn_removals
                 .lock()
                 .expect("withdrawn removals mutex poisoned")
-                .tokens
-                .contains(token)
+                .get(id, token)
+                == Some(RemovalToken::Withdrawn)
         }) {
             return Ok(QueuedRemoval::Withdrawn);
         }
@@ -3035,6 +3052,13 @@ impl SessionService {
         };
         // A single removal can reach the Daemon before the pending enqueue.
         self.clear_prompt_ids(id, &[prompt_id]).await?;
+        if let (true, Some(token)) = (present, removal) {
+            // A held row keeps its DeliveryUnknown receipt, so keep learns of the removal here.
+            self.withdrawn_removals
+                .lock()
+                .expect("withdrawn removals mutex poisoned")
+                .record(id, token.to_owned(), RemovalToken::Removed);
+        }
         Ok(if present {
             QueuedRemoval::Removed
         } else {
@@ -3053,15 +3077,19 @@ impl SessionService {
         let Some(_submission) = self.prompt_submission_for_session(id).await else {
             return KeptRow::default();
         };
-        {
+        let removed = {
             let mut withdrawn = self
                 .withdrawn_removals
                 .lock()
                 .expect("withdrawn removals mutex poisoned");
+            let removed = removals
+                .iter()
+                .any(|token| withdrawn.get(id, token) == Some(RemovalToken::Removed));
             for token in removals {
-                withdrawn.withdraw(token);
+                withdrawn.record(id, token, RemovalToken::Withdrawn);
             }
-        }
+            removed
+        };
         let instances = self.instances.read().await;
         let Some(inst) = instances.iter().find(|inst| inst.id == id) else {
             return KeptRow::default();
@@ -3070,10 +3098,11 @@ impl SessionService {
         KeptRow {
             queued,
             cleared: !queued
-                && matches!(
-                    prompt_receipt(inst, &prompt_id),
-                    Some(PromptReceipt::Cleared)
-                ),
+                && (removed
+                    || matches!(
+                        prompt_receipt(inst, &prompt_id),
+                        Some(PromptReceipt::Cleared)
+                    )),
         }
     }
 
@@ -5980,7 +6009,7 @@ mod tests {
 
         assert_eq!(
             reopened
-                .remove_queued_prompt(id, "reset".into(), None)
+                .remove_queued_prompt(id, "reset".into(), Some("r1"))
                 .await
                 .unwrap(),
             QueuedRemoval::Removed
@@ -5989,6 +6018,16 @@ mod tests {
             reopened.prompt_admission(id, "reset").await,
             Some(PromptAdmission::Recorded(PromptReceipt::DeliveryUnknown))
         ));
+        // The receipt says nothing of the removal; its token does.
+        assert_eq!(
+            reopened
+                .keep_queued_prompt(id, "reset".into(), vec!["r1".into()])
+                .await,
+            KeptRow {
+                queued: false,
+                cleared: true
+            }
+        );
         reopened.drain_queued_prompts_once(id).await;
         reopened.acp_supervisor.test_flush_worker_commands(id).await;
         assert_eq!(*commands.lock().unwrap(), ["prompt"]);
@@ -8631,14 +8670,15 @@ blocked_markers = ["reached the concurrent session limit"]
     #[test]
     fn withdrawn_removals_keep_only_the_newest() {
         let mut withdrawn = WithdrawnRemovals::default();
-        for i in 0..=WITHDRAWN_REMOVALS_KEPT {
-            withdrawn.withdraw(i.to_string());
+        for i in 0..=REMOVAL_TOKENS_KEPT {
+            withdrawn.record("s", i.to_string(), RemovalToken::Withdrawn);
         }
-        withdrawn.withdraw("1".into());
-        assert!(!withdrawn.tokens.contains("0"));
-        assert!(withdrawn.tokens.contains("1"));
-        assert_eq!(withdrawn.order.len(), WITHDRAWN_REMOVALS_KEPT);
-        assert_eq!(withdrawn.tokens.len(), WITHDRAWN_REMOVALS_KEPT);
+        withdrawn.record("s", "1".into(), RemovalToken::Removed);
+        assert_eq!(withdrawn.get("s", "0"), None);
+        assert_eq!(withdrawn.get("s", "1"), Some(RemovalToken::Withdrawn));
+        assert_eq!(withdrawn.get("t", "1"), None);
+        assert_eq!(withdrawn.order.len(), REMOVAL_TOKENS_KEPT);
+        assert_eq!(withdrawn.tokens.len(), REMOVAL_TOKENS_KEPT);
     }
 
     #[tokio::test]
