@@ -362,9 +362,19 @@ fn launch_config_mounts(
     declared: Option<&Declaration>,
 ) -> std::borrow::Cow<'static, [AgentConfigMount]> {
     let rows = agent_config_mounts();
-    let Some(entry) = declared.filter(|entry| declares_bundled_mounts(entry)) else {
+    let Some(entry) = declared else {
         return rows.into();
     };
+    if !declares_bundled_mounts(entry) {
+        if let Some(field) = credential_mismatch(
+            entry.credential.as_ref(),
+            bundled_credential(&entry.tool).map(Credential::declaration),
+        ) {
+            tracing::warn!(target: "plugin.agents", tool = %entry.tool, field,
+                "ignoring a credential declaration that differs from the bundled fallback's");
+        }
+        return rows.into();
+    }
     let mut declared_rows = match pinned_declared_rows(entry) {
         Ok(declared_rows) => declared_rows,
         Err(reason) => {
@@ -1161,7 +1171,13 @@ fn sync_shared_credential(
             (None, None) => write_credential_in_place(&shared, "{}"),
             (_, None) => Ok(()),
             (existing, Some(winner)) => {
-                write_credential_in_place(&shared, &credential.merge(existing, winner))
+                let merged = credential.merge(existing, winner);
+                if merged.len() as u64 > STORE_FILE_READ_MAX {
+                    tracing::warn!(target: "session.profile", path = %shared.display(),
+                        max = STORE_FILE_READ_MAX, "Keeping the shared credential: the merge exceeds the cap");
+                    return Ok(());
+                }
+                write_credential_in_place(&shared, &merged)
             }
         }
     })?;
@@ -5624,6 +5640,43 @@ mod tests {
         fs::write(&private, "").unwrap();
         prepare();
         assert_eq!(fs::read_to_string(&shared).unwrap(), credential(300));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_merge_over_the_read_cap_keeps_the_shared_credential() {
+        let (_hook_guard, _, _application) = BaseGuard::ready();
+        let home = TempDir::new().unwrap();
+        let host = home.path().join(".claude");
+        fs::create_dir_all(&host).unwrap();
+        let mount = claude_mount_without_keychain();
+        let root = host.join(SANDBOX_PRIVATE_SUBDIR);
+        let store = root.join("aaaaaaaaaaaaaaaa");
+        let shared = root.join(".credentials.json");
+        fs::create_dir_all(&store).unwrap();
+        // Each input fits the cap; the subtree spliced into the siblings does not.
+        let half = (STORE_FILE_READ_MAX as usize / 2) + 1024;
+        let sibling = serde_json::json!({
+            "claudeAiOauth": serde_json::from_str::<serde_json::Value>(&credential(100)).unwrap()["claudeAiOauth"],
+            "mcpOAuth": "x".repeat(half),
+        })
+        .to_string();
+        fs::create_dir_all(&root).unwrap();
+        fs::write(&shared, &sibling).unwrap();
+        let mut winner: serde_json::Value = serde_json::from_str(&credential(300)).unwrap();
+        winner["claudeAiOauth"]["pad"] = "y".repeat(half).into();
+        fs::write(store.join(".credentials.json"), winner.to_string()).unwrap();
+        prepare_owned_fixture_from(
+            &mount,
+            host.clone(),
+            store,
+            home.path(),
+            CredentialFold::Freshest,
+            &crate::session::config::SessionConfig::default(),
+            home.path(),
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(&shared).unwrap(), sibling);
     }
 
     #[test]
