@@ -66,7 +66,7 @@ interface Props {
   /** Sessions that need you, counted as the sidebar headers count them; the sidebar toggle shows it while the
    *  sidebar is hidden. */
   needsYouCount: number;
-  /** When true, render a "DEV" badge (in the `status-waiting` amber) in the right-hand status zone so debug builds
+  /** When true, render a "DEV" badge (in the `status-warning` amber) in the right-hand status zone so debug builds
    *  (port 8081 / `aoe_dev_` tmux / `~/.agent-of-empires-dev/`) are visually distinct from release builds at a
    *  glance, including in PWA installs where the port is not visible in the window chrome. */
   isDevBuild: boolean;
@@ -393,7 +393,7 @@ export function TopBar({
         <SandboxPullChip />
         {isDevBuild && (
           <span
-            className={`font-mono text-[11px] md:text-meta px-1.5 py-0.5 rounded-full bg-status-waiting/15 text-status-waiting ring-1 ring-status-waiting/30 ${
+            className={`font-mono text-[11px] md:text-meta px-1.5 py-0.5 rounded-full bg-status-warning/15 text-status-warning ring-1 ring-status-warning/30 ${
               phoneFloat ? "max-md:hidden" : ""
             }`}
             title="Debug build (cfg!(debug_assertions)); distinguishes the dev instance from a concurrent release build. See issue #1055."
