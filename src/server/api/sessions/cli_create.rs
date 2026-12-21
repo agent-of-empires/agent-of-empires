@@ -75,18 +75,26 @@ pub(crate) fn resolve_cli_parent<'a>(
     Ok(parent)
 }
 
+/// `custom_agents` are the runnable ones: those with a command.
 pub(crate) fn unknown_agent_message<'a>(
     description: &str,
-    custom_agents: impl Iterator<Item = &'a str>,
+    registry: &'a crate::plugin::PluginRegistry,
+    custom_agents: impl Iterator<Item = &'a str> + Clone,
 ) -> String {
     let mut names = crate::agents::agent_names();
+    names.extend(
+        crate::plugin::agent_integration::catalog(
+            registry,
+            crate::agents::builtin_tool_names(),
+            custom_agents.clone(),
+        )
+        .iter()
+        .map(|agent| agent.tool),
+    );
     names.extend(custom_agents);
     names.sort_unstable();
     names.dedup();
-    format!(
-        "{description}\nSupported built-in and configured custom agents: {}",
-        names.join(", ")
-    )
+    format!("{description}\nSupported agents: {}", names.join(", "))
 }
 
 struct InheritedSandbox {
@@ -512,7 +520,8 @@ fn resolve_host_creation(
     let unknown_tool = |description: &str| {
         unknown_agent_message(
             description,
-            config.session.custom_agents.keys().map(String::as_str),
+            &plugin_registry,
+            configured_custom_agents.iter().copied(),
         )
     };
     let plugin_tool = |command: &str| {
@@ -848,6 +857,45 @@ fn resolve_host_creation(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[serial_test::serial]
+    fn an_unknown_agent_lists_only_the_plugin_agents_that_can_run() {
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir();
+        for (id, tool) in [("acme.on", "helper-on"), ("acme.off", "helper-off")] {
+            let manifest = format!(
+                "id = \"{id}\"\nname = \"Helper\"\nversion = \"1.0.0\"\napi_version = 19\n\
+                 [[agent_integrations]]\ntool = \"{tool}\"\ncommand = \"{tool}\"\n"
+            );
+            crate::session::test_support::install_agent_plugin(id, &manifest);
+        }
+        crate::session::update_config(|config| {
+            config.plugins.get_mut("acme.off").unwrap().enabled = false;
+        })
+        .unwrap();
+        crate::plugin::reload_registry();
+
+        let message = unknown_agent_message(
+            "Unknown tool: nope",
+            &crate::plugin::registry(),
+            ["mine", "helper-on"].into_iter(),
+        );
+        let (_, listed) = message.split_once("Supported agents: ").unwrap();
+        let listed: Vec<_> = listed.split(", ").collect();
+        for (name, times) in [
+            ("claude", 1),
+            ("mine", 1),
+            ("helper-on", 1),
+            ("helper-off", 0),
+        ] {
+            assert_eq!(
+                listed.iter().filter(|n| **n == name).count(),
+                times,
+                "{name}"
+            );
+        }
+    }
 
     #[test]
     #[serial_test::serial]
