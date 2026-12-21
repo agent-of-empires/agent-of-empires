@@ -528,29 +528,24 @@ async fn send_terminal_message_inner(
             };
             let pane = &receipt.identity.pane_id;
             // Readiness says the box is drawn rather than that it takes input, and a declared
-            // dialog can replace the ready caption, so the plugin's blocked markers are checked
-            // during both waits: a refusal must not wait out the readiness budget.
+            // dialog can replace the ready caption, so dialogs are looked for during both waits: a
+            // refusal must not wait out the readiness budget.
             let blocked = instance.blocked_markers();
-            let is_declared =
-                |screen: &str| TerminalPromptBlocker::declared(&blocked, screen).is_some();
-            let ready = instance.ready_markers();
-            // A conversation can quote a first-run question; with the input box up it is not one.
-            let first_run = |screen: &str| {
-                let shown = screen.to_lowercase();
-                if ready.iter().any(|marker| shown.contains(marker)) {
-                    return None;
-                }
-                TerminalPromptBlocker::detect(&instance.tool, screen, || {
-                    instance.pre_trust_in_effect()
-                })
+            let dialog = |screen: &str| {
+                // With the input box drawn, a first-run question is only quoted.
+                let boxed = instance.input_line_of(screen) != crate::tmux::InputLine::Unknown;
+                let first_run = (!boxed).then(|| {
+                    TerminalPromptBlocker::detect(&instance.tool, screen, || {
+                        instance.pre_trust_in_effect()
+                    })
+                });
+                (first_run.flatten()).or_else(|| TerminalPromptBlocker::declared(&blocked, screen))
             };
             match session.wait_until_ready_in_unless(
                 pane,
                 std::time::Duration::from_secs(5),
-                &ready,
-                |screen| {
-                    first_run(screen).or_else(|| TerminalPromptBlocker::declared(&blocked, screen))
-                },
+                &instance.ready_markers(),
+                dialog,
             ) {
                 crate::tmux::ReadyIn::Blocked(blocker) => return Err(blocker.into()),
                 crate::tmux::ReadyIn::PaneGone => {
@@ -558,19 +553,13 @@ async fn send_terminal_message_inner(
                 }
                 crate::tmux::ReadyIn::Ready | crate::tmux::ReadyIn::TimedOut => {}
             }
-            let declarations = (!blocked.is_empty()).then_some(is_declared);
-            let waited = instance.wait_for_input_line_unless(
-                &session,
-                pane,
-                target.draft_wait,
-                declarations,
-            );
+            let dialogs = (instance.tool == "claude" || !blocked.is_empty()).then_some(dialog);
+            let waited =
+                instance.wait_for_input_line_unless(&session, pane, target.draft_wait, dialogs);
             match waited {
                 crate::tmux::InputLineWait::Cleared => {}
                 crate::tmux::InputLineWait::Busy => return Err(anyhow::Error::new(InputLineBusy)),
-                crate::tmux::InputLineWait::Blocked => {
-                    return Err(TerminalPromptBlocker::DeclaredBlock.into())
-                }
+                crate::tmux::InputLineWait::Blocked(blocker) => return Err(blocker.into()),
                 // The pane went unreadable, so nothing shows it is free of a dialog. Same
                 // refusal the readiness wait gives a pane it cannot reach.
                 crate::tmux::InputLineWait::Unreadable => {

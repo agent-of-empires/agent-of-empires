@@ -11,7 +11,7 @@ use tracing::{debug, info, warn};
 /// The Node major floor for every adapter.
 pub const MIN_NODE_MAJOR: u32 = 22;
 /// Minor floor, within `MIN_NODE_MAJOR`, for adapters that ship sources:
-/// `--experimental-strip-types`, which runs the bundled `aoe-agent`, arrived
+/// `--experimental-strip-types`, which runs in-tree adapter sources, arrived
 /// in 22.6.
 pub const MIN_NODE_MINOR: u32 = 6;
 

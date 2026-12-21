@@ -45,7 +45,26 @@ impl<S: BroadcastSink> Supervisor<S> {
         message: String,
         cause: Option<StartupCause>,
     ) {
-        self.publish_next(session_id, &Event::AgentStartupError { message, cause });
+        self.publish_launch_error(session_id, message, cause, false);
+    }
+
+    /// As [`Self::publish_startup_error_with_cause`]; `scheduled_wake` marks a launch that ran
+    /// only to deliver a due scheduled prompt.
+    pub fn publish_launch_error(
+        &self,
+        session_id: &str,
+        message: String,
+        cause: Option<StartupCause>,
+        scheduled_wake: bool,
+    ) {
+        self.publish_next(
+            session_id,
+            &Event::AgentStartupError {
+                message,
+                cause,
+                scheduled_wake,
+            },
+        );
     }
 
     /// Allocate a startup error's seq and queue it while `claim` holds, checked under the
@@ -59,7 +78,11 @@ impl<S: BroadcastSink> Supervisor<S> {
         cause: Option<StartupCause>,
         claim: crate::acp::startup_claim::StartupErrorClaim<'_>,
     ) -> Option<Persisted> {
-        let event = Event::AgentStartupError { message, cause };
+        let event = Event::AgentStartupError {
+            message,
+            cause,
+            scheduled_wake: false,
+        };
         #[cfg(any(test, debug_assertions))]
         super::sink::blocking_io(|| {
             crate::acp::startup_claim::retry_test_gate::BlockingGate::wait(&format!(
@@ -155,18 +178,30 @@ impl<S: BroadcastSink> Supervisor<S> {
 
     /// Record a prompt the daemon withheld, so the transcript offers it again.
     /// True only once the rejection is stored.
-    pub fn publish_prompt_rejected(&self, session_id: &str, reason: &str, text: String) -> bool {
-        publish_next_persisted(
-            self.sink.as_ref(),
-            &self.next_seqs,
-            session_id,
-            &Event::PromptRejected {
-                reason: reason.to_string(),
-                text,
-                attachments: Vec::new(),
-            },
-        )
-        .1
+    /// Stores `attachments` under the rejection's seq so a retry can reload them.
+    pub fn publish_prompt_rejected(
+        &self,
+        session_id: &str,
+        reason: &str,
+        text: String,
+        attachments: &[AttachmentBlob],
+    ) -> bool {
+        let event = Event::PromptRejected {
+            reason: reason.to_string(),
+            text,
+            attachments: attachments.iter().map(AttachmentBlob::to_ref).collect(),
+        };
+        let (seq, persisted) = publish_with_next_seq(&self.next_seqs, session_id, |seq| {
+            (
+                seq,
+                self.sink.queue_prompt(session_id, seq, attachments, &event),
+            )
+        });
+        let stored = persisted.wait();
+        if !stored {
+            self.sink.delete_attachments_for_seq(session_id, seq);
+        }
+        stored
     }
 
     pub fn publish_conversation_summary(

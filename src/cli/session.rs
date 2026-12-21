@@ -469,7 +469,7 @@ async fn set_pin(profile: &str, args: SessionIdArgs, pinned: bool) -> Result<()>
     let outcome = match (result, body) {
         (Ok(outcome), _) => outcome,
         (Err(DaemonClientError::PinSelection(error)), UpdatePinBody::Scoped { selector, .. }) => {
-            return Err(super::session_lookup_error_for_cli(error, &selector));
+            bail!("{}", error.display_for(&selector));
         }
         (
             Err(
@@ -2505,7 +2505,7 @@ async fn set_base(profile: &str, args: SetBaseArgs) -> Result<()> {
         .await
         .map_err(|error| match error {
             DaemonClientError::SetBaseSelectionRefused(refusal) => {
-                super::session_lookup_error_for_cli(refusal, &args.identifier)
+                anyhow::anyhow!("{}", refusal.display_for(&args.identifier))
             }
             DaemonClientError::SetBaseRefused(refusal) => {
                 set_base_refusal_error(refusal, args.repo.as_deref())

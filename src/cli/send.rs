@@ -6,6 +6,7 @@ use clap::Args;
 use crate::acp::client::http::PromptDispositionWire;
 use crate::acp::client::{HttpClient, HttpError};
 use crate::cli::daemon_start::require_daemon;
+use crate::server::session_service::TerminalPromptBlocker;
 use crate::session::{StartBlocked, View};
 
 #[derive(Args)]
@@ -97,12 +98,9 @@ fn refusal(error: HttpError, identifier: &str) -> anyhow::Error {
             "{identifier}'s agent is showing a dialog of its own. Answer it in the terminal, then \
              retry."
         ),
-        "agent_folder_not_trusted" | "agent_folder_trust_refused" | "agent_bypass_not_accepted" => {
-            anyhow::anyhow!(
-            "{identifier}'s agent is asking a first-run question. Answer it in the terminal, then \
-             retry."
-        )
-        }
+        "agent_folder_not_trusted" => anyhow::anyhow!(TerminalPromptBlocker::FolderNotTrusted),
+        "agent_folder_trust_refused" => anyhow::anyhow!(TerminalPromptBlocker::FolderTrustRefused),
+        "agent_bypass_not_accepted" => anyhow::anyhow!(TerminalPromptBlocker::BypassNotAccepted),
         "session_archived" => anyhow::anyhow!(StartBlocked::Archived),
         "session_trashed" => anyhow::anyhow!(StartBlocked::Trashed),
         _ => error.into(),
@@ -168,8 +166,7 @@ mod tests {
             ),
             (
                 "untrusted",
-                "untrusted's agent is asking a first-run question. Answer it in the terminal, then \
-                 retry.",
+                &TerminalPromptBlocker::FolderNotTrusted.to_string(),
             ),
             ("archived", "session is archived; unarchive it first"),
             ("trashed", "session is in trash; restore it first"),

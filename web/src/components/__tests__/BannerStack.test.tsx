@@ -65,7 +65,7 @@ import { BannerStack as Stack } from "../BannerStack";
 import { ErrorAnnouncer, ErrorCount } from "../ErrorBar";
 import { SandboxImageProvider } from "../SandboxImageProvider";
 import { TerminalComposeSheet } from "../TerminalComposeSheet";
-import { setServerDown } from "../../lib/connectionState";
+import { setAuthLockout, setServerDown } from "../../lib/connectionState";
 import { addError, clearErrors, dismissSessionErrors, setErrorsOpen, setErrorsSession } from "../../lib/errorLog";
 
 function BannerStack(props: Partial<Parameters<typeof Stack>[0]>) {
@@ -90,6 +90,7 @@ function status(): UpdateStatus {
 
 const NAMES: [RegExp, string][] = [
   [/Daemon unreachable/, "disconnected"],
+  [/Too many failed attempts/, "auth lockout"],
   [/server's settings/, "server settings"],
   [/Dashboard updated/, "dashboard updated"],
   [/Reconnected/, "reconnected"],
@@ -111,6 +112,7 @@ function shown(container: HTMLElement): string[] {
 afterEach(() => {
   cleanup();
   pushHealth = "healthy";
+  setAuthLockout(null);
   clearErrors();
   vi.useRealTimers();
 });
@@ -147,6 +149,13 @@ describe("BannerStack", () => {
       expect(shown(container), JSON.stringify({ connection, dashboard, update, sandbox, pushUnhealthy })).toEqual(want);
       unmount();
     }
+  });
+
+  it("shows an auth lockout message instead of the Daemon-down banner", () => {
+    forced = { connection: "down", dashboard: false, update: false, sandbox: false };
+    setAuthLockout({ message: "Too many failed attempts. Try again in 900 seconds.", retryAfterSecs: 900 });
+    const { container } = render(<BannerStack />);
+    expect(shown(container)).toEqual(["auth lockout"]);
   });
 
   it("shows an error above the quieter banners for 10 visible seconds, then only its number", () => {

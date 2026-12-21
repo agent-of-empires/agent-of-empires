@@ -871,13 +871,13 @@ impl Instance {
     /// screen each read came from, and a match ends the wait as [`tmux::InputLineWait::Blocked`]
     /// before the box's own state. `None` is a caller with nothing to match, and then no screen
     /// is read for it.
-    pub fn wait_for_input_line_unless(
+    pub fn wait_for_input_line_unless<B>(
         &self,
         session: &tmux::Session,
         pane: &str,
         budget: std::time::Duration,
-        mut blocked: Option<impl FnMut(&str) -> bool>,
-    ) -> tmux::InputLineWait {
+        mut blocked: Option<impl FnMut(&str) -> Option<B>>,
+    ) -> tmux::InputLineWait<B> {
         let deadline = std::time::Instant::now() + budget;
         #[cfg(any(test, debug_assertions))]
         tmux::test_helpers::record_input_wait_deadline(pane, deadline);
@@ -910,8 +910,8 @@ impl Instance {
             };
             if let Some(blocked) = blocked.as_mut() {
                 if let Some(screen) = screen {
-                    if blocked(&tmux::utils::strip_ansi(&screen)) {
-                        return tmux::InputLineWait::Blocked;
+                    if let Some(blocker) = blocked(&tmux::utils::strip_ansi(&screen)) {
+                        return tmux::InputLineWait::Blocked(blocker);
                     }
                 }
             }

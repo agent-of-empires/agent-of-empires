@@ -285,7 +285,7 @@ export function AcpDefaultsWidget({ value, save, row }: CustomWidgetProps) {
   return (
     <div {...rowGroupProps(row)} className="space-y-3">
       {acpAgents.length === 0 ? (
-        <PanelMessage>No ACP-capable agents detected.</PanelMessage>
+        <PanelMessage>No Agents with Structured view found.</PanelMessage>
       ) : (
         acpAgents.map((agent) => (
           <AgentDefaultsCard
