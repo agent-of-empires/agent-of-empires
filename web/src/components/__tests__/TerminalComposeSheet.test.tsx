@@ -202,17 +202,21 @@ describe("TerminalComposeSheet", () => {
       onDraft("fix the work tree");
       return { levels: [], stop: () => async () => results.shift()!, cancel: () => {} };
     });
-    const { text, onSubmit, unmount } = renderSheet("dictated");
+    const { text, type, onSubmit, unmount } = renderSheet("dictated");
     const send = screen.getByRole<HTMLButtonElement>("button", { name: "Send" });
 
     fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Stop dictating" }));
+    const stop = await screen.findByRole("button", { name: "Stop dictating" });
+    // An edit dictation takes back never reached the draft, so it can't make the draft look like another tab's.
+    type("fix the work treex");
+    fireEvent.click(stop);
     expect(send.disabled).toBe(true);
     fireEvent.keyDown(text, { key: "Enter", metaKey: true });
     expect(onSubmit).not.toHaveBeenCalled();
 
     expect((await screen.findByRole("alert")).textContent).toContain("The speech server does not answer.");
     expect(text.value).toBe("fix the work tree");
+    expect(screen.queryByText("Draft kept until you reload")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Try again" }));
     await vi.waitFor(() => expect(text.value).toBe("fix the worktree"));
     expect(send.disabled).toBe(false);
