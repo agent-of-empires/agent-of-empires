@@ -123,7 +123,9 @@ async fn a_recording_becomes_text_once_the_server_has_its_key() {
     assert!(body.contains("qwen3-asr") && !body.contains(KEY), "{body}");
     let (_, body) = fixture.call(Method::GET, "/api/speech", "", "").await;
     assert!(
-        body.contains("\"signed_in\":true") && !body.contains(KEY),
+        body.contains("\"signed_in\":true")
+            && body.contains("\"live_drafts\":true")
+            && !body.contains(KEY),
         "{body}"
     );
 
@@ -136,7 +138,8 @@ async fn a_recording_becomes_text_once_the_server_has_its_key() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    for sent in ["qwen3-asr", "Ratatui, worktree", "WAVEsound"] {
+    // The Daemon's common words follow the Client's, without the one it already sent.
+    for sent in ["qwen3-asr", "Ratatui, worktree, aoe, rebase", "WAVEsound"] {
         assert!(body.contains(sent), "{sent} is missing in {body}");
     }
 }

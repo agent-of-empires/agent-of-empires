@@ -196,11 +196,11 @@ response carries the sign-in. All of it answers `403` in CityHall mode.
 
 | Endpoint | What it does |
 | --- | --- |
-| `GET /api/speech` | `{"connection", "local_server", "cloud_providers"}`. `connection` is `null` or `{"provider", "address", "model", "signed_in"}`. `local_server` is an address on the Daemon's computer where a server answered, looked for only while nothing is set up and never on a read-only Daemon. `cloud_providers` lists `{"id", "name", "keys_at"}`; `id` is the `provider` to connect with. |
+| `GET /api/speech` | `{"connection", "local_server", "cloud_providers"}`. `connection` is `null` or `{"provider", "address", "model", "signed_in", "live_drafts"}`; with `live_drafts` a Client may send the words still being said about every second, and without it only at pauses, since a cloud provider bills each second it hears. `local_server` is an address on the Daemon's computer where a server answered, looked for only while nothing is set up and never on a read-only Daemon. `cloud_providers` lists `{"id", "name", "keys_at", "note"?}`; `id` is the `provider` to connect with, and `note` says what it costs beyond the others. |
 | `GET /api/speech/models` | `{"models": [...]}`, as the Speech server lists them. |
 | `PUT /api/speech` | Body `{"provider": "own" \| "openai" \| "elevenlabs" \| "xai", "address"?, "model"?, "sign_in"?}`. `sign_in` is `{"kind": "none"}`, `{"kind": "key", "key"}`, `{"kind": "basic", "user", "password"}` or `{"kind": "header", "name", "value"}`; without it the saved one is kept while provider and address stay the same. An address needs no scheme, port or `/v1`. The connection is tested and saved only when it works: `{"connection", "seconds"}`. Needs an elevated session and a read-write Daemon. |
 | `DELETE /api/speech` | Forgets the connection and its sign-in (`204`). Same requirements as `PUT`. |
-| `POST /api/speech/transcriptions` | The body is a WAV file of at most 10 MB. `AoE-Speech-Hints` may carry words to expect, one per line, percent-encoded. Answers `{"text"}`. Nothing of the recording, the hints or the text is stored or logged. Refused on a read-only Daemon. |
+| `POST /api/speech/transcriptions` | The body is a WAV file of at most 10 MB. `AoE-Speech-Hints` may carry words to expect, one per line, percent-encoded; the Daemon adds common developer words such as worktree and rebase after them. Answers `{"text"}`. Nothing of the recording, the hints or the text is stored or logged. Refused on a read-only Daemon. |
 
 ElevenLabs bills a request with hints higher, by about a quarter
 ([price list](https://elevenlabs.io/pricing/api), "Keyterm prompting").

@@ -27,6 +27,25 @@ const MAX_HINT_CHARS: usize = 50;
 const MAX_HINTS_CHARS: usize = 1000;
 /// ElevenLabs refuses a longer one.
 const ELEVENLABS_HINT_WORDS: usize = 5;
+/// Words developers say that speech models often get wrong, sent after the Client's own. A few
+/// more do no harm; hundreds do.
+const COMMON_WORDS: &[&str] = &[
+    "aoe",
+    "worktree",
+    "rebase",
+    "tmux",
+    "pull request",
+    "PR",
+    "commit",
+    "merge",
+    "branch",
+    "Clippy",
+    "cargo",
+    "npm",
+    "GitHub",
+    "CI",
+    "README",
+];
 
 /// A draft and a final text at a time; more would only queue up in the Speech server.
 static SLOTS: Semaphore = Semaphore::const_new(2);
@@ -51,6 +70,9 @@ pub struct CloudProvider {
     name: &'static str,
     /// Where the user gets a key.
     keys_at: &'static str,
+    /// What it costs beyond other providers, for the setup to say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<&'static str>,
     #[serde(skip)]
     address: &'static str,
     #[serde(skip)]
@@ -62,6 +84,7 @@ pub const CLOUD_PROVIDERS: &[CloudProvider] = &[
         id: Provider::Openai,
         name: "OpenAI",
         keys_at: "platform.openai.com",
+        note: None,
         address: "https://api.openai.com",
         model: "gpt-transcribe",
     },
@@ -69,6 +92,9 @@ pub const CLOUD_PROVIDERS: &[CloudProvider] = &[
         id: Provider::Elevenlabs,
         name: "ElevenLabs",
         keys_at: "elevenlabs.io",
+        note: Some(
+            "ElevenLabs charges about a quarter more, since aoe also sends it words to expect.",
+        ),
         address: "https://api.elevenlabs.io",
         model: "scribe_v3",
     },
@@ -76,6 +102,7 @@ pub const CLOUD_PROVIDERS: &[CloudProvider] = &[
         id: Provider::Xai,
         name: "xAI",
         keys_at: "console.x.ai",
+        note: None,
         address: "https://api.grok.com",
         model: "grok-voice-transcribe-2.0",
     },
@@ -107,6 +134,14 @@ pub struct Connection {
     pub address: String,
     pub model: String,
     pub sign_in: SignIn,
+}
+
+impl Connection {
+    /// Whether a Client may send the words still being said about every second. A cloud provider
+    /// bills each second it hears, so it hears each one once.
+    pub fn live_drafts(&self) -> bool {
+        self.provider == Provider::Own
+    }
 }
 
 #[derive(Deserialize)]
@@ -545,10 +580,13 @@ pub async fn transcribe(
     Ok(transcript.text.trim().to_string())
 }
 
-/// Hints come from what is on screen, such as the title of somebody's pull request.
+/// Hints come from what is on screen, such as the title of somebody's pull request, followed by
+/// the common words. The first spelling of a word wins.
 pub fn clean_hints(text: &str) -> Vec<String> {
     let mut total = 0;
+    let mut seen = std::collections::HashSet::new();
     text.lines()
+        .chain(COMMON_WORDS.iter().copied())
         .map(|line| {
             let kept: String = line
                 .chars()
@@ -564,7 +602,7 @@ pub fn clean_hints(text: &str) -> Vec<String> {
             let words = kept.split_whitespace().collect::<Vec<_>>().join(" ");
             words.chars().take(MAX_HINT_CHARS).collect::<String>()
         })
-        .filter(|hint| !hint.is_empty())
+        .filter(|hint| !hint.is_empty() && seen.insert(hint.to_lowercase()))
         .take(MAX_HINTS)
         .take_while(|hint| {
             total += hint.chars().count();

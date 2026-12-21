@@ -56,6 +56,7 @@ fn describe(connection: &Connection) -> serde_json::Value {
         "address": connection.address,
         "model": connection.model,
         "signed_in": !matches!(connection.sign_in, SignIn::None),
+        "live_drafts": connection.live_drafts(),
     })
 }
 
@@ -144,11 +145,11 @@ pub async fn transcribe_speech(headers: HeaderMap, wav: Bytes) -> Response {
             "The recording must be a WAV file",
         );
     }
-    let hints = headers
+    let shown = headers
         .get(HINTS_HEADER)
         .map(|value| percent_encoding::percent_decode(value.as_bytes()).decode_utf8_lossy())
-        .map(|text| speech::clean_hints(&text))
         .unwrap_or_default();
+    let hints = speech::clean_hints(&shown);
     let connection = match configured().await {
         Ok(connection) => connection,
         Err(response) => return response,

@@ -104,7 +104,8 @@ beforeEach(() => {
     "fetch",
     vi.fn(async (url: string) => ({
       ok: true,
-      json: async () => (String(url).startsWith("/api/agents") ? [] : { files: [], connection: { provider: "own" } }),
+      json: async () =>
+        String(url).startsWith("/api/agents") ? [] : { files: [], connection: { provider: "own", live_drafts: true } },
     })),
   );
 });
