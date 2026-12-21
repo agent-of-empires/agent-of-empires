@@ -2198,6 +2198,11 @@ fn validate_agent_providers(
         providers.len() <= AGENT_PROVIDERS_MAX,
         format!("agent_integrations[{i}].providers must declare at most {AGENT_PROVIDERS_MAX} providers"),
     );
+    // Only a launch declaration can be the active agent, so providers elsewhere would do nothing.
+    check(
+        providers.is_empty() || integration.launch.is_some(),
+        format!("agent_integrations[{i}].providers requires a launch table"),
+    );
     for (j, provider) in providers.iter().enumerate() {
         let at = format!("agent_integrations[{i}].providers[{j}]");
         check(

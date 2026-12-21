@@ -2507,6 +2507,7 @@ fn providers_share_routing_keys_and_name_safe_keys_and_paths_from_api_70() {
     let body = |second: &str| {
         format!(
             "[[agent_integrations]]\ntool = \"session-agent\"\ncommand = \"session-agent\"\n\
+             [agent_integrations.launch]\n\
              [[agent_integrations.providers]]\nid = \"api\"\nlabel = \"API\"\n\
              env = {{ USE_CLOUD = \"\" }}\n\
              [[agent_integrations.providers]]\nlabel = \"Cloud\"\n{second}"
@@ -2521,6 +2522,11 @@ fn providers_share_routing_keys_and_name_safe_keys_and_paths_from_api_70() {
     assert!(invalid(69, &valid)
         .iter()
         .any(|m| m.contains("providers requires api_version >= 70")));
+    assert!(
+        invalid(70, &valid.replace("[agent_integrations.launch]\n", ""))
+            .iter()
+            .any(|m| m.contains("providers requires a launch table"))
+    );
     for (second, want) in [
         ("id = \"cloud\"\nenv = { OTHER = \"1\" }\n", "same keys"),
         (
