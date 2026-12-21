@@ -1877,49 +1877,102 @@ fn named_agent(word: &str) -> Option<&'static str> {
 }
 
 /// The agent `cmd` launches. In a list such as `cd dir && agent`, the last command that
-/// names one decides.
+/// names one decides. Words are `shell_words::split`'s; only an unquoted operator word splits.
 fn launched_agent(cmd: &str) -> Option<&'static str> {
-    command_list(cmd)
-        .into_iter()
+    let words = marked_words(cmd)?;
+    words
+        .split(|(word, quoted)| !quoted && matches!(word.as_str(), "&&" | "||" | ";" | "|" | "&"))
         .rev()
-        .find_map(|command| command_agent(&shell_words::split(command).ok()?))
+        .find_map(|command| {
+            command_agent(
+                &command
+                    .iter()
+                    .map(|(word, _)| word.clone())
+                    .collect::<Vec<_>>(),
+            )
+        })
         .flatten()
 }
 
-/// `cmd` split at the list operators `&&`, `||`, `;`, `|` and `&` that are neither quoted
-/// nor escaped, up to a `#` comment. An `&` or `|` beside a redirection (`2>&1`, `&>`, `>|`)
-/// is not an operator. Substitutions, groups and here-documents are not parsed.
-fn command_list(cmd: &str) -> Vec<&str> {
-    let (mut commands, mut start, mut quote, mut escaped) = (Vec::new(), 0, None, false);
-    let mut prev = ' ';
-    let mut chars = cmd.char_indices().peekable();
-    while let Some((at, c)) = chars.next() {
-        if escaped {
-            // A literal: never a word start nor a redirection.
-            (escaped, prev) = (false, '\\');
-            continue;
-        }
-        match (quote, c) {
-            (None | Some('"'), '\\') => escaped = true,
-            (None, '\'' | '"') => quote = Some(c),
-            (Some(open), _) if c == open => quote = None,
-            (None, '#') if prev.is_whitespace() || matches!(prev, '&' | '|' | ';') => {
-                commands.push(&cmd[start..at]);
-                return commands;
-            }
-            (None, '&' | '|') if matches!(prev, '>' | '<') => {}
-            (None, '&') if chars.peek().is_some_and(|&(_, next)| next == '>') => {}
-            (None, '&' | '|' | ';') => {
-                commands.push(&cmd[start..at]);
-                let doubled = c != ';' && chars.next_if(|&(_, next)| next == c).is_some();
-                start = at + if doubled { 2 } else { 1 };
-            }
-            _ => {}
-        }
-        prev = c;
+/// `shell_words::split`, each word marked when part of it was quoted or escaped.
+fn marked_words(cmd: &str) -> Option<Vec<(String, bool)>> {
+    enum State {
+        Delimiter,
+        Backslash,
+        Unquoted,
+        UnquotedBackslash,
+        Single,
+        Double,
+        DoubleBackslash,
+        Comment,
     }
-    commands.push(&cmd[start..]);
-    commands
+    use State::*;
+    let (mut words, mut word, mut quoted, mut state) =
+        (Vec::new(), String::new(), false, Delimiter);
+    let mut chars = cmd.chars();
+    loop {
+        state = match (state, chars.next()) {
+            (Delimiter | Comment, None) => break,
+            (Unquoted, None) => {
+                words.push((word, quoted));
+                break;
+            }
+            (Backslash | UnquotedBackslash, None) => {
+                word.push('\\');
+                words.push((word, quoted));
+                break;
+            }
+            (Single | Double | DoubleBackslash, None) => return None,
+            (Delimiter | Unquoted, Some('\'')) => {
+                quoted = true;
+                Single
+            }
+            (Delimiter | Unquoted, Some('"')) => {
+                quoted = true;
+                Double
+            }
+            (Delimiter, Some('\\')) => Backslash,
+            (Unquoted, Some('\\')) => UnquotedBackslash,
+            (Delimiter, Some(' ' | '\t' | '\n')) => Delimiter,
+            (Unquoted, Some(' ' | '\t' | '\n')) => {
+                words.push((std::mem::take(&mut word), std::mem::take(&mut quoted)));
+                Delimiter
+            }
+            (Delimiter, Some('#')) => Comment,
+            (Backslash, Some('\n')) => Delimiter,
+            (UnquotedBackslash, Some('\n')) => Unquoted,
+            (Backslash | UnquotedBackslash, Some(c)) => {
+                quoted = true;
+                word.push(c);
+                Unquoted
+            }
+            (Delimiter | Unquoted, Some(c)) => {
+                word.push(c);
+                Unquoted
+            }
+            (Single, Some('\'')) | (Double, Some('"')) => Unquoted,
+            (Single, Some(c)) => {
+                word.push(c);
+                Single
+            }
+            (Double, Some('\\')) => DoubleBackslash,
+            (Double, Some(c)) => {
+                word.push(c);
+                Double
+            }
+            (DoubleBackslash, Some('\n')) => Double,
+            (DoubleBackslash, Some(c)) => {
+                if !matches!(c, '$' | '`' | '"' | '\\') {
+                    word.push('\\');
+                }
+                word.push(c);
+                Double
+            }
+            (Comment, Some('\n')) => Delimiter,
+            (Comment, Some(_)) => Comment,
+        };
+    }
+    Some(words)
 }
 
 /// One command's agent: its program, after any variable assignments, when that names an
@@ -2642,6 +2695,11 @@ mod tests {
             (r"claude --append-system-prompt \| opencode", Some("claude")),
             ("claude # note ; opencode", Some("claude")),
             (r"claude a\ #b ; opencode", Some("opencode")),
+            ("claude $(x; opencode)", Some("claude")),
+            ("claude 2>\\\n&1 opencode", Some("claude")),
+            ("claude path\u{00a0}#name ; opencode", Some("opencode")),
+            ("claude # note\ntrue && opencode", Some("opencode")),
+            ("claude # note\nopencode && codex", Some("codex")),
             ("claude 2>&1 opencode", Some("claude")),
             ("claude &>log opencode", Some("claude")),
             // An agent named after an option may be its value, so the search decides.
@@ -2650,6 +2708,12 @@ mod tests {
             ("env X=/opt/claude omp", Some("omp")),
         ];
         for (cmd, expected) in cases {
+            let words = marked_words(cmd).map(|words| words.into_iter().map(|(word, _)| word));
+            assert_eq!(
+                words.map(Vec::from_iter),
+                shell_words::split(cmd).ok(),
+                "words differ from shell_words for {cmd:?}"
+            );
             assert_eq!(resolve_tool_name(cmd), expected, "{cmd:?}");
         }
     }
