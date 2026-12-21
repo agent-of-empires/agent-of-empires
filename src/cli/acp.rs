@@ -497,7 +497,10 @@ fn fix_plan<'a>(
     let mut selected: Vec<&ResolvedAcpAgent> = if everything {
         rows.to_vec()
     } else {
-        requested.iter().filter_map(|n| find(n)).collect()
+        requested
+            .iter()
+            .filter_map(|n| resolve(n).or_else(|| find(n).filter(|_| !adapters::is_bundled(n))))
+            .collect()
     };
     let mut ids = std::collections::HashSet::new();
     selected.retain(|r| ids.insert(r.id.as_str()));
@@ -1537,6 +1540,11 @@ mod tests {
         foreign.spec.command = "pi-acp".into();
         foreign.spec.plugin_adapter.as_mut().unwrap().binary = "pi-acp".into();
         assert!(bundled_owner(&foreign).is_none() && bundled_owner(&base).is_some());
+        let plan = fix_plan(&[&foreign], |_| None, &["pi-acp".into()], false).unwrap();
+        assert_eq!(
+            plan.install,
+            [crate::acp::adapters::AdapterRef::Core("pi-acp")]
+        );
         let mut clash = bare.clone();
         clash.id = "claude-agent-acp".into();
         let resolve = |n: &str| Some(&clash).filter(|r| r.answers_to(n));
