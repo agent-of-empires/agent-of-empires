@@ -1129,9 +1129,17 @@ fn registry_acp_agent_providers(
     agent: &str,
     session: &crate::session::config::SessionConfig,
 ) -> Vec<AgentProvider> {
+    let rows = crate::acp::AgentRegistry::with_snapshot(&registry);
+    let custom_command = session
+        .agent_acp_cmd
+        .get(agent)
+        .is_some_and(|command| !command.trim().is_empty());
+    if custom_command && rows.builtin_row(agent).is_none() {
+        return Vec::new();
+    }
     let tool = match crate::acp::agent_profiles::resolve(agent).native_config_agent {
         Some(native) => native.to_owned(),
-        None => crate::acp::AgentRegistry::with_snapshot(&registry)
+        None => rows
             .resolved(agent)
             .and_then(|row| row.paired_tool.clone())
             .unwrap_or_else(|| agent.to_owned()),
@@ -3679,6 +3687,7 @@ send_keys_enter_delay_ms = {delay_ms}
         let parsed = aoe_plugin_api::PluginManifest::from_toml_str(manifest).unwrap();
         let reserved = parsed.id.is_reserved_namespace();
         let takeover_policy = TakeoverPolicy::for_manifest(&parsed).digest();
+        let env_policy = inherited_env_policy(plugin_id, &parsed.agent_integrations);
         crate::session::update_config(|config| {
             config.plugins.insert(
                 plugin_id.to_string(),
@@ -3690,7 +3699,7 @@ send_keys_enter_delay_ms = {delay_ms}
                             manifest.as_bytes(),
                         ),
                         capabilities: capabilities.iter().map(|c| (*c).to_owned()).collect(),
-                        env_policy: None,
+                        env_policy,
                         takeover_policy,
                         granted_at: crate::time::Timestamp::now(),
                     }),
@@ -5972,7 +5981,7 @@ api_version = 36
     }
 
     /// A plugin's ACP id and aliases route through its tool's providers, which a
-    /// custom agent of the tool's name shadows.
+    /// custom agent or `agent_acp_cmd` entry of the tool's name shadows.
     #[test]
     fn an_acp_agent_routes_through_its_paired_tools_providers() {
         let temp = tempfile::tempdir().unwrap();
@@ -6013,6 +6022,15 @@ api_version = 36
         let claude = ids("claude", &session);
         assert!(!claude.is_empty());
         assert_eq!(ids("claude-code", &session), claude);
+        for (agent, command, routed) in [
+            ("helper-acp", "my-acp --stdio", false),
+            ("helper-acp", "  ", true),
+            ("claude", "my-acp --stdio", true),
+        ] {
+            let mut custom = session.clone();
+            custom.agent_acp_cmd.insert(agent.into(), command.into());
+            assert_eq!(!ids(agent, &custom).is_empty(), routed, "{agent} {command}");
+        }
         session
             .custom_agents
             .insert("helper".into(), "my-helper".into());
