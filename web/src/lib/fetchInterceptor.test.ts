@@ -13,6 +13,8 @@ const getOrCreateDeviceBindingSecret = vi.fn(() => {
 });
 let serverDown = false;
 const reportError = vi.fn();
+const noteAuthRejection = vi.fn();
+const setAuthLockout = vi.fn();
 
 vi.mock("./token", () => ({
   getToken: () => storedToken,
@@ -20,7 +22,11 @@ vi.mock("./token", () => ({
   clearToken: () => clearToken(),
 }));
 vi.mock("./deviceBinding", () => ({ getOrCreateDeviceBindingSecret: () => getOrCreateDeviceBindingSecret() }));
-vi.mock("./connectionState", () => ({ isServerDown: () => serverDown }));
+vi.mock("./connectionState", () => ({
+  isServerDown: () => serverDown,
+  noteAuthRejection: (signal: unknown) => noteAuthRejection(signal),
+  setAuthLockout: (lockout: unknown) => setAuthLockout(lockout),
+}));
 vi.mock("./toastBus", () => ({ reportError: (m: string) => reportError(m) }));
 
 const json = (status: number, body: unknown, headers: Record<string, string> = {}) =>
@@ -207,10 +213,66 @@ describe("installFetchErrorToasts", () => {
       await window.fetch("/api/sessions");
       await window.fetch("/api/sessions");
       expect(clearToken).toHaveBeenCalledTimes(2);
+      expect(noteAuthRejection).toHaveBeenCalledTimes(2);
       expect(onExpired).toHaveBeenCalledOnce();
       mod.resetTokenExpired();
       await window.fetch("/api/sessions");
       expect(onExpired).toHaveBeenCalledTimes(2);
+    });
+
+    it("surfaces a 429 rate_limited lockout with its retry-after", async () => {
+      await install();
+      original.mockResolvedValue(
+        json(
+          429,
+          { error: "rate_limited", message: "Too many failed attempts. Try again in 900 seconds." },
+          { "retry-after": "900" },
+        ),
+      );
+      const controller = new AbortController();
+      await window.fetch("/api/sessions", { signal: controller.signal });
+      expect(noteAuthRejection).toHaveBeenCalledOnce();
+      expect(noteAuthRejection).toHaveBeenCalledWith(controller.signal);
+      expect(setAuthLockout).toHaveBeenCalledWith({
+        message: "Too many failed attempts. Try again in 900 seconds.",
+        retryAfterSecs: 900,
+      });
+    });
+
+    it.each<[string, Response, unknown, boolean]>([
+      [
+        "rate_limited without a message uses retry-after",
+        json(429, { error: "rate_limited" }, { "retry-after": "60" }),
+        { message: "Too many failed attempts. Try again in 60 seconds.", retryAfterSecs: 60 },
+        true,
+      ],
+      [
+        "rate_limited without retry-after uses a generic message",
+        json(429, { error: "rate_limited" }),
+        { message: "Too many failed attempts. Try again later.", retryAfterSecs: null },
+        true,
+      ],
+      [
+        "a proxy 429 is neither an auth rejection nor an auth lockout",
+        json(429, { error: "too_many_logins" }),
+        undefined,
+        false,
+      ],
+    ])("%s", async (_name, response, expected, isAuthRejection) => {
+      await install();
+      original.mockResolvedValue(response);
+      await window.fetch("/api/sessions");
+      if (isAuthRejection) expect(noteAuthRejection).toHaveBeenCalledOnce();
+      else expect(noteAuthRejection).not.toHaveBeenCalled();
+      if (expected === undefined) expect(setAuthLockout).not.toHaveBeenCalled();
+      else expect(setAuthLockout).toHaveBeenCalledWith(expected);
+    });
+
+    it("clears the auth lockout on a successful API response", async () => {
+      await install();
+      original.mockResolvedValue(json(200, {}));
+      await window.fetch("/api/sessions");
+      expect(setAuthLockout).toHaveBeenCalledWith(null);
     });
 
     it.each<[string, string | null, boolean]>([
@@ -324,6 +386,9 @@ describe("installFetchErrorToasts", () => {
     // Every view that loads suggestions shows its own error.
     ["the suggestions snapshot", json(500, {}), "/api/suggestions", undefined, false, null],
     ["plugin discovery", json(503, {}), "/api/plugins/discover?q=x", undefined, false, null],
+    ["the About watch", json(503, {}), "/api/about", undefined, false, null],
+    ["a refused Daemon restart", json(500, {}), "/api/daemon/restart", { method: "POST" }, false, null],
+    ["the speech server's models", json(502, {}), "/api/speech/models", undefined, false, null],
     [
       "a suggestions mutation",
       json(500, {}),
@@ -362,19 +427,21 @@ describe("installFetchErrorToasts", () => {
     else expect(reportError).not.toHaveBeenCalled();
   });
 
-  it.each<[string, Error, string, boolean, string | null]>([
+  it.each<[string, Error, string, boolean, string | null, RequestInit?]>([
     ["an /api failure", new TypeError("Failed to fetch"), "/api/projects", false, networkToast],
     ["a known-down server", new TypeError("Failed to fetch"), "/api/projects", true, null],
     ["the sessions poll, which raises the banner", new TypeError("Failed to fetch"), "/api/sessions", false, null],
     ["the suggestions snapshot", new TypeError("Failed to fetch"), "/api/suggestions", false, null],
+    ["the About watch", new TypeError("Failed to fetch"), "/api/about", false, null],
+    ["a Daemon restart", new TypeError("Failed to fetch"), "/api/daemon/restart", false, null, { method: "POST" }],
     ["AbortError", new DOMException("aborted", "AbortError"), "/api/sessions", false, null],
     ["TimeoutError", new DOMException("timed out", "TimeoutError"), "/api/sessions", false, null],
     ["a non-/api path", new TypeError("Failed to fetch"), "/asset.js", false, null],
-  ])("rethrows a network error for %s", async (_name, error, url, down, toast) => {
+  ])("rethrows a network error for %s", async (_name, error, url, down, toast, init) => {
     serverDown = down;
     await install();
     original.mockRejectedValue(error);
-    await expect(window.fetch(url)).rejects.toBe(error);
+    await expect(window.fetch(url, init)).rejects.toBe(error);
     if (toast) expect(reportError).toHaveBeenCalledWith(toast);
     else expect(reportError).not.toHaveBeenCalled();
   });

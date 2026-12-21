@@ -1778,6 +1778,13 @@ fn commit_structured_user_stop(
             .find(|row| row.id == id)
             .ok_or(crate::session::SessionGone)?;
         generation = Some(reserve_structured_user_stop(row)?);
+        if row
+            .pending_initial_turn
+            .as_ref()
+            .is_some_and(crate::session::PendingInitialTurn::is_acp_restart_continuation)
+        {
+            row.pending_initial_turn = None;
+        }
         Ok(())
     };
     let result = match highest_seq {
@@ -2791,6 +2798,7 @@ async fn pool_choice(row: &Instance, body: &crate::daemon::RestartSessionBody) -
 pub async fn restart_session(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     body: Result<
         Option<Json<crate::daemon::RestartSessionBody>>,
         axum::extract::rejection::JsonRejection,
@@ -2810,6 +2818,27 @@ pub async fn restart_session(
         "extra_args",
     )]) {
         return api_error(StatusCode::BAD_REQUEST, "validation_failed", message);
+    }
+    if body.expected_terminal_profile.is_some() {
+        if !headers.contains_key(crate::daemon::RUNTIME_EPOCH_HEADER) {
+            return crate::server::api::api_error_with_code_header(
+                ApiErrorCode::RuntimeEpochMismatch,
+                "An epoch is required for guarded Terminal restart",
+            );
+        }
+        if body.profile.is_some()
+            || body.tool.is_some()
+            || body.command_override.is_some()
+            || body.extra_args.is_some()
+            || body.require_account_carry
+        {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "validation_failed",
+                "A guarded Terminal restart cannot replace launch settings",
+            );
+        }
+        return explicit_restart(state, id, body, None).await;
     }
     if let Some(row) = crate::server::api::find_instance(&state, &id).await {
         let PoolSession { choice, running } = pool_choice(&row, &body).await;
@@ -3145,6 +3174,8 @@ fn replaced_launch_fields(
     stored_command: &str,
     default_command: &str,
     body: &crate::daemon::RestartSessionBody,
+    outgoing_launch: crate::session::capture::PreviousLaunch<'_>,
+    declared: &crate::session::capture::DeclaredOptions,
 ) -> ReplacedLaunch {
     if body.command_override.is_none() && body.extra_args.is_none() {
         return ReplacedLaunch::default();
@@ -3155,11 +3186,21 @@ fn replaced_launch_fields(
         Some(command) => command,
     };
     let candidate = (command, body.extra_args.as_deref().unwrap_or(outgoing.1));
-    if !crate::session::capture::replaces_startup_turn(outgoing, candidate) {
+    if !crate::session::capture::replaces_startup_turn(
+        outgoing,
+        outgoing_launch,
+        candidate,
+        declared,
+    ) {
         return ReplacedLaunch::default();
     }
     let (delivered_extra_args, delivered_command) =
-        crate::session::capture::delivered_startup_turns(outgoing, candidate);
+        crate::session::capture::delivered_startup_turns(
+            outgoing,
+            outgoing_launch,
+            candidate,
+            declared,
+        );
     ReplacedLaunch {
         delivered_extra_args,
         delivered_command,
@@ -3374,6 +3415,32 @@ pub(super) fn apply_restart_settings(
     }
 }
 
+fn launch_rejection(
+    state: &AppState,
+    error: &anyhow::Error,
+    report_terminal: bool,
+) -> Option<axum::response::Response> {
+    let mut response = lifecycle_rejection(state, error)?;
+    if report_terminal {
+        let code = if error.is::<crate::session::SandboxLoginRequired>() {
+            Some(ApiErrorCode::SandboxLoginRequired)
+        } else if error.is::<crate::session::SandboxLoginUnsupported>() {
+            Some(ApiErrorCode::SandboxLoginUnsupported)
+        } else if error.is::<crate::session::BeforeStartHookError>() {
+            Some(ApiErrorCode::BeforeStartHookFailed)
+        } else {
+            None
+        };
+        if let Some(code) = code {
+            response.headers_mut().insert(
+                crate::daemon::ERROR_CODE_HEADER,
+                axum::http::HeaderValue::from_static(code.as_str()),
+            );
+        }
+    }
+    Some(response)
+}
+
 /// The sandbox login admission of a restart, before it takes any lock or stops or discards
 /// anything: a refusal leaves the running agent and its container as they are. It resolves a
 /// `before_start` hook the cheap decision cannot see, here and not under the locks (a hook may
@@ -3418,6 +3485,7 @@ async fn admit_restart_sandbox_login(
         }
     }
     let (tool, command) = (body.tool.clone(), body.command_override.clone());
+    let expected_profile = body.expected_terminal_profile.clone();
     let native_state = state.clone();
     let checked = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
         use crate::session::SessionStore;
@@ -3441,6 +3509,7 @@ async fn admit_restart_sandbox_login(
                 _ => Err(error),
             };
         }
+        check_terminal_launch_target(&row, &row.source_profile, expected_profile.as_deref())?;
         apply_restart_settings(
             &mut row,
             target.as_deref(),
@@ -3457,7 +3526,7 @@ async fn admit_restart_sandbox_login(
     .await;
     match checked {
         Ok(Ok(())) => None,
-        Ok(Err(error)) => lifecycle_rejection(state, &error),
+        Ok(Err(error)) => launch_rejection(state, &error, body.expected_terminal_profile.is_some()),
         Err(_) => Some(StatusCode::INTERNAL_SERVER_ERROR.into_response()),
     }
 }
@@ -3817,6 +3886,8 @@ async fn finish_structured_restart(
                     lifecycle_generation: generation,
                     profile,
                     target: None,
+                    prior_session_id: None,
+                    resume_command: None,
                 }),
             )
             .await
@@ -4210,7 +4281,7 @@ fn check_preparation_observation(row: &Instance, snapshot: &Instance) -> anyhow:
     Ok(())
 }
 
-fn check_terminal_start_target(
+fn check_terminal_launch_target(
     row: &Instance,
     profile: &str,
     expected_profile: Option<&str>,
@@ -4242,20 +4313,26 @@ async fn prepare_agent_session_inner(
     failover_claim: Option<Arc<FailoverClaim>>,
     send_admission: Option<Arc<super::send::SendAdmission>>,
 ) -> axum::response::Response {
-    let report_start = guarded_start.is_some();
-    let local_start_owner = guarded_start
-        .as_ref()
-        .is_some_and(|start| start.local_owner);
-    let expected_terminal_profile = guarded_start.map(|start| start.profile);
     if preparation == AgentPreparation::Ensure && state.cityhall_mode {
         return crate::server::api::cityhall_response();
     }
     if state.read_only && preparation == AgentPreparation::Ensure {
-        return super::ensure::agent_target_response(&state, &id, None).await;
+        return super::ensure::agent_target_response(&state, &id, None, None, None).await;
     }
     if state.read_only {
         return crate::server::api::read_only_response();
     }
+    let report_start = guarded_start.is_some();
+    let local_start_owner = guarded_start
+        .as_ref()
+        .is_some_and(|start| start.local_owner);
+    let guarded_restart = restart
+        .as_ref()
+        .and_then(|body| body.expected_terminal_profile.as_ref());
+    let report_restart = guarded_restart.is_some();
+    let expected_terminal_profile = guarded_start
+        .map(|start| start.profile)
+        .or_else(|| guarded_restart.cloned());
     if let Some(body) = restart
         .as_deref()
         .filter(|_| matches!(restart_origin, RestartOrigin::Explicit))
@@ -4267,6 +4344,17 @@ async fn prepare_agent_session_inner(
             .iter()
             .find(|row| row.id == id)
             .cloned();
+        if let Some(error) = row.as_ref().and_then(|row| {
+            check_terminal_launch_target(
+                row,
+                &row.source_profile,
+                guarded_restart.map(String::as_str),
+            )
+            .err()
+        }) {
+            return lifecycle_rejection(&state, &error.into())
+                .unwrap_or_else(|| StatusCode::CONFLICT.into_response());
+        }
         // Before the sandbox login admission, which can run the `before_start` hook.
         // A shelved row keeps its own refusal (#4116), decided further down.
         if let Some(message) = row
@@ -4285,7 +4373,7 @@ async fn prepare_agent_session_inner(
     }
     #[cfg(test)]
     launch_hook_gate::pause(&id, launch_hook_gate::Stage::BeforeLocks).await;
-    let namespace = state.profile_namespace.read().await;
+    let namespace = state.profile_namespace.clone().read_owned().await;
     if *state.canonical_health.read().await != crate::daemon::RuntimeHealth::Healthy {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
@@ -4301,7 +4389,7 @@ async fn prepare_agent_session_inner(
         };
     };
     let lock = state.instance_lock(&id).await;
-    let guard = lock.lock().await;
+    let guard = lock.clone().lock_owned().await;
     let mut instance = {
         let instances = state.instances.read().await;
         let Some(instance) = instances.iter().find(|row| row.id == id) else {
@@ -4371,7 +4459,7 @@ async fn prepare_agent_session_inner(
         Ok(body) => body.map(|Json(body)| body).unwrap_or_default(),
         Err(rejection) => return rejection.into_response(),
     };
-    if let Err(error) = check_terminal_start_target(
+    if let Err(error) = check_terminal_launch_target(
         &instance,
         &instance.source_profile,
         expected_terminal_profile.as_deref(),
@@ -4511,6 +4599,10 @@ async fn prepare_agent_session_inner(
     let worker_send = send_admission.clone();
     let result = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
         use crate::session::SessionStore;
+        // A dropped request must not release ownership during a shell move.
+        let _namespace = namespace;
+        let _submission = submission;
+        let _guard = guard;
         let profile = instance.source_profile.clone();
         let mut native = crate::server::session_store::NativeSessionStore::open(
             worker_state.clone(),
@@ -4651,12 +4743,33 @@ async fn prepare_agent_session_inner(
             if probe.launches_omp_argv() {
                 let outgoing_command = outgoing.get_tool_command();
                 let default_command = outgoing.get_default_tool_command();
+                let declared = probe.declared_options();
+                let outgoing_declared = outgoing.declared_options();
+                let outgoing_launch = match &outgoing.launched_startup_turns {
+                    Some(turns) => crate::session::capture::PreviousLaunch::Recorded(turns),
+                    None => crate::session::capture::PreviousLaunch::Declared(&outgoing_declared),
+                };
                 replaced = replaced_launch_fields(
                     (outgoing_command.as_ref(), outgoing.extra_args.as_str()),
                     &outgoing.command,
                     default_command.as_ref(),
                     body,
+                    outgoing_launch,
+                    &declared,
                 );
+                // A tool swap parks this conversation and restores another, which a shared prefix
+                // with the outgoing launch does not show received those turns.
+                if probe.tool != outgoing.tool && !account_swap {
+                    for turns in [
+                        &mut replaced.delivered_extra_args,
+                        &mut replaced.delivered_command,
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        turns.clear();
+                    }
+                }
             }
             if probe.is_sandboxed() && !instance.is_structured() {
                 // Strictly, on what the session holds under these locks (the hook was resolved
@@ -4744,7 +4857,7 @@ async fn prepare_agent_session_inner(
                 }
                 if expected_terminal_profile.is_some() {
                     snapshot.ensure_startable()?;
-                    check_terminal_start_target(
+                    check_terminal_launch_target(
                         &snapshot,
                         &profile,
                         expected_terminal_profile.as_deref(),
@@ -4759,52 +4872,64 @@ async fn prepare_agent_session_inner(
                         || preparation == AgentPreparation::Ensure
                         || snapshot.status == Status::Stopped)
                 {
-                    if terminal_start {
-                        let outcome = snapshot.capture_terminal_start_target();
-                        if !matches!(&outcome, Ok((_, false))) {
-                            // Validate a no-op or an inconclusive probe without writing the row.
-                            let current = store
-                                .load()?
-                                .into_iter()
-                                .find(|row| row.id == instance.id)
-                                .ok_or(LifecycleTargetError::Missing)?;
-                            check_agent_preparation_row(&current, crate::time::Timestamp::now())?;
-                            check_terminal_start_target(
-                                &current,
-                                &profile,
-                                expected_terminal_profile.as_deref(),
-                            )?;
-                            check_preparation_observation(&current, &snapshot)?;
+                    let captured = if terminal_start {
+                        snapshot.capture_terminal_start_target()
+                    } else {
+                        snapshot
+                            .capture_revival_target()
+                            .map(|target| (target, false))
+                    };
+                    let outcome = captured.and_then(|(target, ready)| {
+                        if let Some(admission) = &worker_send {
                             anyhow::ensure!(
-                                !current.is_structured(),
+                                target.as_ref().map(|target| target.observation())
+                                    == admission.pane.as_ref(),
                                 crate::session::LifecycleReservationError::Superseded
                             );
-                            return outcome.map(|_| None);
                         }
-                        Some(outcome)
-                    } else {
-                        Some(snapshot.capture_revival_target().and_then(|target| {
-                            if let Some(admission) = &worker_send {
-                                anyhow::ensure!(
-                                    target.as_ref().map(|target| target.observation())
-                                        == admission.pane.as_ref(),
-                                    crate::session::LifecycleReservationError::Superseded
-                                );
-                            }
-                            if target.as_ref().is_some_and(|target| {
-                                target.state != crate::tmux::utils::PaneProbe::Dead
-                            }) {
-                                if super::ensure::ready_agent_session(&snapshot)?.is_some() {
-                                    return Ok((None, true));
-                                }
-                                return Err(
-                                    crate::session::LaunchIndeterminateCause::StabilizationExpired
-                                        .into(),
-                                );
-                            }
-                            Ok((target, false))
-                        }))
+                        let Some(live) = target
+                            .as_ref()
+                            .filter(|target| target.state != crate::tmux::utils::PaneProbe::Dead)
+                        else {
+                            return Ok((target, ready));
+                        };
+                        let pane = live.observation();
+                        if !terminal_start
+                            && super::ensure::captured_agent_ready(&snapshot, pane, false)?
+                        {
+                            return Ok((None, true));
+                        }
+                        if super::ensure::move_restored_shell_aside(&snapshot, &worker_state, pane)?
+                        {
+                            // The preserved shell is never a revival or input target.
+                            return Ok((None, false));
+                        }
+                        if super::ensure::captured_agent_ready(&snapshot, pane, true)? {
+                            return Ok((None, true));
+                        }
+                        Err(super::ensure::RestoredShellCollision.into())
+                    });
+                    if terminal_start && !matches!(&outcome, Ok((_, false))) {
+                        // Validate a no-op or an inconclusive probe without writing the row.
+                        let current = store
+                            .load()?
+                            .into_iter()
+                            .find(|row| row.id == instance.id)
+                            .ok_or(LifecycleTargetError::Missing)?;
+                        check_agent_preparation_row(&current, crate::time::Timestamp::now())?;
+                        check_terminal_launch_target(
+                            &current,
+                            &profile,
+                            expected_terminal_profile.as_deref(),
+                        )?;
+                        check_preparation_observation(&current, &snapshot)?;
+                        anyhow::ensure!(
+                            !current.is_structured(),
+                            crate::session::LifecycleReservationError::Superseded
+                        );
+                        return outcome.map(|_| None);
                     }
+                    Some(outcome)
                 } else {
                     None
                 };
@@ -4824,6 +4949,11 @@ async fn prepare_agent_session_inner(
                     admission.check(&native, row)?;
                 }
                 if let Some(body) = &worker_restart {
+                    check_terminal_launch_target(
+                        row,
+                        &profile,
+                        expected_terminal_profile.as_deref(),
+                    )?;
                     restart_before = (!row.is_structured()).then(|| Box::new(row.clone()));
                     row.source_profile.clone_from(&profile);
                     admit_restart(row, body, account_swap, launched)?;
@@ -4837,7 +4967,7 @@ async fn prepare_agent_session_inner(
                     );
                 }
                 check_agent_preparation_row(row, now)?;
-                check_terminal_start_target(row, &profile, expected_terminal_profile.as_deref())?;
+                check_terminal_launch_target(row, &profile, expected_terminal_profile.as_deref())?;
                 if preparation == AgentPreparation::Start {
                     anyhow::ensure!(
                         row.is_structured() == instance.is_structured(),
@@ -4973,9 +5103,6 @@ async fn prepare_agent_session_inner(
         )))
     })
     .await;
-    drop(guard);
-    drop(submission);
-    drop(namespace);
     #[cfg(test)]
     launch_hook_gate::pause(&id, launch_hook_gate::Stage::BeforeHooks).await;
     let reason = restart_reason(restart_origin, restart.as_deref());
@@ -5168,6 +5295,7 @@ async fn prepare_agent_session_inner(
     durable_stop_tests::pause_before_adoption(&id).await;
     let mut launch_failed_before_pane = false;
     let mut abandoned_session_id = None;
+    let mut launch_resume_command = None;
     let outcome = match result {
         Ok(Ok(Some((
             generation,
@@ -5179,6 +5307,12 @@ async fn prepare_agent_session_inner(
             send_pane,
         )))) => {
             let no_pane_created = !started.launch_created_pane;
+            // The launched row's agent owns the hint, not whatever row exists after the locks drop.
+            let hint_sid = match &outcome {
+                Ok(crate::session::StartOutcome::FreshAfterFailedResume { sid }) => Some(sid),
+                _ => prior_session_id.as_ref(),
+            };
+            let resume_command = hint_sid.and_then(|sid| started.resume_command(sid));
             let adopted = {
                 let _publication = state.publication.write().await;
                 let metadata = state.canonical_metadata.read().await;
@@ -5224,6 +5358,7 @@ async fn prepare_agent_session_inner(
                 send_launch_pane = send_pane;
                 launch_failed_before_pane = no_pane_created && outcome.is_err();
                 abandoned_session_id = prior_session_id;
+                launch_resume_command = resume_command;
                 outcome.map(Some)
             } else {
                 // Adoption fences runtime replacement, not the migration failure result.
@@ -5252,24 +5387,14 @@ async fn prepare_agent_session_inner(
                 error.downcast_ref::<crate::session::LaunchIndeterminateCause>()
             {
                 super::ensure::indeterminate_launch_response(cause)
-            } else if let Some(mut response) = lifecycle_rejection(&state, &error) {
-                if report_start {
-                    let code = if error.is::<crate::session::SandboxLoginRequired>() {
-                        Some(ApiErrorCode::SandboxLoginRequired)
-                    } else if error.is::<crate::session::SandboxLoginUnsupported>() {
-                        Some(ApiErrorCode::SandboxLoginUnsupported)
-                    } else if error.is::<crate::session::BeforeStartHookError>() {
-                        Some(ApiErrorCode::BeforeStartHookFailed)
-                    } else {
-                        None
-                    };
-                    if let Some(code) = code {
-                        response.headers_mut().insert(
-                            crate::daemon::ERROR_CODE_HEADER,
-                            axum::http::HeaderValue::from_static(code.as_str()),
-                        );
-                    }
-                }
+            } else if error.is::<super::ensure::RestoredShellCollision>() {
+                crate::server::api::api_error_with_code_header(
+                    crate::daemon::ApiErrorCode::RestoredShellCollision,
+                    error.to_string(),
+                )
+            } else if let Some(response) =
+                launch_rejection(&state, &error, report_start || report_restart)
+            {
                 response
             } else if error.is::<crate::session::NativeStoreUnavailable>()
                 || error.is::<crate::session::LaunchFinalizationPending>()
@@ -5304,7 +5429,7 @@ async fn prepare_agent_session_inner(
             } else {
                 tracing::warn!(target: "http.api.sessions", session = %id, %error, "session start failed");
                 let message = "Session start failed; check the Daemon logs for the cause";
-                if report_start
+                if (report_start || report_restart)
                     && (launch_failed_before_pane
                         || error.is::<crate::session::PinnedLaunchExited>())
                 {
@@ -5373,6 +5498,62 @@ async fn prepare_agent_session_inner(
         let Some((generation, profile)) = restart_identity else {
             return StatusCode::CONFLICT.into_response();
         };
+        let target = |name: &str, profile: &str| crate::daemon::TerminalTarget {
+            tmux_session: name.to_owned(),
+            status: crate::daemon::TerminalTargetStatus::Restarted,
+            lifecycle_generation: generation,
+            profile: profile.to_owned(),
+            agent_process_confirmed: false,
+            agent_pane_id: None,
+            agent_pane_identity: None,
+            input_pane: None,
+        };
+        if report_restart {
+            let receipt_unavailable = || {
+                crate::server::api::api_error_with_code_header(
+                    ApiErrorCode::OutcomeUnconfirmed,
+                    "The restart may have taken effect, but no receipt could be published",
+                )
+            };
+            let prior_session_id = match &outcome {
+                Some(crate::session::StartOutcome::FreshAfterFailedResume { sid }) => {
+                    Some(sid.clone())
+                }
+                _ => None,
+            };
+            let response =
+                crate::server::runtime::session_mutation_response_with(&state, &id, |row| {
+                    let name = row
+                        .agent_pane
+                        .tmux_session
+                        .as_deref()
+                        .filter(|_| {
+                            row.lifecycle_generation == generation
+                                && row.profile == profile
+                                && row.view == crate::daemon::View::Terminal
+                                && row.agent_pane.state == crate::session::PanePresence::Alive
+                        })
+                        .ok_or_else(receipt_unavailable)?;
+                    Ok(Some(crate::daemon::RestartOutcome {
+                        lifecycle_generation: generation,
+                        target: Some(target(name, &profile)),
+                        profile,
+                        resume_command: launch_resume_command,
+                        prior_session_id,
+                    }))
+                })
+                .await;
+            if matches!(
+                response.status(),
+                StatusCode::NOT_FOUND | StatusCode::SERVICE_UNAVAILABLE
+            ) {
+                return receipt_unavailable();
+            }
+            if response.status().is_success() {
+                tracing::info!(target: "session.restart", session = %id, view = "terminal", reason, "session restarted");
+            }
+            return response;
+        }
         let rows = state.instances.read().await;
         let Some(row) = rows.iter().find(|row| {
             row.id == id && row.lifecycle_generation == generation && row.source_profile == profile
@@ -5385,21 +5566,12 @@ async fn prepare_agent_session_inner(
             let Some(name) = row
                 .agent_pane
                 .tmux_session
-                .as_ref()
+                .as_deref()
                 .filter(|_| row.agent_pane.state == crate::session::PanePresence::Alive)
             else {
                 return StatusCode::CONFLICT.into_response();
             };
-            Some(crate::daemon::TerminalTarget {
-                tmux_session: name.clone(),
-                status: crate::daemon::TerminalTargetStatus::Restarted,
-                lifecycle_generation: generation,
-                profile: profile.clone(),
-                agent_process_confirmed: false,
-                agent_pane_id: None,
-                agent_pane_identity: None,
-                input_pane: None,
-            })
+            Some(target(name, &profile))
         };
         drop(rows);
         tracing::info!(target: "session.restart", session = %id, view = "terminal", reason, "session restarted");
@@ -5410,12 +5582,22 @@ async fn prepare_agent_session_inner(
                 lifecycle_generation: generation,
                 profile,
                 target,
+                prior_session_id: None,
+                resume_command: None,
             }),
         )
         .await;
     }
     if preparation == AgentPreparation::Ensure {
-        let mut response = super::ensure::agent_target_response(&state, &id, outcome).await;
+        let launch_generation = restart_identity.as_ref().map(|(generation, _)| *generation);
+        let mut response = super::ensure::agent_target_response(
+            &state,
+            &id,
+            outcome,
+            launch_resume_command,
+            launch_generation,
+        )
+        .await;
         if response.status().is_success() {
             if let Some(admission) = send_admission {
                 let (generation, pane) = match &restart_identity {
@@ -5460,6 +5642,7 @@ async fn prepare_agent_session_inner(
                 Some(StartOutcome::Resumed) => TerminalStartOutcome::Resumed,
                 Some(StartOutcome::Fresh) => match abandoned_session_id {
                     Some(prior_session_id) => TerminalStartOutcome::AssociationReplaced {
+                        resume_command: launch_resume_command,
                         prior_session_id,
                         after_failed_resume: false,
                     },
@@ -5467,6 +5650,7 @@ async fn prepare_agent_session_inner(
                 },
                 Some(StartOutcome::FreshAfterFailedResume { sid }) => {
                     TerminalStartOutcome::AssociationReplaced {
+                        resume_command: launch_resume_command,
                         prior_session_id: sid,
                         after_failed_resume: true,
                     }
@@ -5836,7 +6020,13 @@ mod durable_stop_tests {
             let before = state.runtime.publish(&state).await?;
             let response = match target {
                 "restart" => {
-                    restart_session(State(state.clone()), Path(row.id.clone()), Ok(None)).await
+                    restart_session(
+                        State(state.clone()),
+                        Path(row.id.clone()),
+                        HeaderMap::new(),
+                        Ok(None),
+                    )
+                    .await
                 }
                 "container-terminal" => super::super::ensure::ensure_container_terminal(
                     State(state.clone()),
@@ -6684,6 +6874,8 @@ mod restore_replaced_tests {
                 extra_args: Some("--model haiku 'first' 'newer turn'".into()),
                 ..Default::default()
             },
+            crate::session::capture::PreviousLaunch::Declared(&Default::default()),
+            &Default::default(),
         );
         assert_eq!(retry.delivered_extra_args, Some(vec!["first".to_string()]));
         Ok(())
@@ -6714,7 +6906,14 @@ mod replaced_launch_tests {
     ) -> (Option<Vec<String>>, Option<Vec<String>>) {
         // The delivered words do not depend on what a rollback would restore, so the stored
         // command here is the effective one.
-        let replaced = replaced_launch_fields(outgoing, outgoing.0, default_command, body);
+        let replaced = replaced_launch_fields(
+            outgoing,
+            outgoing.0,
+            default_command,
+            body,
+            crate::session::capture::PreviousLaunch::Declared(&Default::default()),
+            &Default::default(),
+        );
         (replaced.delivered_extra_args, replaced.delivered_command)
     }
 
@@ -6776,6 +6975,8 @@ mod replaced_launch_tests {
             "omp --model",
             "omp",
             &restart(Some("omp --model sonnet"), None),
+            crate::session::capture::PreviousLaunch::Declared(&Default::default()),
+            &Default::default(),
         );
         assert_eq!(replaced.delivered_extra_args, Some(Vec::new()));
         assert_eq!(replaced.delivered_command, None);

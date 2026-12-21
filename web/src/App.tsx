@@ -60,7 +60,8 @@ import { createToasts, focusNavigation, noticedSessions, withFocusMode } from ".
 import { FocusModeNote } from "./components/FocusModeNote";
 import { FocusSessionGone } from "./components/FocusSessionGone";
 import { clearAcpCache } from "./hooks/useAcpSession";
-import { clearDraft } from "./lib/acpDrafts";
+import { clearSessionDraft } from "./lib/acpDrafts";
+import { clearMobileOptionBaseline } from "./components/acp/mobileComposerOptions";
 import { useOrphanSweep } from "./hooks/useOrphanSweep";
 import { AcpPrefsProvider } from "./lib/acpPrefs";
 import { SessionActionProvider } from "./components/sidebar/SessionActionProvider";
@@ -359,6 +360,7 @@ import { useTips, shouldAutoPopTips } from "./hooks/useTips";
 import type { CommandAction } from "./components/command-palette/types";
 import { useConversationSearch } from "./hooks/useConversationSearch";
 import { BannerStack } from "./components/BannerStack";
+import { useAboutWatch } from "./hooks/useAboutWatch";
 import { SandboxImageProvider } from "./components/SandboxImageProvider";
 import { ElevationPrompt } from "./components/ElevationPrompt";
 
@@ -414,6 +416,8 @@ export default function App() {
   useEffect(() => {
     const onTokenExpired = () => setTokenExpired(true);
     window.addEventListener(TOKEN_EXPIRED_EVENT, onTokenExpired);
+    // Re-arm a 401 handled before this listener attached, so boot or resume cannot swallow it.
+    resetTokenExpired();
     return () => window.removeEventListener(TOKEN_EXPIRED_EVENT, onTokenExpired);
   }, []);
 
@@ -656,6 +660,7 @@ function AppContent({
     retry: retrySessions,
     applyPushedStatus,
   } = useSessions();
+  const aboutWatch = useAboutWatch();
   const workspaces = useWorkspaces(sessions);
   // Creates whose outcome the wizard never learned keep reconciling here, past its unmount. A focus window cannot
   // create sessions, so any it reconciles were started elsewhere and stay quiet there.
@@ -1605,8 +1610,9 @@ function AppContent({
       // Clear local state only after the daemon confirms deletion.
       purgeLocal: (id) => {
         clearAcpCache(id);
-        clearDraft(id);
+        clearSessionDraft(id);
         clearStoredComments(id);
+        clearMobileOptionBaseline(id);
       },
       navigateHome: leaveActiveSession,
       notify: toastBus.handler,
@@ -1638,8 +1644,9 @@ function AppContent({
               clearDeleting: clearDeletingStatus,
               purgeLocal: (id) => {
                 clearAcpCache(id);
-                clearDraft(id);
+                clearSessionDraft(id);
                 clearStoredComments(id);
+                clearMobileOptionBaseline(id);
               },
               navigateHome: leaveActiveSession,
               notify: null,
@@ -3260,6 +3267,7 @@ function AppContent({
 
   const bannerStack = (
     <BannerStack
+      about={aboutWatch}
       onRetryServerSettings={serverAbout ? undefined : () => void recoverServerAbout()}
       onRetryConnection={retryConnection}
       askUsageCounts={!caps.readOnly && !caps.cityhall && !isAutomatedSession()}

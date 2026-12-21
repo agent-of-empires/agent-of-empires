@@ -8,6 +8,7 @@ import type { PushHealth } from "../../lib/pushHealth";
 import type { ConnectionBannerState } from "../../hooks/useConnectionBanner";
 
 vi.mock("../../lib/api", () => ({
+  fetchSpeech: async () => null,
   fetchUpdateStatus: vi.fn(),
   fetchAbout: vi.fn(),
   dismissUpdate: () => Promise.resolve(true),
@@ -24,18 +25,38 @@ let forced: {
   dashboard: boolean;
   update: boolean;
   sandbox: boolean;
+  replaced?: boolean;
+  restartRequested?: boolean;
 };
 vi.mock("../../hooks/useConnectionBanner", async (importOriginal) => {
   const mod = await importOriginal<typeof import("../../hooks/useConnectionBanner")>();
   return { ...mod, useConnectionBanner: () => forced.connection };
 });
-vi.mock("../../hooks/useDashboardUpdate", async (importOriginal) => {
-  const mod = await importOriginal<typeof import("../../hooks/useDashboardUpdate")>();
-  return {
-    ...mod,
-    useDashboardUpdate: () => (forced.dashboard ? "1.22.3" : null),
-  };
-});
+vi.mock("../../hooks/useAboutWatch", () => ({
+  useAboutWatch: () => ({
+    dashboardVersion: forced.dashboard ? "1.22.3" : null,
+    replaced: forced.replaced
+      ? {
+          status: {
+            report_id: 7,
+            app_version: "1.23.0",
+            build_version: "1.23.0-new",
+            schema_version: 3,
+            daemon_build_version: "1.22.1-old",
+            daemon_schema_version: 3,
+            can_restart: true,
+            restarting: false,
+            restart_failure: null,
+          },
+          daemonVersion: "1.22.1",
+          restartable: true,
+        }
+      : null,
+    restartRequested: forced.restartRequested ?? false,
+    restartAccepted: () => {},
+    refresh: () => Promise.resolve(null),
+  }),
+}));
 vi.mock("../../hooks/useUpdateBanner", async (importOriginal) => {
   const mod = await importOriginal<typeof import("../../hooks/useUpdateBanner")>();
   return {
@@ -63,14 +84,15 @@ vi.mock("../../lib/platform", async (importOriginal) => ({
 import { BannerStack as Stack } from "../BannerStack";
 import { ErrorAnnouncer, ErrorCount } from "../ErrorBar";
 import { SandboxImageProvider } from "../SandboxImageProvider";
+import { useAboutWatch } from "../../hooks/useAboutWatch";
 import { TerminalComposeSheet } from "../TerminalComposeSheet";
-import { setServerDown } from "../../lib/connectionState";
+import { setAuthLockout, setServerDown } from "../../lib/connectionState";
 import { addError, clearErrors, dismissSessionErrors, setErrorsOpen, setErrorsSession } from "../../lib/errorLog";
 
 function BannerStack(props: Partial<Parameters<typeof Stack>[0]>) {
   return (
     <SandboxImageProvider>
-      <Stack onRetryConnection={() => {}} {...props} />
+      <Stack about={useAboutWatch()} onRetryConnection={() => {}} {...props} />
     </SandboxImageProvider>
   );
 }
@@ -89,7 +111,10 @@ function status(): UpdateStatus {
 
 const NAMES: [RegExp, string][] = [
   [/Daemon unreachable/, "disconnected"],
+  [/Restarting the Daemon/, "restarting"],
+  [/Too many failed attempts/, "auth lockout"],
   [/server's settings/, "server settings"],
+  [/Out of date/i, "out of date"],
   [/Dashboard updated/, "dashboard updated"],
   [/Reconnected/, "reconnected"],
   [/Sandbox image/, "sandbox image"],
@@ -110,6 +135,7 @@ function shown(container: HTMLElement): string[] {
 afterEach(() => {
   cleanup();
   pushHealth = "healthy";
+  setAuthLockout(null);
   clearErrors();
   vi.useRealTimers();
 });
@@ -146,6 +172,32 @@ describe("BannerStack", () => {
       expect(shown(container), JSON.stringify({ connection, dashboard, update, sandbox, pushUnhealthy })).toEqual(want);
       unmount();
     }
+  });
+
+  it("shows Out of date below Disconnected and server settings and above the rest, and Restarting while a restart runs", () => {
+    const cases: [Partial<NonNullable<typeof forced>>, boolean, string[]][] = [
+      [{ connection: null, update: true, sandbox: true }, false, ["out of date"]],
+      [{ connection: null, dashboard: true, update: true }, false, ["out of date"]],
+      [{ connection: "reconnected", update: true }, false, ["reconnected"]],
+      [{ connection: null }, true, ["server settings"]],
+      [{ connection: "down" }, false, ["disconnected"]],
+      [{ connection: "down", restartRequested: true }, false, ["restarting"]],
+    ];
+    for (const [overrides, serverSettings, want] of cases) {
+      forced = { connection: null, dashboard: false, update: false, sandbox: false, replaced: true, ...overrides };
+      const { container, unmount } = render(
+        <BannerStack onRetryServerSettings={serverSettings ? () => {} : undefined} />,
+      );
+      expect(shown(container), JSON.stringify({ overrides, serverSettings })).toEqual(want);
+      unmount();
+    }
+  });
+
+  it("shows an auth lockout message instead of the Daemon-down banner", () => {
+    forced = { connection: "down", dashboard: false, update: false, sandbox: false };
+    setAuthLockout({ message: "Too many failed attempts. Try again in 900 seconds.", retryAfterSecs: 900 });
+    const { container } = render(<BannerStack />);
+    expect(shown(container)).toEqual(["auth lockout"]);
   });
 
   it("shows an error above the quieter banners for 10 visible seconds, then only its number", () => {

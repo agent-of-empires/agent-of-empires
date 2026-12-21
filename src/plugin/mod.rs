@@ -29,6 +29,7 @@ pub mod host_api;
 pub mod mcp_rewrite;
 pub mod mcp_serve;
 pub mod message_keys;
+pub mod page_folder;
 pub mod page_terminal;
 pub mod phone_push;
 pub mod protocol;
@@ -221,8 +222,19 @@ pub fn reload_registry() -> Arc<PluginRegistry> {
     let _reload = REGISTRY_RELOAD
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    let config = crate::session::Config::load_or_warn();
-    let reg = Arc::new(PluginRegistry::load(&config));
+    publish_registry(&crate::session::Config::load_or_warn())
+}
+
+/// Like `reload_registry`, but keeps the live registry when the config cannot be read.
+pub fn reload_registry_if_config_reads() -> anyhow::Result<Arc<PluginRegistry>> {
+    let _reload = REGISTRY_RELOAD
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    Ok(publish_registry(&crate::session::Config::load()?))
+}
+
+fn publish_registry(config: &crate::session::Config) -> Arc<PluginRegistry> {
+    let reg = Arc::new(PluginRegistry::load(config));
     *REGISTRY.write_safe() = Some(reg.clone());
     agent_integration::install_pane_rules(&reg);
     bump_registry_revision();

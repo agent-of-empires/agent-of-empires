@@ -435,13 +435,29 @@ describe("queue recall", () => {
     await waitFor(() => expect(textarea().value).toBe(""));
   });
 
-  it.each([true, false])(
-    "keeps the replacement when the recalled row becomes held (active turn %s)",
-    async (isRunning) => {
+  // Touch keyboards' Enter adds a line, so there the banner names Send. Each separator is glued to the text before it.
+  const bannerNotice = (text: string) =>
+    screen.getByText((_, el) => el?.tagName === "SPAN" && el.textContent === text.replaceAll(" ·", "\u00a0·"));
+  it.each([
+    [true, false, "Enter"],
+    [false, true, "Send"],
+  ])(
+    "keeps the replacement when the recalled row becomes held (active turn %s, touch %s)",
+    async (isRunning, touch, key) => {
+      vi.stubGlobal(
+        "matchMedia",
+        vi.fn((query: string) => ({
+          matches: touch && query === "(pointer: coarse)",
+          media: query,
+          addEventListener: vi.fn(),
+          removeEventListener: vi.fn(),
+        })),
+      );
       const editQueuedPrompt = vi.fn();
       const enqueuePrompt = vi.fn();
       const { textarea, enter, rerender, banner } = mountRecall({ editQueuedPrompt, enqueuePrompt });
       await enter();
+      bannerNotice(`${key} saves · Esc restores draft · ↑ ↓ to browse`);
       fireEvent.change(textarea(), { target: { value: "replacement draft" } });
       rerender(
         <Harness
@@ -455,7 +471,13 @@ describe("queue recall", () => {
         screen.queryByRole("button", { name: "Save queued message" }),
         "Send doesn't offer a save it won't make",
       ).toBeNull();
-      fireEvent.keyDown(textarea(), { key: "Enter" });
+      const keep = screen.getByRole("button", { name: "Keep as draft" });
+      bannerNotice(`Delivery unconfirmed · ${key} keeps it as a draft · Esc restores draft`);
+      expect(screen.getByTestId("composer-reason-status").textContent).toContain(
+        `Delivery unconfirmed: ${key} keeps it as a draft.`,
+      );
+      if (touch) fireEvent.click(keep);
+      else fireEvent.keyDown(textarea(), { key: "Enter" });
       await flush();
       expect(editQueuedPrompt).not.toHaveBeenCalled();
       expect(enqueuePrompt).not.toHaveBeenCalled();
@@ -524,6 +546,37 @@ describe("queue recall", () => {
     await waitFor(() => expect(enqueuePrompt).toHaveBeenCalledWith(...sent));
     expect(editQueuedPrompt).not.toHaveBeenCalled();
   });
+});
+
+it("retries an unconfirmed scheduled draft with its original ID and time after remount", async () => {
+  const update = vi
+    .fn<NonNullable<ComposerProps["scheduled"]>["update"]>()
+    .mockResolvedValueOnce("unknown")
+    .mockResolvedValueOnce("saved");
+  const props = {
+    sessionId: "scheduled-draft",
+    isRunning: false,
+    enqueuePrompt: vi.fn(),
+    scheduled: { prompts: [], readAt: 0, pending: false, error: "", update },
+  };
+  const first = mount(props);
+  fireEvent.change(first.textarea(), { target: { value: "Pick up here later" } });
+  fireEvent.click(first.getByRole("button", { name: "Send options" }));
+  fireEvent.click(first.getByRole("button", { name: /In 15 min/ }));
+  await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
+  const [attempt] = update.mock.calls[0];
+  expect(attempt).toMatchObject({ action: "create", text: "Pick up here later", due_at: expect.any(String) });
+  first.unmount();
+
+  const second = mount(props);
+  await waitFor(() => expect(second.textarea().value).toBe("Pick up here later"));
+  expect(second.getByRole<HTMLButtonElement>("button", { name: "Send message" }).disabled).toBe(true);
+  expect(fireEvent.keyDown(second.textarea(), { key: "Enter" })).toBe(false);
+  expect(props.enqueuePrompt).not.toHaveBeenCalled();
+  fireEvent.click(second.getByRole("button", { name: "Send options" }));
+  fireEvent.click(second.getByRole("button", { name: /Retry saving/ }));
+  await waitFor(() => expect(second.textarea().value).toBe(""));
+  expect(update.mock.calls).toEqual([[attempt], [{ ...attempt, retry: true }]]);
 });
 
 describe("draft persistence", () => {

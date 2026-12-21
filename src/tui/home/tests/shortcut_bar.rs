@@ -5,7 +5,7 @@ use crate::tui::home::live_send::{parse_chord, parse_chord_list, LiveSendState, 
 
 fn live_state() -> LiveSendState {
     LiveSendState {
-        session_id: "unused".into(),
+        session_id: Some("unused".into()),
         title: "session".into(),
         tmux_name: "unused".into(),
         target: LiveSendTarget::Agent,

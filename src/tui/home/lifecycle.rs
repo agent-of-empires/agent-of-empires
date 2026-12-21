@@ -277,8 +277,6 @@ impl HomeView {
             search_matches: Vec::new(),
             search_match_index: 0,
             available_tools,
-            bundled_ready: false,
-            detection: crate::acp::quickstart::Detection::default(),
             plugin_ui: crate::tui::plugin_ui_poller::PluginUiState::default(),
             suggestion_provider_names: HashMap::new(),
             show_diagnostics: resolved.session.show_diagnostics_pane,
@@ -320,6 +318,9 @@ impl HomeView {
             terminal_preview_cache: PreviewCache::default(),
             container_terminal_preview_cache: PreviewCache::default(),
             tool_preview_cache: PreviewCache::default(),
+            plugin_page_cache: PreviewCache::default(),
+            pending_plugin_page: None,
+            pending_page_restart: None,
             preview_scroll_offset: 0,
             preview_explicit_tail: false,
             preview_text_view: PreviewTextView::default(),
@@ -562,9 +563,10 @@ impl HomeView {
 
         // Storage rebuilds and search re-scoring must not move the live-send
         // selection. Teardown reconciles it with the latest projection.
-        let preserve_live_selection = self.live_send.as_ref().is_some_and(|state| {
-            prev_selected_session.as_deref() == Some(state.session_id.as_str())
-        });
+        let preserve_live_selection = self
+            .live_send
+            .as_ref()
+            .is_some_and(|state| prev_selected_session == state.session_id);
 
         if self.search_active && !self.search_query.value().is_empty() {
             if preserve_live_selection {

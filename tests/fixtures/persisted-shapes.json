@@ -1,5 +1,5 @@
 {
-  "current_version": 86,
+  "current_version": 87,
   "types": {
     "AppStateConfig": {
       "archived_section_collapsed": "boolean",
@@ -532,6 +532,14 @@
       "last_auto_title": "string",
       "last_idle_at": "string",
       "launch_executable": "string",
+      "launched_startup_turns": {
+        "command": [
+          "string"
+        ],
+        "extra_args": [
+          "string"
+        ]
+      },
       "lifecycle_generation": "number",
       "lifecycle_reservation": {
         "at": "string",
@@ -1123,6 +1131,15 @@
         {
           "destination": "string",
           "source": "string"
+        }
+      ],
+      "scheduled_prompts": [
+        {
+          "delivery_attempt": "string",
+          "delivery_started": "boolean",
+          "due_at": "string",
+          "id": "string",
+          "text": "string"
         }
       ],
       "scratch": "boolean",

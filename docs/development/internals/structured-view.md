@@ -2,7 +2,7 @@
 
 Contributor reference for the structured view (ACP) subsystem. Users want the [Structured View overview](../../structured-view.md) instead.
 
-aoe is the ACP *client*; each agent (Claude Code, Gemini, `aoe-agent`, ...) is the *server*. The daemon (`aoe serve`) supervises one detached worker per session and brokers the protocol between that worker and the web and TUI clients.
+aoe is the ACP *client*; each agent (Claude Code, Gemini, Pi, ...) is the *server*. The daemon (`aoe serve`) supervises one detached worker per session and brokers the protocol between that worker and the web and TUI clients.
 
 ## Data flow
 
@@ -23,7 +23,7 @@ Client surfaces                  Daemon (aoe serve)                  Runtime
                                         │                             │ over stdio
                                         │                    ┌────────▼─────────┐
                                         │                    │ agent (claude,   │
-                                        │                    │ codex, aoe-agent)│
+                                        │                    │ codex, pi)      │
                                         │                    └──────────────────┘
                                         │
   TUI  ── attach/capture ──────────────►│ tmux session <id> ── pane ── agent TUI
@@ -384,7 +384,7 @@ than tool start order. Replacement snapshots keep that order. Turn endings move
 orphan snapshots into read-only history without inventing stopped rows or feeding
 that output into subsequent tool invocations.
 
-Raw event frames still stream for what the daemon does not model (worker lifecycle latches, monitor and wakeup badges, the usage cost baseline, rejected prompts). A client reading only the projections passes `?frames=0`, as the native view does. A `notice` row carries a failed startup, a dead turn, a refused mode switch, or an auto-resume; the native view renders it inline while the web shows the same information as a dismissible banner.
+Raw event frames still stream for what the daemon does not model (worker lifecycle latches, monitor and wakeup badges, the usage cost baseline, rejected prompts). A client reading only the projections passes `?frames=0`, as the native view does. `PromptHandoffFailed` frames go only to a client that passes `handoffs=1`, on the WebSocket (also with `frames=0`) and on `acp/replay`: earlier clients of the same protocol version can't decode them. The dashboard and the native view label a prompt they already show from that frame, since after a reconnect the rows start past it. Each names the seq of the attempt that failed, so it never labels a later attempt under the same id. A scheduled prompt's **Retry send** keeps its schedule entry id but stores a separate row, so the earlier row keeps its label. A `notice` row carries a failed startup, a dead turn, a refused mode switch, or an auto-resume; the native view renders it inline while the web shows the same information as a dismissible banner.
 
 The daemon also owns prompt dispatch: `POST /acp/prompt` runs `acp::dispatch::decide` and returns `sent`, `steered`, or `queued`, and the server-owned queue persists follow-ups until its turn-end drain. Cancelling and compacting turns always queue; a dormant worker is sent the prompt so the request wakes it.
 
@@ -439,7 +439,7 @@ cursor includes the maximum stored signed sequence rather than dropping it.
 
 Transcripts persist in a SQLite event log. The web client mirrors each session's reduced state into `localStorage` (`aoe:acp-state:v1:<sessionId>`, 7-day expiry, full replay past the origin quota) so a reload hydrates instantly and fetches only the seq delta.
 
-Unconfirmed queued prompts without attachments are persisted separately per row under `aoe:acp-pending:v1:<sessionId>:<rowId>` (7-day expiry; attachment rows are excluded to protect origin quota), while confirmed or removed rows write a terminal tombstone under `aoe:acp-pending-done:v1:<sessionId>:<rowId>` before deleting the pending entry. When a tab reloads or opens a session, `withStoredPendingRows` and `adoptPendingRows` merge active pending entries from other tabs and drop any legacy transcript copy that another tab already marked done, so edits never resurrect a confirmed or cancelled prompt. A pending Clear stores its selected draft IDs separately under `aoe:acp-queue-clear:v1:<sessionId>:<attemptId>` to prevent replay across reloads. A refusal releases that attempt. Other open tabs retry messages they skipped once no pause or terminal mark blocks them. `clearAcpCache` removes these key families, the Not sent and Not confirmed rows under `aoe:acp-unsent:v1:<sessionId>:<rowId>`, and the scroll position under `aoe:acp-scroll:v1:<sessionId>`: per session on session delete, globally on logout, and on dashboard load for each Session the orphan sweep finds gone from the session list (`sweepOrphanAcpState`). The sweep only considers Sessions this browser held state for before the first session list was requested (`recordStoredSessions`, called before the dashboard renders), since another tab may have created one after the list was read, and it leaves a Session this page holds in memory.
+Unconfirmed queued prompts without attachments are persisted separately per row under `aoe:acp-pending:v1:<sessionId>:<rowId>` (7-day expiry; attachment rows are excluded to protect origin quota), while confirmed or removed rows write a terminal tombstone under `aoe:acp-pending-done:v1:<sessionId>:<rowId>` before deleting the pending entry. When a tab reloads or opens a session, `withStoredPendingRows` and `adoptPendingRows` merge active pending entries from other tabs and drop any legacy transcript copy that another tab already marked done, so edits never resurrect a confirmed or cancelled prompt. A pending Clear stores its selected draft IDs separately under `aoe:acp-queue-clear:v1:<sessionId>:<attemptId>` to prevent replay across reloads. A refusal releases that attempt. Other open tabs retry messages they skipped once no pause or terminal mark blocks them. `clearAcpCache` removes these key families, the Not sent and Not confirmed rows and the dismissed marks of stored prompts under `aoe:acp-unsent:v1:<sessionId>:<rowId>` (URL-encoded, since an API prompt id may hold a colon; a mark's row id ends in `@` and the seq of its attempt), and the scroll position under `aoe:acp-scroll:v1:<sessionId>`: per session on session delete, globally on logout, and on dashboard load for each Session the orphan sweep finds gone from the session list (`sweepOrphanAcpState`). The sweep only considers Sessions this browser held state for before the first session list was requested (`recordStoredSessions`, called before the dashboard renders), since another tab may have created one after the list was read, and it leaves a Session this page holds in memory.
 
 Native ACP HTTP history decodes each existing JSON replay page incrementally, with a fixed-size read buffer and no copy of the entire encoded body. Replay pages and individual events or rows may exceed 16 MiB; the generic daemon response decoder remains size-bounded. The native history decoder retains the 15-second body-read deadline, requires a complete valid document through EOF, and cancels a pending body read if its caller is dropped. Count-based paging and raw/rows cursor metadata are unchanged. This does not change the pre-existing WebSocket message limits.
 
@@ -458,8 +458,6 @@ rows in front of them. One with `has_more_history` merges when the rows held
 reach its `base_seq`; otherwise the TUI drops them and loads the tail again.
 
 If context restoration fails (the agent's stored session is gone) the view falls back to a fresh session, renders a "Conversation context reset" callout, and offers `GET /api/sessions/{id}/acp/context-primer?before_seq=<reset-seq>`: a compact markdown recap of the last ~20 turns (capped ~24k chars, bulky tool I/O elided), pre-filled into the composer and never auto-sent.
-
-`aoe-agent` ships as sources inside `aoe`, is installed into the data dir on demand (a digest over its lockfile and sources decides whether the installed copy is current), and persists each native conversation in `${AOE_ARTIFACT_DIR}/aoe-agent-<native-session-id>.jsonl`. Each turn's user prompt and the assistant and tool messages it produced (including a turn that ends in an error) are persisted, so a resume keeps the session context. A load of a missing or unreadable transcript fails explicitly rather than reporting an empty successful resume, which the view surfaces as a context reset; without an artifact directory, sessions are ephemeral and load is unavailable.
 
 ## Permission modes and model channels
 

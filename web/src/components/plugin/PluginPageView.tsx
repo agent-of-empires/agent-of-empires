@@ -98,6 +98,12 @@ function navigateToSession(id: string) {
   requestOpenSession(id, `/session/${encodeURIComponent(id)}`);
 }
 
+const SANDBOX = "allow-scripts allow-downloads";
+
+/** Lets a link the user clicks open a normal tab; the Daemon's page policy repeats both lists. `openUrl` cannot do
+ *  that in WebKit, which does not carry a click over a MessagePort. */
+const LINK_TOKENS = "allow-popups allow-popups-to-escape-sandbox";
+
 interface PageContext {
   readOnly: boolean;
   cityhall: boolean;
@@ -105,6 +111,8 @@ interface PageContext {
   pluginId: string;
   pageId: string;
   link: string | null;
+  webLinks: boolean;
+  webImages: boolean;
 }
 
 /** The `context` push: sent after `ready`, and again when `readOnly`, `cityhall` or `pageUpdated` changes. */
@@ -207,6 +215,7 @@ export function PluginPageView({
 }: Props) {
   const pages = usePluginPages();
   const page = pages?.find((p) => p.plugin_id === pluginId && p.id === pageId);
+  const opensLinks = page?.capabilities.includes("browser_open") ?? false;
   const link = page?.deep_link && isDeepLinkValue(rawLink) ? rawLink : null;
   const linkRef = useRef(link);
   const [attempt, setAttempt] = useState(0);
@@ -219,13 +228,16 @@ export function PluginPageView({
     nonce: string;
     /** The page's revision when the ticket was asked for; its frame shows this one or a newer one. */
     revision?: string | null;
+    /** Whether its links open by themselves: a sandbox applies only to the next document. */
+    webLinks: boolean;
+    /** Read with the revision: an open document keeps the policy it loaded with. */
+    webImages: boolean;
     refused?: boolean;
   } | null>(null);
   const [lost, setLost] = useState(false);
-  // Each keyed by its frame or attempt, so the next one starts hidden and unexpired.
+  // Each keyed by its frame, so the next one starts hidden and unexpired.
   const [loadedNonce, setLoadedNonce] = useState<string | null>(null);
-  const [stalledAttempt, setStalledAttempt] = useState<number | null>(null);
-  const stalled = stalledAttempt === attempt;
+  const [stalledNonce, setStalledNonce] = useState<string | null>(null);
   const frameRef = useRef<HTMLIFrameElement | null>(null);
   // A frame's second load is a new document behind the same window, so it no longer holds the handshake.
   const loads = useRef(0);
@@ -241,10 +253,18 @@ export function PluginPageView({
   const [besidePref, toggleBeside] = usePersistedFlag(`aoe-plugin-page-split-beside:${pluginId}/${pageId}`, false);
   const side: SplitSide = roomForBeside && besidePref ? "beside" : "below";
   const ticket = page && minted?.url === page.url && minted.attempt === attempt ? minted : null;
-  const loaded = !!ticket && loadedNonce === ticket.nonce;
+  const webLinks = ticket?.webLinks ?? false;
+  const loadsImages = page?.web_images ?? false;
+  const webImages = ticket?.webImages ?? false;
+  // A withdrawn permission ends with its document; a new one waits for the page's own reload.
+  if ((webLinks && !opensLinks) || (webImages && !loadsImages)) setAttempt(attempt + 1);
+  const frameNonce = ticket?.nonce ?? null;
+  const loaded = !!ticket && loadedNonce === frameNonce;
+  const stalled = !!ticket && stalledNonce === frameNonce;
   const revision = page?.revision;
   // Without a revision the file could not be read, or the Daemon is an older one.
-  const pageUpdated = !!ticket?.revision && !!revision && ticket.revision !== revision;
+  const newFile = !!ticket?.revision && !!revision && ticket.revision !== revision;
+  const pageUpdated = newFile || (!!ticket && ((opensLinks && !webLinks) || (loadsImages && !webImages)));
   // The split lives inside the framed page; an error in its place takes the session pane with it.
   const framed = !lost && !stalled && !(pages !== null && !page) && ticket?.src !== null && !ticket?.refused;
   const framing = framed && !!ticket?.src;
@@ -299,8 +319,10 @@ export function PluginPageView({
         pluginId,
         pageId,
         link: linkRef.current,
+        webLinks,
+        webImages,
       }),
-    [readOnly, cityhall, pageUpdated, pluginId, pageId],
+    [readOnly, cityhall, pageUpdated, pluginId, pageId, webLinks, webImages],
   );
   // A second link while the page is open arrives here instead of remounting it.
   useEffect(() => {
@@ -355,47 +377,54 @@ export function PluginPageView({
     loads.current = 0;
     closePort(port);
     setTabs(null);
+    menuResolve.current?.(null);
+    setMenuRequest(null);
   }, []);
 
-  const revisionRef = useRef(revision);
+  const installed = useRef({ revision, webLinks: opensLinks, webImages: loadsImages });
   useEffect(() => {
-    revisionRef.current = revision;
-  }, [revision]);
+    installed.current = { revision, webLinks: opensLinks, webImages: loadsImages };
+  }, [revision, opensLinks, loadsImages]);
   const reloadRef = useRef<(channel: MessagePort) => Promise<void>>(() => Promise.resolve());
   useEffect(() => {
     reloadRef.current = async (channel) => {
       const src = pageUrl && (await mintPluginPageTicket(pageUrl));
       if (!src) throw new BridgeRefusal("failed", "The page could not be opened again.");
       if (port.current !== channel) return;
-      menuResolve.current?.(null);
-      setMenuRequest(null);
       nonce.current = newNonce();
-      setMinted({ url: pageUrl, attempt, src, nonce: nonce.current, revision });
+      setMinted({
+        url: pageUrl,
+        attempt,
+        src,
+        nonce: nonce.current,
+        revision,
+        webLinks: opensLinks,
+        webImages: loadsImages,
+      });
     };
-  }, [pageUrl, attempt, revision]);
+  }, [pageUrl, attempt, revision, opensLinks, loadsImages]);
   // The frame load authenticates with this ticket, so mint before rendering it.
   useEffect(() => {
     if (!pageUrl) return;
     let cancelled = false;
-    const revision = revisionRef.current;
+    const asked = installed.current;
     void mintPluginPageTicket(pageUrl).then((src) => {
       if (cancelled) return;
       nonce.current = newNonce();
-      setMinted({ url: pageUrl, attempt, src, nonce: nonce.current, revision });
+      setMinted({ url: pageUrl, attempt, src, nonce: nonce.current, ...asked });
     });
     return () => {
       cancelled = true;
       // The ticket may work only once, so a plugin that comes back starts over.
       setMinted(null);
-      setStalledAttempt(null);
     };
   }, [pageUrl, attempt]);
 
   useEffect(() => {
     if (!framing || loaded) return;
-    const timer = setTimeout(() => setStalledAttempt(attempt), FRAME_LOAD_TIMEOUT_MS);
+    const timer = setTimeout(() => setStalledNonce(frameNonce), FRAME_LOAD_TIMEOUT_MS);
     return () => clearTimeout(timer);
-  }, [framing, loaded, attempt]);
+  }, [framing, loaded, frameNonce]);
 
   // Installed before the frame exists, so a page's handshake cannot beat it.
   useEffect(() => {
@@ -474,13 +503,15 @@ export function PluginPageView({
         pluginId,
         pageId,
         link: linkRef.current,
+        webLinks,
+        webImages,
       });
       if (theme) channel.postMessage(bridgePush("theme", themePayload(theme)));
       channel.postMessage(bridgePush("selection", selectionRef.current));
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, [page, pluginId, pageId, readOnly, cityhall, pageUpdated, theme, host]);
+  }, [page, pluginId, pageId, readOnly, cityhall, pageUpdated, theme, host, webLinks, webImages]);
 
   useEffect(
     () =>
@@ -543,9 +574,11 @@ export function PluginPageView({
             ref={attachFrame}
             title={page.title}
             src={`${ticket.src}#${ticket.nonce}`}
-            sandbox="allow-scripts allow-downloads"
+            sandbox={webLinks ? `${SANDBOX} ${LINK_TOKENS}` : SANDBOX}
             // For a video's full-screen button. Not `allow="fullscreen"`: WebKit ignores it on this sandboxed frame.
             allowFullScreen
+            // Only Chromium needs this for `navigator.clipboard.writeText` on a click.
+            allow="clipboard-write"
             // The dashboard URL carries `?link=` and `?session=`, which the page must not read from `document.referrer`.
             referrerPolicy="no-referrer"
             onLoad={onFrameLoad}

@@ -410,6 +410,79 @@ pub enum SidecarFormat {
     KimiToml,
 }
 
+/// The native argv a managed conversation may carry. Backend rules in
+/// `validate_managed_arguments` still constrain what these lists admit.
+#[derive(Clone, Copy, Debug)]
+pub struct ManagedArgv<'a> {
+    pub value_options: &'a [&'a str],
+    pub switches: &'a [&'a str],
+    /// Refused as the final word where the backend reads that word as a prompt.
+    pub forbidden_subcommands: &'a [&'a str],
+    /// Flags that pick a native conversation, in match order.
+    pub selector_flags: &'a [&'a str],
+    /// Flags whose presence disables the agent's user hooks.
+    pub hook_disabling: &'a [&'a str],
+    /// `(option, member)`: the option disables user hooks unless its comma list holds `member`.
+    pub hook_disabling_unless: &'a [(&'a str, &'a str)],
+}
+
+impl ManagedArgv<'static> {
+    pub const EMPTY: Self = Self {
+        value_options: &[],
+        switches: &[],
+        forbidden_subcommands: &[],
+        selector_flags: &[],
+        hook_disabling: &[],
+        hook_disabling_unless: &[],
+    };
+}
+
+/// Prime Agent options that take a value; its launch parser reads the same list.
+pub(crate) const PRIME_VALUE_OPTIONS: &[&str] = &[
+    "--model",
+    "--provider",
+    "--api-key",
+    "--models",
+    "--thinking",
+    "--system-prompt",
+    "--append-system-prompt",
+    "--goal",
+    "--goal-token-budget",
+    "--autonomous-gate",
+    "--autonomous-gate-retries",
+    "--autonomous-gate-timeout-ms",
+    "--autonomous-max-continuations",
+    "--autonomous-max-turns",
+    "--autonomous-max-tokens",
+    "--autonomous-timeout-ms",
+    "--skill",
+    "--prompt-template",
+    "--theme",
+    "--session-dir",
+    "--cwd",
+    "--mode",
+];
+
+/// What an agent that declares no `managed_argv` may carry.
+pub const GENERIC_MANAGED_ARGV: ManagedArgv<'static> = ManagedArgv {
+    value_options: &[
+        "--model",
+        "-m",
+        "--system-prompt",
+        "--append-system-prompt",
+        "--agent",
+        "--session-dir",
+    ],
+    switches: &[
+        "--yolo",
+        "--dangerously-skip-permissions",
+        "--allow-all-tools",
+        "--trust-all-tools",
+        "--verbose",
+    ],
+    ..ManagedArgv::EMPTY
+};
+
 pub struct AgentDef<'a> {
     pub name: &'a str,
     /// How copy names the agent; `name` is the tool id.
@@ -435,6 +508,13 @@ pub struct AgentDef<'a> {
     pub model_flag: Option<&'a str>,
     pub session_name_flag: Option<&'a str>,
     pub oneshot_cheap_model: Option<&'a str>,
+    /// In-session command template reopening a prior conversation, with one `{id}`.
+    pub resume_command: Option<&'a str>,
+    /// The native argv a managed conversation may carry; `None` means [`GENERIC_MANAGED_ARGV`].
+    pub managed_argv: Option<ManagedArgv<'a>>,
+    /// The capture backend whose argv rules managed validation applies; `None` means this
+    /// agent's own. A takeover carries its bundled fallback's.
+    pub argv_grammar: Option<SessionCaptureBackend>,
     pub set_default_command: bool,
     pub detect_status: fn(&str) -> Status,
     pub container_env: &'a [(&'a str, &'a str)],
@@ -443,6 +523,8 @@ pub struct AgentDef<'a> {
     pub hook_config: Option<AgentHookConfig<'a>>,
     /// Declared folder trust table, written by `ensure_host_folder_trust`.
     pub trust: Option<&'a aoe_plugin_api::agent_integration::AgentTrustDeclaration>,
+    /// Declared native conversation store a launch routes.
+    pub native_store: Option<&'a aoe_plugin_api::agent_integration::AgentStoreDeclaration>,
     pub sidecar_hooks: Option<SidecarHooks>,
     pub session_support: Option<SessionSupport<'a>>,
     pub fork_strategy: ForkStrategy,
@@ -639,12 +721,16 @@ pub(crate) const fn agent(
         model_flag: None,
         session_name_flag: None,
         oneshot_cheap_model: None,
+        resume_command: None,
+        managed_argv: None,
+        argv_grammar: None,
         set_default_command: false,
         detect_status: status_detection::detect_hook_only_status,
         container_env: &[],
         launch_env: &[],
         hook_config: None,
         trust: None,
+        native_store: None,
         sidecar_hooks: None,
         session_support: None,
         fork_strategy: ForkStrategy::Unsupported,
@@ -698,6 +784,16 @@ static AGENTS: &[AgentDef<'static>] = &[
                 KeyToken::Named("Enter"),
             ],
         }),
+        managed_argv: Some(ManagedArgv {
+            value_options: &["--model", "-m", "--agent", "--prompt"],
+            switches: &[
+                "--auto",
+                "--yolo",
+                "--dangerously-skip-permissions",
+                "--verbose",
+            ],
+            ..ManagedArgv::EMPTY
+        }),
         display_name: "OpenCode",
         ..agent(
             "opencode",
@@ -744,7 +840,46 @@ static AGENTS: &[AgentDef<'static>] = &[
             allow_always: Some(&[KeyToken::Literal("a")]),
             deny: &[KeyToken::Literal("d")],
         }),
+        managed_argv: Some(ManagedArgv {
+            value_options: &[
+                "--model",
+                "-m",
+                "--sandbox",
+                "-s",
+                "--ask-for-approval",
+                "-a",
+                "--config",
+                "-c",
+            ],
+            switches: &[
+                "--full-auto",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "--yolo",
+                "--search",
+                "--no-alt-screen",
+                "--no-daemon",
+                "--verbose",
+            ],
+            forbidden_subcommands: &[
+                "resume",
+                "fork",
+                "exec",
+                "cloud",
+                "app-server",
+                "login",
+                "logout",
+                "mcp",
+                "mcp-server",
+                "completion",
+                "debug",
+                "apply",
+                "sandbox",
+                "review",
+            ],
+            ..ManagedArgv::EMPTY
+        }),
         display_name: "Codex",
+        resume_command: Some("/resume {id}"),
         ..agent("codex", "codex", "npm install -g @openai/codex")
     },
     AgentDef {
@@ -827,6 +962,25 @@ static AGENTS: &[AgentDef<'static>] = &[
             SessionCaptureContext::PaneScoped,
         ),
         fork_strategy: ForkStrategy::PiFork,
+        managed_argv: Some(ManagedArgv {
+            value_options: &[
+                "--model",
+                "--thinking",
+                "-m",
+                "--system-prompt",
+                "--append-system-prompt",
+                "--agent",
+                "--session-dir",
+            ],
+            switches: &[
+                "--yolo",
+                "--dangerously-skip-permissions",
+                "--allow-all-tools",
+                "--trust-all-tools",
+                "--verbose",
+            ],
+            ..ManagedArgv::EMPTY
+        }),
         display_name: "Pi",
         ..agent(
             "pi",
@@ -969,6 +1123,24 @@ static AGENTS: &[AgentDef<'static>] = &[
             SessionCaptureContext::ManagedExclusiveStore,
         ),
         fork_strategy: ForkStrategy::ValueFlag("--fork"),
+        managed_argv: Some(ManagedArgv {
+            value_options: PRIME_VALUE_OPTIONS,
+            switches: &[
+                "--offline",
+                "--verbose",
+                "--print",
+                "-p",
+                "--autonomous",
+                "--no-skills",
+                "-ns",
+                "--no-prompt-templates",
+                "-np",
+                "--no-themes",
+                "--no-context-files",
+                "-nc",
+            ],
+            ..ManagedArgv::EMPTY
+        }),
         display_name: "Prime Agent",
         ..agent(
             "prime-agent",
@@ -1063,6 +1235,32 @@ impl AgentDef<'_> {
     /// Stable, non-dated aliases only: AoE pins no CLI version.
     pub fn oneshot_cheap_model(&self) -> Option<&str> {
         self.oneshot_cheap_model
+    }
+
+    /// The declared managed argv, or the generic table.
+    pub fn managed_argv_table(&self) -> ManagedArgv<'_> {
+        self.managed_argv.unwrap_or(GENERIC_MANAGED_ARGV)
+    }
+
+    /// The backend whose argv rules managed validation applies.
+    pub fn argv_grammar(&self) -> Option<SessionCaptureBackend> {
+        self.argv_grammar.or_else(|| {
+            self.session_support
+                .and_then(|support| support.capture)
+                .map(|capture| capture.backend)
+        })
+    }
+
+    /// The declared resume command for `prior_session_id`, or `None` when the agent declares
+    /// none or the id is not safe to show as a command.
+    pub fn resume_command_for(&self, prior_session_id: &str) -> Option<String> {
+        let safe = !prior_session_id.is_empty()
+            && prior_session_id.len() <= 128
+            && prior_session_id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-'));
+        let template = self.resume_command.filter(|_| safe)?;
+        Some(template.replacen("{id}", prior_session_id, 1))
     }
 
     /// Value-binding `-p` (copilot, gemini, kimi, vibe, or as a plugin declares) takes the prompt as its
@@ -1866,20 +2064,102 @@ pub fn canonical_agent_name(name: &str) -> Option<&'static str> {
         .map(|agent| agent.name)
 }
 
-/// The native agent whose name or alias is the file name of `cmd`'s first word after any
-/// variable assignments.
+/// The native agent whose name, alias or binary is the file name of `word`.
+fn named_agent(word: &str) -> Option<&'static str> {
+    let file = std::path::Path::new(word).file_name()?.to_str()?;
+    canonical_agent_name(file).or_else(|| {
+        native_agents()
+            .find(|agent| agent.binary.eq_ignore_ascii_case(file))
+            .map(|agent| agent.name)
+    })
+}
+
+/// The agent `cmd` launches. In a list such as `cd dir && agent`, the last command that
+/// names one decides.
 fn launched_agent(cmd: &str) -> Option<&'static str> {
+    command_list(cmd)
+        .into_iter()
+        .rev()
+        .find_map(|command| command_agent(&shell_words::split(command).ok()?))
+        .flatten()
+}
+
+/// `cmd` split at the list operators `&&`, `||`, `;`, `|` and `&` that are neither quoted
+/// nor escaped, up to a `#` comment. An `&` or `|` beside a redirection (`2>&1`, `&>`, `>|`)
+/// is not an operator. Substitutions, groups and here-documents are not parsed.
+fn command_list(cmd: &str) -> Vec<&str> {
+    let (mut commands, mut start, mut quote, mut escaped) = (Vec::new(), 0, None, false);
+    let mut prev = ' ';
+    let mut chars = cmd.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        if escaped {
+            // A literal: never a word start nor a redirection.
+            (escaped, prev) = (false, '\\');
+            continue;
+        }
+        match (quote, c) {
+            (None | Some('"'), '\\') => escaped = true,
+            (None, '\'' | '"') => quote = Some(c),
+            (Some(open), _) if c == open => quote = None,
+            (None, '#') if prev.is_whitespace() || matches!(prev, '&' | '|' | ';') => {
+                commands.push(&cmd[start..at]);
+                return commands;
+            }
+            (None, '&' | '|') if matches!(prev, '>' | '<') => {}
+            (None, '&') if chars.peek().is_some_and(|&(_, next)| next == '>') => {}
+            (None, '&' | '|' | ';') => {
+                commands.push(&cmd[start..at]);
+                let doubled = c != ';' && chars.next_if(|&(_, next)| next == c).is_some();
+                start = at + if doubled { 2 } else { 1 };
+            }
+            _ => {}
+        }
+        prev = c;
+    }
+    commands.push(&cmd[start..]);
+    commands
+}
+
+/// One command's agent: its program, after any variable assignments, when that names an
+/// agent; else, when the program's file name contains no agent name, the first later word
+/// naming one, skipping assignments and options. `Some(None)` leaves the command to the
+/// search: its program contains an agent name, or the word naming one may be an option's
+/// value. `None` names nothing.
+fn command_agent(words: &[String]) -> Option<Option<&'static str>> {
     let is_assignment = |word: &str| {
         word.split_once('=')
             .is_some_and(|(key, _)| crate::session::environment::is_valid_env_key(key))
     };
-    let words = shell_words::split(cmd).ok()?;
-    let program = words.iter().find(|word| !is_assignment(word))?;
-    canonical_agent_name(std::path::Path::new(program).file_name()?.to_str()?)
+    let mut words = words.iter().skip_while(|word| is_assignment(word));
+    let program = words.next()?;
+    if let Some(agent) = named_agent(program) {
+        return Some(Some(agent));
+    }
+    let file = std::path::Path::new(program)
+        .file_name()?
+        .to_str()?
+        .to_lowercase();
+    if native_agents().any(|agent| file.contains(agent.name) || file.contains(agent.binary)) {
+        return Some(None);
+    }
+    let mut after_option = false;
+    for word in words {
+        let option = word.starts_with('-');
+        if !(option || is_assignment(word)) {
+            if let Some(agent) = named_agent(word) {
+                // It may be the option's value (`sudo -u claude`) or its program (`env -i omp`),
+                // so the search decides.
+                return Some((!after_option).then_some(agent));
+            }
+        }
+        // A bare `--` ends the options and takes no value.
+        after_option = option && !word.contains('=') && word != "--";
+    }
+    None
 }
 
-/// A program named like an agent decides, as an argument may name another (a model, a path).
-/// With any other program, such as `env` or `npx`, the longest agent name in `cmd` wins.
+/// The agent `launched_agent` finds decides, as an argument may name another (a model, a path).
+/// Otherwise the longest agent name in `cmd` wins.
 /// `None` for an agent a plugin has taken over.
 pub fn resolve_tool_name(cmd: &str) -> Option<&'static str> {
     if let Some(launched) = launched_agent(cmd) {
@@ -2545,6 +2825,27 @@ mod tests {
             ("env -u claude opencode", Some("opencode")),
             ("npx -y @openai/codex", Some("codex")),
             ("cd /tmp && claude", Some("claude")),
+            // A program naming no agent leaves the first later word naming one to decide.
+            ("env FOO=1 omp --model claude-sonnet-4-6", Some("omp")),
+            ("FOO=1 omp --model claude-sonnet-4-6", Some("omp")),
+            ("cursor-agent --model claude-sonnet-4-6", Some("cursor")),
+            // A program containing an agent name keeps the search.
+            ("claude-wrapper omp", Some("claude")),
+            ("env -- omp --model claude", Some("omp")),
+            // The last command of a list decides, not a directory named like an agent.
+            ("cd /tmp/claude && opencode", Some("opencode")),
+            ("source ~/.env && omp --model claude", Some("omp")),
+            // A quoted or escaped operator is an argument, not a list boundary.
+            ("claude --append-system-prompt '|' opencode", Some("claude")),
+            (r"claude --append-system-prompt \| opencode", Some("claude")),
+            ("claude # note ; opencode", Some("claude")),
+            (r"claude a\ #b ; opencode", Some("opencode")),
+            ("claude 2>&1 opencode", Some("claude")),
+            ("claude &>log opencode", Some("claude")),
+            // An agent named after an option may be its value, so the search decides.
+            ("caffeinate -i opencode ~/src/codex", Some("opencode")),
+            // An assignment's value is never the program.
+            ("env X=/opt/claude omp", Some("omp")),
         ];
         for (cmd, expected) in cases {
             assert_eq!(resolve_tool_name(cmd), expected, "{cmd:?}");
@@ -2560,6 +2861,7 @@ mod tests {
         let _app = crate::session::test_support::isolate_app_dir_at(dir.path());
         crate::session::test_support::install_omp_takeover("omp-next");
         assert_eq!(resolve_tool_name("omp --model claude"), None);
+        assert_eq!(resolve_tool_name("env FOO=1 omp --model claude"), None);
     }
 
     #[test]

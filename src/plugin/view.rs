@@ -54,6 +54,8 @@ pub struct PluginPageView {
     pub placement: &'static str,
     /// The page opted in to showing the session it opens in a split pane.
     pub split_view: bool,
+    /// The page may load `https:` images.
+    pub web_images: bool,
     /// The page's `visible_when` setting is off: the dashboard leaves the page out of its lists, and a direct link still opens it.
     pub hidden: bool,
     /// Lets the dashboard tell an open page that another version of its file is installed.
@@ -141,6 +143,11 @@ impl LoadedPlugin {
                 deep_link: u.deep_link,
                 placement: u.placement.unwrap_or_default().as_str(),
                 split_view: u.split_view,
+                // The page is served with them only while its file matches the revision.
+                web_images: self.loads_web_images(&u.id)
+                    && registry
+                        .page_revision(&page_url(self.id(), &u.id))
+                        .is_some(),
                 hidden: self.hides(u, config),
                 revision: registry
                     .page_revision(&page_url(self.id(), &u.id))
@@ -177,6 +184,7 @@ impl LoadedPlugin {
                     id: u.id.clone(),
                     title: u.title.clone().unwrap_or_default(),
                     state,
+                    tmux_session: None,
                 })
         })
     }

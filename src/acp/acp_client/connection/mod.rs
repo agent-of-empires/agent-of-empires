@@ -727,7 +727,7 @@ async fn report_connection_error(
                 AcpError::RateLimited(Box::new(info))
             }
             None => AcpError::Spawn(format!(
-                "ACP connection failed: {}",
+                "Agent connection failed: {}",
                 super::errors::public_error_message(e)
             )),
         };
@@ -766,7 +766,7 @@ async fn report_connection_error(
     } else {
         let _ = event_tx
             .send(Event::startup_error(format!(
-                "ACP connection failed: {}",
+                "Agent connection failed: {}",
                 super::errors::public_error_message(e)
             )))
             .await;

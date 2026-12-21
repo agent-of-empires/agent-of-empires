@@ -136,7 +136,7 @@ impl DaemonAttention {
         }
     }
 
-    fn detail(self) -> &'static str {
+    pub(crate) fn detail(self) -> &'static str {
         match self {
             DaemonAttention::Offline => {
                 "Your Sessions keep running in tmux, but the list can't update until it's back."

@@ -24,10 +24,7 @@ use rmcp::{
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::api::sessions::{
-    list_sessions_envelope, overlay_hidden, session_response_from_instance, SessionFilter,
-    SessionsView,
-};
+use super::api::sessions::{list_sessions_envelope, SessionFilter, SessionsView};
 use super::auth::{AuthenticatedCallerSession, ScopedMcpCaller};
 use super::state::AppState;
 use crate::daemon::SessionResponse;
@@ -138,27 +135,28 @@ impl McpServer {
     #[rmcp::tool(
         description = "`{session}`: the calling session, or null when the caller is not a session AoE launched."
     )]
-    async fn whoami(&self, context: RequestContext<RoleServer>) -> Json<WhoAmI> {
+    async fn whoami(
+        &self,
+        context: RequestContext<RoleServer>,
+    ) -> Result<Json<WhoAmI>, rmcp::ErrorData> {
         let Some(id) = caller_session_id(&context) else {
-            return Json(WhoAmI {
+            return Ok(Json(WhoAmI {
                 session: None,
                 mcp_access: None,
-            });
+            }));
         };
-        let mut session = self
+        let session = self
             .state
-            .instances
-            .read()
+            .runtime
+            .publish(&self.state)
             .await
+            .map_err(|_| rmcp::ErrorData::internal_error("Session snapshot unavailable", None))?
+            .value
+            .contents
+            .sessions
             .iter()
-            .find(|inst| inst.id == id)
-            .map(session_response_from_instance);
-        if let Some(session) = &mut session {
-            overlay_hidden(
-                session,
-                &self.state.canonical_metadata.read().await.profiles,
-            );
-        }
+            .find(|row| row.id == id)
+            .cloned();
         let mcp_access = if session.is_none() {
             None
         } else if scoped_caller_id(&context).is_some() {
@@ -166,10 +164,10 @@ impl McpServer {
         } else {
             Some(aoe_daemon_client::McpAccess::Full)
         };
-        Json(WhoAmI {
+        Ok(Json(WhoAmI {
             session,
             mcp_access,
-        })
+        }))
     }
 }
 

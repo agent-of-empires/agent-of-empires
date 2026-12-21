@@ -191,6 +191,56 @@ pub async fn ensure_tool(
     )
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("AoE could not safely move the shell occupying the agent pane. Inspect it first. Use Restart only if you intend to replace it.")]
+pub(super) struct RestoredShellCollision;
+
+fn unique_shell_row_identity(state: &AppState, row: &Instance) -> anyhow::Result<bool> {
+    let short = crate::util::truncate_id(&row.id, 8);
+    let loaded = crate::server::reload::load_all_profiles(&state.file_watch)?;
+    let mut matches = loaded
+        .instances
+        .iter()
+        .filter(|peer| crate::util::truncate_id(&peer.id, 8) == short);
+    Ok(matches
+        .next()
+        .is_some_and(|peer| peer.id == row.id && peer.source_profile == row.source_profile)
+        && matches.next().is_none())
+}
+
+/// Called under the session title and lifecycle locks, before reserving a launch.
+pub(super) fn move_restored_shell_aside(
+    row: &Instance,
+    state: &AppState,
+    pane: &crate::daemon::LegacyToolObservation,
+) -> anyhow::Result<bool> {
+    if row.is_structured()
+        || row.is_sandboxed()
+        || row.terminal_handoff.is_some()
+        || row.unproven_native_birth_generation.is_some()
+        || !row.terminal_launch_resolves_command()
+        || row.expects_shell()
+        || !row.launches_agent_for_terminal_pane()
+    {
+        return Ok(false);
+    }
+    let name = crate::tmux::unique_agent_session_name(&row.id)?
+        .ok_or(crate::session::LaunchIndeterminateCause::OwnershipUnproven)?;
+    let Some(shell) =
+        crate::tmux::utils::RestoredShell::observe(&name).map_err(|_| RestoredShellCollision)?
+    else {
+        return Ok(false);
+    };
+    anyhow::ensure!(
+        shell.observation() == pane && unique_shell_row_identity(state, row)?,
+        RestoredShellCollision
+    );
+    shell
+        .move_aside(&name, &shell.destination())
+        .map_err(|_| RestoredShellCollision)?;
+    Ok(true)
+}
+
 pub async fn ensure_session(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -210,7 +260,7 @@ pub async fn ensure_session(
 }
 
 pub(crate) fn ready_agent_session(instance: &Instance) -> anyhow::Result<Option<String>> {
-    agent_pane_in(instance, true, |name, _, _| name.to_owned())
+    agent_pane_in(instance, None, true, |name, _, _| name.to_owned())
 }
 
 /// Like [`ready_agent_session`] but never trusts a hook status file: an agent
@@ -219,7 +269,7 @@ pub(crate) fn ready_agent_session(instance: &Instance) -> anyhow::Result<Option<
 pub(crate) fn ready_agent_session_for_automatic_input(
     instance: &Instance,
 ) -> anyhow::Result<Option<String>> {
-    agent_pane_in(instance, false, |name, _, _| name.to_owned())
+    agent_pane_in(instance, None, false, |name, _, _| name.to_owned())
 }
 
 /// [`ready_agent_session_for_automatic_input`], as the `#{pane_id}` the check
@@ -227,11 +277,20 @@ pub(crate) fn ready_agent_session_for_automatic_input(
 pub(crate) fn ready_agent_pane_for_automatic_input(
     instance: &Instance,
 ) -> anyhow::Result<Option<String>> {
-    agent_pane_in(instance, false, |_, pane, _| pane.pane_id.clone())
+    agent_pane_in(instance, None, false, |_, pane, _| pane.pane_id.clone())
+}
+
+pub(super) fn captured_agent_ready(
+    instance: &Instance,
+    pane: &crate::daemon::LegacyToolObservation,
+    trust_hook_status: bool,
+) -> anyhow::Result<bool> {
+    Ok(agent_pane_in(instance, Some(pane), trust_hook_status, |_, _, _| ())?.is_some())
 }
 
 fn agent_pane_in<T>(
     instance: &Instance,
+    expected: Option<&crate::daemon::LegacyToolObservation>,
     trust_hook_status: bool,
     ready: impl FnOnce(&str, &crate::tmux::PaneMetadata, bool) -> T,
 ) -> anyhow::Result<Option<T>> {
@@ -239,13 +298,28 @@ fn agent_pane_in<T>(
         instance.terminal_handoff.is_none(),
         crate::session::LaunchIndeterminateCause::OwnershipUnproven
     );
-    let panes = crate::tmux::batch_pane_metadata()?;
-    let Some((name, pane)) =
-        crate::tmux::agent_pane_metadata_in(&panes, &instance.id, &instance.title)?
-    else {
+    let Some(name) = crate::tmux::unique_agent_session_name(&instance.id)? else {
         return Ok(None);
     };
-    if !instance.pane_is_ready(pane, trust_hook_status)? {
+    let deadline = crate::tmux::TmuxCommandDeadline::new();
+    let pane = match expected {
+        Some(target) => {
+            crate::tmux::agent_pane_metadata_on_server(&name, &target.server, &deadline)?
+        }
+        None => crate::tmux::agent_pane_metadata_by_name(&name, &deadline)?,
+    };
+    let Some(pane) = pane else {
+        return Ok(None);
+    };
+    if crate::tmux::SessionKind::of(&name, pane.session_kind.as_deref())
+        != Some(crate::tmux::SessionKind::Agent)
+        || expected.is_some_and(|target| {
+            pane.session_id != target.identity.session_id
+                || pane.pane_id != target.identity.pane_id
+                || pane.pane_pid != target.identity.pane_pid
+        })
+        || !instance.pane_is_ready(&pane, trust_hook_status)?
+    {
         return Ok(None);
     }
     let agent_process_confirmed = !instance.expects_shell()
@@ -255,7 +329,7 @@ fn agent_pane_in<T>(
                 pane.pane_start_command_is_protected,
             )
         });
-    Ok(Some(ready(name, pane, agent_process_confirmed)))
+    Ok(Some(ready(&name, &pane, agent_process_confirmed)))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -279,6 +353,8 @@ pub(super) async fn agent_target_response(
     state: &Arc<AppState>,
     id: &str,
     outcome: Option<crate::session::StartOutcome>,
+    resume_command: Option<String>,
+    launch_generation: Option<u64>,
 ) -> axum::response::Response {
     use crate::session::StartOutcome;
     let already_running = outcome.is_none();
@@ -338,7 +414,7 @@ pub(super) async fn agent_target_response(
         anyhow::ensure!(!instance.is_structured(), AgentTargetUnavailable);
         native.configuration(Some(&instance.source_profile))?;
         let (name, agent_process_confirmed, agent_pane_id, agent_pane_identity, input_pane) =
-            agent_pane_in(&instance, true, |name, pane, confirmed| {
+            agent_pane_in(&instance, None, true, |name, pane, confirmed| {
                 let eligible = already_running && confirmed;
                 let identity = if eligible && pane.pane_pid.is_some() {
                     crate::tmux::Session::from_name(name)
@@ -439,15 +515,30 @@ pub(super) async fn agent_target_response(
             crate::session::LifecycleReservationError::Superseded.into(),
         );
     }
+    // The outcome and its recovery hint describe the launch that produced them.
+    if launch_generation.is_some_and(|launch| launch != target.lifecycle_generation) {
+        return agent_target_error(
+            state,
+            crate::session::LifecycleReservationError::Superseded.into(),
+        );
+    }
     let mut body = serde_json::json!(target);
     if let Some(resume_outcome) = resume_outcome {
         body["resume_outcome"] = resume_outcome.into();
     }
     if let Some(sid) = prior_session_id {
-        body["message"] = format!(
-            "Started fresh; the prior conversation {sid} remains available in the agent's history."
-        )
+        body["message"] = match &resume_command {
+            Some(command) => format!(
+                "Started fresh; the prior conversation {sid} can be reopened in the agent with `{command}`."
+            ),
+            None => format!(
+                "Started fresh; the prior conversation {sid} remains available in the agent's history."
+            ),
+        }
         .into();
+        if let Some(command) = resume_command {
+            body["resume_command"] = command.into();
+        }
         body["prior_session_id"] = sid.into();
     }
     crate::server::runtime::mutation_response(&snapshot.value.cursor, Json(body))
@@ -751,6 +842,8 @@ mod indeterminate_tests {
                 &state,
                 &row.id,
                 Some(crate::session::StartOutcome::Indeterminate { cause }),
+                None,
+                None,
             )
             .await;
             assert_eq!(response.status(), StatusCode::CONFLICT);
@@ -815,16 +908,25 @@ mod tests {
             .status()?
             .success());
         wait_for_pane_command(&pane_id, "cat");
-        let (ready_id, confirmed) = agent_pane_in(&instance, true, |_, pane, confirmed| {
+        let (ready_id, confirmed) = agent_pane_in(&instance, None, true, |_, pane, confirmed| {
             (pane.pane_id.clone(), confirmed)
         })?
         .expect("foreground process readiness");
         assert_eq!(ready_id, pane_id);
         assert!(confirmed);
+        let target = instance.capture_revival_target()?.expect("live agent pane");
+        assert!(captured_agent_ready(
+            &instance,
+            target.observation(),
+            false
+        )?);
+        let mut stale = target.observation().clone();
+        stale.identity.pane_id.push('0');
+        assert!(!captured_agent_ready(&instance, &stale, false)?);
 
         instance.command = "sh".into();
         assert_eq!(
-            agent_pane_in(&instance, true, |_, _, confirmed| confirmed)?,
+            agent_pane_in(&instance, None, true, |_, _, confirmed| confirmed)?,
             Some(false)
         );
         Ok(())

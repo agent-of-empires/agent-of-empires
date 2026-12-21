@@ -169,4 +169,17 @@ versions = {"0.1.0" = "sha256:63b52264ea082b210ff4f31044586df289a89f11f814fd6669
 # plugin-desks v0.2.0 @ https://github.com/agent-of-empires/plugin-desks/tree/v0.2.0
 [plugins."agent-of-empires.desks"]
 source = "gh:agent-of-empires/plugin-desks"
-versions = {"0.2.0" = "sha256:e778db16a33d35421db986dff1c5d342144c6f8d6cec54ffee2f187b936630ef", "0.3.0" = "sha256:539e629dba4fa326bf9918175772425b0b75373b34ac23c8d9fe1c25e8b1771d", "0.3.1" = "sha256:c452dc8b690ec18ee10921347e6064398ab874c5f85d3cb4a1ca4d5377158b59", "0.3.2" = "sha256:4a09b787bf642cadf0ea7bd225f3a838e9444e0d9ed1ea676a0e033bb0116e09", "0.3.3" = "sha256:83a31b0079b2166fbc3a5e2329930e806462fa060672ce91a3cd71cf373d5c8e", "0.4.0" = "sha256:4bec7262a7ab3528ba966c446d43ec2061421f4bb33c61070aab9fecf791bea9", "0.5.0" = "sha256:5de717399fad29f64ee04b059364fab5e238dd183d40dc5dc936f24afb9c947c", "0.6.0" = "sha256:f67858d425c789ce7c8a330027b921ceaa4d6c375669fafa51154d85914acf19", "0.7.0" = "sha256:dc2c1c98b51ca7d73361ed829dc56ea16f246106429fae18eac2e26c3b55bf12", "0.7.1" = "sha256:042864503df46845831f2532b3bd64594ea2883dfe70017edcdf02a461efe4c7", "0.8.0" = "sha256:3e6838b3b6d8e59a72754caac389a23c9b7267314d1acc1a6a2ead539fca7700"}
+versions = {"0.2.0" = "sha256:e778db16a33d35421db986dff1c5d342144c6f8d6cec54ffee2f187b936630ef", "0.3.0" = "sha256:539e629dba4fa326bf9918175772425b0b75373b34ac23c8d9fe1c25e8b1771d", "0.3.1" = "sha256:c452dc8b690ec18ee10921347e6064398ab874c5f85d3cb4a1ca4d5377158b59", "0.3.2" = "sha256:4a09b787bf642cadf0ea7bd225f3a838e9444e0d9ed1ea676a0e033bb0116e09", "0.3.3" = "sha256:83a31b0079b2166fbc3a5e2329930e806462fa060672ce91a3cd71cf373d5c8e", "0.4.0" = "sha256:4bec7262a7ab3528ba966c446d43ec2061421f4bb33c61070aab9fecf791bea9", "0.5.0" = "sha256:5de717399fad29f64ee04b059364fab5e238dd183d40dc5dc936f24afb9c947c", "0.6.0" = "sha256:f67858d425c789ce7c8a330027b921ceaa4d6c375669fafa51154d85914acf19", "0.7.0" = "sha256:dc2c1c98b51ca7d73361ed829dc56ea16f246106429fae18eac2e26c3b55bf12", "0.7.1" = "sha256:042864503df46845831f2532b3bd64594ea2883dfe70017edcdf02a461efe4c7", "0.8.0" = "sha256:3e6838b3b6d8e59a72754caac389a23c9b7267314d1acc1a6a2ead539fca7700", "0.9.0" = "sha256:2d699bf169ff6b9f8c64671af1c6b15ccd738aa50c422208fc2be2c3e7f85af2", "0.10.0" = "sha256:669ff481d6b9a091090675b2d9a3034ff8b9dd1d14a63952fbe08cc4cf86f87f", "0.11.0" = "sha256:f07751087fb113aff69edbedc80b81b89995e25d6e46eb385c715f1efb41ef3e", "0.11.1" = "sha256:b924ff0ec81039fd749784cb3270a3ab3c821c36dbdfba3a966e3d75db81afe4", "0.11.2" = "sha256:0677efe947cd040db0185c2964b4a2b09290bb11dee2052eaddcbf2e3ed98143"}
+
+# plugin-pi v0.2.3 @ https://github.com/agent-of-empires/plugin-pi/tree/v0.2.3
+#
+# 0.2.0 is intentionally unlisted: it declares `api_version = 57` and imports a
+# package the documented Pi install does not provide, so it can never install.
+# 0.2.1 is skipped: its extension reads `ctx.agent.kind` in `session_start`, which
+# Pi 1.10.0 does not provide, so every Pi session logged an extension error.
+# 0.2.2 is skipped: it still declared `replies = true` while Pi 1.10 lacks the
+# prompt APIs. 0.2.3 loads on released AoE (`api_version = 46`,
+# `aoe_version = ">=1.29.0"`), runs on Pi 1.10.0 as a status-only integration.
+[plugins."agent-of-empires.pi"]
+source = "gh:agent-of-empires/plugin-pi"
+versions = {"0.2.3" = "sha256:a1d7d6371a092dcefd6a5562a5af292d58be47c0b36a5c5e0eec95532f4ce14a"}

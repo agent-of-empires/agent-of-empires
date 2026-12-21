@@ -2,16 +2,25 @@
 // `/` command trigger popovers, attachments, queue recall, and draft persistence.
 
 import { ComposerPrimitive } from "@assistant-ui/react";
-import { BUTTON_INLINE, MENU } from "../../lib/surfaces";
+import { BUTTON_INLINE, MENU, MENU_OPTION_ROW } from "../../lib/surfaces";
 import { unstable_defaultDirectiveFormatter as defaultDirectiveFormatter } from "@assistant-ui/core";
-import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useSyncExternalStore } from "react";
-import { AtSign, Mic, Paperclip, Pencil, Slash } from "lucide-react";
+import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { AtSign, Mic, Paperclip, Pencil, Plus, Slash } from "lucide-react";
 
 import { useFocusTerminalTarget } from "../../hooks/useFocusTerminalTarget";
+import { useIsWideViewport } from "../../hooks/useIsWideViewport";
 import { useMobileKeyboard } from "../../hooks/useMobileKeyboard";
 import { useSkillIndex } from "../../hooks/useSkillIndex";
 import { consumeComposerPrefill, subscribeComposerPrefill } from "../../lib/composerPrefill";
-import { clearDraft } from "../../lib/acpDrafts";
+import {
+  clearDraft,
+  clearScheduleAttempt,
+  getDraft,
+  getScheduleAttempt,
+  saveScheduleAttempt,
+  useScheduleAttempt,
+} from "../../lib/acpDrafts";
+import { newRandomId } from "../../lib/randomId";
 import type { ComposerField } from "./composerField";
 import type { AcpState, PromptAttachmentInput, PromptCapabilities, QueuedPrompt } from "../../lib/acpTypes";
 import { isImeComposing } from "../../lib/ime";
@@ -24,7 +33,7 @@ import {
   getPendingSwitchAgent,
   subscribePendingSwitchAgent,
 } from "../../lib/switchAgentTrigger";
-import { PluginComposerActions, PluginComposerStatus } from "../plugin/PluginSlots";
+import { PluginComposerActionRows, PluginComposerActions, PluginComposerStatus } from "../plugin/PluginSlots";
 import { composerDraftOperation, type ComposerDraftOperation } from "../plugin/composerDraftOperation";
 import {
   AttachmentChips,
@@ -39,6 +48,8 @@ import {
 } from "./ComposerControls";
 import { savesRecalled } from "./recallNav";
 import type { SignInContext } from "./SignInPopover";
+import { SendLaterMenu } from "./ScheduledPrompts";
+import type { useScheduledPrompts } from "./useScheduledPrompts";
 import {
   acceptForCaps,
   composerWrapperLayout,
@@ -53,6 +64,8 @@ import {
   IOS_ACCESSORY_BAR_PX,
 } from "./composerInput";
 import { SessionConfigControls, type ModelDefaultTarget } from "./SessionConfigControls";
+import { ComposerSheet, MobileComposerControls } from "./MobileComposerControls";
+import { buildMobileOptionRows } from "./mobileComposerOptions";
 import { SwitchAgentModal } from "./SwitchAgentModal";
 import {
   useAttachments,
@@ -122,6 +135,7 @@ interface Props {
   editQueuedPrompt: (id: string, text: string) => Promise<boolean>;
   /** Opens the hands-free voice loop over this session. */
   onOpenVoice?: () => void;
+  scheduled?: ReturnType<typeof useScheduledPrompts>;
 }
 
 const POPOVER_CLASS = `absolute bottom-full left-0 right-0 mb-2 z-30 overflow-hidden ${MENU} !py-0`;
@@ -136,6 +150,8 @@ export function Composer(props: Props) {
   const { fileAdapter, slashAdapter } = useTriggerAdapters(sessionId, props.availableCommands);
   const skillIndex = useSkillIndex();
   const isMobile = useIsMobileInput();
+  const isWideViewport = useIsWideViewport();
+  const phoneLayout = isMobile && !isWideViewport;
   const { keyboardOpen } = useMobileKeyboard();
   // Regular iOS Safari already lifts the composer by keyboardHeight; only the PWA needs this.
   const iosPwa = useMemo(() => isIOS() && isStandalone(), []);
@@ -155,14 +171,35 @@ export function Composer(props: Props) {
   };
   // The strip above the field says why Send is off while a Clear stays unconfirmed or settles over a recalled message.
   const offForClear = clearUnconfirmed || (clearing && !!recall.recallInfo);
-  const canSend =
+  const scheduled = props.scheduled;
+  const scheduleAttempt = useScheduleAttempt(sessionId);
+  const awaitingSave = scheduleAttempt?.text.trim() === composerText.trim();
+  const scheduleSendBlocked = !!scheduled?.pending || awaitingSave;
+  const canSubmitDraft =
     !props.blockedReason && !offForClear && (composerText.trim().length > 0 || attachments.supported.length > 0);
+  const canSend = canSubmitDraft && !scheduleSendBlocked;
   // Send's name says what it will do, and the field keeps the line as its description. A save of a recalled queued
   // message needs no line: the strip above the field says Enter saves.
   // While a Clear settles, submitting keeps a recalled message as it is, so Send saves nothing.
   const saves = !clearing && savesRecalled(queuedPrompts, recall.recallId, composerText);
-  const sendReason = offForClear ? null : saves ? "Save queued message" : props.sendReason;
-  const line = offForClear || saves ? null : props.sendReason;
+  // A recalled message whose delivery went unconfirmed meanwhile is held and can't be saved: submitting leaves editing
+  // and keeps the text as a draft.
+  const recalledHeld = !clearing && queuedPrompts.some((p) => p.id === recall.recallId && p.held);
+  // A touch keyboard's Enter adds a line, so there Send is what submits.
+  const submitKey = isMobile ? "Send" : "Enter";
+  const sendReason = offForClear
+    ? null
+    : saves
+      ? "Save queued message"
+      : recalledHeld
+        ? "Keep as draft"
+        : props.sendReason;
+  const line =
+    offForClear || saves || recalledHeld
+      ? null
+      : awaitingSave && !scheduled?.pending
+        ? "Retry the scheduled save before sending this draft."
+        : props.sendReason;
   const reasonId = line ? `composer-reason-${sessionId}` : undefined;
   // Send's own fallbacks promise a send on resume or reconnect, which neither an unreachable Daemon nor a Clear that
   // holds Send off can keep.
@@ -171,9 +208,53 @@ export function Composer(props: Props) {
     (canSend ? (sendReason ?? (props.serverDown ? "Can't reach the Daemon right now." : null)) : null);
   const sendLabel = props.blockedReason ?? sendReason ?? (props.serverDown || offForClear ? "Send message" : null);
   const provider = useProviderSwitch(sessionId, props.currentAgent, props.currentProvider);
+  const scheduleLifetime = useRef<AbortSignal | null>(null);
+  useEffect(() => {
+    const lifetime = new AbortController();
+    scheduleLifetime.current = lifetime.signal;
+    return () => lifetime.abort();
+  }, [sessionId]);
+  const saveForLater = async (dueAt: string | null) => {
+    if (!scheduled || scheduled.pending || props.blockedReason || offForClear || recall.recallRef.current) return false;
+    const prior = getScheduleAttempt(sessionId);
+    const text = client.getState().text;
+    if (!prior && (!text.trim() || props.pendingAttachments.length > 0)) return false;
+    const attempt = prior ?? { id: newRandomId(), text, dueAt, sessionId };
+    if (!prior && !saveScheduleAttempt(attempt)) return false;
+    const lifetime = scheduleLifetime.current;
+    const result = await scheduled.update({
+      action: "create",
+      id: attempt.id,
+      text: attempt.text,
+      due_at: attempt.dueAt,
+      ...(prior ? { retry: true } : {}),
+    });
+    // A replacement Composer may already have restored this draft. Let it resolve
+    // the attempt with the same ID instead of clearing text from the old mount.
+    if (lifetime?.aborted || result === "unknown" || !clearScheduleAttempt(attempt)) return result === "saved";
+    if (result === "saved" && client.getState().text === attempt.text && getDraft(sessionId) === attempt.text) {
+      loadText("");
+      clearDraft(sessionId);
+    }
+    return result === "saved";
+  };
+  const [addSheetOpen, setAddSheetOpen] = useState(false);
+  const phoneOptionsSheet =
+    phoneLayout &&
+    buildMobileOptionRows({
+      configOptions: props.configOptions,
+      provider: provider.current,
+      includeProvider: !!provider.set,
+    }).length > 0;
 
   const submitComposer = useCallback(() => {
-    if (props.blockedReason || clearUnconfirmed) return;
+    if (
+      props.blockedReason ||
+      clearUnconfirmed ||
+      props.scheduled?.pending ||
+      getScheduleAttempt(sessionId)?.text.trim() === client.getState().text.trim()
+    )
+      return;
     const cur = recall.recallRef.current;
     if (cur) {
       if (clearing) return;
@@ -302,7 +383,12 @@ export function Composer(props: Props) {
       return;
     }
     const attachmentOnly = composerText.trim().length === 0 && attachments.supported.length > 0;
-    if (decideEnterAction(keys, { isMobile, intercept: turnActive || browsing || attachmentOnly }) === "default")
+    if (
+      decideEnterAction(keys, {
+        isMobile,
+        intercept: turnActive || browsing || attachmentOnly || scheduleSendBlocked,
+      }) === "default"
+    )
       return;
     e.preventDefault();
     e.stopPropagation();
@@ -344,10 +430,13 @@ export function Composer(props: Props) {
                   <Pencil className="h-3.5 w-3.5 text-brand-400" />
                   Editing queued message {recall.recallInfo.pos} of {recall.recallInfo.total}
                 </span>
+                {/* A non-breaking space glues each separator to the text before it, so a wrap never starts a line with it. */}
                 <span className="text-text-dim">
                   {clearing
-                    ? "Waiting for Clear… · Esc restores draft"
-                    : "Enter saves · Esc restores draft · ↑ ↓ to browse"}
+                    ? "Waiting for Clear…\u00a0· Esc restores draft"
+                    : recalledHeld
+                      ? `Delivery unconfirmed\u00a0· ${submitKey} keeps it as a draft\u00a0· Esc restores draft`
+                      : `${submitKey} saves\u00a0· Esc restores draft\u00a0· ↑ ↓ to browse`}
                 </span>
               </div>
             )}
@@ -454,36 +543,55 @@ export function Composer(props: Props) {
               </div>
             )}
 
-            {/* The left cluster wraps rather than scrolls, which would clip the upward model dropdown. */}
+            {/* The left cluster wraps on desktop rather than scrolls, which would clip the upward model dropdown. */}
             <div
               data-testid="composer-footer"
-              className="flex flex-wrap items-end gap-x-2 gap-y-1 border-t border-surface-800/60 px-2 pb-2 pt-1.5"
+              className={`flex flex-wrap items-end gap-y-1 border-t border-surface-800/60 pb-2 pt-1.5 ${
+                phoneLayout ? "gap-x-1 px-1" : "gap-x-2 px-2"
+              }`}
             >
-              <div className="flex min-w-0 flex-1 basis-64 flex-wrap items-center gap-x-1 gap-y-1">
-                <ToolbarButton
-                  icon={<AtSign className="h-3.5 w-3.5" />}
-                  label="Add file context (@)"
-                  hint="@"
-                  onClick={() => insertAtCaret(taRef, "@")}
-                />
-                <ToolbarButton
-                  icon={<Slash className="h-3.5 w-3.5" />}
-                  label="Slash command (/)"
-                  hint="/"
-                  onClick={() => insertAtCaret(taRef, "/")}
-                />
-                <ToolbarButton
-                  icon={<Paperclip className="h-3.5 w-3.5" />}
-                  label={
-                    attachments.enabled
-                      ? "Attach files (image / audio / resource)"
-                      : promptCapabilities
-                        ? "This agent does not accept attachments"
-                        : "Waiting for agent capabilities…"
-                  }
-                  disabled={!attachments.enabled}
-                  onClick={() => fileInputRef.current?.click()}
-                />
+              <div
+                className={
+                  phoneLayout
+                    ? "flex min-w-0 flex-1 basis-0 flex-nowrap items-center gap-x-px"
+                    : "flex min-w-0 flex-1 basis-64 flex-wrap items-center gap-x-1 gap-y-1"
+                }
+              >
+                {phoneLayout ? (
+                  <ToolbarButton
+                    icon={<Plus className="h-3.5 w-3.5" />}
+                    label="Add to your message"
+                    phone
+                    onClick={() => setAddSheetOpen(true)}
+                  />
+                ) : (
+                  <>
+                    <ToolbarButton
+                      icon={<AtSign className="h-3.5 w-3.5" />}
+                      label="Add file context (@)"
+                      hint="@"
+                      onClick={() => insertAtCaret(taRef, "@")}
+                    />
+                    <ToolbarButton
+                      icon={<Slash className="h-3.5 w-3.5" />}
+                      label="Slash command (/)"
+                      hint="/"
+                      onClick={() => insertAtCaret(taRef, "/")}
+                    />
+                    <ToolbarButton
+                      icon={<Paperclip className="h-3.5 w-3.5" />}
+                      label={
+                        attachments.enabled
+                          ? "Attach files (image / audio / resource)"
+                          : promptCapabilities
+                            ? "This agent does not accept attachments"
+                            : "Waiting for agent capabilities…"
+                      }
+                      disabled={!attachments.enabled}
+                      onClick={() => fileInputRef.current?.click()}
+                    />
+                  </>
+                )}
                 <input
                   ref={fileInputRef}
                   type="file"
@@ -501,42 +609,73 @@ export function Composer(props: Props) {
                   <ToolbarButton
                     icon={<Mic className="h-3.5 w-3.5" />}
                     label="Voice mode"
+                    phone={phoneLayout}
                     onClick={props.onOpenVoice}
                   />
                 )}
-                <span className="mx-1 h-4 w-px bg-surface-700" aria-hidden />
-                <ModePicker
-                  sessionId={sessionId}
-                  availableModes={props.availableModes}
-                  currentModeId={props.currentModeId}
-                  legacyMode={props.legacyMode}
-                  configOptions={props.configOptions}
-                  pendingConfigOption={props.pendingConfigOption}
-                  setConfigOption={props.setConfigOption}
-                />
-                <SessionConfigControls
-                  configOptions={props.configOptions}
-                  pendingConfigOption={props.pendingConfigOption}
-                  onSetConfigOption={props.setConfigOption}
-                  provider={provider.current}
-                  providerPending={provider.pending}
-                  onSetProvider={provider.set}
-                  providerLockedReason={turnActive ? "Switch providers once the turn finishes" : null}
-                  modelDefault={props.modelDefault}
-                />
-                <AuthStatusHint authStatus={props.authStatus} signIn={props.signIn} />
+                {!phoneLayout && <span className="mx-1 h-4 w-px bg-surface-700" aria-hidden />}
+                {phoneLayout ? (
+                  <>
+                    <MobileComposerControls
+                      sessionId={sessionId}
+                      availableModes={props.availableModes}
+                      currentModeId={props.currentModeId}
+                      legacyMode={props.legacyMode}
+                      configOptions={props.configOptions}
+                      pendingConfigOption={props.pendingConfigOption}
+                      setConfigOption={props.setConfigOption}
+                      provider={provider.current}
+                      providerPending={provider.pending}
+                      onSetProvider={provider.set}
+                      providerLockedReason={turnActive ? "Switch providers once the turn finishes" : null}
+                      modelDefault={props.modelDefault}
+                      sessionUsage={props.sessionUsage}
+                      authStatus={props.authStatus}
+                      signIn={props.signIn}
+                    />
+                    {/* Kept while an Agent restart empties the status: it holds which steps were closed. */}
+                    {(!phoneOptionsSheet || (props.authStatus?.kind ?? "none") === "none") && (
+                      <AuthStatusHint authStatus={props.authStatus} signIn={props.signIn} signInPlacement="composer" />
+                    )}
+                  </>
+                ) : (
+                  <>
+                    <ModePicker
+                      sessionId={sessionId}
+                      availableModes={props.availableModes}
+                      currentModeId={props.currentModeId}
+                      legacyMode={props.legacyMode}
+                      configOptions={props.configOptions}
+                      pendingConfigOption={props.pendingConfigOption}
+                      setConfigOption={props.setConfigOption}
+                    />
+                    <SessionConfigControls
+                      configOptions={props.configOptions}
+                      pendingConfigOption={props.pendingConfigOption}
+                      onSetConfigOption={props.setConfigOption}
+                      provider={provider.current}
+                      providerPending={provider.pending}
+                      onSetProvider={provider.set}
+                      providerLockedReason={turnActive ? "Switch providers once the turn finishes" : null}
+                      modelDefault={props.modelDefault}
+                    />
+                    <AuthStatusHint authStatus={props.authStatus} signIn={props.signIn} />
+                  </>
+                )}
                 {/* Last in the wrapping cluster: on a narrow footer it takes its own row instead of pushing Stop and Send off screen. */}
                 <div
                   data-testid="composer-trailing"
                   className="ml-auto flex min-w-0 max-w-full items-center gap-2 pl-2 empty:hidden"
                 >
                   <PluginComposerStatus sessionId={sessionId} />
-                  <UsageHint usage={props.sessionUsage} />
+                  {!phoneOptionsSheet && <UsageHint usage={props.sessionUsage} />}
                 </div>
               </div>
 
               <div data-testid="composer-actions" className="ml-auto flex shrink-0 items-center gap-2">
-                <PluginComposerActions sessionId={sessionId} getSnapshot={() => pluginSnapshot(client, taRef)} />
+                {!phoneLayout && (
+                  <PluginComposerActions sessionId={sessionId} getSnapshot={() => pluginSnapshot(client, taRef)} />
+                )}
                 {turnActive ? (
                   <>
                     <StopButton />
@@ -562,12 +701,27 @@ export function Composer(props: Props) {
                     onSend={submitComposer}
                   />
                 )}
+                {scheduled && (
+                  <SendLaterMenu
+                    disabled={
+                      !!props.blockedReason ||
+                      offForClear ||
+                      !!recall.recallInfo ||
+                      (!scheduleAttempt && (!canSubmitDraft || props.pendingAttachments.length > 0))
+                    }
+                    pending={scheduled.pending}
+                    attachments={props.pendingAttachments.length > 0}
+                    save={saveForLater}
+                    retry={scheduleAttempt ? { dueAt: scheduleAttempt.dueAt } : undefined}
+                  />
+                )}
               </div>
             </div>
           </ComposerPrimitive.Root>
         </ComposerPrimitive.Unstable_TriggerPopoverRoot>
         {/* Mounted while empty, so a reason that appears or changes is announced. */}
         <div role="status" data-testid="composer-reason-status">
+          {recalledHeld && <span className="sr-only">Delivery unconfirmed: {submitKey} keeps it as a draft.</span>}
           {line && (
             <p
               id={reasonId}
@@ -587,7 +741,109 @@ export function Composer(props: Props) {
         onPrefill={loadText}
         trigger="manual"
       />
+      {phoneLayout && addSheetOpen && (
+        <AddToMessageSheet
+          attachAvailable={attachments.enabled}
+          attachDetail={attachDetail(promptCapabilities)}
+          onAttach={() => {
+            setAddSheetOpen(false);
+            fileInputRef.current?.click();
+          }}
+          onMention={() => {
+            setAddSheetOpen(false);
+            insertAtCaret(taRef, "@");
+          }}
+          onCommand={() => {
+            setAddSheetOpen(false);
+            insertAtCaret(taRef, "/");
+          }}
+          sessionId={sessionId}
+          getSnapshot={() => pluginSnapshot(client, taRef)}
+          onClose={() => setAddSheetOpen(false)}
+        />
+      )}
     </div>
+  );
+}
+
+function attachDetail(caps: PromptCapabilities | null): string {
+  if (!caps) return "Waiting for agent capabilities…";
+  const kinds: string[] = [];
+  if (caps.image) kinds.push("images");
+  if (caps.audio) kinds.push("audio");
+  if (caps.embeddedContext) kinds.push("files");
+  if (kinds.length === 0) return "This agent does not accept attachments";
+  return `Photo, camera or file · ${kinds.join(", ")}`;
+}
+
+function AddToMessageSheet({
+  attachAvailable,
+  attachDetail: detail,
+  onAttach,
+  onMention,
+  onCommand,
+  sessionId,
+  getSnapshot,
+  onClose,
+}: {
+  attachAvailable: boolean;
+  attachDetail: string;
+  onAttach: () => void;
+  onMention: () => void;
+  onCommand: () => void;
+  sessionId: string;
+  getSnapshot: () => { text: string; selectionStart: number; selectionEnd: number };
+  onClose: () => void;
+}) {
+  const rows = [
+    {
+      id: "attach",
+      icon: <Paperclip className="mt-0.5 size-3.5 shrink-0" aria-hidden />,
+      label: "Attach",
+      detail,
+      disabled: !attachAvailable,
+      onClick: onAttach,
+    },
+    {
+      id: "mention",
+      icon: <AtSign className="mt-0.5 size-3.5 shrink-0" aria-hidden />,
+      label: "Mention a file",
+      detail: "From the workspace · @",
+      disabled: false,
+      onClick: onMention,
+    },
+    {
+      id: "command",
+      icon: <Slash className="mt-0.5 size-3.5 shrink-0" aria-hidden />,
+      label: "Run a command",
+      detail: "Slash commands · /",
+      disabled: false,
+      onClick: onCommand,
+    },
+  ];
+  return (
+    <ComposerSheet title="Add to your message" label="Add to your message" testId="add-sheet" onClose={onClose}>
+      <p className="px-1 pb-2 text-meta text-text-secondary">You can also type @ or / in the message.</p>
+      <div role="group" aria-label="Add to your message" className="flex flex-col gap-1">
+        {rows.map((row) => (
+          <button
+            key={row.id}
+            type="button"
+            data-testid={`mobile-add-${row.id}`}
+            disabled={row.disabled}
+            onClick={row.onClick}
+            className={`${MENU_OPTION_ROW} rounded-lg ${row.disabled ? "opacity-50" : ""}`}
+          >
+            {row.icon}
+            <span className="min-w-0 flex-1">
+              <span className="block font-medium text-text-primary">{row.label}</span>
+              <span className="block text-meta text-text-secondary">{row.detail}</span>
+            </span>
+          </button>
+        ))}
+      </div>
+      <PluginComposerActionRows sessionId={sessionId} getSnapshot={getSnapshot} />
+    </ComposerSheet>
   );
 }
 

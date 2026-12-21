@@ -416,6 +416,9 @@ async fn run(
             );
         }
         Some(Commands::Setup(args)) => return exit_zero(cli::setup::run(args).await),
+        Some(Commands::Acp {
+            command: command @ cli::acp::AcpCommands::Restart { .. },
+        }) => return exit_zero(cli::acp::run(command).await),
         Some(Commands::Session {
             command:
                 command @ (cli::session::SessionCommands::Pin(_)
@@ -426,6 +429,19 @@ async fn run(
                 | cli::session::SessionCommands::SetWorktreeName(_)
                 | cli::session::SessionCommands::Start(_)
                 | cli::session::SessionCommands::Stop(_)),
+        }) => {
+            return exit_zero(
+                cli::session::run(cli.profile.as_deref().unwrap_or_default(), command).await,
+            )
+        }
+        Some(Commands::Session {
+            command:
+                command @ cli::session::SessionCommands::Restart(cli::session::RestartArgs {
+                    all: false,
+                    tool: None,
+                    to_profile: None,
+                    ..
+                }),
         }) => {
             return exit_zero(
                 cli::session::run(cli.profile.as_deref().unwrap_or_default(), command).await,

@@ -373,6 +373,12 @@ describe("PluginPageView", () => {
     expect(screen.getByTestId("plugin-page-frame")).toBe(frame);
   });
 
+  it("tells a featured page that it may load web images", async () => {
+    h.pages = [{ ...board, web_images: true }];
+    const { port } = await readyFrame();
+    expect(pushes(port, "context").map((c) => c.webImages)).toEqual([true]);
+  });
+
   it("pushes context and theme after ready, and every later theme change", async () => {
     const { send, nonce } = await openFrame();
     const { port } = fakePort();
@@ -388,6 +394,8 @@ describe("PluginPageView", () => {
         pageId: "board",
         bridgeVersion: 1,
         link: null,
+        webLinks: false,
+        webImages: false,
         inputBridge: true,
         headerTabs: true,
         inlineMedia: true,
@@ -442,6 +450,37 @@ describe("PluginPageView", () => {
       act(() => vi.advanceTimersByTime(15_000));
       expect(screen.getByTestId("plugin-page-frame")).toBe(retried);
       expect(retried.classList).not.toContain("invisible");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("gives the frame of a page's own reload the full time to load", async () => {
+    vi.useFakeTimers();
+    try {
+      h.mint.mockResolvedValue(board.url);
+      h.pages = [{ ...board, revision: "one" }];
+      const { rerender } = view();
+      await act(async () => {});
+      const frame = screen.getByTestId("plugin-page-frame") as HTMLIFrameElement;
+      const { port, request } = fakePort();
+      const ready = new MessageEvent("message", {
+        data: { aoeBridge: 1, id: "r", method: "ready", params: { nonce: new URL(frame.src).hash.slice(1) } },
+        source: frame.contentWindow,
+      });
+      Object.defineProperty(ready, "ports", { value: [port] });
+      act(() => void window.dispatchEvent(ready));
+      act(() => vi.advanceTimersByTime(14_000));
+      h.pages = [{ ...board, revision: "two" }];
+      rerender(<Host />);
+      await request({ aoeBridge: 1, id: "n", method: "reload" });
+      await act(async () => {});
+      const next = screen.getByTestId("plugin-page-frame");
+      expect(next).not.toBe(frame);
+      act(() => vi.advanceTimersByTime(14_999));
+      expect(screen.getByTestId("plugin-page-frame")).toBe(next);
+      act(() => vi.advanceTimersByTime(1));
+      expect(screen.getByText("This page did not load")).toBeTruthy();
     } finally {
       vi.useRealTimers();
     }
@@ -539,6 +578,64 @@ describe("PluginPageView", () => {
     Object.defineProperty(event, "ports", { value: [channel.port] });
     act(() => void window.dispatchEvent(event));
     expect(pushes(channel.port, "context").map((c) => c.pageUpdated)).toEqual([false]);
+  });
+
+  it("opens the page anew when an update drops its link permission, and offers a new one for its next reload", async () => {
+    const granted = { ...board, capabilities: [...board.capabilities, "browser_open"] };
+    const frameNow = async () => (await screen.findByTestId("plugin-page-frame")) as HTMLIFrameElement;
+    const popups = (f: HTMLIFrameElement) => f.getAttribute("sandbox")!.includes("allow-popups");
+    h.sessions.mockResolvedValue({ sessions: [{ id: "s" }] });
+    h.renderSessionMenu.mockReturnValue(<div data-testid="host-menu" />);
+    h.pages = [board];
+    const { frame, port, request, rerender, unmount } = await readyFrame();
+    h.pages = [granted];
+    rerender(<Host />);
+    expect(await frameNow()).toBe(frame);
+    expect(popups(frame)).toBe(false);
+    expect(pushes(port, "context").map((c) => [c.pageUpdated, c.webLinks])).toEqual([
+      [false, false],
+      [true, false],
+    ]);
+    await request({ aoeBridge: 1, id: "n", method: "reload" });
+    expect(await frameNow()).not.toBe(frame);
+    expect(popups(await frameNow())).toBe(true);
+    unmount();
+
+    h.mint.mockClear();
+    const open = await readyFrame();
+    await open.request({ aoeBridge: 1, id: "m", method: "session.contextMenu", params: { id: "s", x: 0, y: 0 } });
+    await screen.findByTestId("host-menu");
+    h.pages = [board];
+    open.rerender(<Host />);
+    const next = await frameNow();
+    expect(next).not.toBe(open.frame);
+    expect(next.src).not.toBe(open.frame.src);
+    expect(popups(next)).toBe(false);
+    expect(h.mint).toHaveBeenCalledTimes(2);
+    expect(open.port.close).toHaveBeenCalled();
+    expect(screen.queryByTestId("host-menu")).toBeNull();
+  });
+
+  it("offers a reload when an update with the same HTML gains web images, and reopens the page when it loses them", async () => {
+    const featured = { ...board, web_images: true };
+    const frameNow = async () => (await screen.findByTestId("plugin-page-frame")) as HTMLIFrameElement;
+    h.pages = [board];
+    const { frame, port, request, rerender, unmount } = await readyFrame();
+    h.pages = [featured];
+    rerender(<Host />);
+    expect(await frameNow()).toBe(frame);
+    expect(pushes(port, "context").map((c) => [c.pageUpdated, c.webImages])).toEqual([
+      [false, false],
+      [true, false],
+    ]);
+    await request({ aoeBridge: 1, id: "n", method: "reload" });
+    expect(await frameNow()).not.toBe(frame);
+    unmount();
+
+    const open = await readyFrame();
+    h.pages = [board];
+    open.rerender(<Host />);
+    expect(await frameNow()).not.toBe(open.frame);
   });
 
   it("archives and trashes the target session, replying null or failed", async () => {

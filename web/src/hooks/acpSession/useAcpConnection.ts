@@ -508,7 +508,7 @@ export function useAcpConnection(
         if (replay.delivered()) setReplayedWhileDown(true);
         dialingRef.current = false;
         const protocol = window.location.protocol === "https:" ? "wss" : "ws";
-        const url = `${protocol}://${window.location.host}/sessions/${encodeURIComponent(sessionId)}/acp/ws?since=${lastSeqRef.current}&protocol=${RUNTIME_PROTOCOL_VERSION}`;
+        const url = `${protocol}://${window.location.host}/sessions/${encodeURIComponent(sessionId)}/acp/ws?since=${lastSeqRef.current}&handoffs=1&protocol=${RUNTIME_PROTOCOL_VERSION}`;
         const ws = new WebSocket(url, acpSocketProtocols());
         wsRef.current = ws;
         let opened = false;

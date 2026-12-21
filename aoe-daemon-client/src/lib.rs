@@ -76,6 +76,13 @@ impl fmt::Debug for DaemonClient {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ErrorDetails {
+    Default,
+    SetBase,
+    GuardedTerminalRestart,
+}
+
 /// Failure from constructing or calling a [`DaemonClient`].
 #[derive(Debug, Error)]
 pub enum DaemonClientError {
@@ -202,6 +209,8 @@ fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &
             "Agent hook paths have not been approved; run `aoe hooks approve` on the Daemon host before launching".into(),
         Some(ApiErrorCode::LaunchIndeterminate) =>
             "Launch or readiness could not be verified. Check canonical state before retrying.".into(),
+        Some(ApiErrorCode::RestoredShellCollision) =>
+            "AoE cannot safely move the existing tmux pane. Inspect it before choosing Restart, which can discard work.".into(),
         Some(ApiErrorCode::SmartRenameSkipped) => {
             "Auto-name is unavailable for this session; check its repository and tool configuration"
                 .into()
@@ -223,6 +232,10 @@ fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &
             .unwrap_or_else(|| "Sandbox login is unsupported by this runtime; use host_seed or Docker/Podman".into()),
         Some(ApiErrorCode::BeforeStartHookFailed) => rejection_message(body)
             .unwrap_or_else(|| "The `host_hooks.before_start` hook failed; check the Daemon logs".into()),
+        Some(ApiErrorCode::PluginTerminalFailed) => rejection_message(body)
+            .unwrap_or_else(|| "The plugin's program did not start; check the Daemon logs".into()),
+        Some(ApiErrorCode::PluginTerminalNotFound) => "No installed plugin has this page any more".into(),
+        Some(ApiErrorCode::PluginInactive) => "The plugin is off or needs approval".into(),
         Some(ApiErrorCode::AttachProjectRefused) => rejection_message(body)
             .unwrap_or_else(|| "Project attachment refused; inspect the Daemon log".into()),
         Some(ApiErrorCode::AttachBranchExists) => rejection_message(body)
@@ -509,6 +522,26 @@ impl DaemonClient {
         discard_bounded_body(&mut response).await
     }
 
+    /// `POST /api/plugins/{id}/pages/{page_id}/terminal`: start a page's terminal view, or find
+    /// the running one.
+    pub async fn open_plugin_page_terminal(
+        &self,
+        plugin_id: &str,
+        page_id: &str,
+        body: &PluginPageTerminalBody,
+    ) -> Result<PluginPageTerminal, DaemonClientError> {
+        let path = format!(
+            "plugins/{}/pages/{}/terminal",
+            transport::path_segment(plugin_id)?,
+            transport::path_segment(page_id)?
+        );
+        let url = self
+            .sessions_url
+            .join(&path)
+            .map_err(|_| DaemonClientError::Transport)?;
+        self.request_json(self.http.post(url).json(body)).await
+    }
+
     #[cfg(unix)]
     pub async fn runtime_info_for_peer(&self, pid: u32) -> Result<RuntimeInfo, DaemonClientError> {
         self.runtime_info_with_peer(Some(pid)).await
@@ -694,18 +727,27 @@ impl DaemonClient {
         struct Body {
             outcome: RestartOutcome,
         }
-        let receipt: MutationReceipt<Body> = self
-            .request_mutation_with_outcome(
+        let details = if body.expected_terminal_profile.is_some() {
+            ErrorDetails::GuardedTerminalRestart
+        } else {
+            ErrorDetails::Default
+        };
+        let response = self
+            .request_response_with_peer(
                 self.http
                     .post(url)
                     .json(body)
+                    .header(RUNTIME_EPOCH_HEADER, epoch)
                     .timeout(SANDBOX_PREPARATION_WINDOW),
-                epoch,
+                None,
+                details,
             )
             .await?;
+        let cursor = mutation_cursor(response.headers(), epoch)?;
+        let body: Body = decode_json(response).await?;
         Ok(MutationReceipt {
-            cursor: receipt.cursor,
-            outcome: receipt.outcome.outcome,
+            cursor,
+            outcome: body.outcome,
         })
     }
 
@@ -750,7 +792,7 @@ impl DaemonClient {
                     .get(url)
                     .header(RUNTIME_EPOCH_HEADER, &baseline.epoch),
                 None,
-                true,
+                ErrorDetails::SetBase,
             )
             .await?;
         let cursor = mutation_cursor(response.headers(), &baseline.epoch)?;
@@ -786,7 +828,7 @@ impl DaemonClient {
                     .json(body)
                     .header(RUNTIME_EPOCH_HEADER, &baseline.epoch),
                 None,
-                true,
+                ErrorDetails::SetBase,
             )
             .await?;
         let cursor = mutation_cursor(response.headers(), &baseline.epoch)?;
@@ -1365,6 +1407,7 @@ impl DaemonClient {
                             | ApiErrorCode::BeforeStartHookFailed
                             | ApiErrorCode::WorktreeRestoreFailed
                             | ApiErrorCode::AgentExtensionRefused
+                            | ApiErrorCode::PluginTerminalFailed
                     )
                 ))
     }
@@ -1373,14 +1416,15 @@ impl DaemonClient {
         &self,
         request: reqwest::RequestBuilder,
     ) -> Result<reqwest::Response, DaemonClientError> {
-        self.request_response_with_peer(request, None, false).await
+        self.request_response_with_peer(request, None, ErrorDetails::Default)
+            .await
     }
 
     async fn request_response_with_peer(
         &self,
         mut request: reqwest::RequestBuilder,
         expected_peer: Option<u32>,
-        set_base: bool,
+        details: ErrorDetails,
     ) -> Result<reqwest::Response, DaemonClientError> {
         for (name, value) in &self.credentials {
             request = request.header(name.clone(), value.clone());
@@ -1401,7 +1445,7 @@ impl DaemonClient {
             }
         };
         let response = self.execute(request, expected_peer).await?;
-        self.check_response(response, creating, expected_epoch.as_ref(), set_base)
+        self.check_response(response, creating, expected_epoch.as_ref(), details)
             .await
     }
 
@@ -1410,7 +1454,7 @@ impl DaemonClient {
         mut response: reqwest::Response,
         creating: bool,
         expected_epoch: Option<&HeaderValue>,
-        set_base: bool,
+        details: ErrorDetails,
     ) -> Result<reqwest::Response, DaemonClientError> {
         let status = response.status();
         if !status.is_success() {
@@ -1435,7 +1479,31 @@ impl DaemonClient {
                     {
                         let cursor = mutation_cursor(response.headers(), epoch)?;
                         let code = code.unwrap();
-                        let message = if code == ApiErrorCode::StartFailed
+                        let message = if code == ApiErrorCode::ResumeFailed
+                            && details == ErrorDetails::GuardedTerminalRestart
+                        {
+                            #[derive(serde::Deserialize)]
+                            struct Refusal {
+                                resume_session_id: String,
+                            }
+                            decode_json_bounded::<Refusal>(response, MAX_ERROR_BODY_BYTES)
+                                .await
+                                .ok()
+                                .map(|body| body.resume_session_id)
+                                .filter(|id| {
+                                    !id.is_empty()
+                                        && !id.starts_with('-')
+                                        && id.len() <= 256
+                                        && id.bytes().all(|b| {
+                                            b.is_ascii_alphanumeric() || b"-_.".contains(&b)
+                                        })
+                                })
+                                .map(|id| {
+                                    format!(
+                                        "Resume failed for sid {id}; preserved for explicit retry"
+                                    )
+                                })
+                        } else if code == ApiErrorCode::StartFailed
                             && self.is_unix()
                             && self.should_read_error_body(Some(code))
                         {
@@ -1497,11 +1565,13 @@ impl DaemonClient {
                 let body = decode_json_bounded(response, MAX_ERROR_BODY_BYTES).await?;
                 return Err(DaemonClientError::PinSelection(body));
             }
-            if set_base && code == Some(ApiErrorCode::SetBaseSelectionRefused) {
+            if details == ErrorDetails::SetBase
+                && code == Some(ApiErrorCode::SetBaseSelectionRefused)
+            {
                 let body = decode_json_bounded(response, MAX_ERROR_BODY_BYTES).await?;
                 return Err(DaemonClientError::SetBaseSelectionRefused(body));
             }
-            if set_base
+            if details == ErrorDetails::SetBase
                 && matches!(
                     code,
                     Some(ApiErrorCode::SetBaseRepoRefused | ApiErrorCode::DiffBaseSuperseded)
@@ -1561,7 +1631,7 @@ impl DaemonClient {
         expected_peer: Option<u32>,
     ) -> Result<T, DaemonClientError> {
         let mut response = self
-            .request_response_with_peer(request, expected_peer, false)
+            .request_response_with_peer(request, expected_peer, ErrorDetails::Default)
             .await?;
         let body = read_bounded_body(&mut response, MAX_SUCCESS_BODY_BYTES).await?;
         serde_json::from_slice(&body).map_err(|error| {
