@@ -266,6 +266,101 @@ fn cli_restart_all_refuses_to_run_when_tmux_server_context_does_not_match() {
     assert!(h.tmux_has_session(&caller_name));
 }
 
+#[test]
+#[parallel]
+fn cli_restart_all_refuses_a_caller_on_another_tmux_server() {
+    require_tmux!();
+    let mut h = TuiTestHarness::new("cli_restart_all_foreign_tmux");
+    let foreign = TuiTestHarness::new("cli_restart_all_ordinary_tmux");
+    let project = h.project_path();
+    let id = add_restartable_session(&h, &project, "Would Restart");
+    let name = tmux_name(&id, "Would Restart");
+    h.tmux_new_detached(&name, "sleep 600");
+    let pid = tmux_pane_pid(&h, &name);
+
+    foreign.tmux_new_detached("ordinary", "sleep 600");
+    let context = foreign
+        .tmux()
+        .args([
+            "display-message",
+            "-p",
+            "-t",
+            "ordinary",
+            "-F",
+            "#{socket_path},#{pid},0|#{pane_id}",
+        ])
+        .output()
+        .unwrap();
+    assert!(context.status.success(), "{:?}", context.stderr);
+    let context = String::from_utf8(context.stdout).unwrap();
+    let (tmux, pane) = context.trim().split_once('|').unwrap();
+    h.set_env("TMUX", tmux);
+    h.set_env("TMUX_PANE", pane);
+
+    let stderr = h.run_cli_err(&["session", "restart", "--all"]);
+    assert!(stderr.contains("on the Daemon's tmux server"), "{stderr}");
+    assert!(stderr.contains("outside tmux"), "{stderr}");
+    assert_eq!(tmux_pane_pid(&h, &name), pid);
+}
+
+#[cfg(all(target_os = "linux", debug_assertions))]
+#[test]
+#[parallel]
+fn cli_restart_all_does_not_wait_indefinitely_for_launch_hooks() {
+    require_tmux!();
+    let mut h = TuiTestHarness::new("cli_restart_all_bounded_hook");
+    h.remove_env("TMUX");
+    h.remove_env("TMUX_PANE");
+    h.set_env("AOE_RECOVERY_HOOK_TIMEOUT_MS", "500");
+    let project = h.project_path();
+    let config = project.join(".agent-of-empires");
+    std::fs::create_dir(&config).unwrap();
+    let entered = h.home_path().join("entered");
+    let release = h.home_path().join("release");
+    let hook = format!(
+        "touch {}; while [ ! -e {} ]; do sleep .02; done",
+        shell_words::quote(entered.to_str().unwrap()),
+        shell_words::quote(release.to_str().unwrap()),
+    );
+    std::fs::write(
+        config.join("config.toml"),
+        format!(
+            "[hooks]\non_launch = [{}]\n",
+            serde_json::to_string(&hook).unwrap()
+        ),
+    )
+    .unwrap();
+    let id = h.add_session(&[
+        project.to_str().unwrap(),
+        "-t",
+        "Bounded Hook",
+        "--trust-hooks",
+        "--cmd-override",
+        "sleep 600",
+    ]);
+    let mut run = GatedCli::spawn(h.cli_command(&["session", "restart", "--all"]), release);
+    let output = run.wait_with_output(Duration::from_secs(8));
+    assert!(entered.exists(), "on_launch did not run");
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("Bounded Hook: restart failed (start_failed)"),
+        "{stdout}"
+    );
+    let name = tmux_name(&id, "Bounded Hook");
+    assert!(
+        !h.tmux_has_session(&name),
+        "the timed-out launch created a pane"
+    );
+    drop(run);
+
+    h.run_cli_ok(&["session", "restart", "--all"]);
+    assert!(
+        h.tmux_has_session(&name),
+        "a new batch should run after the timeout"
+    );
+}
+
 /// #3224: a repeated `aoe add` for the same title and path is a conflict, and
 /// must not silently retain the first session's command override.
 #[test]

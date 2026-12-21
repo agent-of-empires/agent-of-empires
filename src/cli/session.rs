@@ -1318,7 +1318,7 @@ async fn restart_all_sessions(profile: &str, parallel: usize) -> Result<()> {
 
     let invalid_caller = || {
         anyhow::anyhow!(
-            "Could not determine the current tmux session; refusing `session restart --all`"
+            "Could not determine the current tmux session on the Daemon's tmux server; run `session restart --all` from that server or outside tmux"
         )
     };
     let caller = match (std::env::var("TMUX"), std::env::var("TMUX_PANE")) {
@@ -1451,6 +1451,8 @@ async fn restart_all_sessions(profile: &str, parallel: usize) -> Result<()> {
                         .map(|sid| format!(" for sid {}", super::terminal_text(&sid)))
                         .unwrap_or_default();
                     println!("✗ {title}: resume failed{session}; preserved for explicit retry");
+                } else if code == "lifecycle_locked" {
+                    println!("✗ {title}: session lifecycle is busy; nothing was restarted");
                 } else {
                     println!(
                         "✗ {title}: restart failed ({}); check the Daemon logs",

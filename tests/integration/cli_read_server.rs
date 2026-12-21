@@ -379,7 +379,8 @@ async fn cli_restart_all_reports_each_target_without_replaying() -> anyhow::Resu
                         {"id":"e","title":"Declared","outcome":{"status":"restarted","generation":2,"prior_session_id":"sid-e","resume_command":"/resume sid-e"}},
                         {"id":"b","title":"Refused","outcome":{"status":"failed","code":"resume_failed","resume_session_id":"sid-b"}},
                         {"id":"c","title":"Changed","outcome":{"status":"skipped"}},
-                        {"id":"d","title":"Unknown","outcome":{"status":"unconfirmed"}}
+                        {"id":"d","title":"Unknown","outcome":{"status":"unconfirmed"}},
+                        {"id":"f","title":"Busy","outcome":{"status":"failed","code":"lifecycle_locked"}}
                     ]
                 })};
                 (receipt, Json(outcome))
@@ -411,12 +412,13 @@ async fn cli_restart_all_reports_each_target_without_replaying() -> anyhow::Resu
         match mode {
             "mixed" => {
                 for text in [
-                    "Restarted 2/5",
+                    "Restarted 2/6",
                     "failed for sid sid-a; the old conversation remains in the agent's history",
                     "failed for sid sid-e; reopen the old conversation in the agent with `/resume sid-e`",
                     "sid sid-b; preserved",
                     "Changed: skipped",
                     "Unknown: restart outcome unconfirmed",
+                    "Busy: session lifecycle is busy; nothing was restarted",
                 ] {
                     assert!(result.stdout.contains(text), "{text}: {}", result.stdout);
                 }

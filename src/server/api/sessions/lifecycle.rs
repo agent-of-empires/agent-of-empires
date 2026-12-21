@@ -1507,6 +1507,14 @@ pub(crate) fn lifecycle_rejection(
     state: &AppState,
     error: &anyhow::Error,
 ) -> Option<axum::response::Response> {
+    if let Some(&busy) = error.downcast_ref::<super::restart_all::TargetBusy>() {
+        let mut response = crate::server::api::api_error_with_code_header(
+            ApiErrorCode::LifecycleLocked,
+            busy.to_string(),
+        );
+        response.extensions_mut().insert(busy);
+        return Some(response);
+    }
     match error.downcast_ref::<LifecycleTargetError>() {
         Some(LifecycleTargetError::Missing) => {
             return Some(if state.cityhall_mode {
@@ -3514,7 +3522,7 @@ async fn admit_restart_sandbox_login(
             };
         }
         check_terminal_launch_target(&row, &row.source_profile, expected_profile.as_deref())?;
-        check_restart_batch_target(&row, batch_generation)?;
+        check_restart_batch_admission(&row, batch_generation)?;
         apply_restart_settings(
             &mut row,
             target.as_deref(),
@@ -4314,6 +4322,14 @@ fn check_restart_batch_target(
     Ok(())
 }
 
+fn check_restart_batch_admission(row: &Instance, generation: Option<u64>) -> anyhow::Result<()> {
+    check_restart_batch_target(row, generation)?;
+    if generation.is_some() && row.has_fresh_lifecycle_reservation(crate::time::Timestamp::now()) {
+        return Err(super::restart_all::TargetBusy.into());
+    }
+    Ok(())
+}
+
 struct GuardedStart {
     profile: String,
     local_owner: bool,
@@ -4683,7 +4699,7 @@ async fn prepare_agent_session_inner(
                 }
                 return Err(error);
             }
-            check_restart_batch_target(&outgoing, batch_generation)?;
+            check_restart_batch_admission(&outgoing, batch_generation)?;
             if let Some(expected) = expected_restart_generation {
                 anyhow::ensure!(
                     outgoing.lifecycle_generation == expected,
@@ -4989,7 +5005,7 @@ async fn prepare_agent_session_inner(
                     admission.check(&native, row)?;
                 }
                 if let Some(body) = &worker_restart {
-                    check_restart_batch_target(row, batch_generation)?;
+                    check_restart_batch_admission(row, batch_generation)?;
                     check_terminal_launch_target(
                         row,
                         &profile,

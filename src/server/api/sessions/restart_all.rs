@@ -9,6 +9,10 @@ use futures_util::{stream, StreamExt};
 
 const MAX_PARALLEL: usize = 16;
 
+#[derive(Clone, Copy, Debug, thiserror::Error)]
+#[error("Session lifecycle is busy")]
+pub(super) struct TargetBusy;
+
 pub(super) fn eligible(row: &Instance) -> bool {
     !row.is_structured()
         && !matches!(row.status, Status::Creating | Status::Deleting)
@@ -130,6 +134,7 @@ pub async fn restart_all_sessions(
                         RestartSessionBody {
                             size,
                             expected_terminal_profile: Some(profile.clone()),
+                            bound_hooks: true,
                             ..Default::default()
                         },
                         Some(generation),
@@ -163,6 +168,12 @@ async fn target_outcome(response: axum::response::Response) -> RestartAllTargetO
     use RestartAllTargetOutcome::*;
     let status = response.status();
     let code = ApiErrorCode::from_headers(status, response.headers(), false);
+    if response.extensions().get::<TargetBusy>().is_some() {
+        return Failed {
+            code: ApiErrorCode::LifecycleLocked.as_str().into(),
+            resume_session_id: None,
+        };
+    }
     if matches!(
         code,
         Some(
@@ -249,16 +260,25 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn restart_all_skips_a_newer_durable_generation() -> anyhow::Result<()> {
+    async fn restart_all_distinguishes_changed_and_busy_targets() -> anyhow::Result<()> {
         let _home = crate::session::test_support::isolate_app_dir();
         let project = tempfile::tempdir()?;
         let mut row = Instance::new("batch target", project.path().to_str().unwrap());
         row.source_profile = "batch".into();
         let (id, generation) = (row.id.clone(), row.lifecycle_generation);
-        let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+        let mut busy = Instance::new("busy target", project.path().to_str().unwrap());
+        busy.source_profile.clone_from(&row.source_profile);
+        let busy_generation = busy.try_acquire_lifecycle_reservation(
+            LifecycleOperation::Launch,
+            Instance::LIFECYCLE_RESERVATION_TTL,
+            crate::time::Timestamp::now(),
+        )?;
+        let busy_id = busy.id.clone();
+        let state =
+            crate::server::test_support::build_test_app_state(vec![row.clone(), busy.clone()]);
         let storage = Storage::new("batch", state.file_watch.clone())?;
         storage.update(|rows, _| {
-            rows.push(row);
+            rows.extend([row, busy]);
             Ok(())
         })?;
         *state.canonical_metadata.write().await =
@@ -294,7 +314,14 @@ mod tests {
             receipt.targets[0].outcome,
             RestartAllTargetOutcome::Skipped
         ));
-        assert_eq!(storage.load()?[0].lifecycle_generation, generation + 1);
+        assert_eq!(receipt.targets[1].id, busy_id);
+        assert!(matches!(
+            &receipt.targets[1].outcome,
+            RestartAllTargetOutcome::Failed { code, .. } if code == "lifecycle_locked"
+        ));
+        let saved = storage.load()?;
+        assert_eq!(saved[0].lifecycle_generation, generation + 1);
+        assert_eq!(saved[1].lifecycle_generation, busy_generation);
         Ok(())
     }
 }
