@@ -1023,32 +1023,44 @@ fn remove_plugin_adapters_inner(app_dir: &Path, plugin_id: &str, wait: bool) {
         };
         for entry in binaries.flatten() {
             let parent = entry.path();
-            let Ok(install_lock) = std::fs::OpenOptions::new()
-                .write(true)
-                .open(parent.join(".install.lock"))
-            else {
-                continue;
-            };
-            let locked = if wait {
-                install_lock.lock().is_ok()
-            } else {
-                install_lock.try_lock().is_ok()
-            };
-            if !locked {
-                continue;
-            }
-            sweep_stale(&parent);
-            remove_unused_versions(&parent, Path::new(""));
-            // Only the lock left: the binary has no version, so the dir goes with it.
-            let empty = std::fs::read_dir(&parent)
-                .is_ok_and(|rest| rest.flatten().all(|e| e.file_name() == ".install.lock"));
-            if empty {
-                let _ = std::fs::remove_dir_all(&parent);
+            // An install may replace the lock file between open and lock: reopen then.
+            for _ in 0..8 {
+                let Ok(install_lock) = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(parent.join(".install.lock"))
+                else {
+                    break;
+                };
+                let locked = if wait {
+                    install_lock.lock().is_ok()
+                } else {
+                    install_lock.try_lock().is_ok()
+                };
+                if !locked || clean_locked_binary_dir(&parent, &install_lock) {
+                    break;
+                }
             }
         }
         let _ = std::fs::remove_dir(&agent_dir);
     }
     let _ = std::fs::remove_dir(&root);
+}
+
+/// Remove the unleased versions in `parent`, and `parent` when none is left, while holding
+/// its install lock. `false` without removing when `lock` is no longer the file at the path.
+fn clean_locked_binary_dir(parent: &Path, lock: &std::fs::File) -> bool {
+    if !lock_is_current(lock, &parent.join(".install.lock")) {
+        return false;
+    }
+    sweep_stale(parent);
+    remove_unused_versions(parent, Path::new(""));
+    // Only the lock left: the binary has no version, so the dir goes with it.
+    let empty = std::fs::read_dir(parent)
+        .is_ok_and(|rest| rest.flatten().all(|e| e.file_name() == ".install.lock"));
+    if empty {
+        let _ = std::fs::remove_dir_all(parent);
+    }
+    true
 }
 
 /// Remove the adapter installs of plugins no longer installed, which an uninstall left
@@ -1565,6 +1577,19 @@ mod tests {
         let second = lock_install(&parent).unwrap();
         assert!(lock_is_current(&second, &path));
         assert!(!lock_is_current(&first, &path));
+    }
+
+    /// Cleanup holding a lock file that was unlinked and replaced removes nothing.
+    #[test]
+    fn cleanup_skips_a_dir_whose_lock_file_was_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("zeta-acp");
+        let old = lock_install(&parent).unwrap();
+        std::fs::remove_file(parent.join(".install.lock")).unwrap();
+        let _new = lock_install(&parent).unwrap();
+
+        assert!(!clean_locked_binary_dir(&parent, &old));
+        assert!(parent.exists());
     }
 
     /// The sweep clears an uninstalled plugin's leftover install and keeps an installed one's.
