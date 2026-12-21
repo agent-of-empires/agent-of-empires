@@ -169,14 +169,18 @@ export function Composer(props: Props) {
   const recall = useQueueRecall(editableQueue, client, loadText, clearing);
   const { recallRef } = recall;
   const dictating = props.active !== false && !props.blockedReason && !props.dictationOff;
+  // Whether dictation wrote the stored draft, which a recalled queued message is not.
   const dictated = useRef(false);
+  const markEdited = useCallback(() => {
+    if (!recallRef.current) dictated.current = false;
+  }, [recallRef]);
   /** Loads text that replaces the draft like an edit, so it is stored even when dictation wrote the old one. */
   const loadEdit = useCallback(
     (text: string, focus = true) => {
-      dictated.current = false;
+      markEdited();
       loadText(text, focus);
     },
-    [loadText],
+    [loadText, markEdited],
   );
   const dictation = useDictation(
     {
@@ -186,7 +190,7 @@ export function Composer(props: Props) {
       },
       write: (text, caret) => {
         writeDictatedText(taRef, text, caret);
-        dictated.current = true;
+        if (!recallRef.current) dictated.current = true;
       },
     },
     // A recalled queued message is another text than the draft, so recalling or leaving it drops a recording.
@@ -255,6 +259,13 @@ export function Composer(props: Props) {
     clearSentDraft(sessionId);
     return true;
   };
+  /** A confirmed save's text is scheduled, even when another tab settled the attempt first, unless a newer attempt
+   *  took its place. */
+  const clearConfirmed = (attempt: ScheduleAttempt) => {
+    const marker = getScheduleAttempt(attempt.sessionId);
+    if (marker && (marker.id !== attempt.id || !clearScheduleAttempt(attempt))) return false;
+    return clearSaved(attempt.text);
+  };
   const saveForLater = async (dueAt: string | null) => {
     if (!scheduled || scheduled.pending || props.blockedReason || offForClear || recall.recallRef.current) return false;
     const prior = getScheduleAttempt(sessionId);
@@ -280,18 +291,18 @@ export function Composer(props: Props) {
       savedAttempt.current = attempt;
       return true;
     }
-    if (!clearScheduleAttempt(attempt) || result !== "saved") return result === "saved";
-    if (clearSaved(attempt.text) && !dictation.unfinished(dictated)) dictation.sent();
+    if (result !== "saved") {
+      clearScheduleAttempt(attempt);
+      return false;
+    }
+    if (clearConfirmed(attempt) && !dictation.unfinished(dictated)) dictation.sent();
     return true;
   };
   // Text the dictation left as it was is scheduled already: another Send would send it twice.
   const settleSaved = useEffectEvent(() => {
     const attempt = savedAttempt.current;
     savedAttempt.current = null;
-    if (!attempt) return;
-    // Another tab may have settled the attempt already; the text is scheduled all the same.
-    clearScheduleAttempt(attempt);
-    clearSaved(attempt.text);
+    if (attempt) clearConfirmed(attempt);
   });
   useEffect(() => {
     if (!dictation.busy) settleSaved();
@@ -389,7 +400,7 @@ export function Composer(props: Props) {
     completePendingSend();
   }, [props.active, props.blockedReason, props.queueClearState, dictation.busy]);
 
-  usePluginDraftOperations(sessionId, client, taRef, dictated);
+  usePluginDraftOperations(sessionId, client, taRef, markEdited);
   const { composerFieldRef } = props;
   useEffect(() => {
     if (!composerFieldRef) return;
@@ -594,7 +605,7 @@ export function Composer(props: Props) {
                     e.preventDefault();
                     return;
                   }
-                  if (e.nativeEvent.isTrusted) dictated.current = false;
+                  if (e.nativeEvent.isTrusted) markEdited();
                   cancelPendingSend();
                   // defaultPrevented makes the primitive skip its controlled-value flush during dictation.
                   if (dictationGuard.shouldSuppressUpstream(e.currentTarget.value)) e.preventDefault();
@@ -991,11 +1002,11 @@ function usePluginDraftOperations(
   sessionId: string,
   client: ComposerClient,
   taRef: React.RefObject<HTMLTextAreaElement | null>,
-  dictatedRef: { current: boolean },
+  markEdited: () => void,
 ) {
   const apply = useCallback(
     (operation: ComposerDraftOperation) => {
-      dictatedRef.current = false;
+      markEdited();
       const ta = taRef.current;
       if (operation.kind === "set-text") {
         client.setText(operation.text);
@@ -1013,7 +1024,7 @@ function usePluginDraftOperations(
         insertRawTextAtCaret(ta, operation.text, operation.kind === "replace-selection");
       }
     },
-    [client, taRef, dictatedRef],
+    [client, taRef, markEdited],
   );
   const pluginUiEntries = usePluginUiEntries();
   const entries = useMemo(

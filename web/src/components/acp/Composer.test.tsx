@@ -716,6 +716,23 @@ it.each([
   expect(screen.queryAllByRole("button", { name: "Try again" })).toHaveLength(1 - sent);
 });
 
+it("clears a confirmed Send later that another tab settled first", async () => {
+  let answer!: (result: "saved") => void;
+  const update = vi.fn(() => new Promise<"saved">((resolve) => (answer = resolve)));
+  const { textarea } = mount({
+    sessionId: "later-settled",
+    enqueuePrompt: vi.fn(),
+    scheduled: { prompts: [], readAt: 0, pending: false, error: "", update },
+  });
+  fireEvent.change(textarea(), { target: { value: "Pick up here later" } });
+  fireEvent.click(screen.getByRole("button", { name: "Send options" }));
+  fireEvent.click(screen.getByRole("button", { name: /In 15 min/ }));
+  await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
+  clearScheduleAttempt(getScheduleAttempt("later-settled")!);
+  await act(async () => answer("saved"));
+  expect(textarea().value).toBe("");
+});
+
 it("retries an unconfirmed scheduled draft with its original ID and time after remount", async () => {
   const update = vi
     .fn<NonNullable<ComposerProps["scheduled"]>["update"]>()
