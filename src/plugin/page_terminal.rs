@@ -382,22 +382,22 @@ mod tests {
 
         install(&view, false, true);
         assert!(matches!(
-            open(ID, "board", None, false),
+            open(ID, "board", None, false, false),
             Err(OpenError::Inactive)
         ));
         install(&view, true, false);
         assert!(matches!(
-            open(ID, "board", None, false),
+            open(ID, "board", None, false, false),
             Err(OpenError::Inactive)
         ));
         install(&["bin/link"], true, true);
         assert!(matches!(
-            open(ID, "board", None, false),
+            open(ID, "board", None, false, false),
             Err(OpenError::Failed(_))
         ));
         install(&view, true, true);
         assert!(matches!(
-            open(ID, "other", None, false),
+            open(ID, "other", None, false, false),
             Err(OpenError::Unknown)
         ));
 
@@ -408,7 +408,7 @@ mod tests {
         let bounded = crate::tmux::TMUX_COMMAND_EXECUTIONS.get();
         let _ = fork_probe::take();
         let probe = fork_probe::arm();
-        let (name, created) = open(ID, "board", Some((80, 24)), false).unwrap();
+        let (name, created) = open(ID, "board", Some((80, 24)), false, false).unwrap();
         let _session = TmuxTestSession::from_name(&name);
         assert!(created);
         let wait_for_program = || {
@@ -425,7 +425,10 @@ mod tests {
 
         let first = input_pane(&name).unwrap();
         std::fs::remove_file(&ran).unwrap();
-        assert_eq!(open(ID, "board", None, true).unwrap(), (name.clone(), true));
+        assert_eq!(
+            open(ID, "board", None, true, false).unwrap(),
+            (name.clone(), true)
+        );
         let second = input_pane(&name).unwrap();
         assert_ne!(second, first);
         // A pane still launching its shell would lose its program to the rename below.
@@ -433,7 +436,7 @@ mod tests {
 
         // A restart that cannot start the program leaves the running one alone.
         std::fs::rename(bin.join("view"), bin.join("gone")).unwrap();
-        assert!(open(ID, "board", None, true).is_err());
+        assert!(open(ID, "board", None, true, false).is_err());
         assert_eq!(input_pane(&name).unwrap(), second);
         std::fs::rename(bin.join("gone"), bin.join("view")).unwrap();
 
@@ -441,7 +444,7 @@ mod tests {
         install(&["bin/view", "new"], true, true);
         stop_undeclared();
         assert_eq!(
-            open(ID, "board", None, false).unwrap(),
+            open(ID, "board", None, false, false).unwrap(),
             (name.clone(), false)
         );
 
