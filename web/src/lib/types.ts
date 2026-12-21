@@ -505,6 +505,8 @@ export interface ProjectInfo {
 }
 
 export interface DockerStatusResponse {
+  /** The runtime's command answers; absent when the Daemon could not be asked. */
+  installed?: boolean;
   available: boolean;
   runtime: string | null;
   /** The configured runtime's display name ("Apple Container"), also when it is down. */
