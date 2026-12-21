@@ -1,4 +1,4 @@
-// Browser error capture relayed in batches to /api/client-log, token-bucket throttled, flushed on a timer, size, hide, and pagehide (via sendBeacon). URLs are sanitized because they may carry `?token=`.
+// Browser error capture relayed in batches to /api/client-log, token-bucket throttled, flushed on a timer, size, visible, hide, and pagehide (via sendBeacon). URLs are sanitized because they may carry `?token=`.
 
 export type ClientLogLevel = "error" | "warn" | "info" | "debug";
 
@@ -19,6 +19,7 @@ const ENDPOINT = "/api/client-log";
 const RATE_CAP = 10;
 const RATE_REFILL_PER_SEC = 10;
 const FLUSH_INTERVAL_MS = 2000;
+const FLUSH_TIMEOUT_MS = 5000;
 const MAX_BATCH = 20;
 const MAX_BATCH_BYTES = 48 * 1024;
 
@@ -69,7 +70,6 @@ function normalizeError(err: unknown): { message: string; stack?: string } {
 }
 
 function enqueue(entry: ClientLogEntry): void {
-  if (isReporting) return;
   if (!tryConsumeToken()) {
     dropped += 1;
     return;
@@ -84,6 +84,7 @@ async function flush(viaBeacon: boolean): Promise<void> {
   if (queue.length === 0 && dropped === 0) return;
   if (isReporting) return;
   isReporting = true;
+  let timeout: ReturnType<typeof setTimeout> | undefined;
   try {
     const batch = queue;
     queue = [];
@@ -108,16 +109,27 @@ async function flush(viaBeacon: boolean): Promise<void> {
       navigator.sendBeacon(ENDPOINT, blob);
       return;
     }
-    await fetch(ENDPOINT, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: json,
-      keepalive: true,
-      credentials: "include",
-    });
+    const controller = new AbortController();
+    const { promise: deadline, reject: rejectDeadline } = Promise.withResolvers<never>();
+    timeout = setTimeout(() => {
+      controller.abort();
+      rejectDeadline(new Error("log flush timeout"));
+    }, FLUSH_TIMEOUT_MS);
+    await Promise.race([
+      fetch(ENDPOINT, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: json,
+        keepalive: true,
+        credentials: "include",
+        signal: controller.signal,
+      }),
+      deadline,
+    ]);
   } catch {
     // Drop the batch on failure; don't recurse into the logger.
   } finally {
+    clearTimeout(timeout);
     isReporting = false;
   }
 }
@@ -169,6 +181,8 @@ export function installClientLogger(): void {
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "hidden") {
       void flush(true);
+    } else if (document.visibilityState === "visible") {
+      void flush(false);
     }
   });
 

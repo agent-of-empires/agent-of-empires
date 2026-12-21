@@ -183,4 +183,20 @@ describe("useSessionStatusStream", () => {
     expect(first.close).toHaveBeenCalled();
     expect(FakeSocket.all).toHaveLength(2);
   });
+
+  it("redials on a wall-clock gap without a visibilitychange event", () => {
+    const { handlers } = mount();
+    const first = FakeSocket.all[0]!;
+    act(() => first.onopen?.());
+
+    vi.setSystemTime(Date.now() + 6_000);
+    act(() => void vi.advanceTimersByTime(1_000));
+
+    expect(first.close).toHaveBeenCalled();
+    expect(FakeSocket.all).toHaveLength(2);
+    expect(handlers.onResync).not.toHaveBeenCalled();
+
+    act(() => void vi.advanceTimersByTime(1_000));
+    expect(FakeSocket.all).toHaveLength(2);
+  });
 });

@@ -420,6 +420,44 @@ describe("useSessions polling", () => {
     expect(ids(result)).toEqual(["fresh"]);
     expect(isServerDown()).toBe(false);
   });
+
+  it("watchdog retries after a wall-clock jump with no visibilitychange", async () => {
+    vi.mocked(fetchSessions).mockResolvedValue(envelope(["initial"], 1n));
+    renderHook(() => useSessions());
+    await settle();
+    expect(fetchSessions).toHaveBeenCalledTimes(1);
+
+    vi.setSystemTime(Date.now() + 6000);
+    await settle(1000);
+    expect(fetchSessions).toHaveBeenCalledTimes(2);
+  });
+
+  it("watchdog retries when the poll loop goes silent for >10s while visible", async () => {
+    const intervalSpy = vi.spyOn(globalThis, "setInterval");
+    vi.mocked(fetchSessions).mockResolvedValue(envelope(["initial"], 1n));
+    renderHook(() => useSessions());
+    await settle();
+    const watchdog = intervalSpy.mock.calls.find((call) => call[1] === 1000)?.[0] as (() => void) | undefined;
+    expect(watchdog).toBeTypeOf("function");
+    vi.clearAllTimers();
+    const start = Date.now();
+    for (let second = 1; second <= 11; second++) {
+      vi.setSystemTime(start + second * 1000);
+      act(() => watchdog?.());
+    }
+    await settle();
+    expect(fetchSessions).toHaveBeenCalledTimes(2);
+    intervalSpy.mockRestore();
+  });
+
+  it("watchdog does not double-poll during normal 3s polling", async () => {
+    vi.mocked(fetchSessions).mockResolvedValue(envelope(["initial"], 1n));
+    renderHook(() => useSessions());
+    await settle();
+    expect(fetchSessions).toHaveBeenCalledTimes(1);
+    await settle(9000);
+    expect(fetchSessions).toHaveBeenCalledTimes(4);
+  });
 });
 
 describe("canonical session receipts", () => {
