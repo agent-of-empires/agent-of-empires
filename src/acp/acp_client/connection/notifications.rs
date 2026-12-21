@@ -863,8 +863,8 @@ impl Shared {
 
     /// The adapter can end a limited turn normally, so a still-future rejected
     /// window captured during it is the only evidence; park like the error path.
-    /// A turn ending in error parks on a kept window only when the proxy handles `rate_limit`
-    /// and the user did not cancel it.
+    /// A cancelled turn never parks. A turn ending in error parks on a kept window
+    /// only when the proxy handles `rate_limit`.
     pub(super) fn completion_rate_limit(
         &self,
         result: &Result<PromptResponse, agent_client_protocol::Error>,
@@ -872,6 +872,9 @@ impl Shared {
     ) -> Option<RateLimitInfo> {
         match result {
             Err(error) => {
+                if cancelled {
+                    return None;
+                }
                 let limit = self.prompt_error_limit(error, crate::time::Timestamp::now());
                 let sent = self
                     .turn_error
@@ -880,7 +883,6 @@ impl Shared {
                     .is_some();
                 if limit.is_some()
                     || sent
-                    || cancelled
                     || !self.aoe.handles(Handled::RateLimit)
                     || self.prompt_needs_auth(error)
                     || is_unsupported_session_error(error)
@@ -1102,11 +1104,18 @@ mod tests {
         auth_err.message = "Authentication required".into();
         auth_err.code = agent_client_protocol::ErrorCode::AUTH_REQUIRED;
         let rl = &[Handled::RateLimit][..];
+        let limited = || {
+            Some(TurnError {
+                kind: TurnErrorKind::RateLimit,
+                message: None,
+            })
+        };
         for (handles, sent, cancelled, error, parks) in [
             (rl, None, false, &plain, true),
             (&[][..], None, false, &plain, false),
             (rl, auth(), false, &plain, false),
             (rl, None, true, &plain, false),
+            (rl, limited(), true, &plain, false),
             (rl, None, false, &auth_err, false),
         ] {
             let (shared, _event_rx) = echo_shared(false);
