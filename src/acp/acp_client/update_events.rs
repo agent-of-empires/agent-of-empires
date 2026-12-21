@@ -13,7 +13,7 @@ use agent_client_protocol::v1::schema::{
     CompactionId, CompactionStatus, ContentBlock, MessageId, NoticeSeverity, PlanEntry,
     PlanUpdateContent, SessionId, SessionUpdate, TextContent, ToolCallStatus,
 };
-use tracing::debug;
+use tracing::{debug, info};
 
 use super::aoe_ingress::Lifecycle;
 use super::config_options::map_acp_config_option;
@@ -388,6 +388,7 @@ fn wake_tool_event(
     {
         *tool_call_id = Some(call.to_string());
     }
+    info!(target: "acp.protocol.wakeup", ?event, "emitting wake tool event");
     Some(event)
 }
 
@@ -696,7 +697,7 @@ pub(super) fn map_update_to_events(
                     Some(event) => events.push(event),
                     None => {
                         if profile.supports_wakeup_tools {
-                            if !handled.contains(Primitive::Monitor) {
+                            if !handled.contains(Primitive::BackgroundTask) {
                                 events.extend(background_command_launched_from_value(&payload));
                             }
                             events.extend(background_task_started_from_value(&payload, handled));
@@ -913,6 +914,7 @@ mod tests {
                 "_meta": {"claudeCode": {"toolName": tool, "toolResponse": response}}})
         };
         let bash = json!({"backgroundTaskId": "b1"});
+        let bash_badge: Pick = |e| matches!(e, Event::MonitorArmed { .. });
         let workflow = json!({"status": "async_launched", "taskId": "w1", "runId": "r1"});
         let stop = json!({"message": "Successfully stopped task: b1", "task_id": "b1"});
         // (primitive, update, event the fallback makes, count unclaimed and claimed)
@@ -949,9 +951,21 @@ mod tests {
             ),
             (
                 Primitive::BackgroundTask,
-                private("Bash", bash),
+                private("Bash", bash.clone()),
                 |e| matches!(e, Event::BackgroundTaskStarted { .. }),
                 [1, 0],
+            ),
+            (
+                Primitive::BackgroundTask,
+                private("Bash", bash.clone()),
+                bash_badge,
+                [1, 0],
+            ),
+            (
+                Primitive::Monitor,
+                private("Bash", bash.clone()),
+                bash_badge,
+                [1, 1],
             ),
             (
                 Primitive::WorkflowRun,

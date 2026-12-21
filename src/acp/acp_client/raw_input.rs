@@ -3,7 +3,7 @@
 
 use crate::acp::aoe_meta::{Handled, Primitive};
 use crate::acp::state::{Event, WorkflowLaunch};
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
 
 /// Claude cuts a longer `ScheduleWakeup` delay to this.
 const WAKEUP_MAX_DELAY_SECS: f64 = 60.0 * 60.0;
@@ -44,13 +44,6 @@ pub(super) fn wakeup_event_from_raw(raw_input: &serde_json::Value) -> Option<Eve
         .get("reason")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
-    info!(
-        target: "acp.protocol.wakeup",
-        delay_secs,
-        wake_at = %at,
-        reason = ?reason,
-        "emitting WakeupScheduled from ScheduleWakeup tool args"
-    );
     Some(Event::WakeupScheduled {
         at,
         reason,
@@ -75,11 +68,6 @@ pub(super) fn monitor_event_from_raw(raw_input: &serde_json::Value) -> Option<Ev
     if description.is_none() && !has_command {
         return None;
     }
-    info!(
-        target: "acp.protocol.wakeup",
-        description = ?description,
-        "emitting MonitorArmed from Monitor tool args"
-    );
     let persistent = raw_input.get("persistent").and_then(|v| v.as_bool()) == Some(true);
     let timeout_ms = (!persistent).then(|| {
         raw_input
