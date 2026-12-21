@@ -115,7 +115,7 @@ exec tee -a "$log"
     assert_ne!(replacement_pid, original_pid);
     assert_eq!(tmux_field(&h, &target, "#{pane_id}").unwrap(), pane);
 
-    // F12 fences TUI input; the direct probe then fences the receiver's PTY.
+    // send_keys waits for the TUI to acknowledge the following F12.
     h.send_keys("x");
     h.assert_screen_contains("[ r Reconnect ]");
     let log = bin.join("replacement.input");
@@ -140,7 +140,7 @@ exec tee -a "$log"
         replacement_pid
     );
 
-    // Keep observing the same receiver through reconnect and TUI shutdown.
+    // A final direct PTY probe closes the observation window after TUI exit.
     h.send_keys("C-q");
     h.wait_for_absent("LIVE", timeout);
     h.send_keys_unfenced("C-c");
@@ -149,7 +149,7 @@ exec tee -a "$log"
     assert_eq!(
         wait_for_received(&log, b'!'),
         b".v!",
-        "offline input replayed"
+        "unexpected bytes reached the receiver before the final probe"
     );
 }
 
