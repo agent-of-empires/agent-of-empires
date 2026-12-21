@@ -80,6 +80,8 @@ interface Props {
   rateLimitAutoResume?: boolean;
   /** `SessionResponse.rate_limit_failover_to`: the account the daemon is moving this limited session to. */
   rateLimitFailoverTo?: string;
+  /** `SessionResponse.hidden`: a hidden session's requests do not chime. */
+  hidden?: boolean;
   /** `SessionResponse.access_request`: what the session asked its user for. */
   accessRequest?: AccessRequest;
   /** Title of the session `accessRequest` links to. */
@@ -342,7 +344,7 @@ function AcpChrome({
     <StructuredViewRoot active={view.active}>
       {/* A phone's header floats over the transcript; banners stay clear of it, and the transcript scrolls under. */}
       <div data-phone-banners className="max-md:mt-[var(--phone-overlay-top,0px)] max-md:empty:mt-0">
-        {view.selected !== false && (
+        {view.selected !== false && !view.hidden && (
           <AttentionChime
             sessionId={sessionId}
             approvals={state.pendingApprovals.length + (view.accessRequest ? 1 : 0) + (view.pluginPrompts?.length ?? 0)}
