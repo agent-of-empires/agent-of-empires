@@ -12,28 +12,29 @@ import {
   script,
   seedAcpSession,
   startAcpSession,
+  waitForReplayContains,
 } from "../../helpers/acp";
 import { appDirFor, resolveAoeBinary } from "../../helpers/aoeServe";
 
-const MANIFEST = `id = "acme.fake-agent"
-name = "Fake Agent"
+const MANIFEST = `id = "acme.zeta-runner"
+name = "Zeta Runner"
 version = "1.0.0"
 api_version = 67
 
 [[agent_integrations]]
-tool = "fake-agent"
-display_name = "Fake Agent"
-command = "fake-agent"
+tool = "zeta-runner"
+display_name = "Zeta Runner"
+command = "zeta-runner"
 
 [agent_integrations.profile]
 use_agent_wording = false
-sign_in = { command = "fake-agent login", api_key_env = "FAKE_AGENT_KEY" }
+sign_in = { command = "zeta-runner login", api_key_env = "ZETA_RUNNER_KEY" }
 startup_error_hints = [{ match = "fake backend unreachable", title = "The fake backend is down.", body = "Start it, then Retry." }]
 `;
 
 type SeedEnv = Parameters<NonNullable<ServeOptions["seedFn"]>>[0];
 
-/** Installs the plugin declaring `fake-agent`, runs that Agent on the fake ACP agent, and adds one Session of it. */
+/** Installs the plugin declaring `zeta-runner`, runs that Agent on the fake ACP agent, and adds one Session of it. */
 const seedDeclaredAgent =
   (title: string) =>
   ({ home, shimBin, xdg, env }: SeedEnv) => {
@@ -41,18 +42,18 @@ const seedDeclaredAgent =
       const res = spawnSync(resolveAoeBinary(), args, { env });
       if (res.status !== 0) throw new Error(`aoe ${args[0]} failed: ${res.stderr?.toString()}`);
     };
-    const agent = join(shimBin, "fake-agent");
+    const agent = join(shimBin, "zeta-runner");
     copyFileSync(join(shimBin, "claude-agent-acp"), agent);
     chmodSync(agent, 0o755);
     const config = join(appDirFor(home, xdg, resolveAoeBinary()), "config.toml");
-    appendFileSync(config, `\n[session.agent_acp_cmd]\n"fake-agent" = ${JSON.stringify(agent)}\n`);
-    const plugin = join(home, "fake-agent-plugin");
+    appendFileSync(config, `\n[session.agent_acp_cmd]\n"zeta-runner" = ${JSON.stringify(agent)}\n`);
+    const plugin = join(home, "zeta-runner-plugin");
     mkdirSync(plugin);
     writeFileSync(join(plugin, "aoe-plugin.toml"), MANIFEST);
     aoe("plugin", "install", plugin, "--yes");
     const project = join(home, "project");
     mkdirSync(project);
-    aoe("add", project, "-t", title, "--tool", "fake-agent");
+    aoe("add", project, "-t", title, "--tool", "zeta-runner");
   };
 
 /** A turn that sends `turn_error` and then fails, from an Agent whose proxy handles turn errors. */
@@ -77,7 +78,7 @@ test("a rate_limit turn_error with no reset shows the declared wording, not the 
     seedFn: seedDeclaredAgent(title),
   });
   await openStructuredView(page, serve, sessionId, "keep working on the task");
-  await expect(page.getByTestId("usage-limit-banner")).toContainText("Fake Agent usage limit reached", {
+  await expect(page.getByTestId("usage-limit-banner")).toContainText("Zeta Runner usage limit reached", {
     timeout: 15_000,
   });
   // `use_agent_wording = false`: the default profile would quote "Weekly quota spent" here.
@@ -94,8 +95,8 @@ test("an auth_required turn_error shows the sign-in steps the plugin declares", 
   await openStructuredView(page, serve, sessionId, "do the task");
   const banner = page.getByTestId("startup-error-banner");
   await expect(banner).toContainText("isn't signed in", { timeout: 15_000 });
-  await expect(banner).toContainText("fake-agent login");
-  await expect(banner).toContainText("FAKE_AGENT_KEY");
+  await expect(banner).toContainText("zeta-runner login");
+  await expect(banner).toContainText("ZETA_RUNNER_KEY");
 });
 
 test("a startup error matching a declared hint shows that hint", async ({ page, spawnServe }) => {
