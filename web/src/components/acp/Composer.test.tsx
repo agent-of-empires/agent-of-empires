@@ -685,6 +685,19 @@ describe("dictation", () => {
     expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
   });
 
+  it("leaves a newer draft another tab stored when dictation writes", async () => {
+    vi.mocked(startRecorder).mockImplementation(async (_options, { onDraft }) => {
+      onDraft("fix the work tree");
+      return { levels: [], stop: () => null, cancel: () => {} };
+    });
+    const { textarea, unmount } = mount();
+    window.localStorage.setItem("acp:draft:sess", "theirs");
+    fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+    await waitFor(() => expect(textarea().value).toBe("fix the work tree"));
+    unmount();
+    expect(window.localStorage.getItem("acp:draft:sess")).toBe("theirs");
+  });
+
   it("Escape on its buttons brings the old text back, and a blocked box ends the recording with the draft kept", async () => {
     const cancel = vi.fn();
     vi.mocked(startRecorder).mockImplementation(async (_options, { onDraft }) => {

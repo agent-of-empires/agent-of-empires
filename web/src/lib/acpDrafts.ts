@@ -140,10 +140,11 @@ export function loadDraft(sessionId: string): string {
   return text;
 }
 
-/** Saves this tab's text, unless it is what this tab last loaded or stored and storage now holds another tab's
- *  draft. An edit here, emptying included, still saves. */
-export function saveOwnDraft(sessionId: string, text: string): void {
-  if (synced.get(sessionId) === text && getDraft(sessionId) !== text) return;
+/** Saves this tab's text, unless storage now holds another tab's draft and this text is what this tab last loaded or
+ *  stored, or `late`: written here by dictation rather than by an edit. An edit here, emptying included, still saves. */
+export function saveOwnDraft(sessionId: string, text: string, late = false): void {
+  const own = synced.get(sessionId);
+  if (getDraft(sessionId) !== (own ?? "") && (late || own === text)) return;
   setDraft(sessionId, text);
 }
 

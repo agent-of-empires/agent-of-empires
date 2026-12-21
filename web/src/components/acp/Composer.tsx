@@ -158,13 +158,17 @@ export function Composer(props: Props) {
   const recall = useQueueRecall(editableQueue, client, loadText, clearing);
   const { recallRef } = recall;
   const dictating = props.active !== false && !props.blockedReason && !props.dictationOff;
+  const dictated = useRef(false);
   const dictation = useDictation(
     {
       read: () => {
         const { text, selectionStart, selectionEnd } = pluginSnapshot(client, taRef);
         return { text, start: selectionStart, end: selectionEnd };
       },
-      write: (text, caret) => writeDictatedText(taRef, text, caret),
+      write: (text, caret) => {
+        writeDictatedText(taRef, text, caret);
+        dictated.current = true;
+      },
     },
     { hints: props.sessionTitle ? [props.sessionTitle] : [], enabled: dictating },
   );
@@ -278,7 +282,7 @@ export function Composer(props: Props) {
     () => recallRef.current?.stashedDraft ?? draftTextRef.current,
     [draftTextRef, recallRef],
   );
-  useDraftPersistence(sessionId, client, composerText, readDraftText, taRef, cancelPendingSend);
+  useDraftPersistence(sessionId, client, composerText, readDraftText, taRef, cancelPendingSend, dictated);
   useEffect(() => {
     const consume = () => {
       const text = consumeComposerPrefill(sessionId);
@@ -454,6 +458,7 @@ export function Composer(props: Props) {
                     e.preventDefault();
                     return;
                   }
+                  if (e.nativeEvent.isTrusted) dictated.current = false;
                   cancelPendingSend();
                   // defaultPrevented makes the primitive skip its controlled-value flush during dictation.
                   if (dictationGuard.shouldSuppressUpstream(e.currentTarget.value)) e.preventDefault();
