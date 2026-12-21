@@ -251,6 +251,26 @@ describe("TerminalComposeSheet", () => {
     expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
   });
 
+  it("Cancel during Try again keeps what was typed after the failure", async () => {
+    const finals: Promise<SpeechText>[] = [
+      Promise.resolve({ ok: false, code: null, message: "No answer." }),
+      new Promise(() => {}),
+    ];
+    vi.mocked(startRecorder).mockImplementation(async (_options, { onDraft }) => {
+      onDraft("fix the work tree");
+      return { levels: [], stop: () => () => finals.shift()!, cancel: () => {} };
+    });
+    const { text, type } = renderSheet("retried");
+    fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Stop dictating" }));
+    await screen.findByRole("button", { name: "Try again" });
+    type("Please fix the work tree");
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Cancel dictation" }));
+    expect(text.value).toBe("Please fix the work tree");
+    expect(getComposeDraft("retried")).toBe("Please fix the work tree");
+  });
+
   it("hides the microphone where the Daemon refuses speech", async () => {
     vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(null, { status: 403 }));
     renderSheet("refused");
