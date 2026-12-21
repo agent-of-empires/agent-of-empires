@@ -2452,7 +2452,7 @@ function AppContent({
     };
   }, [singlePane, activeSession, caps.canUseTerminal, dockPaneIds, shellGroups.length, rightPanelView, paneDescriptor]);
   // The open Session's actions, a phone's only way to them; desktop keeps the sidebar row's menu.
-  // The open Session's full menu, the one a long press on its row opens, from a phone's title pill. Kept mounted after
+  // The open Session's full menu, the one a long press on its row opens, from a phone's title. Kept mounted after
   // it closes so a picker it opened, such as Rename, can finish.
   const [titleMenu, setTitleMenu] = useState<SessionMenuRequest | null>(null);
   const renderSessionMenu = (request: SessionMenuRequest) => (

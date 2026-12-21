@@ -21,7 +21,7 @@ async function expectBelowHeader(page: Page, pane: Locator) {
   expect(landsInPane).toBe(true);
 }
 
-test("Structured view scrolls its transcript under the header, which names the branch", async ({ page }) => {
+test("Structured view starts under the header, which names the branch", async ({ page }) => {
   const mock = await mockAcpSession(page, { title: "Fix the flaky test", sessionFields: { branch: "feat/flaky" } });
   await openStructuredSession(page, mock);
   await expect(page.getByTestId("session-title-status")).toContainText("feat/flaky");

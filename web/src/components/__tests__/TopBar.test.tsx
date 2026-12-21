@@ -72,7 +72,10 @@ describe("TopBar", () => {
     const { getByRole, getByTestId, queryByTestId, rerender } = render(bar(true), { wrapper: MemoryRouter });
     const live = getByTestId("topbar-attention-live-region");
     expect(getByTestId("topbar-needs-you-badge").textContent).toBe("3");
-    expect(getByRole("button", { name: "Show sessions, 3 need you" }).textContent).toBe("3");
+    const menu = getByRole("button", { name: "Show sessions, 3 need you" });
+    expect(menu.textContent).toBe("3");
+    // The unread hue as text fails 4.5:1 in some themes; the lifted token doesn't.
+    expect(menu.querySelector("span[aria-hidden]")!.className).toContain("text-status-unread-text");
     expect(live.textContent).toBe("3 need you");
 
     rerender(bar(false));

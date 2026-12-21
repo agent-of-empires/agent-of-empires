@@ -38,9 +38,9 @@ interface Props {
   terminal?: { open: boolean; onToggle: () => void };
   /** The open Session's actions for the overflow menu (a phone's only way to them); omitted on desktop. */
   sessionItems?: OverflowItem[];
-  /** Opens the Session's actions, as a long press on its row does; a phone's title pill calls it when tapped. */
+  /** Opens the Session's actions, as a long press on its row does; a phone's title calls it when tapped. */
   onOpenSessionMenu?: (x: number, y: number) => void;
-  /** A phone page with the session drawer: the header floats over the page with ☰ for the drawer. */
+  /** A phone page with the session drawer: the header heads the page in its flow, with ☰ for the drawer. */
   phoneFloating?: boolean;
   /** A wide screen's full page such as Settings: Back and its title replace the sidebar toggle, and the page fills
    *  the header's middle through `useHeaderPageSlot`. */
@@ -178,7 +178,7 @@ export function TopBar({
             {menuBadge > 0 && (
               <span
                 aria-hidden="true"
-                className="absolute -top-0.5 -right-0.5 min-w-[1.1rem] rounded-full bg-surface-900 px-1 text-[10px] md:text-meta font-semibold leading-[1.1rem] tabular-nums text-center text-status-unread ring-1 ring-status-unread/60"
+                className="absolute -top-0.5 -right-0.5 min-w-[1.1rem] rounded-full bg-surface-900 px-1 text-[10px] md:text-meta font-semibold leading-[1.1rem] tabular-nums text-center text-status-unread-text ring-1 ring-status-unread/60"
               >
                 {menuBadge}
               </span>
