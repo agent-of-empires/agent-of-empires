@@ -57,6 +57,34 @@ pub struct AgentIntegrationContribution {
     /// `container_dir`. Omitting it inherits the fallback; a non-empty array replaces it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sandbox_mounts: Vec<AgentSandboxMount>,
+    /// Requires API 68: where the agent keeps its conversations, so the host
+    /// routes a launch to the store a conversation was recorded in. Honoured
+    /// only for a reserved-namespace takeover whose store equals the fallback's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store: Option<AgentStoreDeclaration>,
+}
+
+/// The agent's native conversation store. A launch uses the store its
+/// conversation recorded, else `session.agent_config_dir`, else the ambient
+/// `config_dir_env`, else `<home>/<default_dir>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentStoreDeclaration {
+    /// Environment variable that relocates the store, such as `CLAUDE_CONFIG_DIR`.
+    pub config_dir_env: String,
+    /// The store under the home directory, such as `.claude`.
+    pub default_dir: String,
+    /// Export `config_dir_env` even for an implicit default store. Off for an
+    /// agent that reads other files from the variable's directory once it is set.
+    #[serde(default)]
+    pub export_default: bool,
+    /// A recorded conversation keeps its store when config later moves it.
+    #[serde(default = "pin_per_conversation_default")]
+    pub pin_per_conversation: bool,
+}
+
+fn pin_per_conversation_default() -> bool {
+    true
 }
 
 /// Proxy wire versions the host speaks; `AcpProxy` must declare exactly these.

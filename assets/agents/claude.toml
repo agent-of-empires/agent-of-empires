@@ -1,8 +1,8 @@
-# Offline launch, reply, hook, trust and sandbox mount contract; an approved plugin declaration supersedes it.
+# Offline launch, reply, hook, trust, store and sandbox mount contract; an approved plugin declaration supersedes it.
 id = "aoe.claude-fallback"
 name = "Claude offline fallback"
 version = "1.0.0"
-api_version = 55
+api_version = 68
 
 [[agent_integrations]]
 tool = "claude"
@@ -54,6 +54,11 @@ home_seed_files = [
     { name = ".claude.json", seed = "claude_onboarding" },
     { name = ".sandbox-gitconfig", seed = "github_credential_gitconfig" },
 ]
+
+[agent_integrations.store]
+config_dir_env = "CLAUDE_CONFIG_DIR"
+default_dir = ".claude"
+pin_per_conversation = true
 
 [agent_integrations.reply_fallback]
 allow = [{ kind = "literal", value = "1" }]

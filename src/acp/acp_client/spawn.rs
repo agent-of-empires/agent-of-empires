@@ -318,7 +318,10 @@ pub(super) fn apply_env_filter(
 
 /// Applies the pin after ambient, inherited, allowlist, and provider layers.
 pub(super) fn apply_claude_store_route(cmd: &mut std::process::Command, config: &SpawnConfig) {
-    let Some(pin) = config.claude_store_pin.as_ref() else {
+    let (Some(pin), Some(store)) = (
+        config.claude_store_pin.as_ref(),
+        crate::session::capture::store::declared_store("claude"),
+    ) else {
         return;
     };
     let home = config
@@ -330,11 +333,10 @@ pub(super) fn apply_claude_store_route(cmd: &mut std::process::Command, config: 
         .or_else(|| effective_env_value(cmd, "HOME").filter(|value| !value.is_empty()))
         .or_else(|| std::env::var("HOME").ok().filter(|value| !value.is_empty()))
         .map(PathBuf::from);
-    let should_export = crate::session::capture::exports_claude_store(pin, home.as_deref());
-    if should_export {
-        cmd.env("CLAUDE_CONFIG_DIR", &pin.store);
+    if pin.exports(store, home.as_deref()) {
+        cmd.env(&store.config_dir_env, &pin.store);
     } else {
-        cmd.env_remove("CLAUDE_CONFIG_DIR");
+        cmd.env_remove(&store.config_dir_env);
     }
 }
 
@@ -409,11 +411,10 @@ pub(super) fn native_store_snapshot(
     command: &std::process::Command,
     overrides: &[(String, String)],
 ) -> Option<crate::session::ExecutionBinding> {
-    if config.sandbox_info.is_some()
-        || !matches!(config.agent_key.as_str(), "claude" | "claude-code")
-    {
+    if config.sandbox_info.is_some() {
         return None;
     }
+    let store = crate::session::capture::store::declared_store(&config.agent_key)?;
     let value = |name: &str| {
         overrides
             .iter()
@@ -424,26 +425,29 @@ pub(super) fn native_store_snapshot(
             .filter(|value| !value.is_empty())
     };
     let cwd = crate::session::capture::canonicalize_allowing_missing_leaf(&config.cwd)?;
-    let exported = value("CLAUDE_CONFIG_DIR").map(PathBuf::from);
+    let exported = value(&store.config_dir_env).map(PathBuf::from);
     let home = value("HOME").map(PathBuf::from);
     let root = exported
         .clone()
-        .or_else(|| home.as_ref().map(|home| home.join(".claude")))?;
+        .or_else(|| home.as_ref().map(|home| home.join(&store.default_dir)))?;
     let root = if root.is_absolute() {
         root
     } else {
         cwd.join(root)
     };
-    let store = crate::session::capture::canonicalize_allowing_missing_leaf(&root)?;
+    let dir = crate::session::capture::canonicalize_allowing_missing_leaf(&root)?;
     let exported_default_store = Some(
         exported.is_some()
             && home
                 .as_ref()
-                .is_some_and(|home| crate::session::capture::is_default_claude_store(&store, home)),
+                .is_some_and(|home| crate::session::capture::store::is_default(store, &dir, home)),
     );
     Some(crate::session::ExecutionBinding {
-        agent: "claude".into(),
-        stores: vec![store],
+        agent: crate::acp::agent_profiles::resolve(&config.agent_key)
+            .native_config_agent
+            .unwrap_or(&config.agent_key)
+            .into(),
+        stores: vec![dir],
         configuration: Vec::new(),
         cwd,
         cwd_filesystem: "host".into(),
