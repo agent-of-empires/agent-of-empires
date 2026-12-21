@@ -167,8 +167,15 @@ pub async fn run(args: AcpRunnerArgs) -> Result<()> {
     // Paths are derived from the session id; reject traversal before touching the filesystem.
     worker_registry::validate_session_id(&args.session_id).context("invalid --session-id")?;
     init_runner_logging(&args.session_id)?;
-    let _adapter_lease = args
-        .adapter_version_dir
+    // A runner started by an older Daemon has no flag; its argv names the version.
+    let adapter_version_dir = args.adapter_version_dir.clone().or_else(|| {
+        let app_dir = crate::session::get_app_dir().ok()?;
+        crate::acp::adapters::explicit_version_dir(
+            &app_dir,
+            args.agent_argv.iter().map(String::as_str),
+        )
+    });
+    let _adapter_lease = adapter_version_dir
         .as_deref()
         .map(crate::acp::adapters::hold_version_lease)
         .transpose()
