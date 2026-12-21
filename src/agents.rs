@@ -2306,18 +2306,73 @@ pub enum DefaultToolError {
     NoneAvailable(anyhow::Error),
 }
 
+/// The agent session create launches for the configured default. A name that matches no
+/// agent comes back, trimmed, in the error, with the remote-hold reason when one applies.
 pub fn resolve_session_default(
     session: &crate::session::config::SessionConfig,
     available: &[String],
 ) -> Result<String, DefaultToolError> {
-    resolve_default_tool(session.default_tool.clone(), available)
-        .map_err(DefaultToolError::NoneAvailable)
+    let named = session
+        .default_tool
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(|name| named_default(session, available, name))
+        .transpose()?;
+    let tool = resolve_default_tool(named, available).map_err(DefaultToolError::NoneAvailable)?;
+    Ok(canonical_tool(session, tool))
 }
 
+fn named_default(
+    session: &crate::session::config::SessionConfig,
+    available: &[String],
+    name: &str,
+) -> Result<String, DefaultToolError> {
+    let has_command = |command: &String| !command.trim().is_empty();
+    if session.custom_agents.get(name).is_some_and(has_command)
+        || available.iter().any(|tool| tool == name)
+    {
+        return Ok(name.to_owned());
+    }
+    // Exact names and aliases only: substring matching is for commands, so a default of
+    // "retired-agent" must not launch Cursor.
+    if let Some(agent) = canonical_agent_name(name).and_then(get_agent) {
+        return Ok(agent.name.to_owned());
+    }
+    let custom_names = session
+        .custom_agents
+        .iter()
+        .filter(|(_, command)| has_command(command))
+        .map(|(custom, _)| custom.as_str());
+    crate::plugin::agent_integration::resolve_declared_name(
+        &crate::plugin::registry(),
+        name,
+        custom_names,
+    )
+    .map_err(|held| DefaultToolError::Unresolved {
+        name: name.to_owned(),
+        held,
+    })
+}
+
+/// The bundled agent `tool` names exactly, by name or alias; any custom agent keeps its name.
+pub fn canonical_tool(session: &crate::session::config::SessionConfig, tool: String) -> String {
+    if session.custom_agents.contains_key(&tool) {
+        return tool;
+    }
+    canonical_agent_name(tool.trim())
+        .and_then(get_agent)
+        .map_or(tool, |agent| agent.name.to_owned())
+}
+
+/// The default agent for a client that only shows it: an unresolved name stays as configured.
 pub fn session_default_or_configured(session: &crate::session::config::SessionConfig) -> String {
     let available = crate::tmux::AvailableTools::detect_with_custom_agents(session);
-    resolve_default_tool(session.default_tool.clone(), available.available_list())
-        .unwrap_or_default()
+    match resolve_session_default(session, available.available_list()) {
+        Ok(tool) => tool,
+        Err(DefaultToolError::Unresolved { name, .. }) => name,
+        Err(DefaultToolError::NoneAvailable(_)) => String::new(),
+    }
 }
 
 pub fn install_hint(name: &str) -> Option<&'static str> {
