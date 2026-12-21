@@ -1305,7 +1305,9 @@ impl Instance {
                 // stamped, and the save below carries whichever persists.
                 super::execution::attest_observed_default_store(&mut binding, attested.as_ref());
                 self.attest_launch_default_store(attested.as_ref());
+                // A launch that resumes the id leaves the minting launch's record alone.
                 if binding.provenance == ConversationProvenance::Preallocated
+                    && !prepared.is_existing
                     && !matches!(prepared.expected_conversation.intent, ResumeIntent::Use(_))
                 {
                     self.minted_launch = Some(super::MintedLaunch {
