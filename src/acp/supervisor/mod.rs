@@ -789,6 +789,24 @@ impl<S: BroadcastSink> Supervisor<S> {
         lock_recover(&self.lifecycle).phase(session_id).into()
     }
 
+    /// Whether the session's worker runs and no stop of it has begun. Covers a runner that a
+    /// previous Daemon left and this one has not attached yet.
+    pub fn has_unstopped_worker(&self, session_id: &str) -> bool {
+        use crate::process::worker_registry;
+        if worker_registry::stop_requested(session_id) {
+            return false;
+        }
+        let phase = lock_recover(&self.lifecycle).phase(session_id);
+        match phase {
+            WorkerPhase::Running => true,
+            WorkerPhase::Absent => worker_registry::load(session_id)
+                .ok()
+                .flatten()
+                .is_some_and(|record| worker_registry::is_record_live(&record)),
+            WorkerPhase::Resuming | WorkerPhase::Stopping => false,
+        }
+    }
+
     /// Drop bookkeeping only after the matching runner retirement is proven.
     pub fn forget_session(&self, session_id: &str) -> Result<(), SupervisorError> {
         let mut lifecycle = lock_recover(&self.lifecycle);

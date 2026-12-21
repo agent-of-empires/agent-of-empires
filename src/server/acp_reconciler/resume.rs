@@ -738,13 +738,17 @@ pub(crate) async fn trigger_resume_observing(
 /// Mark adopted, build-stale workers for respawn before retiring them once their turn drains.
 pub(super) async fn respawn_drained_stale_workers(state: &Arc<AppState>) {
     for id in state.acp_supervisor.respawn_pending_ids() {
-        if state
-            .instances
-            .read()
-            .await
-            .iter()
-            .any(|row| row.id == id && row.terminal_handoff.is_some())
-        {
+        let row = {
+            let instances = state.instances.read().await;
+            instances
+                .iter()
+                .find(|row| row.id == id)
+                .map(|row| (row.terminal_handoff.is_some(), row.is_sandboxed()))
+        };
+        // `sandbox.required` can turn on during the drain and would refuse the replacement.
+        if row.is_some_and(|(handing_off, sandboxed)| {
+            handing_off || crate::session::config::enforce_sandbox(sandboxed).is_err()
+        }) {
             continue;
         }
         // A failed probe counts as busy so a live turn is never killed.
@@ -1076,6 +1080,21 @@ mod tests {
             crate::daemon::AcpWorkerState::Absent
         );
         assert!(state.acp_event_store.replay_from(id, 0).is_empty());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_drained_stale_host_worker_stays_when_a_sandbox_is_required() {
+        let id = "sess-stale-required";
+        let (_home, state, _project) = test_state(id);
+        state.acp_supervisor.mark_build_respawn_pending(id);
+        crate::session::update_config(|config| config.sandbox.required = true).unwrap();
+        respawn_drained_stale_workers(&state).await;
+        assert_eq!(state.acp_supervisor.respawn_pending_ids(), [id]);
+
+        crate::session::update_config(|config| config.sandbox.required = false).unwrap();
+        respawn_drained_stale_workers(&state).await;
+        assert!(state.acp_supervisor.respawn_pending_ids().is_empty());
     }
 
     #[tokio::test]

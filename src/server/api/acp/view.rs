@@ -1688,7 +1688,9 @@ async fn terminal_handoff_request(
             );
         }
         // Nothing has stopped yet; recovery then drops the switch.
-        if pending.stage == HandoffStage::RetirementPending {
+        if pending.stage == HandoffStage::RetirementPending
+            && state.acp_supervisor.has_unstopped_worker(&id)
+        {
             if let Some(refused) = crate::server::api::refuse_host_launch(durable.is_sandboxed()) {
                 return refused;
             }
@@ -1856,6 +1858,11 @@ async fn terminal_handoff_request(
             tracing::info!(target: "acp.switch", session = %id, to = "terminal", "view switched");
             view_response(&state, id, View::Terminal).await
         }
+        Err(error) if error.is::<crate::session::config::SandboxRequired>() => {
+            crate::server::api::sandbox_required_response(
+                error.downcast_ref().expect("checked above"),
+            )
+        }
         Err(error) => match error.downcast_ref::<CommandSelectorEnded>() {
             Some(ended) => crate::server::api::text_error_with_code_header(
                 crate::daemon::ApiErrorCode::TerminalSwitchRefused(
@@ -1920,8 +1927,10 @@ fn drive_terminal_handoff(
                     // the lifecycle generation, so end the attempt before it claims anything.
                     match intent.stage {
                         HandoffStage::TerminalLaunchOwed => row.ensure_startable()?,
-                        // Refused while the original worker still runs.
-                        HandoffStage::RetirementPending => {
+                        // Once a stop has begun, only finishing the retirement settles it.
+                        HandoffStage::RetirementPending
+                            if state.acp_supervisor.has_unstopped_worker(&id) =>
+                        {
                             crate::session::config::enforce_sandbox(row.is_sandboxed())?
                         }
                         _ => {}
@@ -2227,14 +2236,14 @@ fn handoff_may_have_ended(error: &anyhow::Error) -> bool {
 }
 
 /// End a handoff that can no longer finish: one whose generation the row has moved past, whose
-/// launch an archived or trashed row refuses, or which `sandbox.required` refuses before the
-/// original worker stops. It drops only the matching intent, releases
-/// the launch reservation the handoff itself holds, and leaves a newer lifecycle owner's status
-/// alone.
+/// launch an archived or trashed row refuses, or which failed with `sandbox_refusal`. It drops
+/// only the matching intent, releases the launch reservation the handoff itself holds, and
+/// leaves a newer lifecycle owner's status alone.
 fn discard_superseded_handoff_in(
     mut native: NativeHandoffStore,
     session_id: &str,
     intent_id: uuid::Uuid,
+    sandbox_refusal: Option<crate::session::config::SandboxRequired>,
 ) -> anyhow::Result<SupersededHandoff> {
     use crate::session::{LifecycleOperation, LifecycleReservationError};
 
@@ -2252,10 +2261,6 @@ fn discard_superseded_handoff_in(
     else {
         return Ok(SupersededHandoff::Gone);
     };
-    let refused = (intent.stage == HandoffStage::RetirementPending)
-        .then(|| crate::session::config::enforce_sandbox(current.is_sandboxed()).err())
-        .flatten()
-        .filter(|error| error.is::<crate::session::config::SandboxRequired>());
     let reason = if intent.generation != current.lifecycle_generation {
         "a newer change to the Session replaced the switch".to_owned()
     } else if let Some(blocked) = (intent.stage == HandoffStage::TerminalLaunchOwed)
@@ -2263,14 +2268,15 @@ fn discard_superseded_handoff_in(
         .flatten()
     {
         blocked.to_string()
-    } else if let Some(refused) = &refused {
+    } else if let Some(refused) = sandbox_refusal {
         refused.to_string()
     } else {
         return Ok(SupersededHandoff::Pending);
     };
     // The handoff's own launch reservation never keeps the status from the failure. A policy
-    // refusal leaves the original worker running, so its status stands.
-    let owns_status = refused.is_none()
+    // refusal before retirement leaves the original worker running, so its status stands.
+    let worker_runs = sandbox_refusal.is_some() && intent.stage == HandoffStage::RetirementPending;
+    let owns_status = !worker_runs
         && (current.lifecycle_reservation_is_owned(LifecycleOperation::Launch, intent.generation)
             || !current
                 .lifecycle_reservation
@@ -2430,12 +2436,13 @@ pub(crate) async fn recover_pending_terminal_handoffs(
                 let discard_state = state.clone();
                 let discard_id = log_id.clone();
                 let discard_driver = log_driver.clone();
+                let sandbox_refusal = error.downcast_ref().copied();
                 let discard = tokio::task::spawn_blocking(move || {
                     let _driver = discard_driver;
                     let _exclusion = tokio::runtime::Handle::current()
                         .block_on(HandoffExclusion::acquire(&discard_state, &discard_id))?;
                     let native = NativeHandoffStore::open(discard_state, &log_profile, None)?;
-                    discard_superseded_handoff_in(native, &discard_id, intent_id)
+                    discard_superseded_handoff_in(native, &discard_id, intent_id, sandbox_refusal)
                 })
                 .await;
                 match discard {
@@ -5801,50 +5808,52 @@ mod tests {
         Ok(())
     }
 
-    /// Turning on `sandbox.required` under a reserved switch keeps the running host worker: the
-    /// retry is refused and recovery drops the switch, neither claiming it for retirement.
+    /// `sandbox.required` turned on under a reserved switch: a running worker is kept and the switch
+    /// dropped, while one already stopped is retired as usual before the refused launch ends it.
     #[tokio::test]
     #[serial_test::serial]
-    async fn sandbox_required_drops_a_switch_before_its_worker_stops() -> anyhow::Result<()> {
-        let _home = crate::session::test_support::isolate_app_dir();
-        let project = tempfile::tempdir()?;
-        let path = project.path().to_str().unwrap();
-        let mut row = structured_claude_row("reserved", path, None);
-        row.status = Status::Running;
-        let mut intent = crate::session::test_support::launch_owed_handoff(&row);
-        intent.stage = HandoffStage::RetirementPending;
-        row.terminal_handoff = Some(Box::new(intent));
-        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
-        let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
-        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-        crate::session::update_config(|config| config.sandbox.required = true)?;
-        let stored = || -> anyhow::Result<Instance> {
-            Ok(crate::session::Storage::open_unwatched("default")?
-                .load()?
-                .remove(0))
-        };
+    async fn sandbox_required_ends_a_switch_without_stopping_its_worker() -> anyhow::Result<()> {
+        use crate::acp::supervisor::test_support::save_agent_record;
+        use crate::server::test_support::seed_instances_on_disk_for_test;
+        for (runs, view, status) in [
+            (true, View::Structured, Status::Running),
+            (false, View::Terminal, Status::Error),
+        ] {
+            let _home = crate::session::test_support::isolate_app_dir();
+            let mut row = structured_claude_row("reserved", "/tmp", None);
+            row.status = Status::Running;
+            let mut intent = crate::session::test_support::launch_owed_handoff(&row);
+            intent.stage = HandoffStage::RetirementPending;
+            seed_instances_on_disk_for_test("default", Vec::new());
+            let storage = crate::session::Storage::open_unwatched("default")?;
+            intent.profile_identity = storage.bound_profile_identity()?;
+            intent.runner = crate::session::purge_owners::RunnerCapture::CancelledBeforeBirth {
+                producer_epoch: 1,
+                producer_id: uuid::Uuid::new_v4(),
+                scopes: Vec::new(),
+            };
+            row.terminal_handoff = Some(Box::new(intent));
+            let state = handoff_test_app_state(vec![row.clone()]);
+            seed_instances_on_disk_for_test("default", vec![row.clone()]);
+            crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+            let _worker = runs.then(|| save_agent_record(&row.id, "claude", true));
+            crate::session::update_config(|config| config.sandbox.required = true)?;
 
-        let retry = acp_disable(
-            State(state.clone()),
-            Path(row.id.clone()),
-            Default::default(),
-        )
-        .await
-        .into_response();
-        assert_eq!(retry.status(), StatusCode::CONFLICT);
-        assert_eq!(
-            retry.headers()[crate::daemon::ERROR_CODE_HEADER],
-            "sandbox_required"
-        );
-        assert!(stored()?.terminal_handoff.is_some());
-
-        recover_pending_terminal_handoffs(&state, HandoffRecovery::Maintenance).await;
-        let after = stored()?;
-        assert!(after.terminal_handoff.is_none());
-        assert_eq!(after.view, View::Structured);
-        assert_eq!(after.lifecycle_generation, row.lifecycle_generation);
-        let runtime = find_instance(&state, &row.id).await.unwrap();
-        assert_eq!(runtime.status, Status::Running);
+            let id = Path(row.id.clone());
+            let retry = acp_disable(State(state.clone()), id, Default::default()).await;
+            let retry = retry.into_response();
+            let code = &retry.headers()[crate::daemon::ERROR_CODE_HEADER];
+            assert_eq!(code, "sandbox_required", "runs={runs}");
+            recover_pending_terminal_handoffs(&state, HandoffRecovery::Maintenance).await;
+            let after = find_instance(&state, &row.id).await.unwrap();
+            assert!(after.terminal_handoff.is_none(), "runs={runs}");
+            assert_eq!((after.view, after.status), (view, status), "runs={runs}");
+            let named = after
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("sandbox.required"));
+            assert_eq!(named, !runs, "{:?}", after.last_error);
+        }
         Ok(())
     }
 
