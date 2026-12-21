@@ -16,7 +16,7 @@ const STATUS = {
 } as const;
 
 const NOTHING_HEARD = "Nothing heard. Is the right microphone chosen?";
-/** Words of any Session that Speech servers tend to miss. */
+
 /** The box's text, split around the words dictation put there. */
 interface Placed {
   before: string;
@@ -49,8 +49,6 @@ export function useDictation(
   const [configured, setConfigured] = useState(true);
   const [setupOpen, setSetupOpen] = useState(false);
   const [offered, setOffered] = useState(true);
-  // Whether the Daemon lets it write every second, or only at pauses.
-  const live = useRef(false);
   const [silent, setSilent] = useState(false);
   const [text, setText] = useState<LiveText | null>(null);
   const recorder = useRef<Recorder | null>(null);
@@ -67,7 +65,14 @@ export function useDictation(
     if (status === "refused") return setOffered(false);
     if (!status) return;
     setConfigured(!!status.connection);
-    live.current = !!status.connection?.live_drafts;
+  };
+  /** Another tab may have changed the Speech server since, so each recording asks. */
+  const policy = async () => {
+    const status = await fetchSpeech();
+    learn(status);
+    if (!status) return null;
+    const connection = status === "refused" ? null : status.connection;
+    return { provider: connection?.provider ?? "none", live: !!connection?.live_drafts };
   };
 
   /** Drops the recording, its final text and Try again: a cancelled recording cannot be finished. */
@@ -170,8 +175,6 @@ export function useDictation(
   };
 
   const start = async () => {
-    // Another tab may have changed the Speech server since: learn again how often to send, before the first draft.
-    void fetchSpeech().then(learn);
     setProblem(null);
     enter("opening");
     setSilent(false);
@@ -184,7 +187,7 @@ export function useDictation(
     const abort = (opening.current = new AbortController());
     try {
       const opened = await startRecorder(
-        { hints, live: () => live.current, signal: abort.signal },
+        { hints, policy, signal: abort.signal },
         { onDraft: put, onSilent: setSilent, onEnded: stop },
       );
       if (attempt.current !== mine) return opened.cancel();

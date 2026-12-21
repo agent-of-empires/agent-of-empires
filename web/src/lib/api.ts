@@ -4844,11 +4844,15 @@ export function forgetSpeech(): Promise<{ ok: true } | SpeechRefusal> {
 
 export type SpeechText = { ok: true; text: string } | SpeechRefusal;
 
-/** `hints` are words to expect, such as names. */
-export function transcribeSpeech(wav: Blob, hints: string[]): Promise<SpeechText> {
+/** `hints` are words to expect, such as names. The Daemon refuses it once `provider` is not the connected one. */
+export function transcribeSpeech(wav: Blob, hints: string[], provider: string): Promise<SpeechText> {
   return askSpeech("/api/speech/transcriptions", {
     method: "POST",
-    headers: { "Content-Type": "audio/wav", "AoE-Speech-Hints": encodeURIComponent(hints.join("\n")) },
+    headers: {
+      "Content-Type": "audio/wav",
+      "AoE-Speech-Hints": encodeURIComponent(hints.join("\n")),
+      "AoE-Speech-Provider": provider,
+    },
     body: wav,
   });
 }

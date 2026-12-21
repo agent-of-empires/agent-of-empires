@@ -245,6 +245,32 @@ async fn slow_server() -> (Connection, &'static Semaphore, &'static Semaphore) {
 }
 
 #[tokio::test]
+async fn a_recording_begun_with_another_provider_is_not_sent() {
+    let server = speech_server().await;
+    let fixture = fixture();
+    let (status, body) = fixture
+        .connect(json!({
+            "provider": "own",
+            "address": format!("http://{server}/v1/"),
+            "sign_in": { "kind": "key", "key": KEY },
+        }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let wav = Bytes::from_static(b"RIFF\0\0\0\0WAVEsound");
+    for (began, status) in [
+        ("own", StatusCode::OK),
+        ("elevenlabs", StatusCode::CONFLICT),
+    ] {
+        let headers = HeaderMap::from_iter([(
+            axum::http::HeaderName::from_static(PROVIDER_HEADER),
+            began.parse().unwrap(),
+        )]);
+        let response = transcribe_speech(headers, wav.clone()).await;
+        assert_eq!(response.status(), status, "{began}");
+    }
+}
+
+#[tokio::test]
 async fn a_connection_under_test_does_not_undo_a_delete() {
     let (connection, arrived, release) = slow_server().await;
     let fixture = fixture();
