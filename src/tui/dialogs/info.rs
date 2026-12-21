@@ -51,9 +51,8 @@ impl InfoDialog {
     }
 
     /// A dialog sized to fit `message` after wrapping, for content that would
-    /// clip at the default 50x9. Wrapping happens here so the row count is
-    /// exact, and an over-tall message loses its *head* behind a `… N earlier
-    /// lines hidden` marker: error payloads sit in the last lines.
+    /// clip at the default 50x9. An over-tall message opens at its end, where
+    /// error payloads sit, and scrolls back to its head.
     ///
     /// 96 wide, not 80: at a typical sidebar width a centered 80-wide dialog
     /// on a 150-column terminal lands its border exactly on the sidebar's, and
@@ -61,19 +60,10 @@ impl InfoDialog {
     pub fn sized_to_fit(title: &str, message: &str) -> Self {
         const WIDTH: u16 = 96;
         const MAX_HEIGHT: u16 = 35;
-        // Borders, margin and the button row consume 6 rows, and the height
-        // formula below keeps one spare.
-        const MAX_ROWS: usize = MAX_HEIGHT as usize - 7;
-        let inner_width = WIDTH.saturating_sub(4) as usize;
-
-        let mut rows = wrap_to_width(message, inner_width);
-        if rows.len() > MAX_ROWS {
-            let hidden = rows.len() - (MAX_ROWS - 1);
-            rows.drain(..hidden);
-            rows.insert(0, format!("… {} earlier lines hidden", hidden));
-        }
-        let height = ((rows.len() as u16).saturating_add(7)).clamp(9, MAX_HEIGHT);
-        Self::new(title, &rows.join("\n"))
+        // Borders, margin and the button row take 6 rows; one more is spare.
+        let rows = wrap_to_width(message, WIDTH.saturating_sub(4) as usize).len() as u16;
+        let height = rows.saturating_add(7).clamp(9, MAX_HEIGHT);
+        Self::new(title, message)
             .with_size(WIDTH, height)
             .with_scroll_mode(ScrollMode::Tail)
     }
@@ -282,10 +272,12 @@ mod tests {
         }
     }
 
-    /// A short window shows a refusal first and the advice after it a scroll away.
+    /// A refusal shows first and the advice after it a scroll away, however long the message.
     #[test]
     fn a_message_taller_than_the_window_scrolls() {
-        let message = format!("The plugin's program ended.\n\n{ADVICE}");
+        // Past the 28 rows a dialog fits on any terminal.
+        let detail = "detail\n".repeat(30);
+        let message = format!("The plugin's program ended.\n{detail}\n{ADVICE}");
         let mut dialog = InfoDialog::sized_to_fit("Could not open Release board", &message)
             .with_scroll_mode(ScrollMode::Top);
         let first = screen(&mut dialog, 30, 12);
