@@ -1565,6 +1565,9 @@ pub(crate) fn lifecycle_rejection(
     {
         return Some(crate::server::api::start_blocked_response(blocked));
     }
+    if let Some(required) = error.downcast_ref() {
+        return Some(crate::server::api::sandbox_required_response(required));
+    }
     if let Some(login) = error.downcast_ref::<crate::session::SandboxLoginRequired>() {
         return Some(crate::server::api::sandbox_login_required_response(login));
     }
@@ -3287,6 +3290,7 @@ fn admit_restart(
     {
         return Err(LifecycleTargetError::Busy.into());
     }
+    crate::session::config::enforce_sandbox(row.is_sandboxed())?;
     row.try_acquire_lifecycle_reservation(
         LifecycleOperation::Launch,
         Instance::LIFECYCLE_RESERVATION_TTL,
@@ -4886,6 +4890,7 @@ async fn prepare_agent_session_inner(
                     }
                     revival = target;
                 }
+                crate::session::config::enforce_sandbox(row.is_sandboxed())?;
                 let generation = row.try_acquire_lifecycle_reservation(
                     LifecycleOperation::Launch,
                     Instance::LIFECYCLE_RESERVATION_TTL,

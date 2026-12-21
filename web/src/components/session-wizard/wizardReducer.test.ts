@@ -45,6 +45,19 @@ const defaults = (over: Partial<Extract<Action, { type: "APPLY_PROFILE_DEFAULTS"
 });
 const run = (state: WizardState, ...actions: Action[]) => actions.reduce(reducer, state);
 
+it("keeps the sandbox selected under a required policy, including late defaults and direct edits", () => {
+  const state = run(
+    makeState(),
+    { type: "SET_SANDBOX_REQUIRED", required: true },
+    defaults({ sandboxEnabled: false }),
+    set("sandboxEnabled", false),
+  );
+  expect(state.data.sandboxEnabled).toBe(true);
+  expect(
+    run(state, { type: "SET_SANDBOX_REQUIRED", required: false }, set("sandboxEnabled", false)).data.sandboxEnabled,
+  ).toBe(false);
+});
+
 describe("APPLY_PROFILE_DEFAULTS", () => {
   it("seeds profile defaults and clears profileDirty", () => {
     const next = reducer(

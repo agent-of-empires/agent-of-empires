@@ -344,6 +344,9 @@ pub(crate) fn resolve_offer_tool(
 /// setting, then the configured default, given an available runtime.
 pub(crate) fn default_sandbox(profile: &str, path: &std::path::Path) -> Result<bool> {
     let config = crate::session::config::repo_config::resolve_config_with_repo(profile, path)?;
+    if config.sandbox.required {
+        return Ok(true);
+    }
     let enabled = crate::session::projects::find_by_canonical_path_strict(profile, path)?
         .and_then(|project| project.overrides.sandbox_enabled)
         .unwrap_or(config.sandbox.enabled_by_default);
@@ -749,8 +752,9 @@ fn resolve_host_creation(
         }
     } else {
         body.sandbox |= !options.no_sandbox
-            && config.sandbox.enabled_by_default
-            && crate::containers::get_container_runtime().is_available();
+            && (config.sandbox.required
+                || config.sandbox.enabled_by_default
+                    && crate::containers::get_container_runtime().is_available());
         if body.sandbox {
             body.sandbox_image = Some(
                 config

@@ -254,6 +254,31 @@ pub(crate) fn sandbox_login_required_response(
         .into_response()
 }
 
+/// The refusal of a launch that `sandbox.required` prohibits, checked before anything stops.
+pub(crate) fn refuse_host_launch(sandboxed: bool) -> Option<Response> {
+    let error = crate::session::config::enforce_sandbox(sandboxed).err()?;
+    Some(match error.downcast_ref() {
+        Some(required) => sandbox_required_response(required),
+        None => {
+            tracing::error!(target: "http.api", %error, "cannot read sandbox.required");
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "load_failed",
+                "Failed to read the global config, which may require a sandbox",
+            )
+        }
+    })
+}
+
+pub(crate) fn sandbox_required_response(
+    required: &crate::session::config::SandboxRequired,
+) -> Response {
+    api_error_with_code_header(
+        crate::daemon::ApiErrorCode::SandboxRequired,
+        required.to_string(),
+    )
+}
+
 /// 409 for a sandbox launch refused because it needs a sandbox login the active container
 /// runtime cannot perform; nothing is held, the setting or the runtime has to change.
 pub(crate) fn sandbox_login_unsupported_response(

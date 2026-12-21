@@ -43,7 +43,8 @@ environment = ["ANTHROPIC_API_KEY"]
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `enabled_by_default` | `false` | Auto-enable the sandbox for new sessions (except `aoe add --fork-from`, which inherits the source session's sandbox). Overridable per project. `aoe add --no-sandbox` skips it for one non-fork session. If the sandbox is on this way but no container runtime is available, `aoe add` and the MCP `create_session` tool create a host session without a warning. |
+| `enabled_by_default` | `false` | Auto-enable the sandbox for new sessions (except `aoe add --fork-from`, which inherits the source session's sandbox). Overridable per project. `aoe add --no-sandbox` skips it for one non-fork session. If the sandbox is on this way but no container runtime is available, `aoe add` and the MCP `create_session` tool create a host session without a warning, unless `required` is on. |
+| `required` | `false` | Refuse to create or start a session outside a sandbox (see [Requiring a sandbox](#requiring-a-sandbox)). Global only, and the dashboard can't change it |
 | `default_image` | (unset) | Image to run. Unset runs the [`aoe-sandbox` image](#available-images) tagged with your AoE version |
 | `allow_image_pull` | `true` | Let the web dashboard and the TUI pull a newer sandbox image on the host through the Daemon, as the daemon user. Off, they show the pull command to run instead. Global only, and the dashboard can't turn it on; pulling is always blocked in read-only and CityHall mode |
 | `container_runtime` | `docker` | `docker`, `podman`, or `apple_container`. Global only; a profile or repo override is ignored |
@@ -66,6 +67,19 @@ environment = ["ANTHROPIC_API_KEY"]
 Docker and Podman honor every run-policy option. Apple Container honors `cap_add` / `cap_drop` and ignores `privileged` and `security_opt` with a warning; `extra_run_args` is passed through everywhere. Apple Container also ignores read-only mounts, including the `.git` overlays described in [Git config and hooks](#git-config-and-hooks).
 
 AoE creates containers with `--init`, so PID 1 is a small init that cleans up orphaned processes and passes on the stop signal. An image whose `ENTRYPOINT` must itself be PID 1, such as s6-overlay or systemd, needs `extra_run_args = ["--init=false"]`. AoE also leaves `--init` out when `extra_run_args` sets `--pid` or `--systemd`. Podman takes its init program from the host, usually the `catatonit` package. If Podman finds no init program or shares the PID namespace through `containers.conf` or a pod, or if Apple Container is older than 0.10.0, AoE logs a warning and creates the container without an init.
+
+## Requiring a sandbox
+
+```toml
+[sandbox]
+required = true
+```
+
+With `required` on in the global `config.toml`, the Daemon refuses to create or start a session outside a sandbox, whether the request comes from the CLI, the TUI, the web dashboard, MCP or a plugin. No profile, project or repository can turn it off. A new session that names no choice is sandboxed, and without a working container runtime it fails instead of falling back to the host.
+
+An existing host session can still be read and deleted, but not started or restarted. One that is already running keeps running until it stops. CityHall mode only creates host sessions, so it cannot create any while `required` is on.
+
+This covers sessions started through AoE. It does not restrict someone who can edit the config or run an agent directly, and host hooks and host terminals still run on the host.
 
 ## Volume mounts
 

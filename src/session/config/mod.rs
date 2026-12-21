@@ -3466,6 +3466,19 @@ pub struct SandboxConfig {
     )]
     pub enabled_by_default: bool,
 
+    /// Refuse to create or start a session outside a sandbox. Read from the global config only
+    /// (see [`enforce_sandbox`]), so no profile, project or repository can turn it off.
+    #[serde(default)]
+    #[setting(
+        label = "Require a sandbox",
+        widget = "toggle",
+        web = "local_only:turning it off lets agents run on the host",
+        repo = "deny",
+        global_only,
+        summary = "Sessions only start in a sandbox, in every Profile. Without a Container runtime they don't start at all."
+    )]
+    pub required: bool,
+
     /// Container image to use for sandboxes. Unset uses the aoe-sandbox image
     /// tagged with this AoE version.
     // Unset is never written back, so a save cannot pin today's tag.
@@ -3825,6 +3838,7 @@ impl Default for SandboxConfig {
     fn default() -> Self {
         Self {
             enabled_by_default: false,
+            required: false,
             default_image: None,
             extra_volumes: Vec::new(),
             environment: default_sandbox_environment(),
@@ -3851,7 +3865,26 @@ impl Default for SandboxConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("sandbox.required is on in the global config, so a session cannot run outside a sandbox")]
+pub struct SandboxRequired;
+
+/// Refuse a launch that `sandbox.required` prohibits. A global config that cannot be read
+/// refuses it too, since it may hold the requirement.
+pub fn enforce_sandbox(sandboxed: bool) -> Result<()> {
+    anyhow::ensure!(
+        sandboxed || !Config::load()?.sandbox.required,
+        SandboxRequired
+    );
+    Ok(())
+}
+
 impl SandboxConfig {
+    /// Whether a new session that names no choice is sandboxed.
+    pub fn on_by_default(&self) -> bool {
+        self.required || self.enabled_by_default
+    }
+
     /// The image new sandboxes use when nothing more specific is requested.
     pub fn effective_image(&self) -> String {
         self.resolve_image(None)

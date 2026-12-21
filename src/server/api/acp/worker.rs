@@ -156,6 +156,9 @@ pub async fn spawn_acp(
     if let Err(blocked) = instance.ensure_startable() {
         return crate::server::api::start_blocked_response(blocked);
     }
+    if let Some(refused) = crate::server::api::refuse_host_launch(instance.is_sandboxed()) {
+        return refused;
+    }
     if !instance.launch_is_finalized() {
         return (StatusCode::CONFLICT, Json(serde_json::json!({
             "error": "creation_not_finalized", "message": "The structured session launch is not finalized",
@@ -442,6 +445,10 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
     }
     if let Err(blocked) = preflight_instance.ensure_startable() {
         return crate::server::api::start_blocked_response(blocked);
+    }
+    if let Some(refused) = crate::server::api::refuse_host_launch(preflight_instance.is_sandboxed())
+    {
+        return refused;
     }
     if !preflight_instance.launch_is_finalized() {
         return (
@@ -1220,6 +1227,9 @@ pub async fn switch_acp_agent(
     if let Err(blocked) = instance.ensure_startable() {
         return crate::server::api::start_blocked_response(blocked);
     }
+    if let Some(refused) = crate::server::api::refuse_host_launch(instance.is_sandboxed()) {
+        return refused;
+    }
     let from_agent = match check_switch_target(&state, &instance, &target).await {
         Ok(agent) => agent,
         Err(resp) => return resp,
@@ -1487,6 +1497,9 @@ pub async fn switch_acp_provider(
     }
     if let Err(blocked) = instance.ensure_startable() {
         return crate::server::api::start_blocked_response(blocked);
+    }
+    if let Some(refused) = crate::server::api::refuse_host_launch(instance.is_sandboxed()) {
+        return refused;
     }
     if !instance.launch_is_finalized() {
         return super::super::api_error(

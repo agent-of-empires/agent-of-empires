@@ -53,6 +53,8 @@ pub enum ApiErrorCode {
     StartFailed,
     SandboxLoginRequired,
     SandboxLoginUnsupported,
+    /// `sandbox.required` is on and the Session would run on the host.
+    SandboxRequired,
     BeforeStartHookFailed,
     SandboxMigrationDeferred,
     SandboxMigrationFailed,
@@ -217,6 +219,7 @@ impl ApiErrorCode {
             Self::ManagedResumeRefused(_) => "managed_resume_refused",
             Self::SandboxLoginRequired => "sandbox_login_required",
             Self::SandboxLoginUnsupported => "sandbox_login_unsupported",
+            Self::SandboxRequired => "sandbox_required",
             Self::BeforeStartHookFailed => "before_start_hook_failed",
             Self::NoRevive => "no_revive",
             Self::CreationTrustChanged => "creation_trust_changed",
@@ -379,6 +382,7 @@ impl ApiErrorCode {
             | Self::SpeechChanged
             | Self::SandboxLoginRequired
             | Self::SandboxLoginUnsupported
+            | Self::SandboxRequired
             | Self::AttachBranchExists
             | Self::AttachResumeBound
             | Self::WorktreeRestoreFailed => StatusCode::CONFLICT,
@@ -525,6 +529,7 @@ impl ApiErrorCode {
             b"start_failed" => Self::StartFailed,
             b"sandbox_login_required" => Self::SandboxLoginRequired,
             b"sandbox_login_unsupported" => Self::SandboxLoginUnsupported,
+            b"sandbox_required" => Self::SandboxRequired,
             b"before_start_hook_failed" => Self::BeforeStartHookFailed,
             b"sandbox_migration_deferred" => Self::SandboxMigrationDeferred,
             b"sandbox_migration_failed" => Self::SandboxMigrationFailed,
@@ -991,6 +996,7 @@ mod tests {
             SetBaseSelectionRefused,
             AccountSwapUnavailable,
             ModelPinned,
+            SandboxRequired,
             UnknownAgent,
             AgentUnavailable,
             DefaultAgentUnresolved,

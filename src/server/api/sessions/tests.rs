@@ -5434,6 +5434,45 @@ fn create_body_from_json(value: serde_json::Value) -> CreateSessionBody {
     serde_json::from_value(value).expect("valid CreateSessionBody")
 }
 
+/// Every host request is refused by name. A create that names no choice is sandboxed, and
+/// fails without a runtime instead of falling back to the host.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn sandbox_required_refuses_host_creation_and_never_falls_back() {
+    let home = tempfile::tempdir().unwrap();
+    let _app = crate::session::test_support::isolate_app_dir_at(home.path());
+    let _runtime = crate::session::test_support::failing_container_runtime(home.path());
+    crate::session::update_config(|config| config.sandbox.required = true).unwrap();
+    crate::server::test_support::seed_instances_on_disk_for_test("test", Vec::new());
+    let state = crate::server::test_support::build_test_app_state(Vec::new());
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+    for (case, extra, want) in [
+        ("REST", serde_json::json!({}), "sandbox_required"),
+        (
+            "--no-sandbox",
+            serde_json::json!({ "cli": { "no_sandbox": true } }),
+            "sandbox_required",
+        ),
+        (
+            "CLI without a flag",
+            serde_json::json!({ "cli": {} }),
+            "sandbox_unavailable",
+        ),
+    ] {
+        let mut body = serde_json::json!({
+            "path": "", "scratch": true, "tool": "claude", "profile": "test", "view": "terminal",
+        });
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let (_, bytes) = post_create_bytes(&state, body).await;
+        let answer: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(answer["error"], want, "{case}: {answer}");
+        assert!(state.instances.read().await.is_empty(), "{case}");
+    }
+}
+
 /// A defaulted view is a preference, not a request: an Agent whose adapter is not installed
 /// still creates a terminal Session, while an explicit Structured choice is refused.
 #[tokio::test]

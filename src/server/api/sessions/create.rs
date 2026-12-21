@@ -2013,6 +2013,9 @@ pub(crate) async fn create_session_with(
         }
     }
 
+    if let Some(refused) = crate::server::api::refuse_host_launch(body.sandbox) {
+        return refused;
+    }
     let validation_profile = body.profile.as_deref().unwrap_or(&default_profile);
     // A fork or import keeps the account its conversation was recorded on.
     let derived = body.fork_from.is_some()
@@ -2902,6 +2905,9 @@ pub(super) fn public_create_session_error(e: &anyhow::Error) -> (&'static str, S
                 format!("An on_create hook {ended}.")
             };
             return ("hook_failed", message);
+        }
+        if let Some(required) = cause.downcast_ref::<crate::session::config::SandboxRequired>() {
+            return ("sandbox_required", required.to_string());
         }
         if let Some(refusal) = cause.downcast_ref::<BuildRefusal>() {
             return match refusal {

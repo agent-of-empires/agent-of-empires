@@ -137,6 +137,9 @@ pub async fn acp_enable(
     if let Err(blocked) = instance.ensure_startable() {
         return crate::server::api::start_blocked_response(blocked);
     }
+    if let Some(refused) = crate::server::api::refuse_host_launch(instance.is_sandboxed()) {
+        return refused;
+    }
 
     // Judged on the explicit agent (or the tool), not `pick_agent_for_tool`'s
     // default fallback, which would accept every tool.
@@ -1690,6 +1693,9 @@ async fn terminal_handoff_request(
         };
         (key, None)
     } else {
+        if let Some(refused) = crate::server::api::refuse_host_launch(durable.is_sandboxed()) {
+            return refused;
+        }
         if cached.is_structured()
             && (cached.view != durable.view
                 || cached.acp_session_id != durable.acp_session_id

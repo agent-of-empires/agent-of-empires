@@ -587,16 +587,19 @@ impl<S: BroadcastSink> Supervisor<S> {
     > {
         let profile = req.source_profile.clone().unwrap_or_default();
         let config_path = req.config_path.clone();
-        let (resolved_cfg, policy) = tokio::task::spawn_blocking(move || {
+        let sandboxed = req.sandbox_info.as_ref().is_some_and(|info| info.enabled);
+        let (resolved_cfg, policy, admitted) = tokio::task::spawn_blocking(move || {
             (
                 resolve_config_with_repo_or_warn(&profile, &config_path),
                 AgentPolicy::load(),
+                crate::session::config::enforce_sandbox(sandboxed),
             )
         })
         .await
         .map_err(|e| {
             SupervisorError::InvalidAgentCommand(format!("config load task failed: {e}"))
         })?;
+        admitted.map_err(|error| admission_error(error, &req.session_id))?;
         let registry = self.registry_snapshot().await;
         let SpawnSpec {
             mut spec,
@@ -1505,6 +1508,8 @@ fn stop_refusal(
 fn admission_error(error: anyhow::Error, session_id: &str) -> SupervisorError {
     if let Some(blocked) = error.downcast_ref::<crate::session::StartBlocked>() {
         SupervisorError::Blocked(*blocked)
+    } else if let Some(required) = error.downcast_ref() {
+        SupervisorError::SandboxRequired(*required)
     } else if error.is::<crate::session::SessionGone>() {
         SupervisorError::SessionGone(session_id.to_owned())
     } else if error.is::<crate::session::LifecycleReservationError>() {
@@ -1563,6 +1568,8 @@ pub async fn with_durable_launch<T: Send + 'static>(
             None => Err(SupervisorError::SessionGone(session_id)),
             Some(row) => {
                 row.ensure_startable().map_err(SupervisorError::Blocked)?;
+                crate::session::config::enforce_sandbox(row.is_sandboxed())
+                    .map_err(|error| admission_error(error, &session_id))?;
                 if row.lifecycle_generation != admission.generation
                     || row.status == crate::session::Status::Stopped
                     || row.is_idle_dormant()
@@ -2743,6 +2750,26 @@ time.sleep(60)
             route(&custom, Some(false), "/other"),
             (Some(custom.clone()), Some(custom.clone()))
         );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn sandbox_required_refuses_a_host_worker() {
+        let _home = isolate_home();
+        crate::session::update_config(|config| config.sandbox.required = true).unwrap();
+        let (launcher, launches) = counting_failing_launcher();
+        let sup = Supervisor::new(VecSink::new()).with_launcher(launcher);
+        let refused = sup
+            .spawn(
+                spawn_request("required-host"),
+                crate::process::worker_registry::ResumeAuthority::Explicit,
+            )
+            .await;
+        assert!(
+            matches!(refused, Err(SupervisorError::SandboxRequired(_))),
+            "{refused:?}"
+        );
+        assert_eq!(launches.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
 
     /// #4116: the handshake holds no lifecycle lock, so an archive (which a TUI takes on its

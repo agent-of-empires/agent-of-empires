@@ -125,6 +125,7 @@ mod tests {
         use super::super::{RepoPolicy, ValidationKind, WebWritePolicy};
         for (field, validation) in [
             ("privileged", ValidationKind::None),
+            ("required", ValidationKind::None),
             ("cap_add", ValidationKind::CapabilityList),
             ("cap_drop", ValidationKind::CapabilityList),
             ("security_opt", ValidationKind::SecurityOptList),

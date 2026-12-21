@@ -195,6 +195,9 @@ fn supervisor_error_response(context: &str, err: &SupervisorError) -> Response {
         SupervisorError::Blocked(blocked) => {
             return crate::server::api::start_blocked_response(*blocked)
         }
+        SupervisorError::SandboxRequired(required) => {
+            return crate::server::api::sandbox_required_response(required)
+        }
         SupervisorError::SessionGone(_) => return session_not_found(),
         SupervisorError::Acp(_) | SupervisorError::InvalidAgentCommand(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,

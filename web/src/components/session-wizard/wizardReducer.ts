@@ -53,6 +53,7 @@ export interface WizardData {
   yoloMode: boolean;
   mcpAccess: McpAccessChoice;
   sandboxEnabled: boolean;
+  sandboxRequired: boolean;
   sandboxImage: string;
   /** "Pull latest image first"; null until the user chooses, so the offer's default applies. */
   pullLatestImage: boolean | null;
@@ -119,6 +120,7 @@ export interface WizardState {
 }
 
 export type Action =
+  | { type: "SET_SANDBOX_REQUIRED"; required: boolean }
   | { type: "SET_FIELD"; field: string; value: unknown }
   | { type: "KEEP_EDITS"; edits: Array<[string, unknown]> }
   | { type: "SUBMIT_START" }
@@ -187,6 +189,7 @@ export const initialData: WizardData = {
   yoloMode: false,
   mcpAccess: "inherit",
   sandboxEnabled: false,
+  sandboxRequired: false,
   sandboxImage: "",
   pullLatestImage: null,
   extraEnv: [],
@@ -466,7 +469,9 @@ function withOfferedAgent(state: WizardState): WizardState {
 }
 
 export function reducer(state: WizardState, action: Action): WizardState {
-  const next = withOfferedAgent(reduce(state, action));
+  let next = withOfferedAgent(reduce(state, action));
+  if (next.data.sandboxRequired && !next.data.sandboxEnabled)
+    next = { ...next, data: { ...next.data, sandboxEnabled: true } };
   const { failure } = next;
   if (failure && failure === state.failure && failureFields(failure).some((f) => next.data[f] !== state.data[f]))
     return { ...next, failure: null };
@@ -475,6 +480,8 @@ export function reducer(state: WizardState, action: Action): WizardState {
 
 function reduce(state: WizardState, action: Action): WizardState {
   switch (action.type) {
+    case "SET_SANDBOX_REQUIRED":
+      return { ...state, data: { ...state.data, sandboxRequired: action.required } };
     case "SET_FIELD":
       return { ...state, data: setField(state.data, action.field, action.value), error: null };
     case "KEEP_EDITS":

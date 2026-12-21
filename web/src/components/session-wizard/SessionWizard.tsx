@@ -299,8 +299,19 @@ const STACK_UNDER = {
 
 /** The failure cue and status stay whole and only the image truncates, so a narrow row still says what
  *  went wrong and whether to update. Sized by the summary's width, not the viewport. */
-function SandboxImageSummary({ cue, status, image }: { cue: string | null; status: string | null; image: string }) {
-  const stack = cue ? STACK_UNDER.cue : STACK_UNDER.status;
+function SandboxImageSummary({
+  required,
+  cue,
+  status: imageStatus,
+  image,
+}: {
+  required: boolean;
+  cue: string | null;
+  status: string | null;
+  image: string;
+}) {
+  const stack = cue || required ? STACK_UNDER.cue : STACK_UNDER.status;
+  const status = [required && "Required", imageStatus].filter(Boolean).join(" · ");
   return (
     <span className="@container block min-w-0">
       <span className={`flex min-w-0 ${stack.row}`}>
@@ -829,6 +840,7 @@ export function SessionWizard({
         if (generation !== generations.current || !settings) return;
         loaded = true;
         setCommandMaps(commandMapsFromSettings(settings));
+        dispatch({ type: "SET_SANDBOX_REQUIRED", required: settings.sandbox?.required === true });
         // A restored form already holds what was sent.
         if (restore) return;
         // A chosen image, typed or from the draft, outranks the profile's.
@@ -1042,6 +1054,7 @@ export function SessionWizard({
         seedOverrides(effectiveProfile, overridesForPath(projects, latest.path), latest.path);
       setRegistryUnresolved(false);
       if (settings) {
+        dispatch({ type: "SET_SANDBOX_REQUIRED", required: settings.sandbox?.required === true });
         seedImage(settings.sandbox?.default_image, true);
         handleApplyProfileDefaults({
           ...profileDefaults(settings, "", latest.baseTool || latest.tool),
@@ -1340,7 +1353,7 @@ export function SessionWizard({
       setMoreOpen(true);
       dispatch({
         type: "SUBMIT_ERROR",
-        error: `Sandbox unavailable: ${blocked}. Turn it off to launch.`,
+        error: `Sandbox unavailable: ${blocked}.${d.sandboxRequired ? " sandbox.required is on." : " Turn it off to launch."}`,
       });
       return;
     }
@@ -1646,6 +1659,7 @@ export function SessionWizard({
     state.failure &&
     failureView(state.failure, {
       sandboxEnabled: d.sandboxEnabled,
+      sandboxRequired: d.sandboxRequired,
       runtimeDown,
       canSkipSetup: !nameOnly,
     });
@@ -2047,14 +2061,20 @@ export function SessionWizard({
             testId="wizard-sandbox-row"
             checked={d.sandboxEnabled}
             onChange={(v) => handleChange("sandboxEnabled", v)}
-            disabled={!!sandboxBlocked && !d.sandboxEnabled}
+            disabled={d.sandboxRequired || (!!sandboxBlocked && !d.sandboxEnabled)}
             highlight={failed?.row === "sandbox" ? "error" : undefined}
             summary={
               sandboxBlocked == null && d.sandboxEnabled ? (
-                <SandboxImageSummary cue={sandboxCue} status={imageStatus?.label ?? null} image={d.sandboxImage} />
+                <SandboxImageSummary
+                  required={d.sandboxRequired}
+                  cue={sandboxCue}
+                  status={imageStatus?.label ?? null}
+                  image={d.sandboxImage}
+                />
               ) : (
                 <>
                   {sandboxCue && <span className="text-status-error">{sandboxCue} · </span>}
+                  {d.sandboxRequired && "Required · "}
                   {sandboxBlocked ?? "run on the host"}
                 </>
               )

@@ -47,7 +47,7 @@ pub fn default_preset(config: &Config) -> Preset {
             PresetView::Terminal
         },
         worktree: config.worktree.enabled,
-        sandbox: config.sandbox.enabled_by_default,
+        sandbox: config.sandbox.on_by_default(),
         yolo: config.session.yolo_mode_default,
         prompt: None,
         agent,

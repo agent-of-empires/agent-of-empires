@@ -1284,8 +1284,8 @@ fn refusal(status: StatusCode, body: &[u8]) -> CallToolResult {
             }))
         }
         Some(
-            code @ ("parent_not_found" | "parent_sandboxed" | "read_only" | "elevation_required"
-            | "out_of_scope"),
+            code @ ("parent_not_found" | "parent_sandboxed" | "sandbox_required" | "read_only"
+            | "elevation_required" | "out_of_scope"),
         ) => tool_error(code, message),
         _ => {
             let code = match status {

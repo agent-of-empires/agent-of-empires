@@ -194,6 +194,8 @@ pub enum SupervisorError {
     Superseded(String),
     #[error(transparent)]
     Blocked(crate::session::StartBlocked),
+    #[error(transparent)]
+    SandboxRequired(crate::session::config::SandboxRequired),
     /// A newer stop fence refused an explicit resume.
     #[error("session {0:?} was stopped again; resume refused")]
     StopSuperseded(String),
