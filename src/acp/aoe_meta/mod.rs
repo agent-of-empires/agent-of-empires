@@ -781,9 +781,9 @@ fn split_v3(schema: &mut serde_json::Value) {
         serde_json::json!({"anyOf": [{"$ref": "#/$defs/ToolPresentationV3"}, {"type": "null"}]});
     envelope["properties"]["tool_presentation"] = serde_json::json!(true);
     envelope["if"] = serde_json::json!({"properties": {"v": {"const": 3}}});
-    let null = serde_json::json!({"type": "null"});
+    let absent = serde_json::json!({"type": "null"});
     envelope["then"] = serde_json::json!({"properties": {
-        "tool_presentation": v3, "rate_limit": null, "turn_error": null
+        "tool_presentation": v3, "rate_limit": absent.clone(), "turn_error": absent
     }});
     envelope["else"] = serde_json::json!({"properties": {"tool_presentation": v4}});
 }
