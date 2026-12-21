@@ -168,7 +168,7 @@ Stop the daemon and any running AoE TUIs before repairing or removing the direct
 
 ## Status hooks
 
-Status hooks run local shell commands when the Daemon publishes a session status change, including while no TUI is open or a TUI is attached to tmux. They are disabled by default and are intended for personal machine behavior such as desktop notifications. The initial snapshot does not replay existing statuses.
+Status hooks run local shell commands when the Daemon publishes a session status change, including while no TUI is open or a TUI is attached to tmux. They are disabled by default and are intended for personal machine behavior such as desktop notifications. The initial snapshot does not replay existing statuses, and a hidden session runs none.
 
 ```toml
 [status_hooks]

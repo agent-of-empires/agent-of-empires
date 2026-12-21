@@ -705,7 +705,7 @@ function AppContent({
 
   // What this window notices: a focus-mode window ignores every other session's attention and sounds.
   const windowSessions = useMemo(() => noticedSessions(sessions, focusSessionId), [sessions, focusSessionId]);
-  const needsYouCount = useNeedsYouCount(windowSessions);
+  const needsYouCount = useNeedsYouCount(windowSessions, focusSessionId !== null);
   const { onSoundDue, cancelCue } = useStatusSounds(windowSessions, activeSessionId);
   const onPushedStatus = useCallback(
     (id: string, status: SessionResponse["status"], cursor: RuntimeCursor, lastIdleAt?: string) => {

@@ -1403,7 +1403,8 @@ where
     let Some(push) = state.push.as_ref() else {
         return;
     };
-    if !state.push_enabled {
+    // A clear still goes to a hidden Session, so an alert sent before the hide is withdrawn.
+    if !state.push_enabled || (!silent && state.session_hidden(session_id).await) {
         return;
     }
     let path = format!("/sessions/{session_id}/acp");

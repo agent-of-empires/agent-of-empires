@@ -434,6 +434,18 @@ pub struct AppState {
         Arc<tokio::sync::Mutex<std::collections::HashMap<String, DiskWatchEntry>>>,
 }
 
+/// Whether a hide covers `inst`, its own or a hidden Group's above it, also while archived. A
+/// hidden Session plays no sound, sends no notification and runs no status hook.
+pub(crate) fn hidden_in(inst: &Instance, profiles: &[crate::daemon::ProfileSnapshot]) -> bool {
+    inst.is_hidden()
+        || profiles
+            .iter()
+            .find(|profile| profile.name == inst.source_profile)
+            .is_some_and(|profile| {
+                crate::session::hiding_group(&inst.group_path, &profile.groups).is_some()
+            })
+}
+
 impl AppState {
     /// Namespace exclusion must cover profile selection and configuration resolution.
     pub fn served_profile(&self) -> std::sync::RwLockReadGuard<'_, String> {
@@ -600,6 +612,22 @@ impl AppState {
             .map(|(key, _)| key.client)
     }
 
+    /// Whether a hide covers the Session `id`, so it stays quiet; false once it is gone.
+    pub(crate) async fn session_hidden(&self, id: &str) -> bool {
+        // One lock at a time: the instances are read apart from the metadata.
+        let found = self
+            .instances
+            .read()
+            .await
+            .iter()
+            .find(|i| i.id == id)
+            .cloned();
+        match found {
+            Some(inst) => hidden_in(&inst, &self.canonical_metadata.read().await.profiles),
+            None => false,
+        }
+    }
+
     /// Returns what dashboard windows that recently reported themselves visible
     /// and focused are watching. Stale entries are swept here, on the only read
     /// path.
@@ -701,6 +729,39 @@ pub(crate) fn served_profile_pause(profile: &str) -> Option<ServedProfileEnd> {
 mod tests {
     use super::*;
     use crate::server::test_support;
+
+    #[test]
+    fn a_session_is_hidden_by_its_own_mark_or_a_hidden_group_of_its_profile() {
+        let mut old = crate::session::Group::new("old", "work/old");
+        old.hidden_at = Some(crate::time::Timestamp::now());
+        let profile = |name: &str| crate::daemon::ProfileSnapshot {
+            name: name.into(),
+            description: None,
+            groups: vec![old.clone()],
+            projects: Vec::new(),
+        };
+        let profiles = [profile("main")];
+        for (group, own, source, hidden) in [
+            ("work", false, "main", false),
+            ("work", true, "main", true),
+            ("work/old", false, "main", true),
+            ("work/old/deep", false, "main", true),
+            ("work/older", false, "main", false),
+            ("work/old", false, "other", false),
+        ] {
+            let mut inst = Instance::new("s", "/tmp/p");
+            inst.group_path = group.into();
+            inst.source_profile = source.into();
+            if own {
+                inst.hide();
+            }
+            assert_eq!(
+                hidden_in(&inst, &profiles),
+                hidden,
+                "{group} own={own} {source}"
+            );
+        }
+    }
 
     /// `idempotency_locks` must not grow for the daemon's lifetime: keys are
     /// caller-supplied and unbounded, so an entry nobody holds is pruned on

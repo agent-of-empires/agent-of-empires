@@ -168,6 +168,11 @@ async fn held_back(state: &AppState, request: &PhonePush) -> Option<&'static str
     if toast && (watch == WebWatch::Everything || session.is_some_and(|id| watch.covers(id))) {
         return Some("the web dashboard is active");
     }
+    if let Some(id) = session.filter(|_| toast) {
+        if state.session_hidden(id).await {
+            return Some("the session is hidden");
+        }
+    }
     let plugin_id = request.plugin_id.clone();
     tokio::task::spawn_blocking(move || {
         if toast && crate::session::is_tui_active(IN_USE_WINDOW) {
