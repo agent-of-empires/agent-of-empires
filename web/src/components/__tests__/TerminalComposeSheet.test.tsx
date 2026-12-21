@@ -299,28 +299,34 @@ describe("TerminalComposeSheet", () => {
     expect(screen.queryByRole("button", { name: /Dictat|Try again/ })).toBeNull();
   });
 
-  it("a late draft, Cancel or final text leaves a newer draft another tab stored", async () => {
+  it("a late draft, Cancel or final text leaves a newer draft another tab stored, and keeps its own until a reload", async () => {
     const final = Promise.withResolvers<SpeechText>();
     vi.mocked(startRecorder).mockImplementation(async (_options, { onDraft }) => {
       onDraft("fix the work tree");
       return { levels: [], stop: () => () => final.promise, cancel: () => {} };
     });
+    // The other tab writes to storage; this page's own copy is what getComposeDraft reads.
+    const stored = () => localStorage.getItem("two tabs")?.split("\u001f")[1];
     const sheet = renderSheet("two tabs");
-    const other = renderSheet("two tabs", true, false).text;
-    const dictate = () => fireEvent.click(screen.getAllByRole("button", { name: "Dictate" })[0]!);
+    const dictate = () => fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
     dictate();
     await vi.waitFor(() => expect(sheet.text.value).toBe("fix the work tree"));
-    expect(getComposeDraft("two tabs")).toBe("fix the work tree");
+    expect(stored()).toBe("fix the work tree");
 
-    fireEvent.input(other, { target: { value: "newer" } });
+    localStorage.setItem("two tabs", "x\u001fnewer");
     fireEvent.click(screen.getByRole("button", { name: "Cancel dictation" }));
     expect(sheet.text.value).toBe("");
-    expect(getComposeDraft("two tabs")).toBe("newer");
     dictate();
     fireEvent.click(await screen.findByRole("button", { name: "Stop dictating" }));
     final.resolve({ ok: true, text: "fix the worktree" });
     await vi.waitFor(() => expect(sheet.text.value).toBe("fix the worktree"));
-    expect(getComposeDraft("two tabs")).toBe("newer");
+    expect(stored()).toBe("newer");
+    expect(screen.getByText("Draft kept until you reload")).toBeTruthy();
+
+    sheet.unmount();
+    expect(renderSheet("two tabs").text.value).toBe("fix the worktree");
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(stored()).toBe("newer");
   });
 
   it("a tap while the microphone opens cancels, and one that opens later is closed", async () => {
