@@ -353,6 +353,7 @@ pub(super) async fn agent_target_response(
     state: &Arc<AppState>,
     id: &str,
     outcome: Option<crate::session::StartOutcome>,
+    resume_command: Option<String>,
 ) -> axum::response::Response {
     use crate::session::StartOutcome;
     let already_running = outcome.is_none();
@@ -379,9 +380,6 @@ pub(super) async fn agent_target_response(
     if instance.is_structured() {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    let resume_command = prior_session_id
-        .as_deref()
-        .and_then(|sid| instance.resume_command(sid));
     if resume_outcome.is_some() {
         instance = match tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
             instance.wait_for_pane_ready()?;
@@ -836,6 +834,7 @@ mod indeterminate_tests {
                 &state,
                 &row.id,
                 Some(crate::session::StartOutcome::Indeterminate { cause }),
+                None,
             )
             .await;
             assert_eq!(response.status(), StatusCode::CONFLICT);
