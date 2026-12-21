@@ -1032,6 +1032,7 @@ impl App {
                                                             }
                                                         }
                                                     }
+                                                    MouseEventKind::Drag(_) => { let _ = self.home.track_pane_press(mouse.kind, mouse.modifiers, mouse.column, mouse.row); }
                                                     MouseEventKind::Up(MouseButton::Left) => { self.home.focus_pressed_pane(mouse.column, mouse.row); }
                                                     MouseEventKind::Down(MouseButton::Right) if hit_list => { self.home.handle_right_click(mouse.column, mouse.row); }
                                                     MouseEventKind::Moved => { self.home.handle_hover(mouse.column, mouse.row); }

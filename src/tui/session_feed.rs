@@ -472,6 +472,10 @@ impl CapturedRequest {
             .map_err(CommandFailure::Rejected);
         assert!(self.reply.send(reply).is_ok());
     }
+
+    pub fn commit(self, cursor: RuntimeCursor) {
+        assert!(self.reply.send(Ok(CommandReply::Mutation(cursor))).is_ok());
+    }
 }
 
 #[cfg(test)]
@@ -571,6 +575,13 @@ struct PendingCommand {
 }
 
 impl PendingCommand {
+    /// Whether the person moved on from the pane this command prepares.
+    fn superseded(&self) -> bool {
+        self.terminal
+            .as_ref()
+            .is_some_and(|terminal| terminal.cancelled.load(Ordering::SeqCst))
+    }
+
     fn fail(&mut self, id: &str, failure: CommandFailure, errors: &mut Vec<SessionCommandError>) {
         let unknown = matches!(&failure, CommandFailure::Unknown(_));
         let diff_failure = self.diff_save.take();
@@ -2205,8 +2216,11 @@ impl SessionFeed {
         );
         if let Some(pending) = self.pending.get_mut(&id) {
             anyhow::ensure!(
-                pending.is_engagement
-                    && pending.deferred_native.is_none()
+                (pending.is_engagement || pending.superseded())
+                    && pending
+                        .deferred_native
+                        .as_ref()
+                        .is_none_or(|child| !child.native.is_valid())
                     && matches!(
                         &request,
                         SessionRequest::EnsureAgent { .. } | SessionRequest::EnsureAuxiliary { .. }
@@ -2353,6 +2367,9 @@ impl SessionFeed {
                     Ok(Err(error)) => {
                         if matches!(&error, CommandFailure::Unknown(_)) {
                             unknown_ids.push(id.clone());
+                        } else if pending.superseded() {
+                            // The refusal is about the pane left behind, not the next one.
+                            deferred.extend(pending.deferred_native.take().map(|child| (id.clone(), child)));
                         }
                         pending.fail(id, error, &mut errors);
                         return false;
@@ -2401,6 +2418,7 @@ impl SessionFeed {
                     if let Some(terminal) = pending.terminal.take() {
                         if terminal.cancelled.load(Ordering::SeqCst) {
                             let _ = terminal.result.send(Err("Native continuation cancelled".into()));
+                            deferred.extend(pending.deferred_native.take().map(|child| (id.clone(), child)));
                             return false;
                         }
                         let PendingTerminal {

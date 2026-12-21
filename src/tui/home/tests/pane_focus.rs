@@ -181,3 +181,49 @@ fn input_typed_before_the_clicked_pane_is_ready_is_only_for_that_pane() {
     assert!(view.take_held_input().is_empty());
     assert!(!view.hold_key(q), "Home has its keys back");
 }
+
+/// A session takes one request at a time, so the pane clicked last waits for the first answer.
+#[test]
+#[serial]
+fn a_click_in_the_other_pane_waits_for_the_first_request() {
+    for first_ended in [false, true] {
+        let (mut env, _cache) = running_split(ViewMode::Structured);
+        let view = &mut env.view;
+        let mut sent = view.session_feed.capture_request_driver_for_test();
+        let id = view.selected_session.clone().unwrap();
+        for lower in [true, false, true, false] {
+            let cell = cell_in(view, lower);
+            assert!(press(view, KeyModifiers::NONE, cell));
+            assert!(view.focus_pressed_pane(cell.0, cell.1));
+            assert!(view.info_dialog.is_none(), "every click is accepted");
+        }
+        assert!(view.hold_key(key(KeyCode::Char('q'))));
+        let first = sent().unwrap();
+        assert!(matches!(
+            first.request,
+            SessionRequest::EnsureAuxiliary { .. }
+        ));
+        assert!(sent().is_none(), "the agent waits");
+
+        let revision = view.session_feed.next_revision_for_test();
+        let snapshot = daemon_snapshot(view, &id, "Idle");
+        if first_ended {
+            first.finish(Err("ended".into()));
+        } else {
+            let epoch = "test".into();
+            first.commit(crate::daemon::RuntimeCursor { epoch, revision });
+        }
+        view.session_feed.publish_for_test(snapshot);
+        view.apply_session_feed();
+        assert!(matches!(
+            sent().expect("the last click goes out").request,
+            SessionRequest::EnsureAgent {
+                only_if_running: true,
+                ..
+            }
+        ));
+        assert!(view.take_native_attachment().is_none());
+        assert!(view.info_dialog.is_none() && view.entering_live());
+        assert!(view.hold_key(key(KeyCode::Char('q'))), "keys still held");
+    }
+}
