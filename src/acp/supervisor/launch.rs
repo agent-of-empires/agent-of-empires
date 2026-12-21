@@ -1375,6 +1375,7 @@ pub(super) fn publish_rejection(err: &AcpError, mut publish: impl FnMut(Event)) 
             cause: Some(crate::acp::state::StartupCause::AgentCliMissing {
                 agent: agent.clone(),
             }),
+            scheduled_wake: false,
         }),
         AcpError::AdapterUnavailable {
             adapter, reason, ..
@@ -1384,12 +1385,14 @@ pub(super) fn publish_rejection(err: &AcpError, mut publish: impl FnMut(Event)) 
                 adapter: adapter.clone(),
                 reason: *reason,
             }),
+            scheduled_wake: false,
         }),
         AcpError::AdapterSetup { adapter, .. } => publish(Event::AgentStartupError {
             message: err.to_string(),
             cause: Some(crate::acp::state::StartupCause::AdapterSetupFailed {
                 adapter: adapter.clone(),
             }),
+            scheduled_wake: false,
         }),
         // The provider limit parks the session rather than reporting a crash.
         AcpError::RateLimited(info) => {

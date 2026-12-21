@@ -1871,6 +1871,44 @@ A prompt that needed no start, because the worker was running when the Daemon ch
 
 If a write commits but canonical publication fails, the stop remains durable and the response reports an unconfirmed outcome. Unproven retirement remains pending rather than reporting success. Daemon detach, idle shutdown and internal provider teardown do not independently create user-stop intent. Reversible stop preserves native transcript history.
 
+## Held and scheduled structured prompts
+
+`GET /api/sessions/{id}/acp/scheduled-prompts` lists a session's saved text prompts.
+Each row has an `id`, `text` and `due_at` (an RFC 3339 timestamp or `null` for a
+message held indefinitely). A row with `delivery_started: true` has an unconfirmed
+delivery and requires a manual decision before retrying. Its `delivery_attempt`
+identifies the specific handoff being reviewed.
+
+`POST` to the same path changes the list and returns the updated rows. Send
+`{"action":"create","id":"…","text":"…","due_at":null}` with a client-minted
+ID of 1–80 ASCII letters, digits or hyphens. Repeating a `create` for an
+unchanged row with the same ID, text and `due_at` succeeds without adding a row.
+A receipt acknowledges any reuse of a settled ID without creating a row.
+The Daemon retains the newest 1,000 settled scheduled IDs per session. When
+retrying a save with no confirmed response, send the original fields with
+`"retry":true`. The Daemon returns `409` without creating a row if it can
+no longer find the original row or a receipt.
+
+`edit` takes the same fields as the original `create`. `cancel` and
+`send_now` take `action` and `id`. Both `edit` and `send_now` require
+`expected_text` and the original `expected_due_at` (`null` for a held
+message) to act on the row you saw. `retry_send` also takes the row's
+`delivery_attempt`, when present. Both send actions make the prompt eligible
+for immediate delivery, wait for an idle session and respect a durable Stop.
+`send_now` preserves the priority of an already-due prompt. A send or edit
+that conflicts with the current delivery state or attempt answers `409` with
+`aoe-error-code: stale_target`.
+A due message can resume a session after a usage-limit reset even when
+automatic replay of interrupted turns is off. After five failed launches for a
+scheduled prompt during the same park, the API sets `automatic_wake_paused`
+when the session needs a manual start. With automatic replay
+enabled, the interrupted turn goes first unless an ordinary prompt queued
+after the rate limit supersedes it. Saved text goes to the session's active
+agent and provider at delivery time.
+
+Saved prompts live in the session store. Builds that predate the feature can
+drop them when rewriting that store. See [Downgrading](upgrading.md#downgrading).
+
 ## CLI Terminal session stop
 
 `aoe session stop` selects a Terminal session in the requested profile, or

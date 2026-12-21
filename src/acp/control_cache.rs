@@ -216,6 +216,7 @@ impl ControlStateCache {
             Event::AgentStartupError {
                 message,
                 cause: Some(cause),
+                ..
             } => StartError {
                 kind: serde_json::to_value(cause)
                     .ok()
@@ -227,6 +228,7 @@ impl ControlStateCache {
             Event::AgentStartupError {
                 message,
                 cause: None,
+                ..
             } => {
                 // A bare error keeps the richer report its own launch already recorded.
                 let mut errors = lock(&self.start_errors);

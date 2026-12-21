@@ -25,6 +25,7 @@ import {
   exclusiveRestore,
   getDraft,
   getDraftAttachments,
+  getScheduleAttempt,
   notifyAttachmentRestoreFailure,
   setDraftAttachments,
 } from "../../lib/acpDrafts";
@@ -309,6 +310,11 @@ export function AcpRuntime({
         .trim();
       const attachments = [...pendingAttachmentsRef.current];
       if (!text && attachments.length === 0) return;
+      const scheduled = getScheduleAttempt(sessionId);
+      if (scheduled?.text.trim() === text) {
+        composerFieldRef.current?.load(scheduled.text);
+        return;
+      }
       // Clear drafts before awaiting: an unmount mid-send must not rehydrate what was sent.
       clearDraft(sessionId);
       setPendingAttachments([]);
