@@ -74,8 +74,11 @@ function profileDetails(profile: PluginAgentProfile): string[] {
     details.push(`profile sign-in command shown to the user: ${displayAgentText(command)}${sandboxed}`);
     details.push(`profile sign-in API key variable: ${displayAgentText(api_key_env)}`);
   }
-  if (profile.startup_error_hints?.length) {
-    details.push(`profile startup error hints: ${profile.startup_error_hints.length}`);
+  for (const hint of profile.startup_error_hints ?? []) {
+    const docs = hint.docs_url ? `, links to ${displayAgentText(hint.docs_url)}` : "";
+    details.push(
+      `profile startup error hint on ${JSON.stringify(hint.match)}: shows ${JSON.stringify(hint.title)}${docs}`,
+    );
   }
   if (profile.use_agent_wording != null) {
     details.push(`profile use agent wording: ${profile.use_agent_wording ? "on" : "off"}`);

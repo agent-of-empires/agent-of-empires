@@ -287,6 +287,8 @@ pub const AGENT_PROFILE_ALIASES_MAX: usize = 8;
 pub const AGENT_PROFILE_ALIAS_MAX: usize = 32;
 pub const AGENT_PROFILE_MODE_ID_MAX: usize = 64;
 pub const AGENT_STARTUP_ERROR_HINTS_MAX: usize = 8;
+/// Bytes in a startup error hint's `match`, at least, so a hint cannot fire on a stray fragment.
+pub const AGENT_STARTUP_ERROR_HINT_MATCH_MIN: usize = 4;
 /// Bytes in a startup error hint's body.
 pub const AGENT_STARTUP_ERROR_HINT_BODY_MAX: usize = 1024;
 /// Bytes in a sign-in command or a hint's `docs_url`.

@@ -1538,6 +1538,7 @@ fn validate_agent_help(
     use crate::agent_integration::{
         valid_env_key, AGENT_PROFILE_COMMAND_MAX, AGENT_PROFILE_STRING_MAX,
         AGENT_STARTUP_ERROR_HINTS_MAX, AGENT_STARTUP_ERROR_HINT_BODY_MAX,
+        AGENT_STARTUP_ERROR_HINT_MATCH_MIN,
     };
     let text_ok = |value: &str, max: usize| {
         !value.trim().is_empty()
@@ -1580,8 +1581,14 @@ fn validate_agent_help(
         let at = format!("agent_integrations[{i}].profile.startup_error_hints[{h}]");
         check(
             text_ok(&hint.pattern, AGENT_PROFILE_STRING_MAX)
-                && text_ok(&hint.title, AGENT_PROFILE_STRING_MAX),
-            format!("{at}.match and title must be 1..={AGENT_PROFILE_STRING_MAX} printable bytes"),
+                && hint.pattern.trim().len() >= AGENT_STARTUP_ERROR_HINT_MATCH_MIN,
+            format!(
+                "{at}.match must be {AGENT_STARTUP_ERROR_HINT_MATCH_MIN}..={AGENT_PROFILE_STRING_MAX} printable bytes"
+            ),
+        );
+        check(
+            text_ok(&hint.title, AGENT_PROFILE_STRING_MAX),
+            format!("{at}.title must be 1..={AGENT_PROFILE_STRING_MAX} printable bytes"),
         );
         check(
             text_ok(&hint.body, AGENT_STARTUP_ERROR_HINT_BODY_MAX),

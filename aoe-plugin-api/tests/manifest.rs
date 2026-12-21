@@ -1305,6 +1305,10 @@ fn agent_profile_help_needs_api_63_and_is_bounded() {
         Some("x login --device")
     );
     assert_eq!(profile.startup_error_hints[0].pattern, "failed to launch");
+    parse(
+        67,
+        &with("startup_error_hints = [{ match = \"fail\", title = \"T\", body = \"B\" }]"),
+    );
     let errors = invalid(62, &ok);
     assert!(
         errors
@@ -1315,9 +1319,11 @@ fn agent_profile_help_needs_api_63_and_is_bounded() {
     for (extra, want) in [
         ("sign_in = { command = \" \", api_key_env = \"K\" }", "sign_in.command"),
         ("sign_in = { command = \"x\", api_key_env = \"1K\" }", "sign_in.api_key_env"),
-        ("startup_error_hints = [{ match = \"\", title = \"T\", body = \"B\" }]", "match and title"),
+        ("startup_error_hints = [{ match = \"\", title = \"T\", body = \"B\" }]", ".match must be"),
+        ("startup_error_hints = [{ match = \"abc\", title = \"T\", body = \"B\" }]", ".match must be"),
+        ("startup_error_hints = [{ match = \"abc \", title = \"T\", body = \"B\" }]", ".match must be"),
         (
-            "startup_error_hints = [{ match = \"m\", title = \"T\", body = \"B\", docs_url = \"javascript:alert(1)\" }]",
+            "startup_error_hints = [{ match = \"fail\", title = \"T\", body = \"B\", docs_url = \"javascript:alert(1)\" }]",
             "docs_url",
         ),
     ] {

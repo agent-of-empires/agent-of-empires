@@ -1688,10 +1688,16 @@ fn profile_consent_lines(profile: &AgentProfileDeclaration) -> Vec<String> {
             quoted(&sign_in.api_key_env)
         ));
     }
-    if !profile.startup_error_hints.is_empty() {
+    for hint in &profile.startup_error_hints {
+        let docs = hint
+            .docs_url
+            .as_deref()
+            .map(|url| format!(", links to {}", display_command(url)))
+            .unwrap_or_default();
         lines.push(format!(
-            "    startup error hints: {}",
-            profile.startup_error_hints.len()
+            "    startup error hint on {}: shows {}{docs}",
+            quoted(&hint.pattern),
+            quoted(&hint.title)
         ));
     }
     if let Some(wording) = profile.use_agent_wording {

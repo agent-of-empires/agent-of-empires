@@ -202,7 +202,7 @@ The web dashboard shows these when the agent hits a usage limit, needs a login o
 
 - `use_agent_wording`: when a usage limit has no reset time, the banner quotes the agent's own status text. Omitted means on; Claude's profile turns it off.
 - `sign_in = { command, api_key_env, sandbox_command }`: the command a user runs in a terminal where the agent runs, such as `claude auth login`, and the environment variable of the API key alternative, such as `ANTHROPIC_API_KEY`. `sandbox_command` replaces `command` in a sandboxed session, for an agent whose browser sign-in calls back to localhost. Commands are 1 to 256 printable bytes; `api_key_env` is an environment variable name. The approval preview lists the commands.
-- `startup_error_hints = [{ match, title, body, docs_url }]`: at most 8 hints. A startup error whose message contains `match`, ignoring case, shows the hint's `title` and plain-text `body`, with a link to `docs_url` when set. `match` and `title` are 1 to 128 printable bytes, `body` 1 to 1024, and `docs_url` an `https://` URL of at most 256 bytes.
+- `startup_error_hints = [{ match, title, body, docs_url }]`: at most 8 hints. A startup error whose message contains `match`, ignoring case, shows the hint's `title` and plain-text `body`, with a link to `docs_url` when set. `match` is 4 to 128 printable bytes (trimmed, so spaces do not count), `title` 1 to 128, `body` 1 to 1024, and `docs_url` an `https://` URL of at most 256 bytes.
 
 #### Execution fields (API 57)
 
