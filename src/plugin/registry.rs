@@ -698,7 +698,7 @@ display_name = "Example"
 failure_policy = "neutral_boot"
 [agent_integrations.acp.proxy]
 command = "bin/proxy"
-protocol_version = 1
+protocol_version = 2
 primitive_schema_version = 3
 [agent_integrations.acp.adapter]
 upstream_package = "@example/acp"

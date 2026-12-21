@@ -373,7 +373,7 @@ mod tests {
         let declared = |adapter: &str| -> AcpDeclaration {
             toml::from_str(&format!(
                 "id = \"claude-code\"\ndisplay_name = \"Claude\"\nfailure_policy = \"refuse\"\n\
-                 {adapter}[proxy]\ncommand = \"bin/proxy\"\nprotocol_version = 1\n\
+                 {adapter}[proxy]\ncommand = \"bin/proxy\"\nprotocol_version = 2\n\
                  primitive_schema_version = 3\n"
             ))
             .unwrap()
