@@ -443,6 +443,8 @@ pub struct AgentDef<'a> {
     pub hook_config: Option<AgentHookConfig<'a>>,
     /// Declared folder trust table, written by `ensure_host_folder_trust`.
     pub trust: Option<&'a aoe_plugin_api::agent_integration::AgentTrustDeclaration>,
+    /// Declared native conversation store a launch routes.
+    pub native_store: Option<&'a aoe_plugin_api::agent_integration::AgentStoreDeclaration>,
     pub sidecar_hooks: Option<SidecarHooks>,
     pub session_support: Option<SessionSupport<'a>>,
     pub fork_strategy: ForkStrategy,
@@ -645,6 +647,7 @@ pub(crate) const fn agent(
         launch_env: &[],
         hook_config: None,
         trust: None,
+        native_store: None,
         sidecar_hooks: None,
         session_support: None,
         fork_strategy: ForkStrategy::Unsupported,

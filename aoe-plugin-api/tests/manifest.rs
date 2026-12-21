@@ -126,6 +126,44 @@ deny = [{ kind = "literal", value = "n" }]
 }
 
 #[test]
+fn store_needs_api_68_a_safe_variable_and_a_home_relative_pinned_dir() {
+    let body = |var: &str, dir: &str, pin: bool| {
+        format!(
+            "[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n\
+             [agent_integrations.store]\nconfig_dir_env = \"{var}\"\ndefault_dir = \"{dir}\"\n\
+             pin_per_conversation = {pin}\n"
+        )
+    };
+    let ok = body("EXAMPLE_HOME", ".example", true);
+    assert!(parse(68, &ok).agent_integrations[0].store.is_some());
+    for (api, text, expected) in [
+        (67, ok.clone(), "store requires api_version >= 68"),
+        (
+            68,
+            body("EXAMPLE_TOKEN", ".example", true),
+            "store.config_dir_env",
+        ),
+        (68, body("EXAMPLE_HOME", "/abs", true), "store.default_dir"),
+        (
+            68,
+            body("EXAMPLE_HOME", "../out", true),
+            "store.default_dir",
+        ),
+        (
+            68,
+            body("EXAMPLE_HOME", ".example", false),
+            "store.pin_per_conversation",
+        ),
+    ] {
+        let errors = invalid(api, &text);
+        assert!(
+            errors.iter().any(|e| e.contains(expected)),
+            "{expected}: {errors:?}"
+        );
+    }
+}
+
+#[test]
 fn preassign_capture_needs_api_62_flag_pair_and_extension_sidecar() {
     let body = |resume: &str, backend: &str| {
         format!(

@@ -1855,6 +1855,18 @@ export async function fetchSound(event: string): Promise<ArrayBuffer | null> {
 
 // --- About / server info ---
 
+export interface ReplacedBinaryStatus {
+  report_id: number;
+  app_version: string;
+  build_version: string;
+  schema_version: number;
+  daemon_build_version: string;
+  daemon_schema_version: number;
+  can_restart: boolean;
+  restarting: boolean;
+  restart_failure: string | null;
+}
+
 export interface ServerAbout {
   version: string;
   auth_required: boolean;
@@ -1916,6 +1928,23 @@ export interface ServerAbout {
   /** The Daemon's OS from its build target, as Rust's `std::env::consts::OS` names it (`"linux"`, `"macos"`).
    *  Optional so a mocked payload can leave it out. */
   platform?: string;
+  replaced_binary?: ReplacedBinaryStatus | null;
+}
+
+export type RestartDaemonResult = { ok: true } | { ok: false; status: number; code: string | null };
+
+const RESTART_REQUEST_DEADLINE_MS = 10_000;
+
+export async function restartDaemon(reportId: number): Promise<RestartDaemonResult> {
+  try {
+    const res = await fetch("/api/daemon/restart", {
+      ...jsonInit("POST", { report_id: reportId }),
+      signal: AbortSignal.timeout(RESTART_REQUEST_DEADLINE_MS),
+    });
+    return res.ok ? { ok: true } : { ok: false, status: res.status, code: res.headers.get("aoe-error-code") };
+  } catch {
+    return { ok: false, status: 0, code: null };
+  }
 }
 
 export function fetchAbout(signal?: AbortSignal): Promise<ServerAbout | null> {

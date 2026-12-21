@@ -84,13 +84,19 @@ export type Action =
   /** `attempt`: the `promptSeq` of the row whose Dismiss was clicked, unset for a row only this browser has.
    *  `browserLabel`: set when that row showed this browser's label, as `ActivityRow.browserLabel`. */
   | { kind: "dismiss_labelled_prompt"; id: string; attempt: number | undefined; browserLabel?: number | null }
-  | { kind: "error"; message: string; target?: NonNullable<AcpState["interactionError"]>["target"] }
+  | {
+      kind: "error";
+      message: string;
+      target?: NonNullable<AcpState["interactionError"]>["target"];
+      owner?: string;
+    }
   // A launch the daemon refused and kept the prompt for: shown through the startup banner.
   | { kind: "blocked_launch"; message: string; cause: StartupCause | null; promptId: string }
   /** The prompt's POST ended: a refused launch can no longer arrive for it. */
   | { kind: "prompt_answered"; promptId: string }
   // With `message`, clears that error only.
-  | { kind: "clear_error"; message?: string }
+  | { kind: "clear_error"; message?: string; owner?: string }
+  | { kind: "removal_unresolved"; id: string; unresolved: boolean }
   | { kind: "approval_resolved_locally"; nonce: string }
   | {
       kind: "elicitation_resolved_locally";
@@ -358,6 +364,8 @@ export function reducer(state: AcpState, action: Action): AcpState {
         optimisticRows: state.optimisticRows.filter((r) => r.notSent || r.unconfirmed),
         dismissedLabels: state.dismissedLabels,
         queuedPrompts: state.queuedPrompts.filter((q) => q.pending),
+        // Their DELETEs are still in flight, and edits stay refused until each settles.
+        unresolvedRemovals: state.unresolvedRemovals,
       };
     case "drop_rows":
       return { ...state, activity: [], oldestSeq: 0 };
@@ -401,7 +409,10 @@ export function reducer(state: AcpState, action: Action): AcpState {
       ) {
         return state;
       }
-      return { ...state, interactionError: { message: action.message, target } };
+      return {
+        ...state,
+        interactionError: { message: action.message, target, ...(action.owner ? { owner: action.owner } : {}) },
+      };
     }
     case "blocked_launch": {
       // A recovery event that landed while the refused response was in flight outranks it.
@@ -421,6 +432,7 @@ export function reducer(state: AcpState, action: Action): AcpState {
     }
     case "clear_error":
       if (action.message !== undefined && state.interactionError?.message !== action.message) return state;
+      if (action.owner !== undefined && state.interactionError?.owner !== action.owner) return state;
       return state.interactionError
         ? { ...state, interactionError: null }
         : { ...state, lastError: null, lastErrorEvidence: null };
@@ -596,6 +608,10 @@ export function reducer(state: AcpState, action: Action): AcpState {
           q.pending && action.ids.has(q.id) ? { ...q, clearPending: action.defer || undefined } : q,
         ),
       };
+    case "removal_unresolved": {
+      const rest = state.unresolvedRemovals.filter((id) => id !== action.id);
+      return { ...state, unresolvedRemovals: action.unresolved ? [...rest, action.id] : rest };
+    }
     case "hydrate_server_queue":
       return hydrateServerQueue(state, action.rows);
     case "confirm_queued_prompt":
