@@ -62,7 +62,7 @@ pub struct AgentIntegrationContribution {
     /// only for a reserved-namespace takeover whose store equals the fallback's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store: Option<AgentStoreDeclaration>,
-    /// Requires API 70: the LLM backends a session of this agent can be pinned to.
+    /// Requires API 74: the LLM backends a session of this agent can be pinned to.
     /// A takeover that omits it inherits the bundled fallback's list.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub providers: Vec<AgentProvider>,

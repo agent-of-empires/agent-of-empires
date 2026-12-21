@@ -2503,7 +2503,7 @@ fn sandbox_mounts_are_plain_paths_and_named_seeds_from_api_54() {
 }
 
 #[test]
-fn providers_share_routing_keys_and_name_safe_keys_and_paths_from_api_70() {
+fn providers_share_routing_keys_and_name_safe_keys_and_paths_from_api_74() {
     let body = |second: &str| {
         format!(
             "[[agent_integrations]]\ntool = \"session-agent\"\ncommand = \"session-agent\"\n\
@@ -2518,12 +2518,12 @@ fn providers_share_routing_keys_and_name_safe_keys_and_paths_from_api_70() {
          forward = [\"CLOUD_REGION\"]\nmounts = [{ host_path_env = \"CLOUD_CREDS\", \
          host_path = \".cloud/creds.json\", container_path = \".cloud/creds.json\" }]\n",
     );
-    assert_eq!(parse(70, &valid).agent_integrations[0].providers.len(), 2);
-    assert!(invalid(69, &valid)
+    assert_eq!(parse(74, &valid).agent_integrations[0].providers.len(), 2);
+    assert!(invalid(73, &valid)
         .iter()
-        .any(|m| m.contains("providers requires api_version >= 70")));
+        .any(|m| m.contains("providers requires api_version >= 74")));
     assert!(
-        invalid(70, &valid.replace("[agent_integrations.launch]\n", ""))
+        invalid(74, &valid.replace("[agent_integrations.launch]\n", ""))
             .iter()
             .any(|m| m.contains("providers requires a launch table"))
     );
@@ -2561,7 +2561,7 @@ fn providers_share_routing_keys_and_name_safe_keys_and_paths_from_api_70() {
         ),
     ] {
         assert!(
-            invalid(70, &body(second)).iter().any(|m| m.contains(want)),
+            invalid(74, &body(second)).iter().any(|m| m.contains(want)),
             "{second}"
         );
     }
