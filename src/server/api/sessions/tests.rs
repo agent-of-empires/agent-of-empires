@@ -2550,8 +2550,10 @@ mod restored_shell_recovery {
         let neighbor_pane = only_pane_id(&neighbor_name);
         let _neighbor = TmuxTestSession::from_name(pane_field(&neighbor_pane, "#{session_id}"));
         let _aside = TmuxTestSession::from_name(pane_field(&fixture.pane, "#{session_id}"));
+        let mut configured = fixture.row.clone();
+        configured.command = "OMP_PROFILE=fixture omp".into();
         assert!(ensure::move_restored_shell_aside(
-            &fixture.row,
+            &configured,
             &fixture.state,
             captured.observation(),
         )?);
@@ -2696,17 +2698,50 @@ mod restored_shell_recovery {
         };
         let captured = fixture.observe().await?;
         let mut configured = fixture.row.clone();
-        for command in ["sh", "env omp", ""] {
+        for command in [
+            "sh",
+            "env omp",
+            "TEST=1 sh",
+            "TEST=1 env omp",
+            "TEST=1 ./omp",
+            "TEST=1 omp; true",
+            "TEST=$HOME omp",
+            "TEST==missing omp",
+            "PATH=/tmp omp",
+            "",
+        ] {
             configured.command = command.into();
             if command.is_empty() {
                 configured.tool = "fixture-no-agent".into();
             }
+            assert!(
+                !ensure::move_restored_shell_aside(
+                    &configured,
+                    &fixture.state,
+                    captured.observation(),
+                )?,
+                "{command:?}"
+            );
+        }
+        configured.tool = fixture.row.tool.clone();
+        configured.command = "TEST=1 omp".into();
+        for arguments in ["--model 'unterminated", "--model==missing"] {
+            configured.extra_args = arguments.into();
             assert!(!ensure::move_restored_shell_aside(
                 &configured,
                 &fixture.state,
                 captured.observation(),
             )?);
         }
+        configured.extra_args.clear();
+        configured.sandbox_info = Some(serde_json::from_value(serde_json::json!({
+            "enabled": true, "image": "fixture", "container_name": "fixture"
+        }))?);
+        assert!(!ensure::move_restored_shell_aside(
+            &configured,
+            &fixture.state,
+            captured.observation(),
+        )?);
 
         let name = fixture.target.name();
         tmux(&["set-option", "-t", name, "@aoe_kind", "unknown-owner"])?;

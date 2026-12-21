@@ -1532,6 +1532,9 @@ curl -sS -X POST \
 With tmux 3.4 or later, the Daemon can rename a detached session whose only
 pane has a shell in the foreground, then continue normal conversation resume
 and readiness checks. The shell keeps its process, background jobs and scrollback.
+A stored command with literal environment assignments before the agent's own
+bare executable can qualify. This environment-prefix rule does not apply to
+launchers, shell expressions, or assignments that change executable lookup.
 Send with `revive: false` does not request recovery.
 
 Sandboxed sessions are excluded. An idle host shell cannot prove that the
