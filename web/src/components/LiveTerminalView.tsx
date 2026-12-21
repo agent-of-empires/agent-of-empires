@@ -765,6 +765,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
           bottomInset={keyboardHeight}
           readOnly={readOnly}
           secretPrompt={secretPrompt}
+          active={active}
           onSubmit={submitCompose}
           notSentReason={blockedReason}
           canSend={!readOnly && live.state.connected && live.state.ownerKnown && live.state.isOwner}

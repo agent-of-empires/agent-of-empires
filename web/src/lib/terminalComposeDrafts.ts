@@ -29,7 +29,8 @@ function subscribe(cb: () => void): () => void {
 const SEP = "\u001f";
 
 // Drafts storage refused (quota, storage disabled), kept for this page's life so minimizing doesn't lose them, with
-// the value storage held at the refusal. `theirs`: not stored so that another tab's newer draft stays stored.
+// the value storage held at the refusal. `theirs`: not stored so that another tab's newer draft stays stored; it then
+// lasts until this page stores, sends or discards the draft.
 const unstored = new Map<string, { text: string; over: string | null; theirs?: boolean }>();
 // Another tab's write supersedes this page's copy once storage no longer holds `over`, however late its event comes.
 // With no draft stored at the refusal, any record announced since is such a write, even if a removal took it away again.
@@ -39,6 +40,8 @@ if (typeof window !== "undefined")
   window.addEventListener("storage", (e) => {
     if (e.key === null) return unstored.clear();
     const refused = e.key.startsWith(PREFIX) ? unstored.get(e.key) : undefined;
+    // Text that already yielded to another tab stays on this page however often that tab saves again.
+    if (refused?.theirs) return;
     if (refused && (safeGetItem(e.key) !== refused.over || (refused.over === null && e.newValue !== null)))
       unstored.delete(e.key);
   });

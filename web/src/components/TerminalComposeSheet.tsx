@@ -23,6 +23,8 @@ interface Props {
   readOnly: boolean;
   /** The terminal waits for a password: no dictation, and one under way ends. */
   secretPrompt: boolean;
+  /** False while its terminal is hidden but kept mounted: a dictation under way ends there too. */
+  active?: boolean;
   /** The Session terminal's draft, from `composeDraftKey`. */
   draftKey: string;
   /** The Session's title, as its header shows it. */
@@ -49,6 +51,7 @@ export function TerminalComposeSheet({
   bottomInset,
   readOnly,
   secretPrompt,
+  active = true,
   onSubmit,
   notSentReason,
   canSend,
@@ -100,7 +103,7 @@ export function TerminalComposeSheet({
         ta.scrollTop = ta.scrollHeight;
       },
     },
-    { hints: [title], enabled: !readOnly && !secretPrompt },
+    { hints: [title], enabled: !readOnly && !secretPrompt && active },
   );
 
   // The terminal controls behind the sheet stay mounted, so Tab wraps instead of leaving.
