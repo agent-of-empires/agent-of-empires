@@ -18,11 +18,16 @@ const PAGE = {
 
 const FIXTURE = `<!doctype html><meta name="viewport" content="width=device-width">
 <style>body { font: 16px system-ui; padding: 16px; color: #ddd } textarea { width: 100%; height: 6em; font: inherit }</style>
-<textarea aria-label="Reply"></textarea><button id="speak" hidden>Speak</button><script>
+<textarea aria-label="Reply"></textarea><button id="speak" hidden>Speak</button>
+<button id="finish" hidden>Stop</button><output id="level"></output><script>
 const { port1, port2 } = new MessageChannel();
 port1.onmessage = ({ data: { event, data } }) => {
   if (event === "context") speak.hidden = !data.speech;
-  if (event === "speech") document.querySelector("textarea").value = data.text;
+  if (event === "speechLevel") level.value += data.level > 0.3 ? "|" : ".";
+  if (event !== "speech") return;
+  document.querySelector("textarea").value = data.text;
+  finish.hidden = data.state !== "recording";
+  finish.onclick = () => port1.postMessage({ aoeBridge: 1, id: 3, method: "speech.stop", params: { id: data.id } });
 };
 speak.onclick = () => port1.postMessage({ aoeBridge: 1, id: 2, method: "speech.start" });
 parent.postMessage({ aoeBridge: 1, id: 1, method: "ready", params: { nonce: location.hash.slice(1) } }, "*", [port2]);
@@ -46,7 +51,7 @@ for (const [name, device] of [
   test.describe(name, () => {
     test.use(device);
 
-    test("a tap in a plugin page dictates into its field, and the dashboard shows who listens", async ({ page }) => {
+    test("a tap in a plugin page dictates into its field, which draws the recording itself", async ({ page }) => {
       await page.addInitScript(speak);
       await mockStaticApis(page);
       await mockSessionShellApis(page);
@@ -78,14 +83,13 @@ for (const [name, device] of [
       await frame.getByRole("button", { name: "Speak" }).click();
       const reply = frame.getByRole("textbox", { name: "Reply" });
       await expect(reply).toHaveValue("run clipy");
-      const sign = page.getByRole("banner").getByRole("group", { name: "Desks is listening" });
-      // A recording under half a second counts as nothing heard.
-      await expect(sign.getByText(/^0:0[1-9]$/)).toBeVisible();
+      // A recording under half a second counts as nothing heard; this is a whole one of the tone.
+      await expect(frame.getByRole("status")).toContainText("|".repeat(12));
+      await expect(page.getByRole("button", { name: "Stop dictating" })).toHaveCount(0);
 
       final = true;
-      await sign.getByRole("button", { name: "Stop dictating" }).click();
+      await frame.getByRole("button", { name: "Stop" }).click();
       await expect(reply).toHaveValue("Run Clippy again.");
-      await expect(sign).toHaveCount(0);
     });
   });
 }

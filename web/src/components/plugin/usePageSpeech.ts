@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { useDictation } from "../../hooks/useDictation";
 import { BridgeRefusal } from "../../lib/pluginBridge";
+import { BAR_MS, barCount, barHeight } from "../../lib/waveform";
 
 /** The `speech` push: how the page's recording stands, with all its text so far. */
 export interface PageSpeech {
@@ -10,9 +11,17 @@ export interface PageSpeech {
   text: string;
   /** So many characters of `text` will hardly change any more. */
   settled: number;
+  /** Nothing at all was heard for the first seconds. */
+  silent?: boolean;
   /** Why it failed, and whether `speech.retry` can still help. */
   message?: string;
   retry?: boolean;
+}
+
+/** The `speechLevel` push: how loud the last moment was, 0 to 1, for the page to draw. */
+export interface PageSpeechLevel {
+  id: number;
+  level: number;
 }
 
 /** What a page may ask of its recording. */
@@ -27,9 +36,17 @@ const RUNNING = { opening: "opening", listening: "recording", finishing: "finish
 
 /**
  * Records for a plugin page, which gets the text and never the sound. The dictation writes into a box of its own here,
- * and `push` carries each change of it to the page.
+ * and `push` carries each change of it to the page, which draws the recording itself.
  */
-export function usePageSpeech({ enabled, push }: { enabled: boolean; push: (speech: PageSpeech) => void }) {
+export function usePageSpeech({
+  enabled,
+  push,
+  pushLevel,
+}: {
+  enabled: boolean;
+  push: (speech: PageSpeech) => void;
+  pushLevel: (level: PageSpeechLevel) => void;
+}) {
   const heard = useRef("");
   const [hints, setHints] = useState<string[]>([]);
   const dictation = useDictation(
@@ -82,8 +99,6 @@ export function usePageSpeech({ enabled, push }: { enabled: boolean; push: (spee
         if (latest.current.busy) end();
         else drop();
       },
-      /** The user's own Cancel, in the dashboard's header. */
-      end,
       retry: (id: number) => {
         if (id !== run.current || !latest.current.problem?.retry) {
           throw new BridgeRefusal("failed", "There is no recording to try again.");
@@ -97,10 +112,12 @@ export function usePageSpeech({ enabled, push }: { enabled: boolean; push: (spee
     };
   });
 
-  const { phase, text, problem, setupOpen } = dictation;
+  const { phase, text, problem, setupOpen, silent, levels } = dictation;
   const send = useRef(push);
+  const sendLevel = useRef(pushLevel);
   useLayoutEffect(() => {
     send.current = push;
+    sendLevel.current = pushLevel;
   });
   useEffect(() => {
     const id = run.current;
@@ -108,7 +125,7 @@ export function usePageSpeech({ enabled, push }: { enabled: boolean; push: (spee
     const said = { id, text: heard.current, settled: Math.min(text?.settled ?? 0, heard.current.length) };
     if (phase !== "idle") {
       finishing.current = phase === "finishing";
-      return send.current({ ...said, state: RUNNING[phase] });
+      return send.current({ ...said, state: RUNNING[phase], ...(silent && phase === "listening" && { silent }) });
     }
     if (problem) return send.current({ ...said, state: "failed", message: problem.text, retry: problem.retry });
     run.current = null;
@@ -116,7 +133,18 @@ export function usePageSpeech({ enabled, push }: { enabled: boolean; push: (spee
     send.current(
       finishing.current && said.text ? { ...said, state: "done" } : { id, state: "cancelled", text: "", settled: 0 },
     );
-  }, [phase, text, problem, setupOpen]);
+  }, [phase, text, problem, setupOpen, silent]);
 
-  return { calls, dictation: { ...dictation, cancel: calls.end }, offered: enabled && dictation.offered };
+  useEffect(() => {
+    const id = run.current;
+    if (phase !== "listening" || id === null) return;
+    let sent = 0;
+    const timer = setInterval(() => {
+      const all = levels.current;
+      for (; sent < barCount(all); sent++) sendLevel.current({ id, level: barHeight(all, sent) });
+    }, BAR_MS);
+    return () => clearInterval(timer);
+  }, [phase, levels]);
+
+  return { calls, dictation, offered: enabled && dictation.offered };
 }

@@ -425,7 +425,7 @@ Capabilities gate plugin resource access and host interactions. They are prompte
 | `session.transcript.read` | Reading agent text from **any** session via `sessions.last_turn.get`: a structured session's own turns, and the turns a pane session's plugin provides. Transcript content is sensitive, so this is a separate grant, never implied by `session.read` or `session.message` (`api_version >= 32`). |
 | `session.transcript.provide` | Recording the turns of a **pane** session's agent through `sessions.transcript.append`, so a Client can read them as cards. A write grant, distinct from `session.transcript.read`, and never implied by it (`api_version >= 47`). See [Providing a pane transcript](#providing-a-pane-transcript). |
 | `acp.agent.provide` | Supplying an agent's ACP adapter and proxy through an `[[agent_integrations]]` `acp` table (`api_version >= 37`). The proxy runs as the user and receives the declared environment variables. See [ACP agent contribution](#acp-agent-contribution-api-37). |
-| `speech.input` | Letting the user dictate into a page, through the user's Speech server (`api_version >= 65`). The page gets the text, never the sound, and only while the dashboard's header shows that it is listening. See [Dictation](#dictation). |
+| `speech.input` | Letting the user dictate into a page, through the user's Speech server (`api_version >= 65`). The page gets the text, never the sound. While it is open it can record without asking again, and only the browser's own sign says so for certain. See [Dictation](#dictation). |
 
 A capability this host version does not recognize is rejected, not granted.
 
@@ -1250,19 +1250,22 @@ The dashboard pushes `{ "aoeBridge": 1, "event", "data" }` messages, with no `id
 - `link`, whenever the deep link changes while the page is open: `{ "link" }`, the new value or `null`.
 - `blur`, when a drawer gesture should drop the page keyboard: `{}`. The bridge script blurs the active element.
 - `tab`, when the user picks one of the page's [header tabs](#header-tabs), the selected one included: `{ "id" }`.
-- `speech`, at each change of the page's recording: see [Dictation](#dictation).
+- `speech`, at each change of the page's recording, and `speechLevel`, about 12 times a second while it records: see [Dictation](#dictation).
 
 Put `<script src="/plugin-page-bridge.js"></script>` before the page's own scripts. An unquoted `src=/plugin-page-bridge.js` is the same tag. The host replaces it with the script. The script captures the `ready` port. If the page opened the channel first, call `window.aoePageBridge.attach(port)` with the end that stays in the page. A touch that starts on `[data-aoe-gesture=off]`, or a touch passed to `window.aoeGesture.claim(event)` from a listener on the target, is not forwarded. A claim whose `pointerType` is `mouse` does not drop the next touch. A touch `pointerdown` does. A host before API 44 has neither object, so a page that declares a lower `api_version` calls them as `window.aoePageBridge?.attach(port)` and `window.aoeGesture?.claim(event)`. The script forwards a chord only after the page's own keydown listeners. A bare key the page has already handled (`preventDefault`), Escape included, stays with the page. A chord the browser would act on is cancelled during the event. It does not forward a chord while a text field is focused unless the host already handles that chord there. Escape is not forwarded from inside an element with `data-owns-escape="open"`, or one with `data-owns-escape` and `aria-expanded="true"`; a bare `data-owns-escape` still forwards it. A sidebar page's touches open the phone session drawer. A `touchcancel`, or a second finger, aborts that drag, and so does closing the frame. A header page keeps them.
 
 ##### Dictation
 
-A page whose plugin declares `speech.input` (`api_version >= 65`) can let the user dictate. The dashboard records and sends the sound to the user's Speech server; the page gets the text and never the sound. Offer it while `context` has `speech: true`. Call `speech.start` right when the user presses your button: iPhones start a recording only from a tap, and the dashboard asks nothing more. While the page records, the dashboard's header shows that it is listening, with Cancel and Stop. Without a Speech server, `speech.start` opens the dashboard's form for one and the recording ends as `cancelled`.
+A page whose plugin declares `speech.input` (`api_version >= 65`) can let the user dictate. The dashboard records and sends the sound to the user's Speech server; the page gets the text and never the sound. Offer it while `context` has `speech: true`. Call `speech.start` right when the user presses your button: iPhones start a recording only from a tap, and the dashboard asks nothing more. The dashboard shows nothing of the recording: draw it in your text field, with Cancel and Stop. Without a Speech server, `speech.start` opens the dashboard's form for one and the recording ends as `cancelled`.
 
-After `speech.start`, `speech` pushes `{ "id", "state", "text", "settled", "message"?, "retry"? }`:
+After `speech.start`, `speech` pushes `{ "id", "state", "text", "settled", "silent"?, "message"?, "retry"? }`:
 
-- `state` goes from `opening` over `recording` and `finishing` to `done`, `cancelled` or `failed`. The user can also stop or cancel in the header, so follow the pushes, not your own calls.
-- `text` is everything heard so far and replaces the text of the push before. Only its first `settled` characters are unlikely to change. It is final with `done` and empty with `cancelled`, so take the draft out of your field there. `failed` keeps the draft.
+- `state` goes from `opening` over `recording` and `finishing` to `done`, `cancelled` or `failed`. A recording also ends by itself, after five minutes for one, so follow the pushes, not your own calls.
+- `text` is everything heard so far and replaces the text of the push before. Only its first `settled` characters are unlikely to change; the dashboard's own fields draw the rest lighter. It is final with `done` and empty with `cancelled`, so take the draft out of your field there. `failed` keeps the draft.
+- `silent` is `true` while nothing at all has been heard for the first seconds: ask whether the right microphone is on.
 - With `failed`, `message` is the reason to show. While `retry` is `true` the dashboard still has the sound: offer Try again with `speech.retry`, and send `speech.cancel` once the user gives up.
+
+`speechLevel` is `{ "id", "level" }`, how loud the last moment was, from 0 to 1. One bar for each, as tall as its `level`, gives the dashboard's own waveform.
 
 Closing or reloading the page ends the recording.
 

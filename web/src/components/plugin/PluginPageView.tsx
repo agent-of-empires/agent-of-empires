@@ -18,7 +18,7 @@ import {
 import { ErrorCount } from "../ErrorBar";
 import { PageTabs } from "./PageTabs";
 import { runCall, type MenuArgs, type PageHost } from "./pageBridgeCalls";
-import { PageListening, PageSpeechSetup } from "./PageListening";
+import { DictationNotices } from "../Dictation";
 import { usePageSpeech } from "./usePageSpeech";
 import { pageBackRef } from "../../lib/pageBackFocus";
 import { isDeepLinkValue } from "../../lib/pluginHref";
@@ -253,6 +253,7 @@ export function PluginPageView({
   } = usePageSpeech({
     enabled: (page?.capabilities.includes("speech.input") ?? false) && !readOnly && !cityhall,
     push: (data) => port.current?.postMessage(bridgePush("speech", data)),
+    pushLevel: (data) => port.current?.postMessage(bridgePush("speechLevel", data)),
   });
   // The modes the page last heard in `context`, so a re-render with the same ones sends nothing.
   const pushedModes = useRef<string | null>(null);
@@ -638,9 +639,9 @@ export function PluginPageView({
         wide={wide}
         tabs={tabs?.tabs.length ? tabs : null}
         onPickTab={pickTab}
-        listening={dictation.busy ? <PageListening title={page?.title ?? pageId} dictation={dictation} /> : null}
       />
-      <PageSpeechSetup dictation={dictation} />
+      {/* The setup form only: what went wrong with a recording is the page's to show. */}
+      <DictationNotices dictation={{ ...dictation, problem: null }} />
       {banner && <div className={`md:hidden mx-4 mb-3 ${PHONE_BANNER_CARD}`}>{banner}</div>}
       {body}
       {menuRequest && renderSessionMenu(menuRequest)}
@@ -649,8 +650,8 @@ export function PluginPageView({
 }
 
 /** A header page uses the app header on a wide screen and a back row on a phone. A sidebar page uses the header
- *  slot. The page's tabs, or its recording while one runs, take the place of its title, which TopBar hides where it
- *  draws that itself. Until the page list arrives, it draws nothing. */
+ *  slot. The page's tabs take the place of its title, which TopBar hides where it draws that itself. Until the page
+ *  list arrives, it draws nothing. */
 function PageHeader({
   title,
   onBack,
@@ -658,7 +659,6 @@ function PageHeader({
   wide,
   tabs,
   onPickTab,
-  listening,
 }: {
   title: string;
   onBack: () => void;
@@ -666,14 +666,13 @@ function PageHeader({
   wide: boolean;
   tabs: PageTabList | null;
   onPickTab: (id: string) => void;
-  listening: ReactNode;
 }) {
   const slot = useHeaderPageSlot();
   const focusedTabRef = useRef<string | null>(null);
   if (placement === null) return null;
-  const bar =
-    listening ??
-    (tabs && <PageTabs pageTitle={title} list={tabs} onPick={onPickTab} compact={!wide} focusedRef={focusedTabRef} />);
+  const bar = tabs && (
+    <PageTabs pageTitle={title} list={tabs} onPick={onPickTab} compact={!wide} focusedRef={focusedTabRef} />
+  );
   if (slot) {
     return createPortal(
       bar ??
@@ -688,8 +687,7 @@ function PageHeader({
       slot,
     );
   }
-  // A recording is never without its sign, also where the header has no room for one.
-  if (placement === "sidebar") return listening && <div className="flex shrink-0 px-4 py-2">{listening}</div>;
+  if (placement === "sidebar") return null;
   return (
     <div data-testid="plugin-page-header" className="shrink-0 bg-surface-900 flex items-center gap-3 px-4 py-3">
       <button

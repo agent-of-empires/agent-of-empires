@@ -41,8 +41,6 @@ vi.mock("../../../lib/pluginUiContext", async (importActual) => ({
   usePluginPages: () => h.pages,
 }));
 vi.mock("../../../lib/speechRecorder");
-// jsdom draws nothing and complains about it.
-HTMLCanvasElement.prototype.getContext = () => null;
 vi.mock("../../../lib/api", () => ({
   fetchSpeech: () => Promise.resolve(null),
   mintPluginPageTicket: (url: string) => h.mint(url),
@@ -697,7 +695,7 @@ describe("PluginPageView", () => {
       vi.mocked(startRecorder).mockImplementation(async (_options, { onDraft }) => {
         draft = onDraft;
         return {
-          levels: [],
+          levels: [1, 1],
           stop: () => () => (answers.length ? Promise.resolve(answers.shift()) : new Promise(() => {})),
           cancel,
         } as never;
@@ -706,26 +704,25 @@ describe("PluginPageView", () => {
       const ask = (method: string, params = {}) =>
         opened.request({ aoeBridge: 1, id: method, method: `speech.${method}`, params });
       await ask("start", { hints: ["Desks"] });
-      await screen.findByRole("button", { name: "Stop dictating" });
-      act(() => draft("run clipy", 4));
       const last = () => pushes(opened.port, "speech").at(-1);
+      await waitFor(() => expect(last()).toMatchObject({ state: "recording" }));
+      act(() => draft("run clipy", 4));
       return { ...opened, ask, answers, cancel, last };
     }
 
-    it("gives the page the text as it grows and the final one, under the dashboard's own sign", async () => {
+    it("gives the page the text as it grows and the final one, with the sound level to draw", async () => {
       const { ask, answers, last, port } = await record();
       expect(vi.mocked(startRecorder).mock.lastCall![0].hints).toContain("Desks");
       expect(last()).toEqual({ id: 1, state: "recording", text: "run clipy", settled: 4 });
-      const sign = within(headerSlot).getByRole("group", { name: "Board is listening" });
+      await waitFor(() => expect(pushes(port, "speechLevel")).toEqual([{ id: 1, level: 1 }]));
       await ask("start");
       expect(port.postMessage).toHaveBeenCalledWith(
         expect.objectContaining({ id: "start", error: expect.objectContaining({ code: "busy" }) }),
       );
 
       answers.push({ ok: true, text: "Run Clippy." });
-      fireEvent.click(within(sign).getByRole("button", { name: "Stop dictating" }));
+      await ask("stop", { id: 1 });
       await waitFor(() => expect(last()).toEqual({ id: 1, state: "done", text: "Run Clippy.", settled: 11 }));
-      expect(within(headerSlot).queryByRole("group")).toBeNull();
     });
 
     it("keeps the draft of a failed recording for another try, and leaves nothing after a cancelled one", async () => {
@@ -737,7 +734,7 @@ describe("PluginPageView", () => {
 
       await ask("retry", { id: 1 });
       expect(last()).toMatchObject({ state: "finishing" });
-      fireEvent.click(within(headerSlot).getByRole("button", { name: "Cancel dictation" }));
+      await ask("cancel", { id: 1 });
       expect(last()).toEqual({ id: 1, state: "cancelled", text: "", settled: 0 });
     });
 
@@ -753,7 +750,6 @@ describe("PluginPageView", () => {
       expect(opened.cancel).not.toHaveBeenCalled();
       leave(opened);
       expect(opened.cancel).toHaveBeenCalled();
-      expect(within(headerSlot).queryByRole("group")).toBeNull();
     });
   });
 

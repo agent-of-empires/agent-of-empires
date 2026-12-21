@@ -313,7 +313,7 @@ export const bridgeError = (id: BridgeId, code: BridgeErrorCode, message: string
 });
 
 export const bridgePush = (
-  event: "context" | "theme" | "selection" | "link" | "blur" | "tab" | "speech",
+  event: "context" | "theme" | "selection" | "link" | "blur" | "tab" | "speech" | "speechLevel",
   data: unknown,
 ) => ({
   aoeBridge: BRIDGE_VERSION,
