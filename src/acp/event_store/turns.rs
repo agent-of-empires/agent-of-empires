@@ -189,8 +189,8 @@ const ACTIVE_SUBAGENTS_SQL: &str = "WITH g AS (
 
 /// The latest snapshot of every subagent, by first announcement, after the
 /// last `AgentSwitched`, `SessionCleared` or `SessionContextReset`. Only while
-/// the log's last `AcpSessionAssigned` is `?2` and follows that cut: a
-/// forwarded `/clear` never changes the id, so the id alone is not enough.
+/// the log's last `AcpSessionAssigned` is `?2` and follows that cut: a reset
+/// or switch after it, with no later assignment, leaves the forked conversation.
 const LATEST_SUBAGENTS_SQL: &str = "WITH cut AS (
        SELECT COALESCE(MAX(seq), 0) AS seq FROM acp_events
        WHERE session_id = ?1
