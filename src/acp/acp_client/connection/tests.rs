@@ -2327,12 +2327,12 @@ async fn proxy_hello_and_primitives_shape_the_event_stream() {
     let frames = [
         tool_call_frame("t1", ""),
         // Tailer-emitted: waits for adapter frame 3.
-        tool_call_frame("t2", r#"{"v":3,"key":"k2","after_adapter_sequence":3}"#),
-        tool_call_frame("t3", r#"{"v":3,"key":"k3","ephemeral":true}"#),
-        tool_call_frame("t4", r#"{"v":3,"key":"k4"}"#),
-        tool_call_frame("t4-again", r#"{"v":3,"key":"k4"}"#),
+        tool_call_frame("t2", r#"{"v":4,"key":"k2","after_adapter_sequence":3}"#),
+        tool_call_frame("t3", r#"{"v":4,"key":"k3","ephemeral":true}"#),
+        tool_call_frame("t4", r#"{"v":4,"key":"k4"}"#),
+        tool_call_frame("t4-again", r#"{"v":4,"key":"k4"}"#),
         tool_call_frame("t5", ""),
-        tool_call_frame("t6", r#"{"v":3}"#),
+        tool_call_frame("t6", r#"{"v":4}"#),
     ];
     for frame in &frames {
         write_line(&fake.agent_write, frame).await;

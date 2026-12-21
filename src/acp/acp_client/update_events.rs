@@ -440,11 +440,16 @@ fn checklist_events(entries: Vec<PlanEntry>, plan_id: Option<String>) -> Vec<Eve
                 prompt: None,
                 id: tool_id.clone(),
                 name: "TodoWrite".to_string(),
-                kind: "think".to_string(),
+                kind: "other".to_string(),
                 args_preview,
                 started_at: now,
                 parent_tool_call_id: None,
                 memory_recall: None,
+                tool_presentation: Some(crate::acp::state::ToolPresentation {
+                    role: Some(aoe_meta::ToolRole::TodoList),
+                    synthesized: true,
+                    ..Default::default()
+                }),
                 diffs: Vec::new(),
             },
         },
@@ -473,6 +478,7 @@ pub(super) fn map_update_to_events(
     update: SessionUpdate,
     profile: &'static agent_profiles::AgentProfile,
     handled: Handled,
+    presentations: &agent_profiles::ToolPresentations,
 ) -> Vec<Event> {
     match update {
         SessionUpdate::AgentMessageChunk(chunk) => match chunk.content {
@@ -561,6 +567,17 @@ pub(super) fn map_update_to_events(
                 started_at: crate::time::Timestamp::now(),
                 parent_tool_call_id,
                 memory_recall,
+                tool_presentation: aoe
+                    .as_ref()
+                    .and_then(|e| e.tool_presentation.clone())
+                    .map(Into::into)
+                    .or_else(|| {
+                        agent_profiles::tool_presentation(
+                            presentations,
+                            &tc.title,
+                            tc.raw_input.as_ref(),
+                        )
+                    }),
                 diffs,
             };
             let mut events = vec![Event::ToolCallStarted { tool_call }];
@@ -655,6 +672,12 @@ pub(super) fn map_update_to_events(
                 .flatten()
                 .unwrap_or_default();
             let new_title = update.fields.title.clone();
+            let new_presentation = new_title
+                .as_deref()
+                .zip(update.fields.raw_input.as_ref())
+                .and_then(|(title, raw)| {
+                    agent_profiles::tool_presentation(presentations, title, Some(raw))
+                });
             let mut events: Vec<Event> = Vec::new();
             if new_title.is_some()
                 || new_args_preview.is_some()
@@ -669,6 +692,7 @@ pub(super) fn map_update_to_events(
                     started_at: in_progress.then(crate::time::Timestamp::now),
                     diffs: new_diffs,
                     parent_tool_call_id: None,
+                    tool_presentation: new_presentation,
                 });
             }
             if completed {
@@ -886,6 +910,9 @@ pub(super) fn map_update_to_events(
 mod tests {
     use super::*;
     use crate::acp::acp_client::test_helpers::{compaction_chunk, compaction_update, text_chunk};
+    use crate::acp::acp_client::tool_context::{
+        apply_restored_presentation, restore_presentation, restore_presented_title,
+    };
     use crate::acp::acp_client::transcript_filter::{is_transcript_event, transcript_event_kind};
     use agent_client_protocol::v1::schema::{
         Content, ToolCall as AcpToolCall, ToolCallContent, ToolCallStatus, ToolCallUpdate,
@@ -893,7 +920,12 @@ mod tests {
     };
 
     fn claude(update: SessionUpdate) -> Vec<Event> {
-        map_update_to_events(update, &agent_profiles::CLAUDE, Handled::default())
+        map_update_to_events(
+            update,
+            &agent_profiles::CLAUDE,
+            Handled::default(),
+            &agent_profiles::CLAUDE.execution.tool_presentations,
+        )
     }
 
     /// Claude's own parsing yields the event once; a proxy that claims the
@@ -992,7 +1024,12 @@ mod tests {
         for (primitive, update, pick, want) in cases {
             let counts = [Handled::default(), Handled::from_iter([primitive])].map(|handled| {
                 let update = serde_json::from_value(update.clone()).unwrap();
-                let events = map_update_to_events(update, &agent_profiles::CLAUDE, handled);
+                let events = map_update_to_events(
+                    update,
+                    &agent_profiles::CLAUDE,
+                    handled,
+                    &agent_profiles::CLAUDE.execution.tool_presentations,
+                );
                 events.iter().filter(|e| pick(e)).count()
             });
             assert_eq!(counts, want, "{primitive:?}: {update}");
@@ -1004,10 +1041,19 @@ mod tests {
             Primitive::Monitor,
         ]);
         let update = serde_json::from_value(private("TaskStop", stop)).unwrap();
-        let events = map_update_to_events(update, &agent_profiles::CLAUDE, all);
+        let events = map_update_to_events(
+            update,
+            &agent_profiles::CLAUDE,
+            all,
+            &agent_profiles::CLAUDE.execution.tool_presentations,
+        );
         assert!(!events
             .iter()
             .any(|e| matches!(e, Event::BackgroundTaskFinished { .. })));
+    }
+
+    fn no_headers() -> agent_profiles::ToolPresentations {
+        Default::default()
     }
 
     fn tool_update(id: &'static str, fields: ToolCallUpdateFields) -> SessionUpdate {
@@ -1599,8 +1645,14 @@ mod tests {
         {
             use agent_client_protocol::v1::schema::{Diff, ToolKind};
             let diff = || ToolCallContent::Diff(Diff::new("src/foo.rs", "new").old_text("old"));
-            let codex =
-                |update| map_update_to_events(update, &agent_profiles::CODEX, Handled::default());
+            let codex = |update| {
+                map_update_to_events(
+                    update,
+                    &agent_profiles::CODEX,
+                    Handled::default(),
+                    &no_headers(),
+                )
+            };
 
             let mut tc = AcpToolCall::new("tc-edit-1", "Edit src/foo.rs");
             tc.kind = ToolKind::Edit;
@@ -1828,7 +1880,12 @@ mod tests {
             claude_events.last(),
             Some(Event::RawAgentUpdate { .. })
         ));
-        let codex = map_update_to_events(launch(), &agent_profiles::CODEX, Handled::default());
+        let codex = map_update_to_events(
+            launch(),
+            &agent_profiles::CODEX,
+            Handled::default(),
+            &no_headers(),
+        );
         assert!(!armed(&codex));
         assert!(!started(&codex));
         assert_eq!(kinds(&codex), ["raw_agent_update"]);
@@ -1846,6 +1903,131 @@ mod tests {
         }
     }
 
+    fn started_presentation(
+        tc: AcpToolCall,
+        profile: &'static agent_profiles::AgentProfile,
+    ) -> Option<crate::acp::state::ToolPresentation> {
+        let presentations = &profile.execution.tool_presentations;
+        match map_update_to_events(
+            SessionUpdate::ToolCall(tc),
+            profile,
+            Handled::default(),
+            presentations,
+        )
+        .first()
+        {
+            Some(Event::ToolCallStarted { tool_call }) => tool_call.tool_presentation.clone(),
+            other => panic!("expected a tool start, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn envelope_tool_presentation_reaches_the_tool_call() {
+        let mut tc = AcpToolCall::new("tc-1", "Deploy");
+        tc.meta = json!({"aoe": {"v": 4, "key": "k", "tool_presentation": {
+            "icon": "rocket", "label": "deploy", "primary": "prod", "chips": ["fast"]}}})
+        .as_object()
+        .cloned();
+        let got = started_presentation(tc, &agent_profiles::DEFAULT).expect("carried");
+        assert_eq!(
+            (got.icon, got.label, got.primary, got.chips),
+            (
+                Some("rocket".into()),
+                Some("deploy".into()),
+                Some("prod".into()),
+                vec!["fast".to_string()]
+            )
+        );
+    }
+
+    #[test]
+    fn profile_header_fills_in_but_never_replaces_the_envelope() {
+        use crate::acp::state::ToolPresentation;
+        let mut wakeup = AcpToolCall::new("tc-1", "ScheduleWakeup");
+        wakeup.raw_input = Some(json!({"delaySeconds": 60, "reason": "wait for CI"}));
+        let synthesized =
+            started_presentation(wakeup.clone(), &agent_profiles::CLAUDE).expect("declared");
+        assert_eq!(
+            (
+                synthesized.icon.as_deref(),
+                synthesized.primary.as_deref(),
+                synthesized.synthesized
+            ),
+            (Some("clock"), Some("in 1m: wait for CI"), true)
+        );
+        assert!(started_presentation(wakeup.clone(), &agent_profiles::CODEX).is_none());
+        wakeup.meta = json!({"aoe": {"v": 4, "key": "k", "tool_presentation": {"label": "own"}}})
+            .as_object()
+            .cloned();
+        let own = started_presentation(wakeup, &agent_profiles::CLAUDE);
+        assert_eq!(own.as_ref().and_then(|p| p.label.as_deref()), Some("own"));
+        // A repeat frame or a late update carries only the synthesized header.
+        assert_eq!(
+            ToolPresentation::merged(Some(&synthesized), own.as_ref()),
+            own
+        );
+        // An untitled update that brings the input is named through the cache.
+        let cache = crate::acp::acp_client::tool_context::ToolContextCache::default();
+        let start = SessionUpdate::ToolCall(AcpToolCall::new("tc-2", "CronDelete"));
+        let claude = &agent_profiles::CLAUDE.execution.tool_presentations;
+        assert!(restore_presented_title(&cache, claude, &start).is_none());
+        let late = tool_update(
+            "tc-2",
+            ToolCallUpdateFields::new().raw_input(json!({"id": "x"})),
+        );
+        let title = restore_presented_title(&cache, claude, &late);
+        assert_eq!(title.as_deref(), Some("CronDelete"));
+        // A title that first arrives on an update is cached for later untitled ones.
+        let start = SessionUpdate::ToolCall(AcpToolCall::new("tc-4", "tool call"));
+        assert!(restore_presented_title(&cache, claude, &start).is_none());
+        let titled = tool_update("tc-4", ToolCallUpdateFields::new().title("CronDelete"));
+        assert!(restore_presented_title(&cache, claude, &titled).is_none());
+        let late = tool_update(
+            "tc-4",
+            ToolCallUpdateFields::new().raw_input(json!({"id": "y"})),
+        );
+        assert_eq!(
+            restore_presented_title(&cache, claude, &late).as_deref(),
+            Some("CronDelete")
+        );
+        // A worker record from before headers were pinned pins an empty table: the profile's applies.
+        let state = crate::acp::acp_client::SessionState::default();
+        state.pin_presentations(Some(&agent_profiles::Execution::default()));
+        assert!(state.tool_presentations.get().is_none());
+    }
+
+    #[test]
+    fn status_only_update_keeps_the_restored_header_primary() {
+        let cache = crate::acp::acp_client::tool_context::ToolContextCache::default();
+        let table = &agent_profiles::CLAUDE.execution.tool_presentations;
+        let mut model = crate::acp::transcript::TranscriptModel::new();
+        let updates = [
+            SessionUpdate::ToolCall(AcpToolCall::new("tc-3", "CronDelete")),
+            tool_update(
+                "tc-3",
+                ToolCallUpdateFields::new().raw_input(json!({"id": "x"})),
+            ),
+            tool_update(
+                "tc-3",
+                ToolCallUpdateFields::new().status(ToolCallStatus::InProgress),
+            ),
+        ];
+        let mut seq = 0;
+        for update in updates {
+            let restored = restore_presentation(&cache, table, &update);
+            let mut events =
+                map_update_to_events(update, &agent_profiles::CLAUDE, Handled::default(), table);
+            apply_restored_presentation(&mut events, restored);
+            for event in &events {
+                seq += 1;
+                model.apply_event(seq, event);
+            }
+        }
+        let tool = model.rows().iter().find_map(|r| r.tool.as_ref()).unwrap();
+        let header = tool.tool_presentation.as_ref().expect("header");
+        assert_eq!(header.primary.as_deref(), Some("x"));
+    }
+
     fn envelope(aoe: serde_json::Value) -> Lifecycle {
         open_lifecycle(aoe, false, false)
     }
@@ -1853,7 +2035,7 @@ mod tests {
     #[test]
     fn lifecycle_primitives_map_to_events() {
         let events = lifecycle_events(&envelope(json!({
-            "v": 3, "key": "k",
+            "v": 4, "key": "k",
             "background_task": {"id": "b", "state": "started", "ttl_ms": 5},
             "workflow_run": {"id": "w", "state": "started", "ttl_ms": 5,
                              "progress": {"label": "step", "completed": 1, "total": 3}},
@@ -1883,7 +2065,7 @@ mod tests {
         assert_eq!(events.len(), 5);
 
         let ended = lifecycle_events(&envelope(json!({
-            "v": 3, "key": "k",
+            "v": 4, "key": "k",
             "background_task": {"id": "b", "state": "ended", "status": "failed", "exit_code": 2},
             "workflow_run": {"id": "w", "state": "ended"},
         })));
@@ -1894,7 +2076,7 @@ mod tests {
         ));
         assert!(matches!(&ended[1], Event::WorkflowRunFinished { run_id } if run_id == "w"));
         let ended = lifecycle_events(&envelope(json!({
-            "v": 3, "key": "k", "background_task": {"id": "b", "state": "ended"},
+            "v": 4, "key": "k", "background_task": {"id": "b", "state": "ended"},
         })));
         assert!(matches!(
             &ended[0],
@@ -1903,6 +2085,6 @@ mod tests {
                 ..
             }
         ));
-        assert!(lifecycle_events(&envelope(json!({"v": 3, "key": "k"}))).is_empty());
+        assert!(lifecycle_events(&envelope(json!({"v": 4, "key": "k"}))).is_empty());
     }
 }

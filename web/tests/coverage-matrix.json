@@ -41,6 +41,7 @@
         "web/src/components/acp/SessionBanners.tsx",
         "web/src/components/acp/ApprovalCard.tsx",
         "web/src/components/acp/AskUserQuestionCard.tsx",
+        "web/src/components/acp/OptionPreview.tsx",
         "web/src/lib/types.ts",
         "web/src/components/acp/SystemNotices.tsx"
       ],
