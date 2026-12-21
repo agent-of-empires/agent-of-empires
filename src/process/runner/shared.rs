@@ -88,29 +88,34 @@ pub(super) enum QueuedKind {
     AdapterFramesShed,
 }
 
-/// A turn primitive on an ephemeral update, which a daemon adopting the turn needs
-/// to classify its completion.
+/// A turn primitive on an ephemeral update, per session so a subagent's does not
+/// replace its parent's, which a daemon adopting the turn needs to classify its completion.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum TurnSignal {
-    TurnError,
-    RateLimit(Option<String>),
+    TurnError(Option<String>),
+    RateLimit(Option<String>, Option<String>),
 }
 
 /// A non-ephemeral update already reached the transcript, so it is never replayed.
-fn turn_signals(update: &serde_json::Value) -> Vec<TurnSignal> {
+fn turn_signals(params: &serde_json::Value, update: &serde_json::Value) -> Vec<TurnSignal> {
     let Some(aoe) = update
         .pointer("/_meta/aoe")
         .filter(|aoe| aoe["ephemeral"] == true)
     else {
         return Vec::new();
     };
+    let session = params
+        .get("sessionId")
+        .or_else(|| params.get(0))
+        .and_then(|id| id.as_str())
+        .map(str::to_owned);
     let mut signals = Vec::new();
     if !aoe["turn_error"].is_null() {
-        signals.push(TurnSignal::TurnError);
+        signals.push(TurnSignal::TurnError(session.clone()));
     }
     if !aoe["rate_limit"].is_null() {
         let window = aoe["rate_limit"]["window"].as_str().map(str::to_owned);
-        signals.push(TurnSignal::RateLimit(window));
+        signals.push(TurnSignal::RateLimit(session, window));
     }
     signals
 }
@@ -741,12 +746,14 @@ impl RunnerShared {
         let announces_session = matches!(&body, ControlBody::SessionReady { .. });
         let update = match &body {
             ControlBody::Notify { method, params } if method == "session/update" => {
-                aoe_meta::session_update_of(params)
+                aoe_meta::session_update_of(params).map(|update| (params, update))
             }
             _ => None,
         };
-        let adapter_frame = update.is_some_and(|u| !aoe_meta::is_anchored(u));
-        let turn_signals = update.map(turn_signals).unwrap_or_default();
+        let adapter_frame = update.is_some_and(|(_, u)| !aoe_meta::is_anchored(u));
+        let turn_signals = update
+            .map(|(params, update)| turn_signals(params, update))
+            .unwrap_or_default();
         let wire: Arc<[u8]> = match control_protocol::encode_frame(&body) {
             Ok(frame) => frame.into(),
             Err(error) => {

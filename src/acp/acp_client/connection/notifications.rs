@@ -440,13 +440,15 @@ impl Shared {
             }
         };
         for frame in frames {
-            if let Some(lifecycle) = frame
-                .lifecycle
-                .as_ref()
-                .filter(|_| !frame.admitted.from_child)
+            if !frame.admitted.from_child
+                && frame.epoch == self.prompt_epoch.load(Ordering::Relaxed)
             {
-                if frame.epoch == self.prompt_epoch.load(Ordering::Relaxed) {
+                if let Some(lifecycle) = &frame.lifecycle {
                     self.capture_limits(&lifecycle.envelope);
+                } else if let Some(envelope) =
+                    self.adopted_backlog_envelope(&frame.admitted, frame.local_prompt_signals)
+                {
+                    self.capture_limits(&envelope);
                 }
             }
             if frame.ephemeral {
@@ -825,6 +827,23 @@ impl Shared {
         }
     }
 
+    /// A frame the runner held for this connection while it adopted the turn stays
+    /// history, except for the limits that turn ends on.
+    fn adopted_backlog_envelope(
+        &self,
+        admitted: &Admitted,
+        local_prompt_signals: bool,
+    ) -> Option<crate::acp::aoe_meta::Envelope> {
+        if local_prompt_signals
+            || !self.adopted_turn_active.load(Ordering::Relaxed)
+            || self.aoe.is_loading_history()
+        {
+            return None;
+        }
+        let update = serde_json::to_value(&admitted.notification.update).ok()?;
+        crate::acp::aoe_meta::from_update_value(&update).ok()?
+    }
+
     fn capture_limits(&self, envelope: &crate::acp::aoe_meta::Envelope) {
         if let Some(report) = &envelope.rate_limit {
             let retained = record_primitive_rate_limit(&self.rate_limit_rejections, report);
@@ -1152,6 +1171,34 @@ mod tests {
                 assert!(shared.rate_limit_rejections.lock().unwrap().is_empty());
             }
         }
+    }
+
+    /// A `turn_error` the runner held while this connection adopted the turn decides
+    /// how the adopted completion ends (#7744).
+    #[tokio::test]
+    async fn an_adopted_turn_reads_the_held_turn_error() {
+        let (shared, _event_rx) = echo_shared(true);
+        shared
+            .aoe
+            .begin_connection(true, &[Handled::TurnError, Handled::RateLimit]);
+        shared.adopted_turn_active.store(true, Ordering::Relaxed);
+        let update: SessionUpdate = serde_json::from_value(serde_json::json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": ""},
+            "_meta": {"aoe": {"v": 4, "key": "k", "ephemeral": true,
+                "turn_error": {"kind": "rate_limit"}}},
+        }))
+        .unwrap();
+        shared
+            .apply_replay(vec![Admitted {
+                notification: SessionNotification::new("native", update),
+                from_child: false,
+                announced: false,
+                delegation: None,
+            }])
+            .await;
+        let error = agent_client_protocol::Error::internal_error();
+        assert!(shared.completion_rate_limit(&Err(error), false).is_some());
     }
 
     /// A missing login that also carries a limit's `errorKind` ends as the sign-in startup error.
