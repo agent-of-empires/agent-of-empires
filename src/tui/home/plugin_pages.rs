@@ -156,7 +156,10 @@ impl HomeView {
 
     fn refuse_plugin_view(&mut self, title: &str, error: &str) {
         let title = format!("Could not open {title}");
-        self.info_dialog = Some(InfoDialog::sized_to_fit(&title, error));
+        // The refusal leads; the Daemon advice after it is a scroll away in a short window.
+        let dialog = InfoDialog::sized_to_fit(&title, error)
+            .with_scroll_mode(crate::tui::dialogs::ScrollMode::Top);
+        self.info_dialog = Some(dialog);
     }
 
     /// Ask first when a running program could lose unsent text.
@@ -202,13 +205,17 @@ impl HomeView {
             Ok(opened) => opened,
         };
         let pending = self.pending_plugin_page.take()?;
+        let outdated = self.session_feed.version_mismatch().map(|m| m.advice());
         let PreparedTerminal {
             tmux_name,
             input_pane,
             ..
         } = match opened {
             Ok(view) => view,
-            Err(error) => {
+            Err(mut error) => {
+                if let Some(hint) = &outdated {
+                    error = format!("{error}\n\n{hint}");
+                }
                 self.refuse_plugin_view(&pending.title, &error);
                 return Some(PageOpened::Redraw);
             }
@@ -219,7 +226,10 @@ impl HomeView {
             return Some(PageOpened::Attach { tmux_name, lease });
         }
         let Some(input_pane) = input_pane else {
-            self.refuse_plugin_view(&pending.title, PAGE_ENDED);
+            let ended = outdated.map_or(PAGE_ENDED.to_owned(), |hint| {
+                format!("{PAGE_ENDED}\n\n{hint}")
+            });
+            self.refuse_plugin_view(&pending.title, &ended);
             return Some(PageOpened::Redraw);
         };
         self.preview_scroll_offset = 0;

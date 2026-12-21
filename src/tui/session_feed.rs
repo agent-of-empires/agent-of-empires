@@ -54,6 +54,13 @@ pub(crate) struct VersionMismatch {
     pub detail: String,
 }
 
+impl VersionMismatch {
+    /// What a view that needs a matching Daemon tells the user to do.
+    pub(crate) fn advice(&self) -> String {
+        format!("The Daemon is {}. {}", self.detail, self.attention.detail())
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum VersionOrder {
     Older,
@@ -2913,6 +2920,16 @@ impl SessionFeed {
             assert!(command.result.send(reply).is_ok());
             Some(patch)
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn connect_for_test(&self, client: crate::daemon::DaemonClient) {
+        set_grant(&self.native_grant, true);
+        self.quit_control.send_replace(Some(QuitCancellationHandle {
+            client,
+            epoch: "test".into(),
+            grant: self.grant.clone(),
+        }));
     }
 
     #[cfg(test)]

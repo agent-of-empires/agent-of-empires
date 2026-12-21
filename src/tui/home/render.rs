@@ -3403,13 +3403,10 @@ impl HomeView {
         }
     }
 
-    pub(super) fn refresh_preview_cache_if_needed(&mut self, width: u16, height: u16) {
-        // Forward an agent's OSC 52 copy to the host clipboard (#2420): the VT reader
-        // extracts it from the raw pane stream, the capture worker relays it here, and
-        // `copy_to_clipboard` delivers it as drag-select copies do. Applied on the render
-        // thread so the re-emitted escape can't interleave with a frame flush. Drained
-        // unconditionally but gated at the forward, so a copy arriving while the setting
-        // is off is discarded rather than parked to clobber the clipboard later.
+    /// Forward the shown program's OSC 52 copy to the host clipboard (#2420). Called on the render
+    /// thread, so the re-emitted escape can't interleave with a frame flush. A copy that arrives
+    /// while the setting is off is dropped, not kept to clobber the clipboard later.
+    fn forward_clipboard(&self) {
         if let Some(text) = self
             .preview_capture_worker
             .as_ref()
@@ -3419,6 +3416,10 @@ impl HomeView {
                 crate::tui::clipboard::copy_to_clipboard(&text);
             }
         }
+    }
+
+    pub(super) fn refresh_preview_cache_if_needed(&mut self, width: u16, height: u16) {
+        self.forward_clipboard();
         // LiveCaptureWorker is the only capture source and runs off paint, so the
         // preview_apply_us metric covers moving the newest frame into the cache, not tmux
         // capture latency.
@@ -4336,6 +4337,7 @@ impl HomeView {
             Some(target) => self.resize_live_pane_if_target(target, width, height),
             None => self.sync_passive_pane(tmux_name, width, height),
         }
+        self.forward_clipboard();
         self.apply_worker_capture(width, height, |s| &mut s.plugin_page_cache);
         self.plugin_page_cache.ensure_parsed();
         if let Some(text) = &self.plugin_page_cache.parsed_text {
