@@ -3,7 +3,13 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { fetchAgents } from "./api";
-import { refreshAgents, resolveAgentProviders, useAgentProviders } from "./agentDisplayName";
+import {
+  refreshAgents,
+  resolveAgentProviders,
+  setAgentNames,
+  useAgentDisplayNames,
+  useAgentProviders,
+} from "./agentDisplayName";
 import type { AgentInfo } from "./types";
 
 vi.mock("./api", () => ({ fetchAgents: vi.fn() }));
@@ -27,5 +33,20 @@ describe("refreshAgents", () => {
     await waitFor(() => expect(result.current.map((p) => p.id)).toEqual(["vertex"]));
     act(() => refreshAgents());
     await waitFor(() => expect(result.current.map((p) => p.id)).toEqual(["cloud"]));
+  });
+
+  it("keeps the global providers when a project-scoped list renames the agents", async () => {
+    const wrapper = {
+      name: "wrapper",
+      display_name: "Wrapper",
+      providers: [{ id: "vertex", label: "Vertex" }],
+    } as AgentInfo;
+    vi.mocked(fetchAgents).mockResolvedValue([wrapper]);
+    const { result } = renderHook(() => ({ providers: useAgentProviders("wrapper"), name: useAgentDisplayNames() }));
+    act(() => refreshAgents());
+    await waitFor(() => expect(result.current.providers.map((p) => p.id)).toEqual(["vertex"]));
+    act(() => setAgentNames([{ ...wrapper, display_name: "Renamed", providers: [] }]));
+    expect(result.current.name("wrapper")).toBe("Renamed");
+    expect(result.current.providers.map((p) => p.id)).toEqual(["vertex"]);
   });
 });

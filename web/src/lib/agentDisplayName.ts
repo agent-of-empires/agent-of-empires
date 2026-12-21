@@ -9,17 +9,22 @@ let providers: ReadonlyMap<string, AgentProviderInfo[]> = new Map();
 let requested = false;
 const listeners = new Set<() => void>();
 
-/** Replaces the names with the server's `display_name`s; an empty list is ignored. */
+/** Replaces the names with the server's `display_name`s; an empty list is ignored. Providers are
+ *  left alone: a project-scoped list may route a custom agent differently from existing Sessions. */
 export function setAgentNames(agents: AgentInfo[]) {
   if (agents.length === 0) return;
   // A Map, so custom registry keys such as `constructor` never hit Object.prototype.
   names = new Map(agents.map((a) => [a.name, a.display_name]));
+  listeners.forEach((l) => l());
+}
+
+function setAgents(agents: AgentInfo[]) {
   // A plugin agent's Sessions run under its ACP names; an agent's own name wins.
   providers = new Map([
     ...agents.flatMap((a) => (a.acp_names ?? []).map((n) => [n, a.providers ?? NO_PROVIDERS] as const)),
     ...agents.map((a) => [a.name, a.providers ?? NO_PROVIDERS] as const),
   ]);
-  listeners.forEach((l) => l());
+  setAgentNames(agents);
 }
 
 let latest = 0;
@@ -28,7 +33,7 @@ function fetchInto() {
   const seq = ++latest;
   void fetchAgents().then((agents) => {
     if (seq !== latest) return;
-    if (agents) setAgentNames(agents);
+    if (agents?.length) setAgents(agents);
     requested = !!agents?.length;
   });
 }
