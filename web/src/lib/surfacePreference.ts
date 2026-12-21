@@ -13,6 +13,8 @@ export const SURFACE_PREFERENCE_KEY = "aoe-web-surface-preference";
 
 const PREFERENCES: readonly SurfacePreference[] = ["auto", "terminal", "structured"];
 
+const listeners = new Set<() => void>();
+
 /** Storage that is denied outright reads as no choice, which is the default. */
 export function readSurfacePreference(): SurfacePreference {
   const raw = safeGetItem(SURFACE_PREFERENCE_KEY);
@@ -27,7 +29,22 @@ export function preferenceFor(surface: Surface, view: "terminal" | "structured")
   return surface === defaultSurface(view) ? "auto" : surface;
 }
 
+/** Listen for this browser's surface choice changing, in this tab or another. */
+export function subscribeSurfacePreference(listener: () => void): () => void {
+  listeners.add(listener);
+  const onStorage = (event: StorageEvent) => {
+    if (event.key !== null && event.key !== SURFACE_PREFERENCE_KEY) return;
+    listener();
+  };
+  window.addEventListener("storage", onStorage);
+  return () => {
+    listeners.delete(listener);
+    window.removeEventListener("storage", onStorage);
+  };
+}
+
 /** A denied write leaves the choice standing until the page reloads. */
 export function writeSurfacePreference(preference: SurfacePreference): void {
   safeSetItem(SURFACE_PREFERENCE_KEY, preference);
+  for (const listener of listeners) listener();
 }

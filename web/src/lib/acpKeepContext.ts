@@ -10,12 +10,13 @@ export interface SwitchViewCopy {
 
 /** `keepsContext` comes from the server's `keeps_context`. */
 export function switchViewCopy(keepsContext: boolean): SwitchViewCopy {
+  const otherClients = " This changes the Session's runtime for every client, so other devices follow the new runtime.";
   return {
     title: "Switch to structured view",
     confirmLabel: "Switch to structured",
     body: keepsContext
-      ? "Switch this session to the structured view? The terminal and its scrollback are cleared, but the conversation continues in structured view when it has a saved transcript, otherwise it starts fresh; the agent restarts."
-      : "Switch this session to the structured view? The terminal and its scrollback are destroyed; the agent restarts with a fresh conversation.",
+      ? `Switch this session to the structured view? The terminal and its scrollback are cleared, but the conversation continues in structured view when it has a saved transcript, otherwise it starts fresh; the agent restarts.${otherClients}`
+      : `Switch this session to the structured view? The terminal and its scrollback are destroyed; the agent restarts with a fresh conversation.${otherClients}`,
   };
 }
 
@@ -27,6 +28,8 @@ export interface TerminalSwitchPlan extends SwitchViewCopy {
 
 const TERMINAL_TITLE = "Switch to terminal";
 const TERMINAL_CONFIRM = "Switch to terminal";
+const OTHER_CLIENTS_RUNTIME =
+  " This changes the Session's runtime for every client, so other devices follow the new runtime.";
 
 const FRESH_WHY: Partial<Record<TerminalSwitchReason, string>> = {
   agent_not_resumable: "This agent can't carry a conversation into the terminal.",
@@ -72,21 +75,21 @@ export function terminalSwitchPlan(check: TerminalCheck): TerminalSwitchPlan {
         conversation: "continue",
         body:
           check.reason === "earlier_conversation"
-            ? "The terminal returns to this session's earlier conversation, from before structured view."
-            : "The conversation continues in the terminal. The structured view is closed.",
+            ? `The terminal returns to this session's earlier conversation, from before structured view.${OTHER_CLIENTS_RUNTIME}`
+            : `The conversation continues in the terminal. The structured view is closed.${OTHER_CLIENTS_RUNTIME}`,
       };
     case "starts_fresh":
       return {
         ...base,
         conversation: "fresh",
-        body: `${(check.reason && FRESH_WHY[check.reason]) ?? ""} A new conversation starts in the terminal. The structured view is closed.`.trim(),
+        body: `${(check.reason && FRESH_WHY[check.reason]) ?? ""} A new conversation starts in the terminal. The structured view is closed.${OTHER_CLIENTS_RUNTIME}`.trim(),
       };
     case "blocked":
       return { ...base, confirmDisabled: true, body: blockedBody(check) };
     case "command_decides":
       return {
         ...base,
-        body: "This session's own command picks which conversation the terminal opens. The structured view is closed.",
+        body: `This session's own command picks which conversation the terminal opens. The structured view is closed.${OTHER_CLIENTS_RUNTIME}`,
       };
   }
 }

@@ -83,7 +83,15 @@ import type { ResolvedTheme } from "./lib/theme";
 import { useAppFont } from "./hooks/useAppFont";
 import { useWebSettings } from "./hooks/useWebSettings";
 import { useDeviceSurface } from "./hooks/useSessionSurfaces";
-import { selectionRaisesKeyboard, structuredCandidates, unopenedSurface, type Surface } from "./lib/sessionSurface";
+import {
+  selectionRaisesKeyboard,
+  structuredCandidates,
+  surfaceSwitchIsDeviceLocal,
+  switchOffer,
+  unopenedSurface,
+  type Surface,
+} from "./lib/sessionSurface";
+import { preferenceFor } from "./lib/surfacePreference";
 import { useDiffFiles } from "./hooks/useDiffFiles";
 import { useDiffComments } from "./hooks/useDiffComments";
 import { usePrefetchWhen } from "./hooks/usePrefetchWhen";
@@ -128,6 +136,7 @@ import {
   stopSession,
   startSession,
   acpEnable,
+  fetchSessionSurfaces,
   fetchAbout,
   fetchSettings,
   reportTelemetrySeen,
@@ -1067,6 +1076,7 @@ function AppContent({
   // What this browser draws for the Session, which is not the runtime: a pane runtime serves a
   // terminal and, where its plugin feeds one, a structured surface.
   const deviceSurface = useDeviceSurface(activeSession ?? null);
+  const setSurfacePreference = deviceSurface.setPreference;
   const surface = deviceSurface.surface;
   // The views the panel keeps mounted: every worker's, plus the pane Sessions this device has
   // drawn as cards, so another Session becoming active does not unmount their feeds.
@@ -1765,9 +1775,23 @@ function AppContent({
     ? (workspaces.flatMap((w) => w.sessions).find((s) => s.id === switchViewTarget.sessionId) ?? null)
     : null;
 
-  const handleSwitchView = useCallback((sessionId: string, toStructured: boolean) => {
-    setSwitchViewTarget({ sessionId, toStructured });
-  }, []);
+  const handleSwitchView = useCallback(
+    async (sessionId: string, toStructured: boolean) => {
+      const session = sessions.find((s) => s.id === sessionId);
+      const target: Surface = toStructured ? "structured" : "terminal";
+      const surfaces = await fetchSessionSurfaces(sessionId);
+      if (session && surfaces && surfaceSwitchIsDeviceLocal(session, surfaces, target)) {
+        const runtimeView = surfaces.runtime === "worker" ? "structured" : "terminal";
+        setSurfacePreference(preferenceFor(target, runtimeView));
+        toastBus.handler?.info(
+          target === "structured" ? "Showing cards on this device" : "Showing the terminal on this device",
+        );
+        return;
+      }
+      setSwitchViewTarget({ sessionId, toStructured });
+    },
+    [sessions, setSurfacePreference],
+  );
   // The startup error banner's way out, where the server allows the switch. Each
   // mounted Structured view switches its own Session.
   const canSwitchToTerminal = !caps.readOnly && caps.canUseTerminal;
@@ -1789,10 +1813,14 @@ function AppContent({
 
   // The dialog runs the switch to terminal itself and stays open on a refusal.
   // A stale dialog's late success must not close a dialog retargeted to another session.
-  const handleSwitchedToTerminal = useCallback((sessionId: string) => {
-    setSwitchViewTarget((t) => (t?.sessionId === sessionId ? null : t));
-    toastBus.handler?.info("Switched to terminal");
-  }, []);
+  const handleSwitchedToTerminal = useCallback(
+    (sessionId: string) => {
+      setSurfacePreference(preferenceFor("terminal", "terminal"));
+      setSwitchViewTarget((t) => (t?.sessionId === sessionId ? null : t));
+      toastBus.handler?.info("Switched to terminal");
+    },
+    [setSurfacePreference],
+  );
 
   const handleStartSession = useCallback(
     async (sessionId: string) => {
@@ -2501,6 +2529,19 @@ function AppContent({
           void writeClipboard(branch).then((ok) => (ok ? reportInfo("Branch copied") : reportError("Couldn't copy"))),
       });
     }
+    if (sessionActionEligible("switchView", s)) {
+      const offer = deviceSurface.canChoose
+        ? surface === "structured"
+          ? "terminal"
+          : "structured"
+        : switchOffer(s, deviceSurface.preference);
+      items.push({
+        id: `switch-view:${s.id}`,
+        label: offer === "structured" ? "Show as cards" : "Show as terminal",
+        icon: offer === "structured" ? Sparkles : SquareTerminal,
+        onClick: () => void handleSwitchView(s.id, offer === "structured"),
+      });
+    }
     items.push(
       s.pinned_at != null
         ? { label: "Unpin", icon: PinOff, onClick: () => void handleSessionStateAction(s.id, "unpin") }
@@ -2521,7 +2562,19 @@ function AppContent({
     // Cycle mode is the agent's, a group of its own above the Session's actions.
     if (cycle && items[1]) items[1] = { ...items[1], separated: true };
     return items;
-  }, [singlePane, activeSession, caps.readOnly, rightPanelView, cycleTap, handleSessionStateAction, handleStopSession]);
+  }, [
+    singlePane,
+    activeSession,
+    caps.readOnly,
+    rightPanelView,
+    cycleTap,
+    handleSessionStateAction,
+    handleStopSession,
+    deviceSurface.canChoose,
+    deviceSurface.preference,
+    surface,
+    handleSwitchView,
+  ]);
 
   const commandActions = useCommandActions({
     sessions,

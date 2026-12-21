@@ -8,6 +8,8 @@ import {
   resolveSurface,
   selectionRaisesKeyboard,
   structuredCandidates,
+  surfaceSwitchIsDeviceLocal,
+  switchOffer,
   unopenedSurface,
 } from "./sessionSurface";
 import type { SessionResponse } from "./types";
@@ -104,6 +106,23 @@ describe("resolveSurface", () => {
     expect(hasStructuredSurface(worker)).toBe(true);
     expect(hasStructuredSurface(pane("plugin"))).toBe(true);
     expect(hasStructuredSurface(pane("none"))).toBe(false);
+  });
+});
+
+describe("surface switch decision", () => {
+  it("is device-local only when the matching runtime serves the target surface", () => {
+    expect(surfaceSwitchIsDeviceLocal({ view: "terminal" }, pane("plugin"), "structured")).toBe(true);
+    expect(surfaceSwitchIsDeviceLocal({ view: "terminal" }, pane("plugin"), "terminal")).toBe(true);
+    expect(surfaceSwitchIsDeviceLocal({ view: "terminal" }, pane("none"), "structured")).toBe(false);
+    expect(surfaceSwitchIsDeviceLocal({ view: "terminal" }, worker, "structured")).toBe(false);
+    expect(surfaceSwitchIsDeviceLocal({ view: "structured" }, worker, "terminal")).toBe(false);
+    expect(surfaceSwitchIsDeviceLocal({ view: "terminal" }, null, "structured")).toBe(false);
+  });
+
+  it("offers the other surface for a pane and the terminal for a worker", () => {
+    expect(switchOffer({ view: "terminal" }, "auto")).toBe("structured");
+    expect(switchOffer({ view: "terminal" }, "structured")).toBe("terminal");
+    expect(switchOffer({ view: "structured" }, "auto")).toBe("terminal");
   });
 });
 

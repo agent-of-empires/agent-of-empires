@@ -34,6 +34,8 @@ import { MENU_ITEM } from "../../lib/surfaces";
 import type { BulkTriageBuckets } from "../../lib/sidebarBulk";
 import { usePluginUiEntries } from "../../lib/pluginUiContext";
 import { sessionRecordLinks } from "../../lib/pluginUi";
+import { switchOffer } from "../../lib/sessionSurface";
+import { useSurfacePreference } from "../../hooks/useSessionSurfaces";
 import { pluginLinkProps } from "../plugin/slotPayload";
 import { MenuChoiceRow, MenuHeading, MenuItem, MenuSeparator } from "../ContextMenu";
 import { SNOOZE_PRESETS } from "./format";
@@ -217,6 +219,7 @@ export function SingleRowMenuItems({
   const moreId = useId();
   const [pickerOpen, setPickerOpen] = useState<SessionAction | null>(null);
   const pluginEntries = usePluginUiEntries();
+  const [surfacePreference] = useSurfacePreference();
   const recordLinks = sessionRecordLinks(pluginEntries, model.firstSession?.id).filter(
     (link) => link.url !== model.sourceLink?.url,
   );
@@ -459,8 +462,10 @@ export function SingleRowMenuItems({
           item("start", { label: "Start", testId: "sidebar-context-menu-start", glyph: icon(Play) }),
           item("switchView", {
             label: "Switch view",
-            singleLabel: (s) => (s.view === "structured" ? "Switch to terminal" : "Switch to structured view"),
-            targetDetail: (s) => `${s.status}, to ${s.view === "structured" ? "terminal" : "structured"}`,
+            singleLabel: (s) =>
+              switchOffer(s, surfacePreference) === "structured" ? "Show as cards" : "Show as terminal",
+            targetDetail: (s) =>
+              `${s.status}, to ${switchOffer(s, surfacePreference) === "structured" ? "cards" : "terminal"}`,
             testId: "sidebar-context-menu-switch-view",
             glyph: icon(SquareTerminal),
           }),

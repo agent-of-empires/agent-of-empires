@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
 
 import { fetchSessionSurfaces, type SessionSurfaces } from "../lib/api";
 import {
@@ -18,9 +18,9 @@ import {
   type SurfaceRead,
 } from "../lib/sessionSurface";
 import {
-  SURFACE_PREFERENCE_KEY,
   preferenceFor,
   readSurfacePreference,
+  subscribeSurfacePreference,
   writeSurfacePreference,
 } from "../lib/surfacePreference";
 import type { SessionResponse } from "../lib/types";
@@ -145,21 +145,8 @@ export function useSessionSurfaces(session: SessionResponse | null): SessionSurf
 
 /** This device's default surface and the setter that persists it for this device alone. */
 export function useSurfacePreference(): [SurfacePreference, (next: SurfacePreference) => void] {
-  const [preference, setPreference] = useState<SurfacePreference>(readSurfacePreference);
-  const update = useCallback((next: SurfacePreference) => {
-    writeSurfacePreference(next);
-    setPreference(next);
-  }, []);
-  // The default covers every Session in this browser, so another tab's choice reaches this
-  // one without a reload. Storage events fire only in the tabs that did not write.
-  useEffect(() => {
-    const sync = (event: StorageEvent) => {
-      if (event.key !== null && event.key !== SURFACE_PREFERENCE_KEY) return;
-      setPreference(readSurfacePreference());
-    };
-    window.addEventListener("storage", sync);
-    return () => window.removeEventListener("storage", sync);
-  }, []);
+  const preference = useSyncExternalStore(subscribeSurfacePreference, readSurfacePreference, readSurfacePreference);
+  const update = useCallback((next: SurfacePreference) => writeSurfacePreference(next), []);
   return [preference, update];
 }
 
@@ -177,6 +164,8 @@ export interface DeviceSurface {
   /** The remembered panes a tap can predict cards for: those confirmed at the current capability revision. */
   predictedCards: ReadonlySet<string>;
   choose: (surface: Surface) => void;
+  /** Persist this device's default surface, for any Session the dashboard switches. */
+  setPreference: (preference: SurfacePreference) => void;
 }
 
 /** The surface this device draws for a Session, and the way to choose another. */
@@ -265,5 +254,6 @@ export function useDeviceSurface(session: SessionResponse | null): DeviceSurface
     cardSessions: drawnAsCards,
     predictedCards,
     choose,
+    setPreference,
   };
 }

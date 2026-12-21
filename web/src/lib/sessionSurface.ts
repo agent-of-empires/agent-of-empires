@@ -85,6 +85,35 @@ export function resolveSurface(
   return wanted;
 }
 
+/** Whether a runtime's surface document serves `surface`. */
+export function servesSurface(surfaces: SessionSurfaces, surface: Surface): boolean {
+  return surface === "terminal" ? surfaces.terminal !== null : hasStructuredSurface(surfaces);
+}
+
+/**
+ * Whether choosing `target` for this Session is a device preference rather than a runtime
+ * conversion. Only a document whose runtime matches the row counts: a stale or failed read
+ * leaves the existing runtime-conversion flow in charge.
+ */
+export function surfaceSwitchIsDeviceLocal(
+  session: { view?: "terminal" | "structured" },
+  surfaces: SessionSurfaces | null,
+  target: Surface,
+): boolean {
+  if (!surfaces) return false;
+  const runtime = sessionRuntime(session) === "structured" ? "worker" : "pane";
+  return surfaces.runtime === runtime && servesSurface(surfaces, target);
+}
+
+/**
+ * The surface a Session's switch action offers this device: the other surface from the
+ * one it draws now, or the terminal when this device cannot choose between two.
+ */
+export function switchOffer(session: { view?: "terminal" | "structured" }, preference: SurfacePreference): Surface {
+  if (sessionRuntime(session) === "structured") return "terminal";
+  return preference === "structured" ? "terminal" : "structured";
+}
+
 /**
  * The Sessions the structured stack keeps: every worker's, plus the pane Sessions this
  * device has drawn as cards. A pane's cards are this device's choice, so they stay

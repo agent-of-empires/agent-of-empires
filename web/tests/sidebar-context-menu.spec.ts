@@ -169,6 +169,25 @@ test.describe("Sidebar Switch view (#2252)", () => {
         session("sess-3", "Plain terminal", "terminal", false),
       ],
     });
+    // The runtime conversion flow only runs where the requested surface is not served.
+    await page.route("**/api/sessions/sess-1/surfaces", (r) =>
+      r.fulfill({
+        json: {
+          runtime: "worker",
+          terminal: null,
+          structured: { transcript: "worker", prompt: "worker", plan: "worker", approvals: "control", keys: false },
+        },
+      }),
+    );
+    await page.route("**/api/sessions/sess-2/surfaces", (r) =>
+      r.fulfill({
+        json: {
+          runtime: "pane",
+          terminal: { keys: true, live_send: "single", attachment: "many" },
+          structured: { transcript: "none", prompt: "none", plan: "none", approvals: "none", keys: false },
+        },
+      }),
+    );
     const posted: string[] = [];
     await page.route("**/api/sessions/*/acp/*", (r) => {
       const m = r
@@ -206,6 +225,15 @@ test.describe("Sidebar Switch view (#2252)", () => {
     await installSidebarMocks(page, {
       sessions: [session("sess-9", "Cannot enable", "terminal", true)],
     });
+    await page.route("**/api/sessions/sess-9/surfaces", (r) =>
+      r.fulfill({
+        json: {
+          runtime: "pane",
+          terminal: { keys: true, live_send: "single", attachment: "many" },
+          structured: { transcript: "none", prompt: "none", plan: "none", approvals: "none", keys: false },
+        },
+      }),
+    );
     await page.route("**/api/sessions/*/acp/enable", (r) => r.fulfill({ status: 500 }));
 
     await openSwitchMenu(page, "Cannot enable");
@@ -214,7 +242,73 @@ test.describe("Sidebar Switch view (#2252)", () => {
     await expect(page.locator("[data-testid='switch-view-dialog']")).toBeHidden();
 
     await rows(page).filter({ hasText: "Cannot enable" }).first().click({ button: "right" });
-    await expect(page.locator("[data-testid='sidebar-context-menu-switch-view']")).toContainText("structured");
+    await expect(page.locator("[data-testid='sidebar-context-menu-switch-view']")).toContainText("Show as cards");
+  });
+
+  test("converting a worker to terminal resets a cards device default to follow the runtime", async ({ page }) => {
+    await installSidebarMocks(page, {
+      sessions: [session("sess-10", "Worker to terminal", "structured", true)],
+    });
+    await page.route("**/api/sessions/sess-10/surfaces", (r) =>
+      r.fulfill({
+        json: {
+          runtime: "worker",
+          terminal: null,
+          structured: { transcript: "worker", prompt: "worker", plan: "worker", approvals: "control", keys: false },
+        },
+      }),
+    );
+    const posted: string[] = [];
+    await page.route("**/api/sessions/*/acp/*", (r) => {
+      posted.push(r.request().url());
+      if (r.request().url().endsWith("/terminal-check")) {
+        return r.fulfill({ json: { context: "continues", reason: null, agent: "claude", container: null } });
+      }
+      if (r.request().url().endsWith("/disable")) {
+        return r.fulfill({ json: { session_id: "sess-10", view: "terminal" } });
+      }
+      return r.fulfill({ status: 400 });
+    });
+    await page.addInitScript(() => localStorage.setItem("aoe-web-surface-preference", "structured"));
+    await page.goto("/");
+    await rows(page).filter({ hasText: "Worker to terminal" }).first().click({ button: "right" });
+    await page.locator("[data-testid='sidebar-context-menu-switch-view']").click();
+    await page.locator("[data-testid='switch-view-confirm']").click();
+    await expect(page.getByText("Switched to terminal")).toBeVisible();
+    expect(posted.some((url) => url.endsWith("/disable"))).toBe(true);
+    expect(await page.evaluate(() => localStorage.getItem("aoe-web-surface-preference"))).toBe("auto");
+  });
+
+  test("both surfaces switch only this device without changing the runtime", async ({ page }) => {
+    await installSidebarMocks(page, {
+      sessions: [session("sess-4", "Both surfaces", "terminal", true)],
+    });
+    const posted: string[] = [];
+    await page.route("**/api/sessions/*/acp/*", (r) => {
+      posted.push(r.request().url());
+      return r.fulfill({ status: 500 });
+    });
+    await page.goto("/");
+    const open = async () => {
+      await rows(page).filter({ hasText: "Both surfaces" }).first().click({ button: "right" });
+      await expect(page.locator("[data-testid='sidebar-context-menu-switch-view']")).toBeVisible();
+    };
+
+    await open();
+    const item = page.locator("[data-testid='sidebar-context-menu-switch-view']");
+    await expect(item).toContainText("Show as cards");
+    await item.click();
+    await expect(page.getByText("Showing cards on this device")).toBeVisible();
+    expect(posted).toEqual([]);
+    await expect(page.locator("[data-testid='switch-view-dialog']")).toHaveCount(0);
+    expect(await page.evaluate(() => localStorage.getItem("aoe-web-surface-preference"))).toBe("structured");
+
+    await open();
+    await expect(page.locator("[data-testid='sidebar-context-menu-switch-view']")).toContainText("Show as terminal");
+    await page.locator("[data-testid='sidebar-context-menu-switch-view']").click();
+    await expect(page.getByText("Showing the terminal on this device")).toBeVisible();
+    expect(posted).toEqual([]);
+    expect(await page.evaluate(() => localStorage.getItem("aoe-web-surface-preference"))).toBe("auto");
   });
 });
 
