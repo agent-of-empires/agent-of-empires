@@ -185,6 +185,8 @@ export function Composer(props: Props) {
   // A recalled message whose delivery went unconfirmed meanwhile is held and can't be saved: submitting leaves editing
   // and keeps the text as a draft.
   const recalledHeld = !clearing && queuedPrompts.some((p) => p.id === recall.recallId && p.held);
+  // A touch keyboard's Enter adds a line, so there Send is what submits.
+  const submitKey = isMobile ? "Send" : "Enter";
   const sendReason = offForClear
     ? null
     : saves
@@ -433,8 +435,8 @@ export function Composer(props: Props) {
                   {clearing
                     ? "Waiting for Clear…\u00a0· Esc restores draft"
                     : recalledHeld
-                      ? "Delivery unconfirmed\u00a0· Enter keeps it as a draft\u00a0· Esc restores draft"
-                      : "Enter saves\u00a0· Esc restores draft\u00a0· ↑ ↓ to browse"}
+                      ? `Delivery unconfirmed\u00a0· ${submitKey} keeps it as a draft\u00a0· Esc restores draft`
+                      : `${submitKey} saves\u00a0· Esc restores draft\u00a0· ↑ ↓ to browse`}
                 </span>
               </div>
             )}
@@ -719,6 +721,7 @@ export function Composer(props: Props) {
         </ComposerPrimitive.Unstable_TriggerPopoverRoot>
         {/* Mounted while empty, so a reason that appears or changes is announced. */}
         <div role="status" data-testid="composer-reason-status">
+          {recalledHeld && <span className="sr-only">Delivery unconfirmed: {submitKey} keeps it as a draft.</span>}
           {line && (
             <p
               id={reasonId}

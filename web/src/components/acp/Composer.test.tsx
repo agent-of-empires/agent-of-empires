@@ -435,13 +435,29 @@ describe("queue recall", () => {
     await waitFor(() => expect(textarea().value).toBe(""));
   });
 
-  it.each([true, false])(
-    "keeps the replacement when the recalled row becomes held (active turn %s)",
-    async (isRunning) => {
+  // Touch keyboards' Enter adds a line, so there the banner names Send. Each separator is glued to the text before it.
+  const bannerNotice = (text: string) =>
+    screen.getByText((_, el) => el?.tagName === "SPAN" && el.textContent === text.replaceAll(" ·", "\u00a0·"));
+  it.each([
+    [true, false, "Enter"],
+    [false, true, "Send"],
+  ])(
+    "keeps the replacement when the recalled row becomes held (active turn %s, touch %s)",
+    async (isRunning, touch, key) => {
+      vi.stubGlobal(
+        "matchMedia",
+        vi.fn((query: string) => ({
+          matches: touch && query === "(pointer: coarse)",
+          media: query,
+          addEventListener: vi.fn(),
+          removeEventListener: vi.fn(),
+        })),
+      );
       const editQueuedPrompt = vi.fn();
       const enqueuePrompt = vi.fn();
       const { textarea, enter, rerender, banner } = mountRecall({ editQueuedPrompt, enqueuePrompt });
       await enter();
+      bannerNotice(`${key} saves · Esc restores draft · ↑ ↓ to browse`);
       fireEvent.change(textarea(), { target: { value: "replacement draft" } });
       rerender(
         <Harness
@@ -455,9 +471,13 @@ describe("queue recall", () => {
         screen.queryByRole("button", { name: "Save queued message" }),
         "Send doesn't offer a save it won't make",
       ).toBeNull();
-      screen.getByRole("button", { name: "Keep as draft" });
-      screen.getByText("Delivery unconfirmed · Enter keeps it as a draft · Esc restores draft");
-      fireEvent.keyDown(textarea(), { key: "Enter" });
+      const keep = screen.getByRole("button", { name: "Keep as draft" });
+      bannerNotice(`Delivery unconfirmed · ${key} keeps it as a draft · Esc restores draft`);
+      expect(screen.getByTestId("composer-reason-status").textContent).toContain(
+        `Delivery unconfirmed: ${key} keeps it as a draft.`,
+      );
+      if (touch) fireEvent.click(keep);
+      else fireEvent.keyDown(textarea(), { key: "Enter" });
       await flush();
       expect(editQueuedPrompt).not.toHaveBeenCalled();
       expect(enqueuePrompt).not.toHaveBeenCalled();
