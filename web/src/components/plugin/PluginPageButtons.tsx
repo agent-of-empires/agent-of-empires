@@ -90,9 +90,8 @@ export function PluginPageButton({
   // After the row arms a handoff in this commit. A ref would run too early, before the row's.
   useLayoutEffect(() => {
     const el = ref.current;
-    if (!current || !el) return;
-    if (takeHandoff(path, "header", el) && document.activeElement !== el) onFocusMissed?.(el);
-  }, [current, path]); // eslint-disable-line react-hooks/exhaustive-deps
+    if (el && takeHandoff(path, "header", el) && document.activeElement !== el) onFocusMissed?.(el);
+  }, [path]); // eslint-disable-line react-hooks/exhaustive-deps
 
   return (
     <button

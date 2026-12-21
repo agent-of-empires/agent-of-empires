@@ -344,6 +344,16 @@ test.describe("Plugin pages (#4460)", () => {
     await expect(sidebarRow).toBeFocused();
     await expect(headerStats).toHaveCount(0);
 
+    // The same holds for a page that is not the open one.
+    await page.goto("/session/sess-a");
+    await sidebarRow.focus();
+    await page.keyboard.press("ControlOrMeta+b");
+    await expect(sidebarRow).toBeHidden();
+    await expect(headerStats).toBeFocused();
+    await page.keyboard.press("ControlOrMeta+b");
+    await sidebarRow.click();
+    await expect(page.getByTestId("plugin-page-frame")).toBeVisible();
+
     // An open sidebar becomes the phone's pushed drawer, and its scrim covers Show sessions.
     await banner.getByRole("button", { name: "Toggle sidebar" }).click();
     await expect(sidebarRow).toBeHidden();
