@@ -74,28 +74,40 @@ function approvalAnswer(approval: Approval, text: string): ApprovalAnswer | null
     const option = matches.length === 1 ? matches[0] : undefined;
     return option ? { decision: "Allow", optionId: option.option_id } : null;
   }
+  const pick = (kind: ApprovalOptionKind): ApprovalAnswer | null => {
+    const matches = options.filter((candidate) => candidate.kind === kind);
+    const option = matches.length === 1 ? matches[0] : undefined;
+    return option ? { decision: "Allow", optionId: option.option_id } : null;
+  };
+  const standard = ["always", "allow always", "always allow"].includes(phrase)
+    ? "always"
+    : ["allow", "allow once", "yes", "approve", "ok", "okay"].includes(phrase)
+      ? "allow"
+      : ["deny always", "deny all"].includes(phrase)
+        ? "denyAlways"
+        : ["deny", "deny once", "no", "reject"].includes(phrase)
+          ? "deny"
+          : null;
+  if (standard) {
+    if (options.length === 0) {
+      if (standard === "always") return { decision: "AllowAlways" };
+      if (standard === "allow") return { decision: "Allow" };
+      return { decision: "Deny" };
+    }
+    if (standard === "always") return pick("allow_always");
+    if (standard === "allow") return pick("allow_once");
+    if (standard === "denyAlways") return pick("reject_always");
+    const once = pick("reject_once");
+    if (once) return once;
+    const rejects = options.filter((candidate) => candidate.kind.startsWith("reject"));
+    if (rejects.length === 0) return { decision: "Deny" };
+    return pick("reject_always");
+  }
   const exact = options.filter(
     (candidate) => normalizePhrase(candidate.name) === phrase || normalizePhrase(candidate.option_id) === phrase,
   );
   if (exact.length === 1 && exact[0]?.kind.startsWith("reject")) {
     return { decision: "Allow", optionId: exact[0].option_id };
-  }
-  if (options.length > 0) {
-    const pick = (kind: ApprovalOptionKind): ApprovalAnswer | null => {
-      const matches = options.filter((candidate) => candidate.kind === kind);
-      const option = matches.length === 1 ? matches[0] : undefined;
-      return option ? { decision: "Allow", optionId: option.option_id } : null;
-    };
-    if (["always", "allow always", "always allow"].includes(phrase)) return pick("allow_always");
-    if (["allow", "allow once", "yes", "approve", "ok", "okay"].includes(phrase)) return pick("allow_once");
-    if (["deny always", "deny all"].includes(phrase)) return pick("reject_always");
-    if (["deny", "deny once", "no", "reject"].includes(phrase)) return pick("reject_once");
-    return null;
-  }
-  if (["always", "allow always", "always allow"].includes(phrase)) return { decision: "AllowAlways" };
-  if (["allow", "allow once", "yes", "approve", "ok", "okay"].includes(phrase)) return { decision: "Allow" };
-  if (["deny always", "deny all", "deny", "deny once", "no", "reject"].includes(phrase)) {
-    return { decision: "Deny" };
   }
   return null;
 }
@@ -487,6 +499,7 @@ export function VoiceMode({
       activeRef.current
     ) {
       runActionRef.current({ kind: "start-listening" });
+      if (stateRef.current.candidate) armQuietTimer();
     }
   };
 
@@ -519,6 +532,7 @@ export function VoiceMode({
         resetRecognition();
         if (stateRef.current.phase === "listening" && activeRef.current && canPlayAudio()) {
           runActionRef.current({ kind: "start-listening" });
+          if (stateRef.current.candidate) armQuietTimer();
         }
       }
       return;
