@@ -28,20 +28,27 @@ export function useStatusSounds(
   // not resend them. A cue lives until the list moves past that status.
   const pendingRef = useRef(new Map<string, { event: StatusSoundEvent; stale: SessionStatus }>());
 
-  const playOnce = useCallback((id: string, event: StatusSoundEvent, now: number) => {
-    if (event === "waiting" && approvalChimedRecently(id, now)) return;
-    const burst = burstRef.current.get(event);
-    if (burst && now - burst.at < COALESCE_MS) {
-      burst.ids.push(id);
-      return;
-    }
-    const next = { at: now, ids: [id] };
-    burstRef.current.set(event, next);
-    void playSoundFor(event, { sessionIds: next.ids, activeSessionId: () => activeRef.current }).then((played) => {
-      // A sound the scope dropped must not swallow the next cue's window.
-      if (!played && burstRef.current.get(event) === next) burstRef.current.delete(event);
-    });
-  }, []);
+  const playOnce = useCallback(
+    (id: string, event: StatusSoundEvent, now: number) => {
+      if (event === "waiting" && approvalChimedRecently(id, now)) return;
+      const burst = burstRef.current.get(event);
+      if (burst && now - burst.at < COALESCE_MS) {
+        burst.ids.push(id);
+        return;
+      }
+      const next = { at: now, ids: [id] };
+      burstRef.current.set(event, next);
+      // Hidden while the sound loads: it plays only if another session of the burst is still shown.
+      const wanted = () => next.ids.some((id) => sessionsRef.current.find((x) => x.id === id)?.hidden !== true);
+      void playSoundFor(event, { sessionIds: next.ids, activeSessionId: () => activeRef.current, wanted }).then(
+        (played) => {
+          // A sound the scope dropped must not swallow the next cue's window.
+          if (!played && burstRef.current.get(event) === next) burstRef.current.delete(event);
+        },
+      );
+    },
+    [sessionsRef],
+  );
 
   const replayPending = useCallback(
     (list: readonly SessionResponse[], now: number) => {
