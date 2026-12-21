@@ -37,8 +37,6 @@ export interface AgentProfile {
   card_aliases: Partial<Record<CardKind, string[]>>;
   special_titles: {
     skill_names: string[];
-    schedule_names: string[];
-    harness_names: string[];
     workflow_names: string[];
   };
   /** JS RegExp source matched against a tool's file path; null means the agent has no memory files. */
@@ -53,7 +51,7 @@ export interface AgentProfile {
 
 /** Kind-only dispatch, for a missing profile (an older daemon) or outside a session. */
 export const DEFAULT_AGENT_PROFILE: AgentProfile = {
-  v: 1,
+  v: 2,
   key: "default",
   parent_meta_namespaces: [],
   clear_aliases: [],
@@ -71,7 +69,7 @@ export const DEFAULT_AGENT_PROFILE: AgentProfile = {
   mcp_prefixes: ["mcp__"],
   mcp_title_separator: null,
   card_aliases: {},
-  special_titles: { skill_names: [], schedule_names: [], harness_names: [], workflow_names: [] },
+  special_titles: { skill_names: [], workflow_names: [] },
   memory_path_regex: null,
   mobile_monitor_only: false,
   free_text_options: null,
@@ -80,7 +78,7 @@ export const DEFAULT_AGENT_PROFILE: AgentProfile = {
 
 /** The profile when its `v` is known, else the default. */
 export function usableAgentProfile(profile: AgentProfile | null | undefined): AgentProfile {
-  return profile?.v === 1 ? profile : DEFAULT_AGENT_PROFILE;
+  return profile?.v === 2 ? profile : DEFAULT_AGENT_PROFILE;
 }
 
 /** Mirror of `AgentProfile::is_clear_command` in src/acp/agent_profiles.rs. */

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use super::elicitations::{ElicitationAnswer, ElicitationKind};
 use super::state::{
     notice_id, rate_limit_from_agent_text, DiffComment, DiffPreview, Event, PromptHandoffFailure,
-    ToolCall, ToolOutputBlock, ARGS_CUT_MARKER,
+    ToolCall, ToolOutputBlock, ToolPresentation, ARGS_CUT_MARKER,
 };
 use crate::daemon::PromptAttachmentRef;
 
@@ -782,7 +782,7 @@ impl TranscriptModel {
                 let mut deltas = if start_held {
                     Vec::new()
                 } else {
-                    self.ensure_tool_start(tool_call_id, None, None, None, *completed_at, None)
+                    self.ensure_tool_start(tool_call_id, ToolUpdate::default(), *completed_at)
                 };
                 self.turn_has_output = true;
                 let mut row = self.completion_row(seq, tool_call_id, *is_error, content);
@@ -807,14 +807,33 @@ impl TranscriptModel {
                 prompt,
                 started_at,
                 diffs,
-            } => self.on_tool_updated(
-                tool_call_id,
-                title.as_deref(),
-                args_preview.as_deref(),
-                prompt.as_deref(),
-                *started_at,
-                diffs.as_deref(),
-            ),
+                parent_tool_call_id,
+                tool_presentation,
+            } => {
+                let parent = parent_tool_call_id.as_deref();
+                let adopted = parent.is_some_and(|p| self.adopt_tool_parent(tool_call_id, p));
+                let mut deltas = self.on_tool_updated(
+                    tool_call_id,
+                    ToolUpdate {
+                        title: title.as_deref(),
+                        args_preview: args_preview.as_deref(),
+                        prompt: prompt.as_deref(),
+                        // A non-empty diff list replaces wholesale; none or empty keeps earlier diffs.
+                        diffs: diffs.as_deref().filter(|d| !d.is_empty()),
+                        presentation: tool_presentation.as_ref(),
+                    },
+                    *started_at,
+                );
+                // The start may have been synthesized just now.
+                if let Some(idx) = parent
+                    .filter(|_| !adopted)
+                    .filter(|p| self.adopt_tool_parent(tool_call_id, p))
+                    .and(self.find_tool_start(tool_call_id))
+                {
+                    deltas.push(patch(&self.rows[idx]));
+                }
+                deltas
+            }
             Event::ElicitationRequested { elicitation } => {
                 let (Some(tool_call_id), ElicitationKind::Form { .. }) =
                     (elicitation.tool_call_id.as_ref(), &elicitation.kind)
@@ -1069,11 +1088,8 @@ impl TranscriptModel {
     fn on_tool_updated(
         &mut self,
         tool_call_id: &str,
-        title: Option<&str>,
-        args_preview: Option<&str>,
-        prompt: Option<&str>,
+        update: ToolUpdate,
         started_at: Option<Timestamp>,
-        diffs: Option<&[DiffPreview]>,
     ) -> Vec<TranscriptDelta> {
         if self.elicitation_tool_ids.contains(tool_call_id)
             || (matches!(
@@ -1083,15 +1099,10 @@ impl TranscriptModel {
         {
             return Vec::new();
         }
-        // A non-empty diff list replaces wholesale; none or empty keeps earlier diffs.
-        let diffs = diffs.filter(|d| !d.is_empty());
         let synthesized = self.ensure_tool_start(
             tool_call_id,
-            title,
-            args_preview,
-            prompt,
+            update,
             started_at.unwrap_or_else(|| self.clock()),
-            diffs,
         );
         if !synthesized.is_empty() {
             return synthesized;
@@ -1100,25 +1111,27 @@ impl TranscriptModel {
             .find_tool_start(tool_call_id)
             .expect("tool_start present");
         let row = &mut self.rows[idx];
-        if let Some(title) = title {
+        if let Some(title) = update.title {
             row.text = title.to_string();
         }
         if let Some(tool) = row.tool.as_mut() {
-            if let Some(title) = title {
+            if let Some(title) = update.title {
                 tool.name = title.to_string();
             }
-            if let Some(args_preview) = args_preview {
-                if prompt.is_some() || !args_preview.ends_with(ARGS_CUT_MARKER) {
-                    tool.prompt = prompt.map(str::to_string);
+            if let Some(args_preview) = update.args_preview {
+                if update.prompt.is_some() || !args_preview.ends_with(ARGS_CUT_MARKER) {
+                    tool.prompt = update.prompt.map(str::to_string);
                 }
                 tool.args_preview = args_preview.to_string();
             }
             if let Some(started_at) = started_at {
                 tool.started_at = started_at;
             }
-            if let Some(diffs) = diffs {
+            if let Some(diffs) = update.diffs {
                 tool.diffs = diffs.to_vec();
             }
+            tool.tool_presentation =
+                ToolPresentation::merged(update.presentation, tool.tool_presentation.as_ref());
         }
         vec![patch(row)]
     }
@@ -1132,11 +1145,8 @@ impl TranscriptModel {
     fn ensure_tool_start(
         &mut self,
         tool_call_id: &str,
-        name: Option<&str>,
-        args_preview: Option<&str>,
-        prompt: Option<&str>,
+        update: ToolUpdate,
         started_at: Timestamp,
-        diffs: Option<&[DiffPreview]>,
     ) -> Vec<TranscriptDelta> {
         if self.find_tool_start(tool_call_id).is_some() {
             return Vec::new();
@@ -1144,18 +1154,20 @@ impl TranscriptModel {
         self.track_tool_start(tool_call_id, false);
         self.turn_has_output = true;
         let tool = ToolCall {
-            prompt: prompt.map(str::to_string),
+            prompt: update.prompt.map(str::to_string),
             id: tool_call_id.to_string(),
-            name: name
+            name: update
+                .title
                 .filter(|n| !n.is_empty())
                 .unwrap_or(PLACEHOLDER_TOOL_NAME)
                 .to_string(),
             kind: "other".to_string(),
-            args_preview: args_preview.unwrap_or_default().to_string(),
+            args_preview: update.args_preview.unwrap_or_default().to_string(),
             started_at,
             parent_tool_call_id: None,
             memory_recall: None,
-            diffs: diffs.map(<[_]>::to_vec).unwrap_or_default(),
+            tool_presentation: update.presentation.cloned(),
+            diffs: update.diffs.map(<[_]>::to_vec).unwrap_or_default(),
         };
         vec![self.append(tool_start_row(tool))]
     }
@@ -1213,7 +1225,7 @@ impl TranscriptModel {
             let buffered = tool.finish().text;
             let id = id.clone();
             if self.prior_rows_unseen {
-                deltas.extend(self.ensure_tool_start(&id, None, None, None, now, None));
+                deltas.extend(self.ensure_tool_start(&id, ToolUpdate::default(), now));
             }
             let mut row = TranscriptRow::new(
                 format!("stopped-{id}-{seq}"),
@@ -1352,6 +1364,20 @@ impl TranscriptModel {
         }
     }
 
+    /// Sets the parent of a started tool that has none; a claimed parent stays.
+    fn adopt_tool_parent(&mut self, tool_call_id: &str, parent: &str) -> bool {
+        let Some(idx) = self.find_tool_start(tool_call_id) else {
+            return false;
+        };
+        match self.rows[idx].tool.as_mut() {
+            Some(tool) if tool.parent_tool_call_id.is_none() => {
+                tool.parent_tool_call_id = Some(parent.to_string());
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn find_tool_start(&self, tool_call_id: &str) -> Option<usize> {
         self.rows.iter().position(|r| {
             r.kind == TranscriptRowKind::ToolStart
@@ -1456,6 +1482,10 @@ pub(crate) fn merge_tool_start(prev: &ToolCall, incoming: &ToolCall) -> ToolCall
             .memory_recall
             .clone()
             .or_else(|| prev.memory_recall.clone()),
+        tool_presentation: ToolPresentation::merged(
+            incoming.tool_presentation.as_ref(),
+            prev.tool_presentation.as_ref(),
+        ),
         diffs: (if incoming.diffs.is_empty() {
             &prev.diffs
         } else {
@@ -1537,6 +1567,7 @@ fn placeholder_start(row: &TranscriptRow) -> Option<TranscriptRow> {
         started_at: row.at,
         parent_tool_call_id: None,
         memory_recall: None,
+        tool_presentation: None,
         diffs: Vec::new(),
     }))
 }
@@ -1588,6 +1619,11 @@ pub fn prepend_transcript_rows(rows: &mut Vec<TranscriptRow>, older: Vec<Transcr
         // The placeholder carries the completion time, which would zero the duration.
         let mut merged = merge_tool_start(prev_tool, start);
         merged.started_at = start.started_at;
+        // The newer header wins; the older page's start is the earlier frame.
+        merged.tool_presentation = ToolPresentation::merged(
+            prev_tool.tool_presentation.as_ref(),
+            start.tool_presentation.as_ref(),
+        );
         let mut row = prev.clone();
         row.text = merged.name.clone();
         row.at = merged.started_at;
@@ -1674,6 +1710,16 @@ pub fn patch_transcript_row(rows: &mut Vec<TranscriptRow>, row: TranscriptRow) {
     }
 }
 
+/// The late fields of a `ToolCallUpdated`.
+#[derive(Default, Clone, Copy)]
+struct ToolUpdate<'a> {
+    title: Option<&'a str>,
+    args_preview: Option<&'a str>,
+    prompt: Option<&'a str>,
+    diffs: Option<&'a [DiffPreview]>,
+    presentation: Option<&'a ToolPresentation>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1696,6 +1742,7 @@ mod tests {
             started_at: at(100),
             parent_tool_call_id: None,
             memory_recall: None,
+            tool_presentation: None,
             diffs: Vec::new(),
         }
     }
@@ -1861,7 +1908,31 @@ mod tests {
             args_preview: args.map(Into::into),
             started_at: None,
             diffs,
+            parent_tool_call_id: None,
+            tool_presentation: None,
         }
+    }
+
+    #[test]
+    fn updated_parent_survives_a_synthesized_tool_start() {
+        let mut m = TranscriptModel::new();
+        let event = Event::ToolCallUpdated {
+            tool_call_id: "t1".into(),
+            title: Some("Bash".into()),
+            args_preview: None,
+            prompt: None,
+            started_at: None,
+            diffs: None,
+            parent_tool_call_id: Some("p1".into()),
+            tool_presentation: None,
+        };
+        let deltas = m.apply_event(1, &event);
+        let parent_of = |r: &TranscriptRow| r.tool.as_ref().unwrap().parent_tool_call_id.clone();
+        assert_eq!(parent_of(&m.rows()[0]).as_deref(), Some("p1"));
+        let Some(TranscriptDelta::Patch { row, .. }) = deltas.last() else {
+            panic!("expected a trailing patch: {deltas:?}");
+        };
+        assert_eq!(parent_of(row).as_deref(), Some("p1"));
     }
 
     fn content(id: &str, text: &str) -> Event {
@@ -2073,6 +2144,8 @@ mod tests {
                 prompt: None,
                 started_at: None,
                 diffs: None,
+                parent_tool_call_id: None,
+                tool_presentation: None,
             }),
             vec![
                 caps.clone(),

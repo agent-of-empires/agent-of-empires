@@ -154,7 +154,7 @@ reachable, because that forwarder serves plugin endpoints only.
 Every tool declares an `outputSchema` and returns `structuredContent`. A refusal is a
 tool error (`isError`) whose `structuredContent` carries a `code`, such as
 `read_only`, `not_found`, `not_running`, `busy` (retryable), `invalid_request`,
-`waiting` (a terminal pane shows a dialog), `input_line_busy` (a terminal agent's input box holds a person's unsent text), `agent_blocked` (the agent's plugin declaration matched a dialog of its own on the screen), `send_failed`, `internal`, `no_parent`, `parent_not_found`, `parent_sandboxed`, `out_of_scope` (a scoped credential reached beyond its access level) or
+`waiting` (a terminal pane shows a dialog, or a plugin-owned Session's visible rows could not be read), `input_line_busy` (a terminal agent's input box holds a person's unsent text), `agent_blocked` (the agent's plugin declaration matched a dialog of its own on the screen), `send_failed`, `internal`, `no_parent`, `parent_not_found`, `parent_sandboxed`, `out_of_scope` (a scoped credential reached beyond its access level) or
 `hooks_need_trust`, and a `message`.
 An omitted `sandbox` follows the project's own setting, then
 `sandbox.enabled_by_default`, when a container runtime is available.
@@ -200,7 +200,7 @@ response carries the sign-in. All of it answers `403` in CityHall mode.
 | `GET /api/speech/models` | `{"models": [...]}`, as the Speech server lists them. |
 | `PUT /api/speech` | Body `{"provider": "own" \| "openai" \| "elevenlabs" \| "xai", "address"?, "model"?, "sign_in"?}`. `sign_in` is `{"kind": "none"}`, `{"kind": "key", "key"}`, `{"kind": "basic", "user", "password"}` or `{"kind": "header", "name", "value"}`; without it the saved one is kept while provider and address stay the same. An address needs no scheme, port or `/v1`. The connection is tested and saved only when it works: `{"connection", "seconds"}`. Needs an elevated session and a read-write Daemon. |
 | `DELETE /api/speech` | Forgets the connection and its sign-in (`204`). Same requirements as `PUT`. |
-| `POST /api/speech/transcriptions` | The body is a WAV file of at most 10 MB. `AoE-Speech-Hints` may carry words to expect, one per line, percent-encoded. Answers `{"text"}`. Nothing of the recording, the hints or the text is stored or logged. Refused on a read-only Daemon. |
+| `POST /api/speech/transcriptions` | The body is a WAV file of at most 10 MB. `AoE-Speech-Hints` may carry words to expect, one per line, percent-encoded. `AoE-Speech-Provider` may name the `provider` the recording began with; once another one is connected, the request is refused with `speech_changed` and no sound leaves the Daemon. Answers `{"text"}`. Nothing of the recording, the hints or the text is stored or logged. Refused on a read-only Daemon. |
 
 ElevenLabs bills a request with hints higher, by about a quarter
 ([price list](https://elevenlabs.io/pricing/api), "Keyterm prompting").
@@ -210,8 +210,9 @@ Over plain `http` the Daemon connects only to this computer, a private network o
 Speech failures carry an `AoE-Error-Code`: `speech_not_configured`, `speech_address_refused`,
 `speech_sign_in_refused` (also when the server wants a sign-in and none was given),
 `speech_unreachable`, `speech_failed`, `speech_changed` (the connection was changed or forgotten
-while a new one was tested) or `speech_busy` (too many recordings are waiting). Two failures are
-named only in the body: `not_wav` (`415`) and `speech_store_failed` (`500`).
+while a new one was tested, or changed during a recording) or `speech_busy` (too many recordings
+are waiting). Two failures are named only in the body: `not_wav` (`415`) and `speech_store_failed`
+(`500`).
 
 ## MCP server login
 
@@ -1136,7 +1137,8 @@ going; if it is still there at the end, nothing is typed and the code is
 `input_line_busy`. A plugin agent integration that declares
 `launch.blocked_markers` can report `agent_blocked` instead, when one of those
 markers and not a recognised dialog appears on the screen; answer it in the
-terminal and send the prompt yourself. The code is
+terminal and send the prompt yourself. The same code reports an initial prompt
+held back because a plugin-owned Session's visible rows could not be read. The code is
 absent for every other failure, which has only the message. A failed terminal prompt is not retried, unless
 persisting the error fails: the error then lives only in memory and a daemon
 restart retries the prompt. A consumed turn whose clear cannot be persisted is suppressed until a daemon restart, which can retype it. A crash between delivery and bookkeeping can

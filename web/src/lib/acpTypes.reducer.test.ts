@@ -7,6 +7,7 @@ import {
   emptyAcpState,
   isVisiblyBusy,
   mergeSnapshotRows,
+  mergeToolPresentation,
   patchServerRow,
   MAX_FINISHED_BACKGROUND_TASKS,
   shellTasks,
@@ -415,5 +416,16 @@ describe("mergeSnapshotRows", () => {
     const merged = mergeSnapshotRows([msg("c", "full")], [msg("a"), msg("c", "partial"), msg("d")], true);
     expect(ids(merged)).toEqual(["c", "d"]);
     expect(merged[0]!.text).toBe("full");
+  });
+});
+
+describe("mergeToolPresentation", () => {
+  const agent = { label: "agent" };
+  const synthesized = { label: "synth", synthesized: true as const };
+  it("lets the newer header win, but never a synthesized one over the agent's", () => {
+    expect(mergeToolPresentation({ label: "new" }, agent)).toEqual({ label: "new" });
+    expect(mergeToolPresentation(synthesized, agent)).toBe(agent);
+    expect(mergeToolPresentation(synthesized, synthesized)).toBe(synthesized);
+    expect(mergeToolPresentation(undefined, agent)).toBe(agent);
   });
 });

@@ -689,6 +689,7 @@ impl Instance {
         if launch.prior.matches(self) || launch.launched.matches(self) {
             self.adopt_conversation_state(launch.launched.clone());
             self.capture_started_at = launch.capture_started_at;
+            self.launch_declaration = launch.launch_declaration;
             self.finalize_launch_with_store(
                 session.name(),
                 storage,
@@ -704,6 +705,7 @@ impl Instance {
                 LifecycleReservationError::Superseded
             );
             self.capture_started_at = launch.capture_started_at;
+            self.launch_declaration = launch.launch_declaration;
             self.maybe_start_poller_since_in(CaptureStorage::Scoped(storage))?;
         }
         if self.lifecycle_reservation_is_owned(LifecycleOperation::Launch, key.generation) {
@@ -796,7 +798,7 @@ impl Instance {
     ) -> std::result::Result<(LaunchSidOutcome, resume::LaunchProbe), Box<resume::LaunchFailure>>
     {
         let prior_capture_started_at = self.capture_started_at;
-        let mut prior_executable = None;
+        let mut prior_launch = None;
         let mut born = None;
         let result: Result<(LaunchSidOutcome, resume::LaunchProbe)> = (|| {
             let profile = storage.storage().profile();
@@ -922,7 +924,10 @@ impl Instance {
                     None,
                     &crate::tmux::TmuxCommandDeadline::new(),
                 )?;
-                prior_executable = Some(self.launch_executable.take());
+                prior_launch = Some((
+                    self.launch_executable.take(),
+                    self.launch_declaration.take(),
+                ));
                 self.apply_prepared_launch_state(&mut prepared, omp_capture_metadata.as_ref());
                 prepared.launch_env.pane.push(tmux::PaneEnvMutation::set(
                     crate::tmux::env::AOE_TERMINAL_HANDOFF_ID_KEY.to_owned(),
@@ -942,6 +947,7 @@ impl Instance {
                         || prepared.require_conversation_publication,
                     receipt: None,
                     birth_inventory: Some(birth_inventory),
+                    launch_declaration: self.launch_declaration.clone(),
                 })
             } else {
                 None
@@ -1099,6 +1105,7 @@ impl Instance {
                     launched: self.published_launch_conversation(),
                     capture_started_at: self.capture_started_at,
                     launch_executable: self.launch_executable.clone(),
+                    launch_declaration: self.launch_declaration.clone(),
                     omp_capture_metadata: omp_capture_metadata.clone(),
                 };
                 storage.update(|rows, _| {
@@ -1145,8 +1152,9 @@ impl Instance {
                 None => {
                     self.adopt_conversation_state(prior);
                     self.capture_started_at = prior_capture_started_at;
-                    if let Some(executable) = prior_executable {
+                    if let Some((executable, declaration)) = prior_launch {
                         self.launch_executable = executable;
+                        self.launch_declaration = declaration;
                     }
                     None
                 }
@@ -1190,6 +1198,7 @@ impl Instance {
         }
         self.capture_started_at = checkpoint.capture_started_at;
         self.launch_executable = checkpoint.launch_executable;
+        self.launch_declaration = checkpoint.launch_declaration;
         if !checkpoint.launched.matches(self) {
             self.adopt_conversation_state(checkpoint.launched);
             self.finalize_launch_with_store(
@@ -1227,6 +1236,7 @@ impl Instance {
             .filter(|execution| execution.inputs.container.is_none())
             .map(|execution| execution.program.clone());
         self.sandbox_launch = prepared.sandbox_launch.take();
+        self.launch_declaration = prepared.launch_declaration.take();
         if let Some(execution) = prepared.execution.take() {
             let attested = self.attested_claude_store_route(&execution);
             let container_cwd = execution
@@ -1602,6 +1612,7 @@ mod tests {
                 expected_prior_omp_generation: None,
                 execution: None,
                 sandbox_launch: launched.clone(),
+                launch_declaration: None,
                 require_conversation_publication: false,
             };
             inst.apply_prepared_launch_state(&mut prepared, None);

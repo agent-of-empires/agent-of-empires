@@ -1617,6 +1617,7 @@ fn profile_consent_lines(profile: &AgentProfileDeclaration) -> Vec<String> {
     .collect();
     let cards = &profile.card_aliases;
     let titles = &profile.special_titles;
+    let presented: Vec<String> = profile.tool_presentations.keys().cloned().collect();
     let mut lines = vec![format!(
         "  profile: {}",
         if flags.is_empty() {
@@ -1637,9 +1638,8 @@ fn profile_consent_lines(profile: &AgentProfileDeclaration) -> Vec<String> {
         ("fetch cards", &cards.fetch),
         ("think cards", &cards.think),
         ("skill titles", &titles.skill_names),
-        ("schedule titles", &titles.schedule_names),
-        ("harness titles", &titles.harness_names),
         ("workflow titles", &titles.workflow_names),
+        ("tool card headers", &presented),
     ] {
         if !values.is_empty() {
             lines.push(format!(
@@ -1723,7 +1723,7 @@ pub fn hook_declaring_tools(registry: &super::PluginRegistry) -> Vec<String> {
 /// makes the name ambiguous.
 pub(super) fn install_pane_rules(registry: &super::PluginRegistry) {
     let mut claims: HashMap<&str, usize> = HashMap::new();
-    let mut declared: Vec<(&str, Vec<crate::tmux::detect::DeclaredRule>)> = Vec::new();
+    let mut declared: Vec<(&str, &str, Vec<crate::tmux::detect::DeclaredRule>)> = Vec::new();
     for plugin in registry.active() {
         for entry in &plugin.manifest.agent_integrations {
             if entry.command.is_none()
@@ -1741,14 +1741,14 @@ pub(super) fn install_pane_rules(registry: &super::PluginRegistry) {
                 continue;
             };
             let rules = pane.iter().filter_map(pane_rule).collect();
-            declared.push((entry.tool.as_str(), rules));
+            declared.push((entry.tool.as_str(), plugin.id(), rules));
         }
     }
     crate::tmux::detect::install_declared_pane_rules(
         declared
             .into_iter()
-            .filter(|(tool, _)| claims[tool] == 1)
-            .map(|(tool, rules)| (tool.to_string(), rules))
+            .filter(|(tool, _, _)| claims[tool] == 1)
+            .map(|(tool, plugin, rules)| (tool.to_string(), plugin.to_string(), rules))
             .collect(),
     );
 }
@@ -1921,7 +1921,9 @@ fn custom_ownership(instance: &Instance, tool: &str) -> CustomOwnership {
 /// The repo layer is deliberately absent. Repo `custom_agents` merges to empty,
 /// so it cannot change ownership, while reading it opens a git repository per
 /// call and would let a malformed repo file fail a proven decision closed.
-fn effective_config(instance: &Instance) -> Result<std::sync::Arc<crate::session::Config>, ()> {
+pub(crate) fn effective_config(
+    instance: &Instance,
+) -> Result<std::sync::Arc<crate::session::Config>, ()> {
     config_for_profile(&instance.effective_profile())
 }
 
@@ -2609,7 +2611,7 @@ pub fn respond(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     use std::time::SystemTime;
@@ -2716,6 +2718,139 @@ contains = "working"
             crate::session::Status::Waiting,
             "a one-shot capture reads the same declared rules"
         );
+    }
+
+    pub(crate) fn takeover_plugin(
+        id: &str,
+        tool: &str,
+        enabled: bool,
+        pane_rules: bool,
+    ) -> Vec<super::super::LoadedPlugin> {
+        let detection = if pane_rules {
+            r#"
+[agent_integrations.detection]
+mode = "native_or_pane"
+[[agent_integrations.detection.pane]]
+status = "running"
+contains = "plugin-says-busy"
+"#
+        } else {
+            ""
+        };
+        let mut plugins = pane_rule_plugins(&[(id, "")]);
+        plugins[0].manifest = toml::from_str(&format!(
+            r#"
+id = "{id}"
+name = "Takeover"
+version = "1.0.0"
+api_version = 39
+capabilities = ["session.integration"]
+[[agent_integrations]]
+tool = "{tool}"
+command = "{tool}-next"
+provider_versions = [">=1.0.0"]
+[agent_integrations.launch]
+{detection}
+"#
+        ))
+        .unwrap();
+        plugins[0].enabled = enabled;
+        plugins
+    }
+
+    /// A takeover's pane rules read a Session only while its recorded owner matches the
+    /// approved, enabled declaration; every other Session keeps core's detector.
+    #[test]
+    #[serial_test::serial(hook_base)]
+    fn declared_rules_read_only_the_sessions_their_plugin_launched() {
+        use crate::session::Status;
+        let temp = tempfile::tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let declaration = |plugin: &str, command: &str| {
+            Some(crate::session::LaunchDeclaration {
+                plugin: plugin.into(),
+                command: command.into(),
+            })
+        };
+        for tool in ["claude", "omp"] {
+            let next = declaration("aoe.takeover", &format!("{tool}-next"));
+            // (case, recorded declaration, plugin enabled, pane rules declared, declared rules read)
+            for (case, recorded, enabled, pane_rules, wins) in [
+                ("matching owner", next.clone(), true, true, true),
+                ("no owner", None, true, true, false),
+                ("plugin disabled", next.clone(), false, true, false),
+                (
+                    "command changed",
+                    declaration("aoe.takeover", "x"),
+                    true,
+                    true,
+                    false,
+                ),
+                (
+                    "another plugin",
+                    declaration("aoe.other", &format!("{tool}-next")),
+                    true,
+                    true,
+                    false,
+                ),
+                ("no pane rules", next.clone(), true, false, false),
+            ] {
+                let plugins = takeover_plugin("aoe.takeover", tool, enabled, pane_rules);
+                let _registry = super::super::install_test_registry(plugins);
+                let mut instance = Instance::new(case, "/tmp");
+                instance.tool = tool.into();
+                instance.launch_declaration = recorded;
+                let screen = "plugin-says-busy";
+                let status =
+                    crate::tmux::detect_status_from_content_for(&instance, "", screen, tool);
+                assert_eq!(status == Status::Running, wins, "{tool}: {case}");
+                assert_eq!(
+                    crate::tmux::detect_status_from_content_in("", screen, tool),
+                    Status::Idle,
+                    "{tool}: a tool name alone never lets a declaration outrank core"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[serial_test::serial(hook_base)]
+    fn only_a_takeover_launch_records_an_owner() {
+        let temp = tempfile::tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
+        for (tool, plugin, id, want) in [
+            (
+                "claude",
+                takeover_plugin("aoe.takeover", "claude", true, false),
+                "aoe.takeover",
+                true,
+            ),
+            (
+                "omp",
+                takeover_plugin("aoe.takeover", "omp", true, false),
+                "aoe.takeover",
+                true,
+            ),
+            (
+                "helper",
+                pane_rule_plugins(&[("acme.panes", "")]),
+                "acme.panes",
+                false,
+            ),
+            ("claude", Vec::new(), "", false),
+        ] {
+            let _registry = super::super::install_test_registry(plugin);
+            let mut instance = Instance::new("owner", "/tmp");
+            instance.tool = tool.into();
+            let expected = want.then(|| crate::session::LaunchDeclaration {
+                plugin: id.into(),
+                command: format!("{tool}-next"),
+            });
+            let owner = instance
+                .declared_agent()
+                .and_then(|declared| instance.launch_owner(&declared));
+            assert_eq!(owner, expected, "{tool}");
+        }
     }
 
     #[test]
@@ -4507,7 +4642,7 @@ api_version = 36
                 display_name: "claude".into(),
                 proxy: AcpProxy {
                     command: "bin/proxy".into(),
-                    protocol_version: 1,
+                    protocol_version: 2,
                     primitive_schema_version: 3,
                 },
                 adapter: None,
@@ -4596,7 +4731,7 @@ api_version = 36
                 display_name: "Helper\u{202e}".into(),
                 proxy: AcpProxy {
                     command: "bin/pro\u{1b}xy".into(),
-                    protocol_version: 1,
+                    protocol_version: 2,
                     primitive_schema_version: 3,
                 },
                 adapter: Some(AcpAdapter {
@@ -4751,7 +4886,7 @@ api_version = 36
                 display_name: tool.into(),
                 proxy: AcpProxy {
                     command: "bin/proxy".into(),
-                    protocol_version: 1,
+                    protocol_version: 2,
                     primitive_schema_version: 3,
                 },
                 adapter: None,

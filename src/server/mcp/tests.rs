@@ -1971,6 +1971,7 @@ fn approval_requested(
                 started_at: crate::time::Timestamp::now(),
                 parent_tool_call_id: None,
                 memory_recall: None,
+                tool_presentation: None,
                 diffs: Vec::new(),
             },
             destructive: false,
@@ -2182,11 +2183,13 @@ async fn approvals_are_listed_and_settled_by_nonce() {
             option_id: "red".into(),
             name: "Red".into(),
             kind: ApprovalOptionKind::AllowOnce,
+            preview: None,
         },
         ApprovalOption {
             option_id: "blue".into(),
             name: "Blue".into(),
             kind: ApprovalOptionKind::AllowOnce,
+            preview: None,
         },
     ];
     let nonces = ["n-allow", "n-always", "n-deny", "n-choice"];

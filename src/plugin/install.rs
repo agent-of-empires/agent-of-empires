@@ -4737,7 +4737,7 @@ mod tests {
                 display_name: "Helper".into(),
                 proxy: AcpProxy {
                     command: "bin/proxy".into(),
-                    protocol_version: 1,
+                    protocol_version: 2,
                     primitive_schema_version: 3,
                 },
                 adapter: Some(AcpAdapter {

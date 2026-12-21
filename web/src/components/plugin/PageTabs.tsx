@@ -16,7 +16,7 @@ const MENU_MARGIN = 12;
 
 const COUNT = "shrink-0 font-mono text-[11px] md:text-meta tabular-nums text-text-dim";
 
-/** A phone's title pill, as TopBar draws a Session's. */
+/** A phone's title pill, as TopBar draws a sidebar page's heading. */
 const PILL = "rounded-full float-control";
 
 const faceClass = (compact: boolean) =>

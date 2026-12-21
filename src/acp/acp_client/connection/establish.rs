@@ -110,10 +110,13 @@ pub(super) struct EstablishCtx {
     pub(super) carried_prompts: CarriedPrompts,
 }
 
-/// Whether the agent is proxied, or why its hello is unacceptable. A launched
-/// proxy must send a hello naming its own plugin and fronting a compatible
-/// adapter; with none launched, a hello is accepted as announced.
-fn proxy_verdict(expected: Option<&ProxySpec>, init: &InitializeResponse) -> Result<bool, String> {
+/// The hello of a proxied agent, or why it is unacceptable. A launched proxy
+/// must send a hello naming its own plugin and fronting a compatible adapter;
+/// with none launched, a hello is accepted as announced.
+fn proxy_verdict(
+    expected: Option<&ProxySpec>,
+    init: &InitializeResponse,
+) -> Result<Option<aoe_meta::ProxyHello>, String> {
     let hello = init
         .meta
         .as_ref()
@@ -122,7 +125,7 @@ fn proxy_verdict(expected: Option<&ProxySpec>, init: &InitializeResponse) -> Res
         .map_err(|e| e.to_string())?
         .flatten();
     let Some(spec) = expected else {
-        return Ok(hello.is_some());
+        return Ok(hello);
     };
     let hello = hello.ok_or("the launched proxy sent no hello")?;
     if hello.plugin_id != spec.plugin_id {
@@ -132,10 +135,10 @@ fn proxy_verdict(expected: Option<&ProxySpec>, init: &InitializeResponse) -> Res
         ));
     }
     spec.compat.check(init.agent_info.as_ref())?;
-    Ok(true)
+    Ok(Some(hello))
 }
 
-/// Whether the agent is proxied, or the typed refusal. The proxy verdict comes
+/// The proxy's hello when the agent is proxied, or the typed refusal. The proxy verdict comes
 /// first so its failure policy sees every hello failure, even when the adapter
 /// would also fail the generic compatibility check.
 fn vet_initialize(
@@ -144,8 +147,8 @@ fn vet_initialize(
     adapter_compat: Option<&DeclaredCompat>,
     init: &InitializeResponse,
     label: &str,
-) -> Result<bool, IncompatibleAgentError> {
-    let proxied = proxy_verdict(proxy, init).map_err(|reason| {
+) -> Result<Option<aoe_meta::ProxyHello>, IncompatibleAgentError> {
+    let hello = proxy_verdict(proxy, init).map_err(|reason| {
         warn!(
             target: "acp.protocol",
             session = %label,
@@ -174,7 +177,7 @@ fn vet_initialize(
             message,
         }
     })?;
-    Ok(proxied)
+    Ok(hello)
 }
 
 /// `Ok(None)` when the agent failed the compatibility check; the typed error
@@ -209,14 +212,14 @@ pub(super) async fn establish(
 
     // The supervisor mirrors the typed error into events; a clean return
     // keeps the outer cleanup from adding a generic startup error.
-    let proxied = match vet_initialize(
+    let hello = match vet_initialize(
         ctx.expected_agent,
         ctx.proxy.as_ref(),
         ctx.adapter_compat.as_ref(),
         &init,
         &label,
     ) {
-        Ok(proxied) => proxied,
+        Ok(hello) => hello,
         Err(error) => {
             if let Some(tx) = ctx.ready_tx.lock().await.take() {
                 let _ = tx.send(Err(AcpError::IncompatibleAgent(Box::new(error))));
@@ -224,7 +227,11 @@ pub(super) async fn establish(
             return Ok(None);
         }
     };
-    for event in shared.aoe.begin_connection(proxied) {
+    let proxied = hello.is_some();
+    let handled = hello
+        .map(|hello| hello.handles.into_iter().collect())
+        .unwrap_or_default();
+    for event in shared.aoe.begin_connection(proxied, handled) {
         shared.emit(event).await;
     }
     if let Some(control) = ctx.control.as_ref().filter(|_| proxied) {
@@ -924,7 +931,7 @@ mod tests {
     #[test]
     fn a_proxied_adapter_is_held_to_its_declared_compat_not_its_command_policy() {
         let init: InitializeResponse = serde_json::from_str(
-            r#"{"protocolVersion":1,"agentCapabilities":{},"agentInfo":{"name":"acme","version":"0.0.1"},"_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":1,"primitive_schema_version":3}}}}"#,
+            r#"{"protocolVersion":1,"agentCapabilities":{},"agentInfo":{"name":"acme","version":"0.0.1"},"_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":2,"primitive_schema_version":3,"handles":[]}}}}"#,
         )
         .unwrap();
         let spec = |min: Option<&str>| ProxySpec {
