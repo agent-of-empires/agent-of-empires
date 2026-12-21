@@ -1376,7 +1376,7 @@ With `api_version >= 20`, `ui.notify` takes an optional `link: { "page", "value"
 - With `"toast": false`, only the devices get the message: no toast in the dashboard or the TUI. It is sent while the user has aoe in front of them too, as a system notification. It needs a `push`, and over the cap the message is lost.
 - Session pushes follow the active-device rule in [Push notifications](push-notifications.md): they go to the foreground dashboard device when it has a subscription, and to every subscribed device otherwise. Page and dashboard pushes go to every subscribed device.
 
-The reply is `{ "seq", "push" }`, without `seq` for `"toast": false`, with `push` being `"queued"` or `"rate_limited"`. `"queued"` does not promise delivery: nothing is sent while the user has aoe in front of them (unless `toast` is `false`), when they turned notifications off or [silenced the plugin](push-notifications.md#plugins), or in CityHall mode. The plugin is not told which. A malformed `push` is `invalid_params`.
+The reply is `{ "seq", "push" }`, without `seq` for `"toast": false`, with `push` being `"queued"` or `"rate_limited"`. `"queued"` does not promise delivery: nothing is sent while the user has aoe in front of them (unless `toast` is `false`), when they turned notifications off or [silenced the plugin](push-notifications.md#plugins), in CityHall mode, or when `session_id` names a hidden session (even with `toast` `false`). Hide holds back only the push, so a toast still shows. The plugin is not told which. A malformed `push` is `invalid_params`.
 
 A host before API 51 ignores `push` and only shows the message, so a plugin that can live with that does not have to raise its `api_version`. The same goes for `toast`, which a host before API 56 ignores.
 

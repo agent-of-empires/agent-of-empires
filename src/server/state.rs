@@ -435,7 +435,7 @@ pub struct AppState {
 }
 
 /// Whether a hide covers `inst`, its own or a hidden Group's above it, also while archived. A
-/// hidden Session plays no sound and sends no notification.
+/// hidden Session plays no sound and sends no push.
 pub(crate) fn hidden_in(inst: &Instance, profiles: &[crate::daemon::ProfileSnapshot]) -> bool {
     inst.is_hidden()
         || profiles
