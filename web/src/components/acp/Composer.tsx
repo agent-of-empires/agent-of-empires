@@ -741,7 +741,8 @@ export function Composer(props: Props) {
                     onSend={submitComposer}
                   />
                 )}
-                {scheduled && (
+                {/* A phone has no room for it beside Stop and the microphone: Send later waits for the turn to end. */}
+                {scheduled && !(phoneLayout && turnActive) && (
                   <SendLaterMenu
                     disabled={
                       !!props.blockedReason ||
