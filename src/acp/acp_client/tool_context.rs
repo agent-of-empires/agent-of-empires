@@ -7,6 +7,7 @@ use crate::acp::state::Event;
 use agent_client_protocol::v1::schema::{SessionUpdate, ToolCallStatus};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+use tracing::warn;
 
 pub(super) type ToolContextCache = Arc<std::sync::Mutex<ToolCallContextCache>>;
 
@@ -18,9 +19,9 @@ pub(super) struct ToolCallContextCache {
     insertion_order: VecDeque<String>,
     /// Wake tools only: their later updates may omit the title.
     wake_titles: HashMap<String, String>,
-    /// Calls with a start event and no completion yet, kept to the same limit.
+    /// Calls with a start event and no completion yet. Never evicted: a live
+    /// call must keep its marker, so completion and denial remove it.
     started: HashSet<String>,
-    started_order: VecDeque<String>,
 }
 
 impl ToolCallContextCache {
@@ -36,15 +37,11 @@ impl ToolCallContextCache {
     }
 
     fn record_started(&mut self, tool_call_id: String) {
-        if !self.started.insert(tool_call_id.clone()) {
-            return;
-        }
-        self.started_order.push_back(tool_call_id);
-        while self.started.len() > TOOL_CONTEXT_CACHE_LIMIT {
-            let Some(oldest) = self.started_order.pop_front() else {
-                break;
-            };
-            self.started.remove(&oldest);
+        if self.started.insert(tool_call_id) && self.started.len() == TOOL_CONTEXT_CACHE_LIMIT + 1 {
+            warn!(
+                limit = TOOL_CONTEXT_CACHE_LIMIT,
+                "many tool calls are in flight"
+            );
         }
     }
 
@@ -58,7 +55,6 @@ impl ToolCallContextCache {
 
     pub(super) fn remove(&mut self, tool_call_id: &str) {
         self.started.remove(tool_call_id);
-        self.started_order.retain(|id| id != tool_call_id);
         self.raw_inputs.remove(tool_call_id);
         self.insertion_order.retain(|id| id != tool_call_id);
     }
@@ -237,6 +233,17 @@ pub(super) fn raw_input_for_tool_event(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn started_markers_outlive_the_cache_limit() {
+        let mut cache = ToolCallContextCache::default();
+        for i in 0..=TOOL_CONTEXT_CACHE_LIMIT {
+            cache.record_started(format!("t{i}"));
+        }
+        assert!(cache.is_started("t0"));
+        cache.remove("t0");
+        assert!(!cache.is_started("t0"));
+    }
 
     #[test]
     fn tool_context_cases() {
