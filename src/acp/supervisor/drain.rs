@@ -193,7 +193,7 @@ impl<S: BroadcastSink> Drain<S> {
                         reason: "rate_limited".into(),
                         initiator: None,
                     };
-                    let Ok(receipt) = self.publish_owned(&lease, &mut stop).await else {
+                    let Ok(receipt) = self.publish_owned(&lease, &mut stop, false).await else {
                         return;
                     };
                     stored = receipt.is_some_and(Persisted::wait);
@@ -293,10 +293,12 @@ impl<S: BroadcastSink> Drain<S> {
     }
 
     /// Fence publication with the installed worker or exact retained retirement custody.
+    /// `receipt` asks for the store's outcome; a `rate_limited` stop always has one.
     async fn publish_owned(
         &self,
         lease: &Lease,
         event: &mut Event,
+        receipt: bool,
     ) -> Result<Option<Persisted>, ()> {
         self.with_drain_writes(lease, 1, true, |workers, enqueue| {
             if let Some(handle) = workers.get_mut(&self.session_id) {
@@ -330,8 +332,8 @@ impl<S: BroadcastSink> Drain<S> {
                     lease.epoch(),
                 ));
             }
-            let receipt =
-                matches!(event, Event::Stopped { reason, .. } if reason == "rate_limited");
+            let receipt = receipt
+                || matches!(event, Event::Stopped { reason, .. } if reason == "rate_limited");
             enqueue(event, Some(lease.epoch()), receipt)
         })
         .await
@@ -421,6 +423,7 @@ impl<S: BroadcastSink> Drain<S> {
         let mut end = StreamEnd::default();
         let mut rate_limit_write = None;
         let mut established = false;
+        let mut children = Vec::new();
         let retirement = lease.retirement();
         loop {
             let _received = retirement.drain_event.lock().await;
@@ -458,11 +461,14 @@ impl<S: BroadcastSink> Drain<S> {
                 continue;
             }
             if let Event::AcpSessionAssigned { acp_session_id } = &event {
-                if let Some(pending) = self.context_reset.take() {
+                // The assignment clears a fork's markers, so its children must be stored first.
+                let mut failure = (!children.drain(..).all(Persisted::wait))
+                    .then(|| "Could not store the fork's subagent children".to_string());
+                if let Some(pending) = self.context_reset.take().filter(|_| failure.is_none()) {
                     let mut reset = Event::SessionContextReset {
                         reason: pending.reason,
                     };
-                    if self.publish_owned(lease, &mut reset).await.is_err() {
+                    if self.publish_owned(lease, &mut reset, false).await.is_err() {
                         end.superseded = true;
                         return (end, rate_limit_write);
                     }
@@ -479,35 +485,40 @@ impl<S: BroadcastSink> Drain<S> {
                             Some(&assigned),
                         )
                     }).await;
-                    let failure = match acknowledged {
+                    failure = match acknowledged {
                         Ok(Ok(())) => None,
                         Ok(Err(error)) => Some(error.to_string()),
                         Err(error) => Some(error.to_string()),
-                    };
-                    if let Some(error) = failure {
-                        let mut failure = Event::startup_error(format!(
-                            "Could not commit the isolated native context: {error}"
-                        ));
-                        if self.publish_owned(lease, &mut failure).await.is_err() {
-                            end.superseded = true;
-                            return (end, rate_limit_write);
-                        }
-                        end.startup_failed = true;
-                        let client = self
-                            .workers
-                            .lock()
-                            .await
-                            .get(&self.session_id)
-                            .filter(|handle| handle.lease == *lease)
-                            .map(|handle| Arc::clone(&handle.client));
-                        if let Some(client) = client {
-                            let _ = client.shutdown().await;
-                        }
+                    }
+                    .map(|error| format!("Could not commit the isolated native context: {error}"));
+                }
+                if let Some(error) = failure {
+                    let mut failure = Event::startup_error(error);
+                    if self
+                        .publish_owned(lease, &mut failure, false)
+                        .await
+                        .is_err()
+                    {
+                        end.superseded = true;
                         return (end, rate_limit_write);
                     }
+                    end.startup_failed = true;
+                    let client = self
+                        .workers
+                        .lock()
+                        .await
+                        .get(&self.session_id)
+                        .filter(|handle| handle.lease == *lease)
+                        .map(|handle| Arc::clone(&handle.client));
+                    if let Some(client) = client {
+                        let _ = client.shutdown().await;
+                    }
+                    return (end, rate_limit_write);
                 }
             }
-            match self.publish_owned(lease, &mut event).await {
+            let child = !established && matches!(event, Event::SubagentUpdated { .. });
+            match self.publish_owned(lease, &mut event, child).await {
+                Ok(Some(receipt)) if child => children.push(receipt),
                 Ok(Some(receipt)) => rate_limit_write = Some(receipt),
                 Ok(None) => {}
                 Err(()) => {
@@ -537,7 +548,7 @@ impl<S: BroadcastSink> Drain<S> {
                         .and_then(|record| record.degraded);
                     if let Some(name) = degraded {
                         let mut notice = proxy_degraded_notice(&name);
-                        if self.publish_owned(lease, &mut notice).await.is_err() {
+                        if self.publish_owned(lease, &mut notice, false).await.is_err() {
                             end.superseded = true;
                             return (end, rate_limit_write);
                         }
@@ -1029,7 +1040,7 @@ impl<S: BroadcastSink> Drain<S> {
                     MAX_RESPAWNS_IN_WINDOW,
                     RESTART_WINDOW.as_secs()
                 ));
-                if self.publish_owned(lease, &mut error).await.is_err() {
+                if self.publish_owned(lease, &mut error, false).await.is_err() {
                     return None;
                 }
             }
@@ -2806,6 +2817,54 @@ mod tests {
             !state.has_active_background_agent(),
             "the sidebar dot must not stay lit behind a stopped worker"
         );
+    }
+
+    /// Stores every event but a `SubagentUpdated`.
+    struct ChildWriteFails(Arc<VecSink>);
+
+    impl BroadcastSink for ChildWriteFails {
+        fn publish(&self, id: &str, seq: u64, event: &Event) {
+            self.0.publish(id, seq, event);
+        }
+        fn publish_persisted(&self, id: &str, seq: u64, event: &Event) -> bool {
+            self.publish(id, seq, event);
+            !matches!(event, Event::SubagentUpdated { .. })
+        }
+    }
+
+    /// A fork child that is not stored withholds the assignment, which would clear the fork's markers.
+    #[tokio::test]
+    async fn an_unstored_fork_child_withholds_the_assignment() {
+        let id = "s-child-unstored";
+        let sink = VecSink::new();
+        let sup = Supervisor::new(Arc::new(ChildWriteFails(sink.clone())));
+        let (tx, rx) = mpsc::channel(4);
+        let lease = sup.test_install_stdio(id).await;
+        let drain = sup.start_drain_task(id.into(), lease, rx, None);
+        let subagent = serde_json::from_value(serde_json::json!({
+            "session_id": "c1", "parent_session_id": "fork", "state": "idle"
+        }))
+        .unwrap();
+        let at = crate::time::Timestamp::now();
+        tx.send(Event::SubagentUpdated { subagent, at })
+            .await
+            .unwrap();
+        let assigned = Event::AcpSessionAssigned {
+            acp_session_id: "fork".into(),
+        };
+        tx.send(assigned).await.unwrap();
+        drop(tx);
+        tokio::time::timeout(Duration::from_secs(5), drain)
+            .await
+            .unwrap()
+            .unwrap();
+        let frames = sink.frames.lock().unwrap();
+        assert!(!frames
+            .iter()
+            .any(|(_, _, event)| matches!(event, Event::AcpSessionAssigned { .. })));
+        assert!(frames
+            .iter()
+            .any(|(_, _, event)| matches!(event, Event::AgentStartupError { .. })));
     }
 
     #[tokio::test]
