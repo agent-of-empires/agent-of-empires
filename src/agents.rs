@@ -2300,6 +2300,26 @@ pub fn resolve_default_tool(
         })
 }
 
+#[derive(Debug)]
+pub enum DefaultToolError {
+    Unresolved { name: String, held: Option<String> },
+    NoneAvailable(anyhow::Error),
+}
+
+pub fn resolve_session_default(
+    session: &crate::session::config::SessionConfig,
+    available: &[String],
+) -> Result<String, DefaultToolError> {
+    resolve_default_tool(session.default_tool.clone(), available)
+        .map_err(DefaultToolError::NoneAvailable)
+}
+
+pub fn session_default_or_configured(session: &crate::session::config::SessionConfig) -> String {
+    let available = crate::tmux::AvailableTools::detect_with_custom_agents(session);
+    resolve_default_tool(session.default_tool.clone(), available.available_list())
+        .unwrap_or_default()
+}
+
 pub fn install_hint(name: &str) -> Option<&'static str> {
     get_agent(name).map(|a| a.install_hint)
 }
@@ -2342,6 +2362,72 @@ mod tests {
             resolve_default_tool(None, &available).unwrap(),
             "antigravity"
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_session_default_resolves_to_the_agent_session_create_picks() {
+        let dir = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(dir.path());
+        crate::session::test_support::install_agent_plugin(
+            "acme.zz",
+            "id = \"acme.zz\"\nname = \"Z\"\nversion = \"0.1.0\"\napi_version = 21\n\
+             [[agent_integrations]]\ntool = \"zz\"\ncommand = \"zz\"\n\
+             [agent_integrations.launch]\naliases = [\"zz-helper\"]\n",
+        );
+        let available = vec!["first".to_string(), "second".to_string()];
+        let unresolved = |name: &str| Err((name.to_string(), None));
+        let custom_claude = Some(("Claude", "my-claude"));
+        let cases: [(Option<&str>, _, Result<String, (String, Option<String>)>); 9] = [
+            (Some("Claude"), None, Ok("claude".into())),
+            (Some("open-code"), None, Ok("opencode".into())),
+            (Some(" my-agent "), None, Ok("my-agent".into())),
+            (Some("Claude"), custom_claude, Ok("Claude".into())),
+            (Some("zz-helper"), None, Ok("zz".into())),
+            (Some(" "), None, Ok("first".into())),
+            (None, None, Ok("first".into())),
+            (Some(" nope "), None, unresolved("nope")),
+            (Some("empty-agent"), None, unresolved("empty-agent")),
+        ];
+        let mut mismatches = Vec::new();
+        for (default, extra, expected) in cases {
+            let mut session = crate::session::config::SessionConfig::default();
+            let base = [("my-agent", "my-agent --run"), ("empty-agent", " ")];
+            for (name, command) in base.into_iter().chain(extra) {
+                session.custom_agents.insert(name.into(), command.into());
+            }
+            session.default_tool = default.map(String::from);
+            let got = match resolve_session_default(&session, &available) {
+                Ok(tool) => Ok(tool),
+                Err(DefaultToolError::Unresolved { name, held }) => Err((name, held)),
+                Err(DefaultToolError::NoneAvailable(err)) => Err((format!("none: {err}"), None)),
+            };
+            if got != expected {
+                mismatches.push(format!("{default:?}: got {got:?}, want {expected:?}"));
+            }
+        }
+        assert!(mismatches.is_empty(), "{mismatches:#?}");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_default_shown_to_clients_is_the_agent_session_create_picks() {
+        let dir = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(dir.path());
+        let mut mismatches = Vec::new();
+        for (default, expected) in [("Claude", "claude"), ("nope", "nope")] {
+            let session = crate::session::config::SessionConfig {
+                default_tool: Some(default.into()),
+                ..Default::default()
+            };
+            let got = session_default_or_configured(&session);
+            if got != expected {
+                mismatches.push(format!("{default}: got {got:?}, want {expected:?}"));
+            }
+        }
+        assert!(mismatches.is_empty(), "{mismatches:#?}");
     }
 
     /// Debug builds contain the Fake Agent, but only the e2e harness may see it.
