@@ -59,20 +59,6 @@ export const OPENCODE_PROFILE = makeAgentProfile({
   },
 });
 
-/** An agent no code names: every wording, sign-in and hint on it comes from this declaration. */
-export const FAKE_AGENT_PROFILE = makeAgentProfile({
-  key: "fake-agent",
-  sign_in: { command: "fake-agent login", api_key_env: "FAKE_AGENT_KEY", sandbox_command: null },
-  startup_error_hints: [
-    {
-      match: "FAKE AGENT EXPLODED",
-      title: "The fake agent exploded",
-      body: "Defuse it.",
-      docs_url: "https://example.com/defuse",
-    },
-  ],
-});
-
 const BY_KEY: Record<string, AgentProfile> = {
   claude: CLAUDE_PROFILE,
   codex: CODEX_PROFILE,
