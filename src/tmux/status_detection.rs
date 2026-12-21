@@ -14,7 +14,7 @@ pub(crate) fn has_builtin_pane_detector(agent: &crate::agents::AgentDef) -> bool
 }
 
 /// Whether `tool` is a bundled launch fallback with no pane parser of its own.
-pub(crate) fn is_bundled_fallback_without_pane_detector(tool: &str) -> bool {
+pub fn is_bundled_fallback_without_pane_detector(tool: &str) -> bool {
     crate::plugin::bundled_agents::definition(tool)
         .is_some_and(|agent| !has_builtin_pane_detector(agent))
 }

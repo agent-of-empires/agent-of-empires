@@ -4263,7 +4263,7 @@ fn pane_accepts_automatic_input(
                         return Err(TerminalPromptBlocker::AgentWaiting.into());
                     }
                     Some(_) => {}
-                    None if crate::tmux::status_detection::is_bundled_fallback_without_pane_detector(
+                    None if crate::tmux::is_bundled_fallback_without_pane_detector(
                         detector_tool,
                     ) =>
                     {
