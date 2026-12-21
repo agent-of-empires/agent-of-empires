@@ -692,7 +692,7 @@ describe("PluginPageView", () => {
     async function record() {
       h.pages = [{ ...board, capabilities: ["speech.input"] }];
       const cancel = vi.fn();
-      const answers: { ok: boolean; text: string; message?: string }[] = [];
+      const answers: { ok: boolean; text: string; message?: string; code?: string }[] = [];
       let draft!: (text: string, settled?: number) => void;
       vi.mocked(startRecorder).mockImplementation(async (_options, { onDraft }) => {
         draft = onDraft;
@@ -757,6 +757,21 @@ describe("PluginPageView", () => {
     );
 
     const granted = { ...board, capabilities: ["speech.input"] };
+    it("drops a failed recording's sound when the next start finds no Speech server", async () => {
+      const { ask, answers, last, port } = await record();
+      answers.push({ ok: false, text: "", message: "No server.", code: "speech_not_configured" });
+      await ask("stop", { id: 1 });
+      await waitFor(() => expect(last()).toMatchObject({ state: "failed", retry: true }));
+      fireEvent.keyDown(await screen.findByRole("dialog"), { key: "Escape" });
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      await ask("start");
+      await waitFor(() => expect(last()).toEqual({ id: 2, state: "cancelled", text: "", settled: 0 }));
+      await ask("retry", { id: 2 });
+      expect(port.postMessage).toHaveBeenLastCalledWith(
+        expect.objectContaining({ id: "retry", error: expect.anything() }),
+      );
+    });
+
     it("without a Speech server opens the form instead, and takes no further start while it is open", async () => {
       h.pages = [granted];
       h.speech = { connection: null, local_server: null, cloud_providers: [] };

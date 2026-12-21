@@ -207,8 +207,11 @@ export function useDictation(box: DictationBox, { hints, enabled }: { hints: str
     /** Whether the last recording's final text is in; `finishing` may never have rendered. */
     final,
     start: () => {
-      if (configured) void start();
-      else setSetupOpen(true);
+      if (configured) return void start();
+      // A failed recording must not go to the server connected now.
+      forget();
+      setProblem(null);
+      setSetupOpen(true);
     },
     stop,
     /** Ends it and puts the text back as it was before. */
