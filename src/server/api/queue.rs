@@ -458,11 +458,11 @@ pub async fn queue_keep(
         )
             .into_response();
     }
-    let queued = state
+    let kept = state
         .session_service
         .keep_queued_prompt(&id, prompt_id, removals)
         .await;
-    Json(serde_json::json!({ "queued": queued })).into_response()
+    Json(serde_json::json!({ "queued": kept.queued, "cleared": kept.cleared })).into_response()
 }
 
 /// `PATCH /api/sessions/{id}/queue`: remove the supplied row ids.
@@ -881,12 +881,15 @@ mod tests {
                 let response = response.await.into_response();
                 assert_eq!(response.status(), StatusCode::OK);
                 let body = to_bytes(response.into_body(), 8192).await.unwrap();
-                serde_json::from_slice::<serde_json::Value>(&body).unwrap()["queued"].clone()
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap()
             }
         };
 
         // Withdrawn before it runs, a DELETE is refused and the row stays.
-        assert_eq!(kept("t1").await, true);
+        assert_eq!(
+            kept("t1").await,
+            serde_json::json!({ "queued": true, "cleared": false })
+        );
         let refused = remove("t1").await.into_response();
         let [(code, value)] = ApiErrorCode::QueueRemovalWithdrawn.header();
         assert_eq!(refused.status(), StatusCode::CONFLICT);
@@ -899,12 +902,15 @@ mod tests {
                 .len(),
             1
         );
-        // Withdrawn after it ran, keep reports the row gone.
+        // Withdrawn after it ran, keep reports the row cleared.
         assert_eq!(
             remove("t2").await.into_response().status(),
             StatusCode::NO_CONTENT
         );
-        assert_eq!(kept("t2").await, false);
+        assert_eq!(
+            kept("t2").await,
+            serde_json::json!({ "queued": false, "cleared": true })
+        );
 
         let long = "x".repeat(MAX_REMOVAL_TOKEN_BYTES + 1);
         for tokens in [
