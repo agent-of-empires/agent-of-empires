@@ -3582,7 +3582,7 @@ describe("server queue", () => {
     hook.unmount();
   });
 
-  it("reports a removal that gets no answer, and drops the row if the answer comes late", async () => {
+  it("reports a removal that gets no answer, holds edits until it settles, and drops the row if it comes late", async () => {
     vi.useFakeTimers();
     serverQueue.set("q1", row("q1", "first"));
     const hook = await openSession("sess-remove-late");
@@ -3595,10 +3595,15 @@ describe("server queue", () => {
     expect(hook.result.current.state.interactionError?.message).toBe(REMOVE_FAILED);
     expect(shown()).toEqual(["q1"]);
     expect(calls.filter((c) => c.method === "DELETE")).toHaveLength(1);
+    let saved: boolean | undefined;
+    await act(async () => void (saved = await hook.result.current.editQueuedPrompt("q1", "first, edited")));
+    expect(saved).toBe(false);
+    expect(calls.filter((c) => c.method === "PATCH")).toHaveLength(0);
 
     await act(async () => release.resolve());
     await flushAsync();
     expect(shown()).toEqual([]);
+    expect(hook.result.current.state.interactionError).toBeNull();
     hook.unmount();
   });
 

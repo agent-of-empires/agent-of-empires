@@ -1214,11 +1214,15 @@ export function useAcpSession(
         dispatchQueueAction(sessionId, { kind: "error", message: QUEUE_REMOVE_FAILED });
         refreshQueue();
         if (result === "failed") return;
-        void request.then((late) => {
-          if (late === "failed") return;
+        // Until the late DELETE settles, an edit could be saved and then removed with the row.
+        const late = request.then((answer) => {
+          if (answer === "failed") return;
           bumpQueueMutations();
-          settle(late);
+          settle(answer);
+          if (answer === "removed")
+            dispatchQueueAction(sessionId, { kind: "clear_error", message: QUEUE_REMOVE_FAILED });
         });
+        trackQueueWrite(sessionId, late, id);
       };
       trackQueueWrite(sessionId, remove());
     },
