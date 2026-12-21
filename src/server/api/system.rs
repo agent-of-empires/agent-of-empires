@@ -157,21 +157,13 @@ pub struct AgentInfo {
     pub acp_names: Vec<String>,
 }
 
-/// What a client shows of a declared provider. Its routing env, forwarded keys
-/// and mounted paths stay on the Daemon.
-#[derive(Serialize)]
-pub struct AgentProviderInfo {
-    pub id: String,
-    pub label: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
-}
+pub use crate::daemon::AgentProviderInfo;
 
 fn agent_provider_infos(tool: &str) -> Vec<AgentProviderInfo> {
     provider_infos(crate::plugin::agent_integration::agent_providers(tool))
 }
 
-fn provider_infos(
+pub(crate) fn provider_infos(
     providers: Vec<aoe_plugin_api::agent_integration::AgentProvider>,
 ) -> Vec<AgentProviderInfo> {
     providers
@@ -948,6 +940,8 @@ pub async fn update_settings(
     if !body.is_object() {
         return bad_request("A settings patch must be a JSON object");
     }
+    // Session rows carry what session settings decide, such as an agent's providers.
+    let session_changed = body.get("session").is_some();
     // An explicit machine-wide save writes the whole body machine-wide, so a
     // profile-overridable field sets the inherited value on purpose. A save
     // addressed at a profile splits, and each leaf lands where a plain read of
@@ -960,7 +954,7 @@ pub async fn update_settings(
         SettingsLayer::Profile(name) => Some(name),
         SettingsLayer::Machine => None,
     };
-    save_settings_patch(
+    let response = save_settings_patch(
         state.clone(),
         namespace,
         profile,
@@ -969,7 +963,11 @@ pub async fn update_settings(
         loopback,
         WriteStamp::from_headers(&headers),
     )
-    .await
+    .await;
+    if session_changed && response.status().is_success() {
+        state.runtime.request_publish();
+    }
+    response
 }
 
 /// Removes `telemetry.enabled` from a machine patch, dropping an emptied section. A null
@@ -4263,7 +4261,7 @@ mod tests {
             std::fs::write(
                 crate::session::config::profile_config::get_profile_config_path(profile).unwrap(),
                 format!(
-                    "[session.custom_agents]\nwrapper = \"{base}\"\n\n[session.agent_detect_as]\nwrapper = \"{base}\"\n"
+                    "[session.custom_agents]\nwrapper = \"{base}\"\nrelay = \"work-relay\"\n\n[session.agent_detect_as]\nwrapper = \"{base}\"\n"
                 ),
             )
             .unwrap();
@@ -4284,12 +4282,13 @@ mod tests {
             assert_eq!(wrapper.always_yolo, always_yolo, "{profile}");
             assert_eq!(!wrapper.providers.is_empty(), routed, "{profile}");
         }
-        // A repository alias routes alpha's wrapper, in the list as in a switch's check.
+        // A repository alias routes alpha's relay, which runs no known binary, in the list
+        // as in a switch's check.
         let repo = tempfile::tempdir().unwrap();
         std::fs::create_dir(repo.path().join(".agent-of-empires")).unwrap();
         std::fs::write(
             repo.path().join(".agent-of-empires/config.toml"),
-            "[session.agent_detect_as]\nwrapper = \"claude\"\n",
+            "[session.agent_detect_as]\nrelay = \"claude\"\n",
         )
         .unwrap();
         let query = AgentsQuery {
@@ -4303,14 +4302,14 @@ mod tests {
         };
         let listed: Vec<String> = agents
             .iter()
-            .find(|a| a.name == "wrapper")
+            .find(|a| a.name == "relay")
             .unwrap()
             .providers
             .iter()
             .map(|p| p.id.clone())
             .collect();
         let switchable: Vec<String> = crate::plugin::agent_integration::project_agent_providers(
-            "wrapper",
+            "relay",
             "alpha",
             Some(repo.path()),
         )

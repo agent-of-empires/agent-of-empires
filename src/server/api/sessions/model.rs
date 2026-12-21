@@ -55,6 +55,17 @@ pub(crate) fn overlay_hidden(
     );
 }
 
+/// The providers a provider switch accepts for a structured `inst`, under `session`, its
+/// repository config over its profile's.
+pub(super) fn acp_providers(
+    inst: &Instance,
+    session: &crate::session::config::SessionConfig,
+) -> Vec<crate::daemon::AgentProviderInfo> {
+    crate::server::api::system::provider_infos(
+        crate::plugin::agent_integration::session_agent_providers(agent_key(inst), None, session),
+    )
+}
+
 /// The agent a row resolves its profile for: `agent_name`, else `tool`.
 fn agent_key(inst: &Instance) -> &str {
     inst.agent_name
@@ -242,6 +253,8 @@ pub(super) fn session_response_from_instance_with_plan(
             (!resolved.is_empty()).then(|| resolved.to_string())
         },
         acp_provider: inst.agent_provider.clone(),
+        // Needs the session's config; callers that hold it apply `acp_providers`.
+        acp_providers: Vec::new(),
         // The create-time guard calls the same classifiers, so the web
         // "Fork" affordance and server-side acceptance cannot drift. Custom
         // agents are overlaid in list_sessions, like `acp_capable`.

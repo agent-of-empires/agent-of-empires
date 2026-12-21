@@ -2079,6 +2079,16 @@ fn is_zero(n: &usize) -> bool {
     *n == 0
 }
 
+/// What a client shows of a declared provider. Its routing env, forwarded keys
+/// and mounted paths stay on the Daemon.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AgentProviderInfo {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
 /// One session from the daemon. Only `id` is required when decoding.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SessionResponse {
@@ -2415,6 +2425,10 @@ pub struct SessionResponse {
     /// LLM backend the session is pinned to; absent means the host decides.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_provider: Option<String>,
+    /// The providers a structured session's agent declares under its project's
+    /// config, which a provider switch accepts. Empty when it cannot switch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub acp_providers: Vec<AgentProviderInfo>,
     /// True when this session's agent can run a structured ACP `session/fork`,
     /// as reported by the Daemon. Resume-only ACP
     /// agents (e.g. `aoe-agent`) are ACP-capable yet not forkable, so the web
