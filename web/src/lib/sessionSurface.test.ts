@@ -119,10 +119,10 @@ describe("surface switch decision", () => {
     expect(surfaceSwitchIsDeviceLocal({ view: "terminal" }, null, "structured")).toBe(false);
   });
 
-  it("offers the other surface for a pane and the terminal for a worker", () => {
-    expect(switchOffer({ view: "terminal" }, "auto")).toBe("structured");
-    expect(switchOffer({ view: "terminal" }, "structured")).toBe("terminal");
-    expect(switchOffer({ view: "structured" }, "auto")).toBe("terminal");
+  it("offers the surface the Session is not drawing, including a feedless pane drawn as terminal", () => {
+    expect(switchOffer(resolveSurface(pane("none"), "structured", "terminal"))).toBe("structured");
+    expect(switchOffer(resolveSurface(pane("plugin"), "structured", "terminal"))).toBe("terminal");
+    expect(switchOffer(resolveSurface(worker, "auto", "structured"))).toBe("terminal");
   });
 });
 

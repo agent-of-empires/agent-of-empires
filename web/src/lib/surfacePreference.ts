@@ -15,8 +15,12 @@ const PREFERENCES: readonly SurfacePreference[] = ["auto", "terminal", "structur
 
 const listeners = new Set<() => void>();
 
+/** Keeps a refused write usable for this tab until storage accepts a write or another tab changes it. */
+let pendingPreference: SurfacePreference | null = null;
+
 /** Storage that is denied outright reads as no choice, which is the default. */
 export function readSurfacePreference(): SurfacePreference {
+  if (pendingPreference !== null) return pendingPreference;
   const raw = safeGetItem(SURFACE_PREFERENCE_KEY);
   return PREFERENCES.find((value) => value === raw) ?? "auto";
 }
@@ -34,6 +38,7 @@ export function subscribeSurfacePreference(listener: () => void): () => void {
   listeners.add(listener);
   const onStorage = (event: StorageEvent) => {
     if (event.key !== null && event.key !== SURFACE_PREFERENCE_KEY) return;
+    pendingPreference = null;
     listener();
   };
   window.addEventListener("storage", onStorage);
@@ -43,8 +48,8 @@ export function subscribeSurfacePreference(listener: () => void): () => void {
   };
 }
 
-/** A denied write leaves the choice standing until the page reloads. */
+/** A denied write keeps the choice for this tab instead of failing the switch. */
 export function writeSurfacePreference(preference: SurfacePreference): void {
-  safeSetItem(SURFACE_PREFERENCE_KEY, preference);
+  pendingPreference = safeSetItem(SURFACE_PREFERENCE_KEY, preference) ? null : preference;
   for (const listener of listeners) listener();
 }

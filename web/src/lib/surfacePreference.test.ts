@@ -8,8 +8,9 @@ import {
 } from "./surfacePreference";
 
 afterEach(() => {
-  localStorage.clear();
   vi.restoreAllMocks();
+  writeSurfacePreference("auto");
+  localStorage.clear();
 });
 
 describe("surface preference", () => {
@@ -36,5 +37,6 @@ describe("surface preference", () => {
     });
     expect(readSurfacePreference()).toBe("auto");
     expect(() => writeSurfacePreference("structured")).not.toThrow();
+    expect(readSurfacePreference()).toBe("structured");
   });
 });

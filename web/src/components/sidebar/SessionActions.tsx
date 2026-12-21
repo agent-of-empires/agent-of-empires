@@ -33,8 +33,14 @@ import { SwitchToolDialog } from "./SwitchToolDialog";
 import type { RowBulkApi, RowContextScope } from "./types";
 import { WorkdirNameModal } from "./WorkdirNameModal";
 import { useSessionActions } from "./usePendingSetting";
-import { useSurfacePreference } from "../../hooks/useSessionSurfaces";
-import { switchOffer, type SurfacePreference } from "../../lib/sessionSurface";
+import { useSessionSurfaces, useSurfacePreference } from "../../hooks/useSessionSurfaces";
+import {
+  hasStructuredSurface,
+  resolveSurface,
+  sessionRuntime,
+  switchOffer,
+  type Surface,
+} from "../../lib/sessionSurface";
 
 type Modal = "snooze" | "workdir" | "group" | "mcpAccess" | null;
 
@@ -96,6 +102,21 @@ export function SessionActionsMenu({
   const owner = useSessionActions();
   const unreadEnabled = useUnreadIndicatorEnabled();
   const [surfacePreference] = useSurfacePreference();
+  const menuSession = menu ? (model.firstSession ?? null) : null;
+  const { document: menuSurfaces, read: menuSurfaceRead } = useSessionSurfaces(menuSession);
+  const canChooseMenuSession = !!menuSurfaces && menuSurfaces.terminal !== null && hasStructuredSurface(menuSurfaces);
+  const resolvedSurfaceFor = (session: SessionResponse): Surface =>
+    session.id === menuSession?.id
+      ? resolveSurface(menuSurfaces, surfacePreference, sessionRuntime(session), menuSurfaceRead)
+      : resolveSurface(null, surfacePreference, sessionRuntime(session));
+  const offerFor = (session: SessionResponse) => switchOffer(resolvedSurfaceFor(session));
+  const switchViewTargets =
+    canChooseMenuSession &&
+    menuSession &&
+    !menuSession.structured_view_off &&
+    !model.actionTargets.switchView.some((target) => target.id === menuSession.id)
+      ? [...model.actionTargets.switchView, menuSession]
+      : model.actionTargets.switchView;
   // An installed dashboard on a phone cannot open a second window.
   const canOpenWindows = !useIsCoarsePointer();
   const { label } = model;
@@ -111,7 +132,8 @@ export function SessionActionsMenu({
     () => {
       if (model.firstSession) owner.openAttach(model.firstSession);
     },
-    surfacePreference,
+    offerFor,
+    switchViewTargets,
   );
   // These list the Session in another section, which unmounts this row.
   const moving =
@@ -190,6 +212,8 @@ export function SessionActionsMenu({
               readOnly={readOnly}
               unreadEnabled={unreadEnabled}
               actions={actions}
+              offerFor={offerFor}
+              switchViewTargets={switchViewTargets}
               extraItems={extraItems}
               onClose={closeMenu}
               menuRef={menuRef}
@@ -260,7 +284,8 @@ function buildRowActions(
   setSwitchingTool: (session: SessionResponse) => void,
   setMcpSession: (session: SessionResponse) => void,
   openAttach: () => void,
-  surfacePreference: SurfacePreference,
+  offerFor: (session: SessionResponse) => Surface,
+  switchViewTargets: SessionResponse[],
 ): Omit<SingleRowActions, "rename" | "notify"> {
   const after = (fn: () => unknown) => () => {
     closeMenu();
@@ -285,9 +310,15 @@ function buildRowActions(
     addProject: after(openAttach),
     editGroup: after(() => setModal("group")),
     editMcpAccess: after(() => setModal("mcpAccess")),
-    switchView: afterTarget("switchView", (s) =>
-      props.onSwitchView?.(s.id, switchOffer(s, surfacePreference) === "structured"),
-    ),
+    switchView: (sessionId) => {
+      closeMenu();
+      const session = workspace.sessions.find((s) => s.id === sessionId);
+      if (!session || !switchViewTargets.some((target) => target.id === sessionId)) {
+        reportError("That session changed. Please try again.");
+        return;
+      }
+      props.onSwitchView?.(session.id, offerFor(session) === "structured");
+    },
     // The dialog lives in the session's Composer, so navigate first; a pending latch opens it on mount.
     switchAgent: afterTarget("switchAgent", (s) => {
       if (s.view !== "structured") return setSwitchingTool(s);

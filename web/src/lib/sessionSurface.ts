@@ -105,13 +105,9 @@ export function surfaceSwitchIsDeviceLocal(
   return surfaces.runtime === runtime && servesSurface(surfaces, target);
 }
 
-/**
- * The surface a Session's switch action offers this device: the other surface from the
- * one it draws now, or the terminal when this device cannot choose between two.
- */
-export function switchOffer(session: { view?: "terminal" | "structured" }, preference: SurfacePreference): Surface {
-  if (sessionRuntime(session) === "structured") return "terminal";
-  return preference === "structured" ? "terminal" : "structured";
+/** The surface a Session's switch action offers this device: the other one from what it draws. */
+export function switchOffer(resolvedSurface: Surface): Surface {
+  return resolvedSurface === "structured" ? "terminal" : "structured";
 }
 
 /**

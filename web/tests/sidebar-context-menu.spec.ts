@@ -285,12 +285,14 @@ test.describe("Sidebar Switch view (#2252)", () => {
     });
     const posted: string[] = [];
     await page.route("**/api/sessions/*/acp/*", (r) => {
-      posted.push(r.request().url());
+      if (/\/acp\/(enable|disable|terminal-check)$/.test(r.request().url())) posted.push(r.request().url());
       return r.fulfill({ status: 500 });
     });
     await page.goto("/");
     const open = async () => {
-      await rows(page).filter({ hasText: "Both surfaces" }).first().click({ button: "right" });
+      const row = rows(page).filter({ hasText: "Both surfaces" }).first();
+      await row.click();
+      await row.click({ button: "right" });
       await expect(page.locator("[data-testid='sidebar-context-menu-switch-view']")).toBeVisible();
     };
 
@@ -299,6 +301,7 @@ test.describe("Sidebar Switch view (#2252)", () => {
     await expect(item).toContainText("Show as cards");
     await item.click();
     await expect(page.getByText("Showing cards on this device")).toBeVisible();
+    await expect(page.getByTestId("structured-view-root")).toBeVisible();
     expect(posted).toEqual([]);
     await expect(page.locator("[data-testid='switch-view-dialog']")).toHaveCount(0);
     expect(await page.evaluate(() => localStorage.getItem("aoe-web-surface-preference"))).toBe("structured");
@@ -307,6 +310,8 @@ test.describe("Sidebar Switch view (#2252)", () => {
     await expect(page.locator("[data-testid='sidebar-context-menu-switch-view']")).toContainText("Show as terminal");
     await page.locator("[data-testid='sidebar-context-menu-switch-view']").click();
     await expect(page.getByText("Showing the terminal on this device")).toBeVisible();
+    await expect(page.getByTestId("structured-view-root")).toHaveCount(0);
+    await expect(page.locator('textarea[aria-label="Live terminal input"]')).toBeVisible();
     expect(posted).toEqual([]);
     expect(await page.evaluate(() => localStorage.getItem("aoe-web-surface-preference"))).toBe("auto");
   });

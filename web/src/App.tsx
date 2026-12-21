@@ -83,6 +83,7 @@ import type { ResolvedTheme } from "./lib/theme";
 import { useAppFont } from "./hooks/useAppFont";
 import { useWebSettings } from "./hooks/useWebSettings";
 import { useDeviceSurface } from "./hooks/useSessionSurfaces";
+import { useSwitchViewSeq } from "./hooks/useSwitchViewSeq";
 import {
   selectionRaisesKeyboard,
   structuredCandidates,
@@ -90,8 +91,9 @@ import {
   switchOffer,
   unopenedSurface,
   type Surface,
+  type SurfacePreference,
 } from "./lib/sessionSurface";
-import { preferenceFor } from "./lib/surfacePreference";
+import { preferenceFor, readSurfacePreference } from "./lib/surfacePreference";
 import { useDiffFiles } from "./hooks/useDiffFiles";
 import { useDiffComments } from "./hooks/useDiffComments";
 import { usePrefetchWhen } from "./hooks/usePrefetchWhen";
@@ -543,6 +545,8 @@ function isInsideEditable(target: EventTarget | null): boolean {
   }
   return false;
 }
+
+const SWITCH_VIEW_SURFACES_DEADLINE_MS = 5_000;
 
 const noop = (): void => {};
 
@@ -1484,7 +1488,12 @@ function AppContent({
   const { wizardRestore, reopenFailure, clearRestore } = useWizardReopen(showSessionWizard, setShowSessionWizard);
   const [deletingSessions, setDeletingSessions] = useState<SessionResponse[]>([]);
   const [stoppingSessionId, setStoppingSessionId] = useState<string | null>(null);
-  const [switchViewTarget, setSwitchViewTarget] = useState<{ sessionId: string; toStructured: boolean } | null>(null);
+  const [switchViewTarget, setSwitchViewTarget] = useState<{
+    sessionId: string;
+    toStructured: boolean;
+    preferenceAtOpen: SurfacePreference;
+  } | null>(null);
+  const { begin: beginSwitchView, supersede: supersedeSwitchView, isCurrent: isCurrentSwitchView } = useSwitchViewSeq();
   // `serverAbout === null` conflates "not fetched yet" with "fetch failed", so
   // the tips auto-pop gates on an explicit loaded flag instead.
   const [serverAboutLoaded, setServerAboutLoaded] = useState(false);
@@ -1779,7 +1788,9 @@ function AppContent({
     async (sessionId: string, toStructured: boolean) => {
       const session = sessions.find((s) => s.id === sessionId);
       const target: Surface = toStructured ? "structured" : "terminal";
-      const surfaces = await fetchSessionSurfaces(sessionId);
+      const seq = beginSwitchView();
+      const surfaces = await fetchSessionSurfaces(sessionId, AbortSignal.timeout(SWITCH_VIEW_SURFACES_DEADLINE_MS));
+      if (!isCurrentSwitchView(seq)) return;
       if (session && surfaces && surfaceSwitchIsDeviceLocal(session, surfaces, target)) {
         const runtimeView = surfaces.runtime === "worker" ? "structured" : "terminal";
         setSurfacePreference(preferenceFor(target, runtimeView));
@@ -1788,9 +1799,9 @@ function AppContent({
         );
         return;
       }
-      setSwitchViewTarget({ sessionId, toStructured });
+      setSwitchViewTarget({ sessionId, toStructured, preferenceAtOpen: readSurfacePreference() });
     },
-    [sessions, setSurfacePreference],
+    [sessions, setSurfacePreference, beginSwitchView, isCurrentSwitchView],
   );
   // The startup error banner's way out, where the server allows the switch. Each
   // mounted Structured view switches its own Session.
@@ -1800,6 +1811,7 @@ function AppContent({
 
   const handleConfirmSwitchView = useCallback(async () => {
     if (!switchViewTarget) return;
+    supersedeSwitchView();
     // Keep the dialog mounted through the request so its "Switching..." spinner
     // shows; close it once the switch resolves.
     const enabled = await acpEnable(switchViewTarget.sessionId);
@@ -1809,17 +1821,20 @@ function AppContent({
       return;
     }
     toastBus.handler?.info("Switched to structured view");
-  }, [switchViewTarget]);
+  }, [switchViewTarget, supersedeSwitchView]);
 
   // The dialog runs the switch to terminal itself and stays open on a refusal.
   // A stale dialog's late success must not close a dialog retargeted to another session.
   const handleSwitchedToTerminal = useCallback(
-    (sessionId: string) => {
-      setSurfacePreference(preferenceFor("terminal", "terminal"));
+    (sessionId: string, preferenceAtOpen: SurfacePreference) => {
+      supersedeSwitchView();
+      if (readSurfacePreference() === preferenceAtOpen) {
+        setSurfacePreference(preferenceFor("terminal", "terminal"));
+      }
       setSwitchViewTarget((t) => (t?.sessionId === sessionId ? null : t));
       toastBus.handler?.info("Switched to terminal");
     },
-    [setSurfacePreference],
+    [setSurfacePreference, supersedeSwitchView],
   );
 
   const handleStartSession = useCallback(
@@ -2529,12 +2544,8 @@ function AppContent({
           void writeClipboard(branch).then((ok) => (ok ? reportInfo("Branch copied") : reportError("Couldn't copy"))),
       });
     }
-    if (sessionActionEligible("switchView", s)) {
-      const offer = deviceSurface.canChoose
-        ? surface === "structured"
-          ? "terminal"
-          : "structured"
-        : switchOffer(s, deviceSurface.preference);
+    if (sessionActionEligible("switchView", s) || (deviceSurface.canChoose && !s.structured_view_off)) {
+      const offer = switchOffer(surface);
       items.push({
         id: `switch-view:${s.id}`,
         label: offer === "structured" ? "Show as cards" : "Show as terminal",
@@ -2571,7 +2582,6 @@ function AppContent({
     handleSessionStateAction,
     handleStopSession,
     deviceSurface.canChoose,
-    deviceSurface.preference,
     surface,
     handleSwitchView,
   ]);
@@ -3722,7 +3732,8 @@ function AppContent({
                     : {
                         toStructured: false as const,
                         sessionId: switchViewTarget.sessionId,
-                        onSwitched: () => handleSwitchedToTerminal(switchViewTarget.sessionId),
+                        onSwitched: () =>
+                          handleSwitchedToTerminal(switchViewTarget.sessionId, switchViewTarget.preferenceAtOpen),
                       })}
                   sessionTitle={switchViewSession.title}
                   onCancel={() => setSwitchViewTarget(null)}

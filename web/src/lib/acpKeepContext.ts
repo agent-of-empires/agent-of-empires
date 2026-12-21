@@ -8,15 +8,17 @@ export interface SwitchViewCopy {
   confirmLabel: string;
 }
 
+const OTHER_CLIENTS_RUNTIME =
+  " This changes the Session's runtime for every client, so other devices follow the new runtime.";
+
 /** `keepsContext` comes from the server's `keeps_context`. */
 export function switchViewCopy(keepsContext: boolean): SwitchViewCopy {
-  const otherClients = " This changes the Session's runtime for every client, so other devices follow the new runtime.";
   return {
     title: "Switch to structured view",
     confirmLabel: "Switch to structured",
     body: keepsContext
-      ? `Switch this session to the structured view? The terminal and its scrollback are cleared, but the conversation continues in structured view when it has a saved transcript, otherwise it starts fresh; the agent restarts.${otherClients}`
-      : `Switch this session to the structured view? The terminal and its scrollback are destroyed; the agent restarts with a fresh conversation.${otherClients}`,
+      ? `Switch this session to the structured view? The terminal and its scrollback are cleared, but the conversation continues in structured view when it has a saved transcript, otherwise it starts fresh; the agent restarts.${OTHER_CLIENTS_RUNTIME}`
+      : `Switch this session to the structured view? The terminal and its scrollback are destroyed; the agent restarts with a fresh conversation.${OTHER_CLIENTS_RUNTIME}`,
   };
 }
 
@@ -28,8 +30,6 @@ export interface TerminalSwitchPlan extends SwitchViewCopy {
 
 const TERMINAL_TITLE = "Switch to terminal";
 const TERMINAL_CONFIRM = "Switch to terminal";
-const OTHER_CLIENTS_RUNTIME =
-  " This changes the Session's runtime for every client, so other devices follow the new runtime.";
 
 const FRESH_WHY: Partial<Record<TerminalSwitchReason, string>> = {
   agent_not_resumable: "This agent can't carry a conversation into the terminal.",

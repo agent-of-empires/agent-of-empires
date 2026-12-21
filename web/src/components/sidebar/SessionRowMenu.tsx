@@ -34,8 +34,7 @@ import { MENU_ITEM } from "../../lib/surfaces";
 import type { BulkTriageBuckets } from "../../lib/sidebarBulk";
 import { usePluginUiEntries } from "../../lib/pluginUiContext";
 import { sessionRecordLinks } from "../../lib/pluginUi";
-import { switchOffer } from "../../lib/sessionSurface";
-import { useSurfacePreference } from "../../hooks/useSessionSurfaces";
+import type { Surface } from "../../lib/sessionSurface";
 import { pluginLinkProps } from "../plugin/slotPayload";
 import { MenuChoiceRow, MenuHeading, MenuItem, MenuSeparator } from "../ContextMenu";
 import { SNOOZE_PRESETS } from "./format";
@@ -200,6 +199,8 @@ export function SingleRowMenuItems({
   readOnly,
   unreadEnabled,
   actions: a,
+  offerFor,
+  switchViewTargets,
   extraItems,
   onClose,
   menuRef,
@@ -208,6 +209,8 @@ export function SingleRowMenuItems({
   readOnly?: boolean;
   unreadEnabled: boolean;
   actions: SingleRowActions;
+  offerFor: (session: SessionResponse) => Surface;
+  switchViewTargets: SessionResponse[];
   /** Plugin-contributed items, placed above Move to Trash…. */
   extraItems?: React.ReactNode;
   /** Closes the menu after a link item is picked. */
@@ -219,7 +222,6 @@ export function SingleRowMenuItems({
   const moreId = useId();
   const [pickerOpen, setPickerOpen] = useState<SessionAction | null>(null);
   const pluginEntries = usePluginUiEntries();
-  const [surfacePreference] = useSurfacePreference();
   const recordLinks = sessionRecordLinks(pluginEntries, model.firstSession?.id).filter(
     (link) => link.url !== model.sourceLink?.url,
   );
@@ -245,13 +247,14 @@ export function SingleRowMenuItems({
     action: SessionAction,
     props: Omit<TargetedItemProps, "targets" | "open" | "onToggle" | "onRun">,
     run: ((sessionId: string) => void) | undefined = write ? a[action] : undefined,
+    targets: SessionResponse[] = t[action],
   ) =>
     run &&
-    t[action].length > 0 && (
+    targets.length > 0 && (
       <TargetedItem
         key={action}
         {...props}
-        targets={t[action]}
+        targets={targets}
         open={pickerOpen === action}
         onToggle={() => setPickerOpen((o) => (o === action ? null : action))}
         onRun={run}
@@ -460,15 +463,18 @@ export function SingleRowMenuItems({
         [
           item("stop", { label: "Stop", testId: "sidebar-context-menu-stop", glyph: icon(CircleStop) }),
           item("start", { label: "Start", testId: "sidebar-context-menu-start", glyph: icon(Play) }),
-          item("switchView", {
-            label: "Switch view",
-            singleLabel: (s) =>
-              switchOffer(s, surfacePreference) === "structured" ? "Show as cards" : "Show as terminal",
-            targetDetail: (s) =>
-              `${s.status}, to ${switchOffer(s, surfacePreference) === "structured" ? "cards" : "terminal"}`,
-            testId: "sidebar-context-menu-switch-view",
-            glyph: icon(SquareTerminal),
-          }),
+          item(
+            "switchView",
+            {
+              label: "Switch view",
+              singleLabel: (s) => (offerFor(s) === "structured" ? "Show as cards" : "Show as terminal"),
+              targetDetail: (s) => `${s.status}, to ${offerFor(s) === "structured" ? "cards" : "terminal"}`,
+              testId: "sidebar-context-menu-switch-view",
+              glyph: icon(SquareTerminal),
+            },
+            a.switchView,
+            switchViewTargets,
+          ),
         ],
         [
           item("fork", { label: "Fork session", testId: "sidebar-context-menu-fork", glyph: icon(GitFork) }),
