@@ -1121,7 +1121,7 @@ pub enum Event {
         #[serde(default)]
         diffs: Option<Vec<DiffPreview>>,
         /// Adopted only while the call has no parent yet.
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         parent_tool_call_id: Option<String>,
     },
     ApprovalRequested {
