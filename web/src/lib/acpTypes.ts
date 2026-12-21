@@ -379,6 +379,8 @@ export type AcpEvent =
         started_at?: string | null;
         /** A non-empty list replaces the card's diffs; null leaves them untouched. */
         diffs?: DiffPreview[] | null;
+        /** Adopted only while the call has no parent yet. */
+        parent_tool_call_id?: string | null;
       };
     }
   | { ApprovalRequested: { approval: Approval } }

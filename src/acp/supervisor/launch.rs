@@ -2587,7 +2587,7 @@ time.sleep(60)
              [agent_integrations.profile]\nyolo_mode_id = \"zeta-yolo\"\n\
              [agent_integrations.acp]\nid = \"zeta\"\ndisplay_name = \"Zeta\"\n\
              failure_policy = \"neutral_boot\"\n[agent_integrations.acp.proxy]\n\
-             command = \"bin/proxy\"\nprotocol_version = 1\nprimitive_schema_version = 3\n";
+             command = \"bin/proxy\"\nprotocol_version = 2\nprimitive_schema_version = 3\n";
         let _registry = crate::plugin::install_test_registry(vec![crate::plugin::LoadedPlugin {
             manifest: toml::from_str(manifest).unwrap(),
             enabled: true,

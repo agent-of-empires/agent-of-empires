@@ -536,7 +536,7 @@ impl Shared {
                     .get(child.0.as_ref())
                     .and_then(|record| record.parent_tool_call_id.clone());
                 let source = tool.clone();
-                for mut event in map_update_to_events(tool, self.profile) {
+                for mut event in map_update_to_events(tool, self.profile, self.aoe.handled()) {
                     match &mut event {
                         Event::ToolCallStarted { tool_call } => {
                             if tool_call.parent_tool_call_id.is_none() {

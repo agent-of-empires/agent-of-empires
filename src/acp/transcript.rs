@@ -807,14 +807,28 @@ impl TranscriptModel {
                 prompt,
                 started_at,
                 diffs,
-            } => self.on_tool_updated(
-                tool_call_id,
-                title.as_deref(),
-                args_preview.as_deref(),
-                prompt.as_deref(),
-                *started_at,
-                diffs.as_deref(),
-            ),
+                parent_tool_call_id,
+            } => {
+                let parent = parent_tool_call_id.as_deref();
+                let adopted = parent.is_some_and(|p| self.adopt_tool_parent(tool_call_id, p));
+                let mut deltas = self.on_tool_updated(
+                    tool_call_id,
+                    title.as_deref(),
+                    args_preview.as_deref(),
+                    prompt.as_deref(),
+                    *started_at,
+                    diffs.as_deref(),
+                );
+                // The start may have been synthesized just now.
+                if let Some(idx) = parent
+                    .filter(|_| !adopted)
+                    .filter(|p| self.adopt_tool_parent(tool_call_id, p))
+                    .and(self.find_tool_start(tool_call_id))
+                {
+                    deltas.push(patch(&self.rows[idx]));
+                }
+                deltas
+            }
             Event::ElicitationRequested { elicitation } => {
                 let (Some(tool_call_id), ElicitationKind::Form { .. }) =
                     (elicitation.tool_call_id.as_ref(), &elicitation.kind)
@@ -1352,6 +1366,20 @@ impl TranscriptModel {
         }
     }
 
+    /// Sets the parent of a started tool that has none; a claimed parent stays.
+    fn adopt_tool_parent(&mut self, tool_call_id: &str, parent: &str) -> bool {
+        let Some(idx) = self.find_tool_start(tool_call_id) else {
+            return false;
+        };
+        match self.rows[idx].tool.as_mut() {
+            Some(tool) if tool.parent_tool_call_id.is_none() => {
+                tool.parent_tool_call_id = Some(parent.to_string());
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn find_tool_start(&self, tool_call_id: &str) -> Option<usize> {
         self.rows.iter().position(|r| {
             r.kind == TranscriptRowKind::ToolStart
@@ -1861,7 +1889,29 @@ mod tests {
             args_preview: args.map(Into::into),
             started_at: None,
             diffs,
+            parent_tool_call_id: None,
         }
+    }
+
+    #[test]
+    fn updated_parent_survives_a_synthesized_tool_start() {
+        let mut m = TranscriptModel::new();
+        let event = Event::ToolCallUpdated {
+            tool_call_id: "t1".into(),
+            title: Some("Bash".into()),
+            args_preview: None,
+            prompt: None,
+            started_at: None,
+            diffs: None,
+            parent_tool_call_id: Some("p1".into()),
+        };
+        let deltas = m.apply_event(1, &event);
+        let parent_of = |r: &TranscriptRow| r.tool.as_ref().unwrap().parent_tool_call_id.clone();
+        assert_eq!(parent_of(&m.rows()[0]).as_deref(), Some("p1"));
+        let Some(TranscriptDelta::Patch { row, .. }) = deltas.last() else {
+            panic!("expected a trailing patch: {deltas:?}");
+        };
+        assert_eq!(parent_of(row).as_deref(), Some("p1"));
     }
 
     fn content(id: &str, text: &str) -> Event {
@@ -2073,6 +2123,7 @@ mod tests {
                 prompt: None,
                 started_at: None,
                 diffs: None,
+                parent_tool_call_id: None,
             }),
             vec![
                 caps.clone(),

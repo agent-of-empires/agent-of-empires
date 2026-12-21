@@ -931,7 +931,7 @@ pub struct AcpState {
 /// semantics or `AcpState`'s fields change: a checkpoint from another version
 /// is discarded and the log replayed from the start. Bump it too when
 /// `AcpState::sidebar_status` changes, since boot trusts the stored status.
-pub const FOLD_VERSION: u32 = 4;
+pub const FOLD_VERSION: u32 = 5;
 
 /// A fold as persisted: `AcpState`'s wire form omits fields the fold needs.
 #[derive(Serialize)]
@@ -1120,6 +1120,9 @@ pub enum Event {
         /// Replaces the call's diffs when present (Codex sends them on updates).
         #[serde(default)]
         diffs: Option<Vec<DiffPreview>>,
+        /// Adopted only while the call has no parent yet.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_tool_call_id: Option<String>,
     },
     ApprovalRequested {
         approval: Approval,
@@ -1594,6 +1597,7 @@ impl AcpState {
                 prompt,
                 started_at,
                 diffs,
+                parent_tool_call_id,
             } => {
                 if let Some(tool) = self
                     .in_flight_tool
@@ -1616,6 +1620,9 @@ impl AcpState {
                     }
                     if let Some(diffs) = diffs {
                         tool.diffs = diffs;
+                    }
+                    if tool.parent_tool_call_id.is_none() {
+                        tool.parent_tool_call_id = parent_tool_call_id;
                     }
                 }
             }
@@ -2039,13 +2046,18 @@ impl AcpState {
             self.compaction_tool_id = Some(tool_call.id.clone());
         }
         match self.in_flight_tool.as_mut() {
-            // A repeated start frame for the same call keeps diffs an update already attached.
+            // A repeated start frame for the same call keeps the diffs, parent and memory
+            // recall an earlier frame attached.
             Some(existing) if existing.id == tool_call.id => {
                 let diffs = std::mem::take(&mut existing.diffs);
+                let parent = existing.parent_tool_call_id.take();
+                let recall = existing.memory_recall.take();
                 *existing = tool_call;
                 if existing.diffs.is_empty() {
                     existing.diffs = diffs;
                 }
+                existing.parent_tool_call_id = existing.parent_tool_call_id.take().or(parent);
+                existing.memory_recall = existing.memory_recall.take().or(recall);
             }
             _ => self.in_flight_tool = Some(tool_call),
         }
@@ -3275,6 +3287,7 @@ mod tests {
             args_preview: None,
             started_at: None,
             diffs: None,
+            parent_tool_call_id: None,
         };
         assert!(
             !applied([compact_tool(), retitle, tool_done("tc-compact", false)]).compacting,

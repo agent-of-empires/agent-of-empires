@@ -8,6 +8,8 @@ pub mod lease;
 pub mod lint;
 pub mod ordering;
 
+use std::collections::BTreeSet;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -28,13 +30,79 @@ type Meta = serde_json::Map<String, serde_json::Value>;
 /// unchanged `agent_info`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(extend(
+    "if" = {"properties": {"handles": {"contains": {"const": "monitor"}}}},
+    "then" = {"properties": {"handles": {"contains": {"const": "background_task"}}}}
+))]
 pub struct ProxyHello {
     #[schemars(regex(pattern = r"\S"))]
     pub plugin_id: String,
-    #[schemars(range(min = 1, max = 1))]
+    #[schemars(range(min = 2, max = 2))]
     pub protocol_version: u32,
     #[schemars(range(min = 3, max = 3))]
     pub primitive_schema_version: u32,
+    /// The primitives the proxy owns for this connection: core skips its own
+    /// agent-specific parsing for each. Empty hands every one to core.
+    /// Repeats are tolerated.
+    #[schemars(extend("uniqueItems" = false))]
+    pub handles: BTreeSet<Primitive>,
+}
+
+/// A primitive a proxy may claim in its hello.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum Primitive {
+    ParentToolCall,
+    MemoryRecall,
+    Ephemeral,
+    Wakeup,
+    Monitor,
+    BackgroundTask,
+    // Keep last: `Handled` holds one bit per variant.
+    WorkflowRun,
+}
+
+const _: () = assert!((Primitive::WorkflowRun as u32) < u8::BITS);
+
+impl Primitive {
+    /// The wire name, as in `handles`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ParentToolCall => "parent_tool_call",
+            Self::MemoryRecall => "memory_recall",
+            Self::Ephemeral => "ephemeral",
+            Self::Wakeup => "wakeup",
+            Self::Monitor => "monitor",
+            Self::BackgroundTask => "background_task",
+            Self::WorkflowRun => "workflow_run",
+        }
+    }
+}
+
+/// The primitives a connection's proxy claimed, as a cheap copy for the mapper.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Handled(u8);
+
+impl Handled {
+    pub fn contains(self, primitive: Primitive) -> bool {
+        self.0 & (1 << primitive as u8) != 0
+    }
+
+    pub(crate) fn to_bits(self) -> u8 {
+        self.0
+    }
+
+    pub(crate) fn from_bits(bits: u8) -> Self {
+        Self(bits)
+    }
+}
+
+impl FromIterator<Primitive> for Handled {
+    fn from_iter<I: IntoIterator<Item = Primitive>>(iter: I) -> Self {
+        Self(iter.into_iter().fold(0, |bits, p| bits | 1 << p as u8))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -47,6 +115,8 @@ pub enum HelloError {
     UnsupportedProtocol(u32),
     #[error("unsupported primitive_schema_version {0} (core speaks {PRIMITIVE_SCHEMA_VERSION})")]
     UnsupportedSchema(u32),
+    #[error("proxy hello handles monitor without background_task, which ends it")]
+    MonitorWithoutBackgroundTask,
 }
 
 impl ProxyHello {
@@ -70,6 +140,11 @@ impl ProxyHello {
         }
         if self.primitive_schema_version != PRIMITIVE_SCHEMA_VERSION {
             return Err(HelloError::UnsupportedSchema(self.primitive_schema_version));
+        }
+        if self.handles.contains(&Primitive::Monitor)
+            && !self.handles.contains(&Primitive::BackgroundTask)
+        {
+            return Err(HelloError::MonitorWithoutBackgroundTask);
         }
         Ok(())
     }
@@ -320,6 +395,39 @@ impl Envelope {
         Ok(Some(env))
     }
 
+    /// The claimable primitives this envelope carries. A new field must be
+    /// classified here: the destructure fails to compile without it.
+    pub fn primitives(&self) -> Vec<Primitive> {
+        let Self {
+            v: _,
+            key: _,
+            after_adapter_sequence: _,
+            lease: _,
+            parent_tool_call,
+            ephemeral,
+            memory_recall,
+            plan_proposal: _,
+            tool_presentation: _,
+            option_preview: _,
+            background_task,
+            workflow_run,
+            wakeup,
+            monitor,
+        } = self;
+        [
+            (parent_tool_call.is_some(), Primitive::ParentToolCall),
+            (memory_recall.is_some(), Primitive::MemoryRecall),
+            (*ephemeral == Some(true), Primitive::Ephemeral),
+            (wakeup.is_some(), Primitive::Wakeup),
+            (monitor.is_some(), Primitive::Monitor),
+            (background_task.is_some(), Primitive::BackgroundTask),
+            (workflow_run.is_some(), Primitive::WorkflowRun),
+        ]
+        .into_iter()
+        .filter_map(|(present, primitive)| present.then_some(primitive))
+        .collect()
+    }
+
     pub fn validate(&self) -> Result<(), EnvelopeError> {
         if self.v != PRIMITIVE_SCHEMA_VERSION {
             return Err(EnvelopeError::UnsupportedVersion(self.v));
@@ -456,27 +564,42 @@ mod tests {
             ("absent", json!({}), Ok(None)),
             (
                 "valid",
-                json!({"aoe": {"proxy": {"plugin_id": "p.claude", "protocol_version": 1, "primitive_schema_version": 3}}}),
+                json!({"aoe": {"proxy": {"plugin_id": "p.claude", "protocol_version": 2, "primitive_schema_version": 3, "handles": []}}}),
                 Ok(Some("p.claude")),
             ),
             (
                 "empty id",
-                json!({"aoe": {"proxy": {"plugin_id": " ", "protocol_version": 1, "primitive_schema_version": 3}}}),
+                json!({"aoe": {"proxy": {"plugin_id": " ", "protocol_version": 2, "primitive_schema_version": 3, "handles": []}}}),
                 Err("empty"),
             ),
             (
                 "future protocol",
-                json!({"aoe": {"proxy": {"plugin_id": "p", "protocol_version": 2, "primitive_schema_version": 3}}}),
+                json!({"aoe": {"proxy": {"plugin_id": "p", "protocol_version": 3, "primitive_schema_version": 3, "handles": []}}}),
                 Err("protocol_version"),
             ),
             (
                 "future schema",
-                json!({"aoe": {"proxy": {"plugin_id": "p", "protocol_version": 1, "primitive_schema_version": 9}}}),
+                json!({"aoe": {"proxy": {"plugin_id": "p", "protocol_version": 2, "primitive_schema_version": 9, "handles": []}}}),
                 Err("primitive_schema_version"),
             ),
             (
                 "unknown field",
-                json!({"aoe": {"proxy": {"plugin_id": "p", "protocol_version": 1, "primitive_schema_version": 3, "x": 1}}}),
+                json!({"aoe": {"proxy": {"plugin_id": "p", "protocol_version": 2, "primitive_schema_version": 3, "handles": [], "x": 1}}}),
+                Err("malformed"),
+            ),
+            (
+                "handles required",
+                json!({"aoe": {"proxy": {"plugin_id": "p", "protocol_version": 2, "primitive_schema_version": 3}}}),
+                Err("handles"),
+            ),
+            (
+                "monitor without background_task",
+                json!({"aoe": {"proxy": {"plugin_id": "p", "protocol_version": 2, "primitive_schema_version": 3, "handles": ["monitor"]}}}),
+                Err("without background_task"),
+            ),
+            (
+                "unknown primitive",
+                json!({"aoe": {"proxy": {"plugin_id": "p", "protocol_version": 2, "primitive_schema_version": 3, "handles": ["tool_name"]}}}),
                 Err("malformed"),
             ),
         ];

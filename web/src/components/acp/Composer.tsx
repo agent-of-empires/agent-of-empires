@@ -207,9 +207,20 @@ export function Composer(props: Props) {
   // message needs no line: the strip above the field says Enter saves.
   // While a Clear settles, submitting keeps a recalled message as it is, so Send saves nothing.
   const saves = !clearing && savesRecalled(queuedPrompts, recall.recallId, composerText);
-  const sendReason = offForClear ? null : saves ? "Save queued message" : props.sendReason;
+  // A recalled message whose delivery went unconfirmed meanwhile is held and can't be saved: submitting leaves editing
+  // and keeps the text as a draft.
+  const recalledHeld = !clearing && queuedPrompts.some((p) => p.id === recall.recallId && p.held);
+  // A touch keyboard's Enter adds a line, so there Send is what submits.
+  const submitKey = isMobile ? "Send" : "Enter";
+  const sendReason = offForClear
+    ? null
+    : saves
+      ? "Save queued message"
+      : recalledHeld
+        ? "Keep as draft"
+        : props.sendReason;
   const line =
-    offForClear || saves
+    offForClear || saves || recalledHeld
       ? null
       : awaitingSave && !scheduled?.pending
         ? "Retry the scheduled save before sending this draft."
@@ -496,10 +507,13 @@ export function Composer(props: Props) {
                   <Pencil className="h-3.5 w-3.5 text-brand-400" />
                   Editing queued message {recall.recallInfo.pos} of {recall.recallInfo.total}
                 </span>
+                {/* A non-breaking space glues each separator to the text before it, so a wrap never starts a line with it. */}
                 <span className="text-text-dim">
                   {clearing
-                    ? "Waiting for Clear… · Esc restores draft"
-                    : "Enter saves · Esc restores draft · ↑ ↓ to browse"}
+                    ? "Waiting for Clear…\u00a0· Esc restores draft"
+                    : recalledHeld
+                      ? `Delivery unconfirmed\u00a0· ${submitKey} keeps it as a draft\u00a0· Esc restores draft`
+                      : `${submitKey} saves\u00a0· Esc restores draft\u00a0· ↑ ↓ to browse`}
                 </span>
               </div>
             )}
@@ -800,6 +814,7 @@ export function Composer(props: Props) {
         </ComposerPrimitive.Unstable_TriggerPopoverRoot>
         {/* Mounted while empty, so a reason that appears or changes is announced. */}
         <div role="status" data-testid="composer-reason-status">
+          {recalledHeld && <span className="sr-only">Delivery unconfirmed: {submitKey} keeps it as a draft.</span>}
           {line && (
             <p
               id={reasonId}
