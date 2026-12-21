@@ -235,6 +235,8 @@ pub(super) fn move_restored_shell_aside(
         shell.observation() == pane && unique_shell_row_identity(state, row)?,
         RestoredShellCollision
     );
+    // The launch this makes room for would be refused, so leave the shell where it is.
+    crate::session::config::enforce_sandbox(row.is_sandboxed())?;
     shell
         .move_aside(&name, &shell.destination())
         .map_err(|_| RestoredShellCollision)?;

@@ -470,8 +470,12 @@ function withOfferedAgent(state: WizardState): WizardState {
 
 export function reducer(state: WizardState, action: Action): WizardState {
   let next = withOfferedAgent(reduce(state, action));
-  if (next.data.sandboxRequired && !next.data.sandboxEnabled)
-    next = { ...next, data: { ...next.data, sandboxEnabled: true } };
+  if (next.data.sandboxRequired) {
+    // An import can only run on the host. Its path goes too, so Launch cannot start a new session there instead.
+    if (next.data.importAcpSessionId)
+      next = { ...next, data: setField(setField(next.data, "importAcpSessionId", ""), "path", "") };
+    if (!next.data.sandboxEnabled) next = { ...next, data: { ...next.data, sandboxEnabled: true } };
+  }
   const { failure } = next;
   if (failure && failure === state.failure && failureFields(failure).some((f) => next.data[f] !== state.data[f]))
     return { ...next, failure: null };

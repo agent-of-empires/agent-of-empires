@@ -1565,7 +1565,14 @@ pub(crate) fn lifecycle_rejection(
     {
         return Some(crate::server::api::start_blocked_response(blocked));
     }
-    if let Some(required) = error.downcast_ref() {
+    if let Some(required) = error.downcast_ref().or_else(|| {
+        match error.downcast_ref::<crate::acp::supervisor::SupervisorError>() {
+            Some(crate::acp::supervisor::SupervisorError::SandboxRequired(required)) => {
+                Some(required)
+            }
+            _ => None,
+        }
+    }) {
         return Some(crate::server::api::sandbox_required_response(required));
     }
     if let Some(login) = error.downcast_ref::<crate::session::SandboxLoginRequired>() {
@@ -1964,6 +1971,7 @@ async fn begin_structured_resume(
             .find(|row| row.id == probe_id)
             .ok_or(crate::session::SessionGone)?;
         row.ensure_startable()?;
+        crate::session::config::enforce_sandbox(row.is_sandboxed())?;
         // Before the stop is consumed: the early check ran on an unlocked row.
         if let Some(body) = &probe_restart {
             resume_host_only_check(&row, body)?;

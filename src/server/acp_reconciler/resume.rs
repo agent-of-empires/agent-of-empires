@@ -184,10 +184,18 @@ pub(super) async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> Re
         tracing::warn!(target: "acp.supervisor", session = %id, %error, "resume: worker record unreadable, treating as absent");
         None
     });
+    let sandboxed = state
+        .instances
+        .read()
+        .await
+        .iter()
+        .any(|i| i.id == id && i.is_sandboxed());
     let decision = record.as_ref().map_or(AdoptDecision::FreshSpawn, |r| {
         adopt_decision(
             worker_registry::is_record_live(r),
-            worker_registry::is_build_current(r),
+            // A worker whose replacement `sandbox.required` would refuse stays on its old build.
+            worker_registry::is_build_current(r)
+                || crate::session::config::enforce_sandbox(sandboxed).is_err(),
             worker_registry::is_runner_current(r),
             target.holds_live_work,
         )

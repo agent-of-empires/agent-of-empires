@@ -162,8 +162,8 @@ export function failureView(
         title: "The Session couldn't be created",
         primary: "try_again",
         secondary: inContainer ? withoutSandbox : null,
-        row: inContainer && withoutSandbox ? "sandbox" : null,
-        cue: inContainer && withoutSandbox ? "couldn't start" : null,
+        row: inContainer ? "sandbox" : null,
+        cue: inContainer ? "couldn't start" : null,
       };
     }
   }

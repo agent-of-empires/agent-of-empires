@@ -58,6 +58,16 @@ it("keeps the sandbox selected under a required policy, including late defaults 
   ).toBe(false);
 });
 
+it("drops an import picked before the sandbox requirement arrived", () => {
+  const picked = run(makeState(), set("path", "/repo"), set("importAcpSessionId", "713b"));
+  expect(picked.data.importAcpSessionId).toBe("713b");
+  expect(reducer(picked, { type: "SET_SANDBOX_REQUIRED", required: true }).data).toMatchObject({
+    importAcpSessionId: "",
+    path: "",
+    sandboxEnabled: true,
+  });
+});
+
 describe("APPLY_PROFILE_DEFAULTS", () => {
   it("seeds profile defaults and clears profileDirty", () => {
     const next = reducer(

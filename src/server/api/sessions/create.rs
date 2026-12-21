@@ -2558,6 +2558,9 @@ pub(crate) async fn create_session_with(
                     "The creation was cancelled; nothing was provisioned",
                 );
             }
+            if let Some(required) = sandbox_refusal(&e) {
+                return crate::server::api::sandbox_required_response(required);
+            }
             if e.is::<CreationTrustChanged>() {
                 return crate::server::api::api_error_with_code_header(
                     crate::daemon::ApiErrorCode::CreationTrustChanged,
@@ -2680,8 +2683,12 @@ pub(super) fn log_create_failure(
     }
 }
 
-/// The response for a failed create; `None` for a trust refusal, which the
-/// caller resubmits with the same key.
+fn sandbox_refusal(e: &anyhow::Error) -> Option<&crate::session::config::SandboxRequired> {
+    e.chain().find_map(|cause| cause.downcast_ref())
+}
+
+/// The response for a failed create; `None` for a refusal the caller corrects and
+/// resubmits with the same key.
 pub(super) fn create_failure(
     e: &anyhow::Error,
     stage: crate::server::create_progress::CreateStage,
@@ -2726,6 +2733,7 @@ pub(super) fn create_failure(
     // the same contract, and so is each refusal this branch added.
     if e.downcast_ref::<HooksNeedTrust>().is_some()
         || e.downcast_ref::<CreationTrustChanged>().is_some()
+        || sandbox_refusal(e).is_some()
         || e.downcast_ref::<crate::server::session_service::CreationCancelled>()
             .is_some()
         || e.downcast_ref::<crate::session::NativeStoreUnavailable>()
@@ -2905,9 +2913,6 @@ pub(super) fn public_create_session_error(e: &anyhow::Error) -> (&'static str, S
                 format!("An on_create hook {ended}.")
             };
             return ("hook_failed", message);
-        }
-        if let Some(required) = cause.downcast_ref::<crate::session::config::SandboxRequired>() {
-            return ("sandbox_required", required.to_string());
         }
         if let Some(refusal) = cause.downcast_ref::<BuildRefusal>() {
             return match refusal {

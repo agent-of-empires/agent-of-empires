@@ -5443,6 +5443,8 @@ async fn sandbox_required_refuses_host_creation_and_never_falls_back() {
     let home = tempfile::tempdir().unwrap();
     let _app = crate::session::test_support::isolate_app_dir_at(home.path());
     let _runtime = crate::session::test_support::failing_container_runtime(home.path());
+    let agents = crate::tmux::AgentAvailabilityGuard::capture();
+    agents.seed("claude", true);
     crate::session::update_config(|config| config.sandbox.required = true).unwrap();
     crate::server::test_support::seed_instances_on_disk_for_test("test", Vec::new());
     let state = crate::server::test_support::build_test_app_state(Vec::new());

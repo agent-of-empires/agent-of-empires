@@ -1245,7 +1245,7 @@ expires.
 | `reason` | `unparseable`, `pinned` (the reference names a digest), `not_pulled`, `no_local_digest`, `runtime_unavailable` or `checks_off` |
 | `dismissed` | `true` when `state` is `available` and `remote_digest` is the dismissed digest |
 | `checks_enabled` | `false` when `[updates] update_check_mode` is `off`. `state` is then `unknown` with `checks_off`, and no registry is asked |
-| `sandbox_in_use` | `sandbox.enabled_by_default` is on, or a sandboxed session exists |
+| `sandbox_in_use` | `sandbox.enabled_by_default` or `sandbox.required` is on, or a sandboxed session exists |
 | `pull` | The image's pull, below |
 | `flight` | Only while `pull` is `running`: that pull's id, read with `pull`, for a cancel to name. A Daemon restart doesn't reuse an id |
 | `outcome_flight` | Only while `pull` is `done`, `cancelled` or `failed`: the id of the pull that outcome is of, the one its `flight` was while it ran, so a client can tell its pull's outcome from a later pull's |
