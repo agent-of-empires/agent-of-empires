@@ -1001,6 +1001,8 @@ pub enum TerminalStartOutcome {
     AssociationReplaced {
         prior_session_id: String,
         after_failed_resume: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume_command: Option<String>,
     },
 }
 
@@ -1041,6 +1043,9 @@ pub struct RestartOutcome {
     /// A guarded Terminal restart started fresh after a prior failed resume.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prior_session_id: Option<String>,
+    /// The declared command that reopens `prior_session_id` in the agent, when one is declared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_command: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]

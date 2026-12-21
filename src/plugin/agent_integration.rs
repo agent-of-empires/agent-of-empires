@@ -577,8 +577,8 @@ impl DeclaredAgent {
         let mut definition = data.definition(entry, status)?;
         definition.mounts_hook_dir =
             status || entry.hooks.is_some() || definition.publishes_sandbox_sidecar();
-        // A manifest declares no fork mechanism, so a declaration that takes
-        // over a bundled tool keeps that fallback's: without it AoE reads a
+        // A manifest declares no fork mechanism or argv grammar, so a declaration
+        // that takes over a bundled tool keeps that fallback's: without it AoE reads a
         // `--fork` launch as one that honours a reserved child id, and adopts a
         // placeholder the agent never learns. The store stays the fallback's,
         // which every route reads by native identity.
@@ -586,9 +586,24 @@ impl DeclaredAgent {
             definition.fork_strategy = fallback.fork_strategy;
             definition.fork_host_only = fallback.fork_host_only;
             definition.native_store = fallback.native_store;
+            definition.argv_grammar = fallback.argv_grammar();
         } else {
             definition.native_store = None;
         }
+        // An undeclared table stays the bundled one. A declared table replaces the
+        // switches, value options and refused subcommands; the bundled selector and
+        // hook-disabling rules describe the binary, so declared ones only add to them.
+        let grammar = definition.argv_grammar();
+        let bundled = bundled_agent_for(grammar).and_then(|bundled| bundled.managed_argv);
+        let floor = selector_floor(grammar);
+        let merged = definition
+            .managed_argv
+            .zip(bundled)
+            .map(|(declared, bundled)| MergedArgv::new(declared, bundled, &floor));
+        definition.managed_argv = match &merged {
+            Some(merged) => Some(merged.table(definition.managed_argv.as_ref())),
+            None => definition.managed_argv.or(bundled),
+        };
         Some(use_agent(&definition))
     }
 
@@ -602,6 +617,102 @@ impl DeclaredAgent {
             .capabilities
             .iter()
             .any(|c| c.as_str() == capability)
+    }
+}
+
+fn bundled_agent_for(
+    grammar: Option<crate::agents::SessionCaptureBackend>,
+) -> Option<&'static crate::agents::AgentDef<'static>> {
+    super::bundled_agents::definitions()
+        .find(|bundled| grammar.is_some() && bundled.argv_grammar() == grammar)
+}
+
+/// The flags that pick a conversation whatever a declaration lists: the bundled agent's
+/// selectors and resume flags, and OMP's other `--resume`-style flags, which its bundled
+/// table leaves unlisted rather than refused.
+fn selector_floor(grammar: Option<crate::agents::SessionCaptureBackend>) -> Vec<&'static str> {
+    let Some(bundled) = bundled_agent_for(grammar) else {
+        return Vec::new();
+    };
+    let mut floor = bundled
+        .managed_argv
+        .map_or_else(Vec::new, |argv| argv.selector_flags.to_vec());
+    match bundled
+        .session_support
+        .as_ref()
+        .map(|support| support.resume)
+    {
+        Some(crate::agents::ResumeStrategy::Flag(flag)) => floor.push(flag),
+        Some(crate::agents::ResumeStrategy::FlagPair {
+            existing,
+            new_session,
+        }) => floor.extend([existing, new_session]),
+        _ => {}
+    }
+    if grammar == Some(crate::agents::SessionCaptureBackend::Omp) {
+        floor.extend(crate::session::capture::OMP_RESUME_STYLE_FLAGS);
+    }
+    floor
+}
+
+/// A declared `managed_argv` joined with the bundled table's selector and hook-disabling
+/// rules. A bundled selector is never a switch or value option, so a launch that picks
+/// its own conversation stays unmanaged.
+struct MergedArgv<'a> {
+    value_options: Vec<&'a str>,
+    switches: Vec<&'a str>,
+    selector_flags: Vec<&'a str>,
+    hook_disabling: Vec<&'a str>,
+    hook_disabling_unless: Vec<(&'a str, &'a str)>,
+}
+
+fn union<'a, T: PartialEq + Copy>(first: &'a [T], second: &'a [T]) -> Vec<T> {
+    let mut out = first.to_vec();
+    for item in second {
+        if !out.contains(item) {
+            out.push(*item);
+        }
+    }
+    out
+}
+
+impl<'a> MergedArgv<'a> {
+    fn new(
+        declared: crate::agents::ManagedArgv<'a>,
+        bundled: crate::agents::ManagedArgv<'a>,
+        floor: &'a [&'a str],
+    ) -> Self {
+        let selector_flags = union(floor, declared.selector_flags);
+        let unselected = |list: &[&'a str]| {
+            list.iter()
+                .copied()
+                .filter(|flag| !selector_flags.contains(flag))
+                .collect()
+        };
+        Self {
+            value_options: unselected(declared.value_options),
+            switches: unselected(declared.switches),
+            hook_disabling: union(bundled.hook_disabling, declared.hook_disabling),
+            hook_disabling_unless: union(
+                bundled.hook_disabling_unless,
+                declared.hook_disabling_unless,
+            ),
+            selector_flags,
+        }
+    }
+
+    fn table<'b>(
+        &'b self,
+        declared: Option<&crate::agents::ManagedArgv<'b>>,
+    ) -> crate::agents::ManagedArgv<'b> {
+        crate::agents::ManagedArgv {
+            value_options: &self.value_options,
+            switches: &self.switches,
+            forbidden_subcommands: declared.map_or(&[], |argv| argv.forbidden_subcommands),
+            selector_flags: &self.selector_flags,
+            hook_disabling: &self.hook_disabling,
+            hook_disabling_unless: &self.hook_disabling_unless,
+        }
     }
 }
 
@@ -938,6 +1049,62 @@ pub fn launch_env_line(
     })
 }
 
+/// The managed argv tables. Selector flags and hook-disabling options get their own
+/// lines: they change which conversation resumes and whether AoE's hooks run.
+///
+/// `floor` lists the selectors the host keeps whatever is declared. A switch or value option on
+/// it is dropped at launch, so it is not listed as admitted.
+fn managed_argv_consent_lines(
+    argv: &aoe_plugin_api::agent_integration::ManagedArgvDeclaration,
+    floor: &[&str],
+) -> Vec<String> {
+    let join = |list: &[String]| {
+        list.iter()
+            .map(|value| display_command(value))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let admitted = |list: &[String]| -> Vec<String> {
+        list.iter()
+            .filter(|flag| !floor.contains(&flag.as_str()))
+            .cloned()
+            .collect()
+    };
+    let mut lines = Vec::new();
+    for (label, list) in [
+        ("managed value options", &admitted(&argv.value_options)),
+        ("managed switches", &admitted(&argv.switches)),
+        ("managed refused subcommands", &argv.forbidden_subcommands),
+        (
+            "Session selectors, which pick the conversation instead of AoE",
+            &argv.selector_flags,
+        ),
+    ] {
+        if !list.is_empty() {
+            lines.push(format!("  {label}: {}", join(list)));
+        }
+    }
+    let disabling: Vec<String> = argv
+        .hook_disabling
+        .iter()
+        .map(|flag| display_command(flag))
+        .chain(argv.hook_disabling_unless.iter().map(|rule| {
+            format!(
+                "{} without {}",
+                display_command(&rule.option),
+                display_command(&rule.contains)
+            )
+        }))
+        .collect();
+    if !disabling.is_empty() {
+        lines.push(format!(
+            "  Disables AoE session hooks: {}",
+            disabling.join(", ")
+        ));
+    }
+    lines
+}
+
 /// Display every declaration without interpreting its contents as terminal control sequences.
 pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution) -> Vec<String> {
     let mut lines = vec![format!(
@@ -969,6 +1136,7 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
             ("model", &launch.model_flag),
             ("session name", &launch.session_name_flag),
             ("cheap model", &launch.oneshot_cheap_model),
+            ("resume command", &launch.resume_command),
         ] {
             if let Some(flag) = flag {
                 flags.push(format!("{name} {}", display_command(flag)));
@@ -1041,6 +1209,25 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
             ));
         }
         lines.extend(launch_env_line(launch));
+        if let Some(argv) = &launch.managed_argv {
+            let grammar = super::bundled_agents::definition(&integration.tool)
+                .and_then(|bundled| bundled.argv_grammar())
+                .or_else(|| {
+                    launch
+                        .capture
+                        .as_ref()
+                        .and_then(|capture| match capture.backend {
+                            aoe_plugin_api::agent_integration::AgentCaptureBackend::Omp => {
+                                Some(crate::agents::SessionCaptureBackend::Omp)
+                            }
+                            aoe_plugin_api::agent_integration::AgentCaptureBackend::ExtensionSidecar => {
+                                Some(crate::agents::SessionCaptureBackend::ExtensionSidecar)
+                            }
+                            _ => None,
+                        })
+                });
+            lines.extend(managed_argv_consent_lines(argv, &selector_floor(grammar)));
+        }
         if let Some(resume) = &launch.resume {
             let resume = match resume {
                 AgentResumeDeclaration::Flag { flag } => format!("flag {}", display_command(flag)),
@@ -2556,7 +2743,7 @@ contains = "working"
 id = "acme.capture"
 name = "Capture"
 version = "1.0.0"
-api_version = 52
+api_version = 72
 [[agent_integrations]]
 tool = "example-helper"
 command = "TOKEN=local example-helper --flag"
@@ -2565,6 +2752,7 @@ oneshot_flag = "-p"
 model_flag = "--model"
 session_name_flag = "--label"
 oneshot_cheap_model = "tiny"
+resume_command = "/resume {id}"
 aliases = ["other-helper"]
 [agent_integrations.launch.yolo]
 kind = "flag"
@@ -2582,19 +2770,25 @@ deny = [{ kind = "literal", value = "n" }]
 "#,
         )
         .unwrap();
-        let registry = std::sync::Arc::new(super::super::PluginRegistry::from_test_plugins(vec![
-            super::super::LoadedPlugin {
-                manifest,
-                enabled: true,
-                trust: aoe_plugin_api::TrustLevel::Community,
-                validation: super::super::registry::ValidationState::Local,
-                source: None,
-                dir: None,
-                manifest_hash: String::new(),
-                granted: true,
-            },
-        ]));
+        let _registry = super::super::install_test_registry(vec![super::super::LoadedPlugin {
+            manifest,
+            enabled: true,
+            trust: aoe_plugin_api::TrustLevel::Community,
+            validation: super::super::registry::ValidationState::Local,
+            source: None,
+            dir: None,
+            manifest_hash: String::new(),
+            granted: true,
+        }]);
+        let registry = super::super::registry();
         let agent = declared_agent(registry.clone(), "example-helper", std::iter::empty()).unwrap();
+        let resume = |sid: &str| {
+            agent
+                .with_definition(|definition| definition.resume_command_for(sid))
+                .flatten()
+        };
+        assert_eq!(resume("abc-1").as_deref(), Some("/resume abc-1"));
+        assert_eq!(resume("a b; rm"), None);
         let mut instance = Instance::new("generic-capture", "/tmp");
         instance.tool = "example-helper".into();
         instance.command = "TOKEN=local example-helper --flag".into();

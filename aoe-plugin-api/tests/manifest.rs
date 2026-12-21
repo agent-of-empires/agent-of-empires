@@ -2093,6 +2093,105 @@ fn session_transcript_provide_is_gated_on_v47() {
 }
 
 #[test]
+fn resume_command_requires_api_72_and_one_id_placeholder() {
+    let declaration = |command: &str| {
+        format!(
+            "[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n\
+             [agent_integrations.launch]\nresume_command = \"{command}\"\n"
+        )
+    };
+    let launch = parse(72, &declaration("/resume {id}")).agent_integrations[0]
+        .launch
+        .clone()
+        .unwrap();
+    assert_eq!(launch.resume_command.as_deref(), Some("/resume {id}"));
+
+    let errors = invalid(62, &declaration("/resume {id}"));
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("resume_command requires api_version >= 72")),
+        "{errors:?}"
+    );
+    let long = format!("/{} {{id}}", "a".repeat(130));
+    for bad in [
+        "/resume",
+        "/resume {id} {id}",
+        "/resume {id}; ls",
+        "/resume {x}",
+        " /resume {id}",
+        &long,
+    ] {
+        let errors = invalid(72, &declaration(bad));
+        assert!(
+            errors.iter().any(|e| e.contains("resume_command must be")),
+            "{bad}: {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn managed_argv_requires_api_72_and_strict_tokens() {
+    let declaration = |table: &str| {
+        format!(
+            "[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n\
+             [agent_integrations.launch.managed_argv]\n{table}\n"
+        )
+    };
+    let valid = "value_options = [\"--model\", \"-m\"]\nselector_flags = [\"--continue\"]\n\
+                 hook_disabling_unless = [{ option = \"--setting-sources\", contains = \"user\" }]";
+    let argv = parse(72, &declaration(valid)).agent_integrations[0]
+        .launch
+        .clone()
+        .unwrap()
+        .managed_argv
+        .unwrap();
+    assert_eq!(argv.value_options, ["--model", "-m"]);
+    let errors = invalid(62, &declaration(valid));
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("managed_argv requires api_version >= 72")),
+        "{errors:?}"
+    );
+    let many = format!(
+        "switches = [{}]",
+        (0..65)
+            .map(|n| format!("\"--s{n}\""))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    for (bad, field) in [
+        ("switches = [\"--x;ls\"]", "switches"),
+        ("value_options = [\"--model=x\"]", "value_options"),
+        (
+            "forbidden_subcommands = [\"-mcp\"]",
+            "forbidden_subcommands",
+        ),
+        (
+            "hook_disabling = [\"--bare\", \"--bare\"]",
+            "hook_disabling",
+        ),
+        (many.as_str(), "switches"),
+        (
+            "switches = [\"--x\"]\nvalue_options = [\"--x\"]",
+            "both a switch",
+        ),
+        (
+            "switches = [\"--continue\"]\nselector_flags = [\"--continue\"]",
+            "selector or resume flag",
+        ),
+    ] {
+        let errors = invalid(72, &declaration(bad));
+        assert!(
+            errors.iter().any(|e| e.contains(field)),
+            "{bad}: {errors:?}"
+        );
+    }
+    assert!(PluginManifest::from_toml_str(&manifest(72, &declaration("unknown = []"))).is_err());
+}
+
+#[test]
 fn session_name_flag_and_cheap_model_require_api_52() {
     let declaration = "[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n\
                        [agent_integrations.launch]\noneshot_flag = \"-p\"\nmodel_flag = \"--model\"\n\

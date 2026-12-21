@@ -8,7 +8,7 @@ A manifest carries two independent version axes.
 
 | Key | Meaning |
 |---|---|
-| `api_version` | The manifest *schema* version. The current schema is `69`. The host rejects a manifest whose `api_version` is newer than it supports. |
+| `api_version` | The manifest *schema* version. The current schema is `73`. The host rejects a manifest whose `api_version` is newer than it supports. |
 | `aoe_version` | A semver requirement on the *host app* version, e.g. `">=1.11.0, <2.0.0"`. The host refuses to install, and skips loading, a plugin whose requirement excludes the running version. Optional; requires `api_version >= 4`. |
 
 Each key below notes the `api_version` it needs. Target the newest schema your plugin uses, and set `aoe_version` to the host range you have tested.
@@ -23,7 +23,7 @@ Schema 45 adds the page bridge method `openUrl`. The dashboard does not read the
 id = "dev.example.my-plugin"
 name = "My Plugin"
 version = "0.1.0"
-api_version = 69
+api_version = 73
 aoe_version = ">=1.11.0, <2.0.0"
 description = "What the plugin does."
 capabilities = ["runtime.worker"]
@@ -34,7 +34,7 @@ capabilities = ["runtime.worker"]
 | `id` | string | yes | Plugin id (see [Plugin id](#plugin-id)). Namespaces config, events, and action names. |
 | `name` | string | yes | Human-readable display name. |
 | `version` | string | yes | Semantic version of the plugin. |
-| `api_version` | integer | yes | Manifest schema version, `1` to `69`. |
+| `api_version` | integer | yes | Manifest schema version, `1` to `73`. |
 | `description` | string | no | Shown in plugin listings. Defaults to empty. |
 | `aoe_version` | string | no | Host-app semver requirement. Requires `api_version >= 4`. |
 | `capabilities` | array of string | no | Runtime grants the worker needs (see [Capabilities](#capabilities)). A manifest with `[runtime]` must declare `runtime.worker`. Static contributions need none; provider-native agent status and replies require `session.integration`. |
@@ -42,7 +42,7 @@ capabilities = ["runtime.worker"]
 | `screenshots` | array | no | Up to 8. Requires `api_version >= 5`. See [Screenshots](#screenshots). |
 | `suggestions` | table | no | Suggested-session sources the worker publishes. Requires `api_version >= 23` and `runtime.worker`. See [Suggested sessions](#suggested-sessions). |
 | `setting_defaults` | table | no | Overrides for core host settings, keyed by canonical path (e.g. `"theme.idle_decay_minutes"`). Resolution is user value, then plugin override, then core default. |
-| `agent_integrations` | array of tables | no | Agent tools may declare provider-native communication or optional launch metadata. Requires `api_version >= 19`; the launch, detection, and reply-fallback extensions require API 21, the session-id capture extension requires API 22, and the `hooks` and `trust` tables require API 28, the ready-markers extension requires API 31, `display_name` and `icon` require API 33, the extension-sidecar capture backend requires API 34, `profile` requires API 35, the blocked-markers extension requires API 36, the `acp` table requires API 37 and `acp.agent.provide`, `profile`'s `free_text_options` requires API 38, `detection.pane` requires API 39, and `acp.adapter_args` requires API 42, `extension` requires API 46, `launch.oneshot_flag_takes_prompt` requires API 48, `profile`'s `mcp_title_separator` requires API 49, and `launch.session_name_flag` and `launch.oneshot_cheap_model` require API 52, and a nonempty `launch.env` requires API 54, and `sandbox_mounts` requires API 55, and `profile`'s execution fields require API 57 and `acp`, and `json_named_groups` hooks, the `PreInvocation` and `PostInvocation` events and `root_conversation_id` require API 58, and `location = "home"` trust and list pointers require API 59, and `acp.profile.initial_mode` requires API 60, and `launch.capture.preassign` requires API 62, and `store` requires API 68, each with a host implementing them. Provider-native status and replies require `session.integration`. |
+| `agent_integrations` | array of tables | no | Agent tools may declare provider-native communication or optional launch metadata. Requires `api_version >= 19`; the launch, detection, and reply-fallback extensions require API 21, the session-id capture extension requires API 22, and the `hooks` and `trust` tables require API 28, the ready-markers extension requires API 31, `display_name` and `icon` require API 33, the extension-sidecar capture backend requires API 34, `profile` requires API 35, the blocked-markers extension requires API 36, the `acp` table requires API 37 and `acp.agent.provide`, `profile`'s `free_text_options` requires API 38, `detection.pane` requires API 39, and `acp.adapter_args` requires API 42, `extension` requires API 46, `launch.oneshot_flag_takes_prompt` requires API 48, `profile`'s `mcp_title_separator` requires API 49, and `launch.session_name_flag` and `launch.oneshot_cheap_model` require API 52, and a nonempty `launch.env` requires API 54, and `sandbox_mounts` requires API 55, and `profile`'s execution fields require API 57 and `acp`, and `json_named_groups` hooks, the `PreInvocation` and `PostInvocation` events and `root_conversation_id` require API 58, and `location = "home"` trust and list pointers require API 59, and `acp.profile.initial_mode` requires API 60, and `launch.capture.preassign` requires API 62, and `store` requires API 68, and `launch.resume_command` and `launch.managed_argv` require API 72, each with a host implementing them. Provider-native status and replies require `session.integration`. |
 | `provider_calls` | array of tables | no | Worker methods the host can call on request. Requires `api_version >= 30`, a `[runtime]` and `runtime.worker`. See [Provider calls](#provider-calls-api_version--30). |
 
 ## Agent integrations
@@ -84,7 +84,7 @@ These declarations require API 21 and a host that implements them. API 20 hosts 
 
 Launch flags, instruction templates, environment values, install hints, ready markers, and literal reply keys reject control and Unicode format characters.
 
-The example gathers every launch extension into one entry, so its minimum is `api_version >= 54`. A manifest that omits the newest keys needs correspondingly less, as the list below notes for each.
+The example gathers every launch extension into one entry, so its minimum is `api_version >= 72`. A manifest that omits the newest keys needs correspondingly less, as the list below notes for each.
 
 ```toml
 capabilities = ["session.integration"]
@@ -103,6 +103,7 @@ instruction_flag = "--prompt={}"
 model_flag = "--model"
 session_name_flag = "--name"
 oneshot_cheap_model = "haiku"
+resume_command = "/resume {id}"
 host_only = false
 install_hint = "Install example-agent from its vendor"
 send_keys_enter_delay_ms = 150
@@ -119,6 +120,14 @@ EXAMPLE_ID_FILE = "{instance_dir}/session_id.{launch_id}"
 [agent_integrations.launch.yolo]
 kind = "flag"
 flag = "--auto-approve"
+
+[agent_integrations.launch.managed_argv]
+value_options = ["--model", "--settings-source"]
+switches = ["--verbose"]
+forbidden_subcommands = ["login", "mcp"]
+selector_flags = ["--continue"]
+hook_disabling = ["--safe-mode"]
+hook_disabling_unless = [{ option = "--settings-source", contains = "user" }]
 
 [agent_integrations.launch.resume]
 kind = "flag"
@@ -139,7 +148,8 @@ deny = [{ kind = "literal", value = "n" }]
 
 The example's `detection` requires `session.integration` in the manifest's capabilities. Every declaration type, `session_id` included, requires a nonblank `command`: the plugin must contribute the tool it captures for, because only the plugin that owns a tool may attribute an id to a session using it.
 
-- `launch.aliases` are unique lowercase agent ids, distinct from the tool. `oneshot_flag` and `model_flag` are single shell-safe flags. `oneshot_flag_takes_prompt = true` says the one-shot flag takes the prompt as its value, so the host runs `<command> -p PROMPT --model MODEL`; without it the prompt comes last. It requires `api_version >= 48` and a `oneshot_flag`. `session_name_flag` is a single shell-safe flag of at most 128 bytes naming the agent's own session at launch, used when `session.name_agent_session` is on. The host injects it only for a directly attested host executable (agents without attested native execution get no flag) and only when the launch's `--help` advertises it. `oneshot_cheap_model` is one shell-safe model alias of at most 128 bytes, not starting with `-`, passed to `model_flag` for cheap one-shot calls such as titles. Both require `api_version >= 52`, and `oneshot_cheap_model` also requires `model_flag` and `oneshot_flag`. A `claude` takeover keeps `--name`, model selection and the `haiku` title default only if it declares `session_name_flag`, `model_flag` and `oneshot_cheap_model`. `instruction_flag` has one `{}` placeholder, as a whole argument or after `=`, and otherwise contains shell-safe words.
+- `launch.aliases` are unique lowercase agent ids, distinct from the tool. `oneshot_flag` and `model_flag` are single shell-safe flags. `oneshot_flag_takes_prompt = true` says the one-shot flag takes the prompt as its value, so the host runs `<command> -p PROMPT --model MODEL`; without it the prompt comes last. It requires `api_version >= 48` and a `oneshot_flag`. `session_name_flag` is a single shell-safe flag of at most 128 bytes naming the agent's own session at launch, used when `session.name_agent_session` is on. The host injects it only for a directly attested host executable (agents without attested native execution get no flag) and only when the launch's `--help` advertises it. `oneshot_cheap_model` is one shell-safe model alias of at most 128 bytes, not starting with `-`, passed to `model_flag` for cheap one-shot calls such as titles. Both require `api_version >= 52`, and `oneshot_cheap_model` also requires `model_flag` and `oneshot_flag`. A `claude` takeover keeps `--name`, model selection and the `haiku` title default only if it declares `session_name_flag`, `model_flag` and `oneshot_cheap_model`. `resume_command` is the agent's in-session command that reopens a prior conversation, such as `/resume {id}`: one template of at most 128 bytes with exactly one `{id}`, spaces allowed, no other braces and no shell metacharacters. It requires `api_version >= 72`. The host fills in the id only when it is at most 128 bytes of letters, digits and `._:-`, and shows the result when a restart starts fresh after a failed resume; otherwise it shows the generic message. A `claude` takeover keeps this hint only if it declares `resume_command`. `instruction_flag` has one `{}` placeholder, as a whole argument or after `=`, and otherwise contains shell-safe words.
+- `launch.managed_argv` lists the native arguments a managed conversation (one AoE resumes and attests) may carry in its command or extra arguments; any other argument makes the launch unmanaged. It requires `api_version >= 72`. `value_options` take one value, as `--opt value` or `--opt=value`; `switches` take none and refuse `=value`. `forbidden_subcommands` are refused as the final word where the backend rules read a final bare word as the startup prompt (Claude and Codex); elsewhere a bare word is refused, or under OMP's rules sent as a turn. `selector_flags` pick a native conversation, so AoE injects no resume of its own while one is present. `hook_disabling` flags turn off the agent's user hooks by their presence, and each `hook_disabling_unless` rule turns them off unless the option's comma-separated value lists `contains` (entries trimmed and matched exactly, the last occurrence decides, and a missing value turns hooks off), so AoE does not count on its session-id hook. Each list holds at most 64 distinct entries of at most 64 bytes: options match `--?[A-Za-z0-9][-A-Za-z0-9_]*` with no `=`, subcommands and `contains` are bare words, and no option is both a switch and a value option. A selector flag, and a declared `resume` flag, must not be a switch or a value option, so a launch that picks its own conversation is never managed; a hook flag may also appear in the other lists. The host's backend rules still apply: Prime value shapes, Codex `--config` keys, Pi's separate `--thinking` value, Claude's multi-value `--mcp-config`, and `--session-dir` only for Pi, OMP and Prime capture. A `claude` or `omp` takeover keeps the bundled agent's backend rules whatever capture backend it declares, and an entry with `omp` capture follows OMP's. An entry that declares no `managed_argv` gets the bundled table of the agent whose rules it follows (`claude` or `omp`), else the host's generic table (`--model`, `-m`, `--system-prompt`, `--append-system-prompt`, `--agent`, `--session-dir` and a few yolo switches), not an open one. A declared `managed_argv` replaces `value_options`, `switches` and `forbidden_subcommands`, never the backend rules. Its `selector_flags`, `hook_disabling` and `hook_disabling_unless` add to the bundled agent's and never remove them, and a declared switch or value option that is a bundled selector or resume flag is ignored, which for an entry with `omp` capture includes OMP's `--resume`-style flags `-r`, `--session` and `--restore`. Approval and update previews list the tables, with selector and hook-disabling flags on their own lines.
 - `launch.send_keys_enter_delay_ms` is the pause, in milliseconds, that the host leaves between typing a message into the agent's pane and sending Enter. Some agents read a fast burst as a paste and drop the Enter, which leaves the message as an unsent draft that looks like a running session. It requires `api_version >= 22` and is capped at 2000. An agent that declares nothing falls back to the host's built-in pause for its tool.
 - `launch.blocked_markers` is the same kind of value with the opposite meaning: at most 16 case-insensitive substrings, each at most 128 characters, and any one of them on screen refuses the prompt whatever the ready markers say. It exists because a ready marker can only say the input box is drawn, never that the box is what takes input: an agent that draws a question modal, an account limit or a first-run dialog over that box still satisfies its ready marker, and would receive a prompt it cannot act on. The plugin already knows that chrome, so the host applies it before the marker check on the two paths that type into a pane: a session's initial prompt is refused and its turn fails with `agent_blocked`, and a `sessions.message.send` to a terminal session (the CLI, MCP and dashboard send) is refused with the same code instead of being typed. Text a person types straight into the pane from the TUI is not checked, and a structured (ACP) session has no pane to capture, so no marker applies to it. It requires `api_version >= 36`. A blank marker, or one holding a control or Unicode format character, is rejected in either list. Declare the modal captions rather than short fragments: the check reads the visible screen, so text such as `(y/n)`, which a parked session can legitimately show, would refuse every prompt instead of the one blocked state.
 - `launch.ready_markers` is an optional list of at most 16 case-insensitive substrings of the agent's pane, each at most 128 characters; any one of them on screen means the input box is up, so the host may type a prompt into a running session. It requires `api_version >= 31` and has the same semantics as a built-in agent's markers. An agent that declares none gets a fixed 5-second startup allowance before its first prompt is typed, because stable output cannot tell an input box from a dialog. A `sessions.message.send` still waits on the host's markerless readiness instead: two captures over 20 bytes that match, which a running agent usually reaches.
@@ -444,7 +454,7 @@ Capabilities gate plugin resource access and host interactions. They are prompte
 | `session.transcript.read` | Reading agent text from **any** session via `sessions.last_turn.get`: a structured session's own turns, and the turns a pane session's plugin provides. Transcript content is sensitive, so this is a separate grant, never implied by `session.read` or `session.message` (`api_version >= 32`). |
 | `session.transcript.provide` | Recording the turns of a **pane** session's agent through `sessions.transcript.append`, so a Client can read them as cards. A write grant, distinct from `session.transcript.read`, and never implied by it (`api_version >= 47`). See [Providing a pane transcript](#providing-a-pane-transcript). |
 | `acp.agent.provide` | Supplying an agent's ACP adapter and proxy through an `[[agent_integrations]]` `acp` table (`api_version >= 37`). The proxy runs as the user and receives the declared environment variables. See [ACP agent contribution](#acp-agent-contribution-api-37). |
-| `speech.input` | Letting the user dictate into a page, through the user's Speech server (`api_version >= 69`). The page gets the text, never the sound. While it is open it can record without asking again, and only the browser's own sign says so for certain. See [Dictation](#dictation). |
+| `speech.input` | Letting the user dictate into a page, through the user's Speech server (`api_version >= 73`). The page gets the text, never the sound. While it is open it can record without asking again, and only the browser's own sign says so for certain. See [Dictation](#dictation). |
 
 A capability this host version does not recognize is rejected, not granted.
 
@@ -1275,7 +1285,7 @@ Put `<script src="/plugin-page-bridge.js"></script>` before the page's own scrip
 
 ##### Dictation
 
-A page whose plugin declares `speech.input` (`api_version >= 69`) can let the user dictate. The dashboard records and sends the sound to the user's Speech server; the page gets the text and never the sound. Offer it while `context` has `speech: true`. Call `speech.start` right when the user presses your button: iPhones start a recording only from a tap, and the dashboard asks nothing more. The dashboard shows nothing of the recording: draw it in your text field, with Cancel and Stop. Without a Speech server, `speech.start` opens the dashboard's form for one and the recording ends as `cancelled`.
+A page whose plugin declares `speech.input` (`api_version >= 73`) can let the user dictate. The dashboard records and sends the sound to the user's Speech server; the page gets the text and never the sound. Offer it while `context` has `speech: true`. Call `speech.start` right when the user presses your button: iPhones start a recording only from a tap, and the dashboard asks nothing more. The dashboard shows nothing of the recording: draw it in your text field, with Cancel and Stop. Without a Speech server, `speech.start` opens the dashboard's form for one and the recording ends as `cancelled`.
 
 After `speech.start`, `speech` pushes `{ "id", "state", "text", "settled", "silent"?, "message"?, "retry"? }`:
 
