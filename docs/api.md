@@ -878,7 +878,9 @@ gets a row with an `unavailable` field (`plugin_id`, `install_hint`); clients
 must not select it. A create naming such an agent returns `400` with
 `aoe-error-code: agent_unavailable` and the install hint in its message.
 A row's `providers` lists the `id`, `label` and optional `description` of each
-LLM provider the agent declares; `POST /api/sessions/{id}/acp/switch-provider`
+LLM provider the agent declares. A custom row resolves them from the `path`
+project's repository config over the profile's, as a switch in that project
+does, and from the profile's alone without a `path`. `POST /api/sessions/{id}/acp/switch-provider`
 accepts only those ids (`400 unknown_provider`), and refuses an agent that
 declares none (`409 provider_switch_unsupported`). Its response carries
 `provider`, `model_cleared`, `status` and `context_reset`, which is `true` when
