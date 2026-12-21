@@ -879,7 +879,7 @@ mod tests {
         let message = unknown_agent_message(
             "Unknown tool: nope",
             &crate::plugin::registry(),
-            ["mine", "helper-on"].into_iter(),
+            ["mine"].into_iter(),
         );
         let (_, listed) = message.split_once("Supported agents: ").unwrap();
         let listed: Vec<_> = listed.split(", ").collect();
