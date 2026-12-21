@@ -37,18 +37,21 @@ function jsonResponse(status: number, body = "", headers: Record<string, string>
 }
 
 describe("PaneApprovals", () => {
-  it("posts the decision to the approval endpoint and drops the answered card", async () => {
+  it("posts the decision and keeps the accepted choice retryable until the provider acknowledges it", async () => {
     fetchMock.mockResolvedValue(jsonResponse(204));
-    render(<PaneApprovals sessionId="sess 1" approvals={[makeApproval()]} />);
+    const { rerender } = render(<PaneApprovals sessionId="sess 1" approvals={[makeApproval()]} />);
 
     fireEvent.click(screen.getByRole("button", { name: /Allow/ }));
 
-    await waitFor(() => expect(screen.queryByTestId("pane-approval")).toBeNull());
+    await waitFor(() => expect(screen.getByRole("button", { name: /Retry Allow/ })).toBeTruthy());
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const [url, init] = fetchMock.mock.calls[0];
     expect(url).toBe("/api/sessions/sess%201/acp/approvals/pane-abc");
     expect(init.method).toBe("POST");
     expect(JSON.parse(init.body)).toEqual({ decision: "Allow" });
+
+    // The card leaves when the row stops publishing the nonce: the provider acknowledged it.
+    rerender(<PaneApprovals sessionId="sess 1" approvals={[]} />);
     expect(screen.queryByTestId("pane-approval")).toBeNull();
   });
 
@@ -63,11 +66,12 @@ describe("PaneApprovals", () => {
 
     fireEvent.click(screen.getAllByRole("button", { name: /Deny/ })[0]);
 
-    await waitFor(() => expect(screen.getAllByTestId("pane-approval")).toHaveLength(1));
+    await waitFor(() => expect(screen.getByRole("button", { name: /Retry Deny/ })).toBeTruthy());
     expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({
       decision: "Deny",
     });
     expect(screen.getByText("Run command?")).toBeTruthy();
+    expect(screen.getByRole("button", { name: /Allow/ })).toBeTruthy();
   });
 
   it("shows the refusal and keeps the card answerable", async () => {
@@ -139,7 +143,7 @@ describe("PaneApprovals", () => {
     fetchMock.mockResolvedValueOnce(jsonResponse(204));
     fireEvent.click(screen.getByRole("button", { name: /Retry Allow/ }));
 
-    await waitFor(() => expect(screen.queryByTestId("pane-approval")).toBeNull());
+    await waitFor(() => expect(screen.getByRole("button", { name: /Retry Allow/ })).toBeTruthy());
     expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toEqual({
       decision: "Allow",
     });
