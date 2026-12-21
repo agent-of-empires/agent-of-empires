@@ -2,11 +2,13 @@
 
 import type { RefObject } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { LiveTerminalView } from "../LiveTerminalView";
 import { HIDDEN_INPUT_SENTINEL } from "../../lib/hiddenInputDiff";
 import { toastBus } from "../../lib/toastBus";
 import { makeSession } from "./fixtures";
+import { startRecorder } from "../../lib/speechRecorder";
+import type { SpeechText } from "../../lib/api";
 
 const live = vi.hoisted(() => ({
   state: {
@@ -38,6 +40,7 @@ vi.mock("../../lib/api", () => ({
   ensureTerminal: async () => true,
   pasteImage: vi.fn(),
 }));
+vi.mock("../../lib/speechRecorder");
 vi.mock("../MobileLiveTerminal", () => ({
   MobileLiveTerminal: ({ inputRef }: { inputRef: RefObject<HTMLTextAreaElement | null> }) => (
     <textarea aria-label="Live terminal input" ref={inputRef} />
@@ -54,6 +57,32 @@ afterEach(() => {
 });
 
 describe("LiveTerminalView compose", () => {
+  it("ends a dictation and drops its final text when a Session switch hides its kept terminal", async () => {
+    const cancel = vi.fn();
+    const final = Promise.withResolvers<SpeechText>();
+    vi.mocked(startRecorder).mockImplementation(async (_options, { onDraft }) => {
+      onDraft("fix the work tree");
+      return { levels: [], stop: () => () => final.promise, cancel };
+    });
+    const sessions = [makeSession({ id: "kept-a" }), makeSession({ id: "kept-b" })];
+    // Persistent terminals keep the hidden Session's view, and its open sheet, mounted.
+    const stack = (selected: string) =>
+      sessions.map((session) => (
+        <div key={session.id} data-testid={session.id}>
+          <LiveTerminalView readOnly={false} session={session} active={session.id === selected} />
+        </div>
+      ));
+    const { rerender } = render(<>{stack("kept-a")}</>);
+    const a = within(screen.getByTestId("kept-a"));
+    fireEvent.click(await a.findByRole("button", { name: "Compose" }));
+    fireEvent.click(a.getByRole("button", { name: "Dictate" }));
+    fireEvent.click(await a.findByRole("button", { name: "Stop dictating" }));
+    rerender(<>{stack("kept-b")}</>);
+    expect(cancel).toHaveBeenCalledOnce();
+    await act(async () => final.resolve({ ok: true, text: "fix the worktree" }));
+    expect(a.getByLabelText<HTMLTextAreaElement>("Message").value).toBe("fix the work tree");
+  });
+
   it("keeps one draft per Session terminal: another Session's is empty, and each comes back on return and after a reload", async () => {
     const view = (id: string) => <LiveTerminalView readOnly={false} session={makeSession({ id })} />;
     const message = () => screen.getByLabelText<HTMLTextAreaElement>("Message");

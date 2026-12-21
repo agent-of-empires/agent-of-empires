@@ -5,7 +5,7 @@ import { TerminalComposeSheet } from "../TerminalComposeSheet";
 import { toastBus, type ToastApi } from "../../lib/toastBus";
 import { startRecorder, type Recorder } from "../../lib/speechRecorder";
 import type { SpeechText } from "../../lib/api";
-import { getComposeDraft, setComposeDraft } from "../../lib/terminalComposeDrafts";
+import { composeDraftKey, getComposeDraft, setComposeDraft } from "../../lib/terminalComposeDrafts";
 
 vi.mock("../../lib/speechRecorder");
 // jsdom draws nothing and complains about it.
@@ -305,15 +305,20 @@ describe("TerminalComposeSheet", () => {
       onDraft("fix the work tree");
       return { levels: [], stop: () => () => final.promise, cancel: () => {} };
     });
-    // The other tab writes to storage; this page's own copy is what getComposeDraft reads.
-    const stored = () => localStorage.getItem("two tabs")?.split("\u001f")[1];
-    const sheet = renderSheet("two tabs");
+    // The other tab writes to storage and announces it; this page's own copy is what getComposeDraft reads.
+    const key = composeDraftKey("sess", "agent", 0);
+    const stored = () => localStorage.getItem(key)?.split("\u001f")[1];
+    const otherTabSaves = (text: string) => {
+      localStorage.setItem(key, `${text}\u001f${text}`);
+      window.dispatchEvent(new StorageEvent("storage", { key, newValue: localStorage.getItem(key) }));
+    };
+    const sheet = renderSheet(key);
     const dictate = () => fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
     dictate();
     await vi.waitFor(() => expect(sheet.text.value).toBe("fix the work tree"));
     expect(stored()).toBe("fix the work tree");
 
-    localStorage.setItem("two tabs", "x\u001fnewer");
+    otherTabSaves("newer");
     fireEvent.click(screen.getByRole("button", { name: "Cancel dictation" }));
     expect(sheet.text.value).toBe("");
     dictate();
@@ -323,10 +328,27 @@ describe("TerminalComposeSheet", () => {
     expect(stored()).toBe("newer");
     expect(screen.getByText("Draft kept until you reload")).toBeTruthy();
 
+    otherTabSaves("newest");
     sheet.unmount();
-    expect(renderSheet("two tabs").text.value).toBe("fix the worktree");
+    expect(renderSheet(key).text.value).toBe("fix the worktree");
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
-    expect(stored()).toBe("newer");
+    expect(stored()).toBe("newest");
+  });
+
+  it("Try again after a failure that wrote nothing keeps an edit made before it", async () => {
+    const finals = [Promise.resolve<SpeechText>({ ok: false, code: null, message: "No answer." })];
+    const success = Promise.withResolvers<SpeechText>();
+    finals.push(success.promise);
+    vi.mocked(startRecorder).mockResolvedValue({ levels: [], stop: () => () => finals.shift()!, cancel: () => {} });
+    const { text, type } = renderSheet("retry placement");
+    fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Stop dictating" }));
+    const retry = await screen.findByRole("button", { name: "Try again" });
+    type("Please ");
+    fireEvent.click(retry);
+    type("Please x");
+    success.resolve({ ok: true, text: "fix the worktree" });
+    await vi.waitFor(() => expect(text.value).toBe("Please fix the worktree"));
   });
 
   it("a tap while the microphone opens cancels, and one that opens later is closed", async () => {

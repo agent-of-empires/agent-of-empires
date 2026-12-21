@@ -209,6 +209,8 @@ export function useDictation(box: DictationBox, { hints, enabled }: { hints: str
     /** Ends it and puts the text back as it was before. */
     cancel,
     retry: () => {
+      // An edit after a failure that wrote nothing left no draft to follow: the words then go to the caret.
+      if (box.read().text !== whole(placed.current)) anchor();
       // Cancel then undoes only this try, not edits made since the first.
       const { text, start } = box.read();
       original.current = { text, caret: start };
