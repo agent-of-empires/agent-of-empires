@@ -1695,9 +1695,10 @@ fn profile_consent_lines(profile: &AgentProfileDeclaration) -> Vec<String> {
             .map(|url| format!(", links to {}", display_command(url)))
             .unwrap_or_default();
         lines.push(format!(
-            "    startup error hint on {}: shows {}{docs}",
+            "    startup error hint on {}: shows {} with body {}{docs}",
             quoted(&hint.pattern),
-            quoted(&hint.title)
+            quoted(&hint.title),
+            quoted(&hint.body)
         ));
     }
     if let Some(wording) = profile.use_agent_wording {

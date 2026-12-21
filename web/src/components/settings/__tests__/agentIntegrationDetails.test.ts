@@ -30,7 +30,7 @@ describe("agentIntegrationDetails", () => {
       'profile free-text options (highlighted by ">"): "No, and tell me", "Say \\"stop\\""',
       "profile sign-in command shown to the user: tool login (sandboxed: tool login --device)",
       "profile sign-in API key variable: TOOL_KEY",
-      'profile startup error hint on "exploded": shows "t", links to https://e.com/x',
+      'profile startup error hint on "exploded": shows "t" with body "b", links to https://e.com/x',
       "profile use agent wording: off",
       "profile execution (applies only to a featured or core plugin): clear aliases /reset; YOLO mode id bypass",
       "native replies: no",

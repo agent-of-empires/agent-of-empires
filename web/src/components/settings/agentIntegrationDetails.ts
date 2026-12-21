@@ -77,7 +77,7 @@ function profileDetails(profile: PluginAgentProfile): string[] {
   for (const hint of profile.startup_error_hints ?? []) {
     const docs = hint.docs_url ? `, links to ${displayAgentText(hint.docs_url)}` : "";
     details.push(
-      `profile startup error hint on ${JSON.stringify(hint.match)}: shows ${JSON.stringify(hint.title)}${docs}`,
+      `profile startup error hint on ${JSON.stringify(hint.match)}: shows ${JSON.stringify(hint.title)} with body ${JSON.stringify(hint.body)}${docs}`,
     );
   }
   if (profile.use_agent_wording != null) {
