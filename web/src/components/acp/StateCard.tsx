@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef } from "react";
 
 import type { RespawnState } from "../../hooks/useRespawnSession";
+import { useServerDown } from "../../lib/connectionState";
 import { BUTTON_PRIMARY_SM } from "../../lib/surfaces";
 import { Spinner } from "../Dialog";
 import { PROMPT_CARD } from "./promptCard";
@@ -68,6 +69,8 @@ export function StoppedCard({
   canSend: boolean;
 }) {
   const { state: startState, respawn } = start;
+  // A message sent while the Daemon is unreachable may never arrive, so the start line promises no delivery then.
+  const daemonDown = useServerDown();
   const sentence = canSend
     ? canRestart
       ? STOPPED_COPY.sendOrStart
@@ -102,7 +105,7 @@ export function StoppedCard({
           )}
           {startState === "ok" && (
             <div className="text-xs md:text-meta text-status-running">
-              Start requested. Messages send once {agent} is ready.
+              {daemonDown ? "Start requested." : `Start requested. Messages send once ${agent} is ready.`}
             </div>
           )}
         </>
