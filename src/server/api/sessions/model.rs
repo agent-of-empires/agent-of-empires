@@ -7,6 +7,7 @@ use crate::session::projection::SessionProjection;
 use crate::time::Timestamp;
 
 /// Convert session facts without runtime snapshots.
+#[cfg(test)]
 pub(crate) fn session_response_from_instance(inst: &Instance) -> SessionResponse {
     let profile_config = std::cell::OnceCell::new();
     let load = || {

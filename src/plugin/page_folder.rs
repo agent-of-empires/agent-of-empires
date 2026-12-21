@@ -33,6 +33,12 @@ struct Listed {
 
 impl PageFolder {
     pub fn list(plugin_id: &str, dir: &Path, folder: &str) -> Result<Self> {
+        ensure!(
+            !folder
+                .split('/')
+                .any(|part| part.eq_ignore_ascii_case(".git")),
+            "it is in a .git folder"
+        );
         let root = dir.canonicalize()?.join(folder);
         ensure!(root.canonicalize()? == root, "it is a link");
         let mut files = BTreeMap::new();
@@ -44,7 +50,10 @@ impl PageFolder {
                 let path = entry.path();
                 let kind = entry.file_type()?;
                 if kind.is_dir() {
-                    unread.push(path);
+                    // The pin does not cover `.git`, and nothing there is part of a page.
+                    if !entry.file_name().eq_ignore_ascii_case(".git") {
+                        unread.push(path);
+                    }
                     continue;
                 }
                 let Some(name) = path.strip_prefix(&root)?.to_str() else {
@@ -137,6 +146,8 @@ mod tests {
         write("dist/a.js", "a");
         write("dist/parts/b.css", "b");
         write("dist/page.html", "html");
+        std::fs::create_dir_all(dir.join("dist/.git")).unwrap();
+        write("dist/.git/hook.js", "hook");
         let link = |name: &str| {
             std::os::unix::fs::symlink(dir.join("secret.js"), dir.join(name)).unwrap();
         };
@@ -158,6 +169,7 @@ mod tests {
             "late-link.js",
             "before.js",
             "page.html",
+            ".git/hook.js",
             "../secret.js",
             "parts/../a.js",
             "/etc/passwd",
@@ -176,5 +188,8 @@ mod tests {
         assert!(folder.read("parts/b.css").is_none(), "a link in its place");
         std::os::unix::fs::symlink(dir.join("dist"), dir.join("alias")).unwrap();
         assert!(PageFolder::list("acme.board", &dir, "alias").is_err());
+        std::fs::create_dir_all(dir.join("dist/.GIT")).unwrap();
+        write("dist/.GIT/a.js", "a");
+        assert!(PageFolder::list("acme.board", &dir, "dist/.GIT").is_err());
     }
 }
