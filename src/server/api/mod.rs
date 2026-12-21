@@ -24,6 +24,7 @@ mod queue;
 pub(crate) mod replaced_binary;
 mod sandbox_image;
 mod sandbox_login;
+mod scheduled_prompts;
 pub(crate) mod sessions;
 mod setup;
 mod skills;
@@ -49,6 +50,7 @@ pub(crate) use acp::{
 };
 
 pub use queue::{queue_clear, queue_edit, queue_enqueue, queue_list, queue_remove};
+pub(crate) use scheduled_prompts::{scheduled_prompts_list, scheduled_prompts_update};
 
 pub use agent_extensions::{agent_extension_offer, decide_agent_extension};
 pub use client_log::post_client_log;
@@ -834,6 +836,11 @@ mod tests {
             "queue.rs",
             include_str!("queue.rs"),
             &["queue_clear", "queue_edit", "queue_enqueue", "queue_remove"],
+        ),
+        (
+            "scheduled_prompts.rs",
+            include_str!("scheduled_prompts.rs"),
+            &["scheduled_prompts_update"],
         ),
         (
             "acp/install.rs",

@@ -17,7 +17,12 @@ use tokio::sync::RwLock;
 use crate::acp::dispatch::PromptReceipt;
 use crate::daemon::{CreationPhase, CreationProgress, QueuedPromptEntry};
 use crate::server::session_spawn::{spawn_structured_session, SpawnOutcome, StructuredSessionSpec};
-use crate::session::{Instance, PluginCreateIdempotency};
+use crate::session::{Instance, PluginCreateIdempotency, ScheduledPrompt};
+
+mod scheduled_prompts;
+pub(crate) use scheduled_prompts::{
+    has_due_prompt, ScheduledPromptAction, ScheduledPromptError, DEFERRED_RATE_LIMIT_REPLAY,
+};
 
 /// A create currently being built for a `(plugin_id, idempotency_key)` scope.
 /// Present only between the idempotency claim and the end of the build, so a
@@ -105,6 +110,7 @@ struct MirroredFields {
     /// only to a disk row of the same launch and turn.
     pending_turn_failure: Option<(u64, String, String, Option<String>)>,
     queued_prompts: Vec<crate::daemon::QueuedPromptEntry>,
+    scheduled_prompts: Vec<ScheduledPrompt>,
     queued_prompt_next_seq: u64,
     prompt_receipts: Option<IndexMap<String, PromptReceipt>>,
     idle_dormant_since: Option<crate::time::Timestamp>,
@@ -238,9 +244,14 @@ pub(crate) enum PromptAdmission {
 }
 
 #[derive(Clone)]
-struct PendingPromptOutcome {
-    ids: Arc<[String]>,
-    receipt: Option<PromptReceipt>,
+enum PendingPromptOutcome {
+    Ordinary {
+        ids: Arc<[String]>,
+        receipt: Option<PromptReceipt>,
+    },
+    Scheduled {
+        prompt_id: String,
+    },
 }
 
 struct PromptHandoffGuard<'a> {
@@ -258,6 +269,13 @@ impl Drop for PromptHandoffGuard<'_> {
 }
 
 const PROMPT_RECEIPT_CAP: usize = 1_000;
+const SCHEDULED_PROMPT_RECEIPT_PREFIX: &str = "scheduled:";
+
+#[derive(Clone, Copy)]
+enum PromptReceiptScope {
+    Ordinary,
+    Scheduled,
+}
 
 fn prompt_receipt_key(id: &str) -> String {
     use sha2::{Digest, Sha256};
@@ -271,17 +289,22 @@ fn prompt_receipt_key(id: &str) -> String {
     key
 }
 
-fn evict_oldest_settled(receipts: &mut IndexMap<String, PromptReceipt>) {
-    let is_settled = |receipt: &PromptReceipt| {
-        matches!(receipt, PromptReceipt::Delivered | PromptReceipt::Cleared)
+fn evict_oldest_settled(receipts: &mut IndexMap<String, PromptReceipt>, scope: PromptReceiptScope) {
+    let is_settled = |key: &str, receipt: &PromptReceipt| {
+        key.starts_with(SCHEDULED_PROMPT_RECEIPT_PREFIX)
+            == matches!(scope, PromptReceiptScope::Scheduled)
+            && matches!(receipt, PromptReceipt::Delivered | PromptReceipt::Cleared)
     };
-    let settled = receipts.values().filter(|r| is_settled(r)).count();
+    let settled = receipts
+        .iter()
+        .filter(|(key, receipt)| is_settled(key, receipt))
+        .count();
     let mut excess = settled.saturating_sub(PROMPT_RECEIPT_CAP);
     if excess == 0 {
         return;
     }
-    receipts.retain(|_, receipt| {
-        if excess > 0 && is_settled(receipt) {
+    receipts.retain(|key, receipt| {
+        if excess > 0 && is_settled(key, receipt) {
             excess -= 1;
             false
         } else {
@@ -654,6 +677,15 @@ pub struct AcpDeps {
     pub supervisor: Arc<crate::acp::supervisor::Supervisor<crate::acp::supervisor::ChannelSink>>,
     pub event_store: Arc<crate::acp::event_store::EventStore>,
     pub control_cache: Arc<crate::acp::control_cache::ControlStateCache>,
+}
+
+#[derive(Default)]
+struct SendTurnContext<'a> {
+    classified_as: Option<crate::acp::supervisor::Classified>,
+    observed_stop: Option<Option<crate::process::worker_registry::StopIntent>>,
+    submission: Option<SubmissionHold>,
+    scheduled_prompt_id: Option<&'a str>,
+    reclassify_plugin_turn: bool,
 }
 
 impl SessionService {
@@ -1362,8 +1394,16 @@ impl SessionService {
         id: &str,
         turn: SendTurnRequest<'_>,
     ) -> Result<Option<u64>, SendTurnError> {
-        self.send_turn_inner(caller, id, turn, None, None, None, true)
-            .await
+        self.send_turn_inner(
+            caller,
+            id,
+            turn,
+            SendTurnContext {
+                reclassify_plugin_turn: true,
+                ..Default::default()
+            },
+        )
+        .await
     }
 
     /// [`Self::send_turn`] admitting its resume against `observed_stop` (`Some`: the stop
@@ -1378,8 +1418,17 @@ impl SessionService {
         observed_stop: Option<Option<crate::process::worker_registry::StopIntent>>,
         submission: Option<SubmissionHold>,
     ) -> Result<Option<u64>, SendTurnError> {
-        self.send_turn_inner(caller, id, turn, None, observed_stop, submission, false)
-            .await
+        self.send_turn_inner(
+            caller,
+            id,
+            turn,
+            SendTurnContext {
+                observed_stop,
+                submission,
+                ..Default::default()
+            },
+        )
+        .await
     }
 
     /// [`Self::send_turn`], publishing with `classified_as` when the caller already cut the
@@ -1391,21 +1440,32 @@ impl SessionService {
         turn: SendTurnRequest<'_>,
         classified_as: Option<crate::acp::supervisor::Classified>,
     ) -> Result<Option<u64>, SendTurnError> {
-        self.send_turn_inner(caller, id, turn, classified_as, None, None, false)
-            .await
+        self.send_turn_inner(
+            caller,
+            id,
+            turn,
+            SendTurnContext {
+                classified_as,
+                ..Default::default()
+            },
+        )
+        .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn send_turn_inner(
         self: &Arc<Self>,
         caller: &SessionCaller,
         id: &str,
         turn: SendTurnRequest<'_>,
-        classified_as: Option<crate::acp::supervisor::Classified>,
-        observed_stop: Option<Option<crate::process::worker_registry::StopIntent>>,
-        submission: Option<SubmissionHold>,
-        reclassify_plugin_turn: bool,
+        context: SendTurnContext<'_>,
     ) -> Result<Option<u64>, SendTurnError> {
+        let SendTurnContext {
+            classified_as,
+            observed_stop,
+            submission,
+            scheduled_prompt_id,
+            reclassify_plugin_turn,
+        } = context;
         let SendTurnRequest {
             resume_authority,
             text,
@@ -1666,11 +1726,13 @@ impl SessionService {
         };
         let reset_yolo_mode_id = execution.yolo_mode_id.clone();
         let receipt_ids: Arc<[String]> = Arc::from(prompt_ids.as_slice());
-        let _handoff;
-        if !prompt_ids.is_empty() {
+        if !prompt_ids.is_empty() || scheduled_prompt_id.is_some() {
             self.flush_prompt_outcome(id)
                 .await
                 .map_err(|_| SendTurnError::PromptReceipt { published: false })?;
+        }
+        let _handoff;
+        if !prompt_ids.is_empty() {
             self.active_prompt_handoffs
                 .lock()
                 .insert(id.to_owned(), Arc::clone(&receipt_ids));
@@ -1679,6 +1741,16 @@ impl SessionService {
                 session_id: id,
             };
             self.persist_prompt_receipts(id, &prompt_ids, Some(PromptReceipt::DeliveryUnknown))
+                .await
+                .map_err(|_| SendTurnError::PromptReceipt { published: false })?;
+        }
+        if let Some(prompt_id) = scheduled_prompt_id {
+            if self.work.shutdown.is_cancelled() {
+                return Err(SendTurnError::WorkerNotReady);
+            }
+            // Claim only after the worker is ready. A crash after this point
+            // leaves an unconfirmed handoff for manual review.
+            self.claim_scheduled_delivery(id, prompt_id)
                 .await
                 .map_err(|_| SendTurnError::PromptReceipt { published: false })?;
         }
@@ -1793,7 +1865,11 @@ impl SessionService {
             }
         }
         use crate::acp::supervisor::SupervisorError;
-        if !receipt_ids.is_empty()
+        let pending = if let Some(prompt_id) = scheduled_prompt_id {
+            outcome.is_ok().then(|| PendingPromptOutcome::Scheduled {
+                prompt_id: prompt_id.to_owned(),
+            })
+        } else if !receipt_ids.is_empty()
             && !matches!(
                 outcome,
                 Err(SupervisorError::Acp(
@@ -1801,16 +1877,18 @@ impl SessionService {
                 ))
             )
         {
+            Some(PendingPromptOutcome::Ordinary {
+                ids: receipt_ids,
+                receipt: outcome.is_ok().then_some(PromptReceipt::Delivered),
+            })
+        } else {
+            None
+        };
+        if let Some(pending) = pending {
             self.pending_prompt_outcomes
                 .lock()
                 .expect("pending prompt outcomes mutex poisoned")
-                .insert(
-                    id.to_string(),
-                    PendingPromptOutcome {
-                        ids: receipt_ids,
-                        receipt: outcome.is_ok().then_some(PromptReceipt::Delivered),
-                    },
-                );
+                .insert(id.to_string(), pending);
             // A confirmed handoff stands while the reconciler retries the receipt write.
             if self.flush_prompt_outcome(id).await.is_err() && outcome.is_err() {
                 return Err(SendTurnError::PromptReceipt { published: true });
@@ -2410,7 +2488,11 @@ impl SessionService {
         let profile = {
             let mut instances = self.instances.write().await;
             match instances.iter_mut().find(|i| i.id == id) {
-                Some(inst) if inst.pending_initial_turn.is_none() => {
+                Some(inst)
+                    if inst.pending_initial_turn.as_ref().is_none_or(|turn| {
+                        turn.error_code.as_deref() == Some(DEFERRED_RATE_LIMIT_REPLAY)
+                    }) =>
+                {
                     inst.pending_initial_turn = Some(turn.clone());
                     self.invalidate_disk_snapshots();
                     inst.source_profile.clone()
@@ -2561,6 +2643,7 @@ impl SessionService {
                         ))
                     }),
                     queued_prompts: inst.queued_prompts.clone(),
+                    scheduled_prompts: inst.scheduled_prompts.clone(),
                     queued_prompt_next_seq: inst.queued_prompt_next_seq,
                     prompt_receipts: inst.prompt_receipts.clone(),
                     idle_dormant_since: inst.idle_dormant_since,
@@ -2604,6 +2687,7 @@ impl SessionService {
                                 }
                             }
                             inst.queued_prompts = mirrored.queued_prompts;
+                            inst.scheduled_prompts = mirrored.scheduled_prompts;
                             inst.queued_prompt_next_seq = mirrored.queued_prompt_next_seq;
                             inst.prompt_receipts = mirrored.prompt_receipts;
                             inst.idle_dormant_since = mirrored.idle_dormant_since;
@@ -2954,12 +3038,15 @@ impl SessionService {
             return flush.map(|()| None);
         };
         if let Err(error) = flush {
-            let receipt = self
-                .pending_prompt_outcome(id)
-                .filter(|pending| pending.ids.iter().any(|pid| pid == prompt_id))
-                .and_then(|pending| pending.receipt)
-                .ok_or(error)?;
-            return Ok(Some(PromptAdmission::Recorded(receipt)));
+            return match self.pending_prompt_outcome(id) {
+                Some(PendingPromptOutcome::Ordinary {
+                    ids,
+                    receipt: Some(receipt),
+                }) if ids.iter().any(|pid| pid == prompt_id) => {
+                    Ok(Some(PromptAdmission::Recorded(receipt)))
+                }
+                _ => Err(error),
+            };
         }
         Ok(self.prompt_admission(id, prompt_id).await)
     }
@@ -2975,10 +3062,15 @@ impl SessionService {
     /// Retry a known outcome under the caller's submission guard.
     async fn flush_prompt_outcome(self: &Arc<Self>, id: &str) -> Result<(), QueuePersistFailed> {
         if let Some(outcome) = self.pending_prompt_outcome(id) {
-            let retired = self
-                .persist_prompt_receipts(id, &outcome.ids, outcome.receipt)
-                .await?;
-            self.delete_queued_attachments(id, retired);
+            match outcome {
+                PendingPromptOutcome::Ordinary { ids, receipt } => {
+                    let retired = self.persist_prompt_receipts(id, &ids, receipt).await?;
+                    self.delete_queued_attachments(id, retired);
+                }
+                PendingPromptOutcome::Scheduled { prompt_id } => {
+                    self.settle_scheduled_prompt(id, &prompt_id).await?;
+                }
+            }
             self.pending_prompt_outcomes
                 .lock()
                 .expect("pending prompt outcomes mutex poisoned")
@@ -3037,7 +3129,7 @@ impl SessionService {
                         }
                     }
                 }
-                evict_oldest_settled(receipts);
+                evict_oldest_settled(receipts, PromptReceiptScope::Ordinary);
                 if receipts.is_empty() {
                     inst.prompt_receipts = None;
                 }
@@ -8813,6 +8905,83 @@ blocked_markers = ["reached the concurrent session limit"]
 
     const UNKNOWN: Option<PromptReceipt> = Some(PromptReceipt::DeliveryUnknown);
     const DELIVERED: Option<PromptReceipt> = Some(PromptReceipt::Delivered);
+
+    #[tokio::test]
+    async fn a_confirmed_scheduled_retry_settles_only_the_saved_row_after_write_failure() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let id = "scheduled-outcome-write";
+        let prompt_id = "same-id";
+        let mut row = structured_idle_row(id, "claude");
+        row.source_profile = "default".into();
+        let ordinary = enqueue_row(
+            &mut row,
+            prompt_id.into(),
+            "ordinary prompt".into(),
+            vec![],
+            None,
+            QueueSender::default(),
+        );
+        let delivery_attempt = Some(uuid::Uuid::new_v4());
+        row.scheduled_prompts.push(ScheduledPrompt {
+            id: prompt_id.into(),
+            text: "scheduled prompt".into(),
+            due_at: None,
+            delivery_started: true,
+            delivery_attempt,
+        });
+        let service = persisted_queue_service(row);
+        service.pending_prompt_outcomes.lock().unwrap().insert(
+            id.into(),
+            PendingPromptOutcome::Scheduled {
+                prompt_id: prompt_id.into(),
+            },
+        );
+        let retry = || ScheduledPromptAction::RetrySend {
+            id: prompt_id.into(),
+            delivery_attempt,
+        };
+        let failed = crate::server::test_support::fail_session_writes_for_test("default");
+        assert_eq!(
+            service.update_scheduled_prompt(id, retry()).await,
+            Err(ScheduledPromptError::NotPersisted)
+        );
+        assert!(service.scheduled_prompts(id).await.unwrap()[0].delivery_started);
+        drop(failed);
+        assert_eq!(
+            service.update_scheduled_prompt(id, retry()).await,
+            Err(ScheduledPromptError::Stale)
+        );
+        service
+            .settle_scheduled_prompt(id, prompt_id)
+            .await
+            .unwrap();
+        let stored = crate::session::Storage::new_unwatched("default")
+            .unwrap()
+            .load()
+            .unwrap();
+        assert!(stored[0].scheduled_prompts.is_empty());
+        assert_eq!(stored[0].queued_prompts, [ordinary]);
+        assert_eq!(prompt_receipt(&stored[0], prompt_id), None);
+    }
+
+    #[test]
+    fn scheduled_receipts_have_their_own_retention_budget() {
+        let mut receipts = IndexMap::new();
+        for i in 0..=PROMPT_RECEIPT_CAP {
+            let key = i.to_string();
+            receipts.insert(key.clone(), PromptReceipt::Delivered);
+            receipts.insert(
+                format!("{SCHEDULED_PROMPT_RECEIPT_PREFIX}{key}"),
+                PromptReceipt::Delivered,
+            );
+        }
+        evict_oldest_settled(&mut receipts, PromptReceiptScope::Scheduled);
+        assert!(receipts.contains_key("0"));
+        assert!(!receipts.contains_key(&format!("{SCHEDULED_PROMPT_RECEIPT_PREFIX}0")));
+        evict_oldest_settled(&mut receipts, PromptReceiptScope::Ordinary);
+        assert!(!receipts.contains_key("0"));
+        assert_eq!(receipts.len(), 2 * PROMPT_RECEIPT_CAP);
+    }
 
     #[tokio::test]
     async fn receipts_keep_the_newest_thousand_settled_and_never_evict_unconfirmed() {

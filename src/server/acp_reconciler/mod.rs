@@ -21,6 +21,7 @@ use crate::acp::event_store::EventStore;
 use crate::daemon::AcpWorkerState;
 use crate::session::Instance;
 
+pub(crate) use rate_limit::MAX_SCHEDULED_WAKE_FAILURES;
 pub(crate) use rate_limit::{
     discard_restart_continuation, install_rate_limit_continuation, prepare_restart_continuation,
 };
@@ -181,7 +182,7 @@ pub(crate) async fn query_flushed<T: Send + 'static>(
 }
 
 /// Runs a blocking event-store query for `id` off the runtime; `None` (logged) if the task panicked.
-async fn query_store<T: Send + 'static>(
+pub(super) async fn query_store<T: Send + 'static>(
     store: &Arc<EventStore>,
     id: &str,
     what: &str,
@@ -294,11 +295,12 @@ pub async fn reconcile_acp_workers(
         rate_limit::clear_served_accounts(state).await;
         rate_limit::reap_rate_limit_resumes(state, attempted, parked).await
     } else {
-        HashSet::new()
+        HashMap::new()
     };
 
     // Triaged sessions are excluded so an archive/snooze teardown is not undone (#1581).
-    let (targets, with_queued_prompts, queued_not_stopped): (
+    let now = crate::time::Timestamp::now();
+    let (targets, with_queued_prompts, pending_not_stopped): (
         Vec<ResumeTarget>,
         HashSet<String>,
         HashSet<String>,
@@ -325,7 +327,9 @@ pub async fn reconcile_acp_workers(
             instances
                 .iter()
                 .filter(|i| {
-                    !i.queued_prompts.is_empty() && i.status != crate::session::Status::Stopped
+                    i.status != crate::session::Status::Stopped
+                        && (!i.queued_prompts.is_empty()
+                            || crate::server::session_service::has_due_prompt(i, now))
                 })
                 .map(|i| i.id.clone())
                 .collect(),
@@ -346,6 +350,7 @@ pub async fn reconcile_acp_workers(
     state.session_service.retry_prompt_outcomes().await;
     drain_pending_initial_turns(state).await;
     drain_queued_prompts(state).await;
+    drain_scheduled_prompts(state).await;
 
     let login = &state.session_service.sandbox_login;
     for id in release_logged_in(state, login.held_ids()).await {
@@ -353,7 +358,7 @@ pub async fn reconcile_acp_workers(
         forget_session_budget(&id, attempted, parked, respawn_history, capacity_deferred);
         // A turn kept for the login waits on this resume; a rate-limit park must not strand it.
         if with_queued_prompts.contains(&id) {
-            released_from_park.insert(id);
+            released_from_park.insert(id, rate_limit::ParkRelease::Ordinary);
         }
     }
 
@@ -364,7 +369,7 @@ pub async fn reconcile_acp_workers(
             .iter()
             .map(|target| target.id.clone())
             .filter(|id| {
-                (!attempted.contains(id) || queued_not_stopped.contains(id))
+                (!attempted.contains(id) || pending_not_stopped.contains(id))
                     && !stop_notified.contains(id)
                     && !parked.contains(id)
                     && !login.is_held(id)
@@ -393,7 +398,7 @@ pub async fn reconcile_acp_workers(
         // budget, whatever its status short of Stopped (a failed spawn leaves
         // Error): an earlier attempt must not strand the queue (#5200).
         let retry_for_queue = attempted.contains(&id)
-            && queued_not_stopped.contains(&id)
+            && pending_not_stopped.contains(&id)
             && supervisor.worker_state(&id).await == AcpWorkerState::Absent;
         if attempted.contains(&id) {
             // A restart marker can land after the reaper ran: add-project (#3103)
@@ -476,7 +481,9 @@ pub async fn reconcile_acp_workers(
         }
         // A rate-limit park (#3514) is left to the auto-resume pass; a cap park
         // (#3688) is released by a queued prompt.
-        if !released_from_park.contains(&id) {
+        target.scheduled_wake =
+            released_from_park.get(&id) == Some(&rate_limit::ParkRelease::Scheduled);
+        if !released_from_park.contains_key(&id) {
             let park = query_store(&state.acp_event_store, &id, "rate-limit park", |s, id| {
                 s.rate_limit_park(id)
             })
@@ -796,6 +803,42 @@ async fn drain_queued_prompts(state: &Arc<AppState>) {
                 async move { service.wake_dormant_for_queue_drain(&id).await },
             );
         }
+    }
+}
+
+async fn drain_scheduled_prompts(state: &Arc<AppState>) {
+    let now = crate::time::Timestamp::now();
+    let candidates: Vec<_> = state
+        .instances
+        .read()
+        .await
+        .iter()
+        .filter(|inst| {
+            is_untriaged_structured(inst)
+                && inst.status != crate::session::Status::Stopped
+                && crate::server::session_service::has_due_prompt(inst, now)
+        })
+        .map(|inst| (inst.id.clone(), inst.is_idle_dormant()))
+        .collect();
+    for (id, dormant) in candidates {
+        if crate::process::worker_registry::stop_requested(&id) {
+            continue;
+        }
+        let service = Arc::clone(&state.session_service);
+        if !service.fold_control_state(&id).await.accepts_queue_drain() {
+            continue;
+        }
+        match state.acp_supervisor.worker_state(&id).await {
+            AcpWorkerState::Running => {}
+            AcpWorkerState::Absent if dormant => {}
+            _ => continue,
+        }
+        state
+            .runtime
+            .work
+            .spawn("acp.scheduled_prompt", async move {
+                service.drain_scheduled_prompt(&id).await
+            });
     }
 }
 
@@ -2104,6 +2147,12 @@ mod tests {
 
     #[tokio::test]
     async fn graceful_shutdown_finishes_a_reserved_queue_handoff() {
+        for scheduled in [false, true] {
+            shutdown_finishes_handoff(scheduled).await;
+        }
+    }
+
+    async fn shutdown_finishes_handoff(scheduled: bool) {
         use crate::acp::dispatch::PromptReceipt;
         use crate::server::session_service::PromptAdmission;
         use crate::session::{Instance, Status, Storage, View};
@@ -2116,7 +2165,17 @@ mod tests {
         row.id = id.into();
         row.view = View::Structured;
         row.status = Status::Idle;
-        row.queued_prompts.push(queued);
+        if scheduled {
+            row.scheduled_prompts.push(crate::session::ScheduledPrompt {
+                id: prompt_id.clone(),
+                text: queued.text,
+                due_at: Some(crate::time::Timestamp::now()),
+                delivery_started: false,
+                delivery_attempt: None,
+            });
+        } else {
+            row.queued_prompts.push(queued);
+        }
         let state = crate::server::test_support::build_native_test_app_state(vec![row]).await;
         let commands = state
             .acp_supervisor
@@ -2129,14 +2188,22 @@ mod tests {
         state
             .acp_supervisor
             .test_gate_prompt_publish(published.clone());
-        drain_queued_prompts(&state).await;
+        if scheduled {
+            drain_scheduled_prompts(&state).await;
+        } else {
+            drain_queued_prompts(&state).await;
+        }
         tokio::time::timeout(Duration::from_secs(5), published.wait())
             .await
             .unwrap();
-        assert!(matches!(
-            state.session_service.prompt_admission(id, &prompt_id).await,
-            Some(PromptAdmission::Recorded(PromptReceipt::DeliveryUnknown))
-        ));
+        if scheduled {
+            assert!(state.session_service.scheduled_prompts(id).await.unwrap()[0].delivery_started);
+        } else {
+            assert!(matches!(
+                state.session_service.prompt_admission(id, &prompt_id).await,
+                Some(PromptAdmission::Recorded(PromptReceipt::DeliveryUnknown))
+            ));
+        }
 
         state.shutdown.cancel();
         let mut shutdown = Box::pin(state.runtime.work.drain());
@@ -2150,12 +2217,15 @@ mod tests {
 
         state.acp_supervisor.test_flush_worker_commands(id).await;
         assert_eq!(*commands.lock().unwrap(), ["prompt"]);
-        assert!(matches!(
-            state.session_service.prompt_admission(id, &prompt_id).await,
-            Some(PromptAdmission::Recorded(PromptReceipt::Delivered))
-        ));
+        if !scheduled {
+            assert!(matches!(
+                state.session_service.prompt_admission(id, &prompt_id).await,
+                Some(PromptAdmission::Recorded(PromptReceipt::Delivered))
+            ));
+        }
         let stored = Storage::new_unwatched("default").unwrap().load().unwrap();
         assert!(stored[0].queued_prompts.is_empty());
+        assert!(stored[0].scheduled_prompts.is_empty());
     }
 
     /// Wake-on-drain: a dormant session with a queue must be woken, or its
@@ -2288,6 +2358,38 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_pinned_session_with_a_due_schedule_retries_only_when_not_stopped() {
+        use crate::session::{ScheduledPrompt, Status};
+        for (status, expected_attempts) in [(Status::Idle, 1), (Status::Stopped, 0)] {
+            let id = "sess-pinned-scheduled";
+            let (_home, state, _project) = test_fixtures::test_state(id);
+            {
+                let mut rows = state.instances.write().await;
+                rows[0].status = status;
+                rows[0].scheduled_prompts.push(ScheduledPrompt {
+                    id: "follow-up".into(),
+                    text: "Follow up".into(),
+                    due_at: Some(crate::time::Timestamp::now()),
+                    delivery_started: false,
+                    delivery_attempt: None,
+                });
+            }
+            assert!(!crate::process::worker_registry::stop_requested(id));
+            let mut tick = test_fixtures::Tick::default();
+            tick.attempted.insert(id.to_string());
+            tick.run(&state).await;
+            assert_eq!(
+                test_fixtures::startup_errors(&state, id),
+                expected_attempts,
+                "{status:?}"
+            );
+            assert_eq!(state.instances.read().await[0].scheduled_prompts.len(), 1);
+        }
     }
 
     #[cfg(unix)]

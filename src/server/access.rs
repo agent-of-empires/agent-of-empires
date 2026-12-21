@@ -427,6 +427,7 @@ pub(super) const CITYHALL_MUTATION_ALLOW: &[(&str, &str)] = &[
     ("POST", "/api/sessions/{id}/acp/approvals/{nonce}"),
     ("POST", "/api/sessions/{id}/acp/elicitations/{nonce}"),
     // Server-owned prompt queue.
+    ("POST", "/api/sessions/{id}/acp/scheduled-prompts"),
     ("POST", "/api/sessions/{id}/queue"),
     ("PATCH", "/api/sessions/{id}/queue"),
     ("PATCH", "/api/sessions/{id}/queue/{promptId}"),
@@ -2003,6 +2004,12 @@ mod tests {
         ("POST", "/api/sessions/{id}/acp/prompt", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/acp/prompt/diff-comments", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/acp/restart", Elevation::NotElevated, "{}"),
+        (
+            "POST",
+            "/api/sessions/{id}/acp/scheduled-prompts",
+            Elevation::NotElevated,
+            r#"{"action":"create","id":"00000000-0000-4000-8000-000000000001","text":"Test prompt","due_at":null}"#,
+        ),
         ("POST", "/api/sessions/{id}/acp/spawn", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/acp/subagents/{child_id}/cancel", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/acp/switch-agent", Elevation::NotElevated, "{}"),
