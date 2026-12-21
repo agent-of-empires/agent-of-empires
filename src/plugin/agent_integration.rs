@@ -594,13 +594,25 @@ impl DeclaredAgent {
         // switches, value options and refused subcommands; the bundled selector and
         // hook-disabling rules describe the binary, so declared ones only add to them.
         let grammar = definition.argv_grammar();
-        let bundled = super::bundled_agents::definitions()
-            .find(|bundled| grammar.is_some() && bundled.argv_grammar() == grammar)
-            .and_then(|bundled| bundled.managed_argv);
+        let bundled_agent = super::bundled_agents::definitions()
+            .find(|bundled| grammar.is_some() && bundled.argv_grammar() == grammar);
+        let bundled = bundled_agent.and_then(|bundled| bundled.managed_argv);
+        // The bundled resume strategy's flags pick a conversation too.
+        let resume_flags: &[&str] = match bundled_agent
+            .and_then(|bundled| bundled.session_support.as_ref())
+            .map(|support| support.resume)
+        {
+            Some(crate::agents::ResumeStrategy::Flag(flag)) => &[flag],
+            Some(crate::agents::ResumeStrategy::FlagPair {
+                existing,
+                new_session,
+            }) => &[existing, new_session],
+            _ => &[],
+        };
         let merged = definition
             .managed_argv
             .zip(bundled)
-            .map(|(declared, bundled)| MergedArgv::new(declared, bundled));
+            .map(|(declared, bundled)| MergedArgv::new(declared, bundled, resume_flags));
         definition.managed_argv = match &merged {
             Some(merged) => Some(merged.table(definition.managed_argv.as_ref())),
             None => definition.managed_argv.or(bundled),
@@ -646,8 +658,12 @@ impl<'a> MergedArgv<'a> {
     fn new(
         declared: crate::agents::ManagedArgv<'a>,
         bundled: crate::agents::ManagedArgv<'a>,
+        resume_flags: &'a [&'a str],
     ) -> Self {
-        let selector_flags = union(bundled.selector_flags, declared.selector_flags);
+        let selector_flags = union(
+            &union(bundled.selector_flags, resume_flags),
+            declared.selector_flags,
+        );
         let unselected = |list: &[&'a str]| {
             list.iter()
                 .copied()
