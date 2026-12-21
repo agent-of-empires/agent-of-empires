@@ -150,20 +150,23 @@ impl ConversationBinding {
 /// The marker records what a worker was actually launched with, so only an
 /// observed launch may write it: a request never persists a guess about the
 /// configuration as it stands, and a marker already written is never
-/// overwritten. The observation must be a single-store host Claude launch
-/// carrying its own marker, and it must name the same store as the target, so
-/// a different agent, filesystem, or store attests nothing. Stores are compared
-/// canonically because two spellings of one directory are one store.
+/// overwritten. The observation must be a single-store host launch of an agent
+/// that declares a store, carrying its own marker, and it must name the same
+/// store as the target, so a different agent, filesystem, or store attests
+/// nothing. Stores are compared canonically because two spellings of one
+/// directory are one store.
 ///
-/// Nothing else about the binding moves — not the session id, the provenance,
-/// the transcript path, the store, the cwd — which is what keeps the
-/// conversation identity stable: `identity()` excludes the marker, so stamping
-/// it cannot reclassify the conversation it describes.
+/// Nothing else about the binding moves (session id, provenance, transcript
+/// path, store, cwd), which keeps the conversation identity stable:
+/// `identity()` excludes the marker, so stamping it cannot reclassify the
+/// conversation it describes.
 pub(crate) fn attest_observed_default_store(
     binding: &mut ConversationBinding,
     observed: Option<&ExecutionBinding>,
 ) -> bool {
-    let Some(observed) = observed.filter(|o| o.agent == "claude" && o.filesystem == "host") else {
+    let Some(observed) = observed.filter(|o| {
+        crate::session::capture::store::declared_store(&o.agent).is_some() && o.filesystem == "host"
+    }) else {
         return false;
     };
     let Some(observed_store) = single_store(&observed.stores) else {
@@ -2062,6 +2065,14 @@ impl Instance {
     }
 
     pub(super) fn managed_user_argv(&self, agent: &AgentDef<'_>) -> Result<Option<String>> {
+        self.managed_user_argv_from(agent, None)
+    }
+
+    fn managed_user_argv_from(
+        &self,
+        agent: &AgentDef<'_>,
+        selected_command: Option<&str>,
+    ) -> Result<Option<String>> {
         let extra = if self.command.is_empty() {
             crate::session::config::quote_model_value_in_args(&self.extra_args)
         } else {
@@ -2073,9 +2084,10 @@ impl Instance {
             )
             .context(ManagedResumeCause::UnsupportedManagedArguments));
         }
-        let mut words = super::launch_command::parse_launch_command(&self.get_tool_command())
-            .context(ManagedResumeCause::UnsupportedManagedArguments)?
-            .words;
+        let mut words =
+            super::launch_command::parse_launch_command(&self.tool_command_from(selected_command))
+                .context(ManagedResumeCause::UnsupportedManagedArguments)?
+                .words;
         words.extend(
             shell_words::split(&extra).context(ManagedResumeCause::UnsupportedManagedArguments)?,
         );
@@ -2117,13 +2129,14 @@ impl Instance {
                     || agent.contribution().command.as_deref() == Some(self.command.as_str())
             }) {
                 let identity = NativeAgent::Declared(declared.clone());
+                let selected = declared.contribution().command.as_deref();
                 let resolved = declared.with_definition(|agent| {
                     anyhow::ensure!(
-                        !Self::contains_active_shell_syntax(&self.get_tool_command())
-                            && self.launch_invokes_resolved_agent_directly(agent),
+                        !Self::contains_active_shell_syntax(&self.tool_command_from(selected))
+                            && self.launch_invokes_agent_directly_from(agent, selected),
                         "managed conversation requires the declared direct executable"
                     );
-                    self.resolve_native_execution_for(target, &config, agent, identity)
+                    self.resolve_native_execution_for(target, &config, agent, identity, selected)
                 });
                 // A declaration that records no store cannot answer a binding the
                 // bundled identity launched, so that launch keeps the recorded
@@ -2139,7 +2152,7 @@ impl Instance {
         }
         let agent =
             Self::execution_agent_for(&self.tool, &self.get_tool_command(), &config.session)?;
-        self.resolve_native_execution_for(target, &config, agent, NativeAgent::Builtin(agent))
+        self.resolve_native_execution_for(target, &config, agent, NativeAgent::Builtin(agent), None)
     }
 
     fn resolve_native_execution_for(
@@ -2148,14 +2161,16 @@ impl Instance {
         config: &crate::session::config::Config,
         agent: &AgentDef<'_>,
         identity: NativeAgent,
+        selected_command: Option<&str>,
     ) -> Result<NativeExecution> {
-        let session_dir = self.managed_user_argv(agent)?;
-        let direct_capture = self.launch_invokes_resolved_agent_directly(agent);
+        let session_dir = self.managed_user_argv_from(agent, selected_command)?;
+        let direct_capture = self.launch_invokes_agent_directly_from(agent, selected_command);
         let target_session_id = target.map(|(sid, _, _)| sid.to_owned());
         let mut resolved_target_session_id = None;
         let mut inputs = self.native_launch_inputs(agent, config)?;
-        let parsed = super::launch_command::parse_launch_command(&self.get_tool_command())
-            .context("native program is missing")?;
+        let parsed =
+            super::launch_command::parse_launch_command(&self.tool_command_from(selected_command))
+                .context("native program is missing")?;
         inputs.environment.extend(parsed.assignments);
         anyhow::ensure!(
             inputs.container.as_ref().is_none_or(|container| {
@@ -2191,16 +2206,11 @@ impl Instance {
                 inputs.cwd.join(path)
             })
         };
-        // A container routes to an isolated store, so the declaration does not
-        // select its root and is filtered out below. It still names a store
-        // otherwise, though, and the default-store route rule reads the
-        // declaration whether or not a container is in play.
-        let declared_store = config
+        // A container routes to an isolated store, so the declaration does not select its root.
+        let declared = config
             .session
             .agent_config_dir_for(&self.tool, &home)
-            .map(absolute);
-        let declared = declared_store
-            .clone()
+            .map(absolute)
             .filter(|_| inputs.container.is_none());
         let config_home = absolute(
             value("XDG_CONFIG_HOME")
@@ -2235,79 +2245,59 @@ impl Instance {
             capture_backend == Some(crate::agents::SessionCaptureBackend::ExtensionSidecar);
         let mut roots = if omp_backend || sidecar_backend {
             Vec::new()
+        } else if let Some(store) = agent.native_store {
+            let recorded_execution = (inputs.container.is_none())
+                .then(|| {
+                    target
+                        .and_then(|(_, binding, _)| binding)
+                        .filter(|binding| binding.is_known())
+                        .and_then(|binding| binding.execution.as_ref())
+                        .filter(|execution| !execution.stores.is_empty())
+                })
+                .flatten();
+            let recorded = recorded_execution
+                .map(|execution| inputs.canonical_path(&absolute(execution.stores[0].clone())))
+                .transpose()?;
+            // The routed root is the one recorded on the binding below, so
+            // both name one canonical path. A recorded store that differs from
+            // a new session's is reported, never what decides.
+            let ambient = value(&store.config_dir_env)
+                .filter(|value| !value.is_empty())
+                .map(|value| absolute(PathBuf::from(value)));
+            let route = crate::session::capture::store::resolve(
+                store,
+                &crate::session::capture::store::StoreInputs {
+                    recorded: recorded.as_deref().map(|root| {
+                        (
+                            root,
+                            recorded_execution
+                                .and_then(|execution| execution.exported_default_store),
+                        )
+                    }),
+                    declared: declared.as_deref(),
+                    ambient: ambient.as_deref(),
+                    home: Some(&home),
+                    container: inputs.container.is_some(),
+                },
+                |path| inputs.canonical_path(&absolute(path.to_path_buf())),
+            )
+            .context("the configured native store cannot be resolved")?;
+            if recorded.is_some() {
+                store_override = route
+                    .selected
+                    .filter(|selected| *selected != route.dir)
+                    .map(|selected| (route.dir.clone(), selected, route.source));
+            }
+            exported_default_store = Some(route.export && route.default);
+            let pinned = route
+                .dir
+                .to_str()
+                .context("native store is not UTF-8")?
+                .to_owned();
+            routing.push((store.config_dir_env.clone(), route.export.then_some(pinned)));
+            vec![route.dir]
         } else {
             match agent.name {
-            "claude" => {
-                let recorded_execution = (inputs.container.is_none())
-                    .then(|| {
-                        target
-                            .and_then(|(_, binding, _)| binding)
-                            .filter(|binding| binding.is_known())
-                            .and_then(|binding| binding.execution.as_ref())
-                            .filter(|execution| !execution.stores.is_empty())
-                    })
-                    .flatten();
-                let recorded = recorded_execution.and_then(|execution| execution.stores.first().cloned());
-                // The same root is exported here and recorded on the binding
-                // below, and the binding canonicalizes it either way: resolve
-                // it now so the routed value and the stored one name one path,
-                // as the sibling namespaces already do. A new session takes
-                // that chain without the recorded store, and the difference
-                // between the two is a diagnostic, never what decides.
-                let ambient_raw = value("CLAUDE_CONFIG_DIR").filter(|value| !value.is_empty());
-                let declared_spelling = absolute(declared
-                    .clone()
-                    .or_else(|| ambient_raw.clone().map(PathBuf::from))
-                    .unwrap_or_else(|| home.join(".claude")));
-                let resolved = inputs.canonical_path(&declared_spelling);
-                let root = match recorded.as_ref() {
-                    Some(recorded) => {
-                        let root = inputs.canonical_path(&absolute(recorded.clone()))?;
-                        // A selector that cannot be resolved still differs
-                        // from where this launch runs, and that is the one
-                        // case a user can act on, so report the spelling they
-                        // wrote rather than dropping the line.
-                        let new_session = resolved
-                            .as_ref()
-                            .ok()
-                            .cloned()
-                            .unwrap_or_else(|| declared_spelling.clone());
-                        let source = if declared.is_some() {
-                            "agent_config_dir"
-                        } else if ambient_raw.is_some() {
-                            "environment"
-                        } else {
-                            "default"
-                        };
-                        store_override =
-                            (root != new_session).then_some((root.clone(), new_session, source));
-                        root
-                    }
-                    None => resolved
-                        .context("the configured Claude store cannot be resolved")?,
-                };
-                let default = crate::session::capture::is_default_claude_store(&root, &home);
-                let explicit = recorded_execution
-                    .and_then(|execution| execution.exported_default_store)
-                    .unwrap_or_else(|| {
-                        let ambient = value("CLAUDE_CONFIG_DIR")
-                            .filter(|value| !value.is_empty())
-                            .and_then(|value| {
-                                inputs.canonical_path(&absolute(PathBuf::from(value))).ok()
-                            });
-                        crate::session::capture::is_explicit_claude_store_route(
-                            &root,
-                            &home,
-                            declared_store.as_deref(),
-                            ambient.as_deref(),
-                        )
-                    });
-                let export = inputs.container.is_some() || explicit || !default;
-                exported_default_store = Some(export && default);
-                let pinned = root.to_str().context("native store is not UTF-8")?.to_owned();
-                routing.push(("CLAUDE_CONFIG_DIR".into(), export.then_some(pinned)));
-                vec![root]
-            }
             "codex" => {
                 let unverifiable = |reason: String| UnattestedCodexPolicy { reason, store: None, sandbox_store: None };
                 for key in CODEX_ROUTING_ENV_KEYS {
@@ -2605,7 +2595,7 @@ impl Instance {
             } else {
                 self.selected_agent_args()
             };
-            let options = super::OmpCliCaptureOptions::parse(&args)?;
+            let options = super::OmpCliCaptureOptions::parse(&args, &self.declared_options())?;
             if let Some(declared) = &declared {
                 let directory = inputs.canonical_path(declared)?;
                 inputs.environment.insert(
@@ -3079,62 +3069,11 @@ impl Instance {
     }
 }
 
-/// The native option contract a managed conversation follows.
-///
-/// A declaration answers to the contract its capture backend names, so a
-/// plugin's tool label never selects the policy and never selects an absent one.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ManagedArgumentPolicy {
-    Claude,
-    Codex,
-    OpenCode,
-    Omp,
-    Prime,
-    Pi,
-    Generic,
-}
-
-fn managed_argument_policy(agent: &AgentDef<'_>) -> ManagedArgumentPolicy {
-    use crate::agents::SessionCaptureBackend::{
-        Claude, Codex, ExtensionSidecar, Gemini, Hermes, HookSidecar, Kimi, Omp, OpenCode, Pi,
-        PrimeAgent,
-    };
-    let backend = agent
-        .session_support
-        .and_then(|support| support.capture)
-        .map(|capture| capture.backend);
-    let backend_policy = match backend {
-        Some(Omp) => Some(ManagedArgumentPolicy::Omp),
-        Some(Pi) => Some(ManagedArgumentPolicy::Pi),
-        Some(PrimeAgent) => Some(ManagedArgumentPolicy::Prime),
-        Some(Codex) => Some(ManagedArgumentPolicy::Codex),
-        Some(OpenCode) => Some(ManagedArgumentPolicy::OpenCode),
-        Some(Claude) => Some(ManagedArgumentPolicy::Claude),
-        Some(Gemini | HookSidecar | Hermes | Kimi) => Some(ManagedArgumentPolicy::Generic),
-        // A plugin-declared agent has no core argv table; the tool-name fallback
-        // below still recognizes a tool core knows.
-        Some(ExtensionSidecar) | None => None,
-    };
-    if let Some(policy) = backend_policy {
-        return policy;
-    }
-    match agent.name {
-        "omp" => ManagedArgumentPolicy::Omp,
-        "pi" => ManagedArgumentPolicy::Pi,
-        "prime-agent" => ManagedArgumentPolicy::Prime,
-        "codex" => ManagedArgumentPolicy::Codex,
-        "opencode" => ManagedArgumentPolicy::OpenCode,
-        "claude" => ManagedArgumentPolicy::Claude,
-        _ => ManagedArgumentPolicy::Generic,
-    }
-}
-
-/// Whether a managed agent reads a bare word as a turn, by the same rule
-/// `managed_argument_policy` applies: its declared capture backend first, then its name.
+/// Whether a managed agent reads a bare word as a turn: its argv grammar is OMP's.
 /// Session launch filtering and managed validation share this so a launch is validated under
 /// one grammar and rewritten under the same one.
 pub(super) fn follows_omp_argv_contract(agent: &AgentDef<'_>) -> bool {
-    managed_argument_policy(agent) == ManagedArgumentPolicy::Omp
+    agent.argv_grammar() == Some(crate::agents::SessionCaptureBackend::Omp)
 }
 
 /// The resume contract a recorded binding answers to: whether its identity
@@ -3174,135 +3113,23 @@ pub(super) fn validate_managed_arguments(
     agent: &AgentDef<'_>,
     words: &[String],
 ) -> Result<Option<String>> {
-    let policy = managed_argument_policy(agent);
+    use crate::agents::SessionCaptureBackend as Backend;
+    let backend = agent.argv_grammar();
+    let argv = agent.managed_argv_table();
     let mut index = 0;
     let mut session_dir = None;
     while index < words.len() {
         let word = &words[index];
         // OMP sends a bare word as a turn and selects no store with it, so a
         // positional startup prompt stays attestable.
-        if policy == ManagedArgumentPolicy::Omp && !word.starts_with('-') {
+        if backend == Some(Backend::Omp) && !word.starts_with('-') {
             index += 1;
             continue;
         }
         let (key, inline) = word
             .split_once('=')
             .map_or((word.as_str(), None), |(key, value)| (key, Some(value)));
-        let (values, switches): (&[&str], &[&str]) = match policy {
-            ManagedArgumentPolicy::Claude => (
-                &[
-                    "--model",
-                    "--fallback-model",
-                    "--effort",
-                    "--permission-mode",
-                    "--append-system-prompt",
-                    "--system-prompt",
-                ],
-                &[
-                    "--dangerously-skip-permissions",
-                    "--allow-dangerously-skip-permissions",
-                    "--verbose",
-                    "--strict-mcp-config",
-                ],
-            ),
-            ManagedArgumentPolicy::Codex => (
-                &[
-                    "--model",
-                    "-m",
-                    "--sandbox",
-                    "-s",
-                    "--ask-for-approval",
-                    "-a",
-                    "--config",
-                    "-c",
-                ],
-                &[
-                    "--full-auto",
-                    "--dangerously-bypass-approvals-and-sandbox",
-                    "--yolo",
-                    "--search",
-                    "--no-alt-screen",
-                    "--no-daemon",
-                    "--verbose",
-                ],
-            ),
-            ManagedArgumentPolicy::OpenCode => (
-                &["--model", "-m", "--agent", "--prompt"],
-                &[
-                    "--auto",
-                    "--yolo",
-                    "--dangerously-skip-permissions",
-                    "--verbose",
-                ],
-            ),
-            ManagedArgumentPolicy::Omp => (
-                &[
-                    "--model",
-                    "--thinking",
-                    "-m",
-                    "--system-prompt",
-                    "--append-system-prompt",
-                    "--agent",
-                    "--session-dir",
-                    "--profile",
-                    "--cwd",
-                ],
-                &["--yolo", "--dangerously-skip-permissions", "--verbose"],
-            ),
-            ManagedArgumentPolicy::Prime => (
-                super::prime_capture::PRIME_VALUE_OPTIONS,
-                &[
-                    "--offline",
-                    "--verbose",
-                    "--print",
-                    "-p",
-                    "--autonomous",
-                    "--no-skills",
-                    "-ns",
-                    "--no-prompt-templates",
-                    "-np",
-                    "--no-themes",
-                    "--no-context-files",
-                    "-nc",
-                ],
-            ),
-            ManagedArgumentPolicy::Pi => (
-                &[
-                    "--model",
-                    "--thinking",
-                    "-m",
-                    "--system-prompt",
-                    "--append-system-prompt",
-                    "--agent",
-                    "--session-dir",
-                ],
-                &[
-                    "--yolo",
-                    "--dangerously-skip-permissions",
-                    "--allow-all-tools",
-                    "--trust-all-tools",
-                    "--verbose",
-                ],
-            ),
-            ManagedArgumentPolicy::Generic => (
-                &[
-                    "--model",
-                    "-m",
-                    "--system-prompt",
-                    "--append-system-prompt",
-                    "--agent",
-                    "--session-dir",
-                ],
-                &[
-                    "--yolo",
-                    "--dangerously-skip-permissions",
-                    "--allow-all-tools",
-                    "--trust-all-tools",
-                    "--verbose",
-                ],
-            ),
-        };
-        if policy == ManagedArgumentPolicy::Claude && key == "--mcp-config" {
+        if backend == Some(Backend::Claude) && key == "--mcp-config" {
             anyhow::ensure!(
                 inline.is_none_or(|value| !value.is_empty() && !value.starts_with('-')),
                 "Claude MCP configuration is missing its value"
@@ -3314,13 +3141,13 @@ pub(super) fn validate_managed_arguments(
                 has_value = true;
             }
             anyhow::ensure!(has_value, "Claude MCP configuration is missing its value");
-        } else if values.contains(&key) {
+        } else if argv.value_options.contains(&key) {
             anyhow::ensure!(
-                policy != ManagedArgumentPolicy::Prime || inline.is_none(),
+                backend != Some(Backend::PrimeAgent) || inline.is_none(),
                 "Prime options require a separate value"
             );
             anyhow::ensure!(
-                policy != ManagedArgumentPolicy::Pi || key != "--thinking" || inline.is_none(),
+                backend != Some(Backend::Pi) || key != "--thinking" || inline.is_none(),
                 "pi requires --thinking and its value as separate arguments"
             );
             let value = if let Some(value) = inline {
@@ -3331,7 +3158,7 @@ pub(super) fn validate_managed_arguments(
                     .get(index)
                     .context("managed command option is missing its value")?
             };
-            if policy == ManagedArgumentPolicy::Prime {
+            if backend == Some(Backend::PrimeAgent) {
                 let option_text = matches!(key, "--system-prompt" | "--append-system-prompt");
                 let dash_text = matches!(key, "--goal" | "--autonomous-gate");
                 anyhow::ensure!(
@@ -3352,16 +3179,14 @@ pub(super) fn validate_managed_arguments(
             if key == "--session-dir" {
                 anyhow::ensure!(
                     matches!(
-                        policy,
-                        ManagedArgumentPolicy::Pi
-                            | ManagedArgumentPolicy::Omp
-                            | ManagedArgumentPolicy::Prime
+                        backend,
+                        Some(Backend::Pi | Backend::Omp | Backend::PrimeAgent)
                     ),
                     "this agent does not support a managed session directory"
                 );
                 session_dir = Some(value.to_owned());
             }
-            if policy == ManagedArgumentPolicy::Codex && matches!(key, "--config" | "-c") {
+            if backend == Some(Backend::Codex) && matches!(key, "--config" | "-c") {
                 let (setting, _) = value
                     .split_once('=')
                     .context("Codex config requires key=value")?;
@@ -3378,60 +3203,15 @@ pub(super) fn validate_managed_arguments(
                     "Codex configuration key {setting} is not supported for a managed conversation"
                 );
             }
-        } else if (switches.contains(&key) && inline.is_none())
+        } else if (argv.switches.contains(&key) && inline.is_none())
             || (index == 0 && agent.launch_subcommand == Some(word.as_str()))
         {
         } else if !word.starts_with('-')
             && index + 1 == words.len()
-            && matches!(
-                policy,
-                ManagedArgumentPolicy::Claude | ManagedArgumentPolicy::Codex
-            )
+            && matches!(backend, Some(Backend::Claude | Backend::Codex))
         {
-            let commands: &[&str] = if policy == ManagedArgumentPolicy::Claude {
-                &[
-                    "agents",
-                    "attach",
-                    "auth",
-                    "auto-mode",
-                    "doctor",
-                    "gateway",
-                    "import",
-                    "install",
-                    "logs",
-                    "mcp",
-                    "plugin",
-                    "plugins",
-                    "project",
-                    "respawn",
-                    "rm",
-                    "setup-token",
-                    "stop",
-                    "kill",
-                    "ultrareview",
-                    "update",
-                    "upgrade",
-                ]
-            } else {
-                &[
-                    "resume",
-                    "fork",
-                    "exec",
-                    "cloud",
-                    "app-server",
-                    "login",
-                    "logout",
-                    "mcp",
-                    "mcp-server",
-                    "completion",
-                    "debug",
-                    "apply",
-                    "sandbox",
-                    "review",
-                ]
-            };
             anyhow::ensure!(
-                !commands.contains(&word.as_str()),
+                !argv.forbidden_subcommands.contains(&word.as_str()),
                 "native subcommand {word} is not supported for a managed conversation"
             );
         } else {
@@ -4783,6 +4563,86 @@ sandbox = "pane_scoped"
         instance
             .validate_conversation_target(&fork.binding, Some(sid))
             .expect("the fork validates against the parent binding");
+
+        // A launch on the retained built-in route records no owner; a fresh one records it.
+        instance.resume_intent = ResumeIntent::Default;
+        let retained = instance
+            .prepare_launch_command(instance.conversation_state())
+            .expect("the retained binding launches");
+        assert_eq!(retained.launch_declaration, None);
+        let mut fresh = Instance::new("omp-fresh", project.to_str().unwrap());
+        fresh.tool = "omp".into();
+        fresh.command = "omp".into();
+        let fresh = fresh
+            .prepare_launch_command(fresh.conversation_state())
+            .expect("a fresh launch prepares");
+        assert_eq!(
+            fresh.launch_declaration,
+            Some(crate::session::LaunchDeclaration {
+                plugin: "aoe.sidecar".into(),
+                command: "omp".into()
+            })
+        );
+    }
+
+    /// A blank stored command launches the command of the declaration it records as owner.
+    #[test]
+    #[serial_test::serial]
+    fn a_blank_command_launches_the_declaration_it_records() {
+        let temp = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            ("HOME", temp.path().to_path_buf()),
+            ("XDG_CONFIG_HOME", temp.path().join(".config")),
+            ("USERPROFILE", temp.path().to_path_buf()),
+        ]);
+        let _featured = crate::session::test_support::EnvGuard::unset(&["AOE_FEATURED_INDEX_PATH"]);
+        let _bin = crate::session::test_support::install_login_shell_path_command(
+            temp.path(),
+            "omp-next",
+            "#!/bin/sh\nexit 0\n",
+        );
+        install_declared_manifest(
+            "aoe.sidecar",
+            r#"
+id = "aoe.sidecar"
+name = "Sidecar"
+version = "1.0.0"
+api_version = 34
+[[agent_integrations]]
+tool = "omp"
+command = "omp-next"
+[agent_integrations.launch.resume]
+kind = "flag"
+flag = "--continue"
+[agent_integrations.launch.capture]
+backend = "extension_sidecar"
+host = "pane_scoped"
+sandbox = "pane_scoped"
+"#,
+        );
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let mut fresh = Instance::new("omp-blank", project.to_str().unwrap());
+        fresh.tool = "omp".into();
+        let prepared = fresh
+            .prepare_launch_command(fresh.conversation_state())
+            .expect("a blank-command launch prepares");
+        assert!(
+            prepared
+                .command
+                .as_deref()
+                .is_some_and(|c| c.contains("omp-next")),
+            "{:?}",
+            prepared.command
+        );
+        assert_eq!(
+            prepared.launch_declaration.map(|owner| owner.command),
+            Some("omp-next".to_owned())
+        );
+        let execution = prepared.execution.expect("the declared launch pins");
+        assert_eq!(execution.program.file_name().unwrap(), "omp-next");
     }
 
     /// Installs an OMP-backed declaration for `example-helper` in the isolated

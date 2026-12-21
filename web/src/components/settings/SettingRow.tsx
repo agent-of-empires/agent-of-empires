@@ -1,8 +1,8 @@
-import { useId, type ReactNode } from "react";
+import { useContext, useId, type ReactNode } from "react";
 import { Check, Copy, Lock } from "lucide-react";
 
 import type { SettingsFieldDescriptor } from "../../lib/types";
-import { settingKey, settingTags } from "../../lib/settingRow";
+import { ProfilePageContext, settingKey, settingTags } from "../../lib/settingRow";
 import { SETTING_TAG } from "../../lib/surfaces";
 import { COMPACT_COPY_BUTTON_CLASS, useCopy } from "../acp/useCopy";
 import { CONTROL_CLASS, type ControlPlacement, type RowLabel } from "./rowLabel";
@@ -23,6 +23,7 @@ export function SettingRow({
   group = false,
   note,
   restartAbove,
+  sharedAbove,
   children,
 }: {
   descriptor: SettingsFieldDescriptor;
@@ -34,10 +35,12 @@ export function SettingRow({
   /** The id of the "Needs restart" tag on the section heading above; a row that needs a restart is described by
    *  it instead of showing its own, and one that doesn't says "Applies now". */
   restartAbove?: string;
+  /** The id of the "Same for every Profile" tag on the section heading above, which this row then leaves off. */
+  sharedAbove?: string;
   children: (row: RowLabel) => ReactNode;
 }) {
   const id = useId();
-  const tags = settingTags(d, !!restartAbove);
+  const tags = settingTags(d, !!restartAbove, useContext(ProfilePageContext), !!sharedAbove);
   const locked = d.web_write.policy === "requires_elevation";
   const metaId = `${id}-meta`;
   const summaryId = `${id}-summary`;
@@ -45,6 +48,7 @@ export function SettingRow({
   const describedBy = [
     tags.length > 0 || locked ? metaId : null,
     d.restart && restartAbove ? restartAbove : null,
+    sharedAbove ?? null,
     d.summary ? summaryId : null,
     note ? noteId : null,
   ]

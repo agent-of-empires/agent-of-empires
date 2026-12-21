@@ -76,8 +76,13 @@ export function useDraftPersistence(
   readDraftText: () => string,
   taRef: TextareaRef,
   onLeave: () => void,
+  /** Whether the text came from dictation since the last edit, so a newer draft another tab stored wins. */
+  dictatedRef: { current: boolean },
 ) {
-  const save = useCallback(() => saveOwnDraft(sessionId, readDraftText()), [sessionId, readDraftText]);
+  const save = useCallback(
+    () => saveOwnDraft(sessionId, readDraftText(), dictatedRef.current),
+    [sessionId, readDraftText, dictatedRef],
+  );
 
   useEffect(() => {
     const saved = loadDraft(sessionId);

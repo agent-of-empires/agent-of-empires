@@ -109,7 +109,7 @@ export function SignInButton({
         aria-controls={open ? popoverId : undefined}
         aria-describedby={descriptionId}
         onClick={() => (open ? leave() : setOpenedByUser(true))}
-        className="inline-flex min-h-8 max-w-[12rem] items-center gap-1 rounded-md border border-status-error/50 px-2 text-[11px] md:text-meta text-status-error-text transition-colors hover:bg-surface-800"
+        className="inline-flex min-h-8 max-w-[12rem] items-center gap-1 rounded-md border border-status-error/50 px-2 text-[11px] md:text-meta text-status-error-text transition-colors hover:bg-surface-800 pointer-coarse:min-h-11"
       >
         <ShieldAlert className="size-3 shrink-0" aria-hidden />
         <span className="truncate">{label}</span>

@@ -3,19 +3,23 @@
 use std::io::Write;
 use std::process::{Command, Stdio};
 
-const VALID: &str = r####"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"claude-agent-acp","version":"0.99.1"},"_meta":{"aoe":{"proxy":{"plugin_id":"example.plugin","protocol_version":1,"primitive_schema_version":3}}}}}
+const VALID: &str = r####"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"claude-agent-acp","version":"0.99.1"},"_meta":{"aoe":{"proxy":{"plugin_id":"example.plugin","protocol_version":2,"primitive_schema_version":4,"handles":["parent_tool_call","ephemeral","background_task"]}}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call","toolCallId":"t1","title":"Task","_meta":{"aoe":{"v":4,"key":"call-t1","parent_tool_call":"t0"}}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hi"},"_meta":{"aoe":{"v":4,"key":"busy-1","lease":{"id":"bg-1","kind":"busy","ttl_ms":30000}}}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"later"},"_meta":{"aoe":{"v":4,"key":"tail-1","after_adapter_sequence":2,"ephemeral":true}}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"bg"},"_meta":{"aoe":{"v":4,"key":"task-1","background_task":{"id":"b1","state":"started","ttl_ms":30000}}}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"done"},"_meta":{"aoe":{"v":4,"key":"task-2","background_task":{"id":"b1","state":"ended","status":"failed","exit_code":2}}}}}}
+"####;
+
+const NO_HELLO: &str = r####"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call","toolCallId":"t1","title":"Task","_meta":{"aoe":{"v":4,"key":"call-t1"}}}}}
+"####;
+
+const INVALID: &str = r####"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"_meta":{"aoe":{"proxy":{"plugin_id":"example.plugin","protocol_version":9,"primitive_schema_version":4,"handles":[]}}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call","toolCallId":"t1","title":"Task","_meta":{"aoe":{"v":4}}}}}
+"####;
+
+const UNCLAIMED: &str = r####"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"_meta":{"aoe":{"proxy":{"plugin_id":"example.plugin","protocol_version":2,"primitive_schema_version":3,"handles":["ephemeral"]}}}}}
 {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call","toolCallId":"t1","title":"Task","_meta":{"aoe":{"v":3,"key":"call-t1","parent_tool_call":"t0"}}}}}
-{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hi"},"_meta":{"aoe":{"v":3,"key":"busy-1","lease":{"id":"bg-1","kind":"busy","ttl_ms":30000}}}}}}
-{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"later"},"_meta":{"aoe":{"v":3,"key":"tail-1","after_adapter_sequence":2,"ephemeral":true}}}}}
-{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"bg"},"_meta":{"aoe":{"v":3,"key":"task-1","background_task":{"id":"b1","state":"started","ttl_ms":30000}}}}}}
-{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"done"},"_meta":{"aoe":{"v":3,"key":"task-2","background_task":{"id":"b1","state":"ended","status":"failed","exit_code":2}}}}}}
-"####;
-
-const NO_HELLO: &str = r####"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call","toolCallId":"t1","title":"Task","_meta":{"aoe":{"v":3,"key":"call-t1"}}}}}
-"####;
-
-const INVALID: &str = r####"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"_meta":{"aoe":{"proxy":{"plugin_id":"example.plugin","protocol_version":9,"primitive_schema_version":3}}}}}
-{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call","toolCallId":"t1","title":"Task","_meta":{"aoe":{"v":3}}}}}
 "####;
 
 fn lint(stream: &str, flags: &[&str]) -> (Option<i32>, String) {
@@ -58,4 +62,11 @@ fn exit_code_follows_the_findings() {
     assert_eq!(code, Some(1));
     assert!(stdout.contains("invalid_hello"), "{stdout}");
     assert!(stdout.contains("bad_envelope"), "{stdout}");
+
+    let (code, stdout) = lint(UNCLAIMED, &[]);
+    assert_eq!(code, Some(1));
+    assert!(
+        stdout.contains("parent_tool_call, which the hello does not handle"),
+        "{stdout}"
+    );
 }

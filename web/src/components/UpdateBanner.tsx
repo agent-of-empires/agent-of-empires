@@ -4,10 +4,10 @@ import type { UpdateStatus } from "../lib/api";
 import { writeClipboard } from "../lib/clipboard";
 
 const COPIED_MS = 2000;
-const RESTART_COMMAND = "aoe serve --restart";
+export const RESTART_COMMAND = "aoe serve --restart";
 
 /** A command with a copy button; a failed copy selects the text so it can be copied by hand. */
-function CopyCommand({ command }: { command: string }) {
+export function CopyCommand({ command }: { command: string }) {
   const [result, setResult] = useState<"copied" | "failed" | null>(null);
   const codeRef = useRef<HTMLElement>(null);
 

@@ -2401,6 +2401,8 @@ pub async fn system_health(State(state): State<Arc<AppState>>) -> axum::response
 
 #[derive(Serialize)]
 pub struct DockerStatus {
+    /// The runtime's command answers; `available` also needs its daemon running.
+    pub installed: bool,
     pub available: bool,
     /// The configured runtime's config value (`docker`, `podman`,
     /// `apple_container`), also when it is down.
@@ -2412,9 +2414,11 @@ pub struct DockerStatus {
 pub async fn docker_status() -> Json<DockerStatus> {
     let result = tokio::task::spawn_blocking(|| {
         let runtime = crate::containers::get_container_runtime();
-        let available = runtime.is_available() && runtime.is_daemon_running();
+        let installed = runtime.is_available();
+        let available = installed && runtime.is_daemon_running();
         let config = crate::session::Config::load_or_warn();
         DockerStatus {
+            installed,
             available,
             runtime_name: Some(runtime.display_name()),
             runtime: Some(
@@ -2427,6 +2431,7 @@ pub async fn docker_status() -> Json<DockerStatus> {
     })
     .await
     .unwrap_or(DockerStatus {
+        installed: false,
         available: false,
         runtime: None,
         runtime_name: None,

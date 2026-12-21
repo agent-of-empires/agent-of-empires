@@ -52,6 +52,7 @@ mod tests {
             started_at: Timestamp::now(),
             parent_tool_call_id: None,
             memory_recall: None,
+            tool_presentation: None,
             diffs: Vec::new(),
         }
     }
@@ -73,6 +74,7 @@ mod tests {
                 option_id: format!("choice-{i}"),
                 name: (*name).into(),
                 kind: ApprovalOptionKind::AllowOnce,
+                preview: None,
             })
             .collect();
         let question = build_approval(tool_call("Pi select", "other", "{}"), options.clone());

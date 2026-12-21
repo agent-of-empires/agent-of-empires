@@ -391,14 +391,14 @@ Forwarding is a passthrough, not a store: AoE can only hand a session what the l
 ```ini
 [Service]
 PassEnvironment=DISPLAY WAYLAND_DISPLAY XAUTHORITY XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS
-EnvironmentFile=%h/.config/agent-of-empires/env
+EnvironmentFile=-%h/.config/agent-of-empires/env
 ```
 
 For a user unit, populate the manager from your graphical session and restart the unit (`import-environment` does not touch running units); make it permanent with `~/.config/environment.d/*.conf`.
 
 ```bash
 systemctl --user import-environment DISPLAY WAYLAND_DISPLAY XAUTHORITY XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS
-systemctl --user restart agent-of-empires
+systemctl --user restart aoe.service
 ```
 
 To inspect what the running Daemon inherited on Linux:

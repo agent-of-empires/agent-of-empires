@@ -29,8 +29,9 @@ function subscribe(cb: () => void): () => void {
 const SEP = "\u001f";
 
 // Drafts storage refused (quota, storage disabled), kept for this page's life so minimizing doesn't lose them, with
-// the value storage held at the refusal.
-const unstored = new Map<string, { text: string; over: string | null }>();
+// the value storage held at the refusal. `theirs`: not stored so that another tab's newer draft stays stored; it then
+// lasts until this page stores, sends or discards the draft.
+const unstored = new Map<string, { text: string; over: string | null; theirs?: boolean }>();
 // Another tab's write supersedes this page's copy once storage no longer holds `over`, however late its event comes.
 // With no draft stored at the refusal, any record announced since is such a write, even if a removal took it away again.
 // Known limit: a write from before the refusal that a removal took away, announced late, reads the same and drops it.
@@ -39,6 +40,8 @@ if (typeof window !== "undefined")
   window.addEventListener("storage", (e) => {
     if (e.key === null) return unstored.clear();
     const refused = e.key.startsWith(PREFIX) ? unstored.get(e.key) : undefined;
+    // Text that already yielded to another tab stays on this page however often that tab saves again.
+    if (refused?.theirs) return;
     if (refused && (safeGetItem(e.key) !== refused.over || (refused.over === null && e.newValue !== null)))
       unstored.delete(e.key);
   });
@@ -104,11 +107,25 @@ export function setComposeDraft(key: string, text: string): boolean {
   return stored;
 }
 
+/** Stores `text` only while storage still holds `shown`, what the sheet showed before a late write; otherwise keeps it
+ *  for this page's life, so a newer draft another tab stored meanwhile stays stored. Whether storage took it. */
+export function setComposeDraftIfHeld(key: string, text: string, shown: string): boolean {
+  if (storedDraft(key) === (shown.trim() ? shown : "")) return setComposeDraft(key, text);
+  bump(key);
+  unstored.set(key, { text: text.trim() ? text : "", over: safeGetItem(key), theirs: true });
+  for (const cb of listeners) cb();
+  return false;
+}
+
 /** Clears the draft only while it still holds `text`, so a sheet left open in another tab can't wipe the newer draft
  *  that tab saved. Whether it cleared. */
 export function clearComposeDraftIfHeld(key: string, text: string): boolean {
   if (getComposeDraft(key) !== text) return false;
-  setComposeDraft(key, "");
+  if (unstored.get(key)?.theirs) {
+    bump(key);
+    unstored.delete(key);
+    for (const cb of listeners) cb();
+  } else setComposeDraft(key, "");
   return true;
 }
 
@@ -133,10 +150,19 @@ export function discardComposeDraft(
   text: string,
   offerUndo: (undo: () => void) => (() => void) | undefined,
 ): void {
+  // A copy kept over another tab's draft comes back as that copy, leaving their draft stored.
+  const kept = unstored.get(key)?.theirs ? safeGetItem(key) : undefined;
   if (!clearComposeDraftIfHeld(key, text)) return;
   const at = versions.get(key);
   const dismiss = offerUndo(() => {
-    if (versions.get(key) === at && getComposeDraft(key) === "") setComposeDraft(key, text);
+    if (versions.get(key) !== at) return;
+    if (kept === undefined) {
+      if (getComposeDraft(key) === "") setComposeDraft(key, text);
+    } else if (safeGetItem(key) === kept) {
+      bump(key);
+      unstored.set(key, { text, over: kept, theirs: true });
+      for (const cb of listeners) cb();
+    }
   });
   if (dismiss) undoDismissers.set(key, dismiss);
 }

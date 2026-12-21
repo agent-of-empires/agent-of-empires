@@ -6,14 +6,12 @@ use serde::{Deserialize, Serialize};
 use crate::SessionScope;
 
 /// Current `AgentProfileWire` shape version. Bump when a field is renamed, removed or retyped.
-pub const WIRE_VERSION: u32 = 1;
+pub const WIRE_VERSION: u32 = 2;
 
 /// `SpecialTitles` as sent to clients.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SpecialTitlesWire {
     pub skill_names: Vec<String>,
-    pub schedule_names: Vec<String>,
-    pub harness_names: Vec<String>,
     pub workflow_names: Vec<String>,
 }
 
@@ -1001,6 +999,8 @@ pub enum TerminalStartOutcome {
     AssociationReplaced {
         prior_session_id: String,
         after_failed_resume: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume_command: Option<String>,
     },
 }
 
@@ -1009,6 +1009,9 @@ pub enum TerminalStartOutcome {
 #[serde(deny_unknown_fields)]
 pub struct RestartSessionBody {
     pub size: Option<TerminalSize>,
+    /// Require a Terminal session in this source profile without moving it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_terminal_profile: Option<String>,
     pub profile: Option<String>,
     pub tool: Option<String>,
     pub command_override: Option<String>,
@@ -1035,6 +1038,12 @@ pub struct RestartOutcome {
     pub lifecycle_generation: u64,
     pub profile: String,
     pub target: Option<TerminalTarget>,
+    /// A guarded Terminal restart started fresh after a prior failed resume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_session_id: Option<String>,
+    /// The declared command that reopens `prior_session_id` in the agent, when one is declared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_command: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1914,6 +1923,24 @@ pub struct AcpWorkerStart {
     pub started_at: String,
 }
 
+/// No other failover pool account is free.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PoolExhausted {
+    /// The one that is free again first. Absent when that is not known: an
+    /// account whose deadline is only an estimate, or whose login failed, has no known reset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_free: Option<NextFreeAccount>,
+}
+
+/// When the daemon counts an account as free again: its last reset plus a short grace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct NextFreeAccount {
+    /// The account's tool name.
+    pub account: String,
+    /// RFC 3339.
+    pub free_at: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ContextResumeUnavailableReason {
@@ -2271,6 +2298,10 @@ pub struct SessionResponse {
     /// failover off or already tried, or no pool account has headroom. Set by the list handler.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate_limit_failover_to: Option<String>,
+    /// Set while this parked session has no other free pool account to go to. Absent when one is
+    /// free, a failover is running, or failover is off. Set by the list handler.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit_pool_exhausted: Option<PoolExhausted>,
     /// Messages on the daemon's queue for this session, so a client that never opened it
     /// can still show them.
     #[serde(default, skip_serializing_if = "is_zero")]

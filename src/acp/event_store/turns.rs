@@ -12,6 +12,7 @@ use crate::acp::state::{
     BackgroundTaskLaunch, Event, Plan, SubagentRecord, TurnIdentity, WorkflowAgents,
 };
 use crate::events;
+use crate::time::Timestamp;
 
 /// A background agent silent this long without completing no longer holds a turn open.
 pub(super) const BACKGROUND_AGENT_STALE_AFTER_MS: i64 = 6 * 60 * 1000;
@@ -280,6 +281,49 @@ impl EventStore {
         )
     }
 
+    /// The failed handoffs and repeated sends after `seq` of the prompts in `row_ids`, in order,
+    /// each with the time it was stored.
+    /// `None` when the read failed.
+    pub fn handoffs_after(
+        &self,
+        session_id: &str,
+        seq: u64,
+        row_ids: &[&str],
+    ) -> Option<Vec<(u64, Event, Option<Timestamp>)>> {
+        let what = "handoffs_after";
+        let sql = "SELECT seq, event_json, created_at FROM acp_events
+             WHERE session_id = ?1 AND seq > ?2
+               AND discriminant IN ('PromptHandoffFailed', 'UserPromptSent')
+               AND coalesce(json_extract(event_json, '$.PromptHandoffFailed.row_id'),
+                            json_extract(event_json, '$.UserPromptSent.prompt_id'))
+                   IN (SELECT value FROM json_each(?3))
+             ORDER BY seq";
+        #[cfg(any(test, debug_assertions))]
+        let sql = if self.handoffs_fail.load(std::sync::atomic::Ordering::SeqCst) {
+            "SELECT injected"
+        } else {
+            sql
+        };
+        let row_ids = serde_json::json!(row_ids).to_string();
+        let rows = self.reader().prepare(sql).and_then(|mut statement| {
+            statement
+                .query_map(params![session_id, seq as i64, row_ids], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)? as u64,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        });
+        let events = logged(rows, what, session_id)?.into_iter();
+        let decoded = events.filter_map(|(seq, json, ms)| {
+            let event = decode_logged(&json, session_id, what)?;
+            Some((seq, event, Timestamp::from_millis(ms)))
+        });
+        Some(decoded.collect())
+    }
+
     /// Text of the session's first `UserPromptSent`.
     pub fn first_user_prompt(&self, session_id: &str) -> Option<String> {
         let json: String = logged(
@@ -417,7 +461,7 @@ impl EventStore {
             conn.prepare(
                 "SELECT seq, event_json FROM acp_events
                  WHERE session_id = ?1
-                   AND discriminant = 'AgentMessageChunk'
+                   AND discriminant IN ('AgentMessageChunk', 'PromptHandoffFailed')
                    AND seq > ?2 AND seq < ?3
                  ORDER BY seq DESC",
             ),
@@ -432,7 +476,7 @@ impl EventStore {
             session_id,
         )?;
         // Newest first, stopping once the cap is covered.
-        let mut window: Vec<(i64, String, Option<String>)> = Vec::new();
+        let mut window: Vec<(i64, Option<(String, Option<String>)>)> = Vec::new();
         let mut bytes = 0usize;
         for row in rows {
             if bytes > max_bytes {
@@ -440,21 +484,26 @@ impl EventStore {
                 break;
             }
             let (seq, json) = logged(row, what, session_id)?;
-            let Event::AgentMessageChunk { text, message_id } =
-                decode_logged(&json, session_id, what)?
-            else {
-                continue;
+            let chunk = match decode_logged(&json, session_id, what)? {
+                Event::AgentMessageChunk { text, message_id } => Some((text, message_id)),
+                _ => None,
             };
-            bytes += text.len();
-            window.push((seq, text, message_id));
+            bytes += chunk.as_ref().map_or(0, |(text, _)| text.len());
+            window.push((seq, chunk));
         }
         window.reverse();
-        // As the transcript does: any other event or a changed id starts a new message,
-        // and a chunk without an id joins the open one.
+        // As the transcript does: any other event but a failed handoff or a changed id
+        // starts a new message, and a chunk without an id joins the open one.
         let mut text = String::new();
         let mut prev_seq: Option<i64> = None;
         let mut last_message_id: Option<String> = None;
-        for (seq, chunk, message_id) in window {
+        for (seq, chunk) in window {
+            let Some((chunk, message_id)) = chunk else {
+                if prev_seq == Some(seq - 1) {
+                    prev_seq = Some(seq);
+                }
+                continue;
+            };
             let id_changed =
                 message_id.is_some() && last_message_id.is_some() && last_message_id != message_id;
             if !text.is_empty() && (id_changed || prev_seq.is_some_and(|p| seq != p + 1)) {
@@ -1414,6 +1463,7 @@ mod tests {
                 started_at: crate::time::Timestamp::now(),
                 parent_tool_call_id: None,
                 memory_recall: None,
+                tool_presentation: None,
                 diffs: Vec::new(),
             },
         };
@@ -1816,6 +1866,8 @@ mod tests {
                 stopped("prompt_complete"),
                 user_prompt("p2"),
                 msg("Checking. ", "m1"),
+                // Stored late, for the first prompt.
+                crate::acp::state::test_support::handoff_failed(1),
                 msg("Still checking.", "m1"),
                 msg("Want me to push?", "m2"),
                 stopped("prompt_complete"),
@@ -1828,7 +1880,7 @@ mod tests {
             .last_completed_turn("s-1", 1024)
             .flatten()
             .expect("completed turn");
-        assert_eq!(turn.end_seq, 8);
+        assert_eq!(turn.end_seq, 9);
         assert_eq!(turn.text, "Checking. Still checking.\n\nWant me to push?");
         assert!(turn.end_at_ms > 0);
 

@@ -225,6 +225,36 @@ describe("UsageLimitSection", () => {
     expect(reportError).toHaveBeenCalledWith("Nothing changed.");
   });
 
+  it("says in the banner and the dialog that no other failover account is free, and which one is next", async () => {
+    vi.mocked(fetchAccountTargets).mockResolvedValue(["claude-b"]);
+    render(
+      <MemoryRouter>
+        <UsageLimitSection
+          sessionId="s-1"
+          currentTool="claude"
+          authStatus={null}
+          agent="claude"
+          rateLimit={LIMITED}
+          autoResume
+          poolExhausted={{ next_free: { account: "claude-b", free_at: IN_2H } }}
+          retriesExhausted={false}
+          settingsHref={null}
+          onPrefill={vi.fn()}
+        />
+      </MemoryRouter>,
+    );
+    const time = new Date(IN_2H).toLocaleString([], {
+      month: "short",
+      day: "numeric",
+      hour: "numeric",
+      minute: "2-digit",
+    });
+    const copy = `No other failover account is free right now. Next known to free up: claude-b, ${time}.`;
+    expect(screen.getByTestId("usage-limit-none-free").textContent).toBe(copy);
+    fireEvent.click(await screen.findByTestId("usage-limit-switch-account"));
+    expect(screen.getByTestId("switch-account-none-free").textContent).toContain(copy);
+  });
+
   it("keeps the switch status across an unmount, and blocks a second switch, until the restart settles", async () => {
     vi.mocked(fetchAccountTargets).mockResolvedValue(["claude-b"]);
     let settle!: (result: { ok: boolean }) => void;

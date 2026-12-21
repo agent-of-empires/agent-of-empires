@@ -16,9 +16,9 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-function Banner({ onRetry = () => {} }: { onRetry?: () => void }) {
+function Banner({ onRetry = () => {}, restarting }: { onRetry?: () => void; restarting?: boolean }) {
   const state = useConnectionBanner();
-  if (state === "down") return <DisconnectBanner state="down" onRetry={onRetry} />;
+  if (state === "down") return <DisconnectBanner state="down" onRetry={onRetry} restarting={restarting} />;
   return state && <DisconnectBanner state={state} />;
 }
 
@@ -37,4 +37,34 @@ describe("DisconnectBanner", () => {
       vi.restoreAllMocks();
     }
   });
+
+  it.each([
+    ["localhost", false],
+    ["abc.trycloudflare.com", true],
+  ])(
+    "a restart on %s says Restarting, then after 30 s points to aoe logs and offers Reload",
+    (hostname, quickTunnel) => {
+      const reload = vi.fn();
+      vi.spyOn(window, "location", "get").mockReturnValue({ ...window.location, hostname, reload });
+      try {
+        render(<Banner restarting />);
+        act(() => setServerDown(true));
+        expect(screen.getByRole("alert").textContent).toMatch(/restarting the daemon/i);
+        expect(screen.getByRole("alert").textContent).toMatch(/few seconds/i);
+
+        act(() => void vi.advanceTimersByTime(29_999));
+        expect(screen.getByRole("alert").textContent).toMatch(/restarting the daemon/i);
+        act(() => void vi.advanceTimersByTime(1));
+        const text = screen.getByRole("alert").textContent ?? "";
+        expect(text).toMatch(/(hasn't|has not) come back/i);
+        expect(text).toMatch(/aoe logs/);
+        expect(/aoe serve --status/.test(text)).toBe(quickTunnel);
+        expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+        act(() => screen.getByRole("button", { name: "Reload" }).click());
+        expect(reload).toHaveBeenCalledOnce();
+      } finally {
+        vi.restoreAllMocks();
+      }
+    },
+  );
 });

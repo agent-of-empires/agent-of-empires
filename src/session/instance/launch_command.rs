@@ -12,6 +12,7 @@ pub(super) struct LaunchCommandParts {
     fork_mints_child: bool,
     fork_child_capturable: bool,
     sandbox_launch: Option<super::SandboxLaunch>,
+    launch_declaration: Option<super::LaunchDeclaration>,
 }
 
 #[derive(Default)]
@@ -34,6 +35,8 @@ pub(super) struct PreparedLaunch {
     pub(super) expected_prior_omp_generation: Option<String>,
     pub(super) execution: Option<super::execution::NativeExecution>,
     pub(super) sandbox_launch: Option<super::SandboxLaunch>,
+    /// The takeover declaration the launch branch taken runs, recorded on commit.
+    pub(super) launch_declaration: Option<super::LaunchDeclaration>,
     /// Relocated and store-adopted conversations require durable confirmation.
     pub(super) require_conversation_publication: bool,
 }
@@ -835,6 +838,17 @@ fn wrap_native_container_command(
     ))
 }
 
+fn declared_options_of(
+    agent: &crate::agents::AgentDef<'_>,
+) -> crate::session::capture::DeclaredOptions {
+    let owned = |list: &[&str]| list.iter().map(|flag| (*flag).to_owned()).collect();
+    let argv = agent.managed_argv_table();
+    crate::session::capture::DeclaredOptions {
+        switches: owned(argv.switches),
+        value_options: owned(argv.value_options),
+    }
+}
+
 impl Instance {
     /// The record a launch with no execution leaves for a restart's container stop. Reading the
     /// container's id is best effort: without it the launch goes ahead unrecorded.
@@ -1286,6 +1300,7 @@ impl Instance {
                 fork_mints_child,
                 fork_child_capturable,
                 sandbox_launch,
+                launch_declaration,
             },
             mut execution,
             canonical_conversation,
@@ -1330,6 +1345,7 @@ impl Instance {
             sandbox_context_reset,
             execution,
             sandbox_launch,
+            launch_declaration,
             require_conversation_publication,
         })
     }
@@ -1412,9 +1428,16 @@ impl Instance {
             .map(use_agent)
     }
 
-    /// Whether this launch follows OMP's argv contract, by the predicate
-    /// `managed_argument_policy` is keyed on. Only such a launch reads a positional
-    /// word as a turn, so only it strips one or owes a replacement.
+    /// The options this launch's agent declares, which the OMP relaunch classifier must not
+    /// guess about: a switch takes no value, a value option takes the next word.
+    pub fn declared_options(&self) -> crate::session::capture::DeclaredOptions {
+        self.effective_agent(declared_options_of)
+            .unwrap_or_default()
+    }
+
+    /// Whether this launch follows OMP's argv contract, keyed on its argv grammar. Only
+    /// such a launch reads a positional word as a turn, so only it strips one or owes a
+    /// replacement.
     pub fn launches_omp_argv(&self) -> bool {
         self.effective_agent(super::execution::follows_omp_argv_contract)
             .unwrap_or(false)
@@ -1437,6 +1460,7 @@ impl Instance {
                         &supplied,
                         agent.binary,
                         self.command_delivered_turns.as_deref(),
+                        &declared_options_of(agent),
                     )
                 })
                 .flatten()
@@ -1444,21 +1468,44 @@ impl Instance {
         stripped.flatten().unwrap_or(supplied)
     }
 
+    /// The tool command, with the selected declaration's command standing in for the default
+    /// of a blank stored command.
+    pub(super) fn tool_command_from(
+        &self,
+        selected_command: Option<&str>,
+    ) -> std::borrow::Cow<'_, str> {
+        match selected_command {
+            Some(command) if self.command.is_empty() => std::borrow::Cow::Owned(command.to_owned()),
+            _ => self.get_tool_command(),
+        }
+    }
+
+    /// The launch command, with the selected declaration's command standing in for the default
+    /// of a blank stored command so one declaration answers for both command and owner.
+    fn launch_command_from(&self, selected_command: Option<&str>) -> String {
+        match selected_command {
+            Some(command) if self.command.is_empty() => command.to_owned(),
+            _ => self.get_launch_command(),
+        }
+    }
+
     /// Launch arguments for this launch. `omp` sends a bare word as a turn, so a
     /// positional startup prompt is dropped only when this launch replays the
     /// conversation that already received it. With `extra_args_delivered_turns` set, only
     /// those leading words drop.
-    fn launch_extra_args(&self) -> String {
+    fn launch_extra_args(&self, selected_command: Option<&str>) -> String {
         if !self.launches_omp_argv() || !self.conversation_state().replays_startup_prompt() {
             return self.extra_args.clone();
         }
-        let Ok(command) = shell_words::split(&self.get_launch_command()) else {
+        let Ok(command) = shell_words::split(&self.launch_command_from(selected_command)) else {
             return self.extra_args.clone();
         };
+        let declared = self.declared_options();
         let Some(stripped) = crate::session::capture::strip_startup_messages(
             &command,
             &self.extra_args,
             self.extra_args_delivered_turns.as_deref(),
+            &declared,
         ) else {
             return self.extra_args.clone();
         };
@@ -1488,17 +1535,7 @@ impl Instance {
         if let Some(super::execution::NativeAgent::Declared(declared)) =
             execution.map(|execution| &execution.agent)
         {
-            return declared
-                .with_definition(|agent| {
-                    self.build_launch_command_for_agent_in(
-                        stores,
-                        execution,
-                        unpinned,
-                        expected,
-                        Some(agent),
-                    )
-                })
-                .context("invalid agent declaration")?;
+            return self.build_declared_launch_in(declared, stores, execution, unpinned, expected);
         }
         if execution.is_none() && crate::agents::get_agent(&self.tool).is_none() {
             let config = crate::session::config::repo_config::resolve_config_with_repo(
@@ -1525,24 +1562,42 @@ impl Instance {
                     self.command.is_empty()
                         || agent.contribution().command.as_deref() == Some(self.command.as_str())
                 }) {
-                    return declared
-                        .with_definition(|agent| {
-                            self.build_launch_command_for_agent_in(
-                                stores,
-                                execution,
-                                unpinned,
-                                expected,
-                                Some(agent),
-                            )
-                        })
-                        .context("invalid agent declaration")?;
+                    return self.build_declared_launch_in(
+                        &declared, stores, execution, unpinned, expected,
+                    );
                 }
             }
         }
         let agent = execution
             .and_then(|execution| execution.agent.builtin())
             .or_else(|| self.default_selector_agent());
-        self.build_launch_command_for_agent_in(stores, execution, unpinned, expected, agent)
+        self.build_launch_command_for_agent_in(stores, execution, unpinned, expected, agent, None)
+    }
+
+    /// Launch through `declared` and record it as the owner when it takes over a bundled tool.
+    fn build_declared_launch_in(
+        &mut self,
+        declared: &crate::plugin::agent_integration::DeclaredAgent,
+        stores: CaptureStorage<'_>,
+        execution: Option<&super::execution::NativeExecution>,
+        unpinned: Option<&UnpinnedCodexLaunch>,
+        expected: &mut ConversationState,
+    ) -> Result<LaunchCommandParts> {
+        let selected_command = declared.contribution().command.clone();
+        let mut parts = declared
+            .with_definition(|agent| {
+                self.build_launch_command_for_agent_in(
+                    stores,
+                    execution,
+                    unpinned,
+                    expected,
+                    Some(agent),
+                    selected_command.as_deref(),
+                )
+            })
+            .context("invalid agent declaration")??;
+        parts.launch_declaration = self.launch_owner(declared);
+        Ok(parts)
     }
 
     fn build_launch_command_for_agent_in(
@@ -1552,6 +1607,7 @@ impl Instance {
         unpinned: Option<&UnpinnedCodexLaunch>,
         expected: &mut ConversationState,
         agent: Option<&crate::agents::AgentDef>,
+        selected_command: Option<&str>,
     ) -> Result<LaunchCommandParts> {
         let parts = if self.is_sandboxed() {
             let fallback_container_name = execution
@@ -1660,11 +1716,11 @@ impl Instance {
             // The guard is about the text the user or declaration wrote, before
             // AoE renders and pins it: quoting AoE adds for a model value or a
             // program path is not a shell construct.
-            let supplied = self.launch_base_command(self.get_launch_command());
+            let supplied = self.launch_base_command(self.launch_command_from(selected_command));
             let guarded = appended_flag_invocation(&supplied, &self.extra_args);
             let launch_cmd =
                 self.freeze_native_invocation(supplied.clone(), execution, None, launch_context)?;
-            let extra_args = self.launch_extra_args();
+            let extra_args = self.launch_extra_args(selected_command);
             let base_cmd = if extra_args.is_empty() {
                 launch_cmd
             } else if self.command.is_empty() {
@@ -1801,10 +1857,17 @@ impl Instance {
                     fallback_runtime.as_ref(),
                     fallback_container_name.as_deref(),
                 ),
+                launch_declaration: None,
             }
         } else {
-            let mut result =
-                self.build_host_command_in(stores, agent, execution, unpinned, expected)?;
+            let mut result = self.build_host_command_in(
+                stores,
+                agent,
+                execution,
+                unpinned,
+                expected,
+                selected_command,
+            )?;
             result.launch_env.pane = if execution.is_none() {
                 crate::session::environment::resolve_host_environment_pairs(
                     &self.resolved_host_environment(),
@@ -1836,6 +1899,7 @@ impl Instance {
             execution,
             None,
             expected,
+            None,
         )
     }
 
@@ -1846,6 +1910,7 @@ impl Instance {
         execution: Option<&super::execution::NativeExecution>,
         unpinned: Option<&UnpinnedCodexLaunch>,
         expected: &mut ConversationState,
+        selected_command: Option<&str>,
     ) -> Result<LaunchCommandParts> {
         let fallback_identity = execution
             .is_none()
@@ -1861,6 +1926,7 @@ impl Instance {
             execution,
             unpinned,
             expected,
+            selected_command,
         )
     }
 
@@ -1880,6 +1946,7 @@ impl Instance {
             execution,
             None,
             expected,
+            None,
         )
     }
 
@@ -1931,6 +1998,7 @@ impl Instance {
         Ok(prefix)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_host_command_with_identity_extension_in(
         &mut self,
         stores: CaptureStorage<'_>,
@@ -1939,6 +2007,7 @@ impl Instance {
         execution: Option<&super::execution::NativeExecution>,
         unpinned: Option<&UnpinnedCodexLaunch>,
         expected: &mut ConversationState,
+        selected_command: Option<&str>,
     ) -> Result<LaunchCommandParts> {
         let routing = execution
             .map(|execution| execution.routing.as_slice())
@@ -1972,7 +2041,11 @@ impl Instance {
             fallback_profile = self.effective_profile();
             &fallback_profile
         };
-        let program = parse_launch_command(&self.get_tool_command()).and_then(|parsed| {
+        let tool_command = match selected_command {
+            Some(command) if self.command.is_empty() => std::borrow::Cow::Borrowed(command),
+            _ => self.get_tool_command(),
+        };
+        let program = parse_launch_command(&tool_command).and_then(|parsed| {
             parsed.words.first().and_then(|word| {
                 Path::new(word)
                     .file_name()
@@ -1998,7 +2071,8 @@ impl Instance {
                     // A blank stored command can still select an approved
                     // declaration whose command carries an assignment and fixed
                     // arguments; the binary alone would drop them.
-                    let supplied = self.launch_base_command(self.get_launch_command());
+                    let supplied =
+                        self.launch_base_command(self.launch_command_from(selected_command));
                     let guarded = appended_flag_invocation(&supplied, &self.extra_args);
                     let mut cmd = self.freeze_native_invocation(
                         supplied.clone(),
@@ -2009,7 +2083,7 @@ impl Instance {
                     if let Some((ref flag, _)) = identity_extension {
                         cmd.push_str(flag);
                     }
-                    let extra_args = self.launch_extra_args();
+                    let extra_args = self.launch_extra_args(selected_command);
                     if !extra_args.is_empty() {
                         // A model id carrying shell metacharacters (a
                         // context-window suffix such as `[1m]`) would abort the
@@ -2098,6 +2172,7 @@ impl Instance {
                         fork_child_capturable,
                         launch_env: LaunchEnvironment::default(),
                         sandbox_launch: None,
+                        launch_declaration: None,
                     })
                 }
                 None => Ok(LaunchCommandParts {
@@ -2108,6 +2183,7 @@ impl Instance {
                     fork_child_capturable,
                     launch_env: LaunchEnvironment::default(),
                     sandbox_launch: None,
+                    launch_declaration: None,
                 }),
             }
         } else {
@@ -2122,7 +2198,7 @@ impl Instance {
             if let Some((ref flag, _)) = identity_extension {
                 cmd.push_str(flag);
             }
-            let extra_args = self.launch_extra_args();
+            let extra_args = self.launch_extra_args(selected_command);
             if !extra_args.is_empty() {
                 cmd = format!("{} {}", cmd, extra_args);
             }
@@ -2201,6 +2277,7 @@ impl Instance {
                 fork_child_capturable,
                 launch_env: LaunchEnvironment::default(),
                 sandbox_launch: None,
+                launch_declaration: None,
             })
         }
     }
@@ -3255,22 +3332,22 @@ mod tests {
             ),
             None,
         );
-        assert_eq!(custom.launch_extra_args(), "haiku");
+        assert_eq!(custom.launch_extra_args(None), "haiku");
         // A command whose last word is a consumed value leaves no pending option,
         // so the message here is still a message.
         let mut consumed = custom.clone();
         consumed.command = "omp --system-prompt --model".into();
         consumed.extra_args = "'Reply with exactly: ok'".into();
-        assert_eq!(consumed.launch_extra_args(), "");
+        assert_eq!(consumed.launch_extra_args(None), "");
         // A trailing optional value does not swallow the next option's own value.
         let mut planned = custom.clone();
         planned.command = "omp --plan".into();
         planned.extra_args = "--model haiku 'Reply with exactly: ok'".into();
-        assert_eq!(planned.launch_extra_args(), "--model haiku");
+        assert_eq!(planned.launch_extra_args(None), "--model haiku");
         let mut replaced = custom.clone();
         replaced.extra_args_delivered_turns = Some(Vec::new());
         assert_eq!(
-            replaced.launch_extra_args(),
+            replaced.launch_extra_args(None),
             "haiku 'Reply with exactly: ok'"
         );
         // An explicit target has not received this prompt yet, so its turn is new.
@@ -3281,13 +3358,13 @@ mod tests {
             let mut explicit = custom.clone();
             explicit.resume_intent = intent.clone();
             assert_eq!(
-                explicit.launch_extra_args(),
+                explicit.launch_extra_args(None),
                 "haiku 'Reply with exactly: ok'",
                 "{intent:?}"
             );
             // Once the one-shot fork is consumed, the restart strips it.
             explicit.resume_intent = ResumeIntent::Default;
-            assert_eq!(explicit.launch_extra_args(), "haiku");
+            assert_eq!(explicit.launch_extra_args(None), "haiku");
         }
 
         resumed.set_agent_conversation(Some(sid.into()), Some(binding), None);

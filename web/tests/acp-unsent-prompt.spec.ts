@@ -49,6 +49,10 @@ async function openSession(page: Page, title: string, status = 400, history = fa
   return { composer: composerBox(page), sent, fail: answer, transcript };
 }
 
+/** The visible error; the sr-only status says the same. */
+const refusalStrip = (page: Page) =>
+  page.getByTestId("interaction-error").filter({ hasText: /Could not send prompt \(400\)/ });
+
 test("a send the Daemon refuses goes back in the empty composer, not the transcript", async ({ page }) => {
   const { composer, sent, fail, transcript } = await openSession(page, "story-unsent-restored");
   await composer.fill("fix the flaky build");
@@ -56,7 +60,8 @@ test("a send the Daemon refuses goes back in the empty composer, not the transcr
   await sent;
   await expect(composer).toHaveValue("");
   fail();
-  await expect(page.getByText(/Could not send prompt \(400\)/)).toBeVisible();
+  await expect(refusalStrip(page)).toBeVisible();
+  await expect(page.getByTestId("send-result-status")).toContainText("Could not send prompt (400)");
   await expect(composer).toHaveValue("fix the flaky build");
   await expect(transcript.getByText("fix the flaky build")).toHaveCount(0);
   await expect(page.getByTestId("user-message-not-sent")).toHaveCount(0);
@@ -124,6 +129,8 @@ test("a send that fails after the user left the Session is named in the error ba
   await sent;
   await page.getByRole("link", { name: /Write the docs/ }).click();
   await expect(page).toHaveURL(/-other$/);
+  // The URL changes before the transcript does.
+  await expect(page.getByText("fix the flaky build")).toHaveCount(0);
   fail();
   const line = page.getByTestId("error-line");
   await expect(line).toContainText("Message to “Fix the login page” not confirmed");
@@ -150,7 +157,45 @@ test.describe("on a phone", () => {
     await expect(line).toContainText("Message to “Fix the login page” failed");
     await expect(line.getByRole("button", { name: "Open session" })).toHaveCount(0);
     await pickPhoneView(page, "Agent");
-    await expect(page.getByText(/Could not send prompt \(400\)/)).toBeVisible();
+    await expect(refusalStrip(page)).toBeVisible();
     await expect(line).toHaveCount(0);
   });
 });
+
+for (const [outcome, testId, label, dismiss] of [
+  ["refused", "user-message-not-sent", "Not sent", "Dismiss this unsent message"],
+  [
+    "unknown",
+    "user-message-outcome-unknown",
+    "Outcome unknown: the agent may have acted on it.",
+    "Dismiss this unknown outcome",
+  ],
+] as const) {
+  test(`a stored prompt the Daemon marks ${outcome} says so after a reload, and stays dismissed after one`, async ({
+    page,
+  }) => {
+    const mock = await mockAcpSession(page, {
+      title: `story-handoff-${outcome}`,
+      initialEvents: [{ AcpSessionAssigned: { acp_session_id: "acp-story" } }],
+      onPrompt: (body) => [
+        {
+          PromptHandoffFailed: { row_id: body.prompt_id, failure: { outcome, reason: "the worker went away" } },
+        },
+        stopped(),
+      ],
+    });
+    await openStructuredSession(page, mock);
+    await composerBox(page).fill("fix the flaky build");
+    await composerBox(page).press("Enter");
+    const transcript = page.getByTestId("acp-viewport");
+    await expect(page.getByTestId(testId)).toHaveText(label);
+    await page.reload();
+    await expect(page.getByTestId(testId)).toHaveText(label);
+    await expect(page.getByTestId("user-message-send-failure")).toHaveText("the worker went away");
+    await page.getByRole("button", { name: dismiss }).click();
+    await expect(page.getByTestId(testId)).toHaveCount(0);
+    await page.reload();
+    await expect(transcript.getByText("fix the flaky build")).toHaveCount(1);
+    await expect(page.getByTestId(testId)).toHaveCount(0);
+  });
+}

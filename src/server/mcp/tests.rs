@@ -534,7 +534,9 @@ fn every_tool_declares_an_object_output_schema() {
 /// `--auth=none` skips the token gate entirely, but a caller presenting a valid session
 /// credential should still resolve its own identity.
 #[tokio::test]
+#[serial_test::serial]
 async fn whoami_resolves_the_calling_session_under_auth_none() {
+    let _guard = crate::session::test_support::isolate_app_dir();
     let inst = session_in("caller", "work", None);
     let id = inst.id.clone();
     let (app, secret) = app_with_mcp_session_secret_no_auth(vec![inst]);
@@ -564,7 +566,9 @@ fn tools_call(id: i64, name: &str, arguments: Value) -> Value {
 }
 
 #[tokio::test]
+#[serial_test::serial]
 async fn whoami_resolves_the_calling_session_for_a_valid_credential() {
+    let _guard = crate::session::test_support::isolate_app_dir();
     let inst = session_in("caller", "work", None);
     let id = inst.id.clone();
     let (app, secret) = app_with_mcp_session_secret(vec![inst]);
@@ -584,6 +588,34 @@ async fn whoami_resolves_the_calling_session_for_a_valid_credential() {
     let whoami = structured_content("whoami", &result);
     assert_eq!(whoami["session"]["id"], id);
     assert_eq!(whoami["mcp_access"], "full");
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn whoami_returns_the_row_list_sessions_returns_for_the_caller() {
+    let _guard = crate::session::test_support::isolate_app_dir();
+    let id = "mcp-whoami";
+    let (app, state, secret) = seeded_app_with_secret(vec![structured_session(id)], false).await;
+    state.runtime.publish(&state).await.unwrap();
+    let _worker = state
+        .acp_supervisor
+        .test_insert_worker_cmd_recording(id)
+        .await;
+    let mut execution = crate::acp::agent_profiles::resolve("claude")
+        .execution
+        .clone();
+    execution.clear_aliases = vec!["/reset".into()];
+    state.acp_supervisor.test_pin(id, "claude", execution).await;
+
+    let who = rpc_as(&app, &secret, id, tools_call(1, "whoami", json!({}))).await;
+    let listed = rpc_as(&app, &secret, id, tools_call(2, "list_sessions", json!({}))).await;
+
+    let who_row = structured_content("whoami", &who)["session"].clone();
+    assert_eq!(who_row["agent_profile"]["clear_aliases"], json!(["/reset"]));
+    assert_eq!(
+        who_row,
+        structured_content("list_sessions", &listed)["sessions"][0]
+    );
 }
 
 #[tokio::test]
@@ -1939,6 +1971,7 @@ fn approval_requested(
                 started_at: crate::time::Timestamp::now(),
                 parent_tool_call_id: None,
                 memory_recall: None,
+                tool_presentation: None,
                 diffs: Vec::new(),
             },
             destructive: false,
@@ -2150,11 +2183,13 @@ async fn approvals_are_listed_and_settled_by_nonce() {
             option_id: "red".into(),
             name: "Red".into(),
             kind: ApprovalOptionKind::AllowOnce,
+            preview: None,
         },
         ApprovalOption {
             option_id: "blue".into(),
             name: "Blue".into(),
             kind: ApprovalOptionKind::AllowOnce,
+            preview: None,
         },
     ];
     let nonces = ["n-allow", "n-always", "n-deny", "n-choice"];
@@ -2520,7 +2555,9 @@ async fn mcp_send_attributes_the_authenticated_calling_session() {
 /// The scoped credential passes the passphrase login on `/mcp` from a remote address, which no
 /// other session credential does, and names its session.
 #[tokio::test]
+#[serial_test::serial]
 async fn scoped_credential_passes_the_passphrase_wall_on_mcp_only() {
+    let _guard = crate::session::test_support::isolate_app_dir();
     let inst = session_in("caller", "work", None);
     let id = inst.id.clone();
     let (state, secret) = mcp_session_secret_state_configured(vec![inst], None, |state| {

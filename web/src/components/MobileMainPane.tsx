@@ -163,8 +163,7 @@ export function MobileMainPane({
 }: Props) {
   const activePluginPane = isPluginPaneId(view) ? (pluginPanes.find((p) => p.id === view) ?? null) : null;
   return (
-    // Only the agent scrolls under the floating header; other views start below it.
-    <div className={`flex-1 flex flex-col min-h-0 ${view === "agent" ? "" : "pt-[var(--phone-overlay-top,0px)]"}`}>
+    <div className="flex-1 flex flex-col min-h-0">
       {view === "paired" && (
         // Which shell shows, since it can be another Session's, and its Host/Container control.
         <div
@@ -205,6 +204,7 @@ export function MobileMainPane({
                   rateLimitAutoResume={session.rate_limit_auto_resume}
                   rateLimitFailoverTo={session.rate_limit_failover_to}
                   hidden={session.hidden}
+                  rateLimitPoolExhausted={session.rate_limit_pool_exhausted}
                   accessRequest={session.access_request}
                   accessPeerTitle={linkPeerTitle(sessions, session.access_request)}
                   accessPeerLevel={linkPeerAccess(sessions, session.access_request)}
