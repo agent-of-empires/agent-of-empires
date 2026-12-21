@@ -939,7 +939,8 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
     .layer(compression_layer())
     .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024))
     // Outermost, so a refusal from any layer above still drains its body.
-    .layer(axum::middleware::from_fn(
+    .layer(axum::middleware::from_fn_with_state(
+        state.shutdown.clone(),
         super::body_drain::drain_unread_body,
     ))
     .with_state(state)

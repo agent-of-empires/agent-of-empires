@@ -4,20 +4,22 @@
 //! middleware or `ElevatedMutationGuard`, would otherwise close the connection. The body that
 //! lands after the close resets it, and the reset can discard the answer before the browser
 //! reads it. Only a body with a declared length up to the largest a route accepts is drained,
-//! and only so many at once; any other closes its connection as before.
+//! and only so many at once; any other closes its connection as before. Shutdown stops a drain,
+//! since its connection holds the Daemon's graceful shutdown open.
 
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::body::{Body, Bytes, HttpBody};
-use axum::extract::Request;
+use axum::extract::{Request, State};
 use axum::http::header;
 use axum::middleware::Next;
 use axum::response::Response;
 use futures_util::StreamExt;
 use http_body::{Frame, SizeHint};
 use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
 
 /// The largest body a route accepts: file saves and plugin provider calls take 32 MiB.
 const MAX_BYTES: u64 = 32 * 1024 * 1024;
@@ -26,17 +28,21 @@ const MAX_WAIT: Duration = Duration::from_secs(30);
 /// Drains running at once, so refused callers cannot pile up background work.
 static DRAINS: Semaphore = Semaphore::const_new(32);
 
-pub(super) async fn drain_unread_body(request: Request, next: Next) -> Response {
+pub(super) async fn drain_unread_body(
+    State(shutdown): State<CancellationToken>,
+    request: Request,
+    next: Next,
+) -> Response {
     // A client waiting for `100 Continue` sends no body after a refusal, and polling the body
     // would invite it.
     if request.headers().contains_key(header::EXPECT) {
         return next.run(request).await;
     }
-    next.run(request.map(|body| Body::new(DrainOnDrop(Some(body)))))
+    next.run(request.map(|body| Body::new(DrainOnDrop(Some(body), shutdown))))
         .await
 }
 
-struct DrainOnDrop(Option<Body>);
+struct DrainOnDrop(Option<Body>, CancellationToken);
 
 impl HttpBody for DrainOnDrop {
     type Data = Bytes;
@@ -78,10 +84,11 @@ impl Drop for DrainOnDrop {
         let Ok(permit) = DRAINS.try_acquire() else {
             return;
         };
+        let shutdown = self.1.clone();
         runtime.spawn(async move {
             let _permit = permit;
             let rest = body.into_data_stream().for_each(|_| async {});
-            let _ = tokio::time::timeout(MAX_WAIT, rest).await;
+            let _ = tokio::time::timeout(MAX_WAIT, shutdown.run_until_cancelled(rest)).await;
         });
     }
 }
@@ -151,7 +158,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_early_refusal_keeps_the_connection_when_the_body_comes_late() {
+    async fn an_early_refusal_keeps_its_connection_until_the_body_comes_or_shutdown() {
         let home = tempfile::tempdir().unwrap();
         let _home = crate::session::test_support::isolate_app_dir_at(home.path());
         let login_manager =
@@ -176,30 +183,37 @@ mod tests {
             .cursor
             .epoch
             .clone();
+        let shutdown = state.shutdown.clone();
         let app = test_support::build_router_for_test(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        tokio::spawn(async move {
+        let stop = shutdown.clone().cancelled_owned();
+        let server = tokio::spawn(async move {
             axum::serve(
                 listener,
                 app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
             )
+            .with_graceful_shutdown(stop)
             .await
         });
         let binding = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(binding);
+
+        let head = |method: &str, path: &str, body: &str| {
+            format!(
+                "{method} {path} HTTP/1.1\r\nhost: localhost\r\norigin: http://localhost:8080\r\n\
+                 {}: {epoch}\r\ncontent-type: application/json\r\ncookie: aoe_session={session}\r\n\
+                 x-aoe-device-binding: {binding}\r\ncontent-length: {}\r\n\r\n",
+                crate::daemon::RUNTIME_EPOCH_HEADER,
+                body.len(),
+            )
+        };
 
         // One refusal from `ElevatedMutationGuard`, one from the auth middleware.
         for (method, path, body) in [
             ("PUT", "/api/speech", r#"{"provider":"own"}"#),
             ("POST", "/api/profiles", r#"{"name":"late"}"#),
         ] {
-            let head = format!(
-                "{method} {path} HTTP/1.1\r\nhost: localhost\r\norigin: http://localhost:8080\r\n\
-                 {}: {epoch}\r\ncontent-type: application/json\r\ncookie: aoe_session={session}\r\n\
-                 x-aoe-device-binding: {binding}\r\ncontent-length: {}\r\n\r\n",
-                crate::daemon::RUNTIME_EPOCH_HEADER,
-                body.len(),
-            );
+            let head = head(method, path, body);
             let mut reader = BufReader::new(TcpStream::connect(address).await.unwrap());
             let exchange = async {
                 reader.get_mut().write_all(head.as_bytes()).await?;
@@ -230,5 +244,22 @@ mod tests {
                 );
             }
         }
+
+        // A refused body that never comes: the drain holds its connection until shutdown.
+        let mut reader = BufReader::new(TcpStream::connect(address).await.unwrap());
+        let held = head("PUT", "/api/speech", r#"{"provider":"own"}"#);
+        reader.get_mut().write_all(held.as_bytes()).await.unwrap();
+        let (status, text) = tokio::time::timeout(Duration::from_secs(20), response(&mut reader))
+            .await
+            .expect("the held request did not answer")
+            .unwrap();
+        assert!(status.ends_with("403 Forbidden"), "{status} {text}");
+        shutdown.cancel();
+        // Well inside `MAX_WAIT`, which would hold the shutdown open without the token.
+        tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("shutdown waited on the drain")
+            .unwrap()
+            .unwrap();
     }
 }
