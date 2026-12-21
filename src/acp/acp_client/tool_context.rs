@@ -20,6 +20,7 @@ pub(super) struct ToolCallContextCache {
     wake_titles: HashMap<String, String>,
     /// Calls with a start event and no completion yet, kept to the same limit.
     started: HashSet<String>,
+    started_order: VecDeque<String>,
 }
 
 impl ToolCallContextCache {
@@ -35,10 +36,16 @@ impl ToolCallContextCache {
     }
 
     fn record_started(&mut self, tool_call_id: String) {
-        if self.started.len() >= TOOL_CONTEXT_CACHE_LIMIT {
-            self.started.clear();
+        if !self.started.insert(tool_call_id.clone()) {
+            return;
         }
-        self.started.insert(tool_call_id);
+        self.started_order.push_back(tool_call_id);
+        while self.started.len() > TOOL_CONTEXT_CACHE_LIMIT {
+            let Some(oldest) = self.started_order.pop_front() else {
+                break;
+            };
+            self.started.remove(&oldest);
+        }
     }
 
     pub(super) fn is_started(&self, tool_call_id: &str) -> bool {
@@ -49,8 +56,9 @@ impl ToolCallContextCache {
         self.raw_inputs.get(tool_call_id).cloned()
     }
 
-    fn remove(&mut self, tool_call_id: &str) {
+    pub(super) fn remove(&mut self, tool_call_id: &str) {
         self.started.remove(tool_call_id);
+        self.started_order.retain(|id| id != tool_call_id);
         self.raw_inputs.remove(tool_call_id);
         self.insertion_order.retain(|id| id != tool_call_id);
     }
@@ -283,6 +291,13 @@ mod tests {
             cache.remove("tc-1");
             assert!(cache.get("tc-1").is_none());
             assert!(!cache.insertion_order.iter().any(|id| id == "tc-1"));
+
+            for idx in 0..=TOOL_CONTEXT_CACHE_LIMIT {
+                cache.record_started(format!("s-{idx}"));
+            }
+            assert!(!cache.is_started("s-0"));
+            assert!(cache.is_started("s-1"));
+            assert!(cache.is_started(&format!("s-{TOOL_CONTEXT_CACHE_LIMIT}")));
 
             for idx in 0..=TOOL_CONTEXT_CACHE_LIMIT {
                 cache.record(format!("tc-{idx}"), json!({ "idx": idx }));

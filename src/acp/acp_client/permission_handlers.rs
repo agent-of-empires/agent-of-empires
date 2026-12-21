@@ -111,12 +111,18 @@ fn decision_for_option(
 }
 
 /// Pairs the start frame `handle_permission_request` emits; without it a
-/// denied tool hangs on "running" until the turn ends (#1713).
+/// denied tool hangs on "running" until the turn ends (#1713). This bypasses
+/// the context cache, so the call is forgotten here.
 pub(super) async fn emit_permission_denied(
     event_tx: &mpsc::Sender<Event>,
+    tool_context_cache: &ToolContextCache,
     tool_call_id: &str,
     content: &str,
 ) {
+    tool_context_cache
+        .lock()
+        .expect("tool context cache mutex poisoned")
+        .remove(tool_call_id);
     let _ = event_tx
         .send(Event::ToolCallCompleted {
             tool_call_id: tool_call_id.to_string(),
@@ -132,14 +138,25 @@ pub(super) async fn emit_permission_denied(
 /// Clear the approval card and close the start frame `handle_permission_request`
 /// emitted. Neither a cancel nor an unmatched option produces an agent
 /// completion, so nothing else would terminate the tool card (#1713).
-async fn cancel_approval(event_tx: &mpsc::Sender<Event>, nonce: &Nonce, tool_call_id: &str) {
+async fn cancel_approval(
+    event_tx: &mpsc::Sender<Event>,
+    tool_context_cache: &ToolContextCache,
+    nonce: &Nonce,
+    tool_call_id: &str,
+) {
     let _ = event_tx
         .send(Event::ApprovalResolved {
             nonce: nonce.clone(),
             decision: ApprovalDecision::Cancelled,
         })
         .await;
-    emit_permission_denied(event_tx, tool_call_id, "permission cancelled").await;
+    emit_permission_denied(
+        event_tx,
+        tool_context_cache,
+        tool_call_id,
+        "permission cancelled",
+    )
+    .await;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -315,7 +332,13 @@ pub(super) async fn handle_permission_request(
                     .await;
                 // A denied tool never runs, so close its start frame (#1713).
                 if matches!(decision, ApprovalDecision::Deny) {
-                    emit_permission_denied(&event_tx, &tool_call_id, "permission denied").await;
+                    emit_permission_denied(
+                        &event_tx,
+                        &tool_context_cache,
+                        &tool_call_id,
+                        "permission denied",
+                    )
+                    .await;
                 }
                 (
                     RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(option_id)),
@@ -327,13 +350,13 @@ pub(super) async fn handle_permission_request(
                     choice_list = choice_list_unanswered,
                     "no option matched (decision {decision:?}, requested {requested:?}); cancelling"
                 );
-                cancel_approval(&event_tx, &nonce, &tool_call_id).await;
+                cancel_approval(&event_tx, &tool_context_cache, &nonce, &tool_call_id).await;
                 (RequestPermissionOutcome::Cancelled, "cancelled")
             }
         }
         // An explicit cancel_permission, or the resolver dropped on teardown.
         Ok(ApprovalResolutionMessage::Cancelled) | Err(_) => {
-            cancel_approval(&event_tx, &nonce, &tool_call_id).await;
+            cancel_approval(&event_tx, &tool_context_cache, &nonce, &tool_call_id).await;
             (RequestPermissionOutcome::Cancelled, "cancelled")
         }
     };
