@@ -13,7 +13,8 @@ A PR qualifies when it comes from this repository's `featured-pin/<id>` branch,
 was opened by `--author` (the token the Featured pins workflow pushes with),
 changes only `plugins/featured.toml`, and there only adds versions to the
 `<id>` entry, each a published stable release of that entry's
-`gh:agent-of-empires/...` source. Every other byte of the file must stay as it was.
+`gh:agent-of-empires/...` source, tagged on a commit that source's main
+already holds. Every other byte of the file must stay as it was.
 The `<id>` entry must also be unchanged on main since the branch was cut, so the
 squash merge writes the checked entry, while other plugins' pins merged since
 do not hold the PR. `--recompute` also hashes each added release's tag with
@@ -29,6 +30,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+import urllib.parse
 from pathlib import Path
 
 INDEX = "plugins/featured.toml"
@@ -184,11 +186,16 @@ def decide(repo, number, sha, author=None, tool=None):
     if table(main_text, plugin) != table(base_text, plugin):
         return 1, f"{plugin} changed on main since the branch was cut"
     source = tomllib.loads(main_text)["plugins"][plugin]["source"][len("gh:"):].split("@")[0]
-    published = {r["tag_name"].removeprefix("v") for r in api(f"repos/{source}/releases")
-                 if not r["draft"] and not r["prerelease"]}
-    missing = [v for v in added if v not in published]
+    tags = [r["tag_name"] for r in api(f"repos/{source}/releases") if not r["draft"] and not r["prerelease"]]
+    missing = [v for v in added if v not in {t.removeprefix("v") for t in tags}]
     if missing:
         return 1, f"{', '.join(missing)} is not a published release of {source}"
+    # The plugin repository reviews what reaches its main, so a tag elsewhere skipped that review.
+    branch = api(f"repos/{source}", paginate=False)[0]["default_branch"]
+    for tag in [t for t in tags if t.removeprefix("v") in added]:
+        ref = urllib.parse.quote(tag, safe="")
+        if api(f"repos/{source}/compare/{ref}...{branch}", paginate=False)[0]["behind_by"] != 0:
+            return 1, f"{tag} of {source} is not on its {branch}"
     reviews = {}
     for r in api(f"repos/{repo}/pulls/{number}/reviews"):
         if r["state"] in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
@@ -288,12 +295,20 @@ def self_test():
         ("main pinned this plugin since the branch", base.replace('"}\n\n', '", ' + pin.replace("1.1.0", "1.0.1") + '}\n\n', 1), added, "v1.1.0", 1),
     ]
     real = api, raw
+    prs += [
+        ("a tag off the plugin's main", base, added, "v1.1.0", 1),
+    ]
+    off_main = {"a tag off the plugin's main"}
     for name, main_text, head_text, tag, want in prs:
         responses = {
             "repos/o/r/pulls/1": pr, "repos/o/r/pulls/1/files": [{"filename": INDEX}],
             "repos/o/r/compare/main...s1": {"merge_base_commit": {"sha": "b1"}, "base_commit": {"sha": "m1"}},
             "repos/agent-of-empires/plugin-a/releases": [{"tag_name": tag, "draft": False, "prerelease": False}],
             "repos/agent-of-empires/plugin-new/releases": [{"tag_name": tag, "draft": False, "prerelease": False}],
+            "repos/agent-of-empires/plugin-a": {"default_branch": "main"},
+            "repos/agent-of-empires/plugin-new": {"default_branch": "main"},
+            f"repos/agent-of-empires/plugin-a/compare/{urllib.parse.quote(tag, safe='')}...main": {"behind_by": 2 if name in off_main else 0},
+            f"repos/agent-of-empires/plugin-new/compare/{urllib.parse.quote(tag, safe='')}...main": {"behind_by": 0},
             "repos/o/r/pulls/1/reviews": [], "repos/o/r/rules/branches/main": checks,
             "repos/o/r/commits/s1/check-runs?per_page=100": {"check_runs": [run("Clippy")]},
         }
