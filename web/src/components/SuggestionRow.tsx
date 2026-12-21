@@ -309,21 +309,25 @@ function MoreMenu({
 }
 
 /** "Forever" unmounts once the dismissal is permanent. When that button held the
- * keyboard, `fallback` takes its place; a user who focused elsewhere keeps it. */
+ * keyboard, `fallback` takes its place; a user who focused elsewhere keeps it, and
+ * a refused dismissal, which leaves "Forever" mounted, moves nothing. */
 function useForeverHandoff(fallback: RefObject<HTMLButtonElement | null>) {
-  const owed = useRef(false);
+  const owed = useRef<HTMLButtonElement | null>(null);
   // After every render, so a fallback the request in flight has disabled takes the
   // focus once that request lets go of it. The moment to focus arrives with the
   // request's answer, not with a key or click this component can handle.
   useEffect(() => {
-    if (!owed.current) return;
+    // Still there: the request is pending, or it was refused.
+    if (!owed.current || owed.current.isConnected) return;
+    if (document.activeElement && document.activeElement !== document.body) {
+      owed.current = null;
+      return;
+    }
     fallback.current?.focus();
-    // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler -- focus follows the request's answer
-    if (document.activeElement === fallback.current) owed.current = false;
   });
   /** Wrap the button's `onClick`: records whether it is the focused control. */
-  return (event: { currentTarget: Element }) => {
-    owed.current = document.activeElement === event.currentTarget;
+  return (event: { currentTarget: HTMLButtonElement }) => {
+    owed.current = document.activeElement === event.currentTarget ? event.currentTarget : null;
   };
 }
 
