@@ -37,9 +37,9 @@
           "maximum": 3
         },
         "handles": {
-          "description": "The primitives the proxy owns for this connection: core skips its own\nagent-specific parsing for each. Empty hands every one to core.",
+          "description": "The primitives the proxy owns for this connection: core skips its own\nagent-specific parsing for each. Empty hands every one to core.\nRepeats are tolerated.",
           "type": "array",
-          "uniqueItems": true,
+          "uniqueItems": false,
           "items": {
             "$ref": "#/$defs/Primitive"
           }
@@ -51,7 +51,25 @@
         "protocol_version",
         "primitive_schema_version",
         "handles"
-      ]
+      ],
+      "if": {
+        "properties": {
+          "handles": {
+            "contains": {
+              "const": "monitor"
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "handles": {
+            "contains": {
+              "const": "background_task"
+            }
+          }
+        }
+      }
     },
     "Primitive": {
       "description": "A primitive a proxy may claim in its hello.",

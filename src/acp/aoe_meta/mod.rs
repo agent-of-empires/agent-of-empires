@@ -30,6 +30,10 @@ type Meta = serde_json::Map<String, serde_json::Value>;
 /// unchanged `agent_info`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(extend(
+    "if" = {"properties": {"handles": {"contains": {"const": "monitor"}}}},
+    "then" = {"properties": {"handles": {"contains": {"const": "background_task"}}}}
+))]
 pub struct ProxyHello {
     #[schemars(regex(pattern = r"\S"))]
     pub plugin_id: String,
@@ -39,6 +43,8 @@ pub struct ProxyHello {
     pub primitive_schema_version: u32,
     /// The primitives the proxy owns for this connection: core skips its own
     /// agent-specific parsing for each. Empty hands every one to core.
+    /// Repeats are tolerated.
+    #[schemars(extend("uniqueItems" = false))]
     pub handles: BTreeSet<Primitive>,
 }
 
