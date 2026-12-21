@@ -150,6 +150,7 @@ pub fn lint(reader: impl BufRead, opts: LintOptions) -> Vec<Finding> {
                     EnvelopeError::BadProgress => "bad_progress",
                     EnvelopeError::BadWakeupAt(_) => "bad_wakeup_at",
                     EnvelopeError::BadResetsAt(_) => "bad_resets_at",
+                    EnvelopeError::WindowTooLong => "window_too_long",
                     EnvelopeError::EphemeralLifecycle => "ephemeral_lifecycle",
                     EnvelopeError::ToolPresentationTooLong(_) => "tool_presentation_too_long",
                     EnvelopeError::Malformed(_) => "bad_envelope",
