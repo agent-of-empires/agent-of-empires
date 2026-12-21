@@ -66,15 +66,21 @@ interface ApprovalAnswer {
 function approvalAnswer(approval: Approval, text: string): ApprovalAnswer | null {
   const phrase = normalizePhrase(text);
   if (!phrase) return null;
+  // Permission words win for an ordinary approval, so an agent option named "deny"
+  // cannot turn a spoken refusal into an allowing choice.
+  if (!approval.choice) {
+    if (["always", "allow always", "always allow"].includes(phrase)) return { decision: "AllowAlways" };
+    if (["allow", "yes", "approve", "ok", "okay"].includes(phrase)) return { decision: "Allow" };
+    if (["deny", "no", "reject"].includes(phrase)) return { decision: "Deny" };
+  }
   const option = approval.options?.find(
     (candidate) => normalizePhrase(candidate.name) === phrase || normalizePhrase(candidate.option_id) === phrase,
   );
-  if (option) return { decision: "Allow", optionId: option.option_id };
-  if (approval.choice) return null;
-  if (["always", "allow always", "always allow"].includes(phrase)) return { decision: "AllowAlways" };
-  if (["allow", "yes", "approve", "ok", "okay"].includes(phrase)) return { decision: "Allow" };
-  if (["deny", "no", "reject"].includes(phrase)) return { decision: "Deny" };
-  return null;
+  if (!option) return null;
+  if (approval.choice) return { decision: "Allow", optionId: option.option_id };
+  const refuses = /\b(deny|reject|no)\b/.test(phrase);
+  if (refuses !== option.kind.startsWith("reject")) return null;
+  return { decision: "Allow", optionId: option.option_id };
 }
 
 function approvalInstructions(approval: Approval): string {
@@ -158,11 +164,15 @@ export function VoiceMode({
   const chunkIndexRef = useRef(0);
   const voiceRef = useRef("");
   /** Nonce of the approval voice mode is listening to answer, or null. */
+  const mountedRef = useRef(true);
   const approvingRef = useRef<string | null>(null);
   /** Nonce whose approval announcement was started. */
   const announcedApprovalRef = useRef<string | null>(null);
   const submittingApprovalRef = useRef<string | null>(null);
   const approvalSpeechRef = useRef(false);
+  const approvalTimerRef = useRef<number | null>(null);
+  const approvalTextRef = useRef("");
+  const approvalNonceRef = useRef<string | null>(null);
   const approvalResultStartRef = useRef(0);
   const lastResultCountRef = useRef(0);
   const approvalsRef = useRef<Approval[]>(approvals);
@@ -176,6 +186,7 @@ export function VoiceMode({
 
   /** Speech and the microphone run only while the panel is actually on screen. */
   const canPlayAudio = () => activeRef.current && document.visibilityState !== "hidden";
+  const isEnded = () => stateRef.current.phase === "ended";
 
   /** Throws away a command the user declined, so it is not prefixed to the next one. */
   const resetTranscript = () => {
@@ -197,6 +208,15 @@ export function VoiceMode({
       quietTimerRef.current = null;
       applyRef.current({ kind: "settle" });
     }, QUIET_MS);
+  };
+
+  const disarmApprovalTimer = () => {
+    if (approvalTimerRef.current !== null) {
+      window.clearTimeout(approvalTimerRef.current);
+      approvalTimerRef.current = null;
+    }
+    approvalTextRef.current = "";
+    approvalNonceRef.current = null;
   };
 
   const apply = (event: VoiceEvent) => {
@@ -297,6 +317,7 @@ export function VoiceMode({
     wantListeningRef.current = false;
     recognitionRef.current?.abort();
     recognitionRef.current = null;
+    disarmApprovalTimer();
     approvalResultStartRef.current = 0;
     lastResultCountRef.current = 0;
   };
@@ -338,9 +359,24 @@ export function VoiceMode({
           const pendingSuffix = provisionalText.trim().length > 0;
           const last = event.results[event.results.length - 1];
           const settled = !pendingSuffix && Boolean(last?.isFinal) && settledText.trim().length > 0;
-          if (!settled) return;
-          approvalResultStartRef.current = event.results.length;
-          void handleApprovalAnswer(approvingRef.current, settledText.trim());
+          if (!settled) {
+            disarmApprovalTimer();
+            return;
+          }
+          const nonce = approvingRef.current;
+          approvalNonceRef.current = nonce;
+          approvalTextRef.current = settledText.trim();
+          if (approvalTimerRef.current !== null) window.clearTimeout(approvalTimerRef.current);
+          approvalTimerRef.current = window.setTimeout(() => {
+            approvalTimerRef.current = null;
+            const target = approvalNonceRef.current;
+            const text = approvalTextRef.current;
+            approvalNonceRef.current = null;
+            approvalTextRef.current = "";
+            if (target && text && mountedRef.current && !isEnded()) {
+              void handleApprovalAnswer(target, text);
+            }
+          }, QUIET_MS);
           return;
         }
         // A result can land after the command was sent; it belongs to no command.
@@ -411,7 +447,23 @@ export function VoiceMode({
     }
   };
 
+  const finishApprovalSpeech = () => {
+    approvalSpeechRef.current = false;
+    if (!mountedRef.current) return;
+    syncApprovalRef.current();
+    if (
+      stateRef.current.phase === "listening" &&
+      !approvingRef.current &&
+      !approvalSpeechRef.current &&
+      approvalsRef.current.length === 0 &&
+      activeRef.current
+    ) {
+      runActionRef.current({ kind: "start-listening" });
+    }
+  };
+
   const syncApproval = () => {
+    if (!mountedRef.current || isEnded()) return;
     const pending = approvalsRef.current;
     const first = pending[0];
     const target = approvingRef.current;
@@ -453,22 +505,16 @@ export function VoiceMode({
     resetRecognition();
     if (first.destructive) {
       approvalSpeechRef.current = true;
-      speakText(`Approval needed: ${label}. Answer this one on the card.`, () => {
-        approvalSpeechRef.current = false;
-      });
+      speakText(`Approval needed: ${label}. Answer this one on the card.`, finishApprovalSpeech);
       return;
     }
     approvingRef.current = first.nonce;
     approvalSpeechRef.current = true;
-    speakText(`Approval needed: ${label}. ${approvalInstructions(first)}`, () => {
-      approvalSpeechRef.current = false;
-      if (approvingRef.current === first.nonce && activeRef.current) {
-        runActionRef.current({ kind: "start-listening" });
-      }
-    });
+    speakText(`Approval needed: ${label}. ${approvalInstructions(first)}`, finishApprovalSpeech);
   };
 
   const handleApprovalAnswer = async (nonce: string, text: string) => {
+    if (!mountedRef.current || isEnded()) return;
     const resolve = resolveApprovalRef.current;
     if (!resolve || approvingRef.current !== nonce || submittingApprovalRef.current) return;
     const approval = approvalsRef.current.find((candidate) => candidate.nonce === nonce);
@@ -477,39 +523,28 @@ export function VoiceMode({
     if (!answer) {
       resetRecognition();
       approvalSpeechRef.current = true;
-      speakText(approvalInstructions(approval), () => {
-        approvalSpeechRef.current = false;
-        if (approvingRef.current === nonce && activeRef.current) {
-          runActionRef.current({ kind: "start-listening" });
-        }
-      });
+      speakText(approvalInstructions(approval), finishApprovalSpeech);
       return;
     }
     submittingApprovalRef.current = nonce;
     resetRecognition();
     try {
       await resolve(nonce, answer.decision, answer.optionId);
+      if (!mountedRef.current || isEnded()) {
+        submittingApprovalRef.current = null;
+        return;
+      }
       approvalsRef.current = approvalsRef.current.filter((candidate) => candidate.nonce !== nonce);
       if (approvingRef.current === nonce) approvingRef.current = null;
       if (announcedApprovalRef.current === nonce) announcedApprovalRef.current = null;
       submittingApprovalRef.current = null;
       approvalSpeechRef.current = true;
-      speakText("Answer sent.", () => {
-        approvalSpeechRef.current = false;
-        if (stateRef.current.phase === "listening" && !approvingRef.current && activeRef.current) {
-          runActionRef.current({ kind: "start-listening" });
-        }
-      });
-      if (approvalsRef.current.length > 0) syncApprovalRef.current();
+      speakText("Answer sent.", finishApprovalSpeech);
     } catch {
       submittingApprovalRef.current = null;
+      if (!mountedRef.current || isEnded()) return;
       approvalSpeechRef.current = true;
-      speakText("Could not submit the answer.", () => {
-        approvalSpeechRef.current = false;
-        if (approvingRef.current === nonce && activeRef.current) {
-          runActionRef.current({ kind: "start-listening" });
-        }
-      });
+      speakText("Could not submit the answer.", finishApprovalSpeech);
     }
   };
 
@@ -561,6 +596,7 @@ export function VoiceMode({
   const suspendAudio = () => {
     wantListeningRef.current = false;
     disarmQuietTimer();
+    disarmApprovalTimer();
     recognitionRef.current?.abort();
     approvalSpeechRef.current = false;
     announcedApprovalRef.current = null;
@@ -644,11 +680,20 @@ export function VoiceMode({
     return () => {
       wantListeningRef.current = false;
       disarmQuietTimer();
+      disarmApprovalTimer();
       recognitionRef.current?.abort();
       stopSpeaking();
     };
     // The loop runs for the life of the panel; only a reason change re-arms it.
   }, [disabledReason]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (approvalTimerRef.current !== null) window.clearTimeout(approvalTimerRef.current);
+    };
+  }, []);
 
   // A covered or retained session keeps its view mounted, so it has to be silenced
   // explicitly rather than relying on the browser.
@@ -754,11 +799,16 @@ export function VoiceMode({
 
   const end = () => {
     disarmQuietTimer();
+    disarmApprovalTimer();
+    approvalSpeechRef.current = false;
     applyRef.current({ kind: "end" });
   };
   const close = () => {
+    mountedRef.current = false;
     wantListeningRef.current = false;
     disarmQuietTimer();
+    disarmApprovalTimer();
+    approvalSpeechRef.current = false;
     recognitionRef.current?.abort();
     stopSpeaking();
     onClose();

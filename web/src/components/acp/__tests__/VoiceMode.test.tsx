@@ -535,6 +535,7 @@ describe("VoiceMode", () => {
   });
 
   it("answers a pending approval only from a clear phrase", async () => {
+    vi.useFakeTimers();
     const resolveApproval = vi.fn().mockResolvedValue(undefined);
     render(
       <VoiceMode
@@ -544,13 +545,18 @@ describe("VoiceMode", () => {
         })}
       />,
     );
-    act(() => spoken.forEach((utterance) => utterance.onend?.()));
+    act(() => spoken.at(-1)?.onend?.());
     speakResult("don't approve", true);
+    act(() => {
+      vi.advanceTimersByTime(2000);
+    });
     expect(resolveApproval).not.toHaveBeenCalled();
 
-    act(() => spoken.forEach((utterance) => utterance.onend?.()));
+    act(() => spoken.at(-1)?.onend?.());
     speakResult("allow once", true);
-    await act(async () => {});
+    await act(async () => {
+      vi.advanceTimersByTime(2000);
+    });
     expect(resolveApproval).toHaveBeenCalledWith("a1", "Allow", "o1");
   });
 
