@@ -88,24 +88,26 @@ fn fork_into_a_different_agent_is_refused() {
 }
 
 /// Install a `codex` shim that records `CODEX_HOME` and its arguments on a
-/// launch, ignoring capability probes, then runs `tail`.
-fn recording_codex(h: &TuiTestHarness, record: &std::path::Path, tail: &str) {
+/// launch, ignoring capability probes, then stays alive. The record is
+/// published atomically once complete.
+fn recording_codex(h: &TuiTestHarness, record: &std::path::Path) {
+    let record = shell_words::quote(&record.to_string_lossy()).into_owned();
     write_executable(
         &h.home_path().join("path-bin/codex"),
         &format!(
             "#!/bin/sh\nfor a; do case \"$a\" in --help|--version) exit 0;; esac; done\n\
-             printf '%s\\n' \"$CODEX_HOME\" \"$@\" > {}\n{tail}\n",
-            shell_words::quote(&record.to_string_lossy()),
+             printf '%s\\n' \"$CODEX_HOME\" \"$@\" > {record}.tmp && mv {record}.tmp {record}\n\
+             exec sleep 60\n",
         ),
     );
 }
 
-/// The recorded launch once `done` accepts its lines.
+/// The published launch record once it is non-empty and `done` accepts its lines.
 fn launch_record(record: &std::path::Path, done: impl Fn(&[&str]) -> bool) -> String {
     wait_until(Duration::from_secs(10), Duration::from_millis(20), || {
         let recorded = std::fs::read_to_string(record).map_err(|e| e.to_string())?;
         let lines: Vec<_> = recorded.lines().collect();
-        if done(&lines) {
+        if !lines.is_empty() && done(&lines) {
             Ok(recorded)
         } else {
             Err(recorded)
@@ -124,7 +126,7 @@ fn fork_from_an_unattributed_parent_dispatches_against_the_configured_store() {
     let mut h = TuiTestHarness::new_in_tmp("fork_neutral_store");
     h.use_codex_agent();
     let record = h.home_path().join("codex.record");
-    recording_codex(&h, &record, "exec sleep 60");
+    recording_codex(&h, &record);
     let store = h.home_path().join("codex-store");
     std::fs::create_dir_all(&store).unwrap();
     std::fs::write(store.join("auth.json"), r#"{"OPENAI_API_KEY":"sk-test"}"#).unwrap();
@@ -159,7 +161,7 @@ fn restarting_a_never_launched_session_dispatches_fresh() {
     let mut h = TuiTestHarness::new_in_tmp("restart_unlaunched_codex");
     h.use_codex_agent();
     let record = h.home_path().join("codex.record");
-    recording_codex(&h, &record, "");
+    recording_codex(&h, &record);
     let project = h.project_path();
     h.run_cli_ok(&["add", project.to_str().unwrap(), "-t", "FreshRestart"]);
     h.run_cli_ok(&["session", "restart", "FreshRestart"]);
