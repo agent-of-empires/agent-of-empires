@@ -759,11 +759,12 @@ fn session_capture_exists(
     else {
         return Ok(json!({ "applied": false, "reason": "active" }));
     };
-    // Error does not prove the agent stopped: refuse absence while a pane is still alive.
+    // The status gate below reads the row under the update, which can differ from this copy, so
+    // probe for every absence. An unreadable tmux answer counts as live.
     let live_pane = !exists
-        && matches!(instance.status, Status::Error)
-        && crate::tmux::Session::new(&instance.id, &instance.title)
-            .map_or(true, |tmux| tmux.exists() && !tmux.is_pane_dead());
+        && crate::tmux::Session::new(&instance.id, &instance.title).map_or(true, |tmux| {
+            crate::tmux::utils::session_has_live_pane(tmux.name())
+        });
     let expected = instance.conversation_state();
     let reason = storage
         .update(|instances, _groups| {
@@ -816,9 +817,7 @@ fn session_capture_exists(
                 }
                 return Ok(None);
             }
-            if !matches!(row.status, Status::Stopped | Status::Error)
-                || (live_pane && matches!(row.status, Status::Error))
-            {
+            if live_pane || !matches!(row.status, Status::Stopped | Status::Error) {
                 return Ok(Some("active"));
             }
             // Only an unconfirmed id the reporting launch minted can be absent.
