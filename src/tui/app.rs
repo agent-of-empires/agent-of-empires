@@ -758,12 +758,20 @@ impl App {
         self.needs_redraw = true;
     }
 
-    pub async fn run(
+    pub(super) async fn run(
         &mut self,
         terminal: &mut Terminal<TuiBackend>,
-        prepared: Option<crate::tui::session_feed::Prepared>,
+        startup_runtime: super::StartupRuntime,
     ) -> Result<()> {
-        self.home.connect_runtime_prepared(prepared);
+        match startup_runtime {
+            Ok(prepared) => self.home.connect_runtime_prepared(prepared),
+            Err(error) => {
+                self.home.set_offline_attention(
+                    crate::tui::dialogs::DaemonAttention::Offline,
+                    Some(&error.to_string()),
+                );
+            }
+        }
         // Display snapshots are refreshed off the paint thread. Don't warm the
         // cache here: startup must paint before any tmux deadline.
         crate::tmux::spawn_snapshot_poller();
