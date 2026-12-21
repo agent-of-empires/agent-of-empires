@@ -4573,6 +4573,54 @@ sandbox = "pane_scoped"
         );
     }
 
+    /// A blank stored command launches the command of the declaration it records as owner.
+    #[test]
+    #[serial_test::serial]
+    fn a_blank_command_launches_the_declaration_it_records() {
+        let temp = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            ("HOME", temp.path().to_path_buf()),
+            ("XDG_CONFIG_HOME", temp.path().join(".config")),
+            ("USERPROFILE", temp.path().to_path_buf()),
+        ]);
+        let _featured = crate::session::test_support::EnvGuard::unset(&["AOE_FEATURED_INDEX_PATH"]);
+        let _bin = crate::session::test_support::install_login_shell_path_command(
+            temp.path(),
+            "omp-next",
+            "#!/bin/sh\nexit 0\n",
+        );
+        install_declared_manifest(
+            "aoe.sidecar",
+            r#"
+id = "aoe.sidecar"
+name = "Sidecar"
+version = "1.0.0"
+api_version = 34
+[[agent_integrations]]
+tool = "omp"
+command = "omp-next"
+[agent_integrations.launch.capture]
+backend = "extension_sidecar"
+host = "pane_scoped"
+sandbox = "pane_scoped"
+"#,
+        );
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let mut fresh = Instance::new("omp-blank", project.to_str().unwrap());
+        fresh.tool = "omp".into();
+        let prepared = fresh
+            .prepare_launch_command(fresh.conversation_state())
+            .expect("a blank-command launch prepares");
+        assert!(prepared.command.is_some_and(|c| c.contains("omp-next")));
+        assert_eq!(
+            prepared.launch_declaration.map(|owner| owner.command),
+            Some("omp-next".to_owned())
+        );
+    }
+
     /// Installs an OMP-backed declaration for `example-helper` in the isolated
     /// app directory, so the global registry resolves it.
     fn install_declared_omp_plugin() {
