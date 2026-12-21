@@ -1778,6 +1778,13 @@ fn commit_structured_user_stop(
             .find(|row| row.id == id)
             .ok_or(crate::session::SessionGone)?;
         generation = Some(reserve_structured_user_stop(row)?);
+        if row
+            .pending_initial_turn
+            .as_ref()
+            .is_some_and(crate::session::PendingInitialTurn::is_acp_restart_continuation)
+        {
+            row.pending_initial_turn = None;
+        }
         Ok(())
     };
     let result = match highest_seq {

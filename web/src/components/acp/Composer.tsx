@@ -557,8 +557,9 @@ export function Composer(props: Props) {
                       authStatus={props.authStatus}
                       signIn={props.signIn}
                     />
-                    {(!phoneOptionsSheet || props.authStatus?.kind === "none") && (
-                      <AuthStatusHint authStatus={props.authStatus} signIn={props.signIn} />
+                    {/* Kept while an Agent restart empties the status: it holds which steps were closed. */}
+                    {(!phoneOptionsSheet || (props.authStatus?.kind ?? "none") === "none") && (
+                      <AuthStatusHint authStatus={props.authStatus} signIn={props.signIn} signInPlacement="composer" />
                     )}
                   </>
                 ) : (

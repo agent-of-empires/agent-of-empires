@@ -58,6 +58,7 @@ import { NeedsYouBar } from "./NeedsYouBar";
 import { UsageLimitSection } from "./UsageLimitBanner";
 import { ToolExpansionProvider } from "./ToolExpansion";
 import { ToolDensityToggle, ToolDisplayModeProvider, useToolDensityPref } from "./ToolDisplayMode";
+import { unansweredPromptId } from "./signInSteps";
 import { useTranscriptScroll } from "./useTranscriptScroll";
 import { VoiceMode } from "./VoiceMode";
 import { WorkingSpinner } from "./WorkingSpinner";
@@ -830,6 +831,7 @@ function ComposerDock({
             sandboxed: !!view.isSandboxed,
             onOpenTerminal: view.onOpenTerminal,
             canRestart: !!view.canRestartAgent,
+            unansweredPromptId: unansweredPromptId(state),
           }}
           availableCommands={state.availableCommands}
           connected={status === "open" && !state.workerStopped && !state.workerRestarting}

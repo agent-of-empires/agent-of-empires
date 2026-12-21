@@ -599,7 +599,7 @@ mod tests {
         }
 
         // An unprocessed prompt is split out only when the agent never answered.
-        let startup_error = Event::startup_error("ACP connection failed");
+        let startup_error = Event::startup_error("Agent connection failed");
         // (events, unprocessed prompt, rendered turns)
         let cases = [
             (

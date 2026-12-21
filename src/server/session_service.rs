@@ -91,12 +91,17 @@ enum IdempotentMatch {
 /// Runs when a mutation did not reach disk: restores the instance, or records a retry.
 type Undo = Box<dyn FnOnce(&mut crate::session::Instance) + Send>;
 
+enum PendingTurnClear {
+    None,
+    Any,
+    Turn(String),
+}
+
 /// The `Instance` fields `mutate_instance_persisted` copies from memory to
 /// disk. Deliberately explicit: the disk write no longer re-runs the caller's
 /// closure, so a field that is not listed here is simply not persisted.
 struct MirroredFields {
-    /// The mutation cleared `pending_initial_turn`, so the disk row must drop it in the same write.
-    pending_turn_cleared: bool,
+    pending_turn_clear: PendingTurnClear,
     /// `(lifecycle_generation, text, error, error_code)` of a failed pending turn; applied
     /// only to a disk row of the same launch and turn.
     pending_turn_failure: Option<(u64, String, String, Option<String>)>,
@@ -1884,7 +1889,7 @@ impl SessionService {
                 .insert(pending);
         });
         let claim = self
-            .mutate_instance_persisted_with(id, false, |inst| {
+            .mutate_instance_persisted_with(id, |inst, _| {
                 (
                     !std::mem::replace(&mut inst.default_instructions_sent, true),
                     Some(record_pending),
@@ -1935,7 +1940,7 @@ impl SessionService {
             .contains(id);
         if pending
             && matches!(
-                self.mutate_instance_persisted_with(id, false, |inst| {
+                self.mutate_instance_persisted_with(id, |inst, _| {
                     inst.default_instructions_sent = true;
                     ((), None)
                 })
@@ -2214,7 +2219,7 @@ impl SessionService {
     ) {
         let (waited, text) = (waited.clone(), text.to_string());
         let outcome = self
-            .mutate_instance_persisted_with(&waited.id.clone(), false, move |inst| {
+            .mutate_instance_persisted_with(&waited.id.clone(), move |inst, _| {
                 let same = inst.lifecycle_generation == waited.lifecycle_generation
                     && inst.title == waited.title
                     && inst.tool == waited.tool;
@@ -2421,16 +2426,7 @@ impl SessionService {
         attachments: Vec<crate::daemon::PromptAttachmentRef>,
         origin: crate::daemon::PromptOrigin,
     ) {
-        let turn = crate::session::PendingInitialTurn {
-            text,
-            attachments,
-            synthesized: true,
-            error: None,
-            error_code: None,
-            id: crate::session::PendingInitialTurn::fresh_id(),
-            origin,
-            origin_session: None,
-        };
+        let turn = crate::session::PendingInitialTurn::continuation(text, attachments, origin);
         let profile = {
             let mut instances = self.instances.write().await;
             match instances.iter_mut().find(|i| i.id == id) {
@@ -2492,8 +2488,9 @@ impl SessionService {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
             let outcome = self
-                .mutate_instance_persisted_with(id, true, |inst| {
+                .mutate_instance_persisted_with(id, |inst, clear| {
                     inst.pending_initial_turn = None;
+                    *clear = PendingTurnClear::Any;
                     ((), None)
                 })
                 .await;
@@ -2536,7 +2533,7 @@ impl SessionService {
         T: Send + 'static,
         F: FnOnce(&mut crate::session::Instance) -> T,
     {
-        self.mutate_instance_persisted_with(id, false, |inst| (mutate(inst), None))
+        self.mutate_instance_persisted_with(id, |inst, _| (mutate(inst), None))
             .await
             .map(|(result, _persisted)| result)
     }
@@ -2545,17 +2542,14 @@ impl SessionService {
     /// whether the write reached disk. When it did not, the `Undo` the closure returned
     /// runs before the persist lock is released, so memory matches the durable state (or the
     /// hook records why it does not).
-    /// `clear_pending_turn_on_disk` drops `pending_initial_turn` from the disk row in the
-    /// same write, regardless of what memory held.
     async fn mutate_instance_persisted_with<T, F>(
         self: &Arc<Self>,
         id: &str,
-        clear_pending_turn_on_disk: bool,
         mutate: F,
     ) -> Option<(T, Result<(), QueuePersistFailed>)>
     where
         T: Send + 'static,
-        F: FnOnce(&mut crate::session::Instance) -> (T, Option<Undo>),
+        F: FnOnce(&mut crate::session::Instance, &mut PendingTurnClear) -> (T, Option<Undo>),
     {
         let persist_lock = self.persist_lock(id).await;
         let ordered = persist_lock.lock_owned().await;
@@ -2568,14 +2562,15 @@ impl SessionService {
                 _ordered: ordered,
                 _reload: reload,
             };
-            let (r, undo) = mutate(inst);
+            let mut pending_turn_clear = PendingTurnClear::None;
+            let (r, undo) = mutate(inst, &mut pending_turn_clear);
             self.invalidate_disk_snapshots();
             (
                 inst.source_profile.clone(),
                 r,
                 undo,
                 MirroredFields {
-                    pending_turn_cleared: clear_pending_turn_on_disk,
+                    pending_turn_clear,
                     pending_turn_failure: inst.pending_initial_turn.as_ref().and_then(|turn| {
                         let error = turn.error.clone()?;
                         Some((
@@ -2606,7 +2601,13 @@ impl SessionService {
                 Ok(storage) => storage
                     .update(|instances, _groups| {
                         if let Some(inst) = instances.iter_mut().find(|i| i.id == id_persist) {
-                            if mirrored.pending_turn_cleared {
+                            let clear_pending = match &mirrored.pending_turn_clear {
+                                PendingTurnClear::None => false,
+                                PendingTurnClear::Any => true,
+                                PendingTurnClear::Turn(id) => inst.pending_initial_turn.as_ref()
+                                    .is_some_and(|turn| &turn.id == id),
+                            };
+                            if clear_pending {
                                 inst.pending_initial_turn = None;
                             }
                             if let Some((generation, text, error, code)) = mirrored.pending_turn_failure
@@ -2741,10 +2742,7 @@ impl SessionService {
         supersede_pending_turn: bool,
     ) -> Result<Option<QueuedPromptEntry>, QueuePersistFailed> {
         let outcome = self
-            .mutate_instance_persisted_with(id, supersede_pending_turn, move |inst| {
-                let continuation = supersede_pending_turn
-                    .then(|| inst.pending_initial_turn.take())
-                    .flatten();
+            .mutate_instance_persisted_with(id, move |inst, clear| {
                 let previous_row = inst
                     .queued_prompts
                     .iter()
@@ -2752,6 +2750,27 @@ impl SessionService {
                     .cloned();
                 let previous_seq = inst.queued_prompt_next_seq;
                 let entry = enqueue_row(inst, prompt_id, text, attachments, origin_device, sender);
+                let continuation = if supersede_pending_turn {
+                    *clear = PendingTurnClear::Any;
+                    inst.pending_initial_turn.take()
+                } else if previous_row.is_none() {
+                    let superseded = inst
+                        .pending_initial_turn
+                        .as_ref()
+                        .and_then(|turn| turn.acp_restart_limit_at_ms().map(|limit| (turn, limit)))
+                        .filter(|(_, limit)| {
+                            crate::time::Timestamp::parse_rfc3339(&entry.created_at)
+                                .is_ok_and(|at| at.as_millis() > *limit)
+                        });
+                    if let Some((turn, _)) = superseded {
+                        *clear = PendingTurnClear::Turn(turn.id.clone());
+                        inst.pending_initial_turn.take()
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 let row_id = entry.id.clone();
                 let undo: Undo = Box::new(move |inst| {
                     match previous_row {
@@ -2812,7 +2831,7 @@ impl SessionService {
             return EditQueuedOutcome::PersistFailed;
         }
         let outcome = self
-            .mutate_instance_persisted_with(id, false, move |inst| {
+            .mutate_instance_persisted_with(id, move |inst, _| {
                 if prompt_receipt(inst, &prompt_id) == Some(PromptReceipt::DeliveryUnknown)
                     && inst.queued_prompts.iter().any(|row| row.id == prompt_id)
                 {
@@ -3058,7 +3077,7 @@ impl SessionService {
             return Ok(vec![]);
         }
         let outcome = self
-            .mutate_instance_persisted_with(id, false, |inst| {
+            .mutate_instance_persisted_with(id, |inst, _| {
                 let prior_queue = inst.queued_prompts.clone();
                 let prior_receipts = inst.prompt_receipts.clone();
                 let receipts = inst.prompt_receipts.get_or_insert_with(IndexMap::new);
@@ -4201,15 +4220,13 @@ fn wait_for_terminal_agent(instance: &Instance, budget: std::time::Duration) -> 
         // The wait reads the pane until the box clears, so a declared dialog that appears
         // during it is refused on that same read instead of after the box is already clear.
         let declarations = (!blocked.is_empty())
-            .then_some(|screen: &str| TerminalPromptBlocker::declared(&blocked, screen).is_some());
+            .then_some(|screen: &str| TerminalPromptBlocker::declared(&blocked, screen));
         match instance.wait_for_input_line_unless(&tmux, &pane, remaining, declarations) {
             crate::tmux::InputLineWait::Cleared => {}
             crate::tmux::InputLineWait::Busy => {
                 return Err(TerminalPromptBlocker::InputLineBusy.into())
             }
-            crate::tmux::InputLineWait::Blocked => {
-                return Err(TerminalPromptBlocker::DeclaredBlock.into())
-            }
+            crate::tmux::InputLineWait::Blocked(blocker) => return Err(blocker.into()),
             crate::tmux::InputLineWait::Unreadable => {
                 anyhow::bail!("the agent's pane could not be read, so the prompt was not typed")
             }
@@ -6695,7 +6712,7 @@ mod tests {
             // A first read loads the detection manifest; the budget measures only the wait.
             let _ =
                 inst.input_line_in(&session, &pane_id, &crate::tmux::TmuxCommandDeadline::new());
-            let no_blockers: Option<fn(&str) -> bool> = None;
+            let no_blockers: Option<fn(&str) -> Option<()>> = None;
             let got = inst.wait_for_input_line_unless(
                 &session,
                 &pane_id,
@@ -7404,7 +7421,8 @@ blocked_markers = ["reached the concurrent session limit"]
         }
         let _app_dir = crate::session::test_support::isolate_app_dir();
         let dir = tempfile::tempdir().unwrap();
-        let quoted = format!("{TRUST_DIALOG_CAPTURE}\n  ? for shortcuts\n");
+        let rule = "────────";
+        let quoted = format!("{TRUST_DIALOG_CAPTURE}{rule}\n❯ \n{rule}\n");
         for (case, screen, shown, refused) in [
             (
                 "asked",
@@ -7412,7 +7430,7 @@ blocked_markers = ["reached the concurrent session limit"]
                 "Yes, I trust this folder",
                 true,
             ),
-            ("quoted", quoted.as_str(), "for shortcuts", false),
+            ("quoted", quoted.as_str(), rule, false),
             ("slow", "loading\n", "loading", false),
         ] {
             let id = format!("sess-trust-{case}");
@@ -7448,6 +7466,47 @@ blocked_markers = ["reached the concurrent session limit"]
                 wait_for_pane(&pane, |screen| screen.contains("hello"));
             }
         }
+    }
+
+    /// The question can come after the readiness wait too, while the send waits for the box.
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial]
+    async fn a_trust_question_during_the_input_line_wait_refuses_the_send() {
+        use crate::server::api::sessions::{send_terminal_message, SendKeysError, SendPane};
+        if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let mut inst = terminal_turn_instance("sess-late-trust", "term-late-trust", "unused");
+        inst.tool = "claude".into();
+        crate::server::test_support::seed_instances_on_disk_for_test(
+            &inst.source_profile,
+            vec![inst.clone()],
+        );
+        let pane = start_terminal_pane(&inst, INPUT_BOX_SCRIPT, false);
+        let pane_id = type_draft(&pane, "half typed");
+        let state = crate::server::test_support::build_test_app_state(vec![inst]);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+        let tty = crate::tmux::test_helpers::pane_field(pane.name(), "#{pane_tty}");
+        let session = crate::tmux::Session::from_name(pane.name());
+        crate::tmux::test_helpers::on_draft_seen(&pane_id, move || {
+            std::fs::write(tty, format!("\x1b[2J\x1b[H{TRUST_DIALOG_CAPTURE}")).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !session.capture_pane(20).unwrap().contains("Yes, I trust") {
+                assert!(std::time::Instant::now() < deadline, "the question shows");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        });
+        let service = &state.session_service;
+        let message = "hello".to_string();
+        let id = "sess-late-trust";
+        let sent = send_terminal_message(service, id, message, false, false, SendPane::LIVE).await;
+        assert!(matches!(
+            sent.map_err(|e| e.error),
+            Err(SendKeysError::FirstRunDialog(_))
+        ));
     }
 
     /// The failure write holds the reload gate through persistence, so a

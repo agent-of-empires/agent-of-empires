@@ -12,7 +12,7 @@ import { MENU, MENU_HEADING, MENU_OPTION_ROW } from "../../lib/surfaces";
 import { ProvenanceBadge } from "../ProvenanceBadge";
 import { Tooltip } from "../Tooltip";
 import { authStatusExplanation, modeTone, postLegacyMode } from "./composerControlUtils";
-import { SignInButton, type SignInContext } from "./SignInPopover";
+import { SignInButton, type SignInContext, type SignInPanelPlacement } from "./SignInPopover";
 
 /** A menu row with a second line of description, so its marker sits by the first line. */
 
@@ -258,14 +258,34 @@ function formatCost(amount: number, currency: string): string {
 /** The agent's own auth identity. Reporting only: the extension says which
  *  identity is in use, never whether its credentials still work, so a healthy
  *  looking chip is not a claim that the key is valid. */
-export function AuthStatusHint({ authStatus, signIn }: { authStatus: AcpState["authStatus"]; signIn?: SignInContext }) {
+export function AuthStatusHint({
+  authStatus,
+  signIn,
+  signInPlacement,
+}: {
+  authStatus: AcpState["authStatus"];
+  signIn?: SignInContext;
+  signInPlacement?: SignInPanelPlacement;
+}) {
+  // Kept here, since the button goes away while the Agent restarts and reports its sign-in again.
+  const [closedFor, setClosedFor] = useState<string | null>(null);
   // Silence means "not reported", which is not the same as logged out.
   if (!authStatus) return null;
   const loggedOut = authStatus.kind === "none";
   // Account details stay in the tooltip: this chip is on screen during every
   // screen share and recording.
   const explanation = authStatusExplanation(authStatus);
-  if (loggedOut) return <SignInButton label={authStatus.label} explanation={explanation} signIn={signIn} />;
+  if (loggedOut)
+    return (
+      <SignInButton
+        label={authStatus.label}
+        explanation={explanation}
+        signIn={signIn}
+        panelPlacement={signInPlacement}
+        closedFor={closedFor}
+        onClosedFor={setClosedFor}
+      />
+    );
   return (
     <Tooltip text={explanation} multiline>
       <span

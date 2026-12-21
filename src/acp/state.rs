@@ -2410,7 +2410,7 @@ mod tests {
     fn fresh_state() -> AcpState {
         AcpState::new(
             AcpSessionId("s-1".into()),
-            AgentName("aoe-agent".into()),
+            AgentName("pi".into()),
             Some("claude-opus-4-7".into()),
         )
     }

@@ -23,7 +23,7 @@ Schema 45 adds the page bridge method `openUrl`. The dashboard does not read the
 id = "dev.example.my-plugin"
 name = "My Plugin"
 version = "0.1.0"
-api_version = 62
+api_version = 63
 aoe_version = ">=1.11.0, <2.0.0"
 description = "What the plugin does."
 capabilities = ["runtime.worker"]
@@ -1097,6 +1097,7 @@ id = "my_pane"
 | `title` | string | page only | Page name shown in the dashboard. Required on a `page`. |
 | `icon` | string | no | Page only. A [lucide](https://lucide.dev/icons/) kebab-case icon name. |
 | `entry` | string | page only | Plugin-relative path to the page's `.html` file. Required on a `page`. See [Pages](#pages). |
+| `files` | string | no | Page only; requires `api_version >= 63`. Plugin-relative folder whose scripts, styles, images and fonts the page may load. See [Page files](#page-files). |
 | `deep_link` | bool | no | Page only; requires `api_version >= 20`. Opts the page in to receive the `?link=` value of its dashboard URL. See [Deep links](#deep-links). |
 | `placement` | string | no | Page only. `"header"` (default) or `"sidebar"`, which requires `api_version >= 41`. Where the page is listed, and how the open page is framed. See [Pages](#pages). |
 | `split_view` | bool | no | Page only; requires `api_version >= 43`. On a wide screen, `openSession` shows the session in a pane below the page or beside it, as the viewer chooses, until the viewer closes it. See [Page bridge](#page-bridge). |
@@ -1142,9 +1143,9 @@ entry = "dist/board.html"
 
 A page `id` uses only letters, digits, `-` and `_`, and is unique among the plugin's pages. `entry` follows the [screenshot path rules](#screenshots) with an `.html` extension and must resolve inside the plugin directory. A plugin may declare several pages.
 
-The entry must be one self-contained file: inline every script and style, and embed images, video and audio as `data:` or `blob:` URLs. The host serves only that file, at `GET /api/plugins/{id}/pages/{page_id}` for an active plugin, uncached. Its policy sandboxes the document (`sandbox allow-scripts allow-downloads`, plus the [link tokens](#web-links) with `browser_open`), so it gets an opaque origin even when the URL is opened directly, runs the inline script and style and `data:`/`blob:` images, video and audio, and blocks every other resource load, connection and form submission. On a click, the page may show a video or any other element full screen; older hosts refuse it, so check `document.fullscreenEnabled`. A script tag whose src is `/plugin-page-bridge.js`, quoted or not, is replaced with the script when the page is served, so the opaque document does not fetch the host. Load it to forward touches, host shortcuts, and focus. Schema 44 adds those hints. Do not raise `api_version` only to load the script. Set it to 44 when the plugin requires a host that accepts them. As a second layer, the URL refuses any query string but the host's own one-time `ticket` and any request whose `Sec-Fetch-Dest` is present and not `iframe`, and only the dashboard may frame it. Browsers send `Sec-Fetch-Dest` only over HTTPS or to localhost, so a dashboard reached over plain HTTP by LAN IP relies on the sandbox alone.
+The entry must be one self-contained file, unless the page declares a [`files` folder](#page-files): inline every script and style, and embed images, video and audio as `data:` or `blob:` URLs. The host serves the entry at `GET /api/plugins/{id}/pages/{page_id}` for an active plugin. The browser may keep a copy, but asks the host on every opening and loads the file again when it or its policy has changed; with a one-time `ticket` in the address it keeps none. Its policy sandboxes the document (`sandbox allow-scripts allow-downloads`, plus the [link tokens](#web-links) with `browser_open`), so it gets an opaque origin even when the URL is opened directly, runs the inline script and style and `data:`/`blob:` images, video and audio, and blocks every other resource load, connection and form submission. On a click, the page may show a video or any other element full screen; older hosts refuse it, so check `document.fullscreenEnabled`. A script tag whose src is `/plugin-page-bridge.js`, quoted or not, is replaced with the script when the page is served, so the opaque document does not fetch the host. Load it to forward touches, host shortcuts, and focus. Schema 44 adds those hints. Do not raise `api_version` only to load the script. Set it to 44 when the plugin requires a host that accepts them. As a second layer, the URL refuses any query string but the host's own one-time `ticket` and any request whose `Sec-Fetch-Dest` is present and not `iframe`, and only the dashboard may frame it. Browsers send `Sec-Fetch-Dest` only over HTTPS or to localhost, so a dashboard reached over plain HTTP by LAN IP relies on the sandbox alone.
 
-The dashboard opens a page at `/plugins/{id}/{page_id}`, from its TopBar button (with the `status-bar` badges, collapsed into a "+N" popover when the header is too narrow), its row under Search in the sidebar when `placement = "sidebar"` (in the TopBar instead while the sidebar is hidden), its row in the session drawer on a phone, or the command palette, in an iframe with the same sandbox and nothing else. A sidebar page opens inside the session layout with the sidebar and no Back button, and a header page takes the full width with Back. While an on-screen keyboard is open, the iframe ends where the keyboard starts, unless a session is open below the page. The page cannot read dashboard storage or cookies, call the API, submit forms or navigate the dashboard; the bridge is its only sanctioned data path. A page navigating its own frame with data in the URL is not blocked in every browser, an accepted residual channel ([ADR 0005](adr/0005-plugin-pages-for-the-session-board.md)). A page opens windows only with `browser_open`, see [Web links](#web-links). It can save a file by clicking an `<a download>` on a `blob:` URL. `allow-downloads` does not require a user gesture, so a page can also start a download from script; the browser's own download protections apply and vary by browser, and Safari can block a download started after an `await`. Start downloads from a click handler. A manifest with `api_version >= 18` can rely on downloads being allowed. A page that reloads itself loses its connection to the dashboard and can lose its authentication too; after an update it can ask for its new version with [`reload`](#page-updates) instead.
+The dashboard opens a page at `/plugins/{id}/{page_id}`, from its TopBar button (with the `status-bar` badges, collapsed into a "+N" popover when the header is too narrow), its row under Search in the sidebar when `placement = "sidebar"` (in the TopBar instead while the sidebar is hidden), its row in the session drawer on a phone, or the command palette, in an iframe with the same sandbox and nothing else. A sidebar page opens inside the session layout with the sidebar and no Back button, and a header page takes the full width with Back. While an on-screen keyboard is open, the iframe ends where the keyboard starts, unless a session is open below the page. The page cannot read dashboard storage or cookies, call the API, submit forms or navigate the dashboard; the bridge is its only sanctioned data path. A page navigating its own frame with data in the URL is not blocked in every browser, an accepted residual channel ([ADR 0005](adr/0005-plugin-pages-for-the-session-board.md)). A page opens windows only with `browser_open`, see [Web links](#web-links). On a click it can write to the clipboard with `navigator.clipboard.writeText`, over HTTPS or on localhost; older hosts refuse that in Chrome, and plain HTTP has no such API, so keep `document.execCommand("copy")` as a fallback. aoe gives it no leave to read the clipboard. It can save a file by clicking an `<a download>` on a `blob:` URL. `allow-downloads` does not require a user gesture, so a page can also start a download from script; the browser's own download protections apply and vary by browser, and Safari can block a download started after an `await`. Start downloads from a click handler. A manifest with `api_version >= 18` can rely on downloads being allowed. A page that reloads itself loses its connection to the dashboard and can lose its authentication too; after an update it can ask for its new version with [`reload`](#page-updates) instead.
 
 With `visible_when` set, the page is listed only while that setting is on: otherwise it is missing from the sidebar, the TopBar, the phone drawer and the command palette, and a direct link still opens it. A change shows on the dashboard's next poll, with no reload or restart. The host reads the global value, the same for every profile; a setting never changed uses its declared `default`, or off without one. A `per_project` override is ignored, since pages are not tied to a project. `GET /api/plugins/ui-state` still lists the page, with `hidden: true`.
 
@@ -1167,6 +1168,34 @@ A worker may push state for a page with `ui.state.set` (`slot = "page"`, `id` = 
 
 The top-level key `aoe` of that payload is reserved for AoE, the only part of it that AoE reads. `"aoe": { "count": 7, "label": "7 need you" }` shows a count on the page's sidebar row, its row in a phone's session drawer and its TopBar button, also while the page is closed. `count` is a whole number; 0 shows nothing, and over 99 shows "99+". `label`, up to 80 characters, joins the page's title in the tooltip and accessible name ("Desks, 7 need you"); the number when left out. A malformed `aoe` is ignored.
 
+#### Page files
+
+With `files` (`api_version >= 63`), a page can load parts of itself when it needs them, and the browser keeps them:
+
+```toml
+api_version = 63
+
+[[ui]]
+slot = "page"
+id = "board"
+title = "Board"
+entry = "dist/board.html"
+files = "dist/board"
+```
+
+In the entry, write the folder as `/plugin-page-files/`; aoe puts the real address in its place. Between the files use relative addresses, also in `import()` and `url()`:
+
+```html
+<link rel="stylesheet" href="/plugin-page-files/board.css">
+<script type="module" src="/plugin-page-files/board.js"></script>
+```
+
+- Served are `.js`, `.mjs`, `.css`, `.svg`, `.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.avif`, `.woff` and `.woff2`, at most 2,000 files and 64 MiB. Links are skipped. Load everything else through the [bridge](#page-bridge).
+- The address has a key, since the page's document cannot sign in. Whoever has it can read these files, so put no secrets in the folder. It works until the plugin changes, is turned off or uninstalled, or the Daemon restarts.
+- A page that stays open after that can no longer load its other parts. When an `import()` fails, ask for a [`reload`](#page-updates).
+- aoe lists the folder once, when a page first needs it. A file that changes or appears later is not served until aoe loads its plugins again.
+- The files do not load when the dashboard is opened at an IPv6 address, or through a proxy that replaces the `Host` header.
+
 #### Web links
 
 A page whose plugin declares `browser_open` also gets `allow-popups allow-popups-to-escape-sandbox`, in the frame and in its policy. A plain link then opens a normal tab from the user's own click:
@@ -1175,7 +1204,7 @@ A page whose plugin declares `browser_open` also gets `allow-popups allow-popups
 <a href="https://example.org/docs" target="_blank" rel="noopener noreferrer">docs</a>
 ```
 
-Do this when `context` has `webLinks: true`, and call [`openUrl`](#page-bridge) on an older host, which omits the field and blocks the link. Prefer the link: Safari forgets the click on its way over the bridge, so `openUrl` shows a toast there instead of opening the tab. Keep `rel="noopener"`, or the opened site can reach the page. aoe checks a link's address only in `openUrl`: a plain link can also start another app on a click, with an address like `vscode:`, so let only `http:` and `https:` through when the address is not your own. A link to `/session/<id>` opens that session's page in a new tab the same way.
+Do this when `context` has `webLinks: true`. An older host omits the field and blocks the link: there, call [`openUrl`](#page-bridge) for a web address, which needs schema 45, and [`openSession`](#page-bridge) for a session. Prefer the link: Safari forgets the click on its way over the bridge, so `openUrl` shows a toast there instead of opening the tab. Keep `rel="noopener"`, or the opened site can reach the page. aoe checks a link's address only in `openUrl`: a plain link can also start another app on a click, with an address like `vscode:`, so let only `http:` and `https:` through when the address is not your own. A link to `/session/<id>` opens that session's page in a new tab the same way.
 
 #### Page bridge
 

@@ -561,18 +561,6 @@ pub static PRIME_AGENT: CoreProfile = LazyLock::new(|| {
     })
 });
 
-/// aoe's own multi-provider agent (Vercel AI SDK 7), at
-/// `acp-worker/aoe-agent/src/index.ts`. A forwarded /clear is ordinary model
-/// text, and `session/set_mode` accepts any id while changing nothing.
-pub static AOE_AGENT: CoreProfile = LazyLock::new(|| {
-    core(|p| {
-        p.key = "aoe-agent".into();
-        p.execution.clear_aliases = strs(&["/clear"]);
-        p.execution.clear_requires_driven_reset = true;
-        p.taxonomy_reviewed = true;
-    })
-});
-
 /// True when `text` could be a reset or compact alias, which is always one `/` token. A prompt
 /// that is not never needs the session configuration to be read to classify it.
 pub fn could_be_declared_alias(text: &str) -> bool {
@@ -666,7 +654,6 @@ fn core_profile(key: &str) -> Option<&'static Arc<AgentProfile>> {
         "omp" => &OMP,
         "kimi" => &KIMI,
         "prime-agent" => &PRIME_AGENT,
-        "aoe-agent" => &AOE_AGENT,
         _ => return None,
     })
 }
@@ -937,7 +924,7 @@ mod tests {
             (&CLAUDE, meta("claudeCode", 42.into())),
             (&CLAUDE, None),
             (&OPENCODE, meta("opencode", "tc-9".into())),
-            (&AOE_AGENT, meta("claudeCode", "tc-parent-7".into())),
+            (&CODEX, meta("claudeCode", "tc-parent-7".into())),
         ];
         for (profile, meta) in misses {
             assert!(

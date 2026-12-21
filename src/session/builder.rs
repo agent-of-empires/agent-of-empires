@@ -1122,10 +1122,7 @@ pub fn plan_instance(
         &params.command_override,
         Some(params.yolo_mode),
     );
-    if instance.command.trim().is_empty()
-        && crate::agents::get_agent(&params.tool).is_none()
-        && params.tool != crate::acp::quickstart::BUNDLED_AGENT
-    {
+    if instance.command.trim().is_empty() && crate::agents::get_agent(&params.tool).is_none() {
         bail!(
             "No launch command resolved for custom agent '{}'. Config may have changed since validation.",
             params.tool
@@ -1488,7 +1485,7 @@ pub mod structured {
         let hint = crate::acp::install_hints::install_hint_for(&command)
             .unwrap_or("install via your package manager and retry");
         Err(StructuredChoiceError::AdapterMissing(format!(
-            "ACP adapter `{command}` is not installed or not on $PATH. Install: {hint}. \
+            "Connector `{command}` is not installed or not on $PATH. Install: {hint}. \
              Or run `aoe acp doctor --fix`, or turn Structured off for a terminal session."
         )))
     }
@@ -2809,15 +2806,6 @@ mod tests {
         .unwrap();
         assert_eq!(unmapped.instance.command, "ssh -t host opencode");
         assert_eq!(unmapped.instance.detect_as, "");
-
-        // The bundled agent launches its ACP adapter, so it needs no terminal command.
-        build_instance(
-            custom_agent_params(project.path(), "aoe-agent"),
-            &[],
-            &[],
-            "default",
-        )
-        .expect("the bundled agent builds");
 
         for tool in ["remote-missing", "whitespace-agent"] {
             let Err(err) = build_instance(

@@ -1,3 +1,24 @@
+import type { AcpState, ActivityRow } from "../../lib/acpTypes";
+
+const PROMPT_KINDS: ReadonlyArray<ActivityRow["kind"]> = ["user_prompt", "user_diff_comments"];
+/** Rows the Daemon or AoE adds around a turn; none of them is the Agent's answer. */
+const NOT_AN_ANSWER: ReadonlyArray<ActivityRow["kind"]> = ["notice", "advisory", "empty_output", "context_reset"];
+
+/**
+ * The id of the last message when its turn ended without an answer, else null. The Daemon restarts an Agent that
+ * refused a turn for its missing sign-in, which clears the startup error and leaves only this to go by.
+ */
+export function unansweredPromptId(
+  state: Pick<AcpState, "activity" | "optimisticRows" | "turnActive" | "startupError" | "queuedPrompts">,
+): string | null {
+  // The startup error banner has its own sign-in steps, and a queued message is still going to be sent.
+  if (state.turnActive || state.startupError !== null || state.queuedPrompts.length > 0) return null;
+  const last = state.activity.findLast((row) => !NOT_AN_ANSWER.includes(row.kind));
+  if (!last || !PROMPT_KINDS.includes(last.kind)) return null;
+  // A refused send is marked on its optimistic row, also once its server row is there.
+  return state.optimisticRows.some((row) => row.id === last.id && row.notSent) ? null : last.id;
+}
+
 /** How an Agent signs in, shared by the startup error banner and the composer's sign-in popover. */
 export interface SignInSteps {
   agentName: string;
