@@ -1653,6 +1653,8 @@ fn apply_prepared(
         if cleanup == Cleanup::Persisted {
             let _ = std::fs::remove_file(cleanup_marker(id)?);
         }
+        // Page files listed while the rejected tree was in place must not outlive it.
+        super::reload_registry();
         return Err(error);
     }
     super::reload_registry();
