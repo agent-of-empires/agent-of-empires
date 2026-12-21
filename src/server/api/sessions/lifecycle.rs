@@ -3174,6 +3174,7 @@ fn replaced_launch_fields(
     stored_command: &str,
     default_command: &str,
     body: &crate::daemon::RestartSessionBody,
+    outgoing_declared: &crate::session::capture::DeclaredOptions,
     declared: &crate::session::capture::DeclaredOptions,
 ) -> ReplacedLaunch {
     if body.command_override.is_none() && body.extra_args.is_none() {
@@ -3185,11 +3186,21 @@ fn replaced_launch_fields(
         Some(command) => command,
     };
     let candidate = (command, body.extra_args.as_deref().unwrap_or(outgoing.1));
-    if !crate::session::capture::replaces_startup_turn(outgoing, candidate, declared) {
+    if !crate::session::capture::replaces_startup_turn(
+        outgoing,
+        outgoing_declared,
+        candidate,
+        declared,
+    ) {
         return ReplacedLaunch::default();
     }
     let (delivered_extra_args, delivered_command) =
-        crate::session::capture::delivered_startup_turns(outgoing, candidate, declared);
+        crate::session::capture::delivered_startup_turns(
+            outgoing,
+            outgoing_declared,
+            candidate,
+            declared,
+        );
     ReplacedLaunch {
         delivered_extra_args,
         delivered_command,
@@ -4738,6 +4749,7 @@ async fn prepare_agent_session_inner(
                     &outgoing.command,
                     default_command.as_ref(),
                     body,
+                    &outgoing.declared_options(),
                     &declared,
                 );
             }
@@ -6852,6 +6864,7 @@ mod restore_replaced_tests {
                 ..Default::default()
             },
             &Default::default(),
+            &Default::default(),
         );
         assert_eq!(retry.delivered_extra_args, Some(vec!["first".to_string()]));
         Ok(())
@@ -6887,6 +6900,7 @@ mod replaced_launch_tests {
             outgoing.0,
             default_command,
             body,
+            &Default::default(),
             &Default::default(),
         );
         (replaced.delivered_extra_args, replaced.delivered_command)
@@ -6950,6 +6964,7 @@ mod replaced_launch_tests {
             "omp --model",
             "omp",
             &restart(Some("omp --model sonnet"), None),
+            &Default::default(),
             &Default::default(),
         );
         assert_eq!(replaced.delivered_extra_args, Some(Vec::new()));

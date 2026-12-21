@@ -256,13 +256,17 @@ pub(crate) type LaunchText<'a> = (&'a str, &'a str);
 
 type LaunchTurns = (Vec<String>, Vec<String>);
 
+/// `previous` is read against `previous_declared`, the table of the agent that ran it, and
+/// `candidate` against `declared`, so a restart that swaps the tool classifies each launch by
+/// its own agent.
 fn joined_turns(
     previous: LaunchText<'_>,
+    previous_declared: &DeclaredOptions,
     candidate: LaunchText<'_>,
     declared: &DeclaredOptions,
 ) -> Option<(LaunchTurns, LaunchTurns)> {
     Some((
-        launch_startup_turns(previous.0, previous.1, declared)?,
+        launch_startup_turns(previous.0, previous.1, previous_declared)?,
         launch_startup_turns(candidate.0, candidate.1, declared)?,
     ))
 }
@@ -277,10 +281,11 @@ fn joined_turns(
 /// back to comparing the text, which keeps the turn.
 pub fn replaces_startup_turn(
     previous: LaunchText<'_>,
+    previous_declared: &DeclaredOptions,
     candidate: LaunchText<'_>,
     declared: &DeclaredOptions,
 ) -> bool {
-    match joined_turns(previous, candidate, declared) {
+    match joined_turns(previous, previous_declared, candidate, declared) {
         Some(((before_command, before_extra), (after_command, after_extra))) => !before_command
             .iter()
             .chain(&before_extra)
@@ -299,11 +304,12 @@ pub fn replaces_startup_turn(
 /// none, which is also what a half whose text changed gets when either launch can't be read.
 pub fn delivered_startup_turns(
     previous: LaunchText<'_>,
+    previous_declared: &DeclaredOptions,
     candidate: LaunchText<'_>,
     declared: &DeclaredOptions,
 ) -> (Option<Vec<String>>, Option<Vec<String>>) {
     let Some(((before_command, before_extra), (after_command, after_extra))) =
-        joined_turns(previous, candidate, declared)
+        joined_turns(previous, previous_declared, candidate, declared)
     else {
         return (
             (previous.1 != candidate.1).then(Vec::new),
@@ -798,6 +804,7 @@ mod tests {
             assert_eq!(
                 replaces_startup_turn(
                     (command, previous),
+                    &DeclaredOptions::default(),
                     (command, candidate),
                     &DeclaredOptions::default()
                 ),
@@ -823,6 +830,7 @@ mod tests {
             assert_eq!(
                 replaces_startup_turn(
                     (previous, extra_args),
+                    &DeclaredOptions::default(),
                     (candidate, extra_args),
                     &DeclaredOptions::default()
                 ),
@@ -933,8 +941,12 @@ mod tests {
             ),
         ];
         for (label, outgoing, candidate, (command, extra_args)) in rows {
-            let (extra_delivered, command_delivered) =
-                delivered_startup_turns(outgoing, candidate, &DeclaredOptions::default());
+            let (extra_delivered, command_delivered) = delivered_startup_turns(
+                outgoing,
+                &DeclaredOptions::default(),
+                candidate,
+                &DeclaredOptions::default(),
+            );
             let words = shell_words::split(candidate.0).unwrap();
             assert_eq!(
                 strip_startup_prompt(
@@ -959,5 +971,22 @@ mod tests {
                 "{label}: extra args"
             );
         }
+    }
+
+    /// A restart that swaps the tool reads the outgoing launch by the outgoing agent's own
+    /// options, so a value its table owns is not credited as a delivered turn.
+    #[test]
+    fn a_tool_swap_reads_the_outgoing_launch_by_its_own_declaration() {
+        let swapped = DeclaredOptions {
+            switches: vec!["--model".into()],
+            value_options: Vec::new(),
+        };
+        let (extra, _) = delivered_startup_turns(
+            ("omp", "--model haiku 'fix it'"),
+            &DeclaredOptions::default(),
+            ("myagent", "--model haiku 'fix it' 'more'"),
+            &swapped,
+        );
+        assert_eq!(extra, Some(Vec::new()));
     }
 }
