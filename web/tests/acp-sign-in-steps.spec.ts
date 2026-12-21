@@ -57,6 +57,7 @@ test("the keyboard opens the steps, Copy takes the command, Open Terminal opens 
 test("a message the signed-out Agent refuses opens the steps once, and typing goes on", async ({ page }) => {
   const status = { AuthStatusUpdated: { status: { kind: "none", label: "Not logged in" } } };
   const mock = await mockAcpSession(page, {
+    agent: "claude",
     title: "story-sign-in-refused",
     acpSessionId: "acp-1",
     initialEvents: [{ UserPromptSent: { text: "Say hello", prompt_id: "p-1" } }, status],
