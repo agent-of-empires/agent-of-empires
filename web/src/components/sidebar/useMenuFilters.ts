@@ -43,23 +43,33 @@ const EMPTY: MenuSelection = { status: new Set(), agent: new Set(), project: new
 const segments = (path: string) => normalizeProjectPathKey(path).split(/[\\/]/);
 const compareLabels = (a: string, b: string) => a.localeCompare(b, undefined, { sensitivity: "base" });
 
+/** The fewest folders above `path` that tell it from `others`, else the whole path. */
+function foldersAbove(path: string, others: string[]): string {
+  const above = (p: string, n: number) => segments(p).slice(0, -1).slice(-n).join("/");
+  for (let n = 1; n < segments(path).length; n++) {
+    const own = above(path, n);
+    if (own && others.every((other) => above(other, n) !== own)) return own;
+  }
+  return path;
+}
+
 /** Labels each path by its registered Project's name, else its folder marked as unregistered. Paths that share a
- *  label also name their parent folder. */
-function projectLabeller(paths: string[], projects: ProjectInfo[]) {
+ *  label also name the folders above them that differ. */
+export function projectLabeller(paths: string[], projects: ProjectInfo[]) {
   const registered = new Map(projects.map((p) => [normalizeProjectPathKey(p.path), p.name] as const));
   const name = (path: string) => registered.get(normalizeProjectPathKey(path)) ?? segments(path).pop() ?? path;
-  const names = paths.map(name);
   return (path: string) => {
     const label = name(path);
-    const parent = names.filter((n) => n === label).length > 1 ? segments(path).slice(-2, -1)[0] : undefined;
+    const others = paths.filter((p) => p !== path && name(p) === label);
+    const folders = others.length > 0 ? foldersAbove(path, others) : undefined;
     const detail = [
-      parent,
+      folders,
       registered.has(normalizeProjectPathKey(path)) ? undefined : "not a registered Project",
     ].filter(Boolean);
     return {
       label,
       detail: detail.length > 0 ? detail.join(" · ") : undefined,
-      chipLabel: parent ? `${label} (${parent})` : undefined,
+      chipLabel: folders ? `${label} (${folders})` : undefined,
     };
   };
 }
