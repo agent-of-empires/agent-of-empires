@@ -634,8 +634,10 @@ it.each(["before", "after"])("keeps Try again when a Send later answers %s a dic
   fireEvent.click(await screen.findByRole("button", { name: "Stop dictating" }));
   const steps = [() => answer("saved"), () => fail()];
   for (const step of at === "before" ? steps : steps.reverse()) await act(async () => step());
+  // The saved text goes, so Send cannot send it a second time.
+  expect(textarea().value).toBe("");
   fireEvent.click(await screen.findByRole("button", { name: "Try again" }));
-  await waitFor(() => expect(textarea().value).toBe("Pick up here later and tomorrow"));
+  await waitFor(() => expect(textarea().value).toBe("and tomorrow"));
 });
 
 it("retries an unconfirmed scheduled draft with its original ID and time after remount", async () => {

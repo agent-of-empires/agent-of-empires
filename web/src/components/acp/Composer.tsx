@@ -230,6 +230,13 @@ export function Composer(props: Props) {
     scheduleLifetime.current = lifetime.signal;
     return () => lifetime.abort();
   }, [sessionId]);
+  const savedText = useRef<string | null>(null);
+  const clearSaved = (text: string) => {
+    if (client.getState().text !== text || getDraft(sessionId) !== text) return false;
+    loadText("");
+    clearDraft(sessionId);
+    return true;
+  };
   const saveForLater = async (dueAt: string | null) => {
     if (!scheduled || scheduled.pending || props.blockedReason || offForClear || recall.recallRef.current) return false;
     const prior = getScheduleAttempt(sessionId);
@@ -249,19 +256,21 @@ export function Composer(props: Props) {
     // A replacement Composer may already have restored this draft. Let it resolve
     // the attempt with the same ID instead of clearing text from the old mount.
     if (lifetime?.aborted || result === "unknown" || !clearScheduleAttempt(attempt)) return result === "saved";
-    // A dictation started meanwhile writes into this text, so it stays.
-    if (
-      result === "saved" &&
-      !dictation.unfinished(dictated) &&
-      client.getState().text === attempt.text &&
-      getDraft(sessionId) === attempt.text
-    ) {
-      loadText("");
-      clearDraft(sessionId);
-      dictation.sent();
+    if (result === "saved") {
+      // A dictation started meanwhile may still write into this text, and its Try again outlives the save.
+      if (dictation.running()) savedText.current = attempt.text;
+      else if (clearSaved(attempt.text) && !dictation.unfinished(dictated)) dictation.sent();
     }
     return result === "saved";
   };
+  // Text the dictation left as it was is scheduled already: another Send would send it twice.
+  const settleSaved = useEffectEvent(() => {
+    if (savedText.current !== null) clearSaved(savedText.current);
+    savedText.current = null;
+  });
+  useEffect(() => {
+    if (!dictation.busy) settleSaved();
+  }, [dictation.busy]);
   const [addSheetOpen, setAddSheetOpen] = useState(false);
   const openVoice = speechRecognitionSupported() ? props.onOpenVoice : undefined;
   const phoneOptionsSheet =
