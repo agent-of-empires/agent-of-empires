@@ -174,13 +174,16 @@ pub(crate) fn blocked_json(blocked: &HashMap<String, String>) -> String {
 }
 
 /// The latest ledger row for `old` -> `new`, unless a later transition into
-/// `old` superseded it. `None` means the pair is new for this publication.
+/// `old` superseded it. `declared` are the current publication's renames, so a
+/// pair declared together with one into `old` does not reopen this pair on a
+/// replay. `None` means the pair is new for this publication.
 pub(crate) fn latest_rename(
     conn: &Connection,
     profile: &str,
     provider_id: &str,
     old: &str,
     new: &str,
+    declared: &[(String, String)],
 ) -> rusqlite::Result<Option<RenameEntry>> {
     let row: Option<(i64, i64, String)> = conn
         .query_row(
@@ -194,12 +197,17 @@ pub(crate) fn latest_rename(
     let Some((id, batch, blocked)) = row else {
         return Ok(None);
     };
-    let superseded: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM suggestion_item_renames
-         WHERE profile = ?1 AND provider_id = ?2 AND batch > ?3 AND new_item_id = ?4)",
-        params![profile, provider_id, batch, old],
-        |row| row.get(0),
-    )?;
+    let superseded = conn
+        .prepare(
+            "SELECT old_item_id, new_item_id FROM suggestion_item_renames
+             WHERE profile = ?1 AND provider_id = ?2 AND batch > ?3 AND new_item_id = ?4",
+        )?
+        .query_map(params![profile, provider_id, batch, old], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?
+        .iter()
+        .any(|pair| !declared.contains(pair));
     Ok((!superseded).then(|| RenameEntry {
         id,
         batch,
@@ -327,22 +335,16 @@ pub(crate) fn row_fingerprint(
     item_id: &str,
 ) -> rusqlite::Result<Option<String>> {
     match table {
-        "suggestion_links" => Ok(conn
+        // The holder is the link's identity; settling only clears `pending`
+        // and must not make a blocked move miss the same holder.
+        "suggestion_links" => conn
             .query_row(
-                "SELECT holder, pending, started_via, started_prompt FROM suggestion_links
+                "SELECT holder FROM suggestion_links
                  WHERE profile = ?1 AND provider_id = ?2 AND item_id = ?3",
                 params![profile, provider_id, item_id],
-                |row| {
-                    Ok(format!(
-                        "{}\x1f{}\x1f{}\x1f{:?}",
-                        row.get::<_, String>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, Option<String>>(3)?
-                    ))
-                },
+                |row| row.get::<_, String>(0),
             )
-            .optional()?),
+            .optional(),
         // The row id distinguishes attempt generations; `failure` changes on
         // the same attempt and says nothing about which row was recorded.
         "suggestion_auto_started" => Ok(conn
@@ -412,6 +414,35 @@ pub(crate) fn renamed_item_id(
         current = next;
     }
     Ok((current != item_id).then_some(current))
+}
+
+/// The live occurrence of `id`: its criterion and trigger hash, when the
+/// stored item is still published under the provider's current spec.
+pub fn live_occurrence(
+    conn: &Connection,
+    profile: &str,
+    provider: &Provider,
+    id: &str,
+) -> rusqlite::Result<Option<(String, String)>> {
+    let stored: Option<String> = conn
+        .query_row(
+            "SELECT item_json FROM suggestion_items
+             WHERE profile = ?1 AND provider_id = ?2 AND item_id = ?3 AND spec_hash = ?4",
+            params![profile, provider.id, id, spec_hash(&provider.spec)],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(stored) = stored else {
+        return Ok(None);
+    };
+    let Ok(item) = serde_json::from_str::<Suggestion>(&stored) else {
+        return Ok(None);
+    };
+    let overrides = overrides(conn, profile, &provider.id)?;
+    if item.stale || !effective_enabled(&provider.spec, &overrides, &item.criterion) {
+        return Ok(None);
+    }
+    Ok(Some((item.criterion.clone(), trigger_hash(&item))))
 }
 
 pub(crate) fn find_item(

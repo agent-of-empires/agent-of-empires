@@ -188,7 +188,7 @@ fn apply_item_renames(
         .collect();
     let mut pairs: Vec<RenamePair> = Vec::new();
     for (order, (old, new)) in declared_order.iter().enumerate() {
-        let Some(entry) = latest_rename(tx, profile, provider_id, old, new)? else {
+        let Some(entry) = latest_rename(tx, profile, provider_id, old, new, renames)? else {
             if let Some((pending, _, _)) = pending_by_old.remove(old) {
                 update_rename_blocked(tx, pending.id, "")?;
             }
@@ -523,8 +523,63 @@ fn reconcile_single_table(
             params![profile, provider_id, &temp, &new],
         )?;
     }
+    // Stale cutoffs are not exclusive: a source whose row stays behind (blocked
+    // by the destination or dropped for another previous ID) still has a cutoff
+    // that applies. Keep the earlier of the two instead of losing it when the
+    // source row is discarded.
+    let mut folded: HashSet<usize> = HashSet::new();
+    if table == "suggestion_stale" {
+        for (edge_index, edge) in edges.iter().enumerate() {
+            if selected.contains(&edge_index) {
+                continue;
+            }
+            let source: Option<i64> = tx
+                .query_row(
+                    "SELECT since FROM suggestion_stale
+                     WHERE profile = ?1 AND provider_id = ?2 AND item_id = ?3",
+                    params![profile, provider_id, &edge.old],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(source) = source {
+                let destination: Option<i64> = tx
+                    .query_row(
+                        "SELECT since FROM suggestion_stale
+                         WHERE profile = ?1 AND provider_id = ?2 AND item_id = ?3",
+                        params![profile, provider_id, &edge.new],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                match destination {
+                    Some(destination) => {
+                        tx.execute(
+                            "UPDATE suggestion_stale SET since = ?4
+                             WHERE profile = ?1 AND provider_id = ?2 AND item_id = ?3",
+                            params![profile, provider_id, &edge.new, source.min(destination)],
+                        )?;
+                    }
+                    None => {
+                        tx.execute(
+                            "UPDATE suggestion_stale SET item_id = ?4
+                             WHERE profile = ?1 AND provider_id = ?2 AND item_id = ?3",
+                            params![profile, provider_id, &edge.old, &edge.new],
+                        )?;
+                    }
+                }
+                tx.execute(
+                    "DELETE FROM suggestion_stale
+                     WHERE profile = ?1 AND provider_id = ?2 AND item_id = ?3",
+                    params![profile, provider_id, &edge.old],
+                )?;
+            }
+            folded.insert(edge_index);
+        }
+    }
     for (edge_index, edge) in edges.iter().enumerate() {
-        if selected.contains(&edge_index) || dropped.contains(&edge_index) {
+        if selected.contains(&edge_index)
+            || dropped.contains(&edge_index)
+            || folded.contains(&edge_index)
+        {
             pairs[edge.pair].blocked.remove(table);
         } else {
             pairs[edge.pair]
@@ -1000,6 +1055,7 @@ mod tests {
             criterion: "assigned".into(),
             project_path: "/repos/acme".into(),
             attempt: None,
+            occurrence: None,
         };
         assert_eq!(
             claim_link(
@@ -1387,6 +1443,7 @@ mod tests {
                 criterion: "assigned".into(),
                 project_path: "/repos/acme".into(),
                 attempt: None,
+                occurrence: None,
             };
             assert_eq!(
                 claim_link(
@@ -1775,6 +1832,138 @@ mod tests {
     }
 
     #[test]
+    fn replaying_a_mixed_publication_keeps_the_completed_rename_decision() {
+        let conn = store();
+        let p = provider();
+        publish(
+            &conn,
+            "p",
+            &[
+                item("a", "assigned"),
+                item("b", "assigned"),
+                item("c", "assigned"),
+            ],
+        );
+        assert!(set_dismissed(&conn, "p", &p, "a", true, DismissScope::Trigger, None).unwrap());
+        assert!(set_dismissed(&conn, "p", &p, "c", true, DismissScope::Item, None).unwrap());
+        let moved = renamed("b", &["a"]);
+        publish(&conn, "p", &[moved.clone(), item("c", "assigned")]);
+        let rows = || -> Vec<(String, String)> {
+            conn.prepare(
+                "SELECT item_id, trigger FROM suggestion_dismissals
+                 WHERE profile = 'p' ORDER BY item_id",
+            )
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+        };
+        let from_a = trigger_hash(&item("a", "assigned"));
+        assert_eq!(
+            rows(),
+            vec![
+                ("b".to_string(), from_a.clone()),
+                ("c".to_string(), String::new())
+            ]
+        );
+        // a→b is already recorded; c→a moves the newer permanent dismissal to a.
+        let mixed = || publish(&conn, "p", &[moved.clone(), renamed("a", &["c"])]);
+        mixed();
+        let decided = rows();
+        assert_eq!(
+            decided,
+            vec![("a".to_string(), String::new()), ("b".to_string(), from_a)]
+        );
+        mixed();
+        assert_eq!(rows(), decided, "a replay must not revive a→b");
+    }
+
+    #[test]
+    fn a_blocked_stale_move_keeps_the_earlier_cutoff() {
+        let conn = store();
+        let now = crate::time::Timestamp::now().as_unix_secs();
+        let stale = |id: &str| {
+            let mut item = item(id, "assigned");
+            item.stale = true;
+            item
+        };
+        publish(&conn, "p", &[stale("a"), stale("b")]);
+        for (id, since) in [("a", now - 3600), ("b", now - 60)] {
+            conn.execute(
+                "UPDATE suggestion_stale SET since = ?1 WHERE item_id = ?2",
+                rusqlite::params![since, id],
+            )
+            .unwrap();
+        }
+        let mut moved = renamed("b", &["a"]);
+        moved.stale = true;
+        publish(&conn, "p", &[moved]);
+        assert_eq!(
+            scalar::<i64>(
+                &conn,
+                "SELECT since FROM suggestion_stale WHERE item_id = 'b'"
+            ),
+            now - 3600
+        );
+        assert_eq!(
+            scalar::<i64>(
+                &conn,
+                "SELECT COUNT(*) FROM suggestion_stale WHERE item_id = 'a'"
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn a_blocked_link_move_keeps_the_same_holder_after_settlement() {
+        let conn = store();
+        const P: &str = "acme.github";
+        publish(&conn, "p", &[item("a", "assigned"), item("b", "assigned")]);
+        let origin = AutoOrigin {
+            criterion: "assigned".into(),
+            project_path: "/repos/acme".into(),
+            attempt: None,
+            occurrence: None,
+        };
+        for (id, session) in [("a", "sA"), ("b", "sB")] {
+            assert_eq!(
+                claim_link(
+                    &conn,
+                    "p",
+                    P,
+                    id,
+                    Start {
+                        session_id: session,
+                        via: StartedVia::Start(None),
+                        auto_start: Some(&origin),
+                    },
+                    &|_| false,
+                )
+                .unwrap(),
+                Claim::Won
+            );
+        }
+        publish(&conn, "p", &[renamed("b", &["a"])]);
+        settle_link(&conn, "p", P, "sA").unwrap();
+        release_link(&conn, "p", P, "sB").unwrap();
+        publish(&conn, "p", &[renamed("b", &["a"])]);
+        let rows = links(&conn, "p").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0].item_id.as_str(), rows[0].session_id.as_str()),
+            ("b", "sA")
+        );
+        assert_eq!(
+            scalar::<i64>(
+                &conn,
+                "SELECT pending FROM suggestion_links WHERE item_id = 'b'"
+            ),
+            0
+        );
+    }
+
+    #[test]
     fn cycle_swap_wins_over_an_alias_into_the_cycle() {
         let conn = store();
         const P: &str = "acme.github";
@@ -1791,6 +1980,7 @@ mod tests {
             criterion: "assigned".into(),
             project_path: "/repos/acme".into(),
             attempt: None,
+            occurrence: None,
         };
         for (id, session) in [("a", "sA"), ("b", "sB"), ("c", "sC")] {
             assert_eq!(
@@ -1839,6 +2029,7 @@ mod tests {
             criterion: "assigned".into(),
             project_path: "/repos/acme".into(),
             attempt: None,
+            occurrence: None,
         };
         for (id, session) in [("a", "sA"), ("b", "sB")] {
             assert_eq!(

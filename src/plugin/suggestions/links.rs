@@ -85,6 +85,10 @@ pub struct AutoOrigin {
     /// the item it names inside the link claim so a rename swap cannot start
     /// another item under the wrong attempt.
     pub attempt: Option<i64>,
+    /// The trigger hash of the occurrence the sweep selected, compared with
+    /// the live item at claim and start so a publish cannot swap in another
+    /// occurrence under the same attempt.
+    pub occurrence: Option<String>,
 }
 
 /// The Session a create claims a link for, and how it came to exist.
@@ -114,6 +118,21 @@ pub fn claim_link(
         auto_start,
     } = start;
     let tx = conn.unchecked_transaction()?;
+    if let Some(origin) = auto_start {
+        if let Some(expected) = origin.occurrence.as_deref() {
+            let live = match providers().into_iter().find(|p| p.id == provider_id) {
+                Some(provider) => live_occurrence(&tx, profile, &provider, item_id)?,
+                None => None,
+            };
+            if live
+                .as_ref()
+                .map(|(criterion, trigger)| (criterion.as_str(), trigger.as_str()))
+                != Some((origin.criterion.as_str(), expected))
+            {
+                return Ok(Claim::Stale);
+            }
+        }
+    }
     if let Some(attempt) = auto_start.and_then(|origin| origin.attempt) {
         let current: Option<String> = tx
             .query_row(
@@ -434,11 +453,44 @@ mod tests {
             criterion: "assigned".into(),
             project_path: "/repos/acme".into(),
             attempt: Some(attempt),
+            occurrence: None,
         };
         let claim = claim_link(
             &conn,
             "p",
             "acme.github",
+            "a",
+            Start {
+                session_id: "s1",
+                via: StartedVia::Start(None),
+                auto_start: Some(&auto_start),
+            },
+            &|_| false,
+        )
+        .unwrap();
+        assert_eq!(claim, Claim::Stale);
+        assert!(links(&conn, "p").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_claim_refuses_an_occurrence_replaced_after_selection() {
+        let conn = store();
+        let p = provider();
+        publish(&conn, "p", &[item("a", "assigned")]);
+        let attempt = claim_auto_attempt(&conn, "p", &p.id, "a").unwrap().unwrap();
+        let auto_start = AutoOrigin {
+            criterion: "assigned".into(),
+            project_path: "/repos/acme".into(),
+            attempt: Some(attempt),
+            occurrence: Some(trigger_hash(&item("a", "assigned"))),
+        };
+        let mut changed = item("a", "assigned");
+        changed.draft.prompt = "Other".into();
+        publish(&conn, "p", &[changed]);
+        let claim = claim_link(
+            &conn,
+            "p",
+            &p.id,
             "a",
             Start {
                 session_id: "s1",
@@ -459,6 +511,7 @@ mod tests {
             criterion: "assigned".into(),
             project_path: "/repos/acme".into(),
             attempt: None,
+            occurrence: None,
         };
         claim_link(
             &conn,

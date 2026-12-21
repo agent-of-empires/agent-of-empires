@@ -1092,6 +1092,31 @@ pub(super) async fn start_suggestion_with(
         expected_profile: _,
     } = body;
 
+    // The sweep selected one occurrence; refuse when the published item has
+    // been replaced since then, so its identity is carried into the create.
+    if let Some(origin) = auto.as_ref() {
+        if let Some(expected) = origin.occurrence.as_deref() {
+            let (host, provider, id) = (host.clone(), provider.clone(), id.clone());
+            let live = tokio::task::spawn_blocking(move || {
+                host.with_suggestions_db(|conn, profile| {
+                    suggestions::live_occurrence(conn, profile, &provider, &id)
+                })
+            })
+            .await;
+            let live = match live {
+                Ok(Ok(live)) => live,
+                Ok(Err(error)) => return internal(error),
+                Err(error) => return internal(error),
+            };
+            let matches = live.as_ref().is_some_and(|(criterion, trigger)| {
+                criterion == &origin.criterion && trigger == expected
+            });
+            if !matches {
+                return stale_item();
+            }
+        }
+    }
+
     let prefill = {
         let (host, id) = (host.clone(), id.clone());
         tokio::task::spawn_blocking(move || {

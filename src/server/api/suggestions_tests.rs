@@ -1405,6 +1405,7 @@ async fn an_auto_start_holds_its_project_until_its_first_turn_begins() {
                     criterion: "assigned".into(),
                     project_path: project.clone(),
                     attempt: None,
+                    occurrence: None,
                 }),
             },
             &|_| false,
@@ -1590,6 +1591,7 @@ async fn auto_start_keeps_attribution_while_the_session_inventory_is_degraded() 
                     criterion: "assigned".into(),
                     project_path: project.clone(),
                     attempt: None,
+                    occurrence: None,
                 }),
             },
             &|_| false,
@@ -1673,6 +1675,7 @@ async fn an_auto_start_refuses_a_suggestion_whose_project_moved() {
             criterion: "assigned".into(),
             project_path: "/somewhere/else".into(),
             attempt: None,
+            occurrence: None,
         }),
         None,
     )
@@ -1732,6 +1735,7 @@ async fn an_auto_start_refuses_an_item_that_now_needs_the_user() {
             criterion: "assigned".into(),
             project_path: project,
             attempt: None,
+            occurrence: None,
         }),
         None,
     )
@@ -1744,5 +1748,53 @@ async fn an_auto_start_refuses_an_item_that_now_needs_the_user() {
         answer["message"],
         "its preset runs the agent in YOLO mode, which needs your approval"
     );
+    assert!(f.state.instances.read().await.is_empty(), "nothing started");
+}
+
+/// The sweep selected one occurrence; a publish that replaces the item at the
+/// same id before the start must leave nothing started.
+#[tokio::test]
+#[serial_test::serial]
+async fn an_auto_start_refuses_a_replaced_occurrence() {
+    let f = fixture();
+    f.seed_item("a", Some("acme/web"), "42");
+    let repo = f.repo.to_string_lossy().into_owned();
+    f.call(
+        Method::PUT,
+        "/api/suggestions/mappings",
+        json!({ "provider_id": PROVIDER, "mapping_key": "acme/web", "projects": [repo] }),
+    )
+    .await;
+    let (_, _, prepared) = f
+        .call(
+            Method::POST,
+            "/api/suggestions/prepare",
+            json!({ "provider_id": PROVIDER, "id": "a" }),
+        )
+        .await;
+    let project = prepared["project"]["path"].as_str().unwrap().to_string();
+    let (_, _, snapshot) = f.call(Method::GET, "/api/suggestions", Value::Null).await;
+    let occurrence = items_by_id(&snapshot)["a"]["trigger"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // A publish replaces the occurrence at the same id.
+    f.seed_item("a", Some("acme/web"), "99");
+    let body = serde_json::from_value(json!({ "provider_id": PROVIDER, "id": "a" })).unwrap();
+    let response = super::suggestions::start_suggestion_with(
+        &f.state,
+        Ok(axum::Json(body)),
+        Some(crate::plugin::suggestions::AutoOrigin {
+            criterion: "assigned".into(),
+            project_path: project,
+            attempt: None,
+            occurrence: Some(occurrence),
+        }),
+        None,
+    )
+    .await;
+    let (status, answer) = super::suggestions::response_json(response).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(answer["error"], "stale_suggestion");
     assert!(f.state.instances.read().await.is_empty(), "nothing started");
 }

@@ -102,6 +102,36 @@ pub fn claim_auto(
     Ok(claim_auto_attempt(conn, profile, provider_id, item_id)?.is_some())
 }
 
+/// Claims the attempt for `selected`, the suggestion the sweep saw, only while
+/// the store still holds that exact item and it is still a candidate. `None`
+/// when the occurrence changed, was dismissed or linked, or was attempted.
+pub fn claim_auto_occurrence(
+    conn: &Connection,
+    profile: &str,
+    provider: &Provider,
+    criterion: &str,
+    selected: &Suggestion,
+) -> anyhow::Result<Option<i64>> {
+    let tx = conn.unchecked_transaction()?;
+    if selected.criterion != criterion
+        || find_item(conn, profile, provider, &selected.id)? != Some(selected.clone())
+    {
+        return Ok(None);
+    }
+    for table in [
+        "suggestion_dismissals",
+        "suggestion_links",
+        "suggestion_auto_started",
+    ] {
+        if table_has_state(conn, table, profile, &provider.id, &selected.id)? {
+            return Ok(None);
+        }
+    }
+    let attempt = claim_auto_attempt(&tx, profile, &provider.id, &selected.id)?;
+    tx.commit()?;
+    Ok(attempt)
+}
+
 fn current_item_id(
     conn: &Connection,
     profile: &str,
@@ -459,6 +489,7 @@ mod tests {
                 criterion: criterion.to_string(),
                 project_path: "/repos/acme".to_string(),
                 attempt: None,
+                occurrence: None,
             });
             claim_link(
                 &conn,
@@ -485,6 +516,38 @@ mod tests {
         // The provider stops publishing the item; its Session keeps the slot.
         publish(&conn, "p", &[]);
         assert_eq!(auto_counted(&conn, "assigned"), sessions);
+    }
+
+    #[test]
+    fn a_claim_revalidates_the_selected_occurrence_and_its_candidate_state() {
+        let conn = store();
+        let p = provider();
+        publish(&conn, "p", &[item("a", "assigned")]);
+        let selected = auto_candidates(&conn, "p", &p, "assigned")
+            .unwrap()
+            .pop()
+            .unwrap();
+        let mut changed = item("a", "assigned");
+        changed.draft.prompt = "Other".into();
+        publish(&conn, "p", &[changed]);
+        assert!(claim_auto_occurrence(&conn, "p", &p, "assigned", &selected)
+            .unwrap()
+            .is_none());
+        publish(&conn, "p", &[item("a", "assigned")]);
+        let selected = auto_candidates(&conn, "p", &p, "assigned")
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert!(set_dismissed(&conn, "p", &p, "a", true, DismissScope::Item, None).unwrap());
+        assert!(claim_auto_occurrence(&conn, "p", &p, "assigned", &selected)
+            .unwrap()
+            .is_none());
+        let attempted: i64 = conn
+            .query_row("SELECT COUNT(*) FROM suggestion_auto_started", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(attempted, 0);
     }
 
     fn auto_counted(conn: &Connection, criterion: &str) -> Vec<String> {

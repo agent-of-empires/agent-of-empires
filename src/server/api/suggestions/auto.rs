@@ -541,9 +541,21 @@ async fn sweep_criterion(
             continue;
         }
         // Recorded before the create: a crash or a failed create must not start it twice.
-        let (provider_id, id) = (provider.id.clone(), item.id.clone());
+        // The claim rechecks the exact occurrence the sweep selected, so a
+        // publish between admission and claim cannot spend it on another item.
+        let occurrence = suggestions::trigger_hash(&item);
+        let selected = item.clone();
+        let claim_provider = provider.clone();
+        let claim_criterion = criterion.to_string();
         let attempt = run(host, move |conn, profile| {
-            suggestions::claim_auto_attempt(conn, profile, &provider_id, &id).unwrap_or(None)
+            suggestions::claim_auto_occurrence(
+                conn,
+                profile,
+                &claim_provider,
+                &claim_criterion,
+                &selected,
+            )
+            .unwrap_or(None)
         })
         .await
         .flatten();
@@ -559,6 +571,7 @@ async fn sweep_criterion(
                 criterion: criterion.to_string(),
                 project_path: project_path.clone(),
                 attempt: Some(attempt),
+                occurrence: Some(occurrence),
             });
         let response = super::start_suggestion_with(
             state,

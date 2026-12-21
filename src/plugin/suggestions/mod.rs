@@ -43,6 +43,7 @@ const MAX_PREVIOUS_IDS: usize = 32;
 pub const MAX_MAPPING_PROJECTS: usize = 16;
 
 /// An active plugin that declares `[suggestions]` and has a worker.
+#[derive(Clone)]
 pub struct Provider {
     pub id: String,
     pub name: String,
@@ -117,7 +118,7 @@ struct Occurrence<'a> {
 
 /// Identifies the published occurrence of an item. A trigger-scoped dismissal
 /// holds while this stays the same.
-pub(crate) fn trigger_hash(item: &Suggestion) -> String {
+pub fn trigger_hash(item: &Suggestion) -> String {
     use sha2::{Digest, Sha256};
     let occurrence = Occurrence {
         title: &item.title,
