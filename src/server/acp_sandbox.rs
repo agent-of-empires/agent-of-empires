@@ -357,7 +357,7 @@ case "$1" in
     exec) exit 1 ;;
     run)
         shift
-        name= workdir= generation= agent= fingerprint=
+        name= workdir= generation= agent= fingerprint= binding=
         while [ "$#" -gt 0 ]; do
             case "$1" in
                 --name) name=$2; shift 2 ;;
@@ -367,6 +367,7 @@ case "$1" in
                         com.agent-of-empires.sandbox-store-generation=*) generation=${2#*=} ;;
                         com.agent-of-empires.agent-tool=*) agent=${2#*=} ;;
                         com.agent-of-empires.mount-fingerprint=*) fingerprint=${2#*=} ;;
+                        com.agent-of-empires.provider-binding=*) binding=${2#*=} ;;
                         com.agent-of-empires.workspace-root=*) wsroot=${2#*=} ;;
                     esac
                     shift 2 ;;
@@ -386,6 +387,7 @@ case "$1" in
         printf '%s' "$generation" > "$resource/generation"
         printf '%s' "$agent" > "$resource/agent"
         printf '%s' "$fingerprint" > "$resource/fingerprint"
+        printf '%s' "$binding" > "$resource/binding"
         if [ -n "${wsroot+x}" ]; then printf '%s' "$wsroot" > "$resource/root"; fi
         printf '%s' true > "$resource/running"
         printf '%s\n' "$id"
@@ -407,6 +409,7 @@ case "$1" in
                 *agent-tool*) cat "$resource/agent" ;;
                 *mount-fingerprint*) cat "$resource/fingerprint" ;;
                 *shared-credential-mounts*) cat "$resource/shared" 2>/dev/null || true ;;
+                *provider-binding*) cat "$resource/binding" 2>/dev/null || true ;;
                 '{{json .Config.Labels}}')
                     if [ -e "$resource/root" ]; then
                         printf '{"com.agent-of-empires.workspace-root":"%s"}\n' "$(cat "$resource/root")"

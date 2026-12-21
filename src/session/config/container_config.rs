@@ -2910,6 +2910,82 @@ impl<'a> ContainerAgentSelection<'a> {
         self.selected_agent = selected_agent;
         self
     }
+
+    /// The provider in effect for a container of this selection, the agent that declares
+    /// it, and the mounts it grants, as [`build_container_config`] applies them.
+    fn provider_grant(
+        &self,
+        sandbox_info: &SandboxInfo,
+        session: &super::SessionConfig,
+        home: &Path,
+    ) -> ProviderGrant {
+        let providers = match self.provider_agent {
+            Some(agent) => {
+                crate::plugin::agent_integration::session_agent_providers(agent, None, session)
+            }
+            None => crate::plugin::agent_integration::session_agent_providers(
+                self.tool,
+                self.command,
+                session,
+            ),
+        };
+        let effective = crate::session::environment::effective_provider(
+            &providers,
+            sandbox_info.provider.as_deref(),
+        );
+        let mounts = provider_mounts(
+            effective.map(|(provider, _)| provider),
+            home,
+            crate::containers::get_container_runtime().supports_read_only_volumes(),
+        );
+        let binding = provider_binding(self.provider_agent.unwrap_or(self.tool), effective);
+        ProviderGrant {
+            providers,
+            mounts,
+            binding,
+        }
+    }
+}
+
+struct ProviderGrant {
+    providers: Vec<aoe_plugin_api::agent_integration::AgentProvider>,
+    mounts: Vec<VolumeMount>,
+    binding: String,
+}
+
+/// The provider binding [`build_container_config`] labels a container of `agent_selection`
+/// with, which a container must carry to be reused.
+pub(crate) fn container_provider_binding(
+    agent_selection: &ContainerAgentSelection<'_>,
+    sandbox_info: &SandboxInfo,
+    session: &super::SessionConfig,
+) -> Result<String> {
+    let home = dirs::home_dir().ok_or_else(|| anyhow::anyhow!("Could not find home directory"))?;
+    Ok(agent_selection
+        .provider_grant(sandbox_info, session, &home)
+        .binding)
+}
+
+/// What a container built for `agent` takes from the provider in effect: empty with none,
+/// else a digest of the agent and the provider, so another agent's container is not reused.
+fn provider_binding(
+    agent: &str,
+    provider: Option<(&aoe_plugin_api::agent_integration::AgentProvider, bool)>,
+) -> String {
+    use sha2::{Digest, Sha256};
+    let Some((provider, _)) = provider else {
+        return String::new();
+    };
+    let mut digest = Sha256::new();
+    for value in [agent, provider.id.as_str()] {
+        digest.update((value.len() as u64).to_le_bytes());
+        digest.update(value.as_bytes());
+    }
+    digest
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 /// A `volume_ignores` entry containing glob metacharacters is expanded against the
@@ -3677,19 +3753,10 @@ pub(crate) fn build_container_config(
 
     let sandbox_config = launch_config.sandbox();
 
-    let providers = match agent_selection.provider_agent {
-        Some(agent) => crate::plugin::agent_integration::session_agent_providers(
-            agent,
-            None,
-            profile_session_config,
-        ),
-        None => crate::plugin::agent_integration::session_agent_providers(
-            agent_selection.tool,
-            agent_selection.command,
-            profile_session_config,
-        ),
-    };
-    let mut environment = collect_environment(sandbox_config, sandbox_info, &providers);
+    let provider_grant =
+        agent_selection.provider_grant(sandbox_info, profile_session_config, &home);
+    let mut environment =
+        collect_environment(sandbox_config, sandbox_info, &provider_grant.providers);
     // Pin the home used to place agent hooks. Container images may declare a
     // different ENV HOME, so absence is not proof that `/root` is effective.
     if !environment.iter().any(|entry| entry.key() == "HOME") {
@@ -3765,15 +3832,7 @@ pub(crate) fn build_container_config(
         }
     }
 
-    let provider = crate::session::environment::effective_provider(
-        &providers,
-        sandbox_info.provider.as_deref(),
-    );
-    volumes.extend(provider_mounts(
-        provider.map(|(provider, _)| provider),
-        &home,
-        crate::containers::get_container_runtime().supports_read_only_volumes(),
-    ));
+    volumes.extend(provider_grant.mounts);
 
     // Bind only the resolved agent's config, including declared custom roots.
     let declared_config_dir =
@@ -4333,6 +4392,7 @@ pub(crate) fn build_container_config(
         identity_publisher_installed,
         shared_credential_mounts,
         agent_tool: agent_identity(agent_selection.tool, config_tool),
+        provider_binding: provider_grant.binding,
         workspace_root_identity: None,
         run_policy: RunPolicy {
             privileged: sandbox_config.privileged,

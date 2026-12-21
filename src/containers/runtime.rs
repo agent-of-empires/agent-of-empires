@@ -819,6 +819,15 @@ impl ContainerRuntime {
         )
     }
 
+    /// A container without the label was built with no provider in effect.
+    pub fn provider_binding_matches(&self, name: &str, expected: &str) -> Result<Option<bool>> {
+        self.label_matches(
+            name,
+            crate::containers::container_interface::PROVIDER_BINDING_LABEL,
+            |value| value.unwrap_or_default() == expected,
+        )
+    }
+
     pub fn shared_credential_mounts_match(
         &self,
         name: &str,

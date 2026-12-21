@@ -207,6 +207,9 @@ pub struct ContainerConfig {
     pub shared_credential_mounts: Vec<String>,
     /// Labelled at create so a container reused after a tool swap can be told apart.
     pub agent_tool: String,
+    /// Labelled at create, when not empty, so a container built for another agent's
+    /// provider is not reused.
+    pub provider_binding: String,
     /// Labelled at create so the container carries the root it was built against
     /// through an interrupted publication and any later adoption.
     pub workspace_root_identity: Option<crate::session::DirectoryIdentity>,
@@ -217,6 +220,8 @@ pub(crate) const SHARED_CREDENTIAL_MOUNTS_LABEL: &str =
     "com.agent-of-empires.shared-credential-mounts";
 
 pub(crate) const AGENT_TOOL_LABEL: &str = "com.agent-of-empires.agent-tool";
+
+pub(crate) const PROVIDER_BINDING_LABEL: &str = "com.agent-of-empires.provider-binding";
 
 /// The workspace root's `dev:ino` when the container was created.
 pub(crate) const WORKSPACE_ROOT_LABEL: &str = "com.agent-of-empires.workspace-root";
