@@ -25,6 +25,7 @@ import {
   exclusiveRestore,
   getDraftAttachments,
   getScheduleAttempt,
+  setDraft,
   notifyAttachmentRestoreFailure,
   setDraftAttachments,
 } from "../../lib/acpDrafts";
@@ -43,7 +44,7 @@ import { useAgentProfile } from "../../lib/agentProfileContext";
 import { canOfferEarlier, earlierAction } from "../../lib/historyScroll";
 import { reportInfo } from "../../lib/toastBus";
 import { activityToThreadMessages, clearFoldGeneration } from "./activityMessages";
-import { withOptimisticRows, withoutDismissedLabels } from "./optimisticRows";
+import { withOptimisticRows, withoutDismissedLabels, withoutPutBack } from "./optimisticRows";
 import { useCancelEscalation } from "./useCancelEscalation";
 
 type Session = ReturnType<typeof useAcpSession>;
@@ -215,11 +216,14 @@ export function AcpRuntime({
 
   const displayActivity = useMemo(
     () =>
-      withOptimisticRows(
-        acp.state.activity,
-        withoutDismissedLabels(windowedActivity, acp.state.dismissedLabels),
-        acp.state.optimisticRows,
-        hasMoreOlder,
+      withoutPutBack(
+        withOptimisticRows(
+          acp.state.activity,
+          withoutDismissedLabels(windowedActivity, acp.state.dismissedLabels),
+          acp.state.optimisticRows,
+          hasMoreOlder,
+        ),
+        acp.state.dismissedLabels,
       ),
     [windowedActivity, acp.state.dismissedLabels, acp.state.optimisticRows, acp.state.activity, hasMoreOlder],
   );
@@ -236,6 +240,7 @@ export function AcpRuntime({
     keepNotSent,
     showSendFailure,
     dismissLabelledPrompt,
+    removeLabelledPrompt,
   } = acp;
   const composerFieldRef = useRef<ComposerField | null>(null);
   useEffect(
@@ -271,15 +276,23 @@ export function AcpRuntime({
       const row = displayActivity.find((r) => r.id === id && r.kind === "user_prompt");
       const owner = row && composerAcceptingRestore(sessionId, row.text);
       if (!row || !owner) return "busy" as const;
-      // A file is still in memory as a data URL; one read back after a reload, or from the Daemon, isn't.
-      const files = (row.attachments ?? []).flatMap((a) => {
+      // A landed server row the Daemon didn't label shows this browser's attempt, which may still hold the bytes. A
+      // file is in memory as a data URL; one read back after a reload, or from the Daemon, isn't.
+      const browser = acp.state.optimisticRows.find((r) => r.id === id && r.notSent);
+      const from = browser?.attachments?.length ? browser : row;
+      const files = (from.attachments ?? []).flatMap((a) => {
         const data = /^data:[^;,]+;base64,(.*)$/.exec(a.url)?.[1];
         return data === undefined ? [] : [{ kind: a.kind, mimeType: a.mimeType, name: a.name, dataB64: data }];
       });
-      const notKept = (row.attachments?.length ?? 0) - files.length + (row.attachmentsNotKept ?? 0);
+      const notKept = (from.attachments?.length ?? 0) - files.length + (from.attachmentsNotKept ?? 0);
       owner.field.current!.load(row.text);
       if (files.length > 0) owner.setAttachments(files);
-      dismissLabelledPrompt(id, attempt, browserLabel);
+      // The row stays as the copy to retry from until the draft and its files are stored. Storing the text now also
+      // makes another tab's Put back find the box taken.
+      const textStored = setDraft(sessionId, row.text);
+      void (files.length > 0 ? getDraftAttachments(sessionId) : Promise.resolve([])).then((stored) => {
+        if (textStored && (stored?.length ?? 0) >= files.length) removeLabelledPrompt(id, attempt, browserLabel);
+      });
       // Timed: on a phone a toast sits over Send, and the text just put back is ready to send.
       if (notKept > 0)
         reportInfo(
@@ -289,7 +302,7 @@ export function AcpRuntime({
         );
       return "put" as const;
     },
-    [displayActivity, sessionId, dismissLabelledPrompt],
+    [displayActivity, acp.state.optimisticRows, sessionId, removeLabelledPrompt],
   );
 
   const visiblyBusy = isVisiblyBusy(acp.state);
