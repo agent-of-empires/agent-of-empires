@@ -39,13 +39,14 @@ fn visible_rows(capture: &str, height: usize) -> &str {
 
 /// Core's input checks for an owned Session over the visible rows of the frame `plan` read: a
 /// dialog it reads as waiting refuses input whatever the declared `status`, and its prompt box
-/// counts when the declared read is idle.
+/// counts when the declared read is idle. `height` is the pane height the caller read once, so
+/// every check of one read agrees on the rows.
 fn owned_input_status(
     plan: &tmux::DetectionPlan,
     status: Option<(Option<Status>, &'static str)>,
     fresh: Option<&str>,
     capture: (&str, usize),
-    pane: &str,
+    height: Option<usize>,
 ) -> Option<(Option<Status>, &'static str)> {
     let (frame, lines) = match fresh {
         Some(fresh) => (fresh, plan.capture_policy().scope.lines()),
@@ -54,7 +55,7 @@ fn owned_input_status(
     let visible = if lines == 0 {
         Some(frame)
     } else {
-        tmux::utils::pane_height_at(pane).map(|height| visible_rows(frame, height))
+        height.map(|height| visible_rows(frame, height))
     };
     let Some(rows) = visible else {
         // No visible rows to hand core: an owned Session's dialog check cannot run.
@@ -1020,7 +1021,21 @@ impl Instance {
         let manifest_tool: &str = if alias.is_empty() { &self.tool } else { &alias };
         let rules_tool = tmux::status_rules::detection_tool(profile, &self.tool, &self.detect_as);
         let plan = tmux::DetectionPlan::for_instance(self, profile, &rules_tool, manifest_tool)?;
-        self.detect_pane_with_plan(&plan, session, reuse, pane, for_input, dead)
+        let frame_lines = match reuse {
+            Some((_, lines)) if plan.capture_policy().scope.can_reuse(lines) => lines,
+            _ => plan.capture_policy().scope.lines(),
+        };
+        let height = pane
+            .filter(|_| for_input && frame_lines != 0)
+            .and_then(tmux::utils::pane_height_at);
+        self.detect_pane_with_plan(
+            &plan,
+            session,
+            reuse,
+            pane,
+            for_input.then_some(height),
+            dead,
+        )
     }
 
     /// The status an agent integration that owns this Session reports, with its rule.
@@ -1035,13 +1050,14 @@ impl Instance {
     }
 
     /// The read of [`Self::detect_pane_frame`] after its plan lookup, with the caller's `plan`.
+    /// `input_height` is the pane height read once, present only for a check before typing.
     fn detect_pane_with_plan(
         &self,
         plan: &tmux::DetectionPlan<'_>,
         session: &tmux::Session,
         reuse: Option<(&str, usize)>,
         pane: Option<&str>,
-        for_input: bool,
+        input_height: Option<Option<usize>>,
         dead: bool,
     ) -> Option<(Option<Status>, &'static str)> {
         let policy = plan.capture_policy();
@@ -1071,9 +1087,9 @@ impl Instance {
         let clean = tmux::utils::strip_ansi(content);
         let detection = plan.detect(&clean, &observation);
         let status = Some((detection.status, detection.rule));
-        match (for_input, reuse, pane) {
-            (true, Some(capture), Some(pane)) => {
-                owned_input_status(plan, status, fresh.as_deref(), capture, pane)
+        match (input_height, reuse, pane) {
+            (Some(height), Some(capture), Some(_)) => {
+                owned_input_status(plan, status, fresh.as_deref(), capture, height)
             }
             _ => status,
         }
@@ -1159,10 +1175,15 @@ impl Instance {
         };
         #[cfg(any(test, debug_assertions))]
         tmux::test_helpers::after_screen_captured(pane);
+        let height = if lines == 0 {
+            None
+        } else {
+            tmux::utils::pane_height_at(pane)
+        };
         let visible = if lines == 0 {
             Some(capture.as_str())
         } else {
-            tmux::utils::pane_height_at(pane).map(|height| visible_rows(&capture, height))
+            height.map(|height| visible_rows(&capture, height))
         };
         let input = if !tmux::detect::has_input_line(&self.input_line_tool()) {
             tmux::InputLine::Unknown
@@ -1177,7 +1198,7 @@ impl Instance {
                 session,
                 Some((&capture, lines)),
                 Some(pane),
-                true,
+                Some(height),
                 dead,
             )
         });
