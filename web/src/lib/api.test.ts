@@ -314,7 +314,11 @@ const requestCases: RequestCase[] = [
   [
     "POST /api/sessions/s1/queue/q1/keep",
     () => api.keepServerQueuedPrompt("s1", "q1", ["t1"]),
-    { body: { removals: ["t1"] }, respond: json({ queued: true }), result: true },
+    {
+      body: { removals: ["t1"] },
+      respond: json({ queued: true, cleared: false }),
+      result: { queued: true, cleared: false },
+    },
   ],
   ["GET /api/devices", () => api.fetchDevices()],
   ["DELETE /api/login/sessions/sess%2F1", () => api.revokeDevice("sess/1"), { result: true }],
@@ -1067,14 +1071,19 @@ describe("removeServerQueuedPrompt", () => {
     expect(await remove()).toBe("withdrawn");
   });
 
-  it("reads keep's answer, and a missing row as not queued", async () => {
+  it("reads keep's answer, and anything else as a failure", async () => {
     const keep = () => api.keepServerQueuedPrompt("s1", "q1", ["t1"]);
-    fetchSpy.mockResolvedValueOnce(json({ queued: false }));
-    expect(await keep()).toBe(false);
-    fetchSpy.mockResolvedValueOnce(new Response("not found", { status: 404 }));
-    expect(await keep()).toBe(false);
-    fetchSpy.mockResolvedValueOnce(new Response("busy", { status: 503 }));
-    expect(await keep()).toBe("failed");
+    fetchSpy.mockResolvedValueOnce(json({ queued: false, cleared: true }));
+    expect(await keep()).toEqual({ queued: false, cleared: true });
+    for (const response of [
+      new Response("not found", { status: 404 }),
+      new Response(null, { status: 405 }),
+      new Response("<!doctype html>", { status: 200 }),
+      json({}),
+    ]) {
+      fetchSpy.mockResolvedValueOnce(response);
+      expect(await keep()).toBe("failed");
+    }
     fetchSpy.mockRejectedValueOnce(new TypeError("offline"));
     expect(await keep()).toBe("failed");
   });

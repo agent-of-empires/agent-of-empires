@@ -2539,17 +2539,19 @@ export async function removeServerQueuedPrompt(
 
 /**
  * Withdraw unanswered removals of one row (POST /queue/{id}/keep). Once it answers, none of
- * them can change the row; the answer says whether the row is still queued.
+ * them can change anything; `cleared` says a removal took the row out of the queue.
  */
 export async function keepServerQueuedPrompt(
   sessionId: string,
   promptId: string,
   removals: readonly string[],
-): Promise<boolean | "failed"> {
+): Promise<{ queued: boolean; cleared: boolean } | "failed"> {
   try {
     const response = await fetch(`${queuePath(sessionId, promptId)}/keep`, jsonInit("POST", { removals }));
-    if (response.ok) return ((await response.json()) as { queued?: unknown }).queued === true;
-    return response.status === 404 ? false : "failed";
+    if (!response.ok) return "failed";
+    const { queued, cleared } = (await response.json()) as { queued?: unknown; cleared?: unknown };
+    // A Daemon without this route answers something else.
+    return typeof queued === "boolean" ? { queued, cleared: cleared === true } : "failed";
   } catch {
     return "failed";
   }
