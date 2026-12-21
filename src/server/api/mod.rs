@@ -542,6 +542,11 @@ mod tests {
             ],
         ),
         (
+            "sessions/restart_all.rs",
+            include_str!("sessions/restart_all.rs"),
+            &["restart_all_sessions"],
+        ),
+        (
             "sessions/rename.rs",
             include_str!("sessions/rename.rs"),
             &[
@@ -2124,6 +2129,7 @@ mod tests {
             (Method::POST, "/api/sessions/missing/trash"),
             (Method::POST, "/api/plugins/commands/missing/invoke"),
             (Method::POST, "/api/sessions/empty-trash"),
+            (Method::POST, "/api/sessions/restart-all"),
             (Method::POST, "/api/groups"),
             (Method::PATCH, "/api/groups"),
             (Method::DELETE, "/api/groups"),
