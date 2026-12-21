@@ -11,8 +11,8 @@ workflows:
     '.github/workflows/cachix-push.yml':
         - 'actions/checkout@v7.0.1'
         - 'actions/github-script@v9.0.0'
-        - 'cachix/cachix-action@v17'
-        - 'nixbuild/nix-quick-install-action@v35'
+        - 'cachix/cachix-action@v18'
+        - 'nixbuild/nix-quick-install-action@v36'
         - 'runs-on/action@v2.7.1'
     '.github/workflows/cancel-obsolete-queue-runs.yml':
         - 'actions/checkout@v7.0.1'
@@ -26,7 +26,7 @@ workflows:
         - 'dtolnay/rust-toolchain@master'
         - 'embarkstudios/cargo-deny-action@v2.1.5'
         - 'kunobi-ninja/kache-action@v1'
-        - 'nixbuild/nix-quick-install-action@v35'
+        - 'nixbuild/nix-quick-install-action@v36'
         - 'runs-on/action@v2.7.1'
     '.github/workflows/codeql.yml':
         - 'actions/checkout@v7.0.1'
@@ -77,10 +77,10 @@ workflows:
     '.github/workflows/nix-npm-hash-fix-pr.yml':
         - 'actions/checkout@v7.0.1'
         - 'actions/upload-artifact@v7.0.2'
-        - 'nixbuild/nix-quick-install-action@v35'
+        - 'nixbuild/nix-quick-install-action@v36'
     '.github/workflows/nix-npm-hash.yml':
         - 'actions/checkout@v7.0.1'
-        - 'nixbuild/nix-quick-install-action@v35'
+        - 'nixbuild/nix-quick-install-action@v36'
     '.github/workflows/pr-template-check.yml':
         - 'actions/github-script@v9.0.0'
     '.github/workflows/pr-title-check.yml':
@@ -186,9 +186,9 @@ dependencies:
         commit: 'sha1-dc15517bef6b1d2dbba9c6871a971c61ecfbc08e'
         owner_id: 57468012
         repo_id: 220391287
-    'cachix/cachix-action@v17':
-        ref: 'v17'
-        commit: 'sha1-38b082610b782e7e93e209c35fd730d399dee866'
+    'cachix/cachix-action@v18':
+        ref: 'v18'
+        commit: 'sha1-982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d'
         owner_id: 36824654
         repo_id: 211717886
     'cargo-bins/cargo-binstall@4d49f1d1ac88532b821c23d8f99c7ead3753d536':
@@ -258,9 +258,9 @@ dependencies:
         commit: 'sha1-061011817fd04b0e460f79d6bb3c115b1fc8f029'
         owner_id: 227648351
         repo_id: 1159487598
-    'nixbuild/nix-quick-install-action@v35':
-        ref: 'v35'
-        commit: 'sha1-9f63be77f412a248c9d9a65a4c82cf066cdf8f0c'
+    'nixbuild/nix-quick-install-action@v36':
+        ref: 'v36'
+        commit: 'sha1-e0ea8f6061c766e5c1d927cea8be769a1c5108a9'
         owner_id: 60610456
         repo_id: 296639338
     'oven-sh/setup-bun@v2.2.0':
