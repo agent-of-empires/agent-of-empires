@@ -167,6 +167,7 @@ fn claim_context_reset(
                     if !newer {
                         instance.acp_session_id = None;
                         instance.fork_pending = None;
+                        instance.fork_children = None;
                         if reset.retired_import {
                             instance.import_pending = None;
                         }

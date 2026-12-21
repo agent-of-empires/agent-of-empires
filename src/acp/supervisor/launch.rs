@@ -928,11 +928,16 @@ impl<S: BroadcastSink> Supervisor<S> {
         }) {
             self.publish_rate_limit_auto_resumed(session_id, resets_at, true);
         }
+        let fork_launch = matches!(
+            &kind,
+            WorkerKind::Runner { spawn_config } if spawn_config.fork_from.is_some()
+        );
         let drain_task = self.start_drain_task(
             session_id.to_string(),
             lease.clone(),
             inbound,
             context_reset,
+            fork_launch,
         );
         let client_for_resume =
             (!resumable.is_empty() || !open_tasks.is_empty()).then(|| Arc::clone(&client));
@@ -1570,7 +1575,6 @@ fn stop_refusal(
     }
 }
 
-#[track_caller]
 /// Keep the roster a pending fork launches with, so adopting its runner reuses it.
 fn record_fork_children(
     profile: &str,
@@ -1589,6 +1593,7 @@ fn record_fork_children(
     })
 }
 
+#[track_caller]
 fn admission_error(error: anyhow::Error, session_id: &str) -> SupervisorError {
     if let Some(blocked) = error.downcast_ref::<crate::session::StartBlocked>() {
         SupervisorError::Blocked(*blocked)

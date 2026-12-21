@@ -1270,7 +1270,7 @@ inherits-claude = "claude"
         sup.test_insert_worker("s-1").await;
         let lease = sup.running_lease("s-1").unwrap();
         let (events, inbound) = tokio::sync::mpsc::channel(1);
-        let drain = sup.start_drain_task("s-1".into(), lease, inbound, None);
+        let drain = sup.start_drain_task("s-1".into(), lease, inbound, None, false);
         events
             .send(Event::AgentMessageChunk {
                 text: "hi".into(),

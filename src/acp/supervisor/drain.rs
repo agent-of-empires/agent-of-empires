@@ -44,6 +44,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         lease: Lease,
         inbound: mpsc::Receiver<Event>,
         context_reset: Option<PendingContextReset>,
+        fork_launch: bool,
     ) -> JoinHandle<()> {
         let drain = Drain {
             session_id,
@@ -60,6 +61,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             rate_limit_wake: Arc::clone(&self.rate_limit_wake),
             pending_context_resets: Arc::clone(&self.pending_context_resets),
             context_reset,
+            fork_launch,
             respawned_in_place: Arc::clone(&self.respawned_in_place),
             recovery: None,
             #[cfg(test)]
@@ -92,6 +94,8 @@ struct Drain<S> {
     rate_limit_wake: Arc<tokio::sync::Notify>,
     pending_context_resets: SharedSet,
     context_reset: Option<PendingContextReset>,
+    /// A fork launch stores the children it replays before the session is assigned.
+    fork_launch: bool,
     respawned_in_place: SharedSet,
     recovery: Option<Recovery>,
     #[cfg(test)]
@@ -321,6 +325,7 @@ impl<S: BroadcastSink> Drain<S> {
                         if let WorkerKind::Runner { spawn_config } = &mut handle.kind {
                             spawn_config.stored_acp_session_id = None;
                             spawn_config.fork_from = None;
+                            spawn_config.fork_children.clear();
                         }
                     }
                     _ => {}
@@ -467,7 +472,12 @@ impl<S: BroadcastSink> Drain<S> {
                 // The assignment clears a fork's markers, so its children must be stored first.
                 let mut failure = (!children.drain(..).all(Persisted::wait))
                     .then(|| "Could not store the fork's subagent children".to_string());
-                if let Some(pending) = self.context_reset.take().filter(|_| failure.is_none()) {
+                let pending = if failure.is_none() {
+                    self.context_reset.take()
+                } else {
+                    None
+                };
+                if let Some(pending) = pending {
                     let mut reset = Event::SessionContextReset {
                         reason: pending.reason,
                     };
@@ -519,7 +529,8 @@ impl<S: BroadcastSink> Drain<S> {
                     return (end, rate_limit_write);
                 }
             }
-            let child = !established && matches!(event, Event::SubagentUpdated { .. });
+            let child =
+                self.fork_launch && !established && matches!(event, Event::SubagentUpdated { .. });
             match self.publish_owned(lease, &mut event, child).await {
                 Ok(Some(receipt)) if child => children.push(receipt),
                 Ok(Some(receipt)) => rate_limit_write = Some(receipt),
@@ -2017,14 +2028,14 @@ mod tests {
         supervisor.test_remove_worker(id).await;
         let replacement = supervisor.test_install_stdio(id).await;
         assert_ne!(old, replacement);
-        let old_drain = supervisor.start_drain_task(id.into(), old.clone(), inbound, None);
+        let old_drain = supervisor.start_drain_task(id.into(), old.clone(), inbound, None, false);
         tokio::time::timeout(Duration::from_secs(5), old_drain)
             .await
             .unwrap()
             .unwrap();
         let (closed, inbound) = mpsc::channel(1);
         drop(closed);
-        let empty_old_drain = supervisor.start_drain_task(id.into(), old, inbound, None);
+        let empty_old_drain = supervisor.start_drain_task(id.into(), old, inbound, None, false);
         tokio::time::timeout(Duration::from_secs(5), empty_old_drain)
             .await
             .unwrap()
@@ -2051,7 +2062,8 @@ mod tests {
         assert!(supervisor.take_startup_failures().is_empty());
 
         let (events, inbound) = mpsc::channel(4);
-        let drain = supervisor.start_drain_task(id.into(), replacement.clone(), inbound, None);
+        let drain =
+            supervisor.start_drain_task(id.into(), replacement.clone(), inbound, None, false);
         events
             .send(crate::acp::state::test_support::prompt("explicit request"))
             .await
@@ -2121,7 +2133,7 @@ mod tests {
         lease.record_scope(record.scope.clone());
         let intent = worker_registry::request_stop(&record).unwrap();
         let (tx, rx) = mpsc::channel(4);
-        let drain = sup.start_drain_task(id.into(), lease, rx, None);
+        let drain = sup.start_drain_task(id.into(), lease, rx, None, false);
         drop(tx);
         tokio::time::timeout(Duration::from_secs(5), drain)
             .await
@@ -2173,7 +2185,7 @@ mod tests {
                 sup.test_install_runner(id, config, identity).await
             };
             let (tx, rx) = mpsc::channel(4);
-            let drain = sup.start_drain_task(id.into(), lease, rx, None);
+            let drain = sup.start_drain_task(id.into(), lease, rx, None, false);
             tx.send(Event::AcpSessionAssigned {
                 acp_session_id: "native-context".into(),
             })
@@ -2215,7 +2227,7 @@ mod tests {
         let lease = sup.test_install_runner(id, config, None).await;
         assert_eq!(sup.worker_state(id).await, AcpWorkerState::Running);
         let (sender, inbound) = mpsc::channel(4);
-        let drain = sup.start_drain_task(id.into(), lease, inbound, None);
+        let drain = sup.start_drain_task(id.into(), lease, inbound, None, false);
         drop(sender);
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while sup.worker_state(id).await != AcpWorkerState::Resuming {
@@ -2311,7 +2323,7 @@ mod tests {
                 .test_install_handle(id, client, WorkerKind::Attached, None)
                 .await;
             let (inbound_tx, inbound_rx) = mpsc::channel::<Event>(16);
-            let drain = sup.start_drain_task(id.into(), lease, inbound_rx, None);
+            let drain = sup.start_drain_task(id.into(), lease, inbound_rx, None, false);
             inbound_tx
                 .send(Event::AcpSessionAssigned {
                     acp_session_id: "acp-1".into(),
@@ -2791,7 +2803,7 @@ mod tests {
             .test_install_handle(id, client, WorkerKind::Attached, None)
             .await;
         let (inbound_tx, inbound_rx) = mpsc::channel::<Event>(16);
-        let drain = sup.start_drain_task(id.into(), lease, inbound_rx, None);
+        let drain = sup.start_drain_task(id.into(), lease, inbound_rx, None, false);
         drop(inbound_tx);
         tokio::time::timeout(Duration::from_secs(5), drain)
             .await
@@ -2873,7 +2885,7 @@ mod tests {
         let sup = Supervisor::new(Arc::new(ChildWriteFails(sink.clone())));
         let (tx, rx) = mpsc::channel(4);
         let lease = sup.test_install_stdio(id).await;
-        let drain = sup.start_drain_task(id.into(), lease, rx, None);
+        let drain = sup.start_drain_task(id.into(), lease, rx, None, true);
         let subagent = serde_json::from_value(serde_json::json!({
             "session_id": "c1", "parent_session_id": "fork", "state": "idle"
         }))
@@ -2922,7 +2934,7 @@ mod tests {
             let sup = Supervisor::new(sink.clone());
             let (inbound_tx, inbound_rx) = mpsc::channel::<Event>(16);
             let lease = sup.test_install_stdio(id).await;
-            let drain = sup.start_drain_task(id.into(), lease, inbound_rx, None);
+            let drain = sup.start_drain_task(id.into(), lease, inbound_rx, None, false);
             for event in &events {
                 inbound_tx.send(event.clone()).await.unwrap();
             }
@@ -3076,7 +3088,7 @@ mod tests {
                 lease.set_carried_prompts(carried.clone());
             }
             let (inbound_tx, inbound_rx) = mpsc::channel::<Event>(16);
-            let drain = sup.start_drain_task(id.into(), lease, inbound_rx, None);
+            let drain = sup.start_drain_task(id.into(), lease, inbound_rx, None, false);
             inbound_tx
                 .send(Event::Stopped {
                     reason: "rate_limited".into(),
@@ -3139,6 +3151,7 @@ mod tests {
                 reason: "native content changed".into(),
                 transactions: vec!["missing-slot".into()],
             }),
+            false,
         );
         for sid in ["first", "second"] {
             sender
@@ -3193,7 +3206,7 @@ mod tests {
             )
             .await;
         let (inbound_tx, inbound_rx) = mpsc::channel::<Event>(4);
-        let drain = sup.start_drain_task("s-resp".into(), lease, inbound_rx, None);
+        let drain = sup.start_drain_task("s-resp".into(), lease, inbound_rx, None, false);
         drop(inbound_tx);
 
         tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
@@ -3267,7 +3280,7 @@ mod tests {
             )
             .await;
         let (inbound_tx, inbound_rx) = mpsc::channel::<Event>(4);
-        let drain = sup.start_drain_task("s-resp-delete".into(), lease, inbound_rx, None);
+        let drain = sup.start_drain_task("s-resp-delete".into(), lease, inbound_rx, None, false);
         drop(inbound_tx);
 
         tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
@@ -3379,7 +3392,7 @@ mod tests {
             )
             .await;
         let (inbound_tx, inbound_rx) = mpsc::channel::<Event>(4);
-        let drain = sup.start_drain_task("s-late-respawn".into(), lease, inbound_rx, None);
+        let drain = sup.start_drain_task("s-late-respawn".into(), lease, inbound_rx, None, false);
         drop(inbound_tx);
 
         // Paused time only advances once this task idles, so the teardown
@@ -3453,7 +3466,7 @@ mod tests {
             )
             .await;
         let (inbound_tx, inbound_rx) = mpsc::channel::<Event>(4);
-        let drain = sup.start_drain_task("s-respawn-kept".into(), lease, inbound_rx, None);
+        let drain = sup.start_drain_task("s-respawn-kept".into(), lease, inbound_rx, None, false);
         drop(inbound_tx);
 
         tokio::time::timeout(Duration::from_secs(5), drain)
@@ -3928,7 +3941,7 @@ exit 0
             reaped = sup.reap_user_stopped().await;
         } else {
             let (inbound_tx, inbound_rx) = mpsc::channel::<Event>(4);
-            let drain = sup.start_drain_task(id.clone(), lease, inbound_rx, None);
+            let drain = sup.start_drain_task(id.clone(), lease, inbound_rx, None, false);
             if row.runtime != "present" {
                 std::fs::remove_file(root.join("alive")).unwrap();
             }
@@ -4136,7 +4149,7 @@ exit 0
                 .test_install_runner(id, config, Some(attested_test_identity(4242, 0)))
                 .await;
             let (inbound_tx, inbound_rx) = mpsc::channel::<Event>(4);
-            let drain = sup.start_drain_task(id.into(), lease, inbound_rx, None);
+            let drain = sup.start_drain_task(id.into(), lease, inbound_rx, None, false);
             drop(inbound_tx);
 
             tokio::time::timeout(Duration::from_secs(5), drain)
@@ -4177,7 +4190,7 @@ exit 0
             .test_install_runner("s-trashed", config, Some(attested_test_identity(4242, 0)))
             .await;
         let (inbound_tx, inbound_rx) = mpsc::channel::<Event>(4);
-        let drain = sup.start_drain_task("s-trashed".into(), lease, inbound_rx, None);
+        let drain = sup.start_drain_task("s-trashed".into(), lease, inbound_rx, None, false);
         drop(inbound_tx);
 
         gate.entered.notified().await;
@@ -4390,7 +4403,7 @@ exit 0
             .test_install_runner("s-store", config, Some(RunnerIdentity::unattested(4242, 0)))
             .await;
         let (inbound_tx, inbound_rx) = mpsc::channel::<Event>(4);
-        let drain = sup.start_drain_task("s-store".into(), lease, inbound_rx, None);
+        let drain = sup.start_drain_task("s-store".into(), lease, inbound_rx, None, false);
         drop(inbound_tx);
 
         let launched = tokio::time::timeout(Duration::from_secs(5), config_rx.recv())
@@ -4628,7 +4641,7 @@ exit 0
         };
         // No recorded runner identity: same-runner recovery is unavailable.
         let lease = sup.test_install_handle(id, client, kind, None).await;
-        let drain = sup.start_drain_task(id.into(), lease, inbound, None);
+        let drain = sup.start_drain_task(id.into(), lease, inbound, None, false);
         tokio::time::timeout(Duration::from_secs(10), drain)
             .await
             .expect("drain settles after the fallback")
@@ -4661,6 +4674,7 @@ exit 0
             rate_limit_wake: Arc::clone(&supervisor.rate_limit_wake),
             pending_context_resets: Arc::clone(&supervisor.pending_context_resets),
             context_reset: None,
+            fork_launch: false,
             respawned_in_place: Arc::clone(&supervisor.respawned_in_place),
             recovery: None,
             #[cfg(test)]
@@ -5081,7 +5095,7 @@ exit 0
         } else {
             (inbound, startup_rx)
         };
-        let drain = sup.start_drain_task(id.into(), lease, drained, None);
+        let drain = sup.start_drain_task(id.into(), lease, drained, None, false);
         first.send_prompt("run the tests", &[]).await.unwrap();
         started_rx.await.unwrap();
         match case {

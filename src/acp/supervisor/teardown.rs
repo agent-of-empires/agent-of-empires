@@ -1994,7 +1994,7 @@ mod tests {
         for id in ["s-detach-first", "s-detach-second"] {
             let lease = supervisor.test_install_stdio(id).await;
             let (tx, rx) = tokio::sync::mpsc::channel(1);
-            let task = supervisor.start_drain_task(id.into(), lease.clone(), rx, None);
+            let task = supervisor.start_drain_task(id.into(), lease.clone(), rx, None, false);
             supervisor
                 .workers
                 .lock()

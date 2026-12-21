@@ -245,18 +245,30 @@ pub(super) async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> Re
                 };
                 // The launch records the fork's roster on disk, which the cache may not hold yet.
                 let fork = if fork_pending {
-                    let (profile, id) = (target.source_profile.clone(), id.clone());
-                    tokio::task::spawn_blocking(move || {
-                        let row = crate::session::Storage::new_unwatched(&profile)
-                            .and_then(|storage| storage.load())
-                            .ok()?
-                            .into_iter()
-                            .find(|row| row.id == id)?;
-                        Some((row.fork_pending?, row.fork_children?))
+                    let (profile, wanted) = (target.source_profile.clone(), id.clone());
+                    let row = tokio::task::spawn_blocking(move || {
+                        let rows = crate::session::Storage::new_unwatched(&profile)
+                            .and_then(|storage| storage.load())?;
+                        Ok::<_, anyhow::Error>(rows.into_iter().find(|row| row.id == wanted))
                     })
-                    .await
-                    .ok()
-                    .flatten()
+                    .await;
+                    match row {
+                        Ok(Ok(row)) => row.and_then(|row| {
+                            let from = row.fork_pending?;
+                            if row.fork_children.is_none() {
+                                tracing::warn!(target: "acp.supervisor", session = %id, "pending fork has no recorded roster; attaching with none");
+                            }
+                            Some((from, row.fork_children.unwrap_or_default()))
+                        }),
+                        Ok(Err(error)) => {
+                            tracing::warn!(target: "acp.supervisor", session = %id, "could not read the fork's roster; not attaching: {error:#}");
+                            return ResumeOutcome::Retry;
+                        }
+                        Err(error) => {
+                            tracing::warn!(target: "acp.supervisor", session = %id, "could not read the fork's roster; not attaching: {error}");
+                            return ResumeOutcome::Retry;
+                        }
+                    }
                 } else {
                     None
                 };
