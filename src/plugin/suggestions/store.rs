@@ -299,14 +299,6 @@ pub(crate) fn row_fingerprint(
     item_id: &str,
 ) -> rusqlite::Result<Option<String>> {
     match table {
-        "suggestion_dismissals" => conn
-            .query_row(
-                "SELECT trigger FROM suggestion_dismissals
-                 WHERE profile = ?1 AND provider_id = ?2 AND item_id = ?3",
-                params![profile, provider_id, item_id],
-                |row| row.get::<_, String>(0),
-            )
-            .optional(),
         "suggestion_links" => Ok(conn
             .query_row(
                 "SELECT holder, pending, started_via, started_prompt FROM suggestion_links

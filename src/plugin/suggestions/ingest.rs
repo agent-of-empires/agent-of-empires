@@ -140,8 +140,7 @@ fn item_renames(published: &[Suggestion]) -> Vec<(String, String)> {
     renames
 }
 
-const SINGLE_ROW_TABLES: [&str; 5] = [
-    "suggestion_dismissals",
+const SINGLE_ROW_TABLES: [&str; 4] = [
     "suggestion_links",
     "suggestion_auto_started",
     "suggestion_auto_skips",
@@ -237,15 +236,9 @@ fn apply_item_renames(
     if pairs.is_empty() {
         return Ok(());
     }
+    reconcile_dismissals(tx, profile, provider_id, &mut pairs, published_hashes)?;
     for table in SINGLE_ROW_TABLES {
-        reconcile_single_table(
-            tx,
-            profile,
-            provider_id,
-            table,
-            &mut pairs,
-            published_hashes,
-        )?;
+        reconcile_single_table(tx, profile, provider_id, table, &mut pairs)?;
     }
     reconcile_sessions(tx, profile, provider_id, &mut pairs)?;
     let mut batch: Option<i64> = None;
@@ -281,13 +274,99 @@ fn apply_item_renames(
     Ok(())
 }
 
+/// Merges each destination's own dismissal with those of its previous IDs
+/// once, keeping the best and dropping the rest, so a later restore cannot be
+/// undone by replaying the rename.
+fn reconcile_dismissals(
+    tx: &rusqlite::Transaction<'_>,
+    profile: &str,
+    provider_id: &str,
+    pairs: &mut [RenamePair],
+    published_hashes: &HashMap<String, String>,
+) -> rusqlite::Result<()> {
+    let old_ids: HashSet<String> = pairs
+        .iter()
+        .filter(|pair| pair.ledger.is_none())
+        .map(|pair| pair.old.clone())
+        .collect();
+    for pair in pairs.iter_mut() {
+        pair.blocked.remove("suggestion_dismissals");
+    }
+    if old_ids.is_empty() {
+        return Ok(());
+    }
+    let mut ids: BTreeSet<String> = BTreeSet::new();
+    for pair in pairs.iter().filter(|pair| pair.ledger.is_none()) {
+        ids.insert(pair.old.clone());
+        ids.insert(pair.new.clone());
+    }
+    let mut read = tx.prepare_cached(
+        "SELECT trigger FROM suggestion_dismissals
+         WHERE profile = ?1 AND provider_id = ?2 AND item_id = ?3",
+    )?;
+    let mut triggers: HashMap<String, String> = HashMap::new();
+    for id in &ids {
+        if let Some(trigger) = read
+            .query_row(params![profile, provider_id, id], |row| row.get(0))
+            .optional()?
+        {
+            triggers.insert(id.clone(), trigger);
+        }
+    }
+    // dest -> (rank, order, trigger)
+    let mut best: BTreeMap<String, (u8, usize, String)> = BTreeMap::new();
+    let mut consider = |dest: &str, trigger: &str, order: usize| {
+        let rank = if trigger.is_empty() {
+            0
+        } else if published_hashes.get(dest).map(String::as_str) == Some(trigger) {
+            1
+        } else {
+            2
+        };
+        if best
+            .get(dest)
+            .is_none_or(|(current_rank, current_order, _)| {
+                (rank, order) < (*current_rank, *current_order)
+            })
+        {
+            best.insert(dest.to_string(), (rank, order, trigger.to_string()));
+        }
+    };
+    for dest in &ids {
+        if !old_ids.contains(dest.as_str()) {
+            if let Some(trigger) = triggers.get(dest) {
+                consider(dest, trigger, 0);
+            }
+        }
+    }
+    for pair in pairs.iter().filter(|pair| pair.ledger.is_none()) {
+        if let Some(trigger) = triggers.get(&pair.old) {
+            consider(&pair.new, trigger, pair.order + 1);
+        }
+    }
+    let mut delete = tx.prepare_cached(
+        "DELETE FROM suggestion_dismissals
+         WHERE profile = ?1 AND provider_id = ?2 AND item_id = ?3",
+    )?;
+    for id in &ids {
+        delete.execute(params![profile, provider_id, id])?;
+    }
+    let mut insert = tx.prepare_cached(
+        "INSERT INTO suggestion_dismissals (profile, provider_id, item_id, trigger)
+         VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    for (dest, (_, _, trigger)) in best {
+        insert.execute(params![profile, provider_id, dest, trigger])?;
+    }
+    Ok(())
+}
+
 fn reconcile_single_table(
     tx: &rusqlite::Transaction<'_>,
     profile: &str,
     provider_id: &str,
     table: &str,
     pairs: &mut [RenamePair],
-    published_hashes: &HashMap<String, String>,
 ) -> rusqlite::Result<()> {
     let mut edges: Vec<MoveEdge> = Vec::new();
     for (index, pair) in pairs.iter_mut().enumerate() {
@@ -393,22 +472,7 @@ fn reconcile_single_table(
         }
         let mut chosen: Vec<usize> = Vec::new();
         for mut group in groups.into_values() {
-            group.sort_by_key(|&edge| {
-                let rank = if table == "suggestion_dismissals" {
-                    if edges[edge].fingerprint.is_empty() {
-                        0
-                    } else if published_hashes.get(&edges[edge].new)
-                        == Some(&edges[edge].fingerprint)
-                    {
-                        1
-                    } else {
-                        2
-                    }
-                } else {
-                    0
-                };
-                (rank, edges[edge].order)
-            });
+            group.sort_by_key(|&edge| edges[edge].order);
             let best = group[0];
             chosen.push(best);
             for &edge in &group[1..] {
@@ -1094,14 +1158,21 @@ mod tests {
 
         publish(&conn, "p", &[renamed("b", &["a"])]);
         assert_eq!(snap(&conn, "p")["items"][0]["dismissed"], true);
+        assert_eq!(
+            scalar::<i64>(
+                &conn,
+                "SELECT COUNT(*) FROM suggestion_dismissals WHERE item_id = 'b'"
+            ),
+            1
+        );
+        assert_eq!(
+            scalar::<i64>(
+                &conn,
+                "SELECT COUNT(*) FROM suggestion_dismissals WHERE item_id = 'a'"
+            ),
+            0
+        );
         for id in ["a", "b"] {
-            assert_eq!(
-                scalar::<i64>(
-                    &conn,
-                    &format!("SELECT COUNT(*) FROM suggestion_dismissals WHERE item_id = '{id}'")
-                ),
-                1
-            );
             assert_eq!(
                 scalar::<i64>(
                     &conn,
@@ -1250,22 +1321,34 @@ mod tests {
 
         publish(&conn, "p", &[renamed("c", &["a", "b"])]);
         publish(&conn, "p", &[renamed("c", &["a", "b"])]);
-        for table in ["suggestion_dismissals", "suggestion_auto_started"] {
-            assert_eq!(
-                scalar::<i64>(
-                    &conn,
-                    &format!("SELECT COUNT(*) FROM {table} WHERE item_id = 'c'")
-                ),
-                1
-            );
-            assert_eq!(
-                scalar::<i64>(
-                    &conn,
-                    &format!("SELECT COUNT(*) FROM {table} WHERE item_id IN ('a', 'b')")
-                ),
-                1
-            );
-        }
+        assert_eq!(
+            scalar::<i64>(
+                &conn,
+                "SELECT COUNT(*) FROM suggestion_dismissals WHERE item_id = 'c'"
+            ),
+            1
+        );
+        assert_eq!(
+            scalar::<i64>(
+                &conn,
+                "SELECT COUNT(*) FROM suggestion_dismissals WHERE item_id IN ('a', 'b')"
+            ),
+            0
+        );
+        assert_eq!(
+            scalar::<i64>(
+                &conn,
+                "SELECT COUNT(*) FROM suggestion_auto_started WHERE item_id = 'c'"
+            ),
+            1
+        );
+        assert_eq!(
+            scalar::<i64>(
+                &conn,
+                "SELECT COUNT(*) FROM suggestion_auto_started WHERE item_id IN ('a', 'b')"
+            ),
+            1
+        );
     }
 
     #[test]
@@ -1497,17 +1580,19 @@ mod tests {
         publish(&conn, "p", &[renamed("c", &["a", "b"])]);
         let snapshot = snap(&conn, "p");
         assert_eq!(snapshot["items"][0]["dismissed"], true);
+        for id in ["a", "b"] {
+            assert_eq!(
+                scalar::<i64>(
+                    &conn,
+                    &format!("SELECT COUNT(*) FROM suggestion_dismissals WHERE item_id = '{id}'")
+                ),
+                0
+            );
+        }
         assert_eq!(
             scalar::<i64>(
                 &conn,
-                "SELECT COUNT(*) FROM suggestion_dismissals WHERE item_id = 'b'"
-            ),
-            0
-        );
-        assert_eq!(
-            scalar::<i64>(
-                &conn,
-                "SELECT COUNT(*) FROM suggestion_dismissals WHERE item_id = 'a'"
+                "SELECT COUNT(*) FROM suggestion_dismissals WHERE item_id = 'c'"
             ),
             1
         );
@@ -1524,21 +1609,15 @@ mod tests {
         let snapshot = snap(&conn, "p");
         assert_eq!(snapshot["items"][0]["dismissed"], true);
         assert_eq!(snapshot["items"][0]["dismissal"], "item");
-        assert_eq!(
-            scalar::<i64>(
-                &conn,
-                "SELECT COUNT(*) FROM suggestion_dismissals WHERE item_id = 'a'"
-            ),
-            0
-        );
-        assert_eq!(
-            scalar::<i64>(
-                &conn,
-                "SELECT COUNT(*) FROM suggestion_dismissals WHERE item_id = 'b'"
-            ),
-            1,
-            "the alias that lost stays behind"
-        );
+        for id in ["a", "b"] {
+            assert_eq!(
+                scalar::<i64>(
+                    &conn,
+                    &format!("SELECT COUNT(*) FROM suggestion_dismissals WHERE item_id = '{id}'")
+                ),
+                0
+            );
+        }
 
         assert!(set_dismissed(&conn, "p", &p, "c", false, DismissScope::Item, None).unwrap());
         publish(&conn, "p", &[renamed("c", &["a", "b"])]);
@@ -1549,7 +1628,52 @@ mod tests {
                 &conn,
                 "SELECT COUNT(*) FROM suggestion_dismissals WHERE item_id = 'b'"
             ),
-            1
+            0
+        );
+    }
+
+    #[test]
+    fn renaming_into_a_dismissed_id_does_not_rehide_it_after_restore() {
+        let conn = store();
+        let p = provider();
+        publish(&conn, "p", &[item("a", "assigned"), item("c", "assigned")]);
+        assert!(set_dismissed(&conn, "p", &p, "a", true, DismissScope::Item, None).unwrap());
+        assert!(set_dismissed(&conn, "p", &p, "c", true, DismissScope::Item, None).unwrap());
+        publish(&conn, "p", &[renamed("c", &["a"])]);
+        assert_eq!(snap(&conn, "p")["items"][0]["dismissal"], "item");
+
+        assert!(set_dismissed(&conn, "p", &p, "c", false, DismissScope::Item, None).unwrap());
+        publish(&conn, "p", &[renamed("c", &["a"])]);
+        assert_eq!(snap(&conn, "p")["items"][0]["dismissed"], false);
+        assert_eq!(
+            scalar::<i64>(
+                &conn,
+                "SELECT COUNT(*) FROM suggestion_dismissals WHERE profile = 'p'"
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn outdated_destination_dismissal_yields_to_a_permanent_previous_dismissal() {
+        let conn = store();
+        let p = provider();
+        publish(&conn, "p", &[item("a", "assigned"), item("c", "assigned")]);
+        assert!(set_dismissed(&conn, "p", &p, "a", true, DismissScope::Item, None).unwrap());
+        assert!(set_dismissed(&conn, "p", &p, "c", true, DismissScope::Trigger, None).unwrap());
+
+        let mut updated = renamed("c", &["a"]);
+        updated.reason = "New comment".into();
+        publish(&conn, "p", &[updated]);
+        let snapshot = snap(&conn, "p");
+        assert_eq!(snapshot["items"][0]["dismissed"], true);
+        assert_eq!(snapshot["items"][0]["dismissal"], "item");
+        assert_eq!(
+            scalar::<i64>(
+                &conn,
+                "SELECT COUNT(*) FROM suggestion_dismissals WHERE item_id = 'a'"
+            ),
+            0
         );
     }
 
@@ -1714,9 +1838,9 @@ mod tests {
             PREVIOUS_IDS_API_VERSION - 1,
             vec![renamed("a", &["old"])],
         );
-        assert!(old_version
-            .unwrap_err()
-            .contains("previous_ids requires api_version >= 63"));
+        assert!(old_version.unwrap_err().contains(&format!(
+            "previous_ids requires api_version >= {PREVIOUS_IDS_API_VERSION}"
+        )));
         for (expected, previous) in [
             ("empty id", vec![" ".to_string()]),
             ("limited to 256", vec!["x".repeat(257)]),
