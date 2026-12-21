@@ -2,9 +2,9 @@
 //! NDJSON stream, one JSON-RPC frame per line.
 
 use super::ordering::{Arrival, ArrivalOrder};
-use super::{Envelope, EnvelopeError, LeaseVerb, ProxyHello, RunState};
+use super::{Envelope, EnvelopeError, LeaseVerb, Primitive, ProxyHello, RunState};
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::BufRead;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -41,6 +41,7 @@ pub fn lint(reader: impl BufRead, opts: LintOptions) -> Vec<Finding> {
         })
     };
     let mut hello_line: Option<usize> = None;
+    let mut handles: Option<BTreeSet<Primitive>> = None;
     // The whole update, so a reused key on a different tool call is caught.
     let mut keys: HashMap<String, serde_json::Value> = HashMap::new();
     let mut leases: HashSet<String> = HashSet::new();
@@ -100,7 +101,10 @@ pub fn lint(reader: impl BufRead, opts: LintOptions) -> Vec<Finding> {
                 Ok(_) if hello_line.is_some() => {
                     add(n, "duplicate_hello", "second proxy hello".into())
                 }
-                Ok(_) => hello_line = Some(n),
+                Ok(hello) => {
+                    hello_line = Some(n);
+                    handles = hello.map(|h| h.handles);
+                }
                 Err(e) => add(n, "invalid_hello", e.to_string()),
             }
             continue;
@@ -157,6 +161,19 @@ pub fn lint(reader: impl BufRead, opts: LintOptions) -> Vec<Finding> {
             }
         };
         if let Some(env) = &envelope {
+            if let Some(unclaimed) = handles
+                .as_ref()
+                .and_then(|h| env.primitives().into_iter().find(|p| !h.contains(p)))
+            {
+                add(
+                    n,
+                    "unclaimed_primitive",
+                    format!(
+                        "_meta.aoe carries {}, which the hello does not handle",
+                        unclaimed.as_str()
+                    ),
+                );
+            }
             match keys.get(&env.key) {
                 Some(first) if first != update => add(
                     n,

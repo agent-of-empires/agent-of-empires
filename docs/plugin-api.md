@@ -222,7 +222,7 @@ failure_policy = "neutral_boot"
 
 [agent_integrations.acp.proxy]
 command = "bin/example-proxy"
-protocol_version = 1
+protocol_version = 2
 primitive_schema_version = 3
 
 [agent_integrations.acp.adapter]
@@ -253,7 +253,7 @@ approval_class = "interactive"
 ```
 
 - `id` is 1 to 64 lowercase letters, digits, `-` or `_`. `aliases` hold at most 64 further ids, unique and distinct from `id`. `display_name` is 1 to 40 printable characters without surrounding whitespace. The agent is spawned for structured sessions of the entry's `tool`.
-- `proxy.command` is a plugin-relative path without `..`; the host resolves it with symlinks followed and refuses one that leaves the install directory. `protocol_version` must be `1` and `primitive_schema_version` must be `3`, what the host speaks.
+- `proxy.command` is a plugin-relative path without `..`; the host resolves it with symlinks followed and refuses one that leaves the install directory. `protocol_version` must be `2` and `primitive_schema_version` must be `3`, what the host speaks. The proxy's hello also lists the primitives it handles; see the [primitive contract](development/internals/acp-primitive-contract.md#hello).
 - `adapter` is optional. `upstream_package` is a package name (`name` or `@scope/name`). The host acts only on that name today: it launches the package's unscoped binary name behind the proxy. `upstream_pin` (an exact semver version, not a range) and `package_dir` (a plugin-relative path for the lockfile and install inputs) are validated metadata the host does not act on yet; installation lands in #5320. Without `adapter`, a plugin that takes over a bundled agent keeps that agent's adapter; any other plugin launches a command named like the tool.
 - `adapter_args` requires `api_version >= 42`: at most 32 nonempty, printable arguments of at most 4096 bytes each, which the adapter command starts with on the host and in a sandbox. The host passes them verbatim, with no shell and no placeholders, in place of the chosen command's own arguments; an empty or omitted list keeps those arguments. So a plugin without `adapter` can start its tool's ACP server: `adapter_args = ["agent", "stdio"]` on tool `grok` runs `grok agent stdio`.
 - `adapter.binary` is accepted metadata the host does not act on yet (installation lands in #5320). `assets` is a nonempty map from a Rust target triple, such as `aarch64-apple-darwin`, to a release asset name; neither contains whitespace, `/` or `\`. `digests` is `sha256_asset` (a `<asset>.sha256` file in the same release) or `release_api` (the digest the release API reports).

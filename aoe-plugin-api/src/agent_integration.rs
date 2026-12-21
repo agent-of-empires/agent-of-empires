@@ -88,7 +88,7 @@ fn pin_per_conversation_default() -> bool {
 }
 
 /// Proxy wire versions the host speaks; `AcpProxy` must declare exactly these.
-pub const ACP_PROXY_PROTOCOL_VERSION: u32 = 1;
+pub const ACP_PROXY_PROTOCOL_VERSION: u32 = 2;
 
 /// The only `compat.capability_min_versions` key the host enforces: it floors `_session/steering`.
 pub const ACP_STEERING_CAPABILITY: &str = "steering";

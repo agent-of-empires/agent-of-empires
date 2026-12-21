@@ -4,10 +4,10 @@
 use super::session_identity::Admitted;
 use crate::acp::aoe_meta::lease::{derived_op, LeaseNamespace, LeaseTable, LeaseTableFull};
 use crate::acp::aoe_meta::ordering::{Arrival, ArrivalOrder};
-use crate::acp::aoe_meta::{self, Envelope};
+use crate::acp::aoe_meta::{self, Envelope, Handled};
 use crate::acp::state::{Event, IntegrationLostReason};
 use agent_client_protocol::v1::schema::SessionUpdate;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// A frame waiting in, or released by, the ordering gate.
@@ -57,6 +57,7 @@ pub(super) enum Ingested {
 pub(super) struct AoeIngress {
     pub(super) leases: Arc<LeaseTable>,
     proxied: AtomicBool,
+    handled: AtomicU8,
     lost: AtomicBool,
     /// A `session/load` is replaying stored history, which holds no lease.
     loading_history: AtomicBool,
@@ -69,8 +70,9 @@ pub(super) struct AoeIngress {
 impl AoeIngress {
     /// Adapter frames are numbered per connection, so each starts clean.
     /// Returns the events finishing the tasks and runs the last one left open.
-    pub(super) fn begin_connection(&self, proxied: bool) -> Vec<Event> {
+    pub(super) fn begin_connection(&self, proxied: bool, handled: Handled) -> Vec<Event> {
         self.proxied.store(proxied, Ordering::Relaxed);
+        self.handled.store(handled.to_bits(), Ordering::Relaxed);
         self.lost.store(false, Ordering::Relaxed);
         let finished = finish_events(self.leases.clear());
         *self.order.lock().expect("aoe ordering mutex poisoned") = ArrivalOrder::default();
@@ -80,6 +82,11 @@ impl AoeIngress {
     /// Whether this connection's agent sent a valid hello.
     pub(super) fn is_proxied(&self) -> bool {
         self.proxied.load(Ordering::Relaxed)
+    }
+
+    /// The primitives this connection's proxy owns; empty when unproxied.
+    pub(super) fn handled(&self) -> Handled {
+        Handled::from_bits(self.handled.load(Ordering::Relaxed))
     }
 
     pub(super) fn set_loading_history(&self, loading: bool) {
@@ -150,6 +157,22 @@ impl AoeIngress {
             }
             Err(_) => None,
         };
+        let handled = self.handled();
+        if let Some(unclaimed) = envelope
+            .as_ref()
+            .filter(|_| proxied)
+            .and_then(|e| e.primitives().into_iter().find(|p| !handled.contains(*p)))
+        {
+            if is_adapter_frame {
+                self.count_adapter_frame();
+            }
+            return self.lose(IntegrationLostReason::ContractViolation {
+                detail: format!(
+                    "_meta.aoe carries {}, which the hello does not handle",
+                    unclaimed.as_str()
+                ),
+            });
+        }
         let arrival = Arrival {
             key: envelope.as_ref().map(|e| e.key.as_str()),
             after_adapter_sequence: envelope.as_ref().and_then(|e| e.after_adapter_sequence),
@@ -305,6 +328,7 @@ fn finish_events(open: Vec<(LeaseNamespace, String)>) -> Vec<Event> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::acp::aoe_meta::Primitive;
     use agent_client_protocol::v1::schema::{SessionNotification, ToolCall, ToolCallUpdate};
     use serde_json::json;
 
@@ -336,8 +360,35 @@ mod tests {
 
     fn ingress(proxied: bool) -> AoeIngress {
         let i = AoeIngress::default();
-        i.begin_connection(proxied);
+        let all = [
+            Primitive::ParentToolCall,
+            Primitive::MemoryRecall,
+            Primitive::Ephemeral,
+            Primitive::Wakeup,
+            Primitive::Monitor,
+            Primitive::BackgroundTask,
+            Primitive::WorkflowRun,
+        ];
+        i.begin_connection(proxied, all.into_iter().collect());
         i
+    }
+
+    #[test]
+    fn a_primitive_the_hello_does_not_claim_breaks_the_contract() {
+        let i = AoeIngress::default();
+        i.begin_connection(true, [Primitive::Wakeup].into_iter().collect());
+        let monitor = json!({"v":3,"key":"k1","monitor":{}});
+        let Ingested::Lost(IntegrationLostReason::ContractViolation { detail }, _) =
+            i.ingest(frame("a", monitor), true, 0, 0)
+        else {
+            panic!("an unclaimed monitor must be a contract violation");
+        };
+        assert!(detail.contains("monitor"), "{detail}");
+
+        let i = AoeIngress::default();
+        i.begin_connection(true, [Primitive::Monitor].into_iter().collect());
+        let claimed = json!({"v":3,"key":"k1","monitor":{}});
+        assert_eq!(ids(i.ingest(frame("a", claimed), true, 0, 0)), ["a"]);
     }
 
     #[test]
@@ -566,7 +617,7 @@ mod tests {
             .apply_all(&[(LeaseNamespace::Explicit, explicit)], 100_000_000)
             .unwrap();
         assert_eq!(
-            finished_ids(&i.begin_connection(true)),
+            finished_ids(&i.begin_connection(true, Handled::default())),
             ["run:w", "task:b", "task:stale"],
             "explicit leases are not reported"
         );
