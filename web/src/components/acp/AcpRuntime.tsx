@@ -105,7 +105,7 @@ export interface AcpContext {
   sendNowInterruptsTurn: boolean;
   dismissRejectedPrompt: (id: string) => void;
   /** Removes a Not sent or Not confirmed row and its stored copy. */
-  dismissLabelledPrompt: (id: string) => void;
+  dismissLabelledPrompt: (id: string, attempt: number | undefined) => void;
   dismissModeSwitchFailed: () => void;
   dismissSessionNotice: (id: string) => void;
   setConfigOption: (configId: string, value: string) => Promise<void>;

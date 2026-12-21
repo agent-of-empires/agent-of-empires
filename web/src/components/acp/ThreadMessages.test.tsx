@@ -91,7 +91,14 @@ describe("UserMessage send labels", () => {
     const dismiss = vi.fn();
     const rows: ActivityRow[] = [
       { id: "p0", kind: "user_prompt", text: "Sent fine", at: "2026-10-06T00:00:00Z" },
-      { id: "p1", kind: "user_prompt", text: "Bump the changelog", at: "2026-10-06T00:00:01Z", [label]: true },
+      {
+        id: "p1",
+        kind: "user_prompt",
+        text: "Bump the changelog",
+        at: "2026-10-06T00:00:01Z",
+        promptSeq: 7,
+        [label]: true,
+      },
     ];
     render(
       <DismissLabelledPromptContext.Provider value={dismiss}>
@@ -100,7 +107,7 @@ describe("UserMessage send labels", () => {
     );
     expect(screen.getAllByRole("button", { name: /^Dismiss this/ })).toHaveLength(1);
     fireEvent.click(screen.getByRole("button", { name }));
-    expect(dismiss).toHaveBeenCalledWith("p1");
+    expect(dismiss).toHaveBeenCalledWith("p1", 7);
   });
 
   it.each([

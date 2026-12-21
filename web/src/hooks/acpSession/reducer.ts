@@ -81,7 +81,8 @@ export type Action =
   /** A send refused before it had a row (a failed wake, an archived Session): kept as a Not sent row, never sent. */
   | { kind: "keep_not_sent_prompt"; id: string; text: string; attachments?: AcpAttachment[]; reason?: string }
   /** Removes a Not sent or Not confirmed row. A Not confirmed prompt's server row still shows if it lands. */
-  | { kind: "dismiss_labelled_prompt"; id: string }
+  /** `attempt`: the `promptSeq` of the row whose Dismiss was clicked, unset for a row only this browser has. */
+  | { kind: "dismiss_labelled_prompt"; id: string; attempt: number | undefined }
   | { kind: "error"; message: string; target?: NonNullable<AcpState["interactionError"]>["target"] }
   // A launch the daemon refused and kept the prompt for: shown through the startup banner.
   | { kind: "blocked_launch"; message: string; cause: StartupCause | null; promptId: string }
@@ -498,9 +499,20 @@ export function reducer(state: AcpState, action: Action): AcpState {
     case "dismiss_labelled_prompt":
       return {
         ...state,
-        optimisticRows: state.optimisticRows.filter((r) => r.id !== action.id || (!r.notSent && !r.unconfirmed)),
+        // Only the attempt shown: a retry that failed before the click applied keeps its label.
+        optimisticRows: state.optimisticRows.filter(
+          (r) =>
+            r.id !== action.id ||
+            (!r.notSent && !r.unconfirmed) ||
+            (action.attempt !== undefined && r.promptSeq !== undefined && r.promptSeq > action.attempt),
+        ),
         dismissedLabels: state.dismissedLabels.concat(
-          state.activity.filter((r) => r.id === action.id && isLabelled(r)).map(handoffKey),
+          state.activity
+            .filter(
+              (r) =>
+                r.id === action.id && r.promptSeq === action.attempt && action.attempt !== undefined && isLabelled(r),
+            )
+            .map(handoffKey),
         ),
       };
     case "mark_prompt_not_sent":

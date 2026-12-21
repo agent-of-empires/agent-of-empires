@@ -145,6 +145,7 @@ export function activityToThreadMessages(
                   outcomeUnknown: row.outcomeUnknown,
                   attachmentsNotKept: row.attachmentsNotKept,
                   sendFailure: row.sendFailure,
+                  promptSeq: row.promptSeq,
                 },
               }
             : undefined,

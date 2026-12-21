@@ -306,11 +306,18 @@ describe("a labelled prompt whose row is gone", () => {
     expect(labels(held)).toEqual([["p1", "notSent"]]);
     expect(labels(run(held, { kind: "frame", frame }))).toEqual([["p1", "outcomeUnknown"]]);
     expect(labels(run(held, at(7)))).toEqual([]);
-    expect(labels(run(held, { kind: "dismiss_labelled_prompt", id: "p1" }))).toEqual([]);
+    expect(labels(run(held, { kind: "dismiss_labelled_prompt", id: "p1", attempt: 4 }))).toEqual([]);
+  });
+
+  it("dismisses only the attempt shown when a failed retry lands before the click", () => {
+    const retry: Action = { kind: "transcript_patch", row: row("p1", { text: "lost", promptSeq: 9, notSent: true }) };
+    const state = sent(land, label("notSent"), retry, { kind: "dismiss_labelled_prompt", id: "p1", attempt: 4 });
+    expect(labels(state)).toEqual([["p1", "notSent"]]);
+    expect(state.dismissedLabels).toEqual([]);
   });
 
   it("remembers the dismissed label's attempt through a reset", () => {
-    const dismiss: Action = { kind: "dismiss_labelled_prompt", id: "p1" };
+    const dismiss: Action = { kind: "dismiss_labelled_prompt", id: "p1", attempt: 4 };
     expect(sent(land, label("notSent"), dismiss, { kind: "reset" }).dismissedLabels).toEqual(["p1@4"]);
     expect(sent(land, dismiss).dismissedLabels).toEqual([]);
   });

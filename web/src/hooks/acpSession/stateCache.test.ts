@@ -671,7 +671,7 @@ describe("Not sent and Not confirmed rows", () => {
 
   it("keeps a dismissed label away across a reload after another tab saved over the state, or once it is evicted", async () => {
     const before = withOptimistic([], [server("a1"), { ...server("p1", "user_prompt"), promptSeq: 4, notSent: true }]);
-    const dismissed = reducer(before, { kind: "dismiss_labelled_prompt", id: "p1" });
+    const dismissed = reducer(before, { kind: "dismiss_labelled_prompt", id: "p1", attempt: 4 });
     for (const other of [true, false]) {
       cacheSet("dismissed", before);
       cacheSet("dismissed", dismissed);
@@ -684,9 +684,19 @@ describe("Not sent and Not confirmed rows", () => {
     }
   });
 
+  it("keeps a failed retry's label across a reload when Dismiss was clicked on the attempt before", async () => {
+    const retried = withOptimistic([], [server("a1"), { ...server("p1", "user_prompt"), promptSeq: 9, notSent: true }]);
+    cacheSet("retried", retried);
+    cacheSet("retried", reducer(retried, { kind: "dismiss_labelled_prompt", id: "p1", attempt: 4 }));
+    const reloaded = await reload();
+    expect(reloaded.loadPersistedState("retried")?.dismissedLabels ?? []).toEqual([]);
+    reloaded.clearAcpCache("retried");
+    clearAcpCache("retried");
+  });
+
   it("stores a dismissal on the next sync when the first write finds storage full", async () => {
     const before = withOptimistic([], [server("a1"), { ...server("p1", "user_prompt"), promptSeq: 4, notSent: true }]);
-    const dismissed = reducer(before, { kind: "dismiss_labelled_prompt", id: "p1" });
+    const dismissed = reducer(before, { kind: "dismiss_labelled_prompt", id: "p1", attempt: 4 });
     cacheSet("dismissed-full", before);
     const spy = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
       throw quotaError();
@@ -700,7 +710,7 @@ describe("Not sent and Not confirmed rows", () => {
 
   it("keeps a dismissal past its marker's expiry while the Session stays in use", async () => {
     const before = withOptimistic([], [server("a1"), { ...server("p1", "user_prompt"), promptSeq: 4, notSent: true }]);
-    const dismissed = reducer(before, { kind: "dismiss_labelled_prompt", id: "p1" });
+    const dismissed = reducer(before, { kind: "dismiss_labelled_prompt", id: "p1", attempt: 4 });
     vi.useFakeTimers();
     try {
       cacheSet("dismissed-used", dismissed);
@@ -722,7 +732,7 @@ describe("Not sent and Not confirmed rows", () => {
     const otherTab = await reload();
     expect(otherTab.loadPersistedState("two-tabs")?.optimisticRows).toHaveLength(1);
     cacheSet("two-tabs", landed);
-    cacheSet("two-tabs", reducer(landed, { kind: "dismiss_labelled_prompt", id: "p1" }));
+    cacheSet("two-tabs", reducer(landed, { kind: "dismiss_labelled_prompt", id: "p1", attempt: 4 }));
     otherTab.cacheSet("two-tabs", landed);
     expect((await reload()).loadPersistedState("two-tabs")?.dismissedLabels).toEqual(["p1@4"]);
     otherTab.clearAcpCache();
@@ -731,7 +741,7 @@ describe("Not sent and Not confirmed rows", () => {
   it("keeps a dismissal of a prompt id with a colon through the sweep, and removes it only with its own Session", async () => {
     for (const sid of ["colon", "colon:b"]) {
       const before = withOptimistic([], [{ ...server("api:p:1", "user_prompt"), promptSeq: 4, notSent: true }]);
-      cacheSet(sid, reducer(before, { kind: "dismiss_labelled_prompt", id: "api:p:1" }));
+      cacheSet(sid, reducer(before, { kind: "dismiss_labelled_prompt", id: "api:p:1", attempt: 4 }));
       flushPersist();
       localStorage.removeItem(`aoe:acp-state:v1:${sid}`);
     }

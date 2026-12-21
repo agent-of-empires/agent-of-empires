@@ -1400,8 +1400,8 @@ export function useAcpSession(
       showSendFailure: (message: string) => {
         if (sessionId) dispatchQueueAction(sessionId, { kind: "error", message });
       },
-      dismissLabelledPrompt: (id: string) => {
-        if (sessionId) dispatchQueueAction(sessionId, { kind: "dismiss_labelled_prompt", id });
+      dismissLabelledPrompt: (id: string, attempt: number | undefined) => {
+        if (sessionId) dispatchQueueAction(sessionId, { kind: "dismiss_labelled_prompt", id, attempt });
       },
     }),
     [sessionId],

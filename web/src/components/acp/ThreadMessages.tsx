@@ -143,6 +143,10 @@ export function UserMessage() {
     (s) => (s.message.metadata?.custom as { sendFailure?: unknown } | undefined)?.sendFailure,
   );
   const messageId = useAuiState((s) => s.message.id);
+  const attempt = useAuiState((s) => {
+    const seq = (s.message.metadata?.custom as { promptSeq?: unknown } | undefined)?.promptSeq;
+    return typeof seq === "number" ? seq : undefined;
+  });
   const dismissLabelled = useContext(DismissLabelledPromptContext);
   // Cards (diff comments, elicitation answers) bring their own chrome.
   const shareBubble = useAuiState((s) => {
@@ -180,7 +184,7 @@ export function UserMessage() {
           {dismissLabelled && (
             <button
               type="button"
-              onClick={() => dismissLabelled(messageId)}
+              onClick={() => dismissLabelled(messageId, attempt)}
               aria-label={
                 notSent === true
                   ? "Dismiss this unsent message"
