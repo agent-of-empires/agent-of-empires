@@ -313,6 +313,8 @@ interface QueuedPromptsStripProps {
   onEdit: (id: string, text: string) => Promise<boolean>;
   onClear: (ids: string[]) => void;
   clearing?: boolean;
+  /** Rows whose removal is unanswered: shown, not editable. */
+  unresolvedRemovals?: readonly string[];
   /** Send now when the agent is free, or interrupt a running non-steerable turn. */
   onSendNow: (prompt: QueuedPrompt) => void;
   canSendNow: boolean;
@@ -333,6 +335,7 @@ interface QueuedPromptsStripProps {
 }
 
 const REMOVE = '[data-queue-focus="remove"]';
+const REMOVAL_UNRESOLVED = "Waiting to hear whether this message was removed";
 
 /** A × control's row among the strip's, or 0 for Clear and the header. */
 const rowOf = (strip: Element, el: Element) =>
@@ -344,6 +347,7 @@ export function QueuedPromptsStrip({
   onEdit,
   onClear,
   clearing = false,
+  unresolvedRemovals,
   onSendNow,
   canSendNow,
   reason,
@@ -473,6 +477,7 @@ export function QueuedPromptsStrip({
               <QueuedPromptRow
                 prompt={q}
                 clearing={clearing}
+                removing={unresolvedRemovals?.includes(q.id) ?? false}
                 onRemove={() => onRemove(q.id)}
                 onEdit={(text) => onEdit(q.id, text)}
                 onSendNow={() => onSendNow(q)}
@@ -528,6 +533,7 @@ const ACTION_TEXT: Partial<Record<QueuedAction, string>> = {
 function QueuedPromptRow({
   prompt,
   clearing,
+  removing,
   onRemove,
   onEdit,
   onSendNow,
@@ -539,6 +545,7 @@ function QueuedPromptRow({
 }: {
   prompt: QueuedPrompt;
   clearing: boolean;
+  removing: boolean;
   onRemove: () => void;
   onEdit: (text: string) => Promise<boolean>;
   onSendNow: () => void;
@@ -574,9 +581,9 @@ function QueuedPromptRow({
           <div className={isLong && rowExpanded ? "max-h-48 overflow-y-auto" : ""}>
             <button
               type="button"
-              disabled={clearing || prompt.held}
+              disabled={clearing || prompt.held || removing}
               onClick={() => setEditing(true)}
-              title={clearing || prompt.held ? undefined : "Click to edit"}
+              title={clearing || prompt.held || removing ? undefined : "Click to edit"}
               className={[
                 "w-full text-left text-xs md:text-meta leading-5 text-text-secondary whitespace-pre-wrap break-words hover:text-text-primary",
                 // `block` overrides line-clamp's -webkit-box display, so the two must stay exclusive.
@@ -630,8 +637,9 @@ function QueuedPromptRow({
       )}
       {!editing && !clearing && !prompt.clearPending && action !== "dropOnly" && (
         <QueuedRowAction
-          action={action}
-          disabledReason={disabledReason}
+          // The row may already be gone from the Daemon, so it offers nothing to send or stop for.
+          action={removing ? "disabled" : action}
+          disabledReason={removing ? REMOVAL_UNRESOLVED : disabledReason}
           canSendNow={canSendNow}
           onSendNow={onSendNow}
           onStartAndSend={onStartAndSend}
