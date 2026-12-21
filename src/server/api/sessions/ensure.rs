@@ -220,7 +220,7 @@ pub(super) fn move_restored_shell_aside(
         || row.unproven_native_birth_generation.is_some()
         || !row.terminal_launch_resolves_command()
         || row.expects_shell()
-        || !row.launches_agent_itself()
+        || !row.launches_agent_for_terminal_pane()
     {
         return Ok(false);
     }
