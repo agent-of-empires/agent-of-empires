@@ -1059,7 +1059,7 @@ pub(crate) fn applies_provider_secrets(
 }
 
 /// The providers a session of `tool` routes through: the active declaration's
-/// [`applied_providers`], else the bundled fallback's.
+/// `applied_providers`, else the bundled fallback's.
 pub fn agent_providers(tool: &str) -> Vec<AgentProvider> {
     registry_agent_providers(super::registry(), tool, std::iter::empty())
 }
