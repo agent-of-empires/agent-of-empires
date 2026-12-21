@@ -136,9 +136,12 @@ export interface SoundContext {
   sessionIds?: readonly string[];
   /** Reads the session open in this tab now, since it can change while a sound loads. */
   activeSessionId?: () => string | null;
+  /** Whether the sound is still wanted, read again after each wait; a session can be hidden while it loads. */
+  wanted?: () => boolean;
 }
 
-function inScope(sound: SoundSettings, { sessionIds, activeSessionId }: SoundContext): boolean {
+function inScope(sound: SoundSettings, { sessionIds, activeSessionId, wanted }: SoundContext): boolean {
+  if (wanted && !wanted()) return false;
   switch (sound.browser_scope) {
     case "other_sessions": {
       const active = activeSessionId?.();

@@ -27,6 +27,7 @@ export function useApprovalSound(pendingCount: number, sessionId?: string, muted
       void playSoundFor("approval", {
         sessionIds: sessionId ? [sessionId] : [],
         activeSessionId: () => sessionId ?? null,
+        wanted: () => !mutedRef.current,
       }).then((played) => {
         if (played && sessionId) noteApprovalChime(sessionId);
       });

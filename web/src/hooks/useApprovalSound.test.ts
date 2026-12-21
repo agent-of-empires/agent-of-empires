@@ -71,6 +71,28 @@ describe("useApprovalSound", () => {
     expect(playedSounds()).toEqual(["approval"]);
   });
 
+  it("drops a chime still loading when the session is hidden", async () => {
+    let release = () => {};
+    fetchSound.mockImplementation(async (event: string) => {
+      await new Promise<void>((resolve) => (release = resolve));
+      return soundBytes(event);
+    });
+    const view = renderHook(({ count, muted }) => useApprovalSound(count, "s", muted), {
+      initialProps: { count: 0, muted: false },
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(REPLAY_QUIET_MS);
+    });
+    view.rerender({ count: 1, muted: false });
+    await flushPlayback();
+    await flushPlayback();
+    expect(fetchSound).toHaveBeenCalledWith("approval");
+    view.rerender({ count: 1, muted: true });
+    release();
+    await flushPlayback();
+    expect(playedSounds()).toEqual([]);
+  });
+
   it("plays the approval sound once per 0 -> >=1 edge after the grace window", async () => {
     await walk(1, 3);
     expect(playedSounds()).toEqual(["approval"]);
