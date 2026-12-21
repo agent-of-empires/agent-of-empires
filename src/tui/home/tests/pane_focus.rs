@@ -6,7 +6,6 @@ use super::*;
 use crate::session::{AuxiliaryTarget, PanePresence, Status};
 use crate::tui::home::live_send::LiveSendTarget;
 use crate::tui::home::pane_focus::HeldInput;
-use crate::tui::home::panes::PaneIntent;
 use crate::tui::session_feed::SessionRequest;
 use crossterm::event::{MouseButton, MouseEventKind};
 
@@ -181,50 +180,4 @@ fn input_typed_before_the_clicked_pane_is_ready_is_only_for_that_pane() {
     assert!(!view.entering_live(), "the exit chord gives up the click");
     assert!(view.take_held_input().is_empty());
     assert!(!view.hold_key(q), "Home has its keys back");
-}
-
-/// A double-click joins the click before it; Enter may start the pane, a click may not.
-#[test]
-#[serial]
-fn a_double_click_and_enter_each_keep_their_own_preparation() {
-    let (mut env, _cache) = running_split(ViewMode::Structured);
-    let view = &mut env.view;
-    let mut sent = view.session_feed.capture_request_driver_for_test();
-    let mut guarded = || {
-        sent().map(|command| match command.request {
-            SessionRequest::EnsureAuxiliary {
-                only_if_running, ..
-            } => only_if_running,
-            _ => panic!("not the terminal's request"),
-        })
-    };
-    let id = view.selected_session.clone().unwrap();
-    let (col, row) = cell_in(view, true);
-    assert!(view.hit_preview(col, row));
-    let (now, down) = (
-        std::time::Instant::now(),
-        MouseEventKind::Down(MouseButton::Left),
-    );
-    for click in ["first", "second"] {
-        let action = view.preview_double_click_action_at(now, down, KeyModifiers::NONE, col, row);
-        assert_eq!(action, None, "{click}");
-        assert!(press(view, KeyModifiers::NONE, (col, row)), "{click}");
-        assert!(view.focus_pressed_pane(col, row), "{click}");
-    }
-    assert_eq!(guarded(), Some(true));
-    assert_eq!(guarded(), None, "the second click joined the first");
-    let pending = view.pending_native_attachment.as_ref().map(|p| &p.intent);
-    assert!(matches!(
-        pending,
-        Some(PaneIntent::Focus(LiveSendTarget::Terminal))
-    ));
-
-    view.prepare_live_send_target(&id, LiveSendTarget::Terminal, None)
-        .unwrap();
-    assert_eq!(guarded(), Some(false), "Enter asks again");
-    assert!(press(view, KeyModifiers::NONE, (col, row)));
-    view.focus_pressed_pane(col, row);
-    assert_eq!(guarded(), None);
-    assert!(!view.focusing(), "the click left Enter's preparation alone");
-    assert!(!view.hold_key(key(KeyCode::Char('q'))));
 }

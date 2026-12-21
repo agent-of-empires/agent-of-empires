@@ -7022,10 +7022,6 @@ impl HomeView {
         if is_double {
             // Reset so a triple-click doesn't immediately re-fire activation.
             self.last_preview_click = None;
-            // The first click is already focusing the pane under it.
-            if self.focusing() {
-                return None;
-            }
             self.activate_selected_session()
         } else {
             self.last_preview_click = Some((now, col, row));

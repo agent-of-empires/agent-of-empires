@@ -128,18 +128,8 @@ impl HomeView {
         let key = PageKey::of(page);
         if let Some(pending) = &mut self.pending_plugin_page {
             if pending.key == key && !restart {
-                match (
-                    pending.intent == PageIntent::Focus,
-                    intent == PageIntent::Focus,
-                ) {
-                    // A click does not continue an opening that may start the view.
-                    (false, true) => return,
-                    (true, false) => {}
-                    _ => {
-                        pending.intent = intent;
-                        return;
-                    }
-                }
+                pending.intent = intent;
+                return;
             }
         }
         self.cancel_native_attachment();

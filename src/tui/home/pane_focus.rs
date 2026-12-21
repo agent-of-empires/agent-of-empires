@@ -149,21 +149,10 @@ impl HomeView {
                 self.info_dialog = Some(InfoDialog::new("Live send failed", &error.to_string()));
             }
         }
-        if self.focusing() {
+        if self.entering_live() {
             self.held_input.get_or_insert_default();
         }
         true
-    }
-
-    /// Whether a click's own preparation, which starts nothing, is under way.
-    pub(super) fn focusing(&self) -> bool {
-        self.pending_native_attachment
-            .as_ref()
-            .is_some_and(|pending| matches!(pending.intent, super::panes::PaneIntent::Focus(_)))
-            || self
-                .pending_plugin_page
-                .as_ref()
-                .is_some_and(|pending| pending.intent == PageIntent::Focus)
     }
 
     fn holds_input(&self) -> bool {
