@@ -964,7 +964,8 @@ pub async fn update_settings(
         WriteStamp::from_headers(&headers),
     )
     .await;
-    if session_changed && response.status().is_success() {
+    // Also after a failed later step, which can follow a layer already committed.
+    if session_changed {
         state.runtime.request_publish();
     }
     response
