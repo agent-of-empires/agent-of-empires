@@ -2427,6 +2427,17 @@
       "notes": "With Sandbox on and available, the row leads with /api/sandbox/image-status for the image the wizard will use (sandboxImage, seeded from the Profile's sandbox.default_image; empty asks for the default): Update available, Up to date, Couldn't check for updates (check_failed), Downloads on launch (unknown with reason not_pulled), and Update status unknown for any other unknown reason, a refusal such as unknown_image for an edited image that isn't configured, or no answer; then ' · <image>'. The first answered check of an opening sends fresh=true; an edit waits 500 ms after the last keystroke and asks from the cache, and a late answer for a previous image is dropped. While the image downloads it re-checks every 2 s, and every 10 s otherwise, so a pull that starts while the dialog is open shows, until the dialog closes. Off, blocked or before the Profile's defaults settle, the row asks nothing. At 375px the status stays whole and only the image truncates."
     },
     {
+      "id": "settings.sandbox-runtime-status",
+      "kind": "vitest",
+      "risk": "low",
+      "specs": ["src/components/settings/__tests__/sandboxRuntimeStatus.test.ts"],
+      "components": [
+        "web/src/components/settings/RuntimeStatus.tsx",
+        "web/src/components/settings/sandboxRuntimeStatus.ts"
+      ],
+      "notes": "Settings > Sandbox reads /api/docker/status on opening the page and again after the Container runtime picker saves, and shows Running, Not running or Not installed before the picker, with what to do under the row when it isn't running. A Daemon whose answer has no installed field shows nothing."
+    },
+    {
       "id": "wizard.pull-latest-image",
       "kind": "vitest",
       "risk": "medium",
