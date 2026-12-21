@@ -32,6 +32,7 @@ pub fn command_present(spec: &crate::acp::AgentSpec) -> bool {
             return crate::acp::adapters::pinned_launch_block(
                 &adapter,
                 &doctor_environment(),
+                None,
                 crate::session::Config::load_or_warn()
                     .acp
                     .auto_install_adapters,

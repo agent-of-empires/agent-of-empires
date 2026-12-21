@@ -744,6 +744,7 @@ async fn doctor(json: bool, fix: bool, adapter: Vec<String>, all_adapters: bool)
                     if let Some(reason) = crate::acp::adapters::pinned_launch_block(
                         &adapter,
                         &environment,
+                        None,
                         auto_install,
                     ) {
                         println!("    {reason}");

@@ -1478,7 +1478,7 @@ pub mod structured {
         {
             return Ok(());
         }
-        if let Some(reason) = pinned_block(&spec, config, host_environment) {
+        if let Some(reason) = pinned_block(&spec, config, host_environment, choice.project_path) {
             return Err(StructuredChoiceError::AdapterMissing(format!(
                 "{reason}. Or turn Structured off for a terminal session."
             )));
@@ -1590,6 +1590,7 @@ pub mod structured {
         spec: &crate::acp::AgentSpec,
         config: &crate::session::Config,
         host_environment: &[(String, String)],
+        cwd: Option<&std::path::Path>,
     ) -> Option<String> {
         let adapter = spec.adapter_ref()?;
         // As at spawn: an inherited CLI override counts, and the configured pairs win.
@@ -1598,6 +1599,7 @@ pub mod structured {
         crate::acp::adapters::pinned_launch_block(
             &adapter,
             &environment,
+            cwd,
             config.acp.auto_install_adapters,
         )
     }
@@ -1625,7 +1627,7 @@ pub mod structured {
                 || project_path.is_none_or(|cwd| !cwd.is_dir() || cwd.join(path).exists());
         }
         if spec.adapter_ref().is_some() {
-            return pinned_block(spec, config, host_environment).is_none();
+            return pinned_block(spec, config, host_environment, project_path).is_none();
         }
         let app_dir = crate::session::get_app_dir().ok();
         if resolve_agent_command(spec, app_dir.as_deref()).is_ok() {

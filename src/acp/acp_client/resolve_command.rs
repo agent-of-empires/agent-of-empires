@@ -100,8 +100,8 @@ pub fn inject_agent_cli_env(config: &mut super::SpawnConfig) -> Result<(), super
         .into_iter()
         .chain(config.host_environment.iter().cloned())
         .collect();
-    let (key, path) =
-        crate::acp::adapters::agent_cli_env(&cli, &environment).map_err(|error| match error {
+    let (key, path) = crate::acp::adapters::agent_cli_env(&cli, &environment, &config.cwd)
+        .map_err(|error| match error {
             crate::acp::adapters::AdapterError::AgentCliMissing {
                 ref display_name, ..
             } => super::AcpError::AgentCliMissing {
