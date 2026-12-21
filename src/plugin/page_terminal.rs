@@ -407,19 +407,25 @@ mod tests {
         let (name, created) = open(ID, "board", Some((80, 24)), false).unwrap();
         let _session = TmuxTestSession::from_name(&name);
         assert!(created);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !ran.exists() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the program never ran"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
+        let wait_for_program = || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !ran.exists() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the program never ran"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        };
+        wait_for_program();
 
         let first = input_pane(&name).unwrap();
+        std::fs::remove_file(&ran).unwrap();
         assert_eq!(open(ID, "board", None, true).unwrap(), (name.clone(), true));
         let second = input_pane(&name).unwrap();
         assert_ne!(second, first);
+        // A pane still launching its shell would lose its program to the rename below.
+        wait_for_program();
 
         // A restart that cannot start the program leaves the running one alone.
         std::fs::rename(bin.join("view"), bin.join("gone")).unwrap();
@@ -449,6 +455,7 @@ mod tests {
             (page.state, page.tmux_session)
         };
         assert_eq!(state(), (TerminalPageState::Ready, Some(name.clone())));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         crate::process::kill_process_tree(crate::process::get_pane_pid(&name).unwrap());
         while probe_pane(&name) != PaneProbe::Dead {
             assert!(

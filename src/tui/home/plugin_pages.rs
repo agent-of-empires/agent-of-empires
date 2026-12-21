@@ -156,7 +156,10 @@ impl HomeView {
 
     fn refuse_plugin_view(&mut self, title: &str, error: &str) {
         let title = format!("Could not open {title}");
-        self.info_dialog = Some(InfoDialog::sized_to_fit(&title, error));
+        // The refusal leads; the Daemon advice after it is a scroll away in a short window.
+        let dialog = InfoDialog::sized_to_fit(&title, error)
+            .with_scroll_mode(crate::tui::dialogs::ScrollMode::Top);
+        self.info_dialog = Some(dialog);
     }
 
     /// Ask first when a running program could lose unsent text.
