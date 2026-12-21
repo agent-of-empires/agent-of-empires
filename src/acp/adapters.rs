@@ -867,7 +867,9 @@ pub fn pinned_launch_block(
         .agent_cli()
         .map(|cli| agent_cli_env(&cli, environment, cwd.unwrap_or(Path::new("/"))))
     {
-        return Some(error.to_string());
+        if cwd.is_some() || !has_relative_path_entry(environment) {
+            return Some(error.to_string());
+        }
     }
     let installed =
         || crate::session::get_app_dir().is_ok_and(|dir| adapter.runtime_is_ready(&dir));
@@ -878,6 +880,15 @@ pub fn pinned_launch_block(
             adapter.install_command()
         )
     })
+}
+
+/// Whether the Session's PATH has an entry only a project directory can resolve.
+fn has_relative_path_entry(environment: &[(String, String)]) -> bool {
+    environment
+        .iter()
+        .rev()
+        .find(|(key, _)| key == "PATH")
+        .is_some_and(|(_, path)| std::env::split_paths(path).any(|entry| entry.is_relative()))
 }
 
 /// The `(variable, path)` that points an adapter at the user's agent `cli`.
@@ -1828,5 +1839,10 @@ mod tests {
         let (_, found) = agent_cli_env(&cli, &environment, project.path()).unwrap();
         assert_eq!(found, bin.join("aoe-relative-path-cli"));
         assert!(agent_cli_env(&cli, &environment, Path::new("/")).is_err());
+        assert!(has_relative_path_entry(&environment));
+        assert!(!has_relative_path_entry(&[(
+            "PATH".into(),
+            "/usr/bin".into()
+        )]));
     }
 }
