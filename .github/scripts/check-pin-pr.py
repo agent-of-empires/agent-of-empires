@@ -14,7 +14,8 @@ was opened by `--author` (the token the Featured pins workflow pushes with),
 changes only `plugins/featured.toml`, and there only adds versions to the
 `<id>` entry, each a published stable release of that entry's
 `gh:agent-of-empires/...` source, tagged on a commit that source's main
-already holds. Every other byte of the file must stay as it was.
+already holds, with no branch there of the tag's name. Every other byte of the
+file must stay as it was.
 The `<id>` entry must also be unchanged on main since the branch was cut, so the
 squash merge writes the checked entry, while other plugins' pins merged since
 do not hold the PR. `--recompute` also hashes each added release's tag with
@@ -194,6 +195,9 @@ def decide(repo, number, sha, author=None, tool=None):
     branch = api(f"repos/{source}", paginate=False)[0]["default_branch"]
     for tag in [t for t in tags if t.removeprefix("v") in added]:
         ref = urllib.parse.quote(tag, safe="")
+        # A same-named branch wins over the tag, in the compare below and in the clone that is hashed.
+        if any(r["ref"] == f"refs/heads/{tag}" for r in api(f"repos/{source}/git/matching-refs/heads/{ref}")):
+            return 1, f"{source} has a branch named like its tag {tag}"
         if api(f"repos/{source}/compare/{ref}...{branch}", paginate=False)[0]["behind_by"] != 0:
             return 1, f"{tag} of {source} is not on its {branch}"
     reviews = {}
@@ -297,6 +301,7 @@ def self_test():
     real = api, raw
     prs += [
         ("a tag off the plugin's main", base, added, "v1.1.0", 1),
+        ("a branch named like the tag", base, added, "v1.1.0", 1),
     ]
     off_main = {"a tag off the plugin's main"}
     for name, main_text, head_text, tag, want in prs:
@@ -305,6 +310,9 @@ def self_test():
             "repos/o/r/compare/main...s1": {"merge_base_commit": {"sha": "b1"}, "base_commit": {"sha": "m1"}},
             "repos/agent-of-empires/plugin-a/releases": [{"tag_name": tag, "draft": False, "prerelease": False}],
             "repos/agent-of-empires/plugin-new/releases": [{"tag_name": tag, "draft": False, "prerelease": False}],
+            # The endpoint matches by prefix, so a longer branch name is always there.
+            f"repos/agent-of-empires/plugin-a/git/matching-refs/heads/{urllib.parse.quote(tag, safe='')}": [
+                {"ref": f"refs/heads/{tag}-fix"}, *([{"ref": f"refs/heads/{tag}"}] if name == "a branch named like the tag" else [])],
             "repos/agent-of-empires/plugin-a": {"default_branch": "main"},
             "repos/agent-of-empires/plugin-new": {"default_branch": "main"},
             f"repos/agent-of-empires/plugin-a/compare/{urllib.parse.quote(tag, safe='')}...main": {"behind_by": 2 if name in off_main else 0},
