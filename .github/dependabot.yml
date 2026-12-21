@@ -31,6 +31,10 @@ updates:
         applies-to: security-updates
         patterns: ["*"]
         update-types: ["minor", "patch"]
+    ignore:
+      # Matches the unicode-width pin in Cargo.toml; lift both with the ratatui-core release that has ratatui#2892.
+      - dependency-name: "unicode-width"
+        versions: [">=0.2.3"]
 
   # docker
   - package-ecosystem: "docker"
