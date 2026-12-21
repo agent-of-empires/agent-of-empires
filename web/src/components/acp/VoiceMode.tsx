@@ -70,16 +70,21 @@ function approvalAnswer(approval: Approval, text: string): ApprovalAnswer | null
   // cannot turn a spoken refusal into an allowing choice.
   if (!approval.choice) {
     if (["always", "allow always", "always allow"].includes(phrase)) return { decision: "AllowAlways" };
-    if (["allow", "yes", "approve", "ok", "okay"].includes(phrase)) return { decision: "Allow" };
-    if (["deny", "no", "reject"].includes(phrase)) return { decision: "Deny" };
+    if (["allow", "allow once", "yes", "approve", "ok", "okay"].includes(phrase)) {
+      return { decision: "Allow" };
+    }
+    if (["deny", "deny once", "deny always", "no", "reject"].includes(phrase)) return { decision: "Deny" };
   }
-  const option = approval.options?.find(
+  const matches = (approval.options ?? []).filter(
     (candidate) => normalizePhrase(candidate.name) === phrase || normalizePhrase(candidate.option_id) === phrase,
   );
+  if (matches.length !== 1) return null;
+  const option = matches[0];
   if (!option) return null;
   if (approval.choice) return { decision: "Allow", optionId: option.option_id };
-  const refuses = /\b(deny|reject|no)\b/.test(phrase);
-  if (refuses !== option.kind.startsWith("reject")) return null;
+  // For an ordinary approval only an exact reject option is safe to match; an
+  // agent option name must not turn a spoken refusal into an allowing choice.
+  if (!option.kind.startsWith("reject")) return null;
   return { decision: "Allow", optionId: option.option_id };
 }
 
@@ -172,6 +177,7 @@ export function VoiceMode({
   const approvalSpeechRef = useRef(false);
   const approvalTimerRef = useRef<number | null>(null);
   const approvalTextRef = useRef("");
+  const approvalCarriedRef = useRef("");
   const approvalNonceRef = useRef<string | null>(null);
   const approvalResultStartRef = useRef(0);
   const lastResultCountRef = useRef(0);
@@ -317,7 +323,9 @@ export function VoiceMode({
     wantListeningRef.current = false;
     recognitionRef.current?.abort();
     recognitionRef.current = null;
+    disarmQuietTimer();
     disarmApprovalTimer();
+    approvalCarriedRef.current = "";
     approvalResultStartRef.current = 0;
     lastResultCountRef.current = 0;
   };
@@ -365,7 +373,8 @@ export function VoiceMode({
           }
           const nonce = approvingRef.current;
           approvalNonceRef.current = nonce;
-          approvalTextRef.current = settledText.trim();
+          approvalTextRef.current = joinWords(approvalCarriedRef.current, settledText);
+          approvalCarriedRef.current = "";
           if (approvalTimerRef.current !== null) window.clearTimeout(approvalTimerRef.current);
           approvalTimerRef.current = window.setTimeout(() => {
             approvalTimerRef.current = null;
@@ -419,6 +428,9 @@ export function VoiceMode({
         if (sessionTextRef.current && stateRef.current.phase === "listening") {
           settledTextRef.current = `${settledTextRef.current} ${sessionTextRef.current}`.trim();
           sessionTextRef.current = "";
+        }
+        if (approvingRef.current !== null && approvalTextRef.current) {
+          approvalCarriedRef.current = approvalTextRef.current;
         }
         // A session the loop stopped on purpose (close, a covered panel, a send) settles
         // nothing: taking its half-heard words as the phrase would send what the user
@@ -539,7 +551,7 @@ export function VoiceMode({
       if (announcedApprovalRef.current === nonce) announcedApprovalRef.current = null;
       submittingApprovalRef.current = null;
       approvalSpeechRef.current = true;
-      speakText("Answer sent.", finishApprovalSpeech);
+      speakText("Approval closed.", finishApprovalSpeech);
     } catch {
       submittingApprovalRef.current = null;
       if (!mountedRef.current || isEnded()) return;

@@ -557,15 +557,19 @@ describe("VoiceMode", () => {
     await act(async () => {
       vi.advanceTimersByTime(2000);
     });
-    expect(resolveApproval).toHaveBeenCalledWith("a1", "Allow", "o1");
+    expect(resolveApproval).toHaveBeenCalledWith("a1", "Allow", undefined);
   });
 
   it("leaves a destructive approval to the card", () => {
+    vi.useFakeTimers();
     const resolveApproval = vi.fn().mockResolvedValue(undefined);
     render(<VoiceMode {...props({ approvals: [approval({ destructive: true })], resolveApproval })} />);
     expect(spoken.some((utterance) => utterance.text.includes("Answer this one on the card."))).toBe(true);
-    act(() => spoken.forEach((utterance) => utterance.onend?.()));
+    act(() => spoken.at(-1)?.onend?.());
     speakResult("allow", true);
+    act(() => {
+      vi.advanceTimersByTime(2000);
+    });
     expect(resolveApproval).not.toHaveBeenCalled();
   });
 });
