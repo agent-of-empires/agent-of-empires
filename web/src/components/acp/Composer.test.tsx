@@ -498,11 +498,15 @@ describe("queue recall", () => {
   it("clears a recalled edit on acceptance while preserving newer text", async () => {
     const first = Promise.withResolvers<boolean>();
     const rejected = Promise.withResolvers<boolean>();
+    const spokenOver = Promise.withResolvers<boolean>();
     const saved = Promise.withResolvers<boolean>();
+    const failed: SpeechText = { ok: false, code: null, message: "No answer." };
+    vi.mocked(startRecorder).mockResolvedValue({ levels: [], stop: () => async () => failed, cancel: () => {} });
     const editQueuedPrompt = vi
       .fn<ComposerProps["editQueuedPrompt"]>()
       .mockReturnValueOnce(first.promise)
       .mockReturnValueOnce(rejected.promise)
+      .mockReturnValueOnce(spokenOver.promise)
       .mockReturnValueOnce(saved.promise);
     const { textarea, enter } = mountRecall({ editQueuedPrompt });
     await enter();
@@ -519,6 +523,14 @@ describe("queue recall", () => {
     fireEvent.keyDown(textarea(), { key: "Enter" });
     expect(editQueuedPrompt).toHaveBeenLastCalledWith("q-b", "newer edit");
     await act(async () => rejected.resolve(false));
+    expect(textarea().value).toBe("newer edit");
+
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Stop dictating" }));
+    await screen.findByRole("button", { name: "Try again" });
+    await act(async () => spokenOver.resolve(true));
+    expect(screen.getByRole("button", { name: "Try again" })).toBeTruthy();
     expect(textarea().value).toBe("newer edit");
 
     fireEvent.keyDown(textarea(), { key: "Enter" });
@@ -879,6 +891,22 @@ describe("dictation", () => {
     second.unmount();
     expect(stored()).toBe("theirs");
     await waitFor(() => expect(mount().textarea().value).toBe("theirs"));
+  });
+
+  it("stores a note that arrives after a dictated message was sent, over another tab's draft", async () => {
+    vi.mocked(startRecorder).mockImplementation(async (_options, { onDraft }) => {
+      onDraft("fix the work tree");
+      return { levels: [], stop: () => null, cancel: () => {} };
+    });
+    const { textarea, unmount } = mount({ isRunning: true });
+    window.localStorage.setItem("acp:draft:sess", "theirs");
+    fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Stop dictating" }));
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    await waitFor(() => expect(textarea().value).toBe(""));
+    act(() => requestComposerPrefill("sess", "I edited notes.txt."));
+    unmount();
+    expect(window.localStorage.getItem("acp:draft:sess")).toBe("I edited notes.txt.");
   });
 
   it("Escape on its buttons brings the old text back, and a blocked box ends the recording with the draft kept", async () => {

@@ -281,7 +281,9 @@ export function Composer(props: Props) {
 
   /** Try again goes with the text it belongs to; an empty box sends nothing, and leaving a queued message drops it. */
   const retireDictation = useCallback(() => {
-    if (client.getState().text.trim() || attachments.supported.length > 0) dictation.sent();
+    if (!client.getState().text.trim() && attachments.supported.length === 0) return;
+    dictation.sent();
+    dictated.current = false;
   }, [client, attachments.supported, dictation]);
   const submitComposer = useCallback(() => {
     if (
@@ -298,8 +300,11 @@ export function Composer(props: Props) {
       const prompt = queuedPrompts.find((p) => p.id === cur.id);
       const draft = client.getState().text;
       if (savesRecalled(queuedPrompts, cur.id, draft)) {
+        const spoken = dictation.latest();
         void props.editQueuedPrompt(cur.id, draft.trim()).then((saved) => {
           if (!saved || recall.recallRef.current !== cur || client.getState().text !== draft) return;
+          // Leaving the message would drop a recording made meanwhile.
+          if (dictation.unfinished(spoken)) return;
           recall.applyRecall(null);
           client.setText("");
           if (taRef.current) taRef.current.style.height = "auto";
@@ -381,6 +386,7 @@ export function Composer(props: Props) {
       const text = consumeComposerPrefill(sessionId);
       if (text === null) return;
       const current = draftTextRef.current;
+      dictated.current = false;
       loadText(current ? `${current}\n\n${text}` : text);
     };
     const unsubscribe = subscribeComposerPrefill(consume);
