@@ -36,6 +36,7 @@ pub const PROXY_PROTOCOL_VERSION: u32 =
 
 /// Longest lease a single frame may grant.
 pub const MAX_LEASE_TTL_MS: u64 = 60 * 60 * 1000;
+const MAX_RATE_LIMIT_WINDOW_BYTES: usize = 64;
 
 type Meta = serde_json::Map<String, serde_json::Value>;
 
@@ -305,6 +306,7 @@ pub struct RateLimit {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resets_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(max = 64))]
     pub window: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overage: Option<OverageStatus>,
@@ -523,6 +525,8 @@ pub enum EnvelopeError {
     BadWakeupAt(String),
     #[error("rate_limit.resets_at {0:?} is not an RFC 3339 time")]
     BadResetsAt(String),
+    #[error("rate_limit.window must be at most {MAX_RATE_LIMIT_WINDOW_BYTES} bytes")]
+    WindowTooLong,
     #[error("background_task, workflow_run, wakeup and monitor are not allowed with ephemeral")]
     EphemeralLifecycle,
     #[error("tool_presentation.{0} is over its limit")]
@@ -642,6 +646,14 @@ impl Envelope {
             if crate::time::Timestamp::parse_rfc3339(at).is_err() {
                 return Err(EnvelopeError::BadResetsAt(at.clone()));
             }
+        }
+        if self
+            .rate_limit
+            .as_ref()
+            .and_then(|r| r.window.as_ref())
+            .is_some_and(|w| w.len() > MAX_RATE_LIMIT_WINDOW_BYTES)
+        {
+            return Err(EnvelopeError::WindowTooLong);
         }
         if self.ephemeral == Some(true)
             && (self.background_task.is_some()
@@ -964,6 +976,11 @@ mod tests {
                 "rate limit reset that is not a time",
                 json!({"v": 4, "key": "k", "rate_limit": {"status": "rejected", "resets_at": "1700000000"}}),
                 Some("RFC 3339"),
+            ),
+            (
+                "rate limit window over 64 bytes",
+                json!({"v": 4, "key": "k", "rate_limit": {"status": "rejected", "window": "w".repeat(65)}}),
+                Some("window"),
             ),
             (
                 "lifecycle primitive with ephemeral",
