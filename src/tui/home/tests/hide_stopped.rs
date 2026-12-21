@@ -210,6 +210,19 @@ fn needs_you_counts_on_headers_and_filters_the_list() {
 
     env.view.toggle_needs_you_only();
     assert_eq!(session_titles(&env.view).len(), 6);
+
+    // A hidden row needs you nowhere: not under its Group or the Hidden section, nor in the filter.
+    env.view.mutate_instance(&waiting, |inst| inst.hide());
+    let counts = env.view.needs_you_counts();
+    let under = |path: &str| counts.under(path, None, env.view.group_by);
+    assert_eq!(
+        (under("util"), under(crate::session::HIDDEN_SECTION_PATH)),
+        (1, 0)
+    );
+    env.view.toggle_needs_you_only();
+    let mut shown = session_titles(&env.view);
+    shown.sort();
+    assert_eq!(shown, ["ops-stopped-b", "util-live"]);
 }
 
 /// Right-clicking another row under the needs-you filter drops the kept row above it, and
