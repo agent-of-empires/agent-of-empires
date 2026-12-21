@@ -58,7 +58,12 @@ workflows:
         - 'dtolnay/rust-toolchain@master'
         - 'runs-on/action@v2.7.1'
     '.github/workflows/featured-pin-merge.yml':
+        - 'actions/cache@v6.1.0'
         - 'actions/checkout@v7.0.1'
+        - 'aws-actions/configure-aws-credentials@v6.3.2'
+        - 'dtolnay/rust-toolchain@master'
+        - 'kunobi-ninja/kache-action@v1'
+        - 'runs-on/action@v2.7.1'
     '.github/workflows/featured-pins.yml':
         - 'actions/cache@v6.1.0'
         - 'actions/checkout@v7.0.1'

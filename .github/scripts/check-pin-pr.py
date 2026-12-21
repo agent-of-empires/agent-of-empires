@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Decide whether a Featured pins PR may merge itself.
 
+    python3 .github/scripts/check-pin-pr.py --pr <number> --sha <head> --repo <owner/repo> --recompute <aoe-featured-pins>
     python3 .github/scripts/check-pin-pr.py --pr <number> --sha <head> --repo <owner/repo> --author <login>
     python3 .github/scripts/check-pin-pr.py --self-test
 
@@ -13,13 +14,19 @@ was opened by `--author` (the token the Featured pins workflow pushes with),
 changes only `plugins/featured.toml`, and there only adds versions to the
 `<id>` entry, each a published stable release of that entry's
 `gh:agent-of-empires/...` source. Every other byte of the file must stay as it was.
+`--recompute` also hashes each added release's tag with aoe-featured-pins, from
+the merge base's index, and needs every hash to match; it runs in a job without
+the merge token. `--author` also needs the branch's newest push to be the head,
+pushed by that user, so a commit anyone else pushed never merges itself.
 """
 import argparse
 import json
 import re
 import subprocess
 import sys
+import tempfile
 import tomllib
+from pathlib import Path
 
 INDEX = "plugins/featured.toml"
 BRANCH = "featured-pin/"
@@ -81,9 +88,40 @@ def check_states(required, runs):
     return "ok"
 
 
-def api(path):
-    out = subprocess.run(["gh", "api", "--paginate", "--slurp", path], check=True, capture_output=True, text=True).stdout
-    pages = json.loads(out)
+def last_push(activity, sha, author):
+    """None when the branch's newest activity pushed `sha` as `author`, else why not."""
+    if not activity:
+        return "the branch has no recorded push"
+    latest = activity[0]
+    who = (latest.get("actor") or {}).get("login")
+    if latest.get("after") != sha:
+        return f"the branch's newest push is not {sha}"
+    if who != author:
+        return f"{who} pushed {sha}, not {author}"
+    if latest.get("activity_type") not in ("push", "force_push", "branch_creation"):
+        return f"{sha} came from a {latest.get('activity_type')}"
+    return None
+
+
+def mismatched(added, head, recomputed):
+    """The added versions whose hash on the branch is not the one their tag hashes to."""
+    return [v for v in added if recomputed.get(v) != head[v]]
+
+
+def recompute(tool, base_text, plugin):
+    """The plugin's versions after aoe-featured-pins pins its releases onto the merge base's index."""
+    with tempfile.TemporaryDirectory() as d:
+        index = Path(d) / "featured.toml"
+        index.write_text(base_text)
+        # A release it fails to hash is left out, so its pin does not match.
+        subprocess.run([tool, "--index", str(index), "--only", plugin], check=False)
+        return tomllib.loads(index.read_text())["plugins"][plugin].get("versions", {})
+
+
+def api(path, paginate=True):
+    args = ["gh", "api", *(["--paginate", "--slurp"] if paginate else []), path]
+    out = json.loads(subprocess.run(args, check=True, capture_output=True, text=True).stdout)
+    pages = out if paginate else [out]
     return [x for p in pages for x in (p if isinstance(p, list) else [p])]
 
 
@@ -92,12 +130,12 @@ def raw(repo, sha):
                           check=True, capture_output=True, text=True).stdout
 
 
-def decide(repo, number, sha, author):
+def decide(repo, number, sha, author=None, tool=None):
     """(exit code, reason) for one PR at head `sha`."""
     pr = api(f"repos/{repo}/pulls/{number}")[0]
     plugin = pr["head"]["ref"][len(BRANCH):]
     if (pr["state"] != "open" or pr["base"]["ref"] != "main" or pr["head"]["repo"]["full_name"] != repo
-            or not pr["head"]["ref"].startswith(BRANCH) or pr["user"]["login"] != author):
+            or not pr["head"]["ref"].startswith(BRANCH) or (author and pr["user"]["login"] != author)):
         return 1, "not a Featured pins PR"
     if pr["draft"]:
         return 2, "a draft: it waits until it is ready"
@@ -131,6 +169,15 @@ def decide(repo, number, sha, author):
         return 2, "required checks are still running"
     if state != "ok":
         return 1, state
+    if author:
+        why = last_push(api(f"repos/{repo}/activity?ref=refs/heads/{pr['head']['ref']}&per_page=1", paginate=False), sha, author)
+        if why:
+            return 1, why
+    if tool:
+        head = tomllib.loads(raw(repo, sha))["plugins"][plugin]["versions"]
+        wrong = mismatched(added, head, recompute(tool, raw(repo, base), plugin))
+        if wrong:
+            return 1, f"{', '.join(wrong)} does not hash to the pinned tree"
     return 0, f"pins {', '.join(added)} of {plugin}"
 
 
@@ -168,9 +215,30 @@ def self_test():
         ("another app's run", [app], [run("Vitest", app_id=1)], "wait"),
     ]
     bad += [f"{name}: {check_states(req, runs)}" for name, req, runs, want in states if check_states(req, runs) != want]
+    pushed = lambda kind="force_push", who="bot", after="s1": [{"activity_type": kind, "actor": {"login": who}, "after": after}]
+    pushes = [
+        ("the bot's push", pushed(), None),
+        ("someone else's push", pushed(who="mallory"), "mallory pushed"),
+        ("a newer push", pushed(after="s2"), "is not s1"),
+        ("a merge from the page", pushed(kind="merge_queue_merge"), "came from a"),
+        ("no activity", [], "no recorded push"),
+    ]
+    for name, activity, want in pushes:
+        got = last_push(activity, "s1", "bot")
+        if (got is None) != (want is None) or (want and want not in got):
+            bad.append(f"{name}: {got}")
+    good, swapped = "sha256:" + "b" * 64, "sha256:" + "d" * 64
+    hashes = [
+        ("the tag's hash", {"1.1.0": good}, {"1.1.0": good}, []),
+        ("a swapped hash", {"1.1.0": swapped}, {"1.1.0": good}, ["1.1.0"]),
+        ("a release that did not hash", {"1.1.0": good}, {}, ["1.1.0"]),
+    ]
+    bad += [f"{name}: {mismatched(['1.1.0'], head, again)}" for name, head, again, want in hashes
+            if mismatched(["1.1.0"], head, again) != want]
     for line in bad:
         print(f"FAIL {line}")
-    print(f"{len(cases) + len(states) - len(bad)} of {len(cases) + len(states)} cases pass")
+    total = len(cases) + len(states) + len(pushes) + len(hashes)
+    print(f"{total - len(bad)} of {total} cases pass")
     return 1 if bad else 0
 
 
@@ -181,10 +249,13 @@ def main():
     p.add_argument("--sha")
     p.add_argument("--repo")
     p.add_argument("--author")
+    p.add_argument("--recompute", metavar="AOE_FEATURED_PINS")
     a = p.parse_args()
     if a.self_test:
         return self_test()
-    code, why = decide(a.repo, a.pr, a.sha, a.author)
+    if bool(a.author) == bool(a.recompute):
+        p.error("give one of --author and --recompute")
+    code, why = decide(a.repo, a.pr, a.sha, a.author, a.recompute)
     print(f"#{a.pr}: {why}")
     return code
 

@@ -1,8 +1,9 @@
 name: Featured pin merge
 
 # Merges an open Featured pins PR (featured-pins.yml) once its required checks
-# pass, when it only adds released versions to its plugin's entry
-# (.github/scripts/check-pin-pr.py). Any other PR is left to review.
+# pass, when it only adds released versions to its plugin's entry, each hash
+# matches its tag, and the bot pushed its head (.github/scripts/check-pin-pr.py).
+# Any other PR is left to review.
 #
 # The PR author is the RELEASE_TOKEN user, who cannot approve their own PR, so
 # the merge uses that user's ruleset bypass: it skips the approval and the merge
@@ -25,11 +26,79 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  merge:
-    name: Merge green pin PRs
+  # Builds aoe-featured-pins and hashes each candidate's tags, so it holds no
+  # write credential, as in featured-pins.yml. Only `number sha` lines leave it.
+  verify:
+    name: Hash the pinned releases again
     if: >-
       github.repository == 'agent-of-empires/agent-of-empires' &&
       (github.event_name != 'workflow_run' || startsWith(github.event.workflow_run.head_branch, 'featured-pin/'))
+    runs-on: ${{ vars.RUNS_ON_DISABLED == 'true' && 'ubuntu-latest' || format('runs-on={0}-featured-pin-merge-{1}/runner=2cpu-linux-x64/family=m8a+c8i+m8i+c7i+m7i/image=ubuntu26-full-x64/volume=80gb:125mbs/extras=s3-cache', github.run_id, github.run_attempt) }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: read
+      # The kache build cache.
+      id-token: write
+    outputs:
+      verified: ${{ steps.verify.outputs.verified }}
+    steps:
+      - name: List open pin PRs
+        id: list
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # Every page: `gh pr list` stops at 30 unless told otherwise.
+          gh api --paginate "repos/$REPO/pulls?state=open&base=main&per_page=100" \
+            --jq '.[] | select(.head.repo.full_name == "'"$REPO"'" and (.head.ref | startswith("featured-pin/"))) | "\(.number) \(.head.sha)"' \
+            > "$RUNNER_TEMP/prs.txt"
+          cat "$RUNNER_TEMP/prs.txt"
+          echo "any=$([ -s "$RUNNER_TEMP/prs.txt" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+      - uses: runs-on/action@v2.7.1
+        if: steps.list.outputs.any == 'true'
+      - uses: actions/checkout@v7.0.1
+        if: steps.list.outputs.any == 'true'
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: $/.github/actions/rust-toolchain
+        if: steps.list.outputs.any == 'true'
+      - uses: $/.github/actions/kache
+        if: steps.list.outputs.any == 'true'
+        with:
+          manifest-key: featured-pins
+
+      - name: Hash each candidate's releases
+        id: verify
+        if: steps.list.outputs.any == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cargo build --locked -q -p aoe-featured-pins
+          : > "$RUNNER_TEMP/verified.txt"
+          while read -r N SHA; do
+            [ -n "$N" ] || continue
+            if python3 .github/scripts/check-pin-pr.py --pr "$N" --sha "$SHA" --repo "$REPO" \
+              --recompute target/debug/aoe-featured-pins < /dev/null; then
+              echo "$N $SHA" >> "$RUNNER_TEMP/verified.txt"
+            fi
+          done < "$RUNNER_TEMP/prs.txt"
+          {
+            echo "verified<<EOF"
+            cat "$RUNNER_TEMP/verified.txt"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+  merge:
+    name: Merge green pin PRs
+    needs: verify
+    if: needs.verify.outputs.verified != ''
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -43,26 +112,26 @@ jobs:
           persist-credentials: false
           sparse-checkout: .github/scripts
 
+      # Checks again without the build: the author, the last push and the head
+      # come from the API here, not from the verify job's output alone.
       - name: Merge each pin PR that qualifies
         env:
           GH_TOKEN: ${{ github.token }}
           MERGE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
           REPO: ${{ github.repository }}
+          VERIFIED: ${{ needs.verify.outputs.verified }}
         run: |
           set -euo pipefail
           AUTHOR="$(GH_TOKEN="$MERGE_TOKEN" gh api user --jq .login)"
-          PRS="$(gh pr list --repo "$REPO" --base main --state open --author "$AUTHOR" \
-            --json number,headRefName,headRefOid,isCrossRepository \
-            --jq '.[] | select(.isCrossRepository == false and (.headRefName | startswith("featured-pin/"))) | "\(.number) \(.headRefOid)"')"
           while read -r N SHA; do
-            [ -n "$N" ] || continue
+            [[ "$N" =~ ^[0-9]+$ && "$SHA" =~ ^[0-9a-f]{40}$ ]] || continue
             set +e
             python3 .github/scripts/check-pin-pr.py --pr "$N" --sha "$SHA" --repo "$REPO" --author "$AUTHOR" < /dev/null
             CODE=$?
             set -e
             [ "$CODE" = 0 ] || continue
-            # Only the head the script judged: a later push waits for its own checks.
+            # Only the head both jobs judged: a later push waits for its own checks.
             if ! GH_TOKEN="$MERGE_TOKEN" gh pr merge "$N" --repo "$REPO" --squash --admin --match-head-commit "$SHA" < /dev/null; then
               echo "::warning title=Featured pin merge::#$N was not merged at $SHA; the next run tries again."
             fi
-          done <<< "$PRS"
+          done <<< "$VERIFIED"
