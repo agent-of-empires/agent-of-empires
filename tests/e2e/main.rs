@@ -32,6 +32,7 @@ mod filewatch_tui_reload;
 mod force_remove_tmux_teardown_e2e;
 mod fork_neutral;
 mod fork_refusals;
+mod fork_structured_e2e;
 mod ignore_direct_input;
 mod kiro_launch;
 mod live_clicks;

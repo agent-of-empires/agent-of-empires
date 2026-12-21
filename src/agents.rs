@@ -1152,6 +1152,7 @@ static AGENTS: &[AgentDef<'static>] = &[
     #[cfg(debug_assertions)]
     AgentDef {
         host_only: true,
+        fork_strategy: ForkStrategy::ClaudeFork,
         display_name: "Fake Agent",
         ..agent("fake-agent", "fake-agent", "test-only agent, nothing to install")
     },
