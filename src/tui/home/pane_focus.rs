@@ -15,6 +15,8 @@ use crate::tui::dialogs::InfoDialog;
 /// pane; moving first makes it a drag, which selects text.
 pub(super) struct PanePress {
     cell: (u16, u16),
+    /// Keys can move the selection while the button is down.
+    session: Option<String>,
     target: LiveSendTarget,
 }
 
@@ -109,6 +111,7 @@ impl HomeView {
                     .flatten()
                     .map(|target| PanePress {
                         cell: (col, row),
+                        session: self.selected_session.clone(),
                         target,
                     });
                 self.pane_press.is_some()
@@ -123,10 +126,18 @@ impl HomeView {
 
     /// The left button came up: focus the pane it was pressed on. Returns whether to redraw.
     pub fn focus_pressed_pane(&mut self, col: u16, row: u16) -> bool {
-        let Some(PanePress { cell, target }) = self.pane_press.take() else {
+        let Some(PanePress {
+            cell,
+            session,
+            target,
+        }) = self.pane_press.take()
+        else {
             return false;
         };
-        if cell != (col, row) || self.unfocused_pane_at(col, row).as_ref() != Some(&target) {
+        if cell != (col, row)
+            || session != self.selected_session
+            || self.unfocused_pane_at(col, row).as_ref() != Some(&target)
+        {
             return false;
         }
         // The keys must not stay with the pane left behind while this one prepares.

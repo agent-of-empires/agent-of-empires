@@ -111,7 +111,7 @@ fn a_click_focuses_a_running_pane_and_starts_nothing_else() {
 
 #[test]
 #[serial]
-fn a_shift_press_and_a_drag_do_not_focus() {
+fn a_shift_press_a_drag_and_a_moved_selection_do_not_focus() {
     let (mut env, _cache) = running_split(ViewMode::Structured);
     let view = &mut env.view;
     let _sent = view.session_feed.capture_request_driver_for_test();
@@ -124,6 +124,18 @@ fn a_shift_press_and_a_drag_do_not_focus() {
     view.track_pane_press(drag, KeyModifiers::NONE, col + 3, row);
     view.track_pane_press(drag, KeyModifiers::NONE, col, row);
     assert!(!view.focus_pressed_pane(col, row), "dragged and came back");
+
+    assert!(press(view, KeyModifiers::NONE, (col, row)));
+    let id = view.selected_session.clone().unwrap();
+    let mut other = view.get_instance(&id).unwrap().clone();
+    other.id = "another-running-session".into();
+    view.selected_session = Some(other.id.clone());
+    view.add_instance(other);
+    assert!(!view.focus_pressed_pane(col, row), "another session");
+    assert!(
+        press(view, KeyModifiers::NONE, (col, row)),
+        "which a click of its own would focus"
+    );
 }
 
 #[test]

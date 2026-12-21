@@ -1008,6 +1008,12 @@ impl App {
                                                     // view would race the draining keys.
                                                     MouseEventKind::Down(MouseButton::Left) => {
                                                         let _ = self.home.leave_live_on_click_away(mouse.column, mouse.row);
+                                                        let _ = self.home.track_pane_press(
+                                                            mouse.kind,
+                                                            mouse.modifiers,
+                                                            mouse.column,
+                                                            mouse.row,
+                                                        );
                                                         if self.home.handle_context_menu_click(mouse.column, mouse.row)
                                                             || self.handle_home_overlay_click(mouse.column, mouse.row)
                                                         {
