@@ -1374,6 +1374,8 @@ pub async fn set_plugin_enabled(
             if let Some(host) = state.plugin_host.clone() {
                 host.reconcile(&crate::plugin::registry()).await;
             }
+            // Session rows carry what plugin agents declare, such as their providers.
+            state.runtime.request_publish();
             list_plugins(State(state)).await
         }
         Ok(Err(e)) if e.is::<crate::daemon::lifecycle::TransactionBusy>() => {

@@ -940,8 +940,8 @@ pub async fn update_settings(
     if !body.is_object() {
         return bad_request("A settings patch must be a JSON object");
     }
-    // Session rows carry what session settings decide, such as an agent's providers.
-    let session_changed = body.get("session").is_some();
+    // Session rows carry what these settings decide, such as an agent's providers.
+    let session_changed = body.get("session").is_some() || body.get("acp").is_some();
     // An explicit machine-wide save writes the whole body machine-wide, so a
     // profile-overridable field sets the inherited value on purpose. A save
     // addressed at a profile splits, and each leaf lands where a plain read of
