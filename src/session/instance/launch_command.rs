@@ -1412,6 +1412,20 @@ impl Instance {
             .map(use_agent)
     }
 
+    /// The options this launch's agent declares as taking no value, which the OMP relaunch
+    /// classifier must not pair with the word after them.
+    pub fn declared_switches(&self) -> Vec<String> {
+        self.effective_agent(|agent| {
+            agent
+                .managed_argv_table()
+                .switches
+                .iter()
+                .map(|switch| (*switch).to_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+    }
+
     /// Whether this launch follows OMP's argv contract, keyed on its argv grammar. Only
     /// such a launch reads a positional word as a turn, so only it strips one or owes a
     /// replacement.
@@ -1437,6 +1451,7 @@ impl Instance {
                         &supplied,
                         agent.binary,
                         self.command_delivered_turns.as_deref(),
+                        agent.managed_argv_table().switches,
                     )
                 })
                 .flatten()
@@ -1455,10 +1470,12 @@ impl Instance {
         let Ok(command) = shell_words::split(&self.get_launch_command()) else {
             return self.extra_args.clone();
         };
+        let switches = self.declared_switches();
         let Some(stripped) = crate::session::capture::strip_startup_messages(
             &command,
             &self.extra_args,
             self.extra_args_delivered_turns.as_deref(),
+            &switches.iter().map(String::as_str).collect::<Vec<_>>(),
         ) else {
             return self.extra_args.clone();
         };
