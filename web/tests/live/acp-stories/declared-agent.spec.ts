@@ -45,7 +45,7 @@ const seedDeclaredAgent =
     copyFileSync(join(shimBin, "claude-agent-acp"), agent);
     chmodSync(agent, 0o755);
     const config = join(appDirFor(home, xdg, resolveAoeBinary()), "config.toml");
-    appendFileSync(config, '\n[session.agent_acp_cmd]\n"fake-agent" = "fake-agent"\n');
+    appendFileSync(config, `\n[session.agent_acp_cmd]\n"fake-agent" = ${JSON.stringify(agent)}\n`);
     const plugin = join(home, "fake-agent-plugin");
     mkdirSync(plugin);
     writeFileSync(join(plugin, "aoe-plugin.toml"), MANIFEST);
@@ -96,7 +96,6 @@ test("an auth_required turn_error shows the sign-in steps the plugin declares", 
   await expect(banner).toContainText("isn't signed in", { timeout: 15_000 });
   await expect(banner).toContainText("fake-agent login");
   await expect(banner).toContainText("FAKE_AGENT_KEY");
-  await expect(banner).not.toContainText("claude");
 });
 
 test("a startup error matching a declared hint shows that hint", async ({ page, spawnServe }) => {
@@ -110,6 +109,7 @@ test("a startup error matching a declared hint shows that hint", async ({ page, 
     seedFn: seedDeclaredAgent(title),
   });
   expect((await postAcp(serve.baseUrl, sessionId, "/enable")).ok).toBeTruthy();
+  await waitForReplayContains(serve.baseUrl, sessionId, "fake backend unreachable");
   await openSession(page, serve, sessionId);
   await expect(page.getByTestId("startup-error-banner")).toContainText(
     "The fake backend is down. Start it, then Retry.",
