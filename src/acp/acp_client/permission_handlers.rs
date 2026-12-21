@@ -220,8 +220,10 @@ pub(super) async fn handle_permission_request(
     // Gemini sends no standalone `tool_call` start frame, so without this the
     // approved tool would have no transcript card (#1713). On a proxied stream a
     // call the adapter already started keeps its own start and takes only what
-    // this request adds; elsewhere the reducer merges a repeated start.
+    // this request adds; elsewhere the reducer merges a repeated start. An
+    // unclaimed parent only the request carries needs that start to reach the reducer.
     let already_started = proxied
+        && tool_call.parent_tool_call_id.is_none()
         && tool_context_cache
             .lock()
             .expect("tool context cache mutex poisoned")

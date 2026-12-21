@@ -2465,6 +2465,52 @@ async fn approval_keeps_the_parent_a_proxy_claimed() {
     fake.connection.abort();
 }
 
+/// A parent the proxy does not claim and only the request carries still reaches the tool.
+#[tokio::test]
+async fn approval_applies_an_unclaimed_parent_on_a_proxied_stream() {
+    const HELLO: &str = r#","agentInfo":{"name":"@agentclientprotocol/claude-agent-acp","version":"0.103.0"},"_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":2,"primitive_schema_version":3,"handles":["wakeup"]}}}"#;
+    let (ready, mut fake) = spawn_fake_connection_for(
+        &crate::acp::agent_profiles::CLAUDE,
+        ExpectedAgent::ClaudeAgentAcp,
+        "s-p",
+        None,
+        false,
+        HELLO,
+        None,
+        None,
+        None,
+        None,
+        |_| vec![],
+    )
+    .await;
+    ready.expect("hello accepted");
+    let start = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-p","update":{"sessionUpdate":"tool_call","toolCallId":"c1","title":"Read","_meta":{"aoe":{"v":3,"key":"k1"}}}}}"#;
+    let ask = r#"{"jsonrpc":"2.0","id":900,"method":"session/request_permission","params":{"sessionId":"s-p","toolCall":{"toolCallId":"c1","rawInput":{"command":"ls"},"_meta":{"claudeCode":{"parentToolUseId":"req-parent"}}},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}]}}"#;
+    write_line(&fake.agent_write, start).await;
+    write_line(&fake.agent_write, ask).await;
+    let mut state = crate::acp::state::AcpState::new(
+        crate::acp::state::AcpSessionId("s-p".into()),
+        crate::acp::state::AgentName("claude".into()),
+        None,
+    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let event = fake.event_rx.recv().await.expect("connection remains open");
+            let done = matches!(event, Event::ApprovalRequested { .. });
+            state.apply_event(state.last_seq + 1, event).unwrap();
+            if done {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("approval requested");
+    let tool = state.in_flight_tool.expect("tool in flight");
+    assert_eq!(tool.parent_tool_call_id.as_deref(), Some("req-parent"));
+    fake.agent.abort();
+    fake.connection.abort();
+}
+
 /// Without a proxy the approval still sends its own start, which carries the
 /// request's kind for the reducer to merge.
 #[tokio::test]
