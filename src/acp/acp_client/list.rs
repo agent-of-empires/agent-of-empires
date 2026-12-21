@@ -27,7 +27,7 @@ const NEWEST_FIRST_AGENTS: &[&str] = &["pi"];
 pub enum ListSessionsError {
     #[error("not a built-in ACP agent")]
     UnknownAgent,
-    #[error("agent adapter is not installed")]
+    #[error("the agent's connector is not installed")]
     NotInstalled,
     #[error("agent is not allowed by the operator policy")]
     NotAllowed,

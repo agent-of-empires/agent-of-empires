@@ -575,6 +575,7 @@ test.describe("Plugin pages (#4460)", () => {
           pageId: "board",
           bridgeVersion: 1,
           link: null,
+          webLinks: false,
           inputBridge: true,
           headerTabs: true,
           inlineMedia: true,
@@ -687,6 +688,22 @@ test.describe("Plugin pages (#4460)", () => {
     await page.getByTestId("toast-list").getByRole("button", { name: "Open link" }).click();
     expect((await fallback).url()).toBe("http://example.org/docs");
     await expect(page).toHaveURL("/plugins/acme.kit/board");
+  });
+
+  test("a click on the page can write to the clipboard", async ({ page, context }) => {
+    // Headed Chrome grants this by itself; the frame still needs the dashboard's leave.
+    await context.grantPermissions(["clipboard-write"]);
+    await mockApis(page, [PAGE]);
+    const body = `<!doctype html><button style="width:200px;height:40px">copy</button><script>
+      document.querySelector("button").onclick = () => navigator.clipboard.writeText("card").then(() => "ok", (e) => e.name)
+        .then((r) => parent.postMessage({ kind: "copied", r }, "*"));
+    </script>`;
+    await page.route(`**${PAGE.url}`, (r) =>
+      r.fulfill({ contentType: "text/html", headers: { "content-security-policy": PAGE_CSP }, body }),
+    );
+    await page.goto("/plugins/acme.kit/board");
+    await page.frameLocator("[data-testid=plugin-page-frame]").getByRole("button").click();
+    await expect.poll(() => latestReport(page, "copied")).toMatchObject({ r: "ok" });
   });
 
   test("openSession opens the session below the page, and Close gives the page its full size", async ({ page }) => {

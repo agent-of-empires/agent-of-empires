@@ -20,7 +20,7 @@ mod operations;
 mod overlays;
 pub(in crate::tui) mod panes;
 mod persistence;
-mod plugin_pages;
+pub(in crate::tui) mod plugin_pages;
 mod pollers;
 mod preview;
 mod profiles;
@@ -616,13 +616,6 @@ pub struct HomeView {
     pub(super) search_match_index: usize,
 
     pub(super) available_tools: AvailableTools,
-    /// The bundled adapter could start a turn here, as the detection worker last
-    /// found it. Cached because the check spawns a node process.
-    pub(super) bundled_ready: bool,
-    /// What the detection worker found, for the first-run wizard. Cached for the
-    /// same reason as `bundled_ready`.
-    pub(super) detection: crate::acp::quickstart::Detection,
-
     pub(super) plugin_ui: crate::tui::plugin_ui_poller::PluginUiState,
     /// Daemon-resolved provider display names for sessions started from a suggestion.
     pub(super) suggestion_provider_names: HashMap<String, String>,
@@ -675,6 +668,10 @@ pub struct HomeView {
     pub(super) terminal_preview_cache: PreviewCache,
     pub(super) container_terminal_preview_cache: PreviewCache,
     pub(super) tool_preview_cache: PreviewCache,
+    pub(super) plugin_page_cache: PreviewCache,
+    pending_plugin_page: Option<plugin_pages::PendingPluginPage>,
+    /// The page whose restart is being confirmed.
+    pub(super) pending_page_restart: Option<crate::plugin::ui_state::TerminalPage>,
 
     pub(super) preview_timings: PreviewTimings,
     pub(super) preview_scroll_offset: u16,

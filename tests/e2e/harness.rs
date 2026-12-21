@@ -668,7 +668,7 @@ last_seen_version = "{}"
     }
 
     /// Install the shared Node fake-ACP agent as the `fake-agent`, `claude`,
-    /// `claude-agent-acp`, and `aoe-agent` commands on PATH, and as the prebuilt adapters. The structured view
+    /// `claude-agent-acp` commands on PATH, and as the prebuilt adapters. The structured view
     /// supervisor resolves a tool key to its ACP command via `AgentRegistry`
     /// (`fake-agent` falls back to `claude-agent-acp`), so every name must
     /// point at the fake. `FAKE_ACP_SCRIPT` / `FAKE_ACP_DEBUG_LOG` are baked into the
@@ -718,7 +718,7 @@ last_seen_version = "{}"
             node.display(),
             fake_agent.display(),
         );
-        for name in ["fake-agent", "claude", "claude-agent-acp", "aoe-agent"] {
+        for name in ["fake-agent", "claude", "claude-agent-acp"] {
             let path = bin.join(name);
             std::fs::write(&path, &script).expect("write acp shim");
             #[cfg(unix)]
@@ -999,37 +999,6 @@ last_seen_version = "{}"
     pub fn spawn_peer_tui(&self, name: &str) {
         let binary = self.binary_path.to_str().expect("binary path");
         self.tmux_new_detached(name, &format!("env {} {binary}", self.pane_env_policy()));
-    }
-
-    /// Run `aoe <args>` in its own tmux session until it exits, for a launch that must
-    /// refuse to open. Returns the exit code and stderr.
-    pub fn run_tui_to_exit(&self, args: &[&str]) -> (i32, String) {
-        let dir = self.home_dir.path();
-        let (stderr, code) = (dir.join("tui-exit.stderr"), dir.join("tui-exit.code"));
-        let quote = |path: &Path| shell_words::quote(path.to_str().expect("path")).into_owned();
-        let binary = self.binary_path.to_str().expect("binary path");
-        let args = shell_words::join(args);
-        self.tmux_new_detached(
-            "tui-exit",
-            &format!(
-                "env {} {binary} {args} 2> {}; echo $? > {}",
-                self.pane_env_policy(),
-                quote(&stderr),
-                quote(&code)
-            ),
-        );
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            if let Some(status) = std::fs::read_to_string(&code)
-                .ok()
-                .filter(|text| text.ends_with('\n'))
-            {
-                let status = status.trim().parse().expect("exit code");
-                return (status, std::fs::read_to_string(&stderr).unwrap_or_default());
-            }
-            assert!(Instant::now() < deadline, "aoe {args} did not exit");
-            std::thread::sleep(Duration::from_millis(50));
-        }
     }
 
     /// Spawn `aoe` in a detached tmux session at the requested dimensions.

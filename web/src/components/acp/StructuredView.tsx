@@ -33,6 +33,8 @@ import { AttentionChime } from "./AttentionChime";
 import { BackgroundAgentsContext } from "./backgroundAgentsContext";
 import { CompactionReminderBanner } from "./CompactionReminderBanner";
 import { Composer } from "./Composer";
+import { ScheduledPromptRows } from "./ScheduledPrompts";
+import { useScheduledPrompts } from "./useScheduledPrompts";
 import { ContextPrimerBanner } from "./ContextPrimerBanner";
 import { PlanStrip } from "./PlanStrip";
 import { ModeSwitchFailedNotice, QueuedPromptsStrip, RejectedPromptsStrip, SessionNoticesStrip } from "./PromptStrips";
@@ -58,6 +60,7 @@ import { NeedsYouBar } from "./NeedsYouBar";
 import { UsageLimitSection } from "./UsageLimitBanner";
 import { ToolExpansionProvider } from "./ToolExpansion";
 import { ToolDensityToggle, ToolDisplayModeProvider, useToolDensityPref } from "./ToolDisplayMode";
+import { unansweredPromptId } from "./signInSteps";
 import { useTranscriptScroll } from "./useTranscriptScroll";
 import { VoiceMode } from "./VoiceMode";
 import { WorkingSpinner } from "./WorkingSpinner";
@@ -656,6 +659,7 @@ function ComposerDock({
         : null,
     [sessionId, agentDefaultsHref, onOpenSettings, currentAgent],
   );
+  const scheduled = useScheduledPrompts(sessionId, view.active !== false);
   const serverDown = useServerDown();
   const { reason } = session;
   const blockedReason = reason?.blocking ? reason.text : null;
@@ -715,6 +719,14 @@ function ComposerDock({
         soloAliases={soloAliases}
         agent={agent}
         onEmptiedWithFocus={onQueueEmptiedWithFocus}
+      />
+
+      <ScheduledPromptRows
+        {...scheduled}
+        turnActive={state.turnActive}
+        readOnly={!!blockedReason}
+        rateLimitParked={state.rateLimitParked}
+        sendingPaused={clearPaused}
       />
 
       <RejectedPromptsStrip
@@ -826,6 +838,7 @@ function ComposerDock({
             sandboxed: !!view.isSandboxed,
             onOpenTerminal: view.onOpenTerminal,
             canRestart: !!view.canRestartAgent,
+            unansweredPromptId: unansweredPromptId(state),
           }}
           availableCommands={state.availableCommands}
           connected={status === "open" && !state.workerStopped && !state.workerRestarting}
@@ -840,6 +853,7 @@ function ComposerDock({
           primerPrefill={primerPrefill}
           queuedPrompts={state.queuedPrompts}
           editQueuedPrompt={ctx.editQueuedPrompt}
+          scheduled={scheduled}
           modelDefault={modelDefault}
           onOpenVoice={() => setVoiceOpen(true)}
         />

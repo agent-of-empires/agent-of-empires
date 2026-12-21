@@ -54,6 +54,13 @@ pub(crate) struct VersionMismatch {
     pub detail: String,
 }
 
+impl VersionMismatch {
+    /// What a view that needs a matching Daemon tells the user to do.
+    pub(crate) fn advice(&self) -> String {
+        format!("The Daemon is {}. {}", self.detail, self.attention.detail())
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum VersionOrder {
     Older,
@@ -2086,6 +2093,55 @@ impl SessionFeed {
         Ok(NativePreparation { lease, result })
     }
 
+    /// Start a plugin page's terminal view, or find the running one. It belongs to no session, so
+    /// it doesn't wait in a session's queue.
+    pub(crate) fn open_plugin_page(
+        &self,
+        plugin_id: String,
+        page_id: String,
+        size: Option<(u16, u16)>,
+        restart: bool,
+    ) -> anyhow::Result<NativePreparation> {
+        let generation = self.native_grant.load(Ordering::SeqCst);
+        anyhow::ensure!(generation & 1 == 1, "Native interaction is unavailable");
+        let client = self
+            .quit_control
+            .borrow()
+            .as_ref()
+            .map(|control| control.client.clone())
+            .ok_or_else(|| anyhow::anyhow!("Runtime disconnected"))?;
+        let lease = NativeLease {
+            grant: self.native_grant.clone(),
+            generation,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+        let size = size.and_then(|(cols, rows)| {
+            Some(TerminalSize {
+                cols: std::num::NonZeroU16::new(cols)?,
+                rows: std::num::NonZeroU16::new(rows)?,
+            })
+        });
+        let (ready, result) = tokio::sync::oneshot::channel();
+        let body = crate::daemon::PluginPageTerminalBody { size, restart };
+        tokio::spawn(crate::task_util::supervise(
+            "tui.plugin_page",
+            crate::task_util::PanicPolicy::Log,
+            async move {
+                let opened = client
+                    .open_plugin_page_terminal(&plugin_id, &page_id, &body)
+                    .await
+                    .map(|view| PreparedTerminal {
+                        tmux_name: view.tmux_session,
+                        recovery: None,
+                        input_pane: view.input_pane,
+                    })
+                    .map_err(|error| error.to_string());
+                let _ = ready.send(opened);
+            },
+        ));
+        Ok(NativePreparation { lease, result })
+    }
+
     fn enqueue(
         &mut self,
         id: String,
@@ -2864,6 +2920,16 @@ impl SessionFeed {
             assert!(command.result.send(reply).is_ok());
             Some(patch)
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn connect_for_test(&self, client: crate::daemon::DaemonClient) {
+        set_grant(&self.native_grant, true);
+        self.quit_control.send_replace(Some(QuitCancellationHandle {
+            client,
+            epoch: "test".into(),
+            grant: self.grant.clone(),
+        }));
     }
 
     #[cfg(test)]

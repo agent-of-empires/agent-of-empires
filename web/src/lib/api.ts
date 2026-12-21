@@ -4774,3 +4774,69 @@ export async function cancelSandboxLogin(loginId: string, lease?: string): Promi
   const query = lease ? `?lease=${encodeURIComponent(lease)}` : "";
   await fetchOk(`/api/sandbox/login/${encodeURIComponent(loginId)}${query}`, { method: "DELETE" });
 }
+
+export interface SpeechConnection {
+  provider: string;
+  address: string;
+  model: string;
+  signed_in: boolean;
+}
+
+export interface SpeechCloudProvider {
+  id: string;
+  name: string;
+  /** Where the user gets a key. */
+  keys_at: string;
+}
+
+export interface SpeechStatus {
+  connection: SpeechConnection | null;
+  /** A Speech server that answered on the Daemon's own computer. */
+  local_server: string | null;
+  cloud_providers: SpeechCloudProvider[];
+}
+
+export type SpeechSignIn =
+  | { kind: "key"; key: string }
+  | { kind: "basic"; user: string; password: string }
+  | { kind: "header"; name: string; value: string };
+
+export interface SpeechConnectRequest {
+  provider: string;
+  address?: string;
+  model?: string;
+  /** Left out, the Daemon keeps the saved one while provider and address stay the same. */
+  sign_in?: SpeechSignIn;
+}
+
+export type SpeechRefusal = { ok: false; code: string | null; message: string | null };
+export type SpeechConnectResult = { ok: true; connection: SpeechConnection; seconds: number } | SpeechRefusal;
+
+export function fetchSpeech(): Promise<SpeechStatus | null> {
+  return fetchJson<SpeechStatus>("/api/speech");
+}
+
+export async function fetchSpeechModels(): Promise<string[] | null> {
+  return (await fetchJson<{ models: string[] }>("/api/speech/models"))?.models ?? null;
+}
+
+/** Tests the connection; the Daemon saves it only when it works. */
+export function connectSpeech(request: SpeechConnectRequest): Promise<SpeechConnectResult> {
+  return changeSpeech(jsonInit("PUT", request));
+}
+
+export function forgetSpeech(): Promise<{ ok: true } | SpeechRefusal> {
+  return changeSpeech({ method: "DELETE" });
+}
+
+async function changeSpeech<T>(init: RequestInit): Promise<({ ok: true } & T) | SpeechRefusal> {
+  try {
+    const reply = await fetch("/api/speech", init);
+    const payload = ((await reply.json().catch(() => null)) as Payload | null) ?? {};
+    if (reply.ok) return { ok: true, ...(payload as unknown as T) };
+    const code = reply.headers.get("aoe-error-code") ?? stringField(payload, "error") ?? null;
+    return { ok: false, code, message: stringField(payload, "message") ?? null };
+  } catch {
+    return { ok: false, code: null, message: null };
+  }
+}

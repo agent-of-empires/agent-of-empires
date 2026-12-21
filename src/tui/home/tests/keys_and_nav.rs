@@ -36,7 +36,7 @@ fn is_live_send_capturing_tracks_state_and_overlays() {
     );
 
     env.view.live_send = Some(LiveSendState {
-        session_id: id.clone(),
+        session_id: Some(id.clone()),
         title: "session0".to_string(),
         tmux_name: "aoe_test_live".to_string(),
         target: LiveSendTarget::Agent,
@@ -75,7 +75,7 @@ fn ctrl_c_in_live_mode_forwards_to_agent_and_flashes() {
     let tmux_name = crate::tmux::Session::generate_name(&inst.id, &inst.title);
     crate::tmux::test_inject_session_into_cache(&tmux_name);
     env.view.live_send = Some(LiveSendState {
-        session_id: inst.id.clone(),
+        session_id: Some(inst.id.clone()),
         title: inst.title.clone(),
         tmux_name,
         target: LiveSendTarget::Agent,
@@ -615,6 +615,7 @@ fn setting_notices_show_oldest_first_and_state_is_empty_after_both_are_dismissed
     assert_eq!(pending_notice_keys(), ["session.sidebar_position"]);
     let second = render_home_to_string(&mut env.view, 200, 24);
     assert!(second.contains("Sidebar position"), "{second}");
+    assert!(second.contains("Reset in Settings > Defaults."), "{second}");
     assert!(!second.contains("a click outside leaves"));
 
     env.view.handle_key(key(KeyCode::Char('.')), None);
@@ -622,6 +623,17 @@ fn setting_notices_show_oldest_first_and_state_is_empty_after_both_are_dismissed
     let last = render_home_to_string(&mut env.view, 200, 24);
     assert!(!last.contains("Sidebar position"));
     assert!(!last.contains("a click outside leaves"));
+}
+
+/// The second row is cut beside the dismiss control, so the page name must fit at 68 columns.
+#[test]
+#[serial]
+fn a_setting_notice_keeps_its_page_name_whole_at_68_columns() {
+    let mut env = create_test_env_with_sessions(1);
+    let notice = setting_notice("session.custom_agents", "{}", "review-agent");
+    show_pending_notices(&mut env, vec![notice]);
+    let shown = render_home_to_string(&mut env.view, 68, 24);
+    assert!(shown.contains("Settings > Defaults."), "{shown}");
 }
 
 #[test]

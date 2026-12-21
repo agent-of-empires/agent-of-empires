@@ -3,11 +3,13 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use aoe_plugin_api::{PluginManifest, TrustLevel, UiSlot};
 
 use super::featured::FeaturedIndex;
 use super::integrity;
+use super::page_folder::PageFolder;
 use crate::session::{CapabilityGrant, Config};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,6 +144,8 @@ pub struct PluginRegistry {
     load_errors: Vec<String>,
     /// The hash of each page's file, by page URL.
     page_revisions: HashMap<String, String>,
+    /// Listed when first asked for, by plugin and folder; `None` when it could not be.
+    page_folders: std::sync::Mutex<HashMap<(String, String), Option<Arc<PageFolder>>>>,
 }
 
 fn page_revisions(plugins: &[LoadedPlugin]) -> HashMap<String, String> {
@@ -152,7 +156,11 @@ fn page_revisions(plugins: &[LoadedPlugin]) -> HashMap<String, String> {
     pages
         .filter_map(|(p, u)| {
             let path = super::contributions::resolve_under_dir(p, u.entry.as_deref()?)?;
-            let hash = PluginManifest::hash_bytes(&std::fs::read(path).ok()?);
+            let mut hash = PluginManifest::hash_bytes(&std::fs::read(path).ok()?);
+            // An update may change only the folder's files, but it has a new version.
+            if u.files.is_some() {
+                hash = PluginManifest::hash_bytes(format!("{hash} {}", p.manifest_hash).as_bytes());
+            }
             Some((super::view::page_url(p.id(), &u.id), hash))
         })
         .collect()
@@ -165,6 +173,7 @@ impl PluginRegistry {
             plugins,
             load_errors: Vec::new(),
             page_revisions: HashMap::new(),
+            page_folders: Default::default(),
         }
     }
 
@@ -207,6 +216,7 @@ impl PluginRegistry {
 
         Self {
             page_revisions: page_revisions(&plugins),
+            page_folders: Default::default(),
             plugins,
             load_errors,
         }
@@ -231,6 +241,25 @@ impl PluginRegistry {
     /// Changes when an update replaces the page's file; `None` when it could not be read.
     pub fn page_revision(&self, page_url: &str) -> Option<&str> {
         self.page_revisions.get(page_url).map(String::as_str)
+    }
+
+    /// The files a page's document may load. Reads the folder the first time, so call it where blocking is fine.
+    pub fn page_folder(&self, plugin: &LoadedPlugin, folder: &str) -> Option<Arc<PageFolder>> {
+        let mut folders = self
+            .page_folders
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        folders
+            .entry((plugin.id().to_string(), folder.to_string()))
+            .or_insert_with(|| {
+                PageFolder::list(plugin.id(), plugin.dir.as_ref()?, folder)
+                    .inspect_err(|error| {
+                        tracing::warn!(target: "plugin.page", plugin = plugin.id(), folder, "page files are not served: {error:#}");
+                    })
+                    .ok()
+                    .map(Arc::new)
+            })
+            .clone()
     }
 }
 

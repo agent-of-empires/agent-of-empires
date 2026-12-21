@@ -4,7 +4,49 @@ use ratatui::prelude::Style;
 
 use super::*;
 use crate::plugin::ui_state::{TerminalPage, TerminalPageState};
+use crate::tui::session_feed::{NativeLease, NativePreparation, PreparedTerminal};
 use crate::tui::styles::Theme;
+
+pub(super) const PAGE_ENDED: &str = "The plugin's program ended or was restarted.";
+
+/// Names a page across changes of its title and state.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(in crate::tui) struct PageKey {
+    plugin_id: String,
+    page_id: String,
+}
+
+impl PageKey {
+    pub(super) fn of(page: &TerminalPage) -> Self {
+        Self {
+            plugin_id: page.plugin_id.clone(),
+            page_id: page.id.clone(),
+        }
+    }
+}
+
+/// What to do with a page's view once it runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PageIntent {
+    Live,
+    Attach,
+}
+
+pub(super) struct PendingPluginPage {
+    pub(super) key: PageKey,
+    pub(super) title: String,
+    pub(super) intent: PageIntent,
+    pub(super) preparation: NativePreparation,
+}
+
+/// What the app does after a page's view was opened.
+pub(in crate::tui) enum PageOpened {
+    Redraw,
+    Attach {
+        tmux_name: String,
+        lease: NativeLease,
+    },
+}
 
 /// What a row shows at its right end.
 pub(super) fn row_note(state: TerminalPageState, count: u64, theme: &Theme) -> (String, Style) {
@@ -45,14 +87,185 @@ impl HomeView {
         }
     }
 
-    /// Enter or a double click on a plugin row. False when the cursor is elsewhere.
-    pub(super) fn activate_plugin_page(&mut self) -> bool {
-        match self.plugin_page_at_cursor().map(|page| page.state) {
-            None => return false,
-            Some(TerminalPageState::NeedsApproval) => self.open_plugin_manager_at_cursor(),
-            Some(_) => self.open_plugin_page_in_browser(),
+    /// The page that live mode types into.
+    pub(super) fn live_page(&self) -> Option<&PageKey> {
+        match &self.live_send.as_ref()?.target {
+            live_send::LiveSendTarget::Page(key) => Some(key),
+            _ => None,
+        }
+    }
+
+    /// Whose output the preview shows: the selected session's ID or a name for the selected page.
+    pub(super) fn preview_owner(&self) -> Option<String> {
+        self.selected_session.clone().or_else(|| {
+            let page = self.plugin_page_at_cursor()?;
+            Some(format!("{}/{}", page.plugin_id, page.id))
+        })
+    }
+
+    /// Open the plugin row under the cursor. False when the cursor is elsewhere.
+    pub(super) fn activate_plugin_page(&mut self, intent: PageIntent) -> bool {
+        let Some(page) = self.plugin_page_at_cursor().cloned() else {
+            return false;
+        };
+        if page.state == TerminalPageState::NeedsApproval {
+            self.open_plugin_manager_at_cursor();
+        } else {
+            self.open_plugin_view(&page, intent, false);
         }
         true
+    }
+
+    /// Ask the Daemon for the page's view; `take_plugin_page` goes on once it runs.
+    pub(super) fn open_plugin_view(
+        &mut self,
+        page: &TerminalPage,
+        intent: PageIntent,
+        restart: bool,
+    ) {
+        let key = PageKey::of(page);
+        if let Some(pending) = &mut self.pending_plugin_page {
+            if pending.key == key && !restart {
+                pending.intent = intent;
+                return;
+            }
+        }
+        self.cancel_native_attachment();
+        let size = match intent {
+            PageIntent::Live => self.live_send_boot_size(),
+            PageIntent::Attach => crate::terminal::get_size(),
+        };
+        let opening = self.session_feed.open_plugin_page(
+            page.plugin_id.clone(),
+            page.id.clone(),
+            size,
+            restart,
+        );
+        match opening {
+            Ok(preparation) => {
+                self.pending_plugin_page = Some(PendingPluginPage {
+                    key,
+                    title: page.title.clone(),
+                    intent,
+                    preparation,
+                });
+            }
+            Err(error) => self.refuse_plugin_view(&page.title, &error.to_string()),
+        }
+    }
+
+    fn refuse_plugin_view(&mut self, title: &str, error: &str) {
+        let title = format!("Could not open {title}");
+        // The refusal leads; the Daemon advice after it is a scroll away in a short window.
+        let dialog = InfoDialog::sized_to_fit(&title, error)
+            .with_scroll_mode(crate::tui::dialogs::ScrollMode::Top);
+        self.info_dialog = Some(dialog);
+    }
+
+    /// Ask first when a running program could lose unsent text.
+    pub(super) fn restart_plugin_view(&mut self) {
+        let Some(page) = self.plugin_page_at_cursor().cloned() else {
+            return;
+        };
+        if page.tmux_session.is_none() {
+            // Not a restart: it may have started elsewhere since the last refresh.
+            self.open_plugin_view(&page, PageIntent::Live, false);
+            return;
+        }
+        self.confirm_dialog = Some(
+            ConfirmDialog::new(
+                &format!("Restart {}", page.title),
+                "Its program ends and starts again. Text it has not sent yet can be lost.",
+                "restart_plugin_view",
+            )
+            .buttons("Restart", "Cancel"),
+        );
+        self.pending_page_restart = Some(page);
+    }
+
+    /// Drop an opening the person has moved on from, so a late answer takes no keys.
+    pub(super) fn drop_stale_plugin_page(&mut self) {
+        let Some(pending) = &self.pending_plugin_page else {
+            return;
+        };
+        let on_row = self.plugin_page_at_cursor().map(PageKey::of).as_ref() == Some(&pending.key);
+        if !on_row || !pending.preparation.lease.is_valid() || self.has_non_live_send_overlay() {
+            self.pending_plugin_page = None;
+        }
+    }
+
+    /// Go on with a view the Daemon has opened. `None` while there is nothing new.
+    pub(in crate::tui) fn take_plugin_page(&mut self) -> Option<PageOpened> {
+        use tokio::sync::oneshot::error::TryRecvError;
+        self.drop_stale_plugin_page();
+        let pending = self.pending_plugin_page.as_mut()?;
+        let opened = match pending.preparation.result.try_recv() {
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Closed) => Err("The request was interrupted".to_owned()),
+            Ok(opened) => opened,
+        };
+        let pending = self.pending_plugin_page.take()?;
+        let outdated = self.session_feed.version_mismatch().map(|m| m.advice());
+        let PreparedTerminal {
+            tmux_name,
+            input_pane,
+            ..
+        } = match opened {
+            Ok(view) => view,
+            Err(mut error) => {
+                if let Some(hint) = &outdated {
+                    error = format!("{error}\n\n{hint}");
+                }
+                self.refuse_plugin_view(&pending.title, &error);
+                return Some(PageOpened::Redraw);
+            }
+        };
+        self.note_running_view(&pending.key, &tmux_name);
+        let lease = pending.preparation.lease;
+        if pending.intent == PageIntent::Attach {
+            return Some(PageOpened::Attach { tmux_name, lease });
+        }
+        let Some(input_pane) = input_pane else {
+            let ended = outdated.map_or(PAGE_ENDED.to_owned(), |hint| {
+                format!("{PAGE_ENDED}\n\n{hint}")
+            });
+            self.refuse_plugin_view(&pending.title, &ended);
+            return Some(PageOpened::Redraw);
+        };
+        self.preview_scroll_offset = 0;
+        let target = live_send::LiveSendTarget::Page(pending.key);
+        let state = self.live_state(None, pending.title, &tmux_name, target);
+        self.go_live(state, lease, None, input_pane);
+        Some(PageOpened::Redraw)
+    }
+
+    /// Show the view at once, without waiting for the next poll to name it.
+    fn note_running_view(&mut self, key: &PageKey, tmux_name: &str) {
+        let rows = self.flat_items.iter_mut().filter_map(|item| match item {
+            Item::PluginPage { page, .. } => Some(page),
+            _ => None,
+        });
+        for page in (self.plugin_ui.snapshot.terminal_pages.iter_mut()).chain(rows) {
+            if PageKey::of(page) == *key {
+                page.tmux_session = Some(tmux_name.to_owned());
+            }
+        }
+    }
+
+    /// What the preview says while the page's program doesn't run.
+    pub(super) fn plugin_view_hint(&self, page: &TerminalPage) -> String {
+        let key = bindings::label(bindings::ActionId::Activate, self.strict_hotkeys);
+        let opening = self.pending_plugin_page.as_ref();
+        match page.state {
+            _ if opening.is_some_and(|pending| pending.key == PageKey::of(page)) => {
+                "Starting\u{2026}".into()
+            }
+            TerminalPageState::NeedsApproval => {
+                format!("The plugin needs approval. {key} opens its settings.")
+            }
+            TerminalPageState::Stopped => format!("Stopped. {key} starts it again."),
+            TerminalPageState::Ready => format!("Not running. {key} starts it."),
+        }
     }
 
     pub(super) fn open_plugin_page_in_browser(&mut self) {

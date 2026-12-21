@@ -297,7 +297,7 @@ fn structured_fork_mints_distinct_child_id_and_preserves_parent() {
 /// bad bodies to a live `aoe serve` rather than only asserting the predicates.
 /// A refactor that dropped an early return would pass the predicate tests but
 /// fail here. Covers: both import + fork set, a malformed fork id, and a
-/// structured fork requested for a resume-only agent (aoe-agent).
+/// structured fork requested for an agent without structured fork support (gemini).
 #[test]
 #[parallel]
 fn create_handler_rejects_bad_fork_requests_with_400() {
@@ -308,6 +308,9 @@ fn create_handler_rejects_bad_fork_requests_with_400() {
     let script_path = h.home_path().join("fork-script.json");
     std::fs::write(&script_path, "{}").expect("write fake-acp script");
     h.install_acp_shim(&script_path);
+    // The gemini case must reach the structured-fork guard, not stop at a
+    // missing adapter.
+    h.install_path_command("gemini");
     h.stop_daemon_on_drop();
 
     let project = h.project_path();
@@ -336,7 +339,7 @@ fn create_handler_rejects_bad_fork_requests_with_400() {
     );
 
     let project_str = project.to_str().unwrap().to_string();
-    // (body, expected error code) for each mutex the handler must enforce.
+    // (body, label, expected error code) for each mutex the handler must enforce.
     let cases = vec![
         (
             serde_json::json!({
@@ -344,6 +347,7 @@ fn create_handler_rejects_bad_fork_requests_with_400() {
                 "import_acp_session_id": "some-import-id", "fork_from": "parent-uuid_123",
             }),
             "both import and fork set",
+            "invalid_request",
         ),
         (
             serde_json::json!({
@@ -351,13 +355,15 @@ fn create_handler_rejects_bad_fork_requests_with_400() {
                 "fork_from": "../etc/passwd",
             }),
             "malformed fork id",
+            "fork_invalid",
         ),
         (
             serde_json::json!({
-                "title": "BadStructuredFork", "path": project_str, "tool": "aoe-agent",
+                "title": "BadStructuredFork", "path": project_str, "tool": "gemini",
                 "view": "structured", "fork_from": "parent-uuid_123",
             }),
             "structured fork for a resume-only agent",
+            "fork_unsupported",
         ),
     ];
 
@@ -365,7 +371,7 @@ fn create_handler_rejects_bad_fork_requests_with_400() {
     rt.block_on(async move {
         let base = format!("http://127.0.0.1:{port}");
         let client = reqwest::Client::builder().build().expect("build client");
-        for (body, label) in cases {
+        for (body, label, code) in cases {
             let resp = client
                 .post(format!("{base}/api/sessions"))
                 .json(&body)
@@ -378,9 +384,10 @@ fn create_handler_rejects_bad_fork_requests_with_400() {
                 "'{label}' should be rejected with 400"
             );
             let json: serde_json::Value = resp.json().await.expect("decode error body");
-            assert!(
-                json["error"].as_str().is_some(),
-                "'{label}' 400 body should carry an error code, got: {json}"
+            assert_eq!(
+                json["error"].as_str(),
+                Some(code),
+                "'{label}' should be refused with {code}, got: {json}"
             );
         }
     });

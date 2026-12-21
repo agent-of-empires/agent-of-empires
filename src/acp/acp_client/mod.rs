@@ -573,8 +573,8 @@ impl AcpClient {
         (client, event_tx, saw_delete)
     }
 
-    /// Records command names in order, answering resets with `"fresh-id"` and
-    /// deletes as unsupported (#2979).
+    /// Records command names in order, answering resets with `"fresh-id"`, deletes as
+    /// unsupported (#2979), and refuses only the mode `"refused"`.
     #[cfg(any(test, debug_assertions))]
     pub fn fake_for_test_cmd_recording(
         session_id: AcpSessionId,
@@ -613,9 +613,13 @@ impl AcpClient {
                 }
                 ClientCmd::CancelChild { .. } => "cancel_child",
                 ClientCmd::ForceStop => "force_stop",
-                ClientCmd::SetMode { confirmed, .. } => {
+                ClientCmd::SetMode { mode_id, confirmed } => {
                     if let Some(confirmed) = confirmed {
-                        let _ = confirmed.send(Ok(()));
+                        let _ = confirmed.send(if mode_id == "refused" {
+                            Err(ModeFailure::Refused("refused".into()))
+                        } else {
+                            Ok(())
+                        });
                     }
                     "set_mode"
                 }

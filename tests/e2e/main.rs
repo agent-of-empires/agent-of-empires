@@ -73,4 +73,5 @@ mod stop_confirm;
 #[cfg(target_os = "linux")]
 mod systemd_scope;
 mod tool_sessions;
+mod tui_cityhall_reconnect;
 mod welcome;

@@ -74,10 +74,10 @@ jobs:
       contents: read
       id-token: write
     env:
-      # A missing required tool (tmux, node, jq, python3, curl, perl, ACP shim,
-      # aoe-agent adapter) fails its test instead of skipping it. Every leg
-      # installs or provides the first four below; the ACP shim and adapter deps
-      # are only probed by the integration tests that core-rest runs.
+      # A missing required tool (tmux, node, jq, python3, curl, perl, ACP shim)
+      # fails its test instead of skipping it. Every leg installs or provides
+      # the first four below; the ACP shim deps are only probed by the
+      # integration tests that core-rest runs.
       AOE_REQUIRE_TOOLS: '1'
     strategy:
       fail-fast: false
@@ -96,7 +96,7 @@ jobs:
       - uses: $/.github/actions/fetch-tool
         with:
           tool: node
-      - uses: actions/setup-node@v7.1.0
+      - uses: actions/setup-node@v7.2.0
         timeout-minutes: 8
         with:
           node-version: '22'
@@ -104,7 +104,6 @@ jobs:
           cache-dependency-path: |
             web/package-lock.json
             acp-worker/test-shim/package-lock.json
-            acp-worker/aoe-agent/package-lock.json
       - name: Validate web lockfile
         if: matrix.leg == 'web-e2e'
         working-directory: web
@@ -115,7 +114,7 @@ jobs:
         timeout-minutes: 8
         with:
           manifest-key: test-${{ matrix.leg }}
-      - uses: taiki-e/install-action@v2.90.11
+      - uses: taiki-e/install-action@v2.91.1
         with:
           tool: cargo-nextest
       # Both runner images ship these. Installing only what is missing keeps the
@@ -157,14 +156,6 @@ jobs:
       - name: Install ACP shim deps
         if: matrix.leg == 'core-rest'
         working-directory: acp-worker/test-shim
-        run: npm ci
-      # tests/integration/acp_aoe_agent.rs spawns the in-tree aoe-agent adapter,
-      # which needs the same deps installed; AOE_REQUIRE_TOOLS=1 above turns a
-      # missing-dep skip into a failure, so core-rest proves the adapter tests
-      # ran rather than skip silently.
-      - name: Install aoe-agent adapter deps
-        if: matrix.leg == 'core-rest'
-        working-directory: acp-worker/aoe-agent
         run: npm ci
       # GitHub-hosted runners have 16 GB of memory and 3 GB of swap. rustc takes
       # about 15 GB for the lib tests alone, and a runner that runs out of memory
@@ -582,13 +573,13 @@ jobs:
           python3 --version
       - name: Check tmux
         run: tmux -V
-      - uses: taiki-e/install-action@v2.90.11
+      - uses: taiki-e/install-action@v2.91.1
         with:
           tool: cargo-nextest
       - uses: $/.github/actions/fetch-tool
         with:
           tool: node
-      - uses: actions/setup-node@v7.1.0
+      - uses: actions/setup-node@v7.2.0
         timeout-minutes: 8
         with:
           node-version: '22'
@@ -641,7 +632,7 @@ jobs:
       - uses: $/.github/actions/fetch-tool
         with:
           tool: node
-      - uses: actions/setup-node@v7.1.0
+      - uses: actions/setup-node@v7.2.0
         timeout-minutes: 8
         with:
           node-version: '22'
@@ -657,17 +648,6 @@ jobs:
           reporter=default
           if [ -n "${AOE_DEBUG_RERUN:-}" ]; then reporter=verbose; fi
           npm run test:unit -- --coverage --reporter="$reporter" --reporter=junit --outputFile.junit=test-report.junit.xml
-      # The bundled aoe-agent ACP adapter is a separate npm package with its
-      # own node:test suite (transcript round-tripping, tool-kind mapping).
-      # Nothing ran it before, so both of its test files could rot unnoticed;
-      # it rides this job because Node is already set up here. Seconds to run,
-      # and it is deliberately not part of the coverage upload below.
-      - name: Install aoe-agent adapter dependencies
-        working-directory: acp-worker/aoe-agent
-        run: npm ci
-      - name: aoe-agent adapter tests
-        working-directory: acp-worker/aoe-agent
-        run: npm test
       # Vitest's v8 coverage reporter emits LCOV paths relative to the
       # vitest cwd (web/), so SF: lines read "SF:src/...". Codecov
       # matches file paths against the PR diff, which uses repo-root
@@ -732,7 +712,7 @@ jobs:
       - uses: $/.github/actions/fetch-tool
         with:
           tool: node
-      - uses: actions/setup-node@v7.1.0
+      - uses: actions/setup-node@v7.2.0
         timeout-minutes: 8
         with:
           node-version: '22'
@@ -773,7 +753,7 @@ jobs:
       - uses: $/.github/actions/fetch-tool
         with:
           tool: node
-      - uses: actions/setup-node@v7.1.0
+      - uses: actions/setup-node@v7.2.0
         timeout-minutes: 8
         with:
           node-version: '22'
@@ -790,22 +770,24 @@ jobs:
       - name: Validate coverage matrix
         working-directory: web
         run: node tests/validate-coverage-matrix.mjs
-      # The Playwright browser cache (~150MB chromium) is keyed on the
-      # web/package-lock.json hash so it invalidates when @playwright/test
-      # bumps. --with-deps is omitted: the ubuntu-latest runner image
-      # already ships the apt packages Chromium needs.
+      # Keyed on the web/package-lock.json hash so it invalidates when
+      # @playwright/test bumps. Firefox and WebKit run plugin-page-links.spec.ts
+      # only; their apt packages are not in the cache, Chromium's are in the image.
       - name: Cache Playwright browsers
         id: playwright-cache
         uses: actions/cache@v6.1.0
         with:
           path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ hashFiles('web/package-lock.json') }}
+          key: playwright-engines-${{ runner.os }}-${{ hashFiles('web/package-lock.json') }}
           restore-keys: |
-            playwright-${{ runner.os }}-
+            playwright-engines-${{ runner.os }}-
       - name: Install Playwright browsers
         if: steps.playwright-cache.outputs.cache-hit != 'true'
         working-directory: web
-        run: npx playwright install chromium
+        run: npx playwright install chromium firefox webkit
+      - name: Install Firefox and WebKit system packages
+        working-directory: web
+        run: npx playwright install-deps firefox webkit
       - name: Run Playwright (mocked) with coverage
         working-directory: web
         env:
@@ -876,7 +858,7 @@ jobs:
       - uses: $/.github/actions/fetch-tool
         with:
           tool: node
-      - uses: actions/setup-node@v7.1.0
+      - uses: actions/setup-node@v7.2.0
         timeout-minutes: 8
         with:
           node-version: '22'

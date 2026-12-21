@@ -54,7 +54,8 @@ mod update;
 
 pub use artifacts::*;
 pub(crate) use cli_create::{
-    default_sandbox, resolve_cli_parent, resolve_offer_tool, unknown_agent_message,
+    custom_agent_named_retired, default_sandbox, resolve_cli_parent, resolve_offer_tool,
+    unknown_agent_message,
 };
 pub use create::*;
 pub use delete::*;

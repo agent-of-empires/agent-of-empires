@@ -12,45 +12,36 @@ use clap::Args;
 use reqwest::Method;
 
 use crate::acp::client::discovery::discover_env;
-use crate::acp::quickstart::{
-    self, Detection, GatewayCredential, OTARI_QUICKSTART_URL, OTARI_SIGNUP_URL, OTARI_SUPPORT_URL,
-};
+use crate::acp::quickstart::{self, Detection};
 
 #[derive(Args)]
 pub struct SetupArgs {
-    /// Never prompt. With `acp.auto_install_adapters` off, the bundled adapter
-    /// is installed only with `--install-adapter`; otherwise the command that
-    /// installs it is printed.
+    /// Never prompt. With `acp.auto_install_adapters` off, the bundled Pi
+    /// adapter is installed only with `--install-adapter`; otherwise the
+    /// command that installs it is printed.
     #[arg(long)]
     quick: bool,
-    /// Consent to installing the bundled `aoe-agent` adapter into the data dir
+    /// Consent to installing the bundled `pi-acp` adapter into the data dir
     /// (no global npm install, no sudo).
     #[arg(long)]
     install_adapter: bool,
     /// Default to this agent, which must already be on the machine, instead of
-    /// the bundled one. Reuses the CLI you already have and its login. A rerun
-    /// without this flag keeps the default it finds; passing it changes that
-    /// default.
+    /// Pi. Reuses the CLI you already have and its login. A rerun without this
+    /// flag keeps the default it finds; passing it changes that default.
     #[arg(long, value_name = "AGENT")]
     agent: Option<String>,
 }
 
 #[tracing::instrument(target = "cli.setup", skip_all)]
 pub async fn run(args: SetupArgs) -> Result<()> {
-    // Setup detects this host, installs into this host's data dir and reports
-    // what it finds here, while the write lands on the host running the Daemon
-    // (ADR 0004). A remote Daemon would make those two disagree.
     refuse_remote_daemon(discover_env().is_some())?;
 
     let config = crate::session::config::Config::load_or_warn();
     let detection = Detection::detect_env();
     let app_dir = crate::session::get_app_dir().ok();
 
-    // The explicit agent decides whether the bundled adapter matters at all, so
-    // it is resolved before any install is offered: `--agent claude` replaces
-    // the bundled agent, and a prompt answered here would be discarded below.
     if let Some(requested) = &args.agent {
-        if requested != quickstart::BUNDLED_AGENT
+        if requested != quickstart::DEFAULT_AGENT
             && !detection
                 .present_agents
                 .iter()
@@ -64,8 +55,7 @@ pub async fn run(args: SetupArgs) -> Result<()> {
             bail!(
                 "`{requested}` is not an installed agent. Detected: {present}. \
                  Run `aoe agents` for the full list, or leave --agent off to use \
-                 the bundled {agent}.",
-                agent = quickstart::BUNDLED_AGENT
+                 Pi."
             );
         }
         if !quickstart::agent_allowed(&config.acp, requested) {
@@ -78,36 +68,25 @@ pub async fn run(args: SetupArgs) -> Result<()> {
         }
     }
 
-    // Readiness, not mere installation: a current package whose Node runtime
-    // cannot run the sources still needs the install offer, and `--install-adapter
-    // --agent aoe-agent` has to reach it.
-    let adapter_missing = app_dir
-        .as_deref()
-        .is_some_and(|app_dir| !quickstart::bundled_ready(Some(app_dir)));
-    let install_allowed = bundled_target(args.agent.as_deref())
+    let adapter_missing = !quickstart::pi_adapter_ready(app_dir.as_deref());
+    let install_allowed = default_target(args.agent.as_deref())
         && (args.install_adapter
             || config.acp.auto_install_adapters
             || (!args.quick
                 && adapter_missing
                 && install_would_apply(&detection, &config.acp, args.agent.as_deref())
-                && prompt_install(quickstart::BUNDLED_AGENT)));
+                && prompt_install(quickstart::PI_ADAPTER)));
 
     let mut plan = quickstart::plan(&detection, &config.acp, install_allowed);
     if let Some(requested) = &args.agent {
-        plan.bundled = requested == quickstart::BUNDLED_AGENT;
+        plan.default_agent = requested == quickstart::DEFAULT_AGENT;
         plan.agent = requested.clone();
-        plan.install = (plan.bundled && adapter_missing && install_allowed)
-            .then_some(quickstart::BUNDLED_AGENT);
+        plan.adapter_ready = !plan.default_agent || !adapter_missing;
+        plan.install = (plan.default_agent && adapter_missing && install_allowed)
+            .then_some(quickstart::PI_ADAPTER);
         plan.fallback = None;
-        // The automatic plan's refusal is about the agent it chose, not this
-        // one; the target is validated once, below.
         plan.not_allowed = false;
     }
-    // `[acp] allowed_agents` is the Daemon's rule, and a plan can only judge the
-    // agent it picked. The agent this run will actually save is therefore
-    // checked once here, before the adapter install or the write: an explicit
-    // `--agent` was checked above (which also keeps the install prompt from
-    // firing), and an implicit plan arrives with the flag its own choice set.
     if !quickstart::agent_allowed(&config.acp, &plan.agent) {
         bail!(
             "`{agent}` is not permitted by [acp] allowed_agents on this host, so \
@@ -120,42 +99,29 @@ pub async fn run(args: SetupArgs) -> Result<()> {
 
     println!("aoe setup");
     println!("=========");
-    println!(
-        "Default agent: {} {}",
-        plan.agent,
-        if plan.bundled {
-            "(bundled)"
-        } else {
-            "(already installed)"
-        }
-    );
+    println!("Default agent: {}", plan.agent);
     if let Some(reason) = plan.fallback {
         println!("Using it because {reason}.");
     }
-    if args.install_adapter && !plan.bundled {
+    if args.install_adapter && !plan.default_agent {
         println!(
             "Not installing the bundled {} adapter: the default is {}.",
-            quickstart::BUNDLED_AGENT,
+            quickstart::PI_ADAPTER,
             plan.agent
         );
     }
 
-    let mut adapter_ready = !plan.bundled || detection.bundled_installed;
+    let mut adapter_ready = plan.adapter_ready;
     let mut install_failed = false;
     if let (Some(binary), Some(app_dir)) = (plan.install, app_dir.as_deref()) {
         let installed = crate::cli::acp::install_adapters(app_dir, &[binary]).await;
-        // An install can still leave the runtime short, and the success line
-        // has to match what launch would do.
-        adapter_ready = installed && quickstart::bundled_ready(Some(app_dir));
+        adapter_ready = installed && quickstart::pi_adapter_ready(Some(app_dir));
         install_failed = !adapter_ready;
     }
 
-    // The Daemon owns the config it reads (ADR 0004), so the write goes through
-    // it: a remote Daemon would otherwise report a default it never uses.
     let body = serde_json::json!({
         "agent": plan.agent,
         "explicit": args.agent.is_some(),
-        "gateway_credential": plan.gateway_credential,
     });
     let (applied, write_error) =
         match super::runtime_write(Method::POST, "/api/acp/quickstart", Some(body)).await {
@@ -166,8 +132,6 @@ pub async fn run(args: SetupArgs) -> Result<()> {
             Err(e) => (quickstart::Applied::default(), Some(e)),
         };
     let write_error = write_error.inspect(|e| println!("Could not write the configuration: {e}"));
-    // Recovery guidance still prints below; a failed write is returned at the
-    // end so a script cannot read the run as configured.
     if write_error.is_none() {
         let written = undo_lines(&applied);
         if written.is_empty() {
@@ -182,63 +146,33 @@ pub async fn run(args: SetupArgs) -> Result<()> {
         }
     }
 
-    if plan.bundled && !adapter_ready {
+    if plan.default_agent && !adapter_ready {
         println!();
         println!(
-            "The bundled adapter cannot start yet. Install or repair it with:\n  \
+            "The bundled {} adapter cannot start yet. Install or repair it with:\n  \
              aoe acp doctor --fix --adapter {}",
-            quickstart::BUNDLED_AGENT
+            quickstart::PI_ADAPTER,
+            quickstart::PI_ADAPTER
         );
     }
-
-    // Only the bundled agent needs the Otari key; an agent the user already runs
-    // keeps its own login.
-    let otari = plan.bundled && plan.needs_gateway_key;
-    if otari {
-        print_otari_guidance();
+    if plan.default_agent && !detection.pi_installed {
+        println!();
+        println!("Pi is not installed yet. Install it with:");
+        println!("  npm install -g @earendil-works/pi-coding-agent");
+    }
+    if plan.default_agent && !pi_plugin_active() {
+        println!();
+        println!("Install the Pi companion plugin for pane detection and extension setup:");
+        println!("  aoe plugin install gh:agent-of-empires/plugin-pi");
     }
 
     println!();
-    // The bundled agent's default model routes straight to Anthropic, so its
-    // session line pins a gateway model id. Pinning is per session, since the
-    // Daemon forwards only allowlisted provider variables, so an exported
-    // AOE_AGENT_MODEL would be dropped. The model comes from the Daemon's answer
-    // rather than from the config read above: that read predates the write, so it
-    // could pin a value the Daemon has since replaced, and it is empty when the
-    // write failed.
-    let credential = plan
-        .bundled
-        .then_some(detection.gateway_credential)
-        .flatten();
-    let session_model = plan
-        .bundled
-        .then(|| applied.effective_model.clone())
-        .flatten();
-    let otari_pending = otari && session_model.as_deref() == Some(quickstart::OTARI_MODEL_EXAMPLE);
-    if plan.bundled && otari_pending {
-        println!("Once the key is exported, start a session on an Otari model:");
-    } else if plan.bundled && session_model.is_some() {
-        println!("Start a session with the configured model:");
-    } else if credential == Some(GatewayCredential::Gateway) {
-        println!("Start a session, pinning a model id your gateway serves:");
-    } else if credential == Some(GatewayCredential::Anthropic) {
-        println!("Start a structured session on the adapter's Anthropic default:");
-    } else if plan.bundled {
-        println!("Start a session on an Otari model:");
-    } else if !adapter_ready {
+    if plan.default_agent && !adapter_ready {
         println!("Once the adapter is installed:");
     } else {
         println!("Start a structured session:");
     }
-    println!(
-        "  {}",
-        session_command(
-            &plan.agent,
-            plan.bundled,
-            session_model.as_deref(),
-            credential
-        )
-    );
+    println!("  aoe add . --agent {} --structured-view", plan.agent);
 
     if !plan.alternatives.is_empty() {
         println!();
@@ -249,15 +183,12 @@ pub async fn run(args: SetupArgs) -> Result<()> {
         );
     }
 
-    // A requested install that failed leaves the default unusable, so the run
-    // reports it. A configuration write error is reported first, since it is
-    // the setting the caller asked to persist.
     let install_error = install_failed.then(|| {
         anyhow::anyhow!(
             "the bundled {} adapter could not be installed; run `aoe acp doctor --fix \
              --adapter {}` and re-run setup",
-            quickstart::BUNDLED_AGENT,
-            quickstart::BUNDLED_AGENT
+            quickstart::PI_ADAPTER,
+            quickstart::PI_ADAPTER
         )
     });
     match (write_error, install_error) {
@@ -268,37 +199,11 @@ pub async fn run(args: SetupArgs) -> Result<()> {
     }
 }
 
-/// The `aoe add` line setup prints, given the model the first session runs on.
-/// `None` means no model was established or preserved, so the bundled agent's
-/// line falls back to what its credential needs: a placeholder for the user's own
-/// gateway, no model for an Anthropic key, else the Otari example.
-fn session_command(
-    agent: &str,
-    bundled: bool,
-    model: Option<&str>,
-    credential: Option<GatewayCredential>,
-) -> String {
-    let model = match (bundled, model, credential) {
-        (false, _, _) | (true, None, Some(GatewayCredential::Anthropic)) => {
-            return format!("aoe add . --agent {agent} --structured-view");
-        }
-        (true, Some(model), _) => model.to_string(),
-        (true, None, Some(GatewayCredential::Gateway)) => {
-            "openai-compatible:<vendor>/<model>".to_string()
-        }
-        (true, None, _) => quickstart::OTARI_MODEL_EXAMPLE.to_string(),
-    };
-    format!(
-        "aoe add . --agent {agent} --structured-view --model {}",
-        shell_word(&model)
-    )
-}
-
-/// The printed shell word for `value`: single-quoted, so a configured model id
-/// reaches `aoe` as one argument even when it contains whitespace, and so the
-/// `<vendor>/<model>` placeholder stays a placeholder rather than a redirection.
-fn shell_word(value: &str) -> String {
-    format!("'{}'", value.replace('\'', r"'\''"))
+/// Whether the featured Pi plugin is installed and enabled.
+fn pi_plugin_active() -> bool {
+    crate::plugin::registry()
+        .get("agent-of-empires.pi")
+        .is_some_and(|plugin| plugin.enabled)
 }
 
 /// The permitted agent keys, for a refusal message.
@@ -311,9 +216,6 @@ fn allowed_agents(config: &crate::session::config::AcpConfig) -> String {
 }
 
 /// Setup configures one machine: the one whose Daemon launches the agent.
-/// Detection, the adapter install and the gateway choice are all read here, so
-/// a remote Daemon cannot be told apart from this host and the run stops before
-/// any of it, rather than configuring the wrong machine.
 fn refuse_remote_daemon(remote: bool) -> Result<()> {
     if remote {
         bail!(
@@ -325,29 +227,23 @@ fn refuse_remote_daemon(remote: bool) -> Result<()> {
     Ok(())
 }
 
-/// Whether this run can end up on the bundled agent, and so whether an install
-/// is worth asking about. `--agent <name>` replaces the bundled agent, and the
-/// final plan then drops any install, so the answer must not be collected.
-fn bundled_target(requested: Option<&str>) -> bool {
-    requested.is_none_or(|agent| agent == quickstart::BUNDLED_AGENT)
+/// Whether this run can end up on Pi, and so whether an install is worth
+/// asking about.
+fn default_target(requested: Option<&str>) -> bool {
+    requested.is_none_or(|agent| agent == quickstart::DEFAULT_AGENT)
 }
 
-/// Whether installing would change the plan. An explicit agent decides on its
-/// own, because it replaces the plan's choice: `--agent aoe-agent` targets the
-/// bundled adapter whatever the saved default says. Without one, a default the
-/// user already chose wins over the bundled agent, so an answer to the prompt
-/// would be discarded.
+/// Whether installing would change the plan.
 fn install_would_apply(
     detection: &Detection,
     config: &crate::session::config::AcpConfig,
     requested: Option<&str>,
 ) -> bool {
     match requested {
-        Some(agent) => agent == quickstart::BUNDLED_AGENT,
+        Some(agent) => agent == quickstart::DEFAULT_AGENT,
         None => {
             let plan = quickstart::plan(detection, config, true);
-            // A refused plan installs nothing: the run stops before the write.
-            plan.bundled && !plan.not_allowed
+            plan.default_agent && !plan.not_allowed
         }
     }
 }
@@ -373,25 +269,9 @@ fn prompt_install(binary: &str) -> bool {
     matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
 }
 
-fn print_otari_guidance() {
-    println!();
-    println!("Otari account (aoe-agent needs a provider key)");
-    println!("  Otari is Mozilla AI's model gateway, and the key is all aoe-agent needs.");
-    println!("  1. Create a free account (GitHub, Google or email):");
-    println!("       {OTARI_SIGNUP_URL}");
-    println!("  2. Create an API key in the dashboard.");
-    println!("  3. Export it where the daemon runs. The model is already configured:");
-    println!("       export OTARI_API_KEY=\"paste-the-key-here\"");
-    println!("  Docs: {OTARI_QUICKSTART_URL}");
-    println!("  Support: Mozilla AI Discord {OTARI_SUPPORT_URL}");
-}
-
 /// How a printed undo restores one written key.
 enum Undo {
-    /// Assign the value the key had before.
     Value(String),
-    /// Remove the key: a placeholder value is itself a value the next setup
-    /// would treat as chosen.
     Remove,
 }
 
@@ -399,8 +279,6 @@ enum Undo {
 fn undo_lines(applied: &quickstart::Applied) -> Vec<(&'static str, String, Undo)> {
     let mut written = Vec::new();
     if let Some(agent) = &applied.default_agent {
-        // The undo value is whatever was there, so `--agent` over a saved
-        // default can be reverted. A blank one is an unset key to remove.
         written.push((
             "acp.default_agent",
             agent.clone(),
@@ -417,13 +295,6 @@ fn undo_lines(applied: &quickstart::Applied) -> Vec<(&'static str, String, Undo)
             Undo::Value("auto".to_string()),
         ));
     }
-    if let Some(model) = &applied.model {
-        written.push((
-            "acp.acp_defaults.aoe-agent.model",
-            model.clone(),
-            Undo::Remove,
-        ));
-    }
     written
 }
 
@@ -431,8 +302,6 @@ fn undo_lines(applied: &quickstart::Applied) -> Vec<(&'static str, String, Undo)
 fn undo_instruction(key: &str, undo: &Undo) -> String {
     match undo {
         Undo::Value(previous) => format!("    undo: set {key} = \"{previous}\" in that file"),
-        // Assigning a placeholder would be a model the next setup treats as
-        // chosen, so the only undo is removing the key.
         Undo::Remove => format!("    undo: remove {key} from that file"),
     }
 }
@@ -441,8 +310,6 @@ fn undo_instruction(key: &str, undo: &Undo) -> String {
 mod tests {
     use super::*;
 
-    /// Detection and the install are read from the host running this process,
-    /// so a remote Daemon has to be refused before either happens.
     #[test]
     fn a_remote_daemon_is_refused() {
         assert!(refuse_remote_daemon(false).is_ok());

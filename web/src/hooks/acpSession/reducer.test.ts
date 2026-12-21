@@ -642,6 +642,31 @@ describe("bounded reset rows (#6787)", () => {
     expect(texts(next)).toEqual(whole);
   });
 
+  it("a reset keeps the only copies: pending queue rows, Not sent and Not confirmed rows", () => {
+    const image = { kind: "image" as const, mimeType: "image/png", dataB64: "BYTES", name: "a.png" };
+    const before = run(
+      empty(),
+      { kind: "user_prompt", id: "p1", text: "in flight" },
+      { kind: "user_prompt", id: "p2", text: "refused" },
+      { kind: "mark_prompt_not_sent", id: "p2", text: "refused" },
+      { kind: "user_prompt", id: "p3", text: "unanswered" },
+      { kind: "mark_prompt_unconfirmed", id: "p3", text: "unanswered" },
+      { kind: "enqueue_prompt", id: "q1", text: "pending", attachments: [image] },
+      { kind: "enqueue_prompt", id: "q2", text: "confirmed" },
+      { kind: "confirm_queued_prompt", id: "q2" },
+    );
+    const reset = run(before, { kind: "reset" });
+    expect(reset.optimisticRows.map((r) => r.id)).toEqual(["p2", "p3"]);
+    expect(reset.queuedPrompts).toMatchObject([{ id: "q1", pending: true, attachments: [image] }]);
+    expect(reset.turnActive).toBe(false);
+  });
+
+  it("clear_error with a message leaves any other error alone", () => {
+    const failed = run(empty(), { kind: "error", message: "not queued" });
+    expect(run(failed, { kind: "clear_error", message: "other" })).toBe(failed);
+    expect(run(failed, { kind: "clear_error", message: "not queued" }).interactionError).toBeNull();
+  });
+
   it("drop_rows clears the rows and their cursor but keeps control state", () => {
     const held: AcpState = { ...empty(), activity: older, oldestSeq: 9, lastSeq: 12, serverTurnActive: true };
     expect(run(held, { kind: "drop_rows" })).toMatchObject({

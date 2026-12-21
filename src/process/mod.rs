@@ -2970,7 +2970,7 @@ pub fn parent_and_argv0(pid: u32) -> Option<(u32, String)> {
 
 /// Read the controlling terminal's foreground group ID, which is its leader's PID.
 /// A group can outlive its leader; callers needing a live process must verify it.
-pub(crate) fn foreground_group_leader(pane_pid: u32) -> anyhow::Result<Option<u32>> {
+pub fn foreground_group_leader(pane_pid: u32) -> anyhow::Result<Option<u32>> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         platform::foreground_group_leader(pane_pid)
@@ -2979,6 +2979,19 @@ pub(crate) fn foreground_group_leader(pane_pid: u32) -> anyhow::Result<Option<u3
     {
         let _ = pane_pid;
         Ok(None)
+    }
+}
+
+/// Check that the shell leads both the session and the terminal's foreground group.
+pub fn shell_leads_foreground_session(pid: u32) -> anyhow::Result<bool> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        platform::shell_leads_foreground_session(pid)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = pid;
+        Ok(false)
     }
 }
 

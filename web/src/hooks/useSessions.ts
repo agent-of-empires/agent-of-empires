@@ -16,8 +16,15 @@ import {
   type WriteResult,
 } from "../lib/api";
 import type { GroupMove, GroupOrder } from "../lib/groupOrder";
-import { isServerDown, noteDaemonChanged, setServerDown } from "../lib/connectionState";
-import { hiddenLongEnough, listen } from "./domEvents";
+import {
+  isServerDown,
+  noteDaemonChanged,
+  setAuthLockout,
+  setServerDown,
+  wasAuthRejected,
+} from "../lib/connectionState";
+import { reportError } from "../lib/logger";
+import { listen, RESUME_DIAL_GRACE_MS } from "./domEvents";
 import {
   applyViewPatch,
   DEFAULT_SIDEBAR_VIEW,
@@ -250,11 +257,14 @@ export function useSessions() {
   );
 
   const applyResult = useCallback(
-    (data: SessionsEnvelope | null) => {
+    (data: SessionsEnvelope | null, authRejected = false) => {
       setLoaded(true);
       if (data !== null) {
         setError(false);
-        setServerDown(false);
+        if (isServerDown()) {
+          setServerDown(false);
+          reportError("server up", { level: "info", target: "sessions.lifecycle" });
+        }
         const cursor = data.cursor;
         const floor = floorGet.current;
         if (abandonedEpochs.current.has(cursor.epoch)) return;
@@ -350,7 +360,13 @@ export function useSessions() {
         for (const listener of sharedReadListeners.current) listener(read);
       } else {
         setError(true);
-        setServerDown(true);
+        if (!authRejected) {
+          setAuthLockout(null);
+          if (!isServerDown()) {
+            setServerDown(true);
+            reportError("server down", { level: "info", target: "sessions.lifecycle" });
+          }
+        }
       }
     },
     [noteSeen],
@@ -447,6 +463,7 @@ export function useSessions() {
     let deadline: ReturnType<typeof setTimeout> | undefined;
     let controller: AbortController | undefined;
     let refreshQueued = false;
+    let lastReadStartedAt = 0;
     const scheduleNext = () => {
       controller = undefined;
       if (refreshQueued) {
@@ -457,20 +474,24 @@ export function useSessions() {
       }
     };
     const readList = async (poll: boolean) => {
+      lastReadStartedAt = Date.now();
       const request = new AbortController();
       controller = request;
       deadline = setTimeout(() => {
         request.abort();
-        applyResult(null);
+        reportError("poll deadline", { level: "info", target: "sessions.lifecycle" });
+        applyResult(null, wasAuthRejected(request.signal));
         scheduleNext();
       }, POLL_DEADLINE_MS);
       let data = await fetchSessions(request.signal);
       // Firefox reports a read whose connection was cut, where Chromium resends it: read once more, within the
-      // same deadline, before saying down.
-      if (data === null && controller === request) data = await fetchSessions(request.signal);
+      // same deadline, before saying down. A known auth rejection is not a connection cut.
+      if (data === null && controller === request && !wasAuthRejected(request.signal)) {
+        data = await fetchSessions(request.signal);
+      }
       if (controller !== request) return;
       clearTimeout(deadline);
-      applyResult(data);
+      applyResult(data, wasAuthRejected(request.signal));
       if (poll) void syncTrash();
       scheduleNext();
     };
@@ -493,35 +514,36 @@ export function useSessions() {
       void readList(false);
     };
     retryList.current = retry;
-    // A read sent before the network dropped may never answer, so its return retries at once, banner shown or not.
-    const stopOnline = listen(retry, [window, "online"]);
-    // A read still in flight through a suspend is the same: drop it on return before its deadline marks offline.
-    // With no read in flight, an unreachable read already marked the page down, so return retries that too.
-    let hiddenAt = 0;
-    const hide = () => {
-      if (hiddenAt === 0) hiddenAt = Date.now();
-    };
-    const onResume = () => {
+    const logLifecycle = (message: string) => reportError(message, { level: "info", target: "sessions.lifecycle" });
+    // A suspended page's timers may not fire on return, so any return always redials and restarts the poll loop.
+    // A burst of resume events is deduped by when the last read actually started.
+    const onResume = (event: string) => {
+      logLifecycle(event);
       if (document.visibilityState !== "visible") return;
-      const suspended = hiddenLongEnough(hiddenAt);
-      hiddenAt = 0;
-      if (suspended && (controller || isServerDown())) retry();
+      // A read in flight across a network change may be hanging, so online always redials.
+      if (event !== "online" && Date.now() - lastReadStartedAt < RESUME_DIAL_GRACE_MS) {
+        logLifecycle("resume skip deduped");
+        return;
+      }
+      logLifecycle(`resume retry inflight=${controller !== undefined} down=${isServerDown()}`);
+      retry();
     };
     const onVisibility = () => {
       if (document.visibilityState === "hidden") {
-        hide();
+        logLifecycle("visibility hidden");
         return;
       }
-      onResume();
+      onResume("visibility visible");
     };
+    const onPageshow = () => onResume("pageshow");
+    const onOnline = () => onResume("online");
     const stopVisibility = listen(onVisibility, [document, "visibilitychange"]);
-    const stopPagehide = listen(hide, [window, "pagehide"]);
-    const stopPageshow = listen(onResume, [window, "pageshow"]);
+    const stopPageshow = listen(onPageshow, [window, "pageshow"]);
+    const stopOnline = listen(onOnline, [window, "online"]);
     void readList(true);
     return () => {
       stopOnline();
       stopVisibility();
-      stopPagehide();
       stopPageshow();
       refreshList.current = null;
       retryList.current = null;

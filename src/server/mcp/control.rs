@@ -134,8 +134,7 @@ pub(super) struct CreatedSession {
     /// Why the prompt was not delivered, for `failed`, `blocked_waiting` and `not_ready`.
     #[serde(skip_serializing_if = "Option::is_none")]
     prompt_error: Option<String>,
-    /// `input_line_busy` when the prompt was refused because the input box held a person's
-    /// draft, as `send` names it.
+    /// The code of a refusal that has one, as `send` names it, such as `input_line_busy`.
     #[serde(skip_serializing_if = "Option::is_none")]
     prompt_error_code: Option<&'static str>,
 }
@@ -721,9 +720,9 @@ impl McpServer {
                 terminal_refusal(&id, SendKeysError::Ignored).await,
             ));
         }
-        // Keys sent into a dialog answer it (Enter accepts Claude's folder trust), so MCP refuses a
-        // pane whose status rules detect one; an agent without status rules gets no check. HTTP
-        // `POST /send` is left as is: a person at the dashboard sees the pane.
+        // Keys sent into a dialog answer it, so MCP refuses a pane whose status rules detect one;
+        // an agent without status rules gets no check. HTTP `POST /send` refuses only Claude's
+        // first-run questions and declared dialogs: a person at the dashboard sees the pane.
         let checked_pane = self.terminal_pane_refusal(&id).await?;
         // No revival: a restarted agent can open on a dialog the check above never saw.
         if let Err(e) = send_terminal_message(
@@ -937,6 +936,7 @@ impl McpServer {
                         let code = match other {
                             SendKeysError::InputLineBusy => Some(INPUT_LINE_BUSY),
                             SendKeysError::AgentBlocked => Some(AGENT_BLOCKED),
+                            SendKeysError::FirstRunDialog(blocker) => Some(blocker.code().as_str()),
                             _ => None,
                         };
                         let refusal = terminal_refusal(id, other).await;
@@ -1447,6 +1447,9 @@ async fn terminal_refusal(id: &str, error: SendKeysError) -> CallToolResult {
             AGENT_BLOCKED,
             "The agent is showing a dialog of its own; answer it in the terminal and send again.",
         ),
+        SendKeysError::FirstRunDialog(blocker) => {
+            tool_error(blocker.code().as_str(), blocker.to_string())
+        }
         SendKeysError::Tmux(error) => {
             tracing::warn!(target: "http.api.sessions", session = %id, %error, "terminal send failed");
             tool_error("send_failed", "Terminal send failed")
