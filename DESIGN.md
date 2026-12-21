@@ -120,8 +120,9 @@ content. It is denser and quieter than the marketing site.
   Claude's iOS app: the landing page is home, and the session list is a darker
   drawer under the page, which slides aside as one rounded, dimmed
   card, header and all, following the finger. Controls float
-  (`float-control`: a solid surface, hairline edge and soft shadow) over the
-  Session, which scrolls beneath them; menus are frosted (`glass-menu`); a Session's views switch from
+  (`float-control`: a solid surface, hairline edge and soft shadow), but a
+  Session's header is a solid bar in the card's flow: the Session starts below
+  it and nothing scrolls beneath it. Menus are frosted (`glass-menu`); a Session's views switch from
   the header's ⋯ so the agent keeps the screen; sheets replace persistent side
   panels. Bars at the top and bottom edges are fixed or sticky and opaque (over
   a Session, a strip exactly under the clock), so iOS 26 tints its bars from
