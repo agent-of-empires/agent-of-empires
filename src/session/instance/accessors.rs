@@ -726,8 +726,16 @@ impl Instance {
         &self,
         agent: &crate::agents::AgentDef,
     ) -> bool {
+        self.launch_invokes_agent_directly_from(agent, None)
+    }
+
+    pub(super) fn launch_invokes_agent_directly_from(
+        &self,
+        agent: &crate::agents::AgentDef,
+        selected_command: Option<&str>,
+    ) -> bool {
         let contains_active_shell_syntax = Self::contains_active_shell_syntax;
-        let raw_command = self.get_tool_command();
+        let raw_command = self.tool_command_from(selected_command);
         let launch_extra_args = if self.command.is_empty() {
             crate::session::config::quote_model_value_in_args(&self.extra_args)
         } else {

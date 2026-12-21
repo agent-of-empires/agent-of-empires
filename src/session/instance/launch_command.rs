@@ -1468,6 +1468,18 @@ impl Instance {
         stripped.flatten().unwrap_or(supplied)
     }
 
+    /// The tool command, with the selected declaration's command standing in for the default
+    /// of a blank stored command.
+    pub(super) fn tool_command_from(
+        &self,
+        selected_command: Option<&str>,
+    ) -> std::borrow::Cow<'_, str> {
+        match selected_command {
+            Some(command) if self.command.is_empty() => std::borrow::Cow::Owned(command.to_owned()),
+            _ => self.get_tool_command(),
+        }
+    }
+
     /// The launch command, with the selected declaration's command standing in for the default
     /// of a blank stored command so one declaration answers for both command and owner.
     fn launch_command_from(&self, selected_command: Option<&str>) -> String {
