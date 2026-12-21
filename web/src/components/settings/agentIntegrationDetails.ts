@@ -38,7 +38,7 @@ const PROFILE_FLAGS: [keyof PluginAgentProfile, string][] = [
   ["mobile_monitor_only", "mobile monitor only"],
 ];
 const CARD_KINDS = ["execute", "read", "edit", "delete", "search", "fetch", "think"] as const;
-const TITLE_KINDS = ["skill", "schedule", "harness", "workflow"] as const;
+const TITLE_KINDS = ["skill", "workflow"] as const;
 
 function profileDetails(profile: PluginAgentProfile): string[] {
   const flags = PROFILE_FLAGS.filter(([key]) => profile[key]).map(([, label]) => label);

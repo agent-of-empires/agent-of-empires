@@ -2075,49 +2075,147 @@ fn named_agent(word: &str) -> Option<&'static str> {
 }
 
 /// The agent `cmd` launches. In a list such as `cd dir && agent`, the last command that
-/// names one decides.
+/// names one decides. An unterminated quote, which `shell_words` refuses, names none, so the
+/// longest agent name decides.
 fn launched_agent(cmd: &str) -> Option<&'static str> {
-    command_list(cmd)
-        .into_iter()
+    let tokens = command_tokens(cmd)?;
+    tokens
+        .split(|token| token.operator)
         .rev()
-        .find_map(|command| command_agent(&shell_words::split(command).ok()?))
+        .find_map(|command| {
+            command_agent(
+                &command
+                    .iter()
+                    .map(|token| token.text.clone())
+                    .collect::<Vec<_>>(),
+            )
+        })
         .flatten()
 }
 
-/// `cmd` split at the list operators `&&`, `||`, `;`, `|` and `&` that are neither quoted
-/// nor escaped, up to a `#` comment. An `&` or `|` beside a redirection (`2>&1`, `&>`, `>|`)
-/// is not an operator. Substitutions, groups and here-documents are not parsed.
-fn command_list(cmd: &str) -> Vec<&str> {
-    let (mut commands, mut start, mut quote, mut escaped) = (Vec::new(), 0, None, false);
-    let mut prev = ' ';
-    let mut chars = cmd.char_indices().peekable();
-    while let Some((at, c)) = chars.next() {
-        if escaped {
-            // A literal: never a word start nor a redirection.
-            (escaped, prev) = (false, '\\');
-            continue;
-        }
-        match (quote, c) {
-            (None | Some('"'), '\\') => escaped = true,
-            (None, '\'' | '"') => quote = Some(c),
-            (Some(open), _) if c == open => quote = None,
-            (None, '#') if prev.is_whitespace() || matches!(prev, '&' | '|' | ';') => {
-                commands.push(&cmd[start..at]);
-                return commands;
-            }
-            (None, '&' | '|') if matches!(prev, '>' | '<') => {}
-            (None, '&') if chars.peek().is_some_and(|&(_, next)| next == '>') => {}
-            (None, '&' | '|' | ';') => {
-                commands.push(&cmd[start..at]);
-                let doubled = c != ';' && chars.next_if(|&(_, next)| next == c).is_some();
-                start = at + if doubled { 2 } else { 1 };
-            }
-            _ => {}
-        }
-        prev = c;
+#[derive(Debug)]
+struct Token {
+    text: String,
+    operator: bool,
+}
+
+fn word_token(text: String) -> Token {
+    Token {
+        text,
+        operator: false,
     }
-    commands.push(&cmd[start..]);
-    commands
+}
+
+/// `shell_words::split`'s words, with each unquoted `&&`, `||`, `;`, `|` or `&` cut out as an
+/// operator, also when glued to a word. An `&` or `|` beside a redirection (`2>&1`, `&>`,
+/// `>|`) is not an operator, and nothing splits inside `( )`.
+fn command_tokens(cmd: &str) -> Option<Vec<Token>> {
+    enum State {
+        Delimiter,
+        Backslash,
+        Unquoted,
+        UnquotedBackslash,
+        Single,
+        Double,
+        DoubleBackslash,
+        Comment,
+    }
+    use State::*;
+    let (mut tokens, mut word, mut state) = (Vec::new(), String::new(), Delimiter);
+    // `redirect`: the last character added was an unquoted `>` or `<`.
+    let (mut depth, mut redirect) = (0usize, false);
+    let mut chars = cmd.chars().peekable();
+    loop {
+        let after_redirect = std::mem::take(&mut redirect);
+        state = match (state, chars.next()) {
+            (Delimiter | Comment, None) => break,
+            (Unquoted, None) => {
+                tokens.push(word_token(word));
+                break;
+            }
+            (Backslash | UnquotedBackslash, None) => {
+                word.push('\\');
+                tokens.push(word_token(word));
+                break;
+            }
+            (Single | Double | DoubleBackslash, None) => return None,
+            (Delimiter | Unquoted, Some('\'')) => Single,
+            (Delimiter | Unquoted, Some('"')) => Double,
+            (Delimiter, Some('\\')) => Backslash,
+            (Unquoted, Some('\\')) => {
+                redirect = after_redirect;
+                UnquotedBackslash
+            }
+            (Delimiter, Some(' ' | '\t' | '\n')) => Delimiter,
+            (Unquoted, Some(' ' | '\t' | '\n')) => {
+                tokens.push(word_token(std::mem::take(&mut word)));
+                Delimiter
+            }
+            (Delimiter, Some('#')) => Comment,
+            (Backslash, Some('\n')) => Delimiter,
+            (UnquotedBackslash, Some('\n')) => {
+                redirect = after_redirect;
+                Unquoted
+            }
+            (Backslash | UnquotedBackslash, Some(c)) => {
+                word.push(c);
+                Unquoted
+            }
+            (current @ (Delimiter | Unquoted), Some(c @ (';' | '&' | '|')))
+                if depth == 0
+                    && !(c != ';' && after_redirect)
+                    && !(c == '&' && chars.peek() == Some(&'>')) =>
+            {
+                if matches!(current, Unquoted) {
+                    tokens.push(word_token(std::mem::take(&mut word)));
+                }
+                let doubled = c != ';' && chars.next_if_eq(&c).is_some();
+                let operator = match (c, doubled) {
+                    ('&', true) => "&&",
+                    ('|', true) => "||",
+                    ('&', false) => "&",
+                    ('|', false) => "|",
+                    _ => ";",
+                };
+                tokens.push(Token {
+                    text: operator.into(),
+                    operator: true,
+                });
+                Delimiter
+            }
+            (Delimiter | Unquoted, Some(c)) => {
+                match c {
+                    '(' => depth += 1,
+                    ')' => depth = depth.saturating_sub(1),
+                    '>' | '<' => redirect = true,
+                    _ => {}
+                }
+                word.push(c);
+                Unquoted
+            }
+            (Single, Some('\'')) | (Double, Some('"')) => Unquoted,
+            (Single, Some(c)) => {
+                word.push(c);
+                Single
+            }
+            (Double, Some('\\')) => DoubleBackslash,
+            (Double, Some(c)) => {
+                word.push(c);
+                Double
+            }
+            (DoubleBackslash, Some('\n')) => Double,
+            (DoubleBackslash, Some(c)) => {
+                if !matches!(c, '$' | '`' | '"' | '\\') {
+                    word.push('\\');
+                }
+                word.push(c);
+                Double
+            }
+            (Comment, Some('\n')) => Delimiter,
+            (Comment, Some(_)) => Comment,
+        };
+    }
+    Some(tokens)
 }
 
 /// One command's agent: its program, after any variable assignments, when that names an
@@ -2840,14 +2938,58 @@ mod tests {
             (r"claude --append-system-prompt \| opencode", Some("claude")),
             ("claude # note ; opencode", Some("claude")),
             (r"claude a\ #b ; opencode", Some("opencode")),
+            ("claude $(x; opencode)", Some("claude")),
+            ("claude 2>\\\n&1 opencode", Some("claude")),
+            ("claude path\u{00a0}#name ; opencode", Some("opencode")),
+            ("claude # note\ntrue && opencode", Some("opencode")),
+            ("claude # note\nopencode && codex", Some("codex")),
             ("claude 2>&1 opencode", Some("claude")),
             ("claude &>log opencode", Some("claude")),
+            ("claude >|f opencode", Some("claude")),
+            // An unquoted operator splits also when glued to a word.
+            ("opencode; claude", Some("claude")),
+            ("opencode ;claude", Some("claude")),
+            ("opencode;claude", Some("claude")),
+            ("claude;opencode", Some("opencode")),
+            ("a;claude", Some("claude")),
+            ("a&&claude", Some("claude")),
+            ("cd dir&&claude", Some("claude")),
+            ("cd /tmp/opencode;claude", Some("claude")),
+            ("opencode&&claude", Some("claude")),
+            ("opencode|claude", Some("claude")),
+            ("opencode 2>&1|claude", Some("claude")),
+            ("opencode ';'claude", Some("opencode")),
+            // A group is one command whose program is `(cd`, so the search finds its one agent.
+            ("(cd x; opencode)", Some("opencode")),
             // An agent named after an option may be its value, so the search decides.
             ("caffeinate -i opencode ~/src/codex", Some("opencode")),
             // An assignment's value is never the program.
             ("env X=/opt/claude omp", Some("omp")),
         ];
         for (cmd, expected) in cases {
+            // The tokens are shell_words' words, cut further only beside an operator.
+            match (command_tokens(cmd), shell_words::split(cmd).ok()) {
+                (None, None) => {}
+                (Some(tokens), Some(words)) => {
+                    let mut tokens = tokens.iter();
+                    for word in words {
+                        let mut parts: Vec<&Token> = tokens.next().into_iter().collect();
+                        while parts.iter().map(|t| t.text.len()).sum::<usize>() < word.len() {
+                            let Some(token) = tokens.next() else { break };
+                            parts.push(token);
+                        }
+                        let joined: String = parts.iter().map(|t| t.text.as_str()).collect();
+                        let cut_at_operator =
+                            parts.windows(2).all(|pair| pair.iter().any(|t| t.operator));
+                        assert!(
+                            joined == word && cut_at_operator,
+                            "words differ from shell_words for {cmd:?} at {word:?}"
+                        );
+                    }
+                    assert!(tokens.next().is_none(), "extra tokens for {cmd:?}");
+                }
+                (tokens, words) => panic!("{cmd:?}: {tokens:?} against {words:?}"),
+            }
             assert_eq!(resolve_tool_name(cmd), expected, "{cmd:?}");
         }
     }

@@ -31,6 +31,7 @@ const ICON = "h-3.5 w-3.5";
 /** The text `completion_row` in src/acp/transcript.rs stands in with when a call returned nothing. */
 const COMPLETED_PLACEHOLDER = "completed";
 const META = "hidden md:inline text-[11px] md:text-meta text-text-dim";
+const FETCH_OMIT = ["url"];
 
 /** Fallback chain for a header's key field: real arg, then the ACP title, then the tool name. */
 function primaryArg(tool: ToolCall, args: Record<string, unknown> | null, ...keys: string[]) {
@@ -333,7 +334,7 @@ export function FetchToolCard({ tool, result }: ToolCardProps) {
   const url = primaryArg(tool, args, "url", "uri", "endpoint") ?? "(no url)";
   const output = result?.text ?? "";
   const [open, setOpen] = useToolCardExpansion(status);
-  const hasInput = Boolean(args && Object.keys(args).some((k) => !isAcpBookkeepingKey(k) && k !== "url"));
+  const hasInput = Boolean(args && Object.keys(args).some((k) => !isAcpBookkeepingKey(k) && !FETCH_OMIT.includes(k)));
 
   return (
     <CardChrome
@@ -347,7 +348,7 @@ export function FetchToolCard({ tool, result }: ToolCardProps) {
       onToggle={status === "err" || output || hasInput ? () => setOpen((v) => !v) : undefined}
       body={
         <ToolErrorBody status={status} errorText={result?.text}>
-          {hasInput && <ToolInputBlock rawText={tool.args_preview} omit="url" />}
+          {hasInput && <ToolInputBlock rawText={tool.args_preview} omit={FETCH_OMIT} />}
           {output && status !== "err" && <ToolOutputBlock text={output} maxLines={16} />}
         </ToolErrorBody>
       }

@@ -103,13 +103,13 @@ pub use instance::{
     compose_initial_prompt, initial_prompt_title_text, sandbox_login_command, AuxiliaryObservation,
     AuxiliaryTarget, ConversationBinding, ConversationProvenance, DetectionState,
     DirectoryIdentity, EnsureReadyError, EnsureReadyOutcome, ExecutionBinding, ExecutionLocation,
-    Instance, LaunchIndeterminateCause, LaunchSidOutcome, LegacyToolAdoption, LegacyToolIdentity,
-    LegacyToolObservation, LifecycleOperation, LifecycleReservation, LifecycleReservationError,
-    ManagedResumeCause, PaneObservation, PanePresence, PendingInitialTurn, PluginCreateIdempotency,
-    PollerStart, SandboxInfo, SandboxLoginRequired, SandboxLoginUnsupported, SessionBucket,
-    SessionGone, StartBlocked, StartOutcome, Status, SuggestionOrigin, TerminalInfo,
-    TmuxServerIdentity, View, WorkspaceInfo, WorkspaceRepo, WorktreeInfo, MAX_INITIAL_PROMPT_BYTES,
-    TMUX_SERVER_UNREACHABLE_ERROR, TMUX_SESSION_GONE_ERROR,
+    Instance, LaunchDeclaration, LaunchIndeterminateCause, LaunchSidOutcome, LegacyToolAdoption,
+    LegacyToolIdentity, LegacyToolObservation, LifecycleOperation, LifecycleReservation,
+    LifecycleReservationError, ManagedResumeCause, PaneObservation, PanePresence,
+    PendingInitialTurn, PluginCreateIdempotency, PollerStart, SandboxInfo, SandboxLoginRequired,
+    SandboxLoginUnsupported, SessionBucket, SessionGone, StartBlocked, StartOutcome, Status,
+    SuggestionOrigin, TerminalInfo, TmuxServerIdentity, View, WorkspaceInfo, WorkspaceRepo,
+    WorktreeInfo, MAX_INITIAL_PROMPT_BYTES, TMUX_SERVER_UNREACHABLE_ERROR, TMUX_SESSION_GONE_ERROR,
 };
 pub use instance::{
     duplicate_session_error, is_duplicate_session, persist_session_with_storage,
@@ -135,7 +135,7 @@ pub use instance::{
     OperationErrorEvidence, RuntimeEvidence,
 };
 pub use instance::{Held, SandboxPin, Unserved};
-pub use instance::{ModeEvidence, CAPTURE_FAILED_RULE};
+pub use instance::{ModeEvidence, CAPTURE_FAILED_RULE, PANE_UNREADABLE_RULE};
 pub use instance::{
     TerminalHandoffContext, TerminalHandoffIntent, TerminalHandoffKey, TerminalHandoffOutcome,
     TerminalHandoffStage, TerminalHandoffUnbornFence,

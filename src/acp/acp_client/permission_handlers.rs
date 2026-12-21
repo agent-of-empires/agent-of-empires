@@ -28,10 +28,15 @@ use super::tool_context::{permission_raw_input_with_context, ToolContextCache};
 use super::tool_output::{full_prompt, preview_optional_args, tool_kind_str};
 
 /// A kind we cannot map back is dropped rather than guessed at, so no client
-/// offers a button whose meaning is unknown.
+/// offers a button whose meaning is unknown. Previews come from the envelopes on
+/// the request and on each option.
 pub(super) fn approval_options(
     options: &[agent_client_protocol::v1::schema::PermissionOption],
+    request_meta: &Option<agent_client_protocol::v1::schema::Meta>,
 ) -> Vec<ApprovalOption> {
+    let previews = crate::acp::aoe_meta::option_previews(
+        std::iter::once(request_meta).chain(options.iter().map(|o| &o.meta)),
+    );
     options
         .iter()
         .filter_map(|o| {
@@ -46,6 +51,7 @@ pub(super) fn approval_options(
                 option_id: o.option_id.0.to_string(),
                 name: o.name.clone(),
                 kind,
+                preview: crate::acp::aoe_meta::preview_for(&previews, &o.option_id.0),
             })
         })
         .collect()
@@ -167,6 +173,7 @@ pub(super) async fn handle_permission_request(
     profile: &'static agent_profiles::AgentProfile,
     handled: Handled,
     proxied: bool,
+    presentations: &agent_profiles::ToolPresentations,
     tool_context_cache: ToolContextCache,
     admission: Option<RwLockReadGuard<'_, ()>>,
 ) -> Result<RequestPermissionResponse, agent_client_protocol::Error> {
@@ -197,6 +204,8 @@ pub(super) async fn handle_permission_request(
         cached_raw_input.as_ref(),
     );
     let args_preview = preview_optional_args(enriched_raw_input.as_ref());
+    let tool_presentation =
+        agent_profiles::tool_presentation(presentations, &title, enriched_raw_input.as_ref());
     let tool_call = ToolCall {
         prompt: enriched_raw_input.as_ref().and_then(full_prompt),
         id: request.tool_call.tool_call_id.0.to_string(),
@@ -215,6 +224,7 @@ pub(super) async fn handle_permission_request(
             .then(|| profile.parent_tool_use_id_from_meta(&request.tool_call.meta))
             .flatten(),
         memory_recall: None,
+        tool_presentation,
         diffs: Vec::new(),
     };
     // Gemini sends no standalone `tool_call` start frame, so without this the
@@ -230,16 +240,20 @@ pub(super) async fn handle_permission_request(
         let title = request.tool_call.fields.title.clone();
         let args_preview = Some(tool_call.args_preview.clone()).filter(|a| !a.trim().is_empty());
         let parent_tool_call_id = tool_call.parent_tool_call_id.clone();
-        (title.is_some() || args_preview.is_some() || parent_tool_call_id.is_some()).then(|| {
-            Event::ToolCallUpdated {
-                tool_call_id: tool_call_id.clone(),
-                title,
-                args_preview,
-                prompt: tool_call.prompt.clone(),
-                started_at: None,
-                diffs: None,
-                parent_tool_call_id,
-            }
+        let tool_presentation = tool_call.tool_presentation.clone();
+        (title.is_some()
+            || args_preview.is_some()
+            || parent_tool_call_id.is_some()
+            || tool_presentation.is_some())
+        .then(|| Event::ToolCallUpdated {
+            tool_call_id: tool_call_id.clone(),
+            title,
+            args_preview,
+            prompt: tool_call.prompt.clone(),
+            started_at: None,
+            diffs: None,
+            parent_tool_call_id,
+            tool_presentation,
         })
     } else {
         Some(Event::ToolCallStarted {
@@ -249,7 +263,7 @@ pub(super) async fn handle_permission_request(
     if let Some(event) = start_event {
         let _ = event_tx.send(event).await;
     }
-    let offered = approval_options(&request.options);
+    let offered = approval_options(&request.options, &request.meta);
     // A choice list (N same-kind options) must never be answered by kind: a
     // generic client rendered no labels and sent no option id, so by-kind
     // selection would answer the agent's first option for the user (#3741).
@@ -464,6 +478,23 @@ mod tests {
         PermissionOption::new(PermissionOptionId::new(id), name, kind)
     }
 
+    #[test]
+    fn an_envelope_previews_the_option_it_names() {
+        let meta = serde_json::json!({"aoe": {"v": 4, "key": "k",
+            "option_preview": {"option_id": "no", "markdown": "**why**"}}})
+        .as_object()
+        .cloned();
+        let options = [
+            option("yes", "Yes", PermissionOptionKind::AllowOnce),
+            option("no", "No", PermissionOptionKind::RejectOnce),
+        ];
+        let previews: Vec<_> = approval_options(&options, &meta)
+            .into_iter()
+            .map(|o| o.preview)
+            .collect();
+        assert_eq!(previews, [None, Some("**why**".to_string())]);
+    }
+
     /// In a question list every option is `allow_once`, so answering by kind
     /// would always send the first. The client's picked id wins, and an id
     /// belonging to no option resolves to nothing rather than a guess (#3741).
@@ -529,7 +560,7 @@ mod tests {
             assert_eq!(decision_for_option(&options, &missing), None);
 
             assert_eq!(
-                approval_options(&options)
+                approval_options(&options, &None)
                     .into_iter()
                     .map(|o| (o.option_id, o.name, o.kind))
                     .collect::<Vec<_>>(),
@@ -587,6 +618,9 @@ mod tests {
             &crate::acp::agent_profiles::GEMINI,
             Handled::default(),
             false,
+            &crate::acp::agent_profiles::GEMINI
+                .execution
+                .tool_presentations,
             cache,
             None,
         ));
@@ -670,6 +704,9 @@ mod tests {
                 &crate::acp::agent_profiles::CLAUDE,
                 Handled::default(),
                 false,
+                &crate::acp::agent_profiles::CLAUDE
+                    .execution
+                    .tool_presentations,
                 cache,
                 None,
             ));

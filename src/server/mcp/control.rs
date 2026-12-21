@@ -18,7 +18,7 @@ use crate::server::api::sessions::{
 };
 use crate::server::api::{submit_prompt, PromptSubmission, PromptSubmitError, PromptSubmitted};
 use crate::server::session_service::{SendTurnError, SessionCaller, TerminalPromptBlocker};
-use crate::session::{Instance, Status, View, CAPTURE_FAILED_RULE};
+use crate::session::{Instance, Status, View, CAPTURE_FAILED_RULE, PANE_UNREADABLE_RULE};
 
 /// Transcript events read per `read_output` call; the caller pages on with `next_since`.
 const READ_PAGE: usize = 2000;
@@ -1180,7 +1180,7 @@ fn readiness_of(
     }
     match detected {
         None => PaneReadiness::NoPromptRule,
-        Some((_, CAPTURE_FAILED_RULE)) => PaneReadiness::Unreadable,
+        Some((_, CAPTURE_FAILED_RULE | PANE_UNREADABLE_RULE)) => PaneReadiness::Unreadable,
         Some((Some(Status::Waiting), _)) => PaneReadiness::Waiting,
         _ if input_line == crate::tmux::InputLine::Draft => PaneReadiness::Drafted,
         Some((Some(Status::Idle), "ready_prompt" | "live_prompt_box")) => PaneReadiness::AtPrompt,

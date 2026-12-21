@@ -41,6 +41,7 @@
         "web/src/components/acp/SessionBanners.tsx",
         "web/src/components/acp/ApprovalCard.tsx",
         "web/src/components/acp/AskUserQuestionCard.tsx",
+        "web/src/components/acp/OptionPreview.tsx",
         "web/src/lib/types.ts",
         "web/src/components/acp/SystemNotices.tsx"
       ],
@@ -478,13 +479,15 @@
       "id": "mobile.session-stack",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": ["tests/dashboard.spec.ts", "tests/mobile-panes.spec.ts"],
+      "specs": ["tests/dashboard.spec.ts", "tests/mobile-panes.spec.ts", "tests/phone-session-header.spec.ts"],
       "components": [
         "web/src/components/TopBar.tsx",
         "web/src/components/OverflowMenu.tsx",
         "web/src/components/WorkspaceSidebar.tsx",
-        "web/src/App.tsx"
-      ]
+        "web/src/App.tsx",
+        "web/src/lib/headerStatusLine.ts"
+      ],
+      "notes": "The phone Session header heads the card in its flow, so the first transcript line and the first terminal row start under it. Its second line's wording is a Vitest table in src/lib/__tests__/headerStatusLine.test.ts."
     },
     {
       "id": "app-shell.dashboard-update-banner",
@@ -3571,7 +3574,7 @@
         "web/src/components/TopBar.tsx",
         "web/src/App.tsx"
       ],
-      "notes": "Plugin page buttons and status-bar badges share one TopBar strip after the session title; a phone's floating header leaves the pages to the session drawer, so one page there never hides a badge. On a portrait (390x844) and a landscape (844x390) phone, the items that do not fit move from the end into a +N popover, the menu, title and More options stay fully on screen beside the strip, and every item sits whole in the row or is listed in the popover, with +N counting them; at 800px every page is reached from the row or the popover. Beside a 480px sidebar at 800 and 768px, in a Session and on a sidebar page with its split Session, +N and the terminal button sit apart, each takes its own click, and Tab moves from one to the other. A link in the popover navigates in the app without a reload."
+      "notes": "Plugin page buttons and status-bar badges share one TopBar strip after the session title; a phone's header leaves the pages to the session drawer, so one page there never hides a badge. On a portrait (390x844) and a landscape (844x390) phone, the items that do not fit move from the end into a +N popover, the menu, title and More options stay fully on screen beside the strip, and every item sits whole in the row or is listed in the popover, with +N counting them; at 800px every page is reached from the row or the popover. Beside a 480px sidebar at 800 and 768px, in a Session and on a sidebar page with its split Session, +N and the terminal button sit apart, each takes its own click, and Tab moves from one to the other. A link in the popover navigates in the app without a reload."
     },
     {
       "id": "sidebar.plugin-row-slots",
@@ -5560,7 +5563,7 @@
         "web/src/components/acp/AdapterCard.tsx",
         "web/src/components/acp/StructuredView.tsx"
       ],
-      "notes": "On the iPhone 13 profile the stopped and out-of-date adapter cards each show as the transcript's last item, below the floating header and above the composer, with no sideways scroll, and Start spawns the Worker there. The adapter card, installable or not, shows its title and both actions in one row between header and composer on arrival without scrolling, and its steps open under Details and scroll into view. A refused Start still says so when the card comes back (#6872)."
+      "notes": "On the iPhone 13 profile the stopped and out-of-date adapter cards each show as the transcript's last item, below the header and above the composer, with no sideways scroll, and Start spawns the Worker there. The adapter card, installable or not, shows its title and both actions in one row between header and composer on arrival without scrolling, and its steps open under Details and scroll into view. A refused Start still says so when the card comes back (#6872)."
     },
     {
       "id": "acp.state-card-offline",
