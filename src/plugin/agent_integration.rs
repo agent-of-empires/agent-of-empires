@@ -594,29 +594,12 @@ impl DeclaredAgent {
         // switches, value options and refused subcommands; the bundled selector and
         // hook-disabling rules describe the binary, so declared ones only add to them.
         let grammar = definition.argv_grammar();
-        let bundled_agent = super::bundled_agents::definitions()
-            .find(|bundled| grammar.is_some() && bundled.argv_grammar() == grammar);
-        let bundled = bundled_agent.and_then(|bundled| bundled.managed_argv);
-        // The bundled resume strategy's flags pick a conversation too, and so do OMP's other
-        // `--resume`-style flags, which its bundled table leaves unlisted rather than refused.
-        let mut resume_flags: Vec<&str> = match bundled_agent
-            .and_then(|bundled| bundled.session_support.as_ref())
-            .map(|support| support.resume)
-        {
-            Some(crate::agents::ResumeStrategy::Flag(flag)) => vec![flag],
-            Some(crate::agents::ResumeStrategy::FlagPair {
-                existing,
-                new_session,
-            }) => vec![existing, new_session],
-            _ => Vec::new(),
-        };
-        if grammar == Some(crate::agents::SessionCaptureBackend::Omp) {
-            resume_flags.extend(crate::session::capture::OMP_RESUME_STYLE_FLAGS);
-        }
+        let bundled = bundled_agent_for(grammar).and_then(|bundled| bundled.managed_argv);
+        let floor = selector_floor(grammar);
         let merged = definition
             .managed_argv
             .zip(bundled)
-            .map(|(declared, bundled)| MergedArgv::new(declared, bundled, &resume_flags));
+            .map(|(declared, bundled)| MergedArgv::new(declared, bundled, &floor));
         definition.managed_argv = match &merged {
             Some(merged) => Some(merged.table(definition.managed_argv.as_ref())),
             None => definition.managed_argv.or(bundled),
@@ -635,6 +618,41 @@ impl DeclaredAgent {
             .iter()
             .any(|c| c.as_str() == capability)
     }
+}
+
+fn bundled_agent_for(
+    grammar: Option<crate::agents::SessionCaptureBackend>,
+) -> Option<&'static crate::agents::AgentDef<'static>> {
+    super::bundled_agents::definitions()
+        .find(|bundled| grammar.is_some() && bundled.argv_grammar() == grammar)
+}
+
+/// The flags that pick a conversation whatever a declaration lists: the bundled agent's
+/// selectors and resume flags, and OMP's other `--resume`-style flags, which its bundled
+/// table leaves unlisted rather than refused.
+fn selector_floor(grammar: Option<crate::agents::SessionCaptureBackend>) -> Vec<&'static str> {
+    let Some(bundled) = bundled_agent_for(grammar) else {
+        return Vec::new();
+    };
+    let mut floor = bundled
+        .managed_argv
+        .map_or_else(Vec::new, |argv| argv.selector_flags.to_vec());
+    match bundled
+        .session_support
+        .as_ref()
+        .map(|support| support.resume)
+    {
+        Some(crate::agents::ResumeStrategy::Flag(flag)) => floor.push(flag),
+        Some(crate::agents::ResumeStrategy::FlagPair {
+            existing,
+            new_session,
+        }) => floor.extend([existing, new_session]),
+        _ => {}
+    }
+    if grammar == Some(crate::agents::SessionCaptureBackend::Omp) {
+        floor.extend(crate::session::capture::OMP_RESUME_STYLE_FLAGS);
+    }
+    floor
 }
 
 /// A declared `managed_argv` joined with the bundled table's selector and hook-disabling
@@ -662,12 +680,9 @@ impl<'a> MergedArgv<'a> {
     fn new(
         declared: crate::agents::ManagedArgv<'a>,
         bundled: crate::agents::ManagedArgv<'a>,
-        resume_flags: &'a [&'a str],
+        floor: &'a [&'a str],
     ) -> Self {
-        let selector_flags = union(
-            &union(bundled.selector_flags, resume_flags),
-            declared.selector_flags,
-        );
+        let selector_flags = union(floor, declared.selector_flags);
         let unselected = |list: &[&'a str]| {
             list.iter()
                 .copied()
@@ -1036,8 +1051,12 @@ pub fn launch_env_line(
 
 /// The managed argv tables. Selector flags and hook-disabling options get their own
 /// lines: they change which conversation resumes and whether AoE's hooks run.
+///
+/// `floor` lists the selectors the host keeps whatever is declared. A switch or value option on
+/// it is dropped at launch, so it is not listed as admitted.
 fn managed_argv_consent_lines(
     argv: &aoe_plugin_api::agent_integration::ManagedArgvDeclaration,
+    floor: &[&str],
 ) -> Vec<String> {
     let join = |list: &[String]| {
         list.iter()
@@ -1045,10 +1064,16 @@ fn managed_argv_consent_lines(
             .collect::<Vec<_>>()
             .join(", ")
     };
+    let admitted = |list: &[String]| -> Vec<String> {
+        list.iter()
+            .filter(|flag| !floor.contains(&flag.as_str()))
+            .cloned()
+            .collect()
+    };
     let mut lines = Vec::new();
     for (label, list) in [
-        ("managed value options", &argv.value_options),
-        ("managed switches", &argv.switches),
+        ("managed value options", &admitted(&argv.value_options)),
+        ("managed switches", &admitted(&argv.switches)),
         ("managed refused subcommands", &argv.forbidden_subcommands),
         (
             "Session selectors, which pick the conversation instead of AoE",
@@ -1185,7 +1210,23 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
         }
         lines.extend(launch_env_line(launch));
         if let Some(argv) = &launch.managed_argv {
-            lines.extend(managed_argv_consent_lines(argv));
+            let grammar = super::bundled_agents::definition(&integration.tool)
+                .and_then(|bundled| bundled.argv_grammar())
+                .or_else(|| {
+                    launch
+                        .capture
+                        .as_ref()
+                        .and_then(|capture| match capture.backend {
+                            aoe_plugin_api::agent_integration::AgentCaptureBackend::Omp => {
+                                Some(crate::agents::SessionCaptureBackend::Omp)
+                            }
+                            aoe_plugin_api::agent_integration::AgentCaptureBackend::ExtensionSidecar => {
+                                Some(crate::agents::SessionCaptureBackend::ExtensionSidecar)
+                            }
+                            _ => None,
+                        })
+                });
+            lines.extend(managed_argv_consent_lines(argv, &selector_floor(grammar)));
         }
         if let Some(resume) = &launch.resume {
             let resume = match resume {
