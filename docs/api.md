@@ -1388,6 +1388,12 @@ settings remain unchanged; a refused operation does not persist these edits.
 Structured sessions replace their ACP worker without creating a tmux session.
 The outgoing worker must exit before its replacement is admitted.
 
+`expected_terminal_profile` guards a plain restart: the request must carry
+`aoe-runtime-epoch`, and the session must still be a Terminal session in that
+source profile. It does not move the session. A guarded
+restart that starts fresh after a previous resume failed includes
+`outcome.prior_session_id`; the prior conversation remains in the agent's history.
+
 ```json
 { "command_override": "my-agent", "extra_args": "--verbose", "unsnooze": true }
 ```

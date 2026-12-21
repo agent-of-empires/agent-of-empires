@@ -732,6 +732,7 @@ mod tests {
                 let _response = crate::server::api::sessions::restart_session(
                     axum::extract::State(state),
                     axum::extract::Path(row.id),
+                    axum::http::HeaderMap::new(),
                     Ok(Some(axum::Json(
                         crate::daemon::RestartSessionBody::default(),
                     ))),

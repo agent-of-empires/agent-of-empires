@@ -1213,7 +1213,7 @@ async fn restart_session_dispatch(profile: &str, args: RestartArgs) -> Result<()
         println!("✓ Restarted session: {}", row.title);
         return Ok(());
     }
-    restart_session(profile, SessionIdArgs { identifier }).await
+    restart_terminal_session(profile, &identifier).await
 }
 
 /// Picks from the Daemon's rows after checking runtime readiness.
@@ -1526,69 +1526,89 @@ fn pick_targets_for_restart_all(
         .collect()
 }
 
-async fn restart_session(profile: &str, args: SessionIdArgs) -> Result<()> {
-    let storage = Storage::open_unwatched(profile)?;
+async fn restart_terminal_session(profile: &str, identifier: &str) -> Result<()> {
+    use crate::acp::client::HttpClient;
+    use crate::cli::daemon_start::require_config_daemon;
 
-    let (instances, _groups) = storage.load_with_groups()?;
-    let inst = super::resolve_session(&args.identifier, &instances)?;
-    bail_if_acp(inst, "restart")?;
-    let mut working = inst.clone();
-    working.source_profile = profile.to_string();
-
-    let resume_result = match working.restart_with_retry_notice(
-        crate::terminal::get_size(),
-        false,
-        crate::session::ResumeAttemptPolicy::HonorAutoResumeSetting,
-        || eprintln!("Restart finalization is pending. Retrying…"),
-    )? {
-        StartOutcome::Indeterminate { cause } => bail!("{}", cause.message()),
-        StartOutcome::ResumeFailed { sid } => Err(sid),
-        StartOutcome::FreshAfterFailedResume { sid } => Ok(Some(sid)),
-        StartOutcome::Resumed | StartOutcome::Fresh => Ok(None),
-    };
-    let title = working.title.clone();
-    let session_id = working.id.clone();
-
-    let file_watch = crate::file_watch::FileWatchService::noop();
-    crate::session::sync::capture_launched_session_id_blocking(
-        &mut working,
-        &file_watch,
-        crate::session::sync::CLI_SESSION_ID_CAPTURE_TIMEOUT,
-        true,
-    );
-
-    let _merge_lock = storage
-        .acquire_instance_lifecycle_lock(&session_id)
-        .context("failed to acquire instance restart merge lock")?;
-    let landed = storage.update(|instances, _groups| {
-        if let Some(stored) = instances.iter_mut().find(|i| i.id == session_id) {
-            stored.merge_post_restart(&working);
-            Ok(true)
-        } else {
-            tracing::warn!(
-                target: "session.cli",
-                session_id = %session_id,
-                "session row removed by peer between phase 1 and phase 3 of restart; tmux session is now orphan"
-            );
-            Ok(false)
-        }
-    })?;
-    if !landed {
-        bail!(
-            "Session {} was removed by another process before restart could land; tmux session is now orphan",
-            title
-        );
-    }
-
-    match resume_result {
-        Err(sid) => bail!("Resume failed for sid {sid}; preserved for explicit retry"),
-        Ok(Some(sid)) => println!(
-            "Restarted session: {} (started fresh after a prior resume failed for sid {}; the old conversation remains in the agent's history)",
-            title, sid
+    anyhow::ensure!(
+        !matches!(
+            std::env::var("AOE_DAEMON_URL"),
+            Err(std::env::VarError::NotUnicode(_))
         ),
-        Ok(None) => println!("✓ Restarted session: {}", title),
+        "AOE_DAEMON_URL must be valid UTF-8"
+    );
+    let client = HttpClient::new(require_config_daemon().await?)?;
+    let (daemon, info, row) = row_from_snapshot(
+        client.daemon_client().await?,
+        Some(profile),
+        pick_by_identifier(identifier),
+    )
+    .await
+    .map_err(sanitize_start_error)?;
+    bail_if_structured(row.view == crate::daemon::View::Structured, "restart")?;
+    let size = crate::terminal::get_size().and_then(|(cols, rows)| {
+        Some(crate::daemon::TerminalSize {
+            cols: std::num::NonZeroU16::new(cols)?,
+            rows: std::num::NonZeroU16::new(rows)?,
+        })
+    });
+    let receipt = daemon
+        .restart_session(
+            &row.id,
+            &RestartSessionBody {
+                size,
+                expected_terminal_profile: Some(row.profile),
+                ..Default::default()
+            },
+            &info.epoch,
+        )
+        .await
+        .map_err(|error| restart_terminal_refusal(error, &row.id))?;
+    let title = super::terminal_text(&row.title);
+    if let Some(sid) = receipt.outcome.prior_session_id {
+        let sid = super::terminal_text(&sid);
+        println!(
+            "Restarted session: {title} (started fresh after a prior resume failed for sid {sid}; the old conversation remains in the agent's history)"
+        );
+    } else {
+        println!("✓ Restarted session: {title}");
     }
     Ok(())
+}
+
+fn restart_terminal_refusal(error: DaemonClientError, id: &str) -> anyhow::Error {
+    use reqwest::StatusCode;
+    match error {
+        DaemonClientError::Status { status: StatusCode::UNPROCESSABLE_ENTITY, .. } => {
+            anyhow::anyhow!("Daemon does not support guarded Terminal restart; upgrade it and restart it on the Daemon host")
+        }
+        DaemonClientError::Status { code: Some(ApiErrorCode::StaleTarget), .. } => {
+            anyhow::anyhow!("The selected Terminal session changed; nothing was restarted")
+        }
+        DaemonClientError::Status {
+            code: Some(ApiErrorCode::StartFailed | ApiErrorCode::BeforeStartHookFailed),
+            ..
+        } => refusal(error),
+        DaemonClientError::Committed { code, .. }
+            if code != ApiErrorCode::LaunchIndeterminate =>
+        {
+            refusal(error)
+        }
+        DaemonClientError::Status { status, code, .. }
+            if code != Some(ApiErrorCode::LaunchIndeterminate)
+                && code != Some(ApiErrorCode::OutcomeUnconfirmed)
+                && !status.is_server_error()
+                && !status.is_redirection()
+                && status != StatusCode::REQUEST_TIMEOUT
+                && !(status == StatusCode::CONFLICT && code.is_none()) =>
+        {
+            refusal(error)
+        }
+        error => refusal(error).context(format!(
+            "Restart outcome unconfirmed for session '{}'; inspect it with `aoe session show` against the same Daemon and profile before retrying",
+            super::terminal_text(id),
+        )),
+    }
 }
 
 fn supervise_attach_capture(
@@ -2747,49 +2767,6 @@ mod target_filter_tests {
             pick_targets_for_restart_all(&instances, Some(&ordinary_context)),
             [caller.id, other.id]
         );
-    }
-}
-
-#[cfg(test)]
-mod restart_blocked_tests {
-    use super::{restart_session, SessionIdArgs};
-    use crate::session::{Instance, Storage};
-    use serial_test::serial;
-
-    #[tokio::test]
-    #[serial]
-    async fn restart_refuses_archived_and_trashed_sessions() {
-        let shelves: [(fn(&mut Instance), &str); 2] = [
-            (Instance::archive, "session is archived; unarchive it first"),
-            (Instance::trash, "session is in trash; restore it first"),
-        ];
-        for (shelve, message) in shelves {
-            let temp = tempfile::tempdir().unwrap();
-            let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
-            let profile = "restart-blocked";
-            let mut inst = Instance::new("shelved", "/tmp/x");
-            shelve(&mut inst);
-            let id = inst.id.clone();
-            Storage::new_unwatched(profile)
-                .unwrap()
-                .update(|rows, _| {
-                    *rows = vec![inst.clone()];
-                    Ok(())
-                })
-                .unwrap();
-
-            let err = restart_session(
-                profile,
-                SessionIdArgs {
-                    identifier: id.clone(),
-                },
-            )
-            .await
-            .unwrap_err();
-            assert_eq!(err.to_string(), message);
-            let tmux = crate::tmux::Session::new(&id, &inst.title).unwrap();
-            assert!(!tmux.exists());
-        }
     }
 }
 
