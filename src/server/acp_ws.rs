@@ -49,15 +49,18 @@ fn protocol_frame() -> String {
 pub struct AcpWsQuery {
     #[serde(default)]
     pub since: Option<u64>,
-    /// Set `frames=0` to receive only the folded projections (`reduced_state` +
-    /// `transcript_snapshot` / `transcript_delta`) and none of the raw event frames they
-    /// are built from.
+    /// Set `frames=0` to receive the folded projections (`reduced_state` +
+    /// `transcript_snapshot` / `transcript_delta`) without the raw event frames they are
+    /// built from, except those `handoffs` asks for.
     #[serde(default)]
     pub frames: Option<u8>,
     /// Set `bounded=0` to replay everything after `since`, instead of restarting a new
     /// or far-behind cursor at the newest transcript rung.
     #[serde(default)]
     pub bounded: Option<u8>,
+    /// Set `handoffs=1` to get raw `PromptHandoffFailed` frames, also with `frames=0`.
+    #[serde(default)]
+    pub handoffs: Option<u8>,
     /// The runtime protocol version the client speaks; required from every client.
     #[serde(default)]
     pub protocol: Option<u16>,
@@ -92,6 +95,7 @@ pub async fn acp_ws(
     let since = q.since.unwrap_or(0);
     let forward_frames = q.frames.unwrap_or(1) != 0;
     let bounded = q.bounded.unwrap_or(1) != 0;
+    let handoffs = q.handoffs == Some(1);
     debug!(
         target: "acp.ws",
         session = %id,
@@ -111,6 +115,7 @@ pub async fn acp_ws(
                 since,
                 forward_frames,
                 bounded,
+                handoffs,
             )
             .await
         })
@@ -124,6 +129,7 @@ async fn handle(
     since: u64,
     forward_frames: bool,
     bounded: bool,
+    handoffs: bool,
 ) {
     // Clone the shutdown token so this handler exits promptly when the daemon receives
     // SIGINT/SIGTERM/SIGHUP, instead of holding axum's graceful drain open until the
@@ -171,6 +177,7 @@ async fn handle(
     );
     drain.report_cursor = since != 0;
     drain.bounded = bounded;
+    drain.handoffs = handoffs;
     let Some(replay_count) =
         drain_replay_into_socket(&mut socket, drain, &mut folds, &state.session_service).await
     else {
@@ -256,7 +263,7 @@ async fn handle(
                         if frame.session_id != session_id {
                             continue;
                         }
-                        if forward_frames {
+                        if frame.event.in_raw_stream(forward_frames, handoffs) {
                             let payload = match serde_json::to_string(&frame) {
                                 Ok(s) => s,
                                 Err(e) => {
@@ -422,6 +429,8 @@ struct ReplayDrain {
     fresh: bool,
     /// Whether a fresh or far-behind cursor restarts at the newest rung.
     bounded: bool,
+    /// Whether the client asked for raw failed handoffs.
+    handoffs: bool,
     /// Seq of the rung the transcript was seeded from, or 0.
     rung_seq: u64,
     page_rows: usize,
@@ -472,6 +481,7 @@ impl ReplayDrain {
             seeded: false,
             fresh: since == 0,
             bounded: true,
+            handoffs: false,
             rung_seq: 0,
             page_rows: REPLAY_PAGE_ROWS,
             after: 0,
@@ -652,7 +662,7 @@ impl ReplayDrain {
                 self.fold_since,
                 forward_after,
                 folds,
-                self.forward_frames,
+                |event| event.in_raw_stream(self.forward_frames, self.handoffs),
             );
             if let Some((seq, _)) = to_forward.last() {
                 self.forwarded_through = *seq;
@@ -817,7 +827,7 @@ async fn send_cursor_lost(socket: &mut WebSocket, since: u64, lowest: Option<u64
 }
 
 /// Replay the retained history page by page, fold it into both projections, and (unless the
-/// client opted out with `frames=0`) forward events with `seq > since` as `AcpBroadcastFrame`s.
+/// client opted out with `frames=0`, failed handoffs aside) forward events with `seq > since` as `AcpBroadcastFrame`s.
 /// Returns the frames sent.
 async fn drain_replay_into_socket(
     socket: &mut WebSocket,
@@ -926,7 +936,7 @@ fn fold_connect_history(
     since: u64,
     forward_after: u64,
     folds: &mut ConnectionFolds<'_>,
-    forward_frames: bool,
+    forwards: impl Fn(&Event) -> bool,
 ) -> Vec<(u64, Event)> {
     let mut to_forward = Vec::new();
     for (seq, event) in entries {
@@ -938,7 +948,7 @@ fn fold_connect_history(
                 .transcript
                 .apply_recorded_event(seq, &event, recorded.get(&seq).copied());
         }
-        let forward = (forward_frames && seq > forward_after).then(|| (seq, event.clone()));
+        let forward = (seq > forward_after && forwards(&event)).then(|| (seq, event.clone()));
         if seq > folds.last_applied_seq {
             folds.last_applied_seq = seq;
             let _ = folds.reduced.apply_event(seq, event);
@@ -1860,6 +1870,7 @@ mod tests {
                 started_at: crate::time::Timestamp::now(),
                 parent_tool_call_id: None,
                 memory_recall: None,
+                tool_presentation: None,
                 diffs: Vec::new(),
             },
             destructive: false,
@@ -2060,6 +2071,7 @@ mod tests {
                     started_at: at,
                     parent_tool_call_id: None,
                     memory_recall: None,
+                    tool_presentation: None,
                     diffs: Vec::new(),
                 },
             };
@@ -2417,6 +2429,7 @@ mod tests {
                 started_at: at,
                 parent_tool_call_id: None,
                 memory_recall: None,
+                tool_presentation: None,
                 diffs: Vec::new(),
             };
             state
@@ -2570,6 +2583,7 @@ mod tests {
                     started_at: crate::time::Timestamp::from_unix_secs(0).unwrap(),
                     parent_tool_call_id: None,
                     memory_recall: None,
+                    tool_presentation: None,
                     diffs: Vec::new(),
                 },
             });
@@ -2637,6 +2651,7 @@ mod tests {
                 started_at: crate::time::Timestamp::from_unix_secs(0).unwrap(),
                 parent_tool_call_id: None,
                 memory_recall: None,
+                tool_presentation: None,
                 diffs: Vec::new(),
             },
         };
@@ -2866,6 +2881,58 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_socket_carries_failed_handoffs_only_when_asked() {
+        use crate::acp::state::test_support::{handoff_failed, prompt, stopped};
+        let _home = crate::session::test_support::isolate_app_dir();
+        let store = crate::acp::event_store::EventStore::temporary_for_test(0).unwrap();
+        for (seq, event) in [(1, prompt("a")), (2, handoff_failed(1)), (3, prompt("b"))] {
+            store.record("s-1", seq, &event).unwrap();
+        }
+        let state = state_with_store(store);
+        for (query, replayed, live) in [
+            ("since=0", vec![1, 3], "Stopped"),
+            ("since=0&handoffs=1", vec![1, 2, 3], "PromptHandoffFailed"),
+            // The client holds the failed prompt already: "a", then "b" too.
+            ("since=1&handoffs=1", vec![2, 3], "PromptHandoffFailed"),
+            ("since=3&handoffs=1", vec![], "PromptHandoffFailed"),
+            (
+                "since=0&frames=0&handoffs=1",
+                vec![2],
+                "PromptHandoffFailed",
+            ),
+        ] {
+            let (_, _, raw, _) = connect_snapshots(&state, query).await;
+            assert_eq!(raw, replayed, "{query}");
+
+            let (mut socket, server) = connect_test_socket_query(state.clone(), query).await;
+            receive_kind(&mut socket, "transcript_snapshot").await;
+            for (seq, event) in [(4, handoff_failed(3)), (5, stopped("end_turn"))] {
+                publish(
+                    &state,
+                    AcpBroadcastFrame {
+                        session_id: "s-1".into(),
+                        seq,
+                        event: Arc::new(event),
+                        worker_generation: None,
+                        sidebar_status: None,
+                        recorded_at: None,
+                    },
+                );
+            }
+            let first = loop {
+                let value = next_text_frame(&mut socket).await;
+                if value.get("event").is_some() {
+                    break value;
+                }
+            };
+            assert!(first["event"].get(live).is_some(), "{query}: {first}");
+            drop(socket);
+            server.abort();
+            let _ = server.await;
+        }
+    }
+
     /// A failed seed read closes the socket for a retry and sends no snapshot.
     #[tokio::test]
     async fn a_failed_seed_read_closes_the_socket_without_a_snapshot() {
@@ -3044,6 +3111,7 @@ mod tests {
             started_at: Timestamp::now(),
             parent_tool_call_id: None,
             memory_recall: None,
+            tool_presentation: None,
             diffs: Vec::new(),
         };
         let mut events = Vec::new();
@@ -3064,6 +3132,8 @@ mod tests {
                 prompt: None,
                 started_at: None,
                 diffs: None,
+                parent_tool_call_id: None,
+                tool_presentation: None,
             });
             events.push(Event::ToolCallCompleted {
                 tool_call_id: format!("t-{t}"),

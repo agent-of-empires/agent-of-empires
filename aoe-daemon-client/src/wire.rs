@@ -6,14 +6,12 @@ use serde::{Deserialize, Serialize};
 use crate::SessionScope;
 
 /// Current `AgentProfileWire` shape version. Bump when a field is renamed, removed or retyped.
-pub const WIRE_VERSION: u32 = 1;
+pub const WIRE_VERSION: u32 = 2;
 
 /// `SpecialTitles` as sent to clients.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SpecialTitlesWire {
     pub skill_names: Vec<String>,
-    pub schedule_names: Vec<String>,
-    pub harness_names: Vec<String>,
     pub workflow_names: Vec<String>,
 }
 
@@ -1001,6 +999,8 @@ pub enum TerminalStartOutcome {
     AssociationReplaced {
         prior_session_id: String,
         after_failed_resume: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume_command: Option<String>,
     },
 }
 
@@ -1009,6 +1009,9 @@ pub enum TerminalStartOutcome {
 #[serde(deny_unknown_fields)]
 pub struct RestartSessionBody {
     pub size: Option<TerminalSize>,
+    /// Require a Terminal session in this source profile without moving it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_terminal_profile: Option<String>,
     pub profile: Option<String>,
     pub tool: Option<String>,
     pub command_override: Option<String>,
@@ -1035,6 +1038,12 @@ pub struct RestartOutcome {
     pub lifecycle_generation: u64,
     pub profile: String,
     pub target: Option<TerminalTarget>,
+    /// A guarded Terminal restart started fresh after a prior failed resume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_session_id: Option<String>,
+    /// The declared command that reopens `prior_session_id` in the agent, when one is declared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_command: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]

@@ -386,6 +386,8 @@ describe("installFetchErrorToasts", () => {
     // Every view that loads suggestions shows its own error.
     ["the suggestions snapshot", json(500, {}), "/api/suggestions", undefined, false, null],
     ["plugin discovery", json(503, {}), "/api/plugins/discover?q=x", undefined, false, null],
+    ["the About watch", json(503, {}), "/api/about", undefined, false, null],
+    ["a refused Daemon restart", json(500, {}), "/api/daemon/restart", { method: "POST" }, false, null],
     ["the speech server's models", json(502, {}), "/api/speech/models", undefined, false, null],
     [
       "a suggestions mutation",
@@ -425,19 +427,21 @@ describe("installFetchErrorToasts", () => {
     else expect(reportError).not.toHaveBeenCalled();
   });
 
-  it.each<[string, Error, string, boolean, string | null]>([
+  it.each<[string, Error, string, boolean, string | null, RequestInit?]>([
     ["an /api failure", new TypeError("Failed to fetch"), "/api/projects", false, networkToast],
     ["a known-down server", new TypeError("Failed to fetch"), "/api/projects", true, null],
     ["the sessions poll, which raises the banner", new TypeError("Failed to fetch"), "/api/sessions", false, null],
     ["the suggestions snapshot", new TypeError("Failed to fetch"), "/api/suggestions", false, null],
+    ["the About watch", new TypeError("Failed to fetch"), "/api/about", false, null],
+    ["a Daemon restart", new TypeError("Failed to fetch"), "/api/daemon/restart", false, null, { method: "POST" }],
     ["AbortError", new DOMException("aborted", "AbortError"), "/api/sessions", false, null],
     ["TimeoutError", new DOMException("timed out", "TimeoutError"), "/api/sessions", false, null],
     ["a non-/api path", new TypeError("Failed to fetch"), "/asset.js", false, null],
-  ])("rethrows a network error for %s", async (_name, error, url, down, toast) => {
+  ])("rethrows a network error for %s", async (_name, error, url, down, toast, init) => {
     serverDown = down;
     await install();
     original.mockRejectedValue(error);
-    await expect(window.fetch(url)).rejects.toBe(error);
+    await expect(window.fetch(url, init)).rejects.toBe(error);
     if (toast) expect(reportError).toHaveBeenCalledWith(toast);
     else expect(reportError).not.toHaveBeenCalled();
   });

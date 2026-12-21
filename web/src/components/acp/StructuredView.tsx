@@ -222,7 +222,7 @@ export function StructuredViewRoot({ active = true, children }: { active?: boole
   return (
     <div
       data-testid="structured-view-root"
-      className="group/pane acp-conversation-scope relative flex h-full flex-col bg-surface-900 text-text-primary max-md:[&:has(>[data-phone-banners]:empty)_[data-phone-transcript]]:pt-[calc(var(--phone-overlay-top,0px)+1.5rem)]"
+      className="group/pane acp-conversation-scope relative flex h-full flex-col bg-surface-900 text-text-primary"
       style={
         {
           ...structuredViewRootStyle(active ? keyboardHeight : 0),
@@ -340,8 +340,7 @@ function AcpChrome({
 
   return (
     <StructuredViewRoot active={view.active}>
-      {/* A phone's header floats over the transcript; banners stay clear of it, and the transcript scrolls under. */}
-      <div data-phone-banners className="max-md:mt-[var(--phone-overlay-top,0px)] max-md:empty:mt-0">
+      <div>
         {view.selected !== false && (
           <AttentionChime
             sessionId={sessionId}
@@ -448,7 +447,11 @@ function AcpChrome({
               <DismissLabelledPromptContext.Provider value={ctx.dismissLabelledPrompt}>
                 <ThreadPrimitive.Messages components={{ UserMessage, AssistantMessage }} />
               </DismissLabelledPromptContext.Provider>
-              <SendResultStatus rows={state.optimisticRows} />
+              <SendResultStatus
+                rows={state.optimisticRows}
+                serverRows={state.activity}
+                error={state.interactionError}
+              />
 
               <ThreadPrimitive.If running>
                 {/* A turn parked on an approval, question or prompt card is waiting on the user, not
@@ -694,6 +697,7 @@ function ComposerDock({
         onEdit={ctx.editQueuedPrompt}
         onClear={ctx.clearQueue}
         clearing={ctx.queueClearState !== null}
+        unresolvedRemovals={state.unresolvedRemovals}
         onSendNow={ctx.sendQueuedNow}
         canSendNow={ctx.canSendQueuedNow}
         reason={queuedReason({
@@ -856,6 +860,8 @@ function ComposerDock({
           scheduled={scheduled}
           modelDefault={modelDefault}
           onOpenVoice={() => setVoiceOpen(true)}
+          dictationOff={voiceOpen || (collapsible && collapsed)}
+          sessionTitle={view.sessionTitle?.(sessionId)}
         />
       </CollapsibleRegion>
     </>

@@ -15,3 +15,6 @@ if (!tokens) throw new Error(`no PLUGIN_PAGE_LINK_TOKENS in ${source}`);
 
 /** The policy of a page whose plugin holds `browser_open`. */
 export const PLUGIN_LINK_PAGE_CSP = PLUGIN_PAGE_CSP.replace(";", ` ${tokens};`);
+
+/** The policy of a featured plugin's page. */
+export const PLUGIN_IMAGE_PAGE_CSP = PLUGIN_PAGE_CSP.replace("img-src ", "img-src https: ");

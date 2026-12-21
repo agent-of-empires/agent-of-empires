@@ -145,7 +145,10 @@ pub(crate) fn iter_hook_targets() -> Vec<HookTarget> {
                                     .and_then(|binding| binding.execution.as_ref())
                             });
                     for binding in bindings.into_iter().flatten().chain(prior_bindings) {
-                        if binding.agent != "claude" || binding.filesystem != "host" {
+                        if binding.filesystem != "host"
+                            || crate::session::capture::store::declared_store(&binding.agent)
+                                .is_none()
+                        {
                             continue;
                         }
                         for root in &binding.stores {

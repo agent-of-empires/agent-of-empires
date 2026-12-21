@@ -2509,6 +2509,10 @@ mod tests {
             let prior = row.conversation_state();
             let mut launched = prior.clone();
             launched.session_id = Some("recovered-id".into());
+            let declaration = crate::session::LaunchDeclaration {
+                plugin: "recovered-plugin".into(),
+                command: "claude".into(),
+            };
             storage
                 .update(|rows, _| {
                     let stored = rows.iter_mut().find(|stored| stored.id == row.id).unwrap();
@@ -2529,6 +2533,7 @@ mod tests {
                             launched: launched.clone(),
                             capture_started_at: None,
                             launch_executable: None,
+                            launch_declaration: Some(declaration.clone()),
                             omp_capture_metadata: None,
                         })
                     });
@@ -2559,6 +2564,7 @@ mod tests {
                     prior.session_id
                 }
             );
+            assert_eq!(stored.launch_declaration, matches.then_some(declaration));
             let current = row.capture_revival_target().unwrap().unwrap();
             assert_eq!(current.pane.identity, receipt.identity);
         }

@@ -112,6 +112,42 @@ impl LoadedPlugin {
         self.enabled && self.granted && !(remote && self.validation == ValidationState::Dev)
     }
 
+    /// The revision of page `page_id` whose entry holds `bytes`.
+    pub fn page_revision_of(&self, page_id: &str, bytes: &[u8]) -> String {
+        let hash = PluginManifest::hash_bytes(bytes);
+        // An update may change only the folder's files, but it has a new version.
+        match self.manifest.page_files(page_id) {
+            Some(_) => {
+                PluginManifest::hash_bytes(format!("{hash} {}", self.manifest_hash).as_bytes())
+            }
+            None => hash,
+        }
+    }
+
+    /// Whether page `page_id` may load `https:` images: only when it asks, in a release this build pins,
+    /// since an image's address can carry data out and a release reviewed without it must not get it.
+    pub fn loads_web_images(&self, page_id: &str) -> bool {
+        // The pin skips `.git` and the build output, so a page loaded from there was not reviewed.
+        let pinned = |path: Option<&str>| {
+            path.is_none_or(|path| {
+                let mut parts = path.split('/').filter(|part| *part != ".");
+                parts
+                    .next()
+                    .is_some_and(|first| !first.eq_ignore_ascii_case(integrity::BUILD_OUTPUT_DIR))
+                    && path
+                        .split('/')
+                        .all(|part| !part.eq_ignore_ascii_case(".git"))
+            })
+        };
+        self.validation == ValidationState::Featured
+            && self.manifest.page_web_images(page_id)
+            && self
+                .manifest
+                .page_entry(page_id)
+                .is_some_and(|e| pinned(Some(e)))
+            && pinned(self.manifest.page_files(page_id))
+    }
+
     /// An enabled, approved dev plugin that `aoe serve --remote` keeps inactive.
     pub fn held_by_remote(&self) -> bool {
         self.active_under(false) && !self.active()
@@ -139,13 +175,15 @@ pub(super) fn grant_covers(
             .all(|c| grant.capabilities.iter().any(|g| g == c.as_str()))
 }
 
+type FolderListing = std::sync::OnceLock<Option<Arc<PageFolder>>>;
+
 pub struct PluginRegistry {
     plugins: Vec<LoadedPlugin>,
     load_errors: Vec<String>,
     /// The hash of each page's file, by page URL.
     page_revisions: HashMap<String, String>,
     /// Listed when first asked for, by plugin and folder; `None` when it could not be.
-    page_folders: std::sync::Mutex<HashMap<(String, String), Option<Arc<PageFolder>>>>,
+    page_folders: std::sync::Mutex<HashMap<(String, String), Arc<FolderListing>>>,
 }
 
 fn page_revisions(plugins: &[LoadedPlugin]) -> HashMap<String, String> {
@@ -156,12 +194,8 @@ fn page_revisions(plugins: &[LoadedPlugin]) -> HashMap<String, String> {
     pages
         .filter_map(|(p, u)| {
             let path = super::contributions::resolve_under_dir(p, u.entry.as_deref()?)?;
-            let mut hash = PluginManifest::hash_bytes(&std::fs::read(path).ok()?);
-            // An update may change only the folder's files, but it has a new version.
-            if u.files.is_some() {
-                hash = PluginManifest::hash_bytes(format!("{hash} {}", p.manifest_hash).as_bytes());
-            }
-            Some((super::view::page_url(p.id(), &u.id), hash))
+            let revision = p.page_revision_of(&u.id, &std::fs::read(path).ok()?);
+            Some((super::view::page_url(p.id(), &u.id), revision))
         })
         .collect()
 }
@@ -214,12 +248,46 @@ impl PluginRegistry {
         });
         load_external(config, &featured, &mut plugins, &mut load_errors);
 
-        Self {
+        let mut registry = Self {
             page_revisions: page_revisions(&plugins),
             page_folders: Default::default(),
             plugins,
             load_errors,
+        };
+        // With web images, list the scripts now, with the release the pin checked, not when first opened.
+        for plugin in registry.active() {
+            let pages = plugin.manifest.ui.iter().filter(|u| u.slot == UiSlot::Page);
+            for (page, folder) in pages.filter_map(|u| Some((&u.id, u.files.as_deref()?))) {
+                if plugin.loads_web_images(page) {
+                    registry.page_folder(plugin, folder);
+                }
+            }
         }
+        // An update may replace the tree between the pin check and these reads; then the pin vouched for neither.
+        let replaced: Vec<String> = registry
+            .active()
+            .filter(|p| p.validation == ValidationState::Featured)
+            .filter(|p| p.manifest.ui.iter().any(|u| p.loads_web_images(&u.id)))
+            .filter(|p| {
+                let hash = p.dir.as_deref().map(integrity::tree_hash);
+                !featured
+                    .get(p.id())
+                    .is_some_and(|entry| hash.is_some_and(|h| h.is_ok_and(|h| entry.verifies(&h))))
+            })
+            .map(|p| p.id().to_string())
+            .collect();
+        for id in replaced {
+            let pages = super::view::page_url(&id, "");
+            registry
+                .page_revisions
+                .retain(|url, _| !url.starts_with(&pages));
+            registry
+                .page_folders
+                .get_mut()
+                .unwrap_or_else(|error| error.into_inner())
+                .retain(|(plugin, _), _| plugin != &id);
+        }
+        registry
     }
 
     pub fn all(&self) -> &[LoadedPlugin] {
@@ -243,15 +311,26 @@ impl PluginRegistry {
         self.page_revisions.get(page_url).map(String::as_str)
     }
 
+    /// Drops the plugin's listed page folders, so the next request lists them again.
+    pub fn forget_page_folders(&self, plugin_id: &str) {
+        self.page_folders
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .retain(|(id, _), _| id != plugin_id);
+    }
+
     /// The files a page's document may load. Reads the folder the first time, so call it where blocking is fine.
     pub fn page_folder(&self, plugin: &LoadedPlugin, folder: &str) -> Option<Arc<PageFolder>> {
-        let mut folders = self
+        let listing = self
             .page_folders
             .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        folders
+            .unwrap_or_else(|error| error.into_inner())
             .entry((plugin.id().to_string(), folder.to_string()))
-            .or_insert_with(|| {
+            .or_default()
+            .clone();
+        // Outside the lock that every page and file request takes; callers for this folder share one walk.
+        listing
+            .get_or_init(|| {
                 PageFolder::list(plugin.id(), plugin.dir.as_ref()?, folder)
                     .inspect_err(|error| {
                         tracing::warn!(target: "plugin.page", plugin = plugin.id(), folder, "page files are not served: {error:#}");
@@ -421,6 +500,60 @@ mod tests {
                 plugin.active_under(remote),
                 active,
                 "{validation:?} {remote}"
+            );
+        }
+    }
+
+    #[test]
+    fn web_images_need_a_featured_page_that_asks_from_pinned_files() {
+        let plugin = |validation, keys: &str| LoadedPlugin {
+            manifest: PluginManifest::from_toml_str(&format!(
+                "id = \"acme.board\"\nname = \"Board\"\nversion = \"1.0.0\"\napi_version = 64\n\n\
+                 [[ui]]\nslot = \"page\"\nid = \"board\"\ntitle = \"Board\"\n{keys}"
+            ))
+            .unwrap(),
+            enabled: true,
+            trust: TrustLevel::Community,
+            validation,
+            source: None,
+            dir: None,
+            manifest_hash: "sha256:0".to_string(),
+            granted: true,
+        };
+        let asks = "web_images = true\nentry = \"dist/board.html\"\n";
+        for (validation, keys, loads) in [
+            (ValidationState::Featured, asks.to_string(), true),
+            (ValidationState::Community, asks.to_string(), false),
+            (
+                ValidationState::Featured,
+                "entry = \"dist/board.html\"\n".to_string(),
+                false,
+            ),
+            (
+                ValidationState::Featured,
+                asks.replace("dist/", "./.aoe-build/"),
+                false,
+            ),
+            (
+                ValidationState::Featured,
+                format!("{asks}files = \".aoe-build/parts\"\n"),
+                false,
+            ),
+            (
+                ValidationState::Featured,
+                asks.replace("dist/", "dist/.Git/"),
+                false,
+            ),
+            (
+                ValidationState::Featured,
+                asks.replace("dist/", ".AOE-BUILD/"),
+                false,
+            ),
+        ] {
+            assert_eq!(
+                plugin(validation, &keys).loads_web_images("board"),
+                loads,
+                "{validation:?} {keys}"
             );
         }
     }
