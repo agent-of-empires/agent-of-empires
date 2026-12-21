@@ -800,11 +800,15 @@ async fn fork_children_precede_the_assignment_and_a_refused_fork_has_none() {
         )
         .await;
         // `ready` resolves after `initialize`, before `session/fork`, so wait for the outcome:
-        // the assignment on success, the closed event channel on a refusal.
+        // the assignment on success, the startup error the failed connection reports on a refusal.
         ready.expect("initialize completes");
         let mut kinds = Vec::new();
         let deadline = std::time::Duration::from_secs(10);
-        while let Ok(Some(event)) = tokio::time::timeout(deadline, fake.event_rx.recv()).await {
+        loop {
+            let event = tokio::time::timeout(deadline, fake.event_rx.recv())
+                .await
+                .unwrap_or_else(|_| panic!("{parent}: no fork outcome within the deadline"))
+                .unwrap_or_else(|| panic!("{parent}: event channel closed without an outcome"));
             match event {
                 Event::SubagentUpdated { subagent, .. } => {
                     kinds.push(format!("child {:?}", subagent.state));
@@ -813,6 +817,7 @@ async fn fork_children_precede_the_assignment_and_a_refused_fork_has_none() {
                     kinds.push("assigned".into());
                     break;
                 }
+                Event::AgentStartupError { .. } => break,
                 _ => {}
             }
         }
