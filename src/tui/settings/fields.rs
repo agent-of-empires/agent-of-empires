@@ -20,6 +20,9 @@ use crate::tui::styles::available_themes;
 
 use super::SettingsScope;
 
+/// Label of the read-only row that opens a page whose notice says where its other settings live.
+const NOTICE_LABEL: &str = "Set elsewhere";
+
 /// A shared Settings page. Its id and label come from the same layout as the web dashboard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SettingsCategory(&'static str);
@@ -214,6 +217,12 @@ impl SettingField {
             FieldKind::Schema { section, .. } => Some(section),
             _ => None,
         }
+    }
+
+    /// The plugin that declares this setting.
+    pub fn plugin_id(&self) -> Option<&str> {
+        self.schema_section()
+            .and_then(crate::session::config::settings_schema::section_plugin_id)
     }
 
     /// Stable identifier the search overlay jumps to and input handlers
@@ -598,6 +607,10 @@ fn custom_value_from_json(id: &str, current: &Value) -> FieldValue {
             FieldValue::Text(text)
         }
         "plugin-notifications" => FieldValue::List(json_to_list(current)),
+        "web-theme" => {
+            let name = current.as_str().filter(|name| !name.is_empty());
+            FieldValue::Text(name.unwrap_or("same as Theme").to_string())
+        }
         // logging-targets expands into per-target rows during build.
         _ => FieldValue::Text(String::new()),
     }
@@ -840,9 +853,9 @@ pub fn build_fields_for_category(
                 0,
                 SettingField {
                     kind: FieldKind::SectionMarker,
-                    label: "Set in Web dashboard".to_string(),
+                    label: NOTICE_LABEL.to_string(),
                     description: notice.to_string(),
-                    value: FieldValue::ReadOnly("Web dashboard only".to_string()),
+                    value: FieldValue::ReadOnly("Read only".to_string()),
                     category,
                     has_override: false,
                     inherited_display: None,
@@ -1380,7 +1393,7 @@ mod tests {
     fn idents(fields: &[SettingField]) -> Vec<String> {
         fields
             .iter()
-            .filter(|field| field.label != "Set in Web dashboard")
+            .filter(|field| field.label != NOTICE_LABEL)
             .map(|field| field.ident())
             .collect()
     }
@@ -1656,12 +1669,36 @@ mod tests {
             &ProfileConfig::default(),
         );
         let notice = &skills[0];
-        assert_eq!(notice.label, "Set in Web dashboard");
-        assert!(notice.description.contains("skills library"));
+        assert_eq!(notice.label, NOTICE_LABEL);
+        assert!(notice.description.contains("`aoe skill`"));
         assert!(matches!(notice.value, FieldValue::ReadOnly(_)));
         assert!(matches!(
             field(&skills, "skills.auto_propagate").value,
             FieldValue::Bool(_)
         ));
+    }
+
+    /// #7517: a page listed in the terminal app must hold more than its notice.
+    #[test]
+    fn no_listed_page_holds_only_its_notice() {
+        for scope in [
+            SettingsScope::Global,
+            SettingsScope::Profile,
+            SettingsScope::Repo,
+        ] {
+            let categories = super::super::SettingsView::categories_for_scope(scope);
+            for category in categories
+                .into_iter()
+                .filter_map(super::super::CategoryRow::as_tab)
+            {
+                let rows = build(category, scope, &ProfileConfig::default());
+                if rows.iter().any(|row| row.label == NOTICE_LABEL) {
+                    assert!(
+                        rows.iter().any(|row| row.label != NOTICE_LABEL),
+                        "{category:?} in {scope:?} shows only its notice"
+                    );
+                }
+            }
+        }
     }
 }

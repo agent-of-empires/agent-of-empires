@@ -124,7 +124,7 @@ impl GroupTree {
         )
     }
 
-    pub(crate) fn new_with_group_paths<'a>(
+    pub fn new_with_group_paths<'a>(
         paths: impl IntoIterator<Item = &'a str>,
         existing_groups: &[Group],
     ) -> Self {
@@ -440,7 +440,7 @@ impl GroupTree {
 
     /// Remove the copy that a rename of the hidden `source` left at `target` when it stopped
     /// before its rows followed: it holds none and carries the same mark.
-    pub(crate) fn drop_unfinished_rename(&mut self, source: &str, target: &str, rows: &[Instance]) {
+    pub fn drop_unfinished_rename(&mut self, source: &str, target: &str, rows: &[Instance]) {
         let mark = self.group_hidden_at(target);
         let holds = |row: &Instance| path_and_ancestors(&row.group_path).any(|p| p == target);
         if source != target
@@ -573,7 +573,7 @@ fn sort_sessions(sessions: &mut [&Instance], RowOrder { sort, pinned, .. }: RowO
 }
 
 /// The workspaces among `sessions` that the list lifts: those holding a live pin.
-pub(crate) fn pinned_workspaces<'a>(
+pub fn pinned_workspaces<'a>(
     sessions: impl IntoIterator<Item = &'a Instance>,
 ) -> std::collections::HashSet<String> {
     sessions
@@ -623,7 +623,7 @@ fn header_time(path: &str, instances: &[Instance], sort: SortOrder) -> Option<(u
 }
 
 /// A pinned row the list lifts: pinned and in the live list, not archived or trashed.
-pub(crate) fn is_live_pin(inst: &Instance) -> bool {
+pub fn is_live_pin(inst: &Instance) -> bool {
     inst.is_pinned() && !inst.is_archived() && !inst.is_trashed()
 }
 

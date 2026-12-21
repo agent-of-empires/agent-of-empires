@@ -1,6 +1,13 @@
 import type { ProjectInfo, RepoGroup, SessionResponse, Workspace, WorkspaceStatus } from "./types";
 import { isSessionActive } from "./session";
-import { compareNames, descending, headerTimeMs, workspaceIsListed, type HeaderTimeSort } from "./sidebarSort";
+import {
+  compareNames,
+  descending,
+  headerTimeMs,
+  workspaceIsListed,
+  workspaceTriageTier,
+  type HeaderTimeSort,
+} from "./sidebarSort";
 import { MULTI_REPO_GROUP_ID, SCRATCH_GROUP_ID } from "../hooks/useRepoGroups";
 
 // Bucket for sessions with no `group_path`; also a localStorage collapse key.
@@ -16,6 +23,65 @@ export interface SidebarGroupCapabilities {
 export interface SidebarWorkspaceView {
   key: string;
   workspace: Workspace;
+  /** Levels below a parent Session shown in the same list; absent for a top-level row. */
+  depth?: number;
+  /** Position under the sidebar sort, before nesting. Nesting orders rows by it, so a filter that nests the rows it
+   *  keeps again restores the sort instead of the previous tree order. List order when absent. */
+  sortRank?: number;
+  /** `key` of the parent row this one nests under; absent for a top-level row. A child moves only among the rows that
+   *  share it, since nesting puts it back under its parent wherever the order lists it. */
+  parentKey?: string;
+}
+
+const nestable = (ws: Workspace) => workspaceTriageTier(ws) === 1 && workspaceIsListed(ws);
+
+/** Moves each child Session's row right under its parent's. Only live, unpinned, listed rows nest, under a live,
+ *  unpinned, listed parent shown in this list, so nesting never moves a row across the pinned, live and sunk tiers nor
+ *  between a header and the Hidden section; any other row stays top level. Siblings and top-level rows follow
+ *  `sortRank`. With `rollUp`, as under Newest first and Last activity, a parent ranks by the best of itself and its
+ *  descendants, so a waiting child lifts its quiet parent, as Sessions lift their Group header. */
+export function nestChildRows(views: SidebarWorkspaceView[], rollUp = false): SidebarWorkspaceView[] {
+  const rank = new Map(views.map((v, i) => [v, v.sortRank ?? i] as const));
+  const bySession = new Map<string, SidebarWorkspaceView>();
+  for (const v of views) for (const s of v.workspace.sessions) bySession.set(s.id, v);
+  const children = new Map<SidebarWorkspaceView, SidebarWorkspaceView[]>();
+  const roots: SidebarWorkspaceView[] = [];
+  for (const v of views) {
+    // Sessions of one worktree share a row: it nests only when they all name the same parent, so a row never brings
+    // an unrelated Session under a parent.
+    const parents = new Set(v.workspace.sessions.map((s) => s.parent_session_id ?? null));
+    const parentId = parents.size === 1 ? [...parents][0] : undefined;
+    const parent = parentId ? bySession.get(parentId) : undefined;
+    const nests = parent && parent !== v && nestable(v.workspace) && nestable(parent.workspace);
+    if (nests) children.set(parent, [...(children.get(parent) ?? []), v]);
+    else roots.push(v);
+  }
+  const best = new Map<SidebarWorkspaceView, number>();
+  const bestOf = (v: SidebarWorkspaceView): number => {
+    const known = best.get(v);
+    if (known !== undefined) return known;
+    // Set before descending, so a parent cycle ends on the row's own rank.
+    best.set(v, rank.get(v)!);
+    let b = rank.get(v)!;
+    if (rollUp) for (const child of children.get(v) ?? []) b = Math.min(b, bestOf(child));
+    best.set(v, b);
+    return b;
+  };
+  const byBest = (list: SidebarWorkspaceView[]) => [...list].sort((a, b) => bestOf(a) - bestOf(b));
+  const out: SidebarWorkspaceView[] = [];
+  const placed = new Set<SidebarWorkspaceView>();
+  const place = (v: SidebarWorkspaceView, depth: number, parentKey?: string) => {
+    if (placed.has(v)) return;
+    placed.add(v);
+    // A filter nests the rows it keeps again: a row whose parent it hides loses both its depth and its parent.
+    const same = (v.depth ?? 0) === depth && v.parentKey === parentKey;
+    out.push(same ? v : { ...v, depth, parentKey });
+    for (const child of byBest(children.get(v) ?? [])) place(child, depth + 1, v.key);
+  };
+  for (const v of byBest(roots)) place(v, 0);
+  // Only a parent cycle leaves rows unplaced; list them rather than drop them.
+  for (const v of byBest(views)) place(v, 0);
+  return out;
 }
 
 export interface SidebarGroup {
@@ -36,6 +102,8 @@ export interface SidebarGroup {
   pinned: boolean;
   /** Pinned with no live workspace. */
   pinnedEmpty: boolean;
+  /** A parent row ranks by its best descendant too: `nestChildRows`' `rollUp`, kept so a filter nests the same way. */
+  nestRollUp?: boolean;
   /** Rows that render without a header of their own: a lone Ungrouped, or a Repository's Ungrouped or Group named
    *  after it. Never collapsed, since it has no header to expand it. */
   headerless?: boolean;
@@ -160,6 +228,8 @@ export function buildSessionGroups(
   },
 ): SidebarGroup[] {
   const { compareWorkspace } = opts;
+  // Time sorts rank a header by its best Session; a parent row ranks by its best descendant the same way.
+  const nestRollUp = opts.comparePaths === "newest" || opts.comparePaths === "last_activity";
   const comparePaths =
     typeof opts.comparePaths === "string" ? timePathComparator(workspaces, opts.comparePaths) : opts.comparePaths;
   const byGroup = new Map<string, SidebarWorkspaceView[]>();
@@ -192,6 +262,7 @@ export function buildSessionGroups(
   for (const gp of order) {
     const views = byGroup.get(gp)!;
     views.sort((a, b) => compareWorkspace(a.workspace, b.workspace));
+    views.forEach((v, i) => (v.sortRank = i));
     const id = gp === "" ? UNGROUPED_GROUP_ID : gp;
     const hasActive = views.some((v) => v.workspace.status === "active");
     groups.push({
@@ -199,7 +270,8 @@ export function buildSessionGroups(
       kind: "sessionGroup",
       displayName: groupDisplayName(gp),
       remoteOwnerKey: null,
-      workspaces: views,
+      workspaces: nestChildRows(views, nestRollUp),
+      nestRollUp,
       status: hasActive ? "active" : "idle",
       collapsed: opts.isCollapsed(id, gp),
       capabilities: { create: "generic" },

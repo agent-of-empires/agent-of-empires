@@ -12,7 +12,7 @@ vi.mock("../../../lib/clipboard", () => ({
 }));
 
 const NATIVE_BINARY_MSG =
-  'agent spawn failed: ACP connection failed: Internal error: { "details": "Claude Code native binary at /usr/lib/node_modules/.../claude exists but failed to launch." }';
+  'agent spawn failed: Agent connection failed: Internal error: { "details": "Claude Code native binary at /usr/lib/node_modules/.../claude exists but failed to launch." }';
 const SPAWN_MSG =
   'Failed to start structured view agent "claude": acp client error: agent spawn failed: runner closed before Hello';
 const CLAUDE_NPM = "npm install -g @agentclientprotocol/claude-agent-acp@latest";
@@ -119,7 +119,10 @@ describe("StartupErrorBanner layout", () => {
       info: claude(),
       headline: "Claude couldn't start in Structured view",
       command: CLAUDE_NPM,
-      texts: ["connects AoE to Claude", "Run this where the Daemon runs, then Retry."],
+      texts: [
+        "links AoE to Claude, didn't start:runner closed before Hello",
+        "Run this where the Daemon runs, then Retry.",
+      ],
       absent: ["inside the container"],
       actions: ["Retry", "Use Terminal view"],
     },
@@ -129,8 +132,8 @@ describe("StartupErrorBanner layout", () => {
       message: `Failed to start structured view agent "claude": acp client error: agent spawn failed: entity not found (binary \`claude-agent-acp\` not found on the daemon's PATH or in any known node-manager bin dir)`,
       headline: "Claude couldn't start in Structured view",
       command: CLAUDE_NPM,
-      texts: ["Claude's ACP adapter isn't installed where the Daemon runs."],
-      absent: ["usually missing or out of date"],
+      texts: ["Claude's connector isn't installed where the Daemon runs."],
+      absent: ["links AoE to"],
       actions: ["Retry", "Use Terminal view"],
     },
     {
@@ -141,7 +144,7 @@ describe("StartupErrorBanner layout", () => {
       headline: "Claude was stopped",
       command: null,
       texts: ["was stopped", "Retry"],
-      absent: ["usually missing or out of date", CLAUDE_NPM],
+      absent: ["links AoE to", CLAUDE_NPM],
       actions: ["Retry", "Use Terminal view"],
     },
     {
@@ -189,7 +192,7 @@ describe("StartupErrorBanner layout", () => {
       message: SPAWN_MSG.replace('"claude"', '"codex"'),
       headline: "codex couldn't start in Structured view",
       command: null,
-      texts: ["aoe acp doctor --fix"],
+      texts: ["If the connector is missing or out of date, run aoe acp doctor --fix"],
       absent: [],
       actions: ["Retry", "Use Terminal view"],
     },
@@ -200,17 +203,17 @@ describe("StartupErrorBanner layout", () => {
       headline: "Claude couldn't start in Structured view",
       command: null,
       texts: ["Architecture mismatch", "dynamic loader", "bind-mounted into a container"],
-      absent: ["aoe acp doctor --fix", "connects AoE to"],
+      absent: ["aoe acp doctor --fix", "links AoE to"],
       actions: ["Retry", "Use Terminal view"],
     },
     {
       label: "the short native-binary form gets the same remediation",
       info: claude({ install_allowed: true }),
-      message: "ACP connection failed: native binary failed to launch",
+      message: "Agent connection failed: native binary failed to launch",
       headline: "Claude couldn't start in Structured view",
       command: null,
       texts: ["Architecture mismatch"],
-      absent: ["aoe acp doctor --fix", "connects AoE to"],
+      absent: ["aoe acp doctor --fix", "links AoE to"],
       actions: ["Retry", "Use Terminal view"],
     },
     {
@@ -236,6 +239,20 @@ describe("StartupErrorBanner layout", () => {
     for (const t of texts) expect(container.textContent).toContain(t);
     for (const t of absent) expect(container.textContent).not.toContain(t);
     expect(buttons(container)).toEqual(actions);
+  });
+});
+
+describe("StartupErrorBanner cause", () => {
+  it.each([
+    { label: "first failure", retriedError: null, shown: "runner closed before Hello" },
+    { label: "same failure after a Retry", retriedError: SPAWN_MSG, shown: "runner closed before Hello" },
+    { label: "new failure, which the changed line names", retriedError: "spawn failed: other", shown: null },
+  ])("shows the Daemon's error once: $label", async ({ retriedError, shown }) => {
+    stubApi({ info: json(claude()) });
+    const { findByTestId, queryByTestId, container } = renderBanner({ retriedError });
+    await findByTestId("startup-error-banner-command");
+    expect(queryByTestId("startup-error-banner-cause")?.textContent ?? null).toBe(shown);
+    expect(container.textContent!.split("runner closed before Hello")).toHaveLength(2);
   });
 });
 
@@ -281,7 +298,7 @@ describe("StartupErrorBanner auth remediation", () => {
     await waitFor(() => {
       for (const text of present) expect(banner.textContent).toContain(text);
     });
-    expect(banner.textContent).not.toContain("usually missing");
+    expect(banner.textContent).not.toContain("links AoE to");
     for (const text of absent) expect(banner.textContent).not.toContain(text);
   });
 });

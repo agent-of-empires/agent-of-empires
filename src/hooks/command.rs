@@ -13,7 +13,7 @@ macro_rules! aoe_hook_marker {
 
 /// Fixed base inside the single-tenant sandbox; the host bind-mounts the
 /// canonical `dir_guard::hook_base_path()/<id>` onto `<this>/<id>`.
-pub(crate) const HOOK_STATUS_BASE_IN_CONTAINER: &str = concat!("/tmp/", aoe_hook_marker!());
+pub const HOOK_STATUS_BASE_IN_CONTAINER: &str = concat!("/tmp/", aoe_hook_marker!());
 
 const AOE_HOOK_MARKER: &str = aoe_hook_marker!();
 

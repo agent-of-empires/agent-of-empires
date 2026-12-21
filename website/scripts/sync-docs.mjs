@@ -266,7 +266,7 @@ const PAGES = [
     dest: "docs/structured-view/quickstart.md",
     title: "Structured View Quickstart",
     description:
-      "The default structured view in one command: the bundled aoe-agent adapter, structured view as the new-session default, Otari account and key setup, and the model id forms.",
+      "The default structured view in one command: Pi through the pi-acp adapter, structured view as the new-session default, the companion plugin, and requirements.",
   },
   {
     source: "docs/structured-view/interface.md",

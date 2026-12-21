@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{OwnerLoadDiagnostic, ProfileMutation, RuntimeInfo, RuntimeSnapshot};
 
-pub(crate) enum NamespaceMutation {
+pub enum NamespaceMutation {
     CreateGroup(super::CreateGroupBody),
     CollapseGroup(super::CollapseGroupBody),
     HideGroup(super::HideGroupBody),
@@ -15,7 +15,7 @@ pub(crate) enum NamespaceMutation {
 }
 
 #[derive(Debug)]
-pub(crate) enum NamespaceOutcome {
+pub enum NamespaceOutcome {
     Committed,
     DeletedGroup(super::DeleteGroupOutcome),
     Reordered(super::ReorderOutcome),

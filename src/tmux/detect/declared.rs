@@ -73,7 +73,19 @@ pub fn install(declarations: Vec<(String, Vec<DeclaredRule>)>) {
         };
         next.insert(agent, (rules, detector));
     }
+    // A pane polled while its detector was absent kept its old capture key, so a detector
+    // that returns unchanged must still force a capture.
+    let changed = next.len() != registry.agents.len()
+        || next.iter().any(|(agent, (_, detector))| {
+            registry
+                .agents
+                .get(agent)
+                .is_none_or(|(_, old)| !std::ptr::eq(*old, *detector))
+        });
     registry.agents = next;
+    if changed {
+        crate::tmux::status_rules::bump_generation();
+    }
 }
 
 fn compile(agent: &str, rules: &[DeclaredRule]) -> anyhow::Result<Detector> {
@@ -177,6 +189,33 @@ mod tests {
             "scrollback evidence is not the agent's live chrome"
         );
         install(Vec::new());
+    }
+
+    /// Cover #7261: a detector that leaves and returns unchanged must move the rules
+    /// generation, or a pane polled in between reuses the fallback's verdict.
+    #[test]
+    #[serial_test::serial(hook_base)]
+    fn withdrawing_or_returning_a_detector_moves_the_rules_generation() {
+        use crate::tmux::status_rules::generation;
+        let rules = || {
+            vec![(
+                "declared-gen".to_string(),
+                vec![contains(Status::Running, "working")],
+            )]
+        };
+        install(rules());
+        let enabled = generation();
+        install(rules());
+        assert_eq!(
+            generation(),
+            enabled,
+            "reinstalling the same rules keeps cached verdicts"
+        );
+        install(Vec::new());
+        let disabled = generation();
+        assert_ne!(disabled, enabled, "withdrawing a detector");
+        install(rules());
+        assert_ne!(generation(), disabled, "returning the same detector");
     }
 
     /// A cached verdict is only reusable under the detector that produced it, so

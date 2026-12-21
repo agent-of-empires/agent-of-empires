@@ -1,5 +1,5 @@
 import type { SettingsFieldDescriptor } from "../../lib/types";
-import { tabOf, type TabId } from "./settingsRoutes";
+import { pluginIdOf, tabOf, type TabId } from "./settingsRoutes";
 import { groupSidebar, type SidebarItem } from "./settingsSidebar";
 import { SETTINGS_SEARCH_ROWS, type SettingsSearchRow } from "./settingsSearchRows";
 
@@ -7,6 +7,8 @@ interface HitBase {
   /** Unique among hits; a setting's is its `section.field` key. */
   key: string;
   tab: TabId;
+  /** The plugin whose page the hit opens. */
+  plugin?: string;
   label: string;
   /** The plain line a hit shows after its location. */
   plain: string;
@@ -23,11 +25,13 @@ export type SettingsSearchHit =
   | (HitBase & { kind: "setting"; section: string; field: string; advanced: boolean });
 
 /** Builds the hits for the pages in `sidebar`: each page, the hand-written rows and schema fields it renders.
- *  Locations come from `sidebar`, so renaming or regrouping a page there moves every hit with it. */
+ *  Each plugin has a page of its own. Locations come from `sidebar`, so renaming or regrouping a page there moves
+ *  every hit with it. */
 export function buildSettingsSearchIndex(
   schema: SettingsFieldDescriptor[],
   sidebar: readonly SidebarItem[],
   rows: readonly SettingsSearchRow[] = SETTINGS_SEARCH_ROWS,
+  plugins: readonly { id: string; name: string }[] = [],
 ): SettingsSearchHit[] {
   const pages = new Map<TabId, { group: string | null; label: string }>();
   const hits: SettingsSearchHit[] = [];
@@ -52,6 +56,23 @@ export function buildSettingsSearchIndex(
     if (!page) return undefined;
     return page.group && page.group !== page.label ? `${page.group} › ${page.label}` : page.label;
   };
+  const pluginNames = new Map(plugins.map((p) => [p.id, p.name]));
+  const pluginsLocation = locate("plugins");
+  if (pluginsLocation !== undefined) {
+    for (const { id, name } of plugins) {
+      hits.push({
+        kind: "page",
+        key: `page:plugins/${id}`,
+        tab: "plugins",
+        plugin: id,
+        label: name,
+        plain: "",
+        location: pluginsLocation,
+        keywords: ["plugin"],
+        searchText: `${name} ${id}`,
+      });
+    }
+  }
   for (const row of rows) {
     const location = locate(row.tab);
     if (location === undefined || row.available?.() === false) continue;
@@ -74,17 +95,20 @@ export function buildSettingsSearchIndex(
     const location = tab && locate(tab);
     if (!tab || location === undefined) continue;
     const key = `${d.section}.${d.field}`;
+    const plugin = pluginIdOf(d.section);
+    const pluginName = plugin && (pluginNames.get(plugin) ?? plugin);
     hits.push({
       kind: "setting",
       key,
       section: d.section,
       field: d.field,
       tab,
+      plugin,
       label: d.label,
       plain: d.summary ?? "",
-      location,
+      location: pluginName ? `${location} › ${pluginName}` : location,
       advanced: d.advanced,
-      keywords: [],
+      keywords: pluginName ? [pluginName] : [],
       searchText: `${d.label} ${d.summary ?? ""} ${d.section} ${d.field}`,
     });
   }

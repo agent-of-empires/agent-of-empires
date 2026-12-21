@@ -22,7 +22,7 @@ const QUEUE: usize = 64;
 
 /// One notification for the user's devices.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct PhonePush {
+pub struct PhonePush {
     pub plugin_id: String,
     pub title: String,
     pub body: String,
@@ -35,7 +35,7 @@ pub(crate) struct PhonePush {
 
 /// What a tap opens.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum PushTarget {
+pub enum PushTarget {
     /// A dashboard path the host built.
     Page(String),
     /// An id the plugin named; it may not exist.
@@ -44,7 +44,7 @@ pub(crate) enum PushTarget {
 }
 
 impl PhonePush {
-    pub(crate) fn new(
+    pub fn new(
         plugin_id: &str,
         tag: &str,
         title: &str,
@@ -63,7 +63,7 @@ impl PhonePush {
     }
 
     /// The title a device shows: it names the plugin, so the user knows which one to silence.
-    pub(crate) fn device_title(&self, plugin_name: &str) -> String {
+    pub fn device_title(&self, plugin_name: &str) -> String {
         let name = shorten(plugin_name, MAX_NAME_CHARS);
         shorten(&format!("{name}: {}", self.title.trim()), MAX_TITLE_CHARS)
     }
@@ -136,7 +136,7 @@ impl PhonePushes {
         true
     }
 
-    pub(crate) fn subscribe(&self) -> broadcast::Receiver<PhonePush> {
+    pub fn subscribe(&self) -> broadcast::Receiver<PhonePush> {
         self.queue.subscribe()
     }
 }

@@ -28,7 +28,7 @@ test('changed paths pick the jobs', async () => {
     ['web outside what Rust reads', ['web/tests/a.spec.ts', 'web/package.json', 'web/AGENTS.md'], 'true', 'true', '["web-e2e"]', 'false'],
     ['web/src, which Rust tests scan', ['web/src/a.ts'], 'true', 'true', ALL, 'true'],
     ['fake ACP agent', ['web/tests/helpers/fakeAcpAgent.mjs'], 'true', 'true', ALL, 'true'],
-    ['adapter', ['acp-worker/aoe-agent/package.json'], 'true', 'true', ALL, 'true'],
+    ['adapter', ['acp-worker/adapters/pi-acp/package.json'], 'true', 'true', ALL, 'true'],
     ['Rust only', ['src/a.rs'], 'false', 'true', ALL, 'true'],
     ['workflow edit', ['.github/workflows/tests.yml'], 'true', 'true', ALL, 'true'],
     ['rename out of web', [{ filename: 'src/a.rs', previous_filename: 'web/tests/a.ts' }], 'true', 'true', ALL, 'true'],

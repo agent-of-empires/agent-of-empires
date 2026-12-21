@@ -19,13 +19,13 @@ pub enum InputLine {
 
 /// What waiting for the input line to clear ended as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InputLineWait {
+pub enum InputLineWait<B> {
     /// The box is clear, or the agent has no input-line rule to read it with.
     Cleared,
     /// A person's draft stayed in the box for the whole budget.
     Busy,
-    /// A blocker the caller passed matched the same read that would have cleared the box.
-    Blocked,
+    /// The caller recognized this blocker on the same read that would have cleared the box.
+    Blocked(B),
     /// The pane could not be read, so a caller looking for a blocker saw nothing at all.
     Unreadable,
 }
@@ -191,7 +191,7 @@ pub(super) fn classify(prompt: &Regex, capture: &str) -> InputLine {
 mod tests {
     use super::*;
 
-    const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/input-line");
+    const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/fixtures/input-line");
 
     #[test]
     fn claude_input_line_reads_typed_text_and_skips_its_ghost() {

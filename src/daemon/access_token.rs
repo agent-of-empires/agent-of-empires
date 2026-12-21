@@ -20,7 +20,7 @@ pub struct TokenManager {
     state: RwLock<TokenState>,
 }
 
-pub(crate) const DEFAULT_TOKEN_GRACE: Duration = Duration::from_secs(300);
+pub const DEFAULT_TOKEN_GRACE: Duration = Duration::from_secs(300);
 
 impl TokenManager {
     pub fn new(initial_token: Option<String>, lifetime: Duration) -> Self {
@@ -101,8 +101,8 @@ impl TokenManager {
 
     /// Whether a rotated-out token is still held, so the rotation loop's
     /// cleanup deadline can be asserted.
-    #[cfg(test)]
-    pub(crate) async fn holds_previous(&self) -> bool {
+    #[cfg(any(test, debug_assertions))]
+    pub async fn holds_previous(&self) -> bool {
         self.state.read().await.previous.is_some()
     }
 
@@ -156,7 +156,7 @@ impl TokenManager {
 static DAEMON_TOKENS: std::sync::Mutex<Option<Arc<TokenManager>>> = std::sync::Mutex::new(None);
 
 /// Register this process's token authority. Called once by the daemon at startup.
-pub(crate) fn register_daemon_tokens(manager: Arc<TokenManager>) {
+pub fn register_daemon_tokens(manager: Arc<TokenManager>) {
     *DAEMON_TOKENS.lock().unwrap_or_else(|e| e.into_inner()) = Some(manager);
 }
 
@@ -171,7 +171,7 @@ pub(crate) async fn accepted_daemon_tokens() -> Option<Vec<String>> {
 
 /// Read `AOE_TEST_TOKEN_LIFETIME_SECS`.
 #[cfg(debug_assertions)]
-pub(crate) fn test_token_lifetime_override() -> Option<Duration> {
+pub fn test_token_lifetime_override() -> Option<Duration> {
     std::env::var("AOE_TEST_TOKEN_LIFETIME_SECS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
@@ -180,13 +180,13 @@ pub(crate) fn test_token_lifetime_override() -> Option<Duration> {
 }
 
 #[cfg(not(debug_assertions))]
-pub(crate) fn test_token_lifetime_override() -> Option<Duration> {
+pub fn test_token_lifetime_override() -> Option<Duration> {
     None
 }
 
 /// Read `AOE_TEST_TOKEN_GRACE_SECS`. Debug builds only.
 #[cfg(debug_assertions)]
-pub(crate) fn test_token_grace_override() -> Option<Duration> {
+pub fn test_token_grace_override() -> Option<Duration> {
     std::env::var("AOE_TEST_TOKEN_GRACE_SECS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
@@ -195,13 +195,13 @@ pub(crate) fn test_token_grace_override() -> Option<Duration> {
 }
 
 #[cfg(not(debug_assertions))]
-pub(crate) fn test_token_grace_override() -> Option<Duration> {
+pub fn test_token_grace_override() -> Option<Duration> {
     None
 }
 
 /// Write a file with owner-only permissions (0600) to protect secrets. A failed
 /// write is logged here so every caller's secret file stays best-effort.
-pub(crate) async fn write_secret_file(path: &std::path::Path, contents: &str) {
+pub async fn write_secret_file(path: &std::path::Path, contents: &str) {
     if let Err(error) = try_write_secret_file(path, contents).await {
         tracing::error!(target: "auth.token", path = %path.display(), %error, "failed to write secret file");
     }
@@ -238,7 +238,7 @@ async fn try_write_secret_file(path: &std::path::Path, contents: &str) -> std::i
 }
 
 /// Generate a cryptographically random 64-character hex token (256 bits of entropy).
-pub(crate) fn generate_token() -> String {
+pub fn generate_token() -> String {
     use rand::RngExt;
     let mut bytes = [0u8; 32];
     rand::rng().fill(&mut bytes);
@@ -255,11 +255,11 @@ pub(crate) fn is_valid_token_format(token: &str) -> bool {
 }
 
 /// How long an idle `serve.token` is reused across restarts.
-pub(crate) const TOKEN_REUSE_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+pub const TOKEN_REUSE_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Load an existing auth token from disk if it was last used less than `TOKEN_REUSE_MAX_AGE`
 /// ago, otherwise generate a fresh one and persist it.
-pub(crate) async fn load_or_generate_token() -> anyhow::Result<String> {
+pub async fn load_or_generate_token() -> anyhow::Result<String> {
     let app_dir = crate::session::get_app_dir()?;
     Ok(load_or_generate_token_at(&app_dir.join("serve.token"), TOKEN_REUSE_MAX_AGE).await)
 }

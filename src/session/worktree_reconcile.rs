@@ -98,14 +98,18 @@ impl ReconcileCache {
 }
 
 /// Inspect a missing checkout without committing a repaired path.
-pub(crate) fn inspect_worktree_path(
+pub fn inspect_worktree_path(
     inst: &Instance,
     cache: &mut ReconcileCache,
 ) -> crate::git::error::Result<WorktreePathResolution> {
     let Some(info) = inst.worktree_info.as_ref() else {
         return Ok(WorktreePathResolution::Current);
     };
-    if inst.is_trashed() || !info.managed_by_aoe || Path::new(&inst.project_path).exists() {
+    if inst.pending_attach_move.is_some()
+        || inst.is_trashed()
+        || !info.managed_by_aoe
+        || Path::new(&inst.project_path).exists()
+    {
         return Ok(WorktreePathResolution::Current);
     }
     Ok(resolve_worktree_path(
@@ -159,7 +163,7 @@ pub fn reconcile_and_persist(
 }
 
 /// Caller retains identity exclusion from the row/cache reads through commit.
-pub(crate) fn reconcile_and_persist_locked(
+pub fn reconcile_and_persist_locked(
     storage: &dyn crate::session::SessionStore,
     inst: &mut Instance,
     cache: &mut ReconcileCache,

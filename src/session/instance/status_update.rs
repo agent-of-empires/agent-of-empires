@@ -4,7 +4,7 @@
 use super::*;
 
 /// The rule [`Instance::detect_pane_now`] reports when the pane could not be captured.
-pub(crate) const CAPTURE_FAILED_RULE: &str = "capture_failed";
+pub const CAPTURE_FAILED_RULE: &str = "capture_failed";
 
 /// The pane text to detect on: the fresh capture, else the caller's. `None` when neither
 /// exists, so a failed capture decides nothing rather than reading as an empty screen.
@@ -17,7 +17,7 @@ fn detection_content<'a>(
 
 /// One capture of `pane` for a readiness read, `lines` deep.
 fn readiness_capture(session: &tmux::Session, pane: &str, lines: usize) -> Option<String> {
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     if tmux::test_helpers::screen_capture_fails(pane) {
         return None;
     }
@@ -159,7 +159,7 @@ const LEGACY_RUNNING_HOOK_MAX_AGE: std::time::Duration = std::time::Duration::fr
 
 impl Instance {
     // Local polling measures from finalization; the Daemon uses persisted pane birth.
-    pub(crate) const STARTUP_GRACE_SECS: u64 = 3;
+    pub const STARTUP_GRACE_SECS: u64 = 3;
 
     /// Update status using pre-fetched pane metadata to avoid per-instance subprocess spawns.
     pub fn update_status_with_metadata(
@@ -227,10 +227,10 @@ impl Instance {
         );
     }
 
-    /// Drop a gone-pane error ([`reports_tmux_session_gone`]) left on a row that no longer has a
+    /// Drop a gone-pane error (`reports_tmux_session_gone`) left on a row that no longer has a
     /// tmux pane to speak for it, so the UI stops showing a message that cannot apply to it any more
     /// (a session converted to, or restarted in, the structured view).
-    pub(crate) fn clear_stale_tmux_error(&mut self) {
+    pub fn clear_stale_tmux_error(&mut self) {
         if reports_tmux_session_gone(&self.last_error) {
             self.last_error.clear();
             self.last_error_evidence = None;
@@ -402,7 +402,7 @@ impl Instance {
     }
 
     /// The `last_error` of a Terminal handoff that ended because its launch is refused.
-    pub(crate) fn handoff_refused(session_id: &str) -> String {
+    pub fn handoff_refused(session_id: &str) -> String {
         format!(
             "{HANDOFF_ENDED}: {}",
             Self::command_selector_remedy(session_id)
@@ -411,7 +411,7 @@ impl Instance {
 
     /// The `last_error` of a Terminal handoff that recovery dropped because it can no longer
     /// finish, with the reason.
-    pub(crate) fn handoff_dropped(reason: &str) -> String {
+    pub fn handoff_dropped(reason: &str) -> String {
         format!("{HANDOFF_ENDED}: {reason}")
     }
 
@@ -435,8 +435,8 @@ impl Instance {
         )
     }
 
-    /// Sets `agent_mode` from what a poll or tick saw, by [`settle_agent_mode`].
-    pub(crate) fn settle_mode(&mut self, prior: Option<String>, evidence: ModeEvidence) {
+    /// Sets `agent_mode` from what a poll or tick saw, by `settle_agent_mode`.
+    pub fn settle_mode(&mut self, prior: Option<String>, evidence: ModeEvidence) {
         let unread = matches!(
             self.status,
             Status::Stopped | Status::Deleting | Status::Creating
@@ -830,7 +830,7 @@ impl Instance {
     /// What the agent's input box in `pane` holds, read through its detection manifest. A pane
     /// that cannot be captured within `deadline`, or an agent with no `[input_line]` table, is
     /// `Unknown`.
-    pub(crate) fn input_line_in(
+    pub fn input_line_in(
         &self,
         session: &tmux::Session,
         pane: &str,
@@ -843,13 +843,13 @@ impl Instance {
         let Ok(capture) = session.try_capture_pane_in_with(pane, 0, deadline) else {
             return tmux::InputLine::Unknown;
         };
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         tmux::test_helpers::after_input_captured(pane);
         tmux::detect::input_line(&tool, &capture)
     }
 
     /// What the input box in `capture`, a coloured capture of the agent's pane, holds.
-    pub(crate) fn input_line_of(&self, capture: &str) -> tmux::InputLine {
+    pub fn input_line_of(&self, capture: &str) -> tmux::InputLine {
         tmux::detect::input_line(&self.input_line_tool(), capture)
     }
 
@@ -871,15 +871,15 @@ impl Instance {
     /// screen each read came from, and a match ends the wait as [`tmux::InputLineWait::Blocked`]
     /// before the box's own state. `None` is a caller with nothing to match, and then no screen
     /// is read for it.
-    pub(crate) fn wait_for_input_line_unless(
+    pub fn wait_for_input_line_unless<B>(
         &self,
         session: &tmux::Session,
         pane: &str,
         budget: std::time::Duration,
-        mut blocked: Option<impl FnMut(&str) -> bool>,
-    ) -> tmux::InputLineWait {
+        mut blocked: Option<impl FnMut(&str) -> Option<B>>,
+    ) -> tmux::InputLineWait<B> {
         let deadline = std::time::Instant::now() + budget;
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         tmux::test_helpers::record_input_wait_deadline(pane, deadline);
         let mut drafted = false;
         // The first read always gets a full command timeout, so a zero budget still reads once.
@@ -893,7 +893,7 @@ impl Instance {
                 .then(|| session.try_capture_pane_in_with(pane, 0, &read));
             let (line, screen) = match capture {
                 Some(Ok(capture)) => {
-                    #[cfg(test)]
+                    #[cfg(any(test, debug_assertions))]
                     tmux::test_helpers::after_input_captured(pane);
                     let line = if has_rule {
                         tmux::detect::input_line(&tool, &capture)
@@ -910,8 +910,8 @@ impl Instance {
             };
             if let Some(blocked) = blocked.as_mut() {
                 if let Some(screen) = screen {
-                    if blocked(&tmux::utils::strip_ansi(&screen)) {
-                        return tmux::InputLineWait::Blocked;
+                    if let Some(blocker) = blocked(&tmux::utils::strip_ansi(&screen)) {
+                        return tmux::InputLineWait::Blocked(blocker);
                     }
                 }
             }
@@ -926,7 +926,7 @@ impl Instance {
                 tmux::InputLine::Unknown if !drafted => return tmux::InputLineWait::Cleared,
                 tmux::InputLine::Unknown => {}
                 tmux::InputLine::Draft => {
-                    #[cfg(test)]
+                    #[cfg(any(test, debug_assertions))]
                     if !drafted {
                         tmux::test_helpers::observe_draft(pane);
                     }
@@ -952,7 +952,7 @@ impl Instance {
     /// reads `pane` when given, else the session's live pane. Returns the detected status (`None`
     /// for an agent-owned viewer, or for a failed capture with nothing to reuse) and the rule
     /// that decided it.
-    pub(crate) fn detect_pane_now(
+    pub fn detect_pane_now(
         &self,
         profile: &str,
         session: &tmux::Session,
@@ -1034,7 +1034,7 @@ impl Instance {
     /// text so a caller can match it for anything else. A failed capture is retried once, and all
     /// three are read from the one that succeeds. The box is read from the capture's visible
     /// rows, as [`Self::input_line_in`] reads it: one left in the scrollback is no box.
-    pub(crate) fn detect_pane_and_input_line_now(
+    pub fn detect_pane_and_input_line_now(
         &self,
         profile: &str,
         session: &tmux::Session,
@@ -1067,7 +1067,7 @@ impl Instance {
             };
             return (status, tmux::InputLine::Unknown, None);
         };
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         tmux::test_helpers::after_screen_captured(pane);
         let visible = if lines == 0 {
             Some(capture.as_str())
@@ -1338,7 +1338,7 @@ impl Instance {
 
 /// What a poll or tick saw of the screen the agent mode is read from.
 #[derive(Debug)]
-pub(crate) enum ModeEvidence {
+pub enum ModeEvidence {
     /// The screen wasn't looked at: grace, a reservation, the Error re-check throttle, a plugin
     /// owning the status, a stopped container.
     Unread,
@@ -1354,7 +1354,7 @@ pub(crate) enum ModeEvidence {
 
 /// What a poll saw of the pane a mode came from.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct ModePane {
+pub struct ModePane {
     dead: bool,
     /// Still the agent's: not a bare shell it exited to, or kept by a command override.
     agent_owns: bool,

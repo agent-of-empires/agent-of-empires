@@ -1,8 +1,8 @@
 //! Small crate-internal utilities shared across modules.
 
-pub(crate) mod binding_secret;
-pub(crate) mod open_url;
-pub(crate) mod secure_store;
+pub mod binding_secret;
+pub mod open_url;
+pub mod secure_store;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// untrusted, and `javascript:`, `file:` and `data:` must never reach an
 /// opener. Scheme comparison is case-insensitive because a URL's scheme is.
 /// Mirrors the web `isExternalHttpUrl`.
-pub(crate) fn is_http_url(url: &str) -> bool {
+pub fn is_http_url(url: &str) -> bool {
     let lower = url.to_ascii_lowercase();
     lower.starts_with("http://") || lower.starts_with("https://")
 }
@@ -24,8 +24,8 @@ const NEVER_OPENED: &[&str] = &["file:", "javascript:", "data:", "vbscript:"];
 /// Whether a preview link to `url` may open: an [`is_http_url`] address, or one
 /// starting with a `session.preview_link_prefixes` entry, compared
 /// case-insensitively. An entry counts only in `scheme://authority` form, and
-/// [`NEVER_OPENED`] schemes stay closed whatever is listed.
-pub(crate) fn is_openable_link(url: &str, extra_prefixes: &[String]) -> bool {
+/// `NEVER_OPENED` schemes stay closed whatever is listed.
+pub fn is_openable_link(url: &str, extra_prefixes: &[String]) -> bool {
     if is_http_url(url) {
         return true;
     }
@@ -82,7 +82,7 @@ pub(crate) fn is_allowed_href(url: &str) -> bool {
 
 /// `path` with a leading `home` replaced by `~`, only when `path` is `home` or
 /// lies under it; a sibling that merely shares a string prefix is unchanged.
-pub(crate) fn collapse_home(path: &str, home: &str) -> String {
+pub fn collapse_home(path: &str, home: &str) -> String {
     let home = match home.trim_end_matches('/') {
         "" => home,
         trimmed => trimmed,
@@ -95,14 +95,14 @@ pub(crate) fn collapse_home(path: &str, home: &str) -> String {
 }
 
 /// [`collapse_home`] against the user's home directory, for display.
-pub(crate) fn collapse_tilde(path: &str) -> String {
+pub fn collapse_tilde(path: &str) -> String {
     match dirs::home_dir() {
         Some(home) => collapse_home(path, &home.to_string_lossy()),
         None => path.to_string(),
     }
 }
 
-pub(crate) fn truncate_id(id: &str, max_len: usize) -> &str {
+pub fn truncate_id(id: &str, max_len: usize) -> &str {
     match id.char_indices().nth(max_len) {
         Some((byte_pos, _)) => &id[..byte_pos],
         None => id,
@@ -111,7 +111,7 @@ pub(crate) fn truncate_id(id: &str, max_len: usize) -> &str {
 
 /// Current Unix time in whole seconds, saturating to 0 if the clock is before
 /// the epoch (which should never happen on a sane system).
-pub(crate) fn now_secs() -> u64 {
+pub fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -120,7 +120,7 @@ pub(crate) fn now_secs() -> u64 {
 
 /// Whole milliseconds between `t` and the Unix epoch, saturating to 0 if `t`
 /// predates the epoch.
-pub(crate) fn system_time_to_ms(t: SystemTime) -> u64 {
+pub fn system_time_to_ms(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
@@ -129,7 +129,7 @@ pub(crate) fn system_time_to_ms(t: SystemTime) -> u64 {
 /// Current Unix time in whole milliseconds. Wall-clock (not a per-process
 /// monotonic), so values are comparable across processes; saturating to 0 if
 /// the clock is before the epoch.
-pub(crate) fn now_ms() -> u64 {
+pub fn now_ms() -> u64 {
     system_time_to_ms(SystemTime::now())
 }
 

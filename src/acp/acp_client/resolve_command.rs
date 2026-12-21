@@ -211,29 +211,29 @@ fn bundled_resolution(
 
 /// Escape hatch for a test that pins `PATH` to prove a bare command is installed nowhere: the
 /// scan below also reads fixed directories `PATH` cannot hide.
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 static SKIP_FIXED_SEARCH_DIRS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 /// Hides the fixed directories for the guard's lifetime; see [`SKIP_FIXED_SEARCH_DIRS`].
-#[cfg(test)]
-pub(crate) struct SkipFixedSearchDirs(bool);
+#[cfg(any(test, debug_assertions))]
+pub struct SkipFixedSearchDirs(bool);
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 impl Drop for SkipFixedSearchDirs {
     fn drop(&mut self) {
         SKIP_FIXED_SEARCH_DIRS.store(self.0, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
-#[cfg(test)]
-pub(crate) fn skip_fixed_search_dirs() -> SkipFixedSearchDirs {
+#[cfg(any(test, debug_assertions))]
+pub fn skip_fixed_search_dirs() -> SkipFixedSearchDirs {
     SkipFixedSearchDirs(SKIP_FIXED_SEARCH_DIRS.swap(true, std::sync::atomic::Ordering::Relaxed))
 }
 
 /// Node bin dirs the adapter is likely installed into. First hit wins.
 pub(super) fn node_search_dirs() -> Vec<std::path::PathBuf> {
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     if SKIP_FIXED_SEARCH_DIRS.load(std::sync::atomic::Ordering::Relaxed) {
         return Vec::new();
     }

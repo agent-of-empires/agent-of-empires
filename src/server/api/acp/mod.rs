@@ -160,6 +160,10 @@ fn supervisor_error_response(context: &str, err: &SupervisorError) -> Response {
             StatusCode::BAD_REQUEST,
             format!("unknown structured view agent: {name}"),
         ),
+        SupervisorError::AgentRetired(name) => (
+            StatusCode::BAD_REQUEST,
+            format!("the bundled agent {name:?} was retired; pick another agent for this session"),
+        ),
         // 403: the agent exists but the operator's policy refuses it.
         SupervisorError::AgentNotAllowed(_) => (StatusCode::FORBIDDEN, err.to_string()),
         SupervisorError::AlreadyRunning(_) => (

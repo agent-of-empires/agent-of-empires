@@ -1,7 +1,7 @@
 // Structured view conversation surface. assistant-ui renders the thread shell;
 // state lives in AcpRuntime and is only fed to assistant-ui, never owned by it.
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { ThreadPrimitive } from "@assistant-ui/react";
 import { ChevronDown } from "lucide-react";
 
@@ -18,6 +18,7 @@ import type { AgentProfile } from "../../lib/agentProfile";
 import { queuedReason } from "./queuedReason";
 import { conversationFontSizeRem } from "../../lib/conversationFontSize";
 import type { FileRef, FileRefSession } from "../../lib/fileRef";
+import { openTranscript } from "../../lib/sendFailure";
 import { ChromeCollapseHandle, CollapsibleRegion } from "../CollapsibleChrome";
 import { AcpFileRefContext } from "./AcpFileRefContext";
 import { AcpRuntime, type AcpContext } from "./AcpRuntime";
@@ -33,6 +34,8 @@ import { AttentionChime } from "./AttentionChime";
 import { BackgroundAgentsContext } from "./backgroundAgentsContext";
 import { CompactionReminderBanner } from "./CompactionReminderBanner";
 import { Composer } from "./Composer";
+import { ScheduledPromptRows } from "./ScheduledPrompts";
+import { useScheduledPrompts } from "./useScheduledPrompts";
 import { ContextPrimerBanner } from "./ContextPrimerBanner";
 import { PlanStrip } from "./PlanStrip";
 import { ModeSwitchFailedNotice, QueuedPromptsStrip, RejectedPromptsStrip, SessionNoticesStrip } from "./PromptStrips";
@@ -58,6 +61,7 @@ import { NeedsYouBar } from "./NeedsYouBar";
 import { UsageLimitSection } from "./UsageLimitBanner";
 import { ToolExpansionProvider } from "./ToolExpansion";
 import { ToolDensityToggle, ToolDisplayModeProvider, useToolDensityPref } from "./ToolDisplayMode";
+import { unansweredPromptId } from "./signInSteps";
 import { useTranscriptScroll } from "./useTranscriptScroll";
 import { VoiceMode } from "./VoiceMode";
 import { WorkingSpinner } from "./WorkingSpinner";
@@ -163,6 +167,8 @@ export function StructuredView(props: Props) {
     onOpenFileRef,
     fileRefSession,
   } = props;
+  const inView = props.active ?? true;
+  useEffect(() => (inView ? openTranscript(sessionId) : undefined), [inView, sessionId]);
   const [showClearedTurns, setShowClearedTurns] = useState(false);
   const [toolDensity, toggleToolDensity] = useToolDensityPref();
   return (
@@ -450,7 +456,11 @@ function AcpChrome({
               <DismissLabelledPromptContext.Provider value={ctx.dismissLabelledPrompt}>
                 <ThreadPrimitive.Messages components={{ UserMessage, AssistantMessage }} />
               </DismissLabelledPromptContext.Provider>
-              <SendResultStatus rows={state.optimisticRows} />
+              <SendResultStatus
+                rows={state.optimisticRows}
+                serverRows={state.activity}
+                error={state.interactionError}
+              />
 
               <ThreadPrimitive.If running>
                 {/* A turn parked on an approval, question or prompt card is waiting on the user, not
@@ -672,6 +682,7 @@ function ComposerDock({
         : null,
     [sessionId, agentDefaultsHref, onOpenSettings, currentAgent],
   );
+  const scheduled = useScheduledPrompts(sessionId, view.active !== false);
   const serverDown = useServerDown();
   const { reason } = session;
   const blockedReason = reason?.blocking ? reason.text : null;
@@ -731,6 +742,14 @@ function ComposerDock({
         soloAliases={soloAliases}
         agent={agent}
         onEmptiedWithFocus={onQueueEmptiedWithFocus}
+      />
+
+      <ScheduledPromptRows
+        {...scheduled}
+        turnActive={state.turnActive}
+        readOnly={!!blockedReason}
+        rateLimitParked={state.rateLimitParked}
+        sendingPaused={clearPaused}
       />
 
       <RejectedPromptsStrip
@@ -842,6 +861,7 @@ function ComposerDock({
             sandboxed: !!view.isSandboxed,
             onOpenTerminal: view.onOpenTerminal,
             canRestart: !!view.canRestartAgent,
+            unansweredPromptId: unansweredPromptId(state),
           }}
           availableCommands={state.availableCommands}
           connected={status === "open" && !state.workerStopped && !state.workerRestarting}
@@ -856,6 +876,7 @@ function ComposerDock({
           primerPrefill={primerPrefill}
           queuedPrompts={state.queuedPrompts}
           editQueuedPrompt={ctx.editQueuedPrompt}
+          scheduled={scheduled}
           modelDefault={modelDefault}
           onOpenVoice={() => setVoiceOpen(true)}
         />

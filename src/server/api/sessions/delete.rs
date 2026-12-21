@@ -83,8 +83,14 @@ async fn purge_session_artifacts_inner(
         !body.expected_trash || consent.is_some(),
         crate::session::LifecycleReservationError::Superseded
     );
-    if body.drop_failed {
-        let consent = consent.ok_or(crate::session::LifecycleReservationError::Superseded)?;
+    let abandon_attach = instance.pending_attach_move.is_some()
+        && !body.use_cleanup_defaults
+        && body.cleanup_intent.as_ref().is_some_and(|intent| {
+            intent.keep_container && !intent.delete_worktree && !intent.delete_branch
+        });
+    if body.drop_failed || abandon_attach {
+        let _retirement_admission = (abandon_attach && instance.is_structured())
+            .then(|| state.acp_supervisor.fence_spawn_admission(id));
         let retirement = state.acp_supervisor.capture_retirement(id)?;
         let worker_state = state.clone();
         let status_id = id.to_owned();
@@ -95,8 +101,14 @@ async fn purge_session_artifacts_inner(
                 &worker_profile,
                 None,
             )?;
-            crate::session::deletion::drop_failed_purge(&store, &status_id, &consent)?
-                .ok_or_else(|| crate::session::LifecycleReservationError::Superseded.into())
+            if abandon_attach {
+                crate::session::attach_project::abandon_pending_move(&store, &instance)
+            } else {
+                let consent =
+                    consent.ok_or(crate::session::LifecycleReservationError::Superseded)?;
+                crate::session::deletion::drop_failed_purge(&store, &status_id, &consent)?
+                    .ok_or_else(|| crate::session::LifecycleReservationError::Superseded.into())
+            }
         })
         .await??;
         let mut cleanup_errors = Vec::new();
@@ -106,10 +118,29 @@ async fn purge_session_artifacts_inner(
                 cleanup_errors.push("Structured worker cleanup remains unproven".into());
             }
         }
+        let messages = if abandon_attach {
+            let (original, moved) = instance
+                .pending_attach_move
+                .as_deref()
+                .expect("abandoned row carried the selected attachment intent")
+                .paths();
+            vec![
+                "Session removed; pending attachment abandoned without cleaning either checkout"
+                    .into(),
+                format!("Recorded original checkout path: {}", original.display()),
+                format!("Recorded moved checkout path: {}", moved.display()),
+            ]
+        } else {
+            vec![
+                "Session record dropped after a forced purge failed; worktree files retained"
+                    .into(),
+            ]
+        };
         let cleanup_state = state.clone();
-        if let Err(error) =
-            tokio::task::spawn_blocking(move || cleanup_abandoned_native(cleanup_state, instance))
-                .await?
+        if let Err(error) = tokio::task::spawn_blocking(move || {
+            cleanup_abandoned_native(cleanup_state, instance, abandon_attach)
+        })
+        .await?
         {
             cleanup_errors.push(format!(
                 "Abandoned runtime cleanup remains unproven: {error}"
@@ -117,10 +148,7 @@ async fn purge_session_artifacts_inner(
         }
         release_removed_session_locks(state, id, &profile).await?;
         return Ok(PurgeOutcome::Deleted {
-            messages: vec![
-                "Session record dropped after a forced purge failed; worktree files retained"
-                    .into(),
-            ],
+            messages,
             cleanup_errors,
         });
     }
@@ -202,6 +230,9 @@ async fn purge_session_artifacts_inner(
         None => transaction,
     };
     let transaction = tokio::task::spawn_blocking(move || transaction.run_hooks()).await??;
+    let retained_worktree = transaction
+        .retained_worktree_path()
+        .map(|path| format!("Worktree preserved at: {path}"));
     let transcript_purged = transaction.instance().is_structured();
     let result = if transcript_purged {
         let mut retirement =
@@ -234,7 +265,7 @@ async fn purge_session_artifacts_inner(
                     // Recovery will prove structured exit before retrying resource teardown.
                     drop(committed);
                     return Ok(PurgeOutcome::Deleted {
-                        messages: Vec::new(),
+                        messages: retained_worktree.into_iter().collect(),
                         cleanup_errors: vec![format!("Session removed, but resources retained because structured shutdown is unproven: {error}")],
                     });
                 }
@@ -280,7 +311,8 @@ async fn purge_session_artifacts_inner(
             }
             anyhow::bail!(result.errors.join("; "));
         }
-        DeletionDisposition::Removed | DeletionDisposition::AlreadyGone => {}
+        DeletionDisposition::Removed => messages.extend(retained_worktree),
+        DeletionDisposition::AlreadyGone => {}
     }
     let cleanup_errors = if result.disposition == DeletionDisposition::AlreadyGone {
         messages.extend(result.errors);
@@ -403,6 +435,7 @@ pub(crate) fn forget_structured_topic(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(id);
+    state.session_service.forget_failed_handoffs(id);
     state.acp_supervisor.purge_session(id, checked)
 }
 
@@ -454,7 +487,11 @@ fn session_row_present(state: &Arc<AppState>, id: &str, profile: &str) -> anyhow
     Ok(storage.load()?.iter().any(|row| row.id == id))
 }
 
-fn cleanup_abandoned_native(state: Arc<AppState>, instance: Instance) -> anyhow::Result<()> {
+fn cleanup_abandoned_native(
+    state: Arc<AppState>,
+    instance: Instance,
+    keep_container: bool,
+) -> anyhow::Result<()> {
     use crate::session::SessionStore;
     let store = crate::server::session_store::NativeSessionStore::open(
         state.clone(),
@@ -475,7 +512,7 @@ fn cleanup_abandoned_native(state: Arc<AppState>, instance: Instance) -> anyhow:
     }
     let id = instance.id.clone();
     prune_unused_session_locks(&state, &id);
-    crate::session::deletion::cleanup_abandoned_session(instance);
+    crate::session::deletion::cleanup_abandoned_session(instance, keep_container);
     // Report a transcript that stayed stored, but only after the rest of the cleanup ran:
     // nothing retries this path once its caller has dropped the row.
     state.acp_event_store.delete_session_checked(&id)?;
@@ -1273,7 +1310,7 @@ pub async fn abandon_purge(
                 tracing::warn!(target: "http.api.sessions", session = %instance.id, %error, "abandoned structured shutdown remains unproven");
             }
         }
-        let cleanup = tokio::task::spawn_blocking(move || cleanup_abandoned_native(cleanup_state, instance))
+        let cleanup = tokio::task::spawn_blocking(move || cleanup_abandoned_native(cleanup_state, instance, false))
             .await.map_err(anyhow::Error::from).and_then(|result| result);
         if let Err(error) = cleanup {
             tracing::error!(target: "http.api.sessions", %error, "abandoned purge cleanup task failed");

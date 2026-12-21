@@ -50,7 +50,7 @@ pub(crate) fn host_vertex_enabled() -> bool {
 
 /// The LLM backends a session can be pinned to. `None` on a session means the
 /// host environment decides, which is the behavior before a pick is made.
-pub(crate) const AGENT_PROVIDERS: &[&str] = &["api", "bedrock", "vertex"];
+pub const AGENT_PROVIDERS: &[&str] = &["api", "bedrock", "vertex"];
 
 /// The Claude routing flags that pin a session to `provider`, or `None` when
 /// the name is not one of [`AGENT_PROVIDERS`].
@@ -89,7 +89,7 @@ pub(crate) fn vertex_enabled(provider: Option<&str>) -> bool {
 /// so that the user's PATH and rc-file sourcing work correctly. Container
 /// contexts should keep using a fixed shell since the user shell may not be
 /// installed inside the image.
-pub(crate) fn user_shell() -> String {
+pub fn user_shell() -> String {
     let env_shell = std::env::var("SHELL").ok();
     #[cfg(unix)]
     let account_shell = unix_account_shell;
@@ -363,7 +363,7 @@ pub(crate) fn user_posix_shell() -> String {
 /// tmux session commands). This is a fail-closed sanitization of those two
 /// bytes, not a verbatim round-trip: a value carrying a real newline is
 /// altered rather than allowed to split the command.
-pub(crate) fn shell_escape(val: &str) -> String {
+pub fn shell_escape(val: &str) -> String {
     let val = val.replace('\n', "\\n").replace('\r', "\\r");
     let escaped = val.replace('\'', "'\\''");
     format!("'{}'", escaped)
@@ -373,7 +373,7 @@ pub(crate) fn shell_escape(val: &str) -> String {
 ///
 /// Unlike [`shell_escape`], literal CR and LF bytes remain inside the quoted
 /// word. Use this only when writing a script, not a single-line command.
-pub(crate) fn shell_escape_script_word(value: &str) -> String {
+pub fn shell_escape_script_word(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
@@ -546,7 +546,7 @@ pub(crate) fn resolve_host_environment_value(
 /// (`REPO_OVERRIDABLE_SECTIONS` in `repo_config` excludes it); callers must
 /// still keep these pairs out of sandboxed agents, whose environment is
 /// controlled by `sandbox.environment` instead.
-pub(crate) fn resolve_host_environment_pairs(entries: &[String]) -> Vec<(String, String)> {
+pub fn resolve_host_environment_pairs(entries: &[String]) -> Vec<(String, String)> {
     let mut pairs: Vec<(String, String)> = Vec::new();
     for entry in entries {
         let (key, value) = match entry.split_once('=') {
@@ -584,7 +584,7 @@ pub(crate) fn resolve_host_environment_pairs(entries: &[String]) -> Vec<(String,
 /// Resolve an environment value. If the value starts with `$`, read the
 /// named variable from the host environment (use `$$` to escape a literal `$`).
 /// Otherwise return the literal value.
-pub(crate) fn resolve_env_value(val: &str) -> Option<String> {
+pub fn resolve_env_value(val: &str) -> Option<String> {
     if let Some(rest) = val.strip_prefix("$$") {
         Some(format!("${}", rest))
     } else if let Some(var_name) = val.strip_prefix('$') {
@@ -689,7 +689,7 @@ pub fn validate_env_entry(entry: &str) -> Option<String> {
 /// potentially secret and transports every concrete value out of argv.
 ///
 /// Deduplicates by key (first wins).
-pub(crate) fn collect_environment(
+pub fn collect_environment(
     sandbox_config: &SandboxConfig,
     sandbox_info: &SandboxInfo,
 ) -> Vec<EnvEntry> {

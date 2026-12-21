@@ -144,7 +144,7 @@ impl super::HomeView {
         let id = self
             .live_send
             .as_ref()
-            .map(|state| state.session_id.as_str())
+            .and_then(|state| state.session_id.as_deref())
             .or(self.selected_session.as_deref())?;
         self.session_feed.applied_session(id)
     }

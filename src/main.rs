@@ -59,6 +59,7 @@ fn serve_unavailable_error(cli: &Cli) -> Option<clap::Error> {
 
 fn main() -> Result<()> {
     agent_of_empires::build_info::build_version();
+    agent_of_empires::register_builtins();
     let mut args = std::env::args();
     let _ = args.next();
     let helper = args.next();
@@ -415,12 +416,16 @@ async fn run(
             );
         }
         Some(Commands::Setup(args)) => return exit_zero(cli::setup::run(args).await),
+        Some(Commands::Acp {
+            command: command @ cli::acp::AcpCommands::Restart { .. },
+        }) => return exit_zero(cli::acp::run(command).await),
         Some(Commands::Session {
             command:
                 command @ (cli::session::SessionCommands::Pin(_)
                 | cli::session::SessionCommands::Unpin(_)
                 | cli::session::SessionCommands::SetBase(_)
                 | cli::session::SessionCommands::AddProject(_)
+                | cli::session::SessionCommands::Rename(_)
                 | cli::session::SessionCommands::SetWorktreeName(_)
                 | cli::session::SessionCommands::Start(_)
                 | cli::session::SessionCommands::Stop(_)),

@@ -9,7 +9,9 @@ use super::{
 use crate::acp::approvals::ApprovalDecision;
 use crate::acp::elicitations::ElicitationOutcome;
 use crate::acp::event_store::{AttachmentBlob, UnresolvedBackgroundAgentLaunch};
-use crate::acp::state::{BackgroundAgentStatus, Event, StartupCause, SubagentState};
+use crate::acp::state::{
+    BackgroundAgentStatus, Event, PromptHandoffFailure, StartupCause, SubagentState,
+};
 
 /// A prompt to record and route through [`Supervisor::publish_user_prompt_with_attachments`].
 #[derive(Default)]
@@ -45,22 +47,45 @@ impl<S: BroadcastSink> Supervisor<S> {
         message: String,
         cause: Option<StartupCause>,
     ) {
-        self.publish_next(session_id, &Event::AgentStartupError { message, cause });
+        self.publish_launch_error(session_id, message, cause, false);
+    }
+
+    /// As [`Self::publish_startup_error_with_cause`]; `scheduled_wake` marks a launch that ran
+    /// only to deliver a due scheduled prompt.
+    pub fn publish_launch_error(
+        &self,
+        session_id: &str,
+        message: String,
+        cause: Option<StartupCause>,
+        scheduled_wake: bool,
+    ) {
+        self.publish_next(
+            session_id,
+            &Event::AgentStartupError {
+                message,
+                cause,
+                scheduled_wake,
+            },
+        );
     }
 
     /// Allocate a startup error's seq and queue it while `claim` holds, checked under the
     /// session's counter lock; `None` if it no longer does. The claim is released once the seq is
     /// allocated, and queueing can wait on a full write queue. The receipt waits for the store,
     /// which refuses the error if a purge retired this counter's life meanwhile.
-    pub(crate) fn queue_startup_error_for(
+    pub fn queue_startup_error_for(
         &self,
         session_id: &str,
         message: String,
         cause: Option<StartupCause>,
         claim: crate::acp::startup_claim::StartupErrorClaim<'_>,
     ) -> Option<Persisted> {
-        let event = Event::AgentStartupError { message, cause };
-        #[cfg(test)]
+        let event = Event::AgentStartupError {
+            message,
+            cause,
+            scheduled_wake: false,
+        };
+        #[cfg(any(test, debug_assertions))]
         super::sink::blocking_io(|| {
             crate::acp::startup_claim::retry_test_gate::BlockingGate::wait(&format!(
                 "{session_id}#fetch"
@@ -68,19 +93,19 @@ impl<S: BroadcastSink> Supervisor<S> {
         });
         let counter = super::session_seq(&self.next_seqs, session_id);
         super::sink::blocking_io(|| {
-            #[cfg(test)]
+            #[cfg(any(test, debug_assertions))]
             crate::acp::startup_claim::retry_test_gate::BlockingGate::wait(&format!(
                 "{session_id}#counter"
             ));
             let mut last = super::lock_recover(&counter.next);
             let owned = claim.owned()?;
-            #[cfg(test)]
+            #[cfg(any(test, debug_assertions))]
             crate::acp::startup_claim::retry_test_gate::BlockingGate::wait(&format!(
                 "{session_id}#allocate"
             ));
             let seq = counter.allocate(&mut last);
             drop(owned);
-            #[cfg(test)]
+            #[cfg(any(test, debug_assertions))]
             crate::acp::startup_claim::retry_test_gate::BlockingGate::wait(&format!(
                 "{session_id}#queue"
             ));
@@ -103,6 +128,17 @@ impl<S: BroadcastSink> Supervisor<S> {
             blocked.to_string(),
             Some(blocked.startup_cause()),
         );
+    }
+
+    /// Returns whether the event was stored.
+    pub fn publish_prompt_handoff_failed(
+        &self,
+        session_id: &str,
+        row_id: String,
+        failure: PromptHandoffFailure,
+    ) -> bool {
+        let event = Event::PromptHandoffFailed { row_id, failure };
+        publish_next_persisted(self.sink.as_ref(), &self.next_seqs, session_id, &event).1
     }
 
     /// Publish `Stopped { reason }` only if `expected_seq` is still the
@@ -155,18 +191,30 @@ impl<S: BroadcastSink> Supervisor<S> {
 
     /// Record a prompt the daemon withheld, so the transcript offers it again.
     /// True only once the rejection is stored.
-    pub fn publish_prompt_rejected(&self, session_id: &str, reason: &str, text: String) -> bool {
-        publish_next_persisted(
-            self.sink.as_ref(),
-            &self.next_seqs,
-            session_id,
-            &Event::PromptRejected {
-                reason: reason.to_string(),
-                text,
-                attachments: Vec::new(),
-            },
-        )
-        .1
+    /// Stores `attachments` under the rejection's seq so a retry can reload them.
+    pub fn publish_prompt_rejected(
+        &self,
+        session_id: &str,
+        reason: &str,
+        text: String,
+        attachments: &[AttachmentBlob],
+    ) -> bool {
+        let event = Event::PromptRejected {
+            reason: reason.to_string(),
+            text,
+            attachments: attachments.iter().map(AttachmentBlob::to_ref).collect(),
+        };
+        let (seq, persisted) = publish_with_next_seq(&self.next_seqs, session_id, |seq| {
+            (
+                seq,
+                self.sink.queue_prompt(session_id, seq, attachments, &event),
+            )
+        });
+        let stored = persisted.wait();
+        if !stored {
+            self.sink.delete_attachments_for_seq(session_id, seq);
+        }
+        stored
     }
 
     pub fn publish_conversation_summary(
@@ -282,7 +330,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         if !persisted.wait() {
             // Roll back so refs never point at blobs that were not published.
             self.sink.delete_attachments_for_seq(session_id, seq);
-            #[cfg(test)]
+            #[cfg(any(test, debug_assertions))]
             self.pass_prompt_publish_gate().await;
             return unrecorded;
         }
@@ -291,7 +339,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         } else {
             seq
         };
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         self.pass_prompt_publish_gate().await;
         PublishedPrompt {
             disposition,
@@ -325,14 +373,14 @@ impl<S: BroadcastSink> Supervisor<S> {
             },
         )
         .1;
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         self.pass_prompt_publish_gate().await;
         journaled
     }
 
     /// The execution of the session's agent, read from its worker or registry record. A session
     /// with neither predates the key and runs `claude`.
-    pub(crate) async fn execution_for_session(
+    pub async fn execution_for_session(
         &self,
         session_id: &str,
         text: &str,
@@ -391,7 +439,7 @@ impl<S: BroadcastSink> Supervisor<S> {
 
     /// The agent and execution the session's runner was pinned with: the installed worker's,
     /// else that of a live runner not reattached yet, read from its record.
-    pub(crate) async fn pinned(&self, session_id: &str) -> Option<super::Classified> {
+    pub async fn pinned(&self, session_id: &str) -> Option<super::Classified> {
         if let Some(handle) = self.workers.lock().await.get(session_id) {
             return handle.pinned.clone();
         }
@@ -405,7 +453,7 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 
     /// [`Self::pinned`] for each of `session_ids` that has one.
-    pub(crate) async fn pinned_executions(
+    pub async fn pinned_executions(
         &self,
         session_ids: Vec<String>,
     ) -> std::collections::HashMap<String, super::Classified> {
@@ -439,17 +487,17 @@ impl<S: BroadcastSink> Supervisor<S> {
         pins
     }
 
-    /// The session's worker agent key; see [`Self::worker_agent`].
-    pub(crate) async fn worker_agent_key(&self, session_id: &str) -> Option<String> {
-        #[cfg(test)]
+    /// The session's worker agent key; see `Self::worker_agent`.
+    pub async fn worker_agent_key(&self, session_id: &str) -> Option<String> {
+        #[cfg(any(test, debug_assertions))]
         let gate = self.agent_key_gate.lock().unwrap().take();
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         if let Some(gate) = &gate {
             gate.before_read.wait().await;
             gate.before_read.wait().await;
         }
         let key = self.worker_agent(session_id).await.map(|(key, ..)| key);
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         if let Some(gate) = gate {
             gate.after_read.wait().await;
             gate.after_read.wait().await;
@@ -459,7 +507,7 @@ impl<S: BroadcastSink> Supervisor<S> {
 
     /// Bind identity validation to the client that will receive the classified turn.
     /// Also returns the execution the receiving worker was pinned with, read with its client.
-    pub(crate) async fn classified_receiver(
+    pub async fn classified_receiver(
         &self,
         session_id: &str,
     ) -> Option<(
@@ -483,7 +531,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             .then_some((client, agent, epoch, pinned))
     }
 
-    pub(crate) async fn classified_receiver_is_ready(&self, session_id: &str, epoch: u64) -> bool {
+    pub async fn classified_receiver_is_ready(&self, session_id: &str, epoch: u64) -> bool {
         let context_pending =
             super::lock_recover(&self.pending_context_resets).contains(session_id);
         !crate::process::worker_registry::stop_requested(session_id)
@@ -493,7 +541,7 @@ impl<S: BroadcastSink> Supervisor<S> {
 
     /// [`Self::worker_agent_key`] for each of `session_ids` that has one, under one workers lock,
     /// reading registry records off the runtime.
-    pub(crate) async fn worker_agent_keys(
+    pub async fn worker_agent_keys(
         &self,
         session_ids: Vec<String>,
     ) -> std::collections::HashMap<String, String> {

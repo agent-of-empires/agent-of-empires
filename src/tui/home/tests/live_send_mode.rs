@@ -31,7 +31,7 @@ fn install_live_for_first_session(env: &mut TestEnv) -> String {
     // instance-missing branch fires instead.
     crate::tmux::test_inject_session_into_cache(&tmux_name);
     env.view.live_send = Some(LiveSendState {
-        session_id: inst.id.clone(),
+        session_id: Some(inst.id.clone()),
         title: inst.title,
         tmux_name,
         target: crate::tui::home::live_send::LiveSendTarget::Agent,
@@ -48,7 +48,7 @@ fn install_live_for_first_session(env: &mut TestEnv) -> String {
 /// + info dialog) when the underlying instance has vanished.
 fn install_live_orphan(env: &mut TestEnv) {
     env.view.live_send = Some(LiveSendState {
-        session_id: "missing-id".to_string(),
+        session_id: Some("missing-id".to_string()),
         title: "missing-title".to_string(),
         tmux_name: "missing-tmux".to_string(),
         target: crate::tui::home::live_send::LiveSendTarget::Agent,
@@ -68,13 +68,12 @@ fn install_live_orphan(env: &mut TestEnv) {
 fn a_takeover_ends_live_mode_with_a_footer_line_not_a_dialog() {
     use crate::tui::home::live_send::{LiveSendWorker, LiveTakeover, TakenLive};
     let mut env = create_test_env_with_sessions(2);
-    pin_tmux_attach();
     let _native_driver = env.view.session_feed.terminal_driver_for_test();
     let id = install_live_for_first_session(&mut env);
     let tmux_name = env.view.live_send.as_ref().unwrap().tmux_name.clone();
     let taken = |taker| {
         Some(TakenLive {
-            session_id: id.clone(),
+            session_id: Some(id.clone()),
             tmux_name: tmux_name.clone(),
             taker,
         })
@@ -120,10 +119,10 @@ fn a_takeover_ends_live_mode_with_a_footer_line_not_a_dialog() {
             let out = render_home_to_string(&mut env.view, width, 24);
             let footer = out.lines().last().unwrap_or_default();
             assert!(
-                footer.contains(&format!("{line} · Tab take control")),
+                footer.contains(&format!("{line} · ↵ take control")),
                 "{owner:?} at {width} cols:\n{footer}"
             );
-            assert!(!footer.contains("Live"), "Tab is named once: {footer}");
+            assert!(!footer.contains("Live"), "Enter is named once: {footer}");
         }
     }
 
@@ -136,9 +135,9 @@ fn a_takeover_ends_live_mode_with_a_footer_line_not_a_dialog() {
     env.view.update_selected();
     assert!(env.view.live_takeover.is_none());
 
-    // Tab only queues live entry, which may still be refused; entering live mode clears it.
+    // Enter only queues live entry, which may still be refused; entering live mode clears it.
     env.view.live_takeover = taken(LiveTakeover::Web);
-    let action = env.view.handle_key(key(KeyCode::Tab), None);
+    let action = env.view.handle_key(key(KeyCode::Enter), None);
     assert!(
         matches!(&action, Some(Action::EnterLiveSend(sid)) if *sid == id),
         "{action:?}"
