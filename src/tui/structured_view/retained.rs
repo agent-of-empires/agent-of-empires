@@ -352,7 +352,37 @@ fn tool(
         style,
     )?;
     document.literal("· ", style)?;
-    document.text(start.text, style)?;
+    let mut presentation = None;
+    if let Some(tool) = &start.tool {
+        if context.text_is(tool.kind, "other")? {
+            presentation = tool.tool_presentation;
+        }
+    }
+    let label = presentation
+        .map(|header| context.optional_text(header, "label"))
+        .transpose()?
+        .flatten()
+        .filter(|text| text.len != 0)
+        .unwrap_or(start.text);
+    document.text(label, style)?;
+    if let Some(header) = presentation {
+        if let Some(primary) = context
+            .optional_text(header, "primary")?
+            .filter(|text| text.len != 0)
+        {
+            let hint = Style::default().fg(theme.hint);
+            document.literal(" · ", hint)?;
+            document.text(primary, hint)?;
+        }
+        if let Some(chips) = context.property(header, "chips")? {
+            let dimmed = Style::default().fg(theme.dimmed);
+            for chip in context.items(context.list(chips)?)? {
+                document.literal(" [", dimmed)?;
+                document.text(context.text(chip?)?, dimmed)?;
+                document.literal("]", dimmed)?;
+            }
+        }
+    }
     document.end_line()?;
     if let Some(tool) = &start.tool {
         ansi(context, document, tool.args_preview)?;

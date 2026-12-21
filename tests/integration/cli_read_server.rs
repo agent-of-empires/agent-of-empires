@@ -282,6 +282,204 @@ fn run_cli(
 
 #[tokio::test]
 #[serial_test::parallel]
+async fn terminal_restart_uses_the_selected_daemon_once() -> anyhow::Result<()> {
+    use agent_of_empires::daemon::{RUNTIME_EPOCH_HEADER, RUNTIME_REVISION_HEADER};
+    use axum::{
+        http::StatusCode,
+        routing::{get, post},
+        Json,
+    };
+    use serde_json::{json, Value};
+
+    let home = tempfile::tempdir()?;
+    let xdg = home.path().join(".config");
+    let store = xdg
+        .join(agent_of_empires::session::APP_DIR_NAME_XDG)
+        .join("profiles/work/sessions.json");
+    std::fs::create_dir_all(store.parent().unwrap())?;
+    let decoy = b"not a local session store";
+    std::fs::write(&store, decoy)?;
+
+    for (view, mode, text, success, posts) in [
+        ("terminal", "ok", "Restarted session", true, 1),
+        (
+            "terminal",
+            "fresh",
+            "the old conversation remains in the agent's history",
+            true,
+            1,
+        ),
+        (
+            "terminal",
+            "fresh_declared",
+            "reopen the old conversation in the agent with `/resume prior-id`",
+            true,
+            1,
+        ),
+        (
+            "terminal",
+            "resume_failed",
+            "Resume failed for sid prior-id; preserved for explicit retry",
+            false,
+            1,
+        ),
+        (
+            "terminal",
+            "unsafe_resume_id",
+            "Resume failed after start committed; the conversation is preserved for explicit retry",
+            false,
+            1,
+        ),
+        ("terminal", "lost", "Restart outcome unconfirmed", false, 1),
+        (
+            "terminal",
+            "outcome_unconfirmed",
+            "Restart outcome unconfirmed",
+            false,
+            1,
+        ),
+        ("terminal", "not_found", "404 Not Found", false, 1),
+        ("terminal", "old_daemon", "upgrade it", false, 1),
+        (
+            "terminal",
+            "session_archived",
+            "session is archived",
+            false,
+            1,
+        ),
+        (
+            "terminal",
+            "session_trashed",
+            "session is in trash",
+            false,
+            1,
+        ),
+        (
+            "terminal",
+            "launch_indeterminate",
+            "Restart outcome unconfirmed",
+            false,
+            1,
+        ),
+        ("structured", "ok", "cannot `aoe session restart`", false, 0),
+    ] {
+        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let requests = captured.clone();
+        let server = axum::Router::new()
+            .route("/api/sessions", get(|| async { StatusCode::OK }))
+            .route("/api/runtime", get(|| async {
+                Json(json!({
+                    "protocol_version": agent_of_empires::daemon::RUNTIME_PROTOCOL_VERSION,
+                    "epoch": "epoch", "namespace": "fixture", "local_owner": false,
+                    "profiles": ["default", "work"], "read_only": false, "cityhall_mode": false,
+                    "health": {"state": "healthy"},
+                    "interaction_capabilities": {"mutations": true, "native_interaction": false},
+                }))
+            }))
+            .route("/api/runtime/snapshot", get(move || async move {
+                Json(json!({
+                    "cursor": {"epoch": "epoch", "revision": 1}, "health": {"state": "healthy"},
+                    "capabilities": {"mutations": true, "native_interaction": false},
+                    "default_profile": "default",
+                    "profiles": [{"name": "default", "groups": [], "projects": []}, {"name": "work", "groups": [], "projects": []}],
+                    "workspace_ordering": [], "global_projects": [],
+                    "sessions": [
+                        {"id": "decoy", "title": "Shared", "profile": "default", "view": "terminal"},
+                        {"id": "selected", "title": "Shared", "profile": "work", "view": view}
+                    ],
+                }))
+            }))
+            .route("/api/sessions/{id}/restart", post(move |axum::extract::Path(id): axum::extract::Path<String>, headers: axum::http::HeaderMap, Json(body): Json<Value>| async move {
+                requests.lock().unwrap().push((id, headers[RUNTIME_EPOCH_HEADER].clone(), body));
+                let mut receipt = axum::response::Response::builder()
+                    .header(RUNTIME_EPOCH_HEADER, "epoch")
+                    .header(RUNTIME_REVISION_HEADER, "2");
+                let body = match mode {
+                    "lost" => "{}".to_owned(),
+                    "outcome_unconfirmed" | "not_found" => {
+                        let status = if mode == "not_found" {
+                            StatusCode::NOT_FOUND
+                        } else {
+                            StatusCode::SERVICE_UNAVAILABLE
+                        };
+                        return axum::response::Response::builder().status(status)
+                            .header(agent_of_empires::daemon::ERROR_CODE_HEADER, mode)
+                            .body(axum::body::Body::empty()).unwrap();
+                    }
+                    "old_daemon" => {
+                        receipt = receipt.status(StatusCode::UNPROCESSABLE_ENTITY);
+                        "{}".to_owned()
+                    }
+                    "resume_failed" | "unsafe_resume_id" => {
+                        receipt = receipt.status(StatusCode::CONFLICT)
+                            .header(agent_of_empires::daemon::ERROR_CODE_HEADER, "resume_failed");
+                        let sid = if mode == "resume_failed" { "prior-id" } else { "never print this\n" };
+                        json!({"resume_session_id": sid, "message": "never print this"}).to_string()
+                    }
+                    "launch_indeterminate" | "session_archived" | "session_trashed" => {
+                        receipt = receipt.status(StatusCode::CONFLICT)
+                            .header(agent_of_empires::daemon::ERROR_CODE_HEADER, mode);
+                        "{}".to_owned()
+                    }
+                    _ => json!({"outcome": {
+                        "lifecycle_generation": 1, "profile": "work", "target": null,
+                        "prior_session_id": mode.starts_with("fresh").then_some("prior-id"),
+                        "resume_command": (mode == "fresh_declared").then_some("/resume prior-id")
+                    }}).to_string(),
+                };
+                receipt.body(axum::body::Body::from(body)).unwrap()
+            }));
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let task = tokio::spawn(async move { axum::serve(listener, server).await });
+        let path = home.path().to_owned();
+        let child_xdg = xdg.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            run_cli(
+                &path,
+                &child_xdg,
+                address,
+                &["--profile", "work", "session", "restart", "Shared"],
+            )
+        })
+        .await?;
+        task.abort();
+
+        assert_eq!(result.exit == 0, success, "{mode}: {}", result.stderr);
+        let output = if success {
+            &result.stdout
+        } else {
+            &result.stderr
+        };
+        assert!(output.contains(text), "{mode}: {output}");
+        for stream in [&result.stdout, &result.stderr] {
+            assert!(!stream.contains("never print this"), "{mode}: {stream}");
+        }
+        if !success {
+            assert!(result.stdout.is_empty(), "{mode}: {}", result.stdout);
+        }
+        if mode == "not_found" {
+            assert!(
+                !result.stderr.contains("outcome unconfirmed"),
+                "{}",
+                result.stderr
+            );
+        }
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), posts, "{mode}");
+        if let Some((id, epoch, body)) = requests.first() {
+            assert_eq!(id, "selected");
+            assert_eq!(epoch, "epoch");
+            assert_eq!(body["expected_terminal_profile"], "work");
+            assert!(body["tool"].is_null() && body["profile"].is_null());
+        }
+        assert_eq!(std::fs::read(&store)?, decoy);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[serial_test::parallel]
 async fn terminal_start_checks_capability_and_never_replays_a_lost_receipt() -> anyhow::Result<()> {
     use agent_of_empires::daemon::{
         RUNTIME_EPOCH_HEADER, RUNTIME_PROTOCOL_VERSION, RUNTIME_REVISION_HEADER,

@@ -71,6 +71,7 @@ fn tool(id: &str) -> Event {
             started_at: at(),
             parent_tool_call_id: None,
             memory_recall: None,
+            tool_presentation: None,
             diffs: vec![DiffPreview {
                 path: "/repo/src/test.rs".into(),
                 old_text: Some("before".into()),

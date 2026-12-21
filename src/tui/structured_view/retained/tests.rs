@@ -49,6 +49,7 @@ fn rich_payloads_survive_reflow_and_full_copy_without_live_preview_limits() {
                 started_at: at(),
                 parent_tool_call_id: None,
                 memory_recall: None,
+                tool_presentation: None,
                 diffs: vec![DiffPreview {
                     path: "/repo/src/test.rs".into(),
                     old_text: Some("before".into()),
@@ -345,12 +346,18 @@ fn reused_tool_ids_keep_invocations_but_replace_terminal_snapshots() {
         tool_call: ToolCall {
             id: "reused".into(),
             name: name.into(),
-            kind: "read".into(),
+            kind: "other".into(),
             args_preview: format!("{name}-arguments"),
             prompt: None,
             started_at: at(),
             parent_tool_call_id: None,
             memory_recall: None,
+            tool_presentation: Some(crate::acp::state::ToolPresentation {
+                label: Some(format!("Card for {name}")),
+                primary: Some("target".into()),
+                chips: vec!["first".into(), "second".into()],
+                ..Default::default()
+            }),
             diffs: Vec::new(),
         },
     };
@@ -395,6 +402,10 @@ fn reused_tool_ids_keep_invocations_but_replace_terminal_snapshots() {
                 let copied = String::from_utf8(copied).unwrap();
                 for name in ["FIRST-INVOCATION", "SECOND-INVOCATION"] {
                     assert!(copied.contains(&format!("{name}-arguments")), "{copied}");
+                    assert!(
+                        copied.contains(&format!("Card for {name} · target [first] [second]")),
+                        "{copied}"
+                    );
                 }
                 assert_eq!(copied.matches("LATEST-FIRST-SNAPSHOT").count(), 1);
                 assert!(!copied.contains("STALE-FIRST-SNAPSHOT"));
@@ -402,6 +413,11 @@ fn reused_tool_ids_keep_invocations_but_replace_terminal_snapshots() {
                     .window(&document, 0..index.len(), || true)?
                     .to_string();
                 assert!(painted.contains("LATEST-FIRST-SNAPSHOT"));
+                if width == 80 {
+                    assert!(
+                        painted.contains("Card for SECOND-INVOCATION · target [first] [second]")
+                    );
+                }
                 Ok(None)
             })
             .unwrap();
@@ -419,6 +435,7 @@ fn reused_tool_id_with_empty_metadata_does_not_inherit_prior_arguments_or_diffs(
         started_at: at(),
         parent_tool_call_id: None,
         memory_recall: None,
+        tool_presentation: None,
         diffs: vec![DiffPreview {
             path: "first.txt".into(),
             old_text: Some("FIRST-BEFORE".into()),

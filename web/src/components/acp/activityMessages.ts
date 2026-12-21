@@ -8,6 +8,8 @@ import type { ThreadMessageLike } from "@assistant-ui/react";
 import { hasTodoArrayArgsText, leadingQuestion, parseJsonObject } from "../../lib/acpArgs";
 import { lastClearIndex } from "../../lib/acpHistoryWindow";
 import type { ActivityRow, ToolCall, ToolOutputBlock } from "../../lib/acpTypes";
+import { classifyMcp } from "../../lib/mcpClassify";
+import { pickToolPresentation } from "../../lib/toolPresentation";
 import { type AgentProfile, DEFAULT_AGENT_PROFILE } from "../../lib/agentProfile";
 
 /** Synthetic part for a subagent Task with its child tool calls. */
@@ -270,6 +272,8 @@ class AssistantBuilder {
   appendToolCall(tool: ToolCall, isChild = false) {
     const parsed = parseJsonObject(tool.args_preview, true);
     const argsObj = parsed ?? {};
+    // Model-supplied `_aoe_*` keys must not pass as server bookkeeping.
+    for (const key of Object.keys(argsObj)) if (key.startsWith("_aoe_")) delete argsObj[key];
     // A cut preview is dropped here, so its leading question, which titles a question call, travels on.
     const question = parsed ? null : leadingQuestion(tool.args_preview);
     if (question) argsObj._aoe_question = question;
@@ -279,6 +283,7 @@ class AssistantBuilder {
     // The wire name survives later retitles, so subagent launches stay recognisable.
     if (tool.raw_name) argsObj._aoe_raw_tool_name = tool.raw_name;
     if (tool.memory_recall) argsObj._aoe_memory_recall = tool.memory_recall;
+    if (tool.tool_presentation) argsObj._aoe_tool_presentation = tool.tool_presentation;
     // `args_preview` is cut at ingest, so an oversized Task prompt only survives here.
     if (tool.prompt) argsObj._aoe_prompt = tool.prompt;
     if (tool.diffs?.length) argsObj._aoe_diffs = tool.diffs;
@@ -318,7 +323,12 @@ class AssistantBuilder {
 
   /** `tail` marks the thread's last message while the agent is busy, whose trailing run may still grow. */
   build(todosEnabled: boolean, profile: AgentProfile = DEFAULT_AGENT_PROFILE, tail = false): ThreadMessageLike {
-    const grouped = collapseToolRuns(collapseSubagents(this.parts, this.children, profile), todosEnabled, tail);
+    const grouped = collapseToolRuns(
+      collapseSubagents(this.parts, this.children, profile),
+      todosEnabled,
+      profile,
+      tail,
+    );
     return {
       id: this.id,
       role: "assistant",
@@ -333,8 +343,13 @@ function argString(argsText: string, key: string): string | null {
   return typeof v === "string" && v !== "" ? v : null;
 }
 
-function isTodoWriteArgsText(argsText: string, todosEnabled: boolean): boolean {
-  if (!todosEnabled) return false;
+function isTodoWriteArgsText(argsText: string, todosEnabled: boolean, kind: string, profile: AgentProfile): boolean {
+  const name = parseJsonObject(argsText)?._aoe_title;
+  const mcpCall = { id: "", name: typeof name === "string" ? name : "", kind, args_preview: argsText, started_at: "" };
+  if (classifyMcp(mcpCall, profile).isMcp) return false;
+  const role = pickToolPresentation(null, argsText)?.role;
+  if (role === "todo_list" && kind === "other") return hasTodoArrayArgsText(argsText);
+  if (role || !todosEnabled) return false;
   const title = parseJsonObject(argsText)?._aoe_title;
   return (typeof title === "string" && title.startsWith("Update TODOs")) || hasTodoArrayArgsText(argsText);
 }
@@ -404,7 +419,12 @@ export interface GroupReasoning {
  *  later content or the end of the turn closes it, so cards the reader has
  *  open do not fold away mid-turn. A todo update or sub-agent card stays inline
  *  and splits the stretch; each side folds on its own. */
-function collapseToolRuns(parts: DraftPart[], todosEnabled: boolean, tail: boolean): DraftPart[] {
+function collapseToolRuns(
+  parts: DraftPart[],
+  todosEnabled: boolean,
+  profile: AgentProfile,
+  tail: boolean,
+): DraftPart[] {
   const out: DraftPart[] = [];
   let run: DraftPart[] = [];
   const group = (toolName: string, prefix: string, children: ToolPart[], reasoning?: GroupReasoning[]) =>
@@ -416,7 +436,7 @@ function collapseToolRuns(parts: DraftPart[], todosEnabled: boolean, tail: boole
     });
   const flushRun = (closed: boolean) => {
     const tools = run.filter((p): p is ToolPart => p.type === "tool-call");
-    const isTodo = (p: ToolPart) => isTodoWriteArgsText(p.argsText, todosEnabled);
+    const isTodo = (p: ToolPart) => isTodoWriteArgsText(p.argsText, todosEnabled, p.toolName, profile);
     if (!closed) {
       out.push(...run);
     } else if (tools.length >= TOOL_GROUP_MIN_RUN && tools.every(isTodo)) {

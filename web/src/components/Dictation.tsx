@@ -105,6 +105,12 @@ export function DictationControls({ dictation }: { dictation: Dictation }) {
       // A tap leaves the focus, and so a phone's keyboard, where it was.
       onMouseDown={(e) => e.preventDefault()}
       onFocus={() => (inside.current = true)}
+      onKeyDown={(e) => {
+        if (e.key !== "Escape" || phase === "idle") return;
+        e.preventDefault();
+        e.stopPropagation();
+        cancel();
+      }}
       onBlur={(e) => {
         if (e.relatedTarget) inside.current = false;
       }}

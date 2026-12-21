@@ -154,7 +154,7 @@ reachable, because that forwarder serves plugin endpoints only.
 Every tool declares an `outputSchema` and returns `structuredContent`. A refusal is a
 tool error (`isError`) whose `structuredContent` carries a `code`, such as
 `read_only`, `not_found`, `not_running`, `busy` (retryable), `invalid_request`,
-`waiting` (a terminal pane shows a dialog), `input_line_busy` (a terminal agent's input box holds a person's unsent text), `agent_blocked` (the agent's plugin declaration matched a dialog of its own on the screen), `send_failed`, `internal`, `no_parent`, `parent_not_found`, `parent_sandboxed`, `out_of_scope` (a scoped credential reached beyond its access level) or
+`waiting` (a terminal pane shows a dialog, or a plugin-owned Session's visible rows could not be read), `input_line_busy` (a terminal agent's input box holds a person's unsent text), `agent_blocked` (the agent's plugin declaration matched a dialog of its own on the screen), `send_failed`, `internal`, `no_parent`, `parent_not_found`, `parent_sandboxed`, `out_of_scope` (a scoped credential reached beyond its access level) or
 `hooks_need_trust`, and a `message`.
 An omitted `sandbox` follows the project's own setting, then
 `sandbox.enabled_by_default`, when a container runtime is available.
@@ -200,7 +200,7 @@ response carries the sign-in. All of it answers `403` in CityHall mode.
 | `GET /api/speech/models` | `{"models": [...]}`, as the Speech server lists them. |
 | `PUT /api/speech` | Body `{"provider": "own" \| "openai" \| "elevenlabs" \| "xai", "address"?, "model"?, "sign_in"?}`. `sign_in` is `{"kind": "none"}`, `{"kind": "key", "key"}`, `{"kind": "basic", "user", "password"}` or `{"kind": "header", "name", "value"}`; without it the saved one is kept while provider and address stay the same. An address needs no scheme, port or `/v1`. The connection is tested and saved only when it works: `{"connection", "seconds"}`. Needs an elevated session and a read-write Daemon. |
 | `DELETE /api/speech` | Forgets the connection and its sign-in (`204`). Same requirements as `PUT`. |
-| `POST /api/speech/transcriptions` | The body is a WAV file of at most 10 MB. `AoE-Speech-Hints` may carry words to expect, one per line, percent-encoded. Answers `{"text"}`. Nothing of the recording, the hints or the text is stored or logged. Refused on a read-only Daemon. |
+| `POST /api/speech/transcriptions` | The body is a WAV file of at most 10 MB. `AoE-Speech-Hints` may carry words to expect, one per line, percent-encoded. `AoE-Speech-Provider` may name the `provider` the recording began with; once another one is connected, the request is refused with `speech_changed` and no sound leaves the Daemon. Answers `{"text"}`. Nothing of the recording, the hints or the text is stored or logged. Refused on a read-only Daemon. |
 
 ElevenLabs bills a request with hints higher, by about a quarter
 ([price list](https://elevenlabs.io/pricing/api), "Keyterm prompting").
@@ -210,8 +210,9 @@ Over plain `http` the Daemon connects only to this computer, a private network o
 Speech failures carry an `AoE-Error-Code`: `speech_not_configured`, `speech_address_refused`,
 `speech_sign_in_refused` (also when the server wants a sign-in and none was given),
 `speech_unreachable`, `speech_failed`, `speech_changed` (the connection was changed or forgotten
-while a new one was tested) or `speech_busy` (too many recordings are waiting). Two failures are
-named only in the body: `not_wav` (`415`) and `speech_store_failed` (`500`).
+while a new one was tested, or changed during a recording) or `speech_busy` (too many recordings
+are waiting). Two failures are named only in the body: `not_wav` (`415`) and `speech_store_failed`
+(`500`).
 
 ## MCP server login
 
@@ -1136,7 +1137,8 @@ going; if it is still there at the end, nothing is typed and the code is
 `input_line_busy`. A plugin agent integration that declares
 `launch.blocked_markers` can report `agent_blocked` instead, when one of those
 markers and not a recognised dialog appears on the screen; answer it in the
-terminal and send the prompt yourself. The code is
+terminal and send the prompt yourself. The same code reports an initial prompt
+held back because a plugin-owned Session's visible rows could not be read. The code is
 absent for every other failure, which has only the message. A failed terminal prompt is not retried, unless
 persisting the error fails: the error then lives only in memory and a daemon
 restart retries the prompt. A consumed turn whose clear cannot be persisted is suppressed until a daemon restart, which can retype it. A crash between delivery and bookkeeping can
@@ -1388,6 +1390,14 @@ settings remain unchanged; a refused operation does not persist these edits.
 Structured sessions replace their ACP worker without creating a tmux session.
 The outgoing worker must exit before its replacement is admitted.
 
+`expected_terminal_profile` guards a plain restart: the request must carry
+`aoe-runtime-epoch`, and the session must still be a Terminal session in that
+source profile. It does not move the session. A guarded
+restart that starts fresh after a previous resume failed includes
+`outcome.prior_session_id`. When the agent declares a resume command, the outcome
+also carries `resume_command`, the command that reopens the prior conversation;
+otherwise the prior conversation remains in the agent's history.
+
 ```json
 { "command_override": "my-agent", "extra_args": "--verbose", "unsnooze": true }
 ```
@@ -1483,7 +1493,7 @@ Before delivery, the HTTP endpoint removes bracketed-paste delimiters and remain
 | `409` | `{"error": "sandbox_login_required", "message", "tool", "profile"?, "command"?}` | Reviving a sandbox needs the sandbox login of its agent (`sandbox.shared_credential = "separate_login"`); `tool` is the one to log in. `profile` is the profile the session runs under (pass it as `-p <profile>`, or in the login request's `profile`); `command` only when the session runs its own command for the tool and `aoe sandbox login --tool <tool>` alone would log in another file than the launch waits for (pass it as `--command <command>`). Terminal sessions have no queue, so the message is not kept; send it again after `aoe sandbox login --tool <tool>` |
 | `500` | `{"error": "tmux_error"}` or `{"error": "internal"}` | Unexpected failure (logged server-side) |
 
-After a prior failed resume probe, a default restart or send-driven revival can start a new conversation and deliver input there. The old native transcript is not deleted, but its AoE association is abandoned. `/ensure` reports this as `resume_outcome: "fresh_after_failed_resume"` with `prior_session_id` and a message, rather than claiming a successful resume. See [session recovery policy](guides/session-resume.md#pinning-or-resetting-a-conversation) for explicit retry and direct CLI start behavior.
+After a prior failed resume probe, a default restart or send-driven revival can start a new conversation and deliver input there. The old native transcript is not deleted, but its AoE association is abandoned. `/ensure` reports this as `resume_outcome: "fresh_after_failed_resume"` with `prior_session_id`, a message and, when the agent declares a resume command and the id is safe to show, `resume_command` (for example `/resume <id>`), rather than claiming a successful resume. See [session recovery policy](guides/session-resume.md#pinning-or-resetting-a-conversation) for explicit retry and direct CLI start behavior.
 
 A structured-view prompt (`POST /api/sessions/{id}/acp/prompt`) that would revive a sandbox needing the login answers `409` with `{"error": "sandbox_login_required", "message", "tool", "profile"?, "command"?, "queued_id"}` instead (`profile` and `command` as in the `409` above): the prompt is kept in the session's queue under `queued_id` and delivered after the login, so do not send it again. The session also shows the instruction as its startup error until the login exists.
 
@@ -1524,6 +1534,9 @@ curl -sS -X POST \
 With tmux 3.4 or later, the Daemon can rename a detached session whose only
 pane has a shell in the foreground, then continue normal conversation resume
 and readiness checks. The shell keeps its process, background jobs and scrollback.
+A stored command with literal environment assignments before the agent's own
+bare executable can qualify. This environment-prefix rule does not apply to
+launchers, shell expressions, or assignments that change executable lookup.
 Send with `revive: false` does not request recovery.
 
 Sandboxed sessions are excluded. An idle host shell cannot prove that the

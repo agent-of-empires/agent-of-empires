@@ -1280,6 +1280,7 @@ pub(crate) mod test_support {
             started_at: crate::time::Timestamp::now(),
             parent_tool_call_id: None,
             memory_recall: None,
+            tool_presentation: None,
             diffs: Vec::new(),
         }
     }

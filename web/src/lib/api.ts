@@ -1054,6 +1054,15 @@ export interface PluginAgentLaunch {
   model_flag?: string;
   session_name_flag?: string;
   oneshot_cheap_model?: string;
+  resume_command?: string;
+  managed_argv?: {
+    value_options?: string[];
+    switches?: string[];
+    forbidden_subcommands?: string[];
+    selector_flags?: string[];
+    hook_disabling?: string[];
+    hook_disabling_unless?: { option: string; contains: string }[];
+  };
   yolo?: { kind: "flag"; flag: string } | { kind: "always" } | { kind: "env"; key: string; value: string };
   container_env?: Record<string, string>;
   /** Environment the launch adds on the host and in a sandbox, templated over
@@ -1086,7 +1095,7 @@ export interface PluginAgentProfile {
   mcp_prefixes?: string[];
   mcp_title_separator?: string | null;
   card_aliases?: Partial<Record<"execute" | "read" | "edit" | "delete" | "search" | "fetch" | "think", string[]>>;
-  special_titles?: Partial<Record<"skill_names" | "schedule_names" | "harness_names" | "workflow_names", string[]>>;
+  special_titles?: Partial<Record<"skill_names" | "workflow_names", string[]>>;
   memory_path_regex?: string | null;
   mobile_monitor_only?: boolean;
   free_text_options?: FreeTextOptions | null;
@@ -1855,6 +1864,18 @@ export async function fetchSound(event: string): Promise<ArrayBuffer | null> {
 
 // --- About / server info ---
 
+export interface ReplacedBinaryStatus {
+  report_id: number;
+  app_version: string;
+  build_version: string;
+  schema_version: number;
+  daemon_build_version: string;
+  daemon_schema_version: number;
+  can_restart: boolean;
+  restarting: boolean;
+  restart_failure: string | null;
+}
+
 export interface ServerAbout {
   version: string;
   auth_required: boolean;
@@ -1916,6 +1937,23 @@ export interface ServerAbout {
   /** The Daemon's OS from its build target, as Rust's `std::env::consts::OS` names it (`"linux"`, `"macos"`).
    *  Optional so a mocked payload can leave it out. */
   platform?: string;
+  replaced_binary?: ReplacedBinaryStatus | null;
+}
+
+export type RestartDaemonResult = { ok: true } | { ok: false; status: number; code: string | null };
+
+const RESTART_REQUEST_DEADLINE_MS = 10_000;
+
+export async function restartDaemon(reportId: number): Promise<RestartDaemonResult> {
+  try {
+    const res = await fetch("/api/daemon/restart", {
+      ...jsonInit("POST", { report_id: reportId }),
+      signal: AbortSignal.timeout(RESTART_REQUEST_DEADLINE_MS),
+    });
+    return res.ok ? { ok: true } : { ok: false, status: res.status, code: res.headers.get("aoe-error-code") };
+  } catch {
+    return { ok: false, status: 0, code: null };
+  }
 }
 
 export function fetchAbout(signal?: AbortSignal): Promise<ServerAbout | null> {
@@ -4817,7 +4855,7 @@ export type SpeechConnectResult = { ok: true; connection: SpeechConnection; seco
 /** `"refused"` where this Daemon offers no speech, as in CityHall mode; `null` when it did not answer. */
 export async function fetchSpeech(): Promise<SpeechStatus | "refused" | null> {
   try {
-    const reply = await fetch("/api/speech");
+    const reply = await fetch("/api/speech", { signal: AbortSignal.timeout(SETUP_REQUEST_TIMEOUT_MS) });
     if (reply.status === 403) return "refused";
     return reply.ok ? ((await reply.json()) as SpeechStatus) : null;
   } catch {
@@ -4840,11 +4878,15 @@ export function forgetSpeech(): Promise<{ ok: true } | SpeechRefusal> {
 
 export type SpeechText = { ok: true; text: string } | SpeechRefusal;
 
-/** `hints` are words to expect, such as names. */
-export function transcribeSpeech(wav: Blob, hints: string[]): Promise<SpeechText> {
+/** `hints` are words to expect, such as names. The Daemon refuses it once `provider` is not the connected one. */
+export function transcribeSpeech(wav: Blob, hints: string[], provider: string): Promise<SpeechText> {
   return askSpeech("/api/speech/transcriptions", {
     method: "POST",
-    headers: { "Content-Type": "audio/wav", "AoE-Speech-Hints": encodeURIComponent(hints.join("\n")) },
+    headers: {
+      "Content-Type": "audio/wav",
+      "AoE-Speech-Hints": encodeURIComponent(hints.join("\n")),
+      "AoE-Speech-Provider": provider,
+    },
     body: wav,
   });
 }

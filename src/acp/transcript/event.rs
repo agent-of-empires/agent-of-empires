@@ -25,7 +25,7 @@ event_view! { 'a, B;
     ToolCallStarted { tool_call: InputTool<'a, B> },
     ToolCallCompleted { tool_call_id: B::Input<'a>, is_error: bool, content: B::Input<'a>, output: B::OutputInput<'a>, completed_at: Timestamp, async_subagent: bool },
     ToolCallContent { tool_call_id: B::Input<'a>, content: B::Input<'a> },
-    ToolCallUpdated { tool_call_id: B::Input<'a>, title: Option<B::Input<'a>>, args_preview: Option<B::Input<'a>>, prompt: Option<B::Input<'a>>, started_at: Option<Timestamp>, diffs: Option<B::DiffsInput<'a>> },
+    ToolCallUpdated { tool_call_id: B::Input<'a>, title: Option<B::Input<'a>>, args_preview: Option<B::Input<'a>>, prompt: Option<B::Input<'a>>, started_at: Option<Timestamp>, diffs: Option<B::DiffsInput<'a>>, parent_tool_call_id: Option<B::Input<'a>>, tool_presentation: Option<B::PresentationInput<'a>> },
     ElicitationRequested { tool_call_id: Option<B::Input<'a>> },
     ElicitationResolved { nonce: B::Input<'a>, answers: B::AnswersInput<'a> },
     Stopped,
@@ -286,6 +286,8 @@ pub(crate) fn memory(event: &Event) -> View<'_, Memory> {
             prompt,
             started_at,
             diffs,
+            parent_tool_call_id,
+            tool_presentation,
         } => View::ToolCallUpdated {
             tool_call_id,
             title: title.as_deref(),
@@ -293,6 +295,8 @@ pub(crate) fn memory(event: &Event) -> View<'_, Memory> {
             prompt: prompt.as_deref(),
             started_at: *started_at,
             diffs: diffs.as_deref(),
+            parent_tool_call_id: parent_tool_call_id.as_deref(),
+            tool_presentation: tool_presentation.as_ref(),
         },
         Event::ElicitationRequested { elicitation }
             if matches!(elicitation.kind, ElicitationKind::Form { .. }) =>

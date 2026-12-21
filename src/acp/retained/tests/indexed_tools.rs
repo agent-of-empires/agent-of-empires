@@ -2,7 +2,19 @@ use super::*;
 use crate::acp::elicitations::ElicitationKind;
 use crate::acp::transcript::{storage::DeltaOf, TranscriptModel, TranscriptRow};
 
-type ToolSignature = (String, String, String, String, Option<String>, Timestamp);
+use crate::acp::state::ToolPresentation;
+
+type HeaderSignature = (Option<String>, Option<String>, Vec<String>, bool);
+type ToolSignature = (
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    Timestamp,
+    Option<String>,
+    Option<HeaderSignature>,
+);
 type RowSignature = (
     String,
     String,
@@ -29,6 +41,15 @@ fn memory_row(row: &TranscriptRow) -> RowSignature {
                 tool.args_preview.clone(),
                 tool.prompt.clone(),
                 tool.started_at,
+                tool.parent_tool_call_id.clone(),
+                tool.tool_presentation.as_ref().map(|header| {
+                    (
+                        header.label.clone(),
+                        header.primary.clone(),
+                        header.chips.clone(),
+                        header.synthesized,
+                    )
+                }),
             )
         }),
         row.message_start,
@@ -62,6 +83,32 @@ fn disk_delta(context: &Context, delta: &DeltaOf<Disk>) -> DeltaSignature {
                 text(context, tool.args_preview),
                 tool.prompt.map(|value| text(context, value)),
                 tool.started_at,
+                tool.parent_tool_call_id.map(|value| text(context, value)),
+                tool.tool_presentation.map(|header| {
+                    let field = |name| {
+                        context
+                            .optional_text(header, name)
+                            .unwrap()
+                            .map(|value| text(context, value))
+                    };
+                    let chips = context
+                        .property(header, "chips")
+                        .unwrap()
+                        .map(|value| {
+                            context
+                                .items(context.list(value).unwrap())
+                                .unwrap()
+                                .map(|item| text(context, context.text(item.unwrap()).unwrap()))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    (
+                        field("label"),
+                        field("primary"),
+                        chips,
+                        context.presentation_is_synthesized(header).unwrap(),
+                    )
+                }),
             )
         }),
         row.message_start,
@@ -184,6 +231,8 @@ fn retained_indexed_tool_lifecycle_matches_memory_across_replay_boundaries() {
         prompt: None,
         started_at: Some(at()),
         diffs: None,
+        parent_tool_call_id: None,
+        tool_presentation: None,
     };
     let full_input = "a\u{301} full input ".repeat(2048) + "FULL-INPUT-END";
     let cut_preview = format!("{{\"prompt\":\"cut{}", crate::acp::state::ARGS_CUT_MARKER);
@@ -206,6 +255,24 @@ fn retained_indexed_tool_lifecycle_matches_memory_across_replay_boundaries() {
         prompt: prompt.map(str::to_owned),
         started_at: Some(at()),
         diffs: None,
+        parent_tool_call_id: None,
+        tool_presentation: None,
+    };
+    let agent_header = ToolPresentation {
+        label: Some("Recherche".into()),
+        primary: Some("é\u{301}".repeat(23_000)),
+        chips: vec!["first".into(), "second".into()],
+        ..ToolPresentation::default()
+    };
+    let header_update = |parent: &str, header| Event::ToolCallUpdated {
+        tool_call_id: "late-header".into(),
+        title: None,
+        args_preview: None,
+        prompt: None,
+        started_at: Some(at()),
+        diffs: None,
+        parent_tool_call_id: Some(parent.into()),
+        tool_presentation: Some(header),
     };
     let events = vec![
         tool("a"),
@@ -247,6 +314,15 @@ fn retained_indexed_tool_lifecycle_matches_memory_across_replay_boundaries() {
         input_update("input", &cut_preview, None),
         input_update("input", "{\"prompt\":\"short update\"}", None),
         input_update("late-input", &cut_preview, Some(&full_input)),
+        header_update("first-parent", agent_header.clone()),
+        header_update(
+            "second-parent",
+            ToolPresentation {
+                label: Some("profile fallback".into()),
+                synthesized: true,
+                ..ToolPresentation::default()
+            },
+        ),
         input_update("input", &cut_preview, Some(&full_input)),
         Event::Stopped {
             reason: "done".into(),
@@ -258,6 +334,14 @@ fn retained_indexed_tool_lifecycle_matches_memory_across_replay_boundaries() {
         super::super::records::ROW_READS.with(|reads| reads.set(0));
         let memory = compare(&events, split);
         if split == 0 {
+            let header = memory
+                .rows()
+                .iter()
+                .filter_map(|row| row.tool.as_ref())
+                .find(|tool| tool.id == "late-header")
+                .unwrap();
+            assert_eq!(header.parent_tool_call_id.as_deref(), Some("first-parent"));
+            assert_eq!(header.tool_presentation.as_ref(), Some(&agent_header));
             for id in ["input", "late-input"] {
                 let row = memory
                     .rows()

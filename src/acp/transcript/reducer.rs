@@ -12,6 +12,28 @@ use super::storage::{
 use super::{TranscriptRow, TranscriptRowKind, UnfinishedToolOutput, LOAD_FAILED_PREFIX};
 use crate::acp::state::{PayloadCollection, PromptHandoffFailure, ToolCall};
 
+struct ToolUpdate<'a, B: Backend> {
+    title: Option<B::Input<'a>>,
+    args: Option<B::Input<'a>>,
+    prompt: Option<B::Input<'a>>,
+    diffs: Option<B::DiffsInput<'a>>,
+    parent: Option<B::Input<'a>>,
+    presentation: Option<B::PresentationInput<'a>>,
+}
+
+impl<B: Backend> Default for ToolUpdate<'_, B> {
+    fn default() -> Self {
+        Self {
+            title: None,
+            args: None,
+            prompt: None,
+            diffs: None,
+            parent: None,
+            presentation: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Buffer<Text> {
     pub first_seq: Option<u64>,
@@ -490,7 +512,7 @@ impl<B: Backend> Core<B> {
                 let mut changes = if known {
                     self.backend.changes()
                 } else {
-                    self.ensure_tool_start(tool_call_id, None, None, None, completed_at, None)?
+                    self.ensure_tool_start(tool_call_id, &ToolUpdate::default(), completed_at)?
                 };
                 self.turn_has_output = true;
                 let mut row = self.completion_row(seq, tool_call_id, is_error, content)?;
@@ -514,7 +536,20 @@ impl<B: Backend> Core<B> {
                 prompt,
                 started_at,
                 diffs,
-            } => self.on_tool_updated(tool_call_id, title, args_preview, prompt, started_at, diffs),
+                parent_tool_call_id,
+                tool_presentation,
+            } => self.on_tool_updated(
+                tool_call_id,
+                ToolUpdate {
+                    title,
+                    args: args_preview,
+                    prompt,
+                    diffs: diffs.filter(|value| !value.is_empty()),
+                    parent: parent_tool_call_id,
+                    presentation: tool_presentation,
+                },
+                started_at,
+            ),
             View::ElicitationRequested { tool_call_id } => {
                 let Some(id) = tool_call_id else {
                     return Ok(self.backend.changes());
@@ -868,11 +903,8 @@ impl<B: Backend> Core<B> {
     fn on_tool_updated<'a>(
         &mut self,
         id: B::Input<'a>,
-        title: Option<B::Input<'a>>,
-        args: Option<B::Input<'a>>,
-        prompt: Option<B::Input<'a>>,
+        update: ToolUpdate<'a, B>,
         started_at: Option<Timestamp>,
-        diffs: Option<B::DiffsInput<'a>>,
     ) -> Result<B::Changes, B::Error> {
         let terminal = self
             .tools
@@ -883,33 +915,36 @@ impl<B: Backend> Core<B> {
         {
             return Ok(self.backend.changes());
         }
-        let diffs = diffs.filter(|value| !value.is_empty());
-        let synthesized = self.ensure_tool_start(
-            id,
-            title,
-            args,
-            prompt,
-            started_at.unwrap_or_else(|| self.clock()),
-            diffs,
-        )?;
+        let mut synthesized =
+            self.ensure_tool_start(id, &update, started_at.unwrap_or_else(|| self.clock()))?;
         if !synthesized.is_empty() {
+            if let Some(parent) = update.parent {
+                let index = self.find_tool_start(id)?.expect("tool start exists");
+                let backend = &self.backend;
+                let delta = self.rows.update(index, |row| {
+                    let tool = row.tool.as_mut().expect("tool start carries its payload");
+                    tool.parent_tool_call_id = Some(backend.retain(parent)?);
+                    Ok(patch::<B>(row))
+                })?;
+                synthesized.push(delta)?;
+            }
             return Ok(synthesized);
         }
         let index = self.find_tool_start(id)?.expect("tool start exists");
         let backend = &self.backend;
         let delta = self.rows.update(index, |row| {
-            if let Some(title) = title {
+            if let Some(title) = update.title {
                 backend.replace(&mut row.text, title)?;
             }
             if let Some(tool) = row.tool.as_mut() {
-                if let Some(title) = title {
+                if let Some(title) = update.title {
                     backend.replace(&mut tool.name, title)?;
                 }
-                if let Some(args) = args {
-                    if prompt.is_some()
+                if let Some(args) = update.args {
+                    if update.prompt.is_some()
                         || !backend.ends_with(args, crate::acp::state::ARGS_CUT_MARKER)?
                     {
-                        match prompt {
+                        match update.prompt {
                             Some(value) => match tool.prompt.as_mut() {
                                 Some(stored) => backend.replace(stored, value)?,
                                 None => tool.prompt = Some(backend.retain(value)?),
@@ -922,8 +957,18 @@ impl<B: Backend> Core<B> {
                 if let Some(started_at) = started_at {
                     tool.started_at = started_at;
                 }
-                if let Some(diffs) = diffs {
+                if let Some(diffs) = update.diffs {
                     tool.diffs = backend.retain_diffs(diffs)?;
+                }
+                if tool.parent_tool_call_id.is_none() {
+                    tool.parent_tool_call_id = update
+                        .parent
+                        .map(|value| backend.retain(value))
+                        .transpose()?;
+                }
+                if let Some(presentation) = update.presentation {
+                    tool.tool_presentation = backend
+                        .merge_presentation(Some(presentation), tool.tool_presentation.as_ref())?;
                 }
             }
             Ok(patch::<B>(row))
@@ -934,11 +979,8 @@ impl<B: Backend> Core<B> {
     fn ensure_tool_start<'a>(
         &mut self,
         id: B::Input<'a>,
-        name: Option<B::Input<'a>>,
-        args: Option<B::Input<'a>>,
-        prompt: Option<B::Input<'a>>,
+        update: &ToolUpdate<'a, B>,
         started_at: Timestamp,
-        diffs: Option<B::DiffsInput<'a>>,
     ) -> Result<B::Changes, B::Error> {
         if self.find_tool_start(id)?.is_some() {
             return Ok(self.backend.changes());
@@ -947,20 +989,28 @@ impl<B: Backend> Core<B> {
         self.turn_has_output = true;
         let tool = ToolCall {
             id: self.backend.retain(id)?,
-            name: match name.filter(|name| self.backend.input_len(*name) != 0) {
+            name: match update
+                .title
+                .filter(|name| self.backend.input_len(*name) != 0)
+            {
                 Some(name) => self.backend.retain(name)?,
                 None => self.backend.text(&[Part::Literal("tool call")])?,
             },
             kind: self.backend.text(&[Part::Literal("other")])?,
-            args_preview: match args {
+            args_preview: match update.args {
                 Some(args) => self.backend.retain(args)?,
                 None => self.backend.empty_text(),
             },
-            prompt: prompt.map(|value| self.backend.retain(value)).transpose()?,
+            prompt: update
+                .prompt
+                .map(|value| self.backend.retain(value))
+                .transpose()?,
             started_at,
             parent_tool_call_id: None,
             memory_recall: None,
-            diffs: diffs
+            tool_presentation: self.backend.merge_presentation(update.presentation, None)?,
+            diffs: update
+                .diffs
                 .map(|value| self.backend.retain_diffs(value))
                 .transpose()?
                 .unwrap_or_default(),
@@ -1056,11 +1106,8 @@ impl<B: Backend> Core<B> {
                 if self.prior_rows_unseen {
                     let started = self.ensure_tool_start(
                         self.backend.borrow(&id),
-                        None,
-                        None,
-                        None,
+                        &ToolUpdate::default(),
                         now.expect("sweep timestamp"),
-                        None,
                     )?;
                     for delta in started.into_iter() {
                         changes.push(delta?)?;

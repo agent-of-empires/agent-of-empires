@@ -19,8 +19,6 @@ export const CLAUDE_PROFILE = makeAgentProfile({
   mcp_title_separator: ": ",
   special_titles: {
     skill_names: ["skill", "claude-skill"],
-    schedule_names: ["ScheduleWakeup", "CronCreate", "CronList", "CronDelete"],
-    harness_names: ["ToolSearch", "Monitor", "TaskStop", "SendMessage"],
     workflow_names: ["Workflow"],
   },
   memory_path_regex: "/\\.claude/projects/[^/]+/memory/.*\\.md$",

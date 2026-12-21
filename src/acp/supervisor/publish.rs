@@ -190,8 +190,8 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 
     /// Record a prompt the daemon withheld, so the transcript offers it again.
-    /// True only once the rejection is stored.
-    /// Stores `attachments` under the rejection's seq so a retry can reload them.
+    /// True only once the rejection is stored. Copies of `attachments` are stored under
+    /// fresh ids and the rejection's seq, so each rejection owns what its Retry reloads.
     pub fn publish_prompt_rejected(
         &self,
         session_id: &str,
@@ -199,6 +199,13 @@ impl<S: BroadcastSink> Supervisor<S> {
         text: String,
         attachments: &[AttachmentBlob],
     ) -> bool {
+        let attachments: &[AttachmentBlob] = &attachments
+            .iter()
+            .map(|blob| AttachmentBlob {
+                id: uuid::Uuid::new_v4().to_string(),
+                ..blob.clone()
+            })
+            .collect::<Vec<_>>();
         let event = Event::PromptRejected {
             reason: reason.to_string(),
             text,

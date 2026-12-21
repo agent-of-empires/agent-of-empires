@@ -218,6 +218,7 @@ async fn retained_blocks_preserve_groups_output_precedence_and_elicitation_remov
                 started_at: at,
                 parent_tool_call_id: None,
                 memory_recall: None,
+                tool_presentation: None,
                 diffs: Vec::new(),
             },
         },
@@ -557,6 +558,7 @@ async fn malformed_incompatibility_does_not_stop_a_retained_tool() {
             started_at: crate::time::Timestamp::from_unix_secs(100).unwrap(),
             parent_tool_call_id: None,
             memory_recall: None,
+            tool_presentation: None,
             diffs: Vec::new(),
         };
         store
@@ -827,6 +829,7 @@ async fn malformed_retained_events_preserve_valid_output_and_report_incompletene
                 started_at: at,
                 parent_tool_call_id: None,
                 memory_recall: None,
+                tool_presentation: None,
                 diffs: Vec::new(),
             },
         },

@@ -104,7 +104,7 @@ impl Context {
     pub fn list_length(&self, list: List) -> io::Result<u64> {
         Ok(self.check_list(list)?.length)
     }
-    fn list(&self, value: ValueRef) -> io::Result<List> {
+    pub fn list(&self, value: ValueRef) -> io::Result<List> {
         let node = self.arena.node(&self.store, value)?;
         if node.kind != Kind::Array {
             return Err(invalid("JSON array expected"));
@@ -214,6 +214,8 @@ impl Backend for Disk {
     type Input<'a> = TextRef;
     type Recall = ValueRef;
     type RecallInput<'a> = ValueRef;
+    type Presentation = ValueRef;
+    type PresentationInput<'a> = ValueRef;
     type Diffs = List;
     type DiffsInput<'a> = List;
     type Output = List;
@@ -382,6 +384,26 @@ impl Backend for Disk {
     }
     fn borrow_recall(&self, value: &ValueRef) -> ValueRef {
         *value
+    }
+    fn borrow_presentation(&self, value: &ValueRef) -> ValueRef {
+        *value
+    }
+    fn merge_presentation(
+        &self,
+        incoming: Option<ValueRef>,
+        previous: Option<&ValueRef>,
+    ) -> io::Result<Option<ValueRef>> {
+        let Some(incoming) = incoming else {
+            return Ok(previous.copied());
+        };
+        if let Some(&previous) = previous {
+            if self.0.presentation_is_synthesized(incoming)?
+                && !self.0.presentation_is_synthesized(previous)?
+            {
+                return Ok(Some(previous));
+            }
+        }
+        Ok(Some(incoming))
     }
     fn borrow_diffs(&self, value: &List) -> List {
         *value

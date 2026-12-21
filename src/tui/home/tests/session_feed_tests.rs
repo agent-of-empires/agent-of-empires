@@ -1135,6 +1135,8 @@ fn restart_attachment_waits_for_its_receipt_and_lifecycle_generation() {
                 revision: 3
             },
             outcome: RestartOutcome {
+                prior_session_id: None,
+                resume_command: None,
                 lifecycle_generation: 5,
                 profile: receipt_profile.into(),
                 target: Some(TerminalTarget {

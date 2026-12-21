@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use super::elicitations::ElicitationAnswer;
 use super::state::{
     payload_is_empty, DiffComment, Event, PayloadCollection, PromptHandoffFailure, ToolCall,
-    ToolOutputBlock,
+    ToolOutputBlock, ToolPresentation,
 };
 use crate::daemon::PromptAttachmentRef;
 
@@ -192,7 +192,7 @@ impl RetainedTranscriptBuilder {
 pub use reducer::TranscriptPrefixState;
 
 /// Rebuild stored rungs when the prefix representation or fold changes.
-pub const TRANSCRIPT_FOLD_VERSION: u32 = 8;
+pub const TRANSCRIPT_FOLD_VERSION: u32 = 9;
 
 pub use reducer::TranscriptGrouping;
 
@@ -397,6 +397,7 @@ fn placeholder_start(row: &TranscriptRow) -> Option<TranscriptRow> {
         started_at: row.at,
         parent_tool_call_id: None,
         memory_recall: None,
+        tool_presentation: None,
         diffs: Vec::new(),
     });
     start.unprompted_turn = row.unprompted_turn;
@@ -451,6 +452,11 @@ pub fn prepend_transcript_rows(rows: &mut Vec<TranscriptRow>, older: Vec<Transcr
         // The placeholder carries the completion time, which would zero the duration.
         let mut merged = merge_tool_start(prev_tool, start);
         merged.started_at = start.started_at;
+        // The newer header wins; the older page's start is the earlier frame.
+        merged.tool_presentation = ToolPresentation::merged(
+            prev_tool.tool_presentation.as_ref(),
+            start.tool_presentation.as_ref(),
+        );
         let mut row = prev.clone();
         row.text = merged.name.clone();
         row.at = merged.started_at;
@@ -562,6 +568,7 @@ mod tests {
             started_at: at(100),
             parent_tool_call_id: None,
             memory_recall: None,
+            tool_presentation: None,
             diffs: Vec::new(),
         }
     }
@@ -749,7 +756,31 @@ mod tests {
             args_preview: args.map(Into::into),
             started_at: None,
             diffs,
+            parent_tool_call_id: None,
+            tool_presentation: None,
         }
+    }
+
+    #[test]
+    fn updated_parent_survives_a_synthesized_tool_start() {
+        let mut m = TranscriptModel::new();
+        let event = Event::ToolCallUpdated {
+            tool_call_id: "t1".into(),
+            title: Some("Bash".into()),
+            args_preview: None,
+            prompt: None,
+            started_at: None,
+            diffs: None,
+            parent_tool_call_id: Some("p1".into()),
+            tool_presentation: None,
+        };
+        let deltas = m.apply_event(1, &event);
+        let parent_of = |r: &TranscriptRow| r.tool.as_ref().unwrap().parent_tool_call_id.clone();
+        assert_eq!(parent_of(&m.rows()[0]).as_deref(), Some("p1"));
+        let Some(TranscriptDelta::Patch { row, .. }) = deltas.last() else {
+            panic!("expected a trailing patch: {deltas:?}");
+        };
+        assert_eq!(parent_of(row).as_deref(), Some("p1"));
     }
 
     fn content(id: &str, text: &str) -> Event {
@@ -960,6 +991,8 @@ mod tests {
                 prompt: None,
                 started_at: None,
                 diffs: None,
+                parent_tool_call_id: None,
+                tool_presentation: None,
             }),
             vec![
                 caps.clone(),

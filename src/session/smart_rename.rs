@@ -1261,12 +1261,17 @@ fn prepare_terminal_rename(
     let tmux = crate::tmux::Session::new(session_id, &instance.title)?;
     let detect_tool =
         crate::tmux::status_rules::detection_tool(profile, &instance.tool, &instance.detect_as);
-    if let Ok(content) = tmux.capture_pane(50) {
-        if crate::tmux::detect_status_from_content_in(profile, &content, &detect_tool)
-            == crate::session::Status::Running
-        {
-            return Ok(None);
-        }
+    // The poller's plan, so a hook or a declared rule reads as it does there; a tool without a
+    // manifest keeps the pane-only read.
+    let running = match instance.detect_pane_now(profile, &tmux, None, None) {
+        Some((status, _)) => status == Some(crate::session::Status::Running),
+        None => tmux.capture_pane(50).is_ok_and(|content| {
+            crate::tmux::detect_status_from_content_for(&instance, profile, &content, &detect_tool)
+                == crate::session::Status::Running
+        }),
+    };
+    if running {
+        return Ok(None);
     }
     let Some(context) = capture_terminal_context(&tmux, &detect_tool) else {
         tracing::debug!(target: "smart_rename", session = %session_id, "terminal skip: unusable pane capture");

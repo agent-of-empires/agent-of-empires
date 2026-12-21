@@ -166,6 +166,8 @@ pub struct ToolCallRow {
     /// apply_patch tools). When non-empty the renderer prefers these over
     /// the compact diff derived from `old_string`/`new_string` args.
     pub diffs: Vec<DiffPreview>,
+    /// Header the agent or its profile supplied; replaces the raw name and target.
+    pub presentation: Option<crate::acp::state::ToolPresentation>,
     pub completed: Option<ToolCompletion>,
 }
 
@@ -587,6 +589,7 @@ mod tests {
             started_at: Timestamp::now(),
             parent_tool_call_id: None,
             memory_recall: None,
+            tool_presentation: None,
             diffs: Vec::new(),
         }
     }

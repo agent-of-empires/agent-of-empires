@@ -1699,6 +1699,7 @@ async fn queued_explicit_work_follows_a_failed_prompt_but_not_a_failed_runtime()
                         started_at: crate::time::Timestamp::now(),
                         parent_tool_call_id: None,
                         memory_recall: None,
+                        tool_presentation: None,
                         diffs: Vec::new(),
                     },
                     Vec::new(),

@@ -80,7 +80,10 @@ export function TerminalComposeSheet({
     ta.style.height = `${ta.scrollHeight}px`;
   }, []);
 
+  // The text the sheet last took. An edit dictation took back is still in the textarea, never in the draft.
+  const shown = useRef(opened.text);
   const changed = (value: string, kept = setComposeDraft(draftKey, value)) => {
+    shown.current = value;
     setStored(kept);
     setEmpty(!value.trim());
     setRefused(null);
@@ -95,11 +98,10 @@ export function TerminalComposeSheet({
       write: (text, caret) => {
         const ta = textRef.current;
         if (!ta) return;
-        const shown = ta.value;
         ta.value = text;
         ta.setSelectionRange(caret, caret);
         // Dictation writes late: a newer draft another tab stored meanwhile stays stored.
-        changed(text, setComposeDraftIfHeld(draftKey, text, shown));
+        changed(text, setComposeDraftIfHeld(draftKey, text, shown.current));
         ta.scrollTop = ta.scrollHeight;
       },
     },

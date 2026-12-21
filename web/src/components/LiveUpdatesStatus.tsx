@@ -116,8 +116,7 @@ function CompactStatus({ rootRef, onReconnect, onDismiss }: LiveUpdatesStatusPro
           role="dialog"
           aria-label={TEXT}
           data-owns-escape="open"
-          // The floating phone header passes taps through everything but its buttons and menus; this is neither.
-          className={`${MENU} ${MENU_PHONE} pointer-events-auto absolute right-0 top-full mt-1 z-50 flex w-max max-w-[calc(100vw-4rem)] flex-wrap items-center justify-end gap-2 px-3 text-[13px] md:text-body text-text-primary`}
+          className={`${MENU} ${MENU_PHONE} absolute right-0 top-full mt-1 z-50 flex w-max max-w-[calc(100vw-4rem)] flex-wrap items-center justify-end gap-2 px-3 text-[13px] md:text-body text-text-primary`}
         >
           <span className="whitespace-nowrap">{TEXT}</span>
           <button type="button" onClick={act(onReconnect)} className={BUTTON_INLINE}>

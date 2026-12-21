@@ -23,7 +23,7 @@ export function TerminalConnectionBanners({ banner, onRetry, onRestart }: Props)
   };
   if (banner === "exited") {
     return (
-      <div className="max-md:mt-[var(--phone-overlay-top,0px)] bg-status-error/10 border-b border-status-error/30 px-4 py-1.5 flex items-center gap-2 shrink-0">
+      <div className="bg-status-error/10 border-b border-status-error/30 px-4 py-1.5 flex items-center gap-2 shrink-0">
         <span className="text-xs md:text-meta text-status-error">Agent exited</span>
         {onRestart && (
           <button
@@ -42,14 +42,14 @@ export function TerminalConnectionBanners({ banner, onRetry, onRestart }: Props)
   }
   if (banner === "reconnecting") {
     return (
-      <div className="max-md:mt-[var(--phone-overlay-top,0px)] bg-status-waiting/15 border-b border-status-waiting/30 px-4 py-1.5 flex items-center gap-2 shrink-0">
+      <div className="bg-status-waiting/15 border-b border-status-waiting/30 px-4 py-1.5 flex items-center gap-2 shrink-0">
         <span className="text-xs md:text-meta text-status-waiting">Reconnecting…</span>
       </div>
     );
   }
   if (banner === "lost") {
     return (
-      <div className="max-md:mt-[var(--phone-overlay-top,0px)] bg-status-error/10 border-b border-status-error/30 px-4 py-1.5 flex items-center gap-2 shrink-0">
+      <div className="bg-status-error/10 border-b border-status-error/30 px-4 py-1.5 flex items-center gap-2 shrink-0">
         <span className="text-xs md:text-meta text-status-error">Connection lost</span>
         <button type="button" onClick={onRetry} className={BUTTON_INLINE}>
           Retry

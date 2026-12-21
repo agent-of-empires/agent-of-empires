@@ -165,8 +165,9 @@ struct ToolExtra {
     recall: Option<ValueRef>,
     diffs: List,
     prompt: Option<TextRef>,
+    presentation: Option<ValueRef>,
 }
-record!(ToolExtra { parent: Option<TextRef>, recall: Option<ValueRef>, diffs: List, prompt: Option<TextRef> });
+record!(ToolExtra { parent: Option<TextRef>, recall: Option<ValueRef>, diffs: List, prompt: Option<TextRef>, presentation: Option<ValueRef> });
 
 pub struct Owned<T>(pub T);
 impl<T> Deref for Owned<T> {
@@ -230,6 +231,7 @@ impl RowArena {
                 started_at: tool.at.0,
                 parent_tool_call_id: extra.parent,
                 memory_recall: extra.recall,
+                tool_presentation: extra.presentation,
                 diffs: extra.diffs,
             })
         } else {
@@ -354,6 +356,7 @@ impl RowArena {
                     recall: tool.memory_recall,
                     diffs: tool.diffs,
                     prompt: tool.prompt,
+                    presentation: tool.tool_presentation,
                 },
             )?;
         }

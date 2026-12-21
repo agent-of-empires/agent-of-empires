@@ -10,15 +10,24 @@ use super::reducer::ToolLifecycle;
 use super::{DiffCommentsPayload, TranscriptDelta, TranscriptRow, UnfinishedToolOutput};
 use crate::acp::{
     elicitations::ElicitationAnswer,
-    state::{DiffComment, DiffPreview, MemoryRecall, PayloadCollection, ToolCall, ToolOutputBlock},
+    state::{
+        DiffComment, DiffPreview, MemoryRecall, PayloadCollection, ToolCall, ToolOutputBlock,
+        ToolPresentation,
+    },
 };
 use crate::daemon::PromptAttachmentRef;
 
-pub type ToolOf<B> = ToolCall<<B as Backend>::Text, <B as Backend>::Recall, <B as Backend>::Diffs>;
+pub type ToolOf<B> = ToolCall<
+    <B as Backend>::Text,
+    <B as Backend>::Recall,
+    <B as Backend>::Diffs,
+    <B as Backend>::Presentation,
+>;
 pub type InputTool<'a, B> = ToolCall<
     <B as Backend>::Input<'a>,
     <B as Backend>::RecallInput<'a>,
     <B as Backend>::DiffsInput<'a>,
+    <B as Backend>::PresentationInput<'a>,
 >;
 pub type RowOf<B> = TranscriptRow<
     <B as Backend>::Text,
@@ -130,6 +139,8 @@ pub trait Backend: Sized + 'static {
     type Input<'a>: Copy;
     type Recall: Clone;
     type RecallInput<'a>: Copy;
+    type Presentation: Clone;
+    type PresentationInput<'a>: Copy;
     type Diffs: Clone + Default + PayloadCollection;
     type DiffsInput<'a>: Copy + PayloadCollection;
     type Output: Clone + Default + PayloadCollection;
@@ -179,6 +190,13 @@ pub trait Backend: Sized + 'static {
     fn contains<'a>(&self, value: Self::Input<'a>, needle: &str) -> Result<bool, Self::Error>;
     fn writer(&self, capacity_hint: u64) -> Self::Writer<'_>;
     fn borrow_recall<'a>(&self, value: &'a Self::Recall) -> Self::RecallInput<'a>;
+    fn borrow_presentation<'a>(&self, value: &'a Self::Presentation)
+        -> Self::PresentationInput<'a>;
+    fn merge_presentation(
+        &self,
+        incoming: Option<Self::PresentationInput<'_>>,
+        previous: Option<&Self::Presentation>,
+    ) -> Result<Option<Self::Presentation>, Self::Error>;
     fn borrow_diffs<'a>(&self, value: &'a Self::Diffs) -> Self::DiffsInput<'a>;
     fn retain_recall<'a>(&self, value: Self::RecallInput<'a>) -> Result<Self::Recall, Self::Error>;
     fn retain_diffs<'a>(&self, value: Self::DiffsInput<'a>) -> Result<Self::Diffs, Self::Error>;
@@ -249,6 +267,10 @@ pub trait Backend: Sized + 'static {
                 .memory_recall
                 .as_ref()
                 .map(|value| self.borrow_recall(value)),
+            tool_presentation: value
+                .tool_presentation
+                .as_ref()
+                .map(|value| self.borrow_presentation(value)),
             diffs: self.borrow_diffs(&value.diffs),
         }
     }
@@ -269,6 +291,7 @@ pub trait Backend: Sized + 'static {
                 .memory_recall
                 .map(|value| self.retain_recall(value))
                 .transpose()?,
+            tool_presentation: self.merge_presentation(value.tool_presentation, None)?,
             diffs: self.retain_diffs(value.diffs)?,
         })
     }
@@ -309,6 +332,8 @@ pub trait Backend: Sized + 'static {
                 Some(recall) => Some(self.retain_recall(recall)?),
                 None => prev.memory_recall.clone(),
             },
+            tool_presentation: self
+                .merge_presentation(value.tool_presentation, prev.tool_presentation.as_ref())?,
             diffs: if !value.diffs.is_empty() {
                 self.retain_diffs(value.diffs)?
             } else {
@@ -360,6 +385,8 @@ impl Backend for Memory {
     type Input<'a> = &'a str;
     type Recall = MemoryRecall;
     type RecallInput<'a> = &'a MemoryRecall;
+    type Presentation = ToolPresentation;
+    type PresentationInput<'a> = &'a ToolPresentation;
     type Diffs = Vec<DiffPreview>;
     type DiffsInput<'a> = &'a [DiffPreview];
     type Output = Vec<ToolOutputBlock>;
@@ -448,6 +475,16 @@ impl Backend for Memory {
     }
     fn borrow_recall<'a>(&self, value: &'a MemoryRecall) -> &'a MemoryRecall {
         value
+    }
+    fn borrow_presentation<'a>(&self, value: &'a ToolPresentation) -> &'a ToolPresentation {
+        value
+    }
+    fn merge_presentation(
+        &self,
+        incoming: Option<&ToolPresentation>,
+        previous: Option<&ToolPresentation>,
+    ) -> Result<Option<ToolPresentation>, Infallible> {
+        Ok(ToolPresentation::merged(incoming, previous))
     }
     fn borrow_diffs<'a>(&self, value: &'a Vec<DiffPreview>) -> &'a [DiffPreview] {
         value

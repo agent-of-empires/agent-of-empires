@@ -21,6 +21,6 @@ Core read each adapter's private `_meta` directly (`_meta.claudeCode.*`, `_claud
 
 ## Consequences
 
-- Adding a primitive bumps the primitive schema version, and core speaks only the current one; removing one is breaking.
+- Adding a primitive or a field bumps the primitive schema version. Core speaks the current version and still accepts the one before it, so a proxy can upgrade after core; removing one is breaking.
 - Agent-specific behavior can move out of core one primitive at a time.
 - Direct filesystem access by a proxy is same-user trust, the same boundary as plugin report files. A narrow core filesystem service is the upgrade path if plugin sandboxing lands.

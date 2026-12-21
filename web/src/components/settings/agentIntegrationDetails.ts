@@ -38,7 +38,7 @@ const PROFILE_FLAGS: [keyof PluginAgentProfile, string][] = [
   ["mobile_monitor_only", "mobile monitor only"],
 ];
 const CARD_KINDS = ["execute", "read", "edit", "delete", "search", "fetch", "think"] as const;
-const TITLE_KINDS = ["skill", "schedule", "harness", "workflow"] as const;
+const TITLE_KINDS = ["skill", "workflow"] as const;
 
 function profileDetails(profile: PluginAgentProfile): string[] {
   const flags = PROFILE_FLAGS.filter(([key]) => profile[key]).map(([, label]) => label);
@@ -95,6 +95,7 @@ export function agentIntegrationDetails(agent: PluginAgentIntegration, sandboxRe
     if (launch.model_flag) flags.push(`model ${launch.model_flag}`);
     if (launch.session_name_flag) flags.push(`session name ${launch.session_name_flag}`);
     if (launch.oneshot_cheap_model) flags.push(`cheap model ${launch.oneshot_cheap_model}`);
+    if (launch.resume_command) flags.push(`resume command ${launch.resume_command}`);
     if (launch.oneshot_flag_takes_prompt) flags.push("oneshot flag takes the prompt");
     if (launch.yolo) {
       flags.push(
@@ -117,6 +118,22 @@ export function agentIntegrationDetails(agent: PluginAgentIntegration, sandboxRe
         `launch environment: ${launchEnv.map(([key, value]) => `${key}=${displayEnvValue(value)}`).join(", ")}`,
       );
     if (launch.aliases?.length) details.push(`aliases: ${launch.aliases.join(", ")}`);
+    const argv = launch.managed_argv;
+    if (argv) {
+      for (const [label, list] of [
+        ["managed value options", argv.value_options],
+        ["managed switches", argv.switches],
+        ["managed refused subcommands", argv.forbidden_subcommands],
+        ["Session selectors, which pick the conversation instead of AoE", argv.selector_flags],
+      ] as const) {
+        if (list?.length) details.push(`${label}: ${list.join(", ")}`);
+      }
+      const disabling = [
+        ...(argv.hook_disabling ?? []),
+        ...(argv.hook_disabling_unless ?? []).map((rule) => `${rule.option} without ${rule.contains}`),
+      ];
+      if (disabling.length > 0) details.push(`Disables AoE session hooks: ${disabling.join(", ")}`);
+    }
     if (launch.resume) {
       const resume =
         launch.resume.kind === "flag"

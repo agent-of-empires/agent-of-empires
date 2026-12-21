@@ -82,6 +82,32 @@ impl<'a> Object<'a> {
 }
 
 impl Context {
+    pub(super) fn presentation_is_synthesized(&self, value: ValueRef) -> io::Result<bool> {
+        Object::new(self, value)?.boolean("synthesized", Some(false))
+    }
+
+    fn tool_presentation(&self, event: &Object<'_>) -> io::Result<Option<ValueRef>> {
+        let value = event.optional("tool_presentation")?;
+        if let Some(value) = value {
+            let presentation = Object::new(self, value)?;
+            for field in ["icon", "label", "primary"] {
+                presentation.optional_text(field)?;
+            }
+            if let Some(role) = presentation.optional_text("role")? {
+                if !self.text_is(role, "todo_list")? && !self.text_is(role, "workflow")? {
+                    return Err(invalid("unknown retained tool role"));
+                }
+            }
+            for field in ["chips", "omit_args"] {
+                self.each(presentation.list(field)?, |value| {
+                    self.text(value).map(|_| ())
+                })?;
+            }
+            presentation.boolean("synthesized", Some(false))?;
+        }
+        Ok(value)
+    }
+
     pub fn event(&self, value: ValueRef) -> io::Result<View<'_, Disk>> {
         let node = self.arena.node(&self.store, value)?;
         let (name, payload) = match node.kind {
@@ -140,6 +166,7 @@ impl Context {
                     started_at: tool.date("started_at")?,
                     parent_tool_call_id: tool.optional_text("parent_tool_call_id")?,
                     memory_recall,
+                    tool_presentation: self.tool_presentation(&tool)?,
                     diffs,
                 },
             });
@@ -181,6 +208,8 @@ impl Context {
                 prompt: object.optional_text("prompt")?,
                 started_at: object.optional_date("started_at")?,
                 diffs,
+                parent_tool_call_id: object.optional_text("parent_tool_call_id")?,
+                tool_presentation: self.tool_presentation(&object)?,
             });
         }
         if is("UserPromptSent")? {

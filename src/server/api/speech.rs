@@ -16,6 +16,8 @@ use crate::daemon::ApiErrorCode;
 use crate::server::speech::{self, ConnectRequest, Connection, Provider, SignIn, SpeechError};
 
 const HINTS_HEADER: &str = "aoe-speech-hints";
+/// The provider the recording began with.
+const PROVIDER_HEADER: &str = "aoe-speech-provider";
 
 impl IntoResponse for SpeechError {
     fn into_response(self) -> Response {
@@ -153,6 +155,16 @@ pub async fn transcribe_speech(headers: HeaderMap, wav: Bytes) -> Response {
         Ok(connection) => connection,
         Err(response) => return response,
     };
+    // Which sound a Client sends depends on what the provider bills, so a switch must not redirect it.
+    if headers
+        .get(PROVIDER_HEADER)
+        .is_some_and(|began| began.to_str().ok() != json!(connection.provider).as_str())
+    {
+        return api_error_with_code_header(
+            ApiErrorCode::SpeechChanged,
+            "The Speech server was changed during the recording. Try again to use the new one",
+        );
+    }
     match speech::transcribe(&connection, wav.to_vec(), &hints).await {
         Ok(text) => Json(json!({ "text": text })).into_response(),
         Err(e) => e.into_response(),
