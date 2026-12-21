@@ -161,7 +161,7 @@ export function saveOwnDraft(sessionId: string, text: string, late = false): voi
     if (!late) return;
     if (text) yielded.set(sessionId, { text, over: stored });
     else yielded.delete(sessionId);
-    return;
+    return notify(sessionId);
   }
   setDraft(sessionId, text);
 }
@@ -171,9 +171,10 @@ export function saveOwnDraft(sessionId: string, text: string, late = false): voi
 export function clearSentDraft(sessionId: string): void {
   yielded.delete(sessionId);
   const own = synced.get(sessionId);
-  if (own === undefined || getDraft(sessionId) === own) setDraft(sessionId, "");
+  if (own === undefined || getDraft(sessionId) === own) return void setDraft(sessionId, "");
   // Not this tab's to clear: the empty box then saves nothing over it.
-  else synced.set(sessionId, "");
+  synced.set(sessionId, "");
+  notify(sessionId);
 }
 
 export function clearDraft(sessionId: string): void {
@@ -446,6 +447,8 @@ async function sweepOrphanAttachmentRecords(activeSessionIds: ReadonlySet<string
 export function hasDraft(sessionId: string): boolean {
   const v = safeGetItem(draftKey(sessionId));
   if (v !== null && v.length > 0) return true;
+  // Dictated text this tab kept over another tab's draft, which that tab may have sent since.
+  if (yielded.get(sessionId)?.over === (v ?? "")) return true;
   // Attachment-only drafts are unsent work too.
   return hasDraftAttachments(sessionId);
 }

@@ -38,6 +38,12 @@ export function useDictation(
   { hints, enabled, scope = null }: { hints: string[]; enabled: boolean; scope?: string | null },
 ) {
   const [phase, setPhase] = useState<keyof typeof STATUS>("idle");
+  // The phase as of now, for callbacks that outlive the render they came from.
+  const now = useRef<keyof typeof STATUS>("idle");
+  const enter = (next: keyof typeof STATUS) => {
+    now.current = next;
+    setPhase(next);
+  };
   const [problem, setProblem] = useState<{ text: string; retry: boolean } | null>(null);
   // Unknown counts as set up, so the first tap records at once; the Daemon's refusal then opens the form.
   const [configured, setConfigured] = useState(true);
@@ -72,7 +78,7 @@ export function useDictation(
     recorder.current = null;
     transcribe.current = null;
     setProblem(null);
-    setPhase("idle");
+    enter("idle");
   };
   useEffect(() => {
     if (!enabled) return;
@@ -127,11 +133,11 @@ export function useDictation(
   const finish = async () => {
     if (!transcribe.current) return;
     setProblem(null);
-    setPhase("finishing");
+    enter("finishing");
     const mine = (attempt.current = {});
     const result = await transcribe.current();
     if (attempt.current !== mine) return;
-    setPhase("idle");
+    enter("idle");
     if (!result.ok) {
       if (result.code === "speech_not_configured") {
         setConfigured(false);
@@ -151,7 +157,7 @@ export function useDictation(
     recorder.current?.cancel();
     forget();
     if (box.read().text === whole(placed.current)) box.write(original.current.text, original.current.caret);
-    setPhase("idle");
+    enter("idle");
   };
 
   const stop = () => {
@@ -159,13 +165,15 @@ export function useDictation(
     transcribe.current = recorder.current?.stop() ?? null;
     if (transcribe.current) return void finish();
     forget();
-    setPhase("idle");
+    enter("idle");
     setProblem({ text: NOTHING_HEARD, retry: false });
   };
 
   const start = async () => {
+    // Another tab may have changed the Speech server since: learn again how often to send, before the first draft.
+    void fetchSpeech().then(learn);
     setProblem(null);
-    setPhase("opening");
+    enter("opening");
     setSilent(false);
     levels.current = [];
     transcribe.current = null;
@@ -182,10 +190,10 @@ export function useDictation(
       if (attempt.current !== mine) return opened.cancel();
       recorder.current = opened;
       levels.current = opened.levels;
-      setPhase("listening");
+      enter("listening");
     } catch (e) {
       if (attempt.current !== mine) return;
-      setPhase("idle");
+      enter("idle");
       setProblem({ text: (e as Error).message, retry: false });
     }
   };
@@ -226,6 +234,8 @@ export function useDictation(
      * the draft itself is edited.
      */
     accepts,
+    /** Whether a recording or its final text is under way now, also from a callback an older render made. */
+    working: () => now.current !== "idle",
     /** The text was sent: an old problem must not offer to write into the next one. */
     sent: () => {
       transcribe.current = null;
