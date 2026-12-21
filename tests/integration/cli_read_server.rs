@@ -312,7 +312,14 @@ async fn terminal_restart_uses_the_selected_daemon_once() -> anyhow::Result<()> 
         (
             "terminal",
             "resume_failed",
-            "preserved for explicit retry",
+            "Resume failed for sid prior-id; preserved for explicit retry",
+            false,
+            1,
+        ),
+        (
+            "terminal",
+            "unsafe_resume_id",
+            "Resume failed after start committed; the conversation is preserved for explicit retry",
             false,
             1,
         ),
@@ -378,7 +385,13 @@ async fn terminal_restart_uses_the_selected_daemon_once() -> anyhow::Result<()> 
                         receipt = receipt.status(StatusCode::UNPROCESSABLE_ENTITY);
                         "{}".to_owned()
                     }
-                    "resume_failed" | "launch_indeterminate" | "session_archived" | "session_trashed" => {
+                    "resume_failed" | "unsafe_resume_id" => {
+                        receipt = receipt.status(StatusCode::CONFLICT)
+                            .header(agent_of_empires::daemon::ERROR_CODE_HEADER, "resume_failed");
+                        let sid = if mode == "resume_failed" { "prior-id" } else { "never print this\n" };
+                        json!({"resume_session_id": sid, "message": "never print this"}).to_string()
+                    }
+                    "launch_indeterminate" | "session_archived" | "session_trashed" => {
                         receipt = receipt.status(StatusCode::CONFLICT)
                             .header(agent_of_empires::daemon::ERROR_CODE_HEADER, mode);
                         "{}".to_owned()
@@ -413,6 +426,7 @@ async fn terminal_restart_uses_the_selected_daemon_once() -> anyhow::Result<()> 
             &result.stderr
         };
         assert!(output.contains(text), "{mode}: {output}");
+        assert!(!output.contains("never print this"), "{mode}: {output}");
         let requests = captured.lock().unwrap();
         assert_eq!(requests.len(), posts, "{mode}");
         if let Some((id, epoch, body)) = requests.first() {
