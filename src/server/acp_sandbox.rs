@@ -172,12 +172,24 @@ pub(crate) async fn ensure_container_for_session_with_request_env(
             &request_env,
             &mut exclusion.before_start_hook(&store),
         )?;
+        // A worker that is up owns its container: `reserve_spawn` refuses this launch, and a
+        // Terminal preflight leaves a replacement to retirement.
+        let worker_up = exclusion
+            .state
+            .acp_supervisor
+            .running_lease(&instance.id)
+            .is_some();
+        if worker_up && !instance.terminal_destination_preflight {
+            return Ok((instance.sandbox_info, exclusion));
+        }
         let provider_swap = instance
             .sandbox_info
             .as_ref()
             .is_some_and(|sandbox| sandbox.provider != instance.agent_provider);
-        // No worker runs here, so a running container with other grants can go too.
         let rebind = instance.provider_binding_stale(&*store)?;
+        if worker_up && (provider_swap || rebind) {
+            return Err(crate::session::DestinationContainerDeferred.into());
+        }
         instance.ensure_workspace_mount_is_project(&*store, provider_swap || rebind)?;
         reconcile_provider_container_with(&mut instance, &*store, rebind, |id| {
             crate::containers::DockerContainer::from_session_id(id).discard()
