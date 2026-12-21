@@ -1,4 +1,5 @@
-# Offline launch, reply, hook, trust, store, sandbox mount and credential contract; an approved plugin declaration supersedes it.
+# Offline launch, reply, hook, trust, store and sandbox mount contract; an approved plugin declaration supersedes it.
+# The credential declaration is pinned: a takeover that differs from it loses its sandbox_mounts.
 id = "aoe.claude-fallback"
 name = "Claude offline fallback"
 version = "1.0.0"
