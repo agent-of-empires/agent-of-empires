@@ -274,6 +274,19 @@ fn pinned_declared_rows(entry: &Declaration) -> Option<Vec<AgentConfigMount>> {
             return None;
         }
         let residue = CredentialResidue::for_tool(pinned.tool_name);
+        // Preserve the host copy boundary for mounts that seed a private credential.
+        // Another host filename or imported resource can resolve to the same file.
+        if residue.is_some_and(|row| !row.private_seed_files.is_empty())
+            && [
+                (&row.copy_files, &pinned.copy_files),
+                (&row.copy_dirs, &pinned.copy_dirs),
+                (&row.follow_imports_in, &pinned.follow_imports_in),
+            ]
+            .into_iter()
+            .any(|(declared, allowed)| declared.iter().any(|name| !allowed.contains(name)))
+        {
+            return None;
+        }
         let owned_name = |name: &str| {
             let is = |owned: &str| owned.eq_ignore_ascii_case(name);
             residue.is_some_and(|row| row.private_seed_files.iter().any(|file| is(file)))
@@ -1834,10 +1847,21 @@ fn seed_sandbox_dir_from(
         }
     }
 
-    for &(filename, content) in &mount.home_seed_files {
-        let path = sandbox_dir.join(filename);
-        if !path.exists() {
-            std::fs::write(&path, content)?;
+    if !mount.home_seed_files.is_empty() {
+        let output = crate::session::anchored_fs::AnchoredDir::open(&sandbox_dir)?;
+        for &(filename, content) in &mount.home_seed_files {
+            use std::os::unix::fs::PermissionsExt;
+            let path = Path::new(filename);
+            if output.entry_stat(path)?.is_some() {
+                continue;
+            }
+            output.publish_file(
+                path,
+                &mut content.as_bytes(),
+                std::fs::Permissions::from_mode(0o600),
+                false,
+                None,
+            )?;
         }
     }
 
@@ -7727,8 +7751,11 @@ sandbox = "pane_scoped"
             assert!(!row.shared_credential_files.contains(&token.as_str()));
         }
 
-        entry.sandbox_mounts[0].copy_files.push(token);
-        assert!(!sandbox_mounts_apply(&entry));
+        for rejected in [token, "unlisted.json".to_owned()] {
+            entry.sandbox_mounts[0].copy_files.push(rejected);
+            assert!(!sandbox_mounts_apply(&entry));
+            entry.sandbox_mounts[0].copy_files.pop();
+        }
     }
 
     /// A takeover cannot pin to a core row: OMP's fallback declares none, so a
