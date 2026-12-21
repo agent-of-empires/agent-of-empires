@@ -8,7 +8,7 @@ A manifest carries two independent version axes.
 
 | Key | Meaning |
 |---|---|
-| `api_version` | The manifest *schema* version. The current schema is `75`. The host rejects a manifest whose `api_version` is newer than it supports. |
+| `api_version` | The manifest *schema* version. The current schema is `78`. The host rejects a manifest whose `api_version` is newer than it supports. |
 | `aoe_version` | A semver requirement on the *host app* version, e.g. `">=1.11.0, <2.0.0"`. The host refuses to install, and skips loading, a plugin whose requirement excludes the running version. Optional; requires `api_version >= 4`. |
 
 Each key below notes the `api_version` it needs. Target the newest schema your plugin uses, and set `aoe_version` to the host range you have tested.
@@ -25,7 +25,7 @@ Schema 45 adds the page bridge method `openUrl`. The dashboard does not read the
 id = "dev.example.my-plugin"
 name = "My Plugin"
 version = "0.1.0"
-api_version = 75
+api_version = 78
 aoe_version = ">=1.11.0, <2.0.0"
 description = "What the plugin does."
 capabilities = ["runtime.worker"]
@@ -36,7 +36,7 @@ capabilities = ["runtime.worker"]
 | `id` | string | yes | Plugin id (see [Plugin id](#plugin-id)). Namespaces config, events, and action names. |
 | `name` | string | yes | Human-readable display name. |
 | `version` | string | yes | Semantic version of the plugin. |
-| `api_version` | integer | yes | Manifest schema version, `1` to `75`. |
+| `api_version` | integer | yes | Manifest schema version, `1` to `78`. |
 | `description` | string | no | Shown in plugin listings. Defaults to empty. |
 | `aoe_version` | string | no | Host-app semver requirement. Requires `api_version >= 4`. |
 | `capabilities` | array of string | no | Runtime grants the worker needs (see [Capabilities](#capabilities)). A manifest with `[runtime]` must declare `runtime.worker`. Static contributions need none; provider-native agent status and replies require `session.integration`. |
@@ -44,7 +44,7 @@ capabilities = ["runtime.worker"]
 | `screenshots` | array | no | Up to 8. Requires `api_version >= 5`. See [Screenshots](#screenshots). |
 | `suggestions` | table | no | Suggested-session sources the worker publishes. Requires `api_version >= 23` and `runtime.worker`. See [Suggested sessions](#suggested-sessions). |
 | `setting_defaults` | table | no | Overrides for core host settings, keyed by canonical path (e.g. `"theme.idle_decay_minutes"`). Resolution is user value, then plugin override, then core default. |
-| `agent_integrations` | array of tables | no | Agent tools may declare provider-native communication or optional launch metadata. Requires `api_version >= 19`; the launch, detection, and reply-fallback extensions require API 21, the session-id capture extension requires API 22, and the `hooks` and `trust` tables require API 28, the ready-markers extension requires API 31, `display_name` and `icon` require API 33, the extension-sidecar capture backend requires API 34, `profile` requires API 35, the blocked-markers extension requires API 36, the `acp` table requires API 37 and `acp.agent.provide`, `profile`'s `free_text_options` requires API 38, `detection.pane` requires API 39, and `acp.adapter_args` requires API 42, `extension` requires API 46, `launch.oneshot_flag_takes_prompt` requires API 48, `profile`'s `mcp_title_separator` requires API 49, and `launch.session_name_flag` and `launch.oneshot_cheap_model` require API 52, and a nonempty `launch.env` requires API 54, and `sandbox_mounts` requires API 55, and `profile`'s execution fields require API 57 and `acp`, and `json_named_groups` hooks, the `PreInvocation` and `PostInvocation` events and `root_conversation_id` require API 58, and `location = "home"` trust and list pointers require API 59, and `acp.profile.initial_mode` requires API 60, and `launch.capture.preassign` requires API 62, and `store` requires API 68, and `launch.resume_command` and `launch.managed_argv` require API 72, and `profile.tool_presentations` requires API 74, and `credential` and `sandbox_mounts` `rewrite_home_paths` require API 75, each with a host implementing them. Provider-native status and replies require `session.integration`. |
+| `agent_integrations` | array of tables | no | Agent tools may declare provider-native communication or optional launch metadata. Requires `api_version >= 19`; the launch, detection, and reply-fallback extensions require API 21, the session-id capture extension requires API 22, and the `hooks` and `trust` tables require API 28, the ready-markers extension requires API 31, `display_name` and `icon` require API 33, the extension-sidecar capture backend requires API 34, `profile` requires API 35, the blocked-markers extension requires API 36, the `acp` table requires API 37 and `acp.agent.provide`, `profile`'s `free_text_options` requires API 38, `detection.pane` requires API 39, and `acp.adapter_args` requires API 42, `extension` requires API 46, `launch.oneshot_flag_takes_prompt` requires API 48, `profile`'s `mcp_title_separator` requires API 49, and `launch.session_name_flag` and `launch.oneshot_cheap_model` require API 52, and a nonempty `launch.env` requires API 54, and `sandbox_mounts` requires API 55, and `profile`'s execution fields require API 57 and `acp`, and `json_named_groups` hooks, the `PreInvocation` and `PostInvocation` events and `root_conversation_id` require API 58, and `location = "home"` trust and list pointers require API 59, and `acp.profile.initial_mode` requires API 60, and `launch.capture.preassign` requires API 62, and `store` requires API 68, and `launch.resume_command` and `launch.managed_argv` require API 72, and `profile.tool_presentations` requires API 74, and `credential` and `sandbox_mounts` `rewrite_home_paths` require API 78, each with a host implementing them. Provider-native status and replies require `session.integration`. |
 | `provider_calls` | array of tables | no | Worker methods the host can call on request. Requires `api_version >= 30`, a `[runtime]` and `runtime.worker`. See [Provider calls](#provider-calls-api_version--30). |
 
 ## Agent integrations
@@ -352,7 +352,7 @@ target = "extensions/session-id.js"
 
 ### Sandbox config mounts (API 55)
 
-`[[agent_integrations.sandbox_mounts]]` declares the agent config directories a sandbox seeds into its store. It requires `api_version >= 55`, a nonblank `command` and a host implementing it. Rows are honoured only when a reserved-namespace plugin takes over a bundled tool, and each row's `host_dir` and `container_dir` must equal a row of the bundled fallback. Omitting the table, or declaring it empty, inherits the fallback rows; a non-empty array replaces them. A row never copies a credential: when any row lists a credential or home seed file name (such as `.credentials.json` or `.claude.json`, compared without regard to case) in `copy_files`, `copy_dirs`, `preserve_files` or `rewrite_home_paths.files`, the whole declaration is ignored and the fallback rows apply. A mount that declares `credential` and lists that credential's file in `rewrite_home_paths.files` is a manifest error instead. The shared credential is declared on its own; see [Agent credentials](#agent-credentials-api-75). The same holds when any row is not pinned to a fallback row. A path that is absolute, non-ASCII or has a `.` or `..` segment is a manifest error, not a fallback.
+`[[agent_integrations.sandbox_mounts]]` declares the agent config directories a sandbox seeds into its store. It requires `api_version >= 55`, a nonblank `command` and a host implementing it. Rows are honoured only when a reserved-namespace plugin takes over a bundled tool, and each row's `host_dir` and `container_dir` must equal a row of the bundled fallback. Omitting the table, or declaring it empty, inherits the fallback rows; a non-empty array replaces them. A row never copies a credential: when any row lists a credential or home seed file name (such as `.credentials.json` or `.claude.json`, compared without regard to case) in `copy_files`, `copy_dirs`, `preserve_files` or `rewrite_home_paths.files`, the whole declaration is ignored and the fallback rows apply. A mount that declares `credential` and lists that credential's file in `rewrite_home_paths.files` is a manifest error instead. The shared credential is declared on its own; see [Agent credentials](#agent-credentials-api-78). The same holds when any row is not pinned to a fallback row. A path that is absolute, non-ASCII or has a `.` or `..` segment is a manifest error, not a fallback.
 
 ```toml
 [agent_integrations.launch.container_env]
@@ -373,7 +373,7 @@ home_seed_files = [{ name = ".claude.json", seed = "claude_onboarding" }]
 - `config_dir_env_var` is a `launch.container_env` key whose value is `/root/<container_dir>`.
 - `copy_files` refresh from the host each launch. `copy_dirs` seed only while individually absent in the store. `preserve_files` is a subset of `copy_files` that is not overwritten once present. `native_state` holds guarded globs relative to the mount, where `*` is the only wildcard. `host_process_markers` and `follow_imports_in` (files whose imports are followed, such as `CLAUDE.md`) are plain names. A `copy_files` entry must not equal or sit under a `copy_dirs` entry. Each `follow_imports_in` file must be in `copy_files` and not in `preserve_files`. Every directory and name in a row is ASCII, so no name can fold onto a credential file on a case-folding filesystem. `retains_native_resume = true` on any row keeps native resume for the agent.
 - `home_seed_files` names a host-owned seed, `claude_onboarding` (`.claude.json`) or `github_credential_gitconfig` (`.sandbox-gitconfig`). `name` must be that seed's file name; the plugin never supplies content.
-- `rewrite_home_paths = { files, keys }` (API 75) rewrites, after each seed, every string that is the direct value of a key in `keys`, anywhere in each JSON file in `files` (strings inside an array or object under the key are not rewritten), that is the host home or a path under it, so it starts with `/root` instead (a sibling such as `/home/alice-other` is left alone). `files` are relative to the mount, at most 32, and never the credential file. A takeover row that omits it keeps the fallback row's. The store is writable from the container, so a file that is a symlink, sits under one, is not a regular file, is not UTF-8 JSON or is over 1 MiB is left alone.
+- `rewrite_home_paths = { files, keys }` (API 78) rewrites, after each seed, every string that is the direct value of a key in `keys`, anywhere in each JSON file in `files` (strings inside an array or object under the key are not rewritten), that is the host home or a path under it, so it starts with `/root` instead (a sibling such as `/home/alice-other` is left alone). `files` are relative to the mount, at most 32, and never the credential file. A takeover row that omits it keeps the fallback row's. The store is writable from the container, so a file that is a symlink, sits under one, is not a regular file, is not UTF-8 JSON or is over 1 MiB is left alone.
 
 Current limits of a takeover's rows, which core does not yet apply:
 
@@ -402,9 +402,9 @@ pin_per_conversation = true
 
 A host launch takes the store the conversation recorded, else `session.agent_config_dir`, else the ambient `config_dir_env`, else `<home>/<default_dir>`. The launch exports `config_dir_env` unless the store is the default one, left implicit, and `export_default` is off. A sandboxed launch always exports its isolated store.
 
-### Agent credentials (API 75)
+### Agent credentials (API 78)
 
-`[agent_integrations.credential]` declares the rotating credential every sandbox of the agent shares through one file, which the host seeds from the freshest copy and the optional sandbox login fills. It requires `api_version >= 75` and is read only through JSON pointers, so the host runs no plugin code on it.
+`[agent_integrations.credential]` declares the rotating credential every sandbox of the agent shares through one file, which the host seeds from the freshest copy and the optional sandbox login fills. It requires `api_version >= 78` and is read only through JSON pointers, so the host runs no plugin code on it.
 
 ```toml
 [agent_integrations.credential]
