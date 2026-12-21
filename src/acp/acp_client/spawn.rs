@@ -592,10 +592,19 @@ pub(super) fn spawn_subprocess(
     };
 
     // Keeps another aoe sharing the app dir from removing this version while it runs.
-    let adapter_lease = resolved
+    let version_dir = resolved
         .as_ref()
         .ok()
-        .and_then(|r| r.version_dir.as_deref())
+        .and_then(|r| r.version_dir.clone())
+        .or_else(|| {
+            crate::acp::adapters::explicit_version_dir(
+                app_dir.as_deref()?,
+                std::iter::once(config.spec.command.as_str())
+                    .chain(config.spec.args.iter().map(String::as_str)),
+            )
+        });
+    let adapter_lease = version_dir
+        .as_deref()
         .map(crate::acp::adapters::hold_version_lease)
         .transpose()
         .map_err(|e| AcpError::Spawn(format!("lease the adapter version: {e}")))?;

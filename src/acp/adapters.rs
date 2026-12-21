@@ -895,6 +895,29 @@ fn npm_ci_argv(node: &ResolvedNode, extra: &[&str]) -> Option<(PathBuf, Vec<Stri
     Some((npm, ci_flags()))
 }
 
+/// The version dir an explicit adapter path in `argv` runs from: `<root>/<binary>/<version>` under
+/// core's installs, `<root>/<plugin_id>/<agent_id>/<binary>/<version>` under a plugin's.
+pub fn explicit_version_dir<'a>(
+    app_dir: &Path,
+    argv: impl IntoIterator<Item = &'a str>,
+) -> Option<PathBuf> {
+    let core = bundled_adapters_dir(app_dir);
+    let plugin = app_dir.join("acp-worker").join("plugin-adapters");
+    argv.into_iter().find_map(|arg| {
+        [(&core, 2), (&plugin, 4)]
+            .into_iter()
+            .find_map(|(root, depth)| {
+                let rest = Path::new(arg).strip_prefix(root).ok()?;
+                let parts: Vec<_> = rest.components().take(depth).collect();
+                (parts.len() == depth
+                    && parts
+                        .iter()
+                        .all(|part| matches!(part, Component::Normal(_))))
+                .then(|| parts.iter().fold(root.clone(), |dir, part| dir.join(part)))
+            })
+    })
+}
+
 /// Hold a shared lease on `version_dir`, the version an adapter resolved to, for
 /// as long as the returned file lives. An error once cleanup has removed the
 /// version, which then must not start.
@@ -1088,6 +1111,25 @@ pub(crate) mod test_fixtures {
 mod tests {
     use super::test_fixtures::{touch_bin, write_digest};
     use super::*;
+
+    #[test]
+    fn explicit_version_dir_names_the_version_of_a_managed_path() {
+        let app = Path::new("/app");
+        let dir = |argv: &[&str]| explicit_version_dir(app, argv.iter().copied());
+        let core = "/app/acp-worker/adapter-versions/bin/v1";
+        let plugin = "/app/acp-worker/plugin-adapters/p/a/bin/v1";
+        assert_eq!(
+            dir(&[&format!("{core}/node_modules/.bin/bin")]),
+            Some(core.into())
+        );
+        assert_eq!(
+            dir(&["node", &format!("{plugin}/cli.js")]),
+            Some(plugin.into())
+        );
+        assert_eq!(dir(&["/app/acp-worker/adapter-versions/bin"]), None);
+        assert_eq!(dir(&["/app/acp-worker/plugin-adapters/p/a/bin"]), None);
+        assert_eq!(dir(&["/usr/bin/node"]), None);
+    }
 
     #[test]
     fn installation_is_current_requires_matching_digest_and_binary() {

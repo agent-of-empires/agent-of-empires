@@ -453,7 +453,21 @@ pub(super) async fn spawn_runner_detached(
     if let Some(path) = &launch_config {
         cmd.arg("--proxy-launch-config").arg(path);
     }
-    if let Some(dir) = resolved.as_ref().and_then(|r| r.version_dir.as_ref()) {
+    let explicit_version_dir = || {
+        if sandbox_argv.is_some() {
+            return None;
+        }
+        crate::acp::adapters::explicit_version_dir(
+            &crate::session::get_app_dir().ok()?,
+            std::iter::once(config.spec.command.as_str())
+                .chain(config.spec.args.iter().map(String::as_str)),
+        )
+    };
+    if let Some(dir) = resolved
+        .as_ref()
+        .and_then(|r| r.version_dir.clone())
+        .or_else(explicit_version_dir)
+    {
         cmd.arg("--adapter-version-dir").arg(dir);
     }
     cmd.arg("--");
