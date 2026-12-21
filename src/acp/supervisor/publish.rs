@@ -178,18 +178,30 @@ impl<S: BroadcastSink> Supervisor<S> {
 
     /// Record a prompt the daemon withheld, so the transcript offers it again.
     /// True only once the rejection is stored.
-    pub fn publish_prompt_rejected(&self, session_id: &str, reason: &str, text: String) -> bool {
-        publish_next_persisted(
-            self.sink.as_ref(),
-            &self.next_seqs,
-            session_id,
-            &Event::PromptRejected {
-                reason: reason.to_string(),
-                text,
-                attachments: Vec::new(),
-            },
-        )
-        .1
+    /// Stores `attachments` under the rejection's seq so a retry can reload them.
+    pub fn publish_prompt_rejected(
+        &self,
+        session_id: &str,
+        reason: &str,
+        text: String,
+        attachments: &[AttachmentBlob],
+    ) -> bool {
+        let event = Event::PromptRejected {
+            reason: reason.to_string(),
+            text,
+            attachments: attachments.iter().map(AttachmentBlob::to_ref).collect(),
+        };
+        let (seq, persisted) = publish_with_next_seq(&self.next_seqs, session_id, |seq| {
+            (
+                seq,
+                self.sink.queue_prompt(session_id, seq, attachments, &event),
+            )
+        });
+        let stored = persisted.wait();
+        if !stored {
+            self.sink.delete_attachments_for_seq(session_id, seq);
+        }
+        stored
     }
 
     pub fn publish_conversation_summary(
