@@ -587,6 +587,7 @@ pub(crate) async fn install_adapters(
 }
 
 async fn doctor(json: bool, fix: bool, adapter: Vec<String>, all_adapters: bool) -> Result<()> {
+    let mut install_failed = false;
     let registry = AgentRegistry::with_defaults();
     let mut rows: Vec<&ResolvedAcpAgent> = registry.agents.values().collect();
     rows.sort_by(|a, b| a.id.cmp(&b.id));
@@ -606,7 +607,7 @@ async fn doctor(json: bool, fix: bool, adapter: Vec<String>, all_adapters: bool)
                         "Cannot resolve the app data dir ({e}); skipping the Node and adapter install."
                     ),
                     Ok(app_dir) => {
-                        install_adapters(&app_dir, &plan.install).await;
+                        install_failed = !install_adapters(&app_dir, &plan.install).await;
                     }
                 }
             }
@@ -663,7 +664,10 @@ async fn doctor(json: bool, fix: bool, adapter: Vec<String>, all_adapters: bool)
         .iter()
         .any(|e| e.version_issue.is_some() || !e.problems.is_empty());
     let node_ok = node_status.meets_minimum.unwrap_or(false);
-    let overall = overall_status(node_ok, any_agent_ok, any_version_issue);
+    let overall = match overall_status(node_ok, any_agent_ok, any_version_issue) {
+        "ok" if install_failed => "partial",
+        status => status,
+    };
     let app_dir = crate::session::get_app_dir().ok();
     let plugin_adapters = rows
         .iter()
