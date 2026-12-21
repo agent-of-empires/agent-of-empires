@@ -3624,10 +3624,12 @@ impl SessionService {
                 // A retry cannot succeed. Retire the rows only once the rejection is stored, so
                 // the prompt text survives a failed write and the next drain retries.
                 tracing::warn!(target: "acp.queue", session = %id, "queued prompts refused: {reason}");
-                if self
-                    .acp_supervisor
-                    .publish_prompt_rejected(id, MODE_NOT_APPLIED, combined)
-                {
+                if self.acp_supervisor.publish_prompt_rejected(
+                    id,
+                    MODE_NOT_APPLIED,
+                    combined,
+                    &attachments,
+                ) {
                     let _ = self.clear_prompt_ids(id, &sent_ids).await;
                 }
                 return;
@@ -8770,6 +8772,55 @@ blocked_markers = ["reached the concurrent session limit"]
             assert!(delivered, "{plugin:?}");
             crate::process::worker_registry::delete(id).ok();
         }
+    }
+
+    /// A refused mode keeps the queued attachment with the rejection, for Retry to reload.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_mode_refused_queued_prompt_keeps_its_attachment() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let id = "session-mode-refused-attachment";
+        let mut row = structured_idle_row(id, "claude");
+        row.created_by_plugin = Some("cron".into());
+        row.acp_mode_id = Some("refused".into());
+        let service = persisted_queue_service(row);
+        service
+            .acp_supervisor
+            .test_insert_worker_cmd_recording(id)
+            .await;
+        let _live = save_agent_record(id, "claude", true);
+        let blob = crate::acp::event_store::AttachmentBlob {
+            id: "att-1".into(),
+            kind: crate::daemon::PromptAttachmentKind::Resource,
+            mime_type: "text/plain".into(),
+            name: None,
+            data: b"notes".to_vec(),
+        };
+        let sender = QueueSender {
+            plugin: Some("cron".into()),
+            ..QueueSender::default()
+        };
+        let queued =
+            service.enqueue_prompt(id, "a".into(), "".into(), vec![blob.to_ref()], None, sender);
+        queued.await.unwrap();
+        assert!(service
+            .acp_event_store
+            .record_pending_attachment(id, "a", &blob));
+        service.drain_queued_prompts_once(id).await;
+
+        let rejected = service
+            .acp_event_store
+            .replay_from(id, 0)
+            .into_iter()
+            .find_map(|(_, e)| match e {
+                crate::acp::Event::PromptRejected { attachments, .. } => Some(attachments),
+                _ => None,
+            });
+        assert_eq!(rejected, Some(vec![blob.to_ref()]));
+        assert!(service.queued_prompts_snapshot(id).await.is_empty());
+        let stored = service.acp_event_store.load_attachment(id, "att-1");
+        assert_eq!(stored.map(|(_, data)| data), Some(blob.data));
+        crate::process::worker_registry::delete(id).ok();
     }
 
     #[test]
