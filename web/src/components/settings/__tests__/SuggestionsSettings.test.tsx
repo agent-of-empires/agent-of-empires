@@ -27,6 +27,7 @@ const api = vi.hoisted(() => ({
 vi.mock("../../../lib/api", () => api);
 
 const ok = { ok: true, data: undefined };
+api.fetchSuggestionMappings.mockResolvedValue([]);
 const PRESET: SuggestionPreset = {
   agent: "claude",
   view: "structured",
@@ -289,16 +290,17 @@ describe("SuggestionsSettings", () => {
       fireEvent.change(within(dialog).getByLabelText("Auto start in-flight limit per Project"), {
         target: { value: "2" },
       });
+      fireEvent.click(within(dialog).getByLabelText("Count finished Sessions until archived or trashed"));
       fireEvent.click(within(dialog).getByRole("button", { name: "Turn on auto start" }));
       await waitFor(() =>
-        expect(api.putSuggestionAutoStart).toHaveBeenCalledWith("gh", "review-requested", true, 5, 2),
+        expect(api.putSuggestionAutoStart).toHaveBeenCalledWith("gh", "review-requested", true, 5, 2, true),
       );
     }
   });
 
   it("a kind with auto start on says so on its row", async () => {
     const snap = snapshot();
-    snap.providers[0]!.sources[0]!.auto_start = { cap: 3, in_flight: 2 };
+    snap.providers[0]!.sources[0]!.auto_start = { cap: 3, in_flight: 2, retained: false };
     api.fetchSuggestions.mockResolvedValue(snap);
     api.fetchSuggestionPresets.mockResolvedValue(PRESETS);
     api.fetchAgents.mockResolvedValue([]);
@@ -327,15 +329,17 @@ describe("SuggestionsSettings", () => {
     expect((screen.getByLabelText("Auto start limit per refresh") as HTMLSelectElement).value).toBe("3");
     expect((screen.getByLabelText("Auto start in-flight limit per Project") as HTMLSelectElement).value).toBe("3");
     fireEvent.click(toggle);
-    await waitFor(() => expect(api.putSuggestionAutoStart).toHaveBeenCalledWith("gh", "review-requested", false, 3, 3));
+    await waitFor(() =>
+      expect(api.putSuggestionAutoStart).toHaveBeenCalledWith("gh", "review-requested", false, 3, 3, false),
+    );
   });
 
   it("a kind with auto start on offers every limit and saves either one on its own", async () => {
     const snap = snapshot();
     snap.providers[0]!.sources[0]!.auto_start = { cap: 4, in_flight: 7 };
     // The server stores each save, and the refresh after it returns what is stored.
-    api.putSuggestionAutoStart.mockImplementation(async (_provider, _criterion, _enabled, cap, inFlight) => {
-      snap.providers[0]!.sources[0]!.auto_start = { cap, in_flight: inFlight };
+    api.putSuggestionAutoStart.mockImplementation(async (_provider, _criterion, _enabled, cap, inFlight, retained) => {
+      snap.providers[0]!.sources[0]!.auto_start = { cap, in_flight: inFlight, retained };
       return ok;
     });
     api.fetchSuggestions.mockImplementation(async () => JSON.parse(JSON.stringify(snap)));
@@ -349,13 +353,47 @@ describe("SuggestionsSettings", () => {
     expect([...inFlight.options].map((o) => o.value)).toEqual(["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"]);
 
     fireEvent.change(cap, { target: { value: "5" } });
-    await waitFor(() => expect(api.putSuggestionAutoStart).toHaveBeenCalledWith("gh", "review-requested", true, 5, 7));
+    await waitFor(() =>
+      expect(api.putSuggestionAutoStart).toHaveBeenCalledWith("gh", "review-requested", true, 5, 7, false),
+    );
     // The refresh exposes the saved cap, so the in-flight edit keeps it.
     await waitFor(() =>
       expect((screen.getByLabelText("Auto start limit per refresh") as HTMLSelectElement).value).toBe("5"),
     );
     fireEvent.change(inFlight, { target: { value: "2" } });
-    await waitFor(() => expect(api.putSuggestionAutoStart).toHaveBeenCalledWith("gh", "review-requested", true, 5, 2));
+    await waitFor(() =>
+      expect(api.putSuggestionAutoStart).toHaveBeenCalledWith("gh", "review-requested", true, 5, 2, false),
+    );
+    fireEvent.click(screen.getByLabelText("Count finished Sessions until archived or trashed"));
+    await waitFor(() =>
+      expect(api.putSuggestionAutoStart).toHaveBeenCalledWith("gh", "review-requested", true, 5, 2, true),
+    );
+  });
+
+  it("keeps saved values when the refresh after a save fails", async () => {
+    const snap = snapshot();
+    snap.providers[0]!.sources[0]!.auto_start = { cap: 3, in_flight: 3, retained: false };
+    api.putSuggestionAutoStart.mockResolvedValue(ok);
+    api.fetchSuggestions.mockResolvedValueOnce(JSON.parse(JSON.stringify(snap))).mockResolvedValue(null);
+    api.fetchSuggestionPresets.mockResolvedValue(PRESETS);
+    api.fetchAgents.mockResolvedValue([]);
+    render(<Harness readOnly={false} onOpenSuggestions={() => {}} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Edit Review requests" }));
+    const retained = (await screen.findByLabelText(
+      "Count finished Sessions until archived or trashed",
+    )) as HTMLInputElement;
+    fireEvent.click(retained);
+    await waitFor(() =>
+      expect(api.putSuggestionAutoStart).toHaveBeenCalledWith("gh", "review-requested", true, 3, 3, true),
+    );
+    await waitFor(() => expect(api.fetchSuggestions).toHaveBeenCalledTimes(2));
+    const inFlight = screen.getByLabelText("Auto start in-flight limit per Project") as HTMLSelectElement;
+    await waitFor(() => expect(inFlight.disabled).toBe(false));
+    expect(retained.checked).toBe(true);
+    fireEvent.change(inFlight, { target: { value: "2" } });
+    await waitFor(() =>
+      expect(api.putSuggestionAutoStart).toHaveBeenLastCalledWith("gh", "review-requested", true, 3, 2, true),
+    );
   });
 
   it("a preset with no prompt uses the plugin's, and typing one replaces it", async () => {

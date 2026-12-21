@@ -98,6 +98,7 @@ mod v083_acp_waits;
 mod v084_fixed_session_opening;
 mod v085_runtime_filter_core_target;
 mod v086_retire_bundled_acp_agent;
+mod v087_auto_start_retained;
 
 /// Fixtures shared by migrations that rewrite agent hook files.
 #[cfg(test)]
@@ -405,6 +406,7 @@ const MIGRATIONS: &[Migration] = &[
         "retire_bundled_acp_agent",
         v086_retire_bundled_acp_agent::run,
     ),
+    (87, "auto_start_retained", v087_auto_start_retained::run),
 ];
 
 /// The data-schema version this build targets, i.e. the version every install
