@@ -113,6 +113,7 @@ function fakeMicrophone() {
   };
 }
 
+// Past the fakes' answers every step is a microtask, so one timer turn runs them all.
 const settle = () => new Promise((done) => setTimeout(done));
 const FAILED = { ok: false, code: "speech_unreachable", message: null } as const;
 
@@ -134,9 +135,8 @@ it("starts no request after cancel: not for a piece still being encoded, nor to 
   await vi.waitFor(() => expect(transcribeSpeech).toHaveBeenCalledTimes(2));
   stopped.cancel();
   mic.answers[0]!.resolve(FAILED);
-  await settle();
-  expect(transcribeSpeech).toHaveBeenCalledTimes(2);
   await final;
+  expect(transcribeSpeech).toHaveBeenCalledTimes(2);
 });
 
 it("at Stop a cloud provider gets the rest at once and failed pieces again one at a time, joined in order", async () => {

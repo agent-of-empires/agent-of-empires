@@ -7,10 +7,10 @@ import { BUTTON_PRIMARY, INPUT, PANE_BACKDROP, SHEET, SHEET_HANDLE } from "../li
 import {
   clearComposeDraftIfHeld,
   discardComposeDraft,
-  getComposeDraft,
   markComposeDraftOpened,
   readComposeDraft,
   setComposeDraft,
+  setComposeDraftIfHeld,
 } from "../lib/terminalComposeDrafts";
 import { toastBus } from "../lib/toastBus";
 import { DictationControls, DictationNotices, DictationText } from "./Dictation";
@@ -77,8 +77,8 @@ export function TerminalComposeSheet({
     ta.style.height = `${ta.scrollHeight}px`;
   }, []);
 
-  const changed = (value: string, store = true) => {
-    if (store) setStored(setComposeDraft(draftKey, value));
+  const changed = (value: string, kept = setComposeDraft(draftKey, value)) => {
+    setStored(kept);
     setEmpty(!value.trim());
     setRefused(null);
     grow();
@@ -92,11 +92,11 @@ export function TerminalComposeSheet({
       write: (text, caret) => {
         const ta = textRef.current;
         if (!ta) return;
-        // Dictation writes late: a newer draft another tab stored meanwhile stays stored.
-        const held = getComposeDraft(draftKey) === (ta.value.trim() ? ta.value : "");
+        const shown = ta.value;
         ta.value = text;
         ta.setSelectionRange(caret, caret);
-        changed(text, held);
+        // Dictation writes late: a newer draft another tab stored meanwhile stays stored.
+        changed(text, setComposeDraftIfHeld(draftKey, text, shown));
         ta.scrollTop = ta.scrollHeight;
       },
     },

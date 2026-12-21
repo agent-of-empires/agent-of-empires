@@ -29,8 +29,8 @@ function subscribe(cb: () => void): () => void {
 const SEP = "\u001f";
 
 // Drafts storage refused (quota, storage disabled), kept for this page's life so minimizing doesn't lose them, with
-// the value storage held at the refusal.
-const unstored = new Map<string, { text: string; over: string | null }>();
+// the value storage held at the refusal. `theirs`: not stored so that another tab's newer draft stays stored.
+const unstored = new Map<string, { text: string; over: string | null; theirs?: boolean }>();
 // Another tab's write supersedes this page's copy once storage no longer holds `over`, however late its event comes.
 // With no draft stored at the refusal, any record announced since is such a write, even if a removal took it away again.
 // Known limit: a write from before the refusal that a removal took away, announced late, reads the same and drops it.
@@ -104,11 +104,25 @@ export function setComposeDraft(key: string, text: string): boolean {
   return stored;
 }
 
+/** Stores `text` only while storage still holds `shown`, what the sheet showed before a late write; otherwise keeps it
+ *  for this page's life, so a newer draft another tab stored meanwhile stays stored. Whether storage took it. */
+export function setComposeDraftIfHeld(key: string, text: string, shown: string): boolean {
+  if (storedDraft(key) === (shown.trim() ? shown : "")) return setComposeDraft(key, text);
+  bump(key);
+  unstored.set(key, { text: text.trim() ? text : "", over: safeGetItem(key), theirs: true });
+  for (const cb of listeners) cb();
+  return false;
+}
+
 /** Clears the draft only while it still holds `text`, so a sheet left open in another tab can't wipe the newer draft
  *  that tab saved. Whether it cleared. */
 export function clearComposeDraftIfHeld(key: string, text: string): boolean {
   if (getComposeDraft(key) !== text) return false;
-  setComposeDraft(key, "");
+  if (unstored.get(key)?.theirs) {
+    bump(key);
+    unstored.delete(key);
+    for (const cb of listeners) cb();
+  } else setComposeDraft(key, "");
   return true;
 }
 
