@@ -87,6 +87,8 @@ exec tee -a "$log"
     h.send_keys("a");
     assert_eq!(wait_for_received(&bin.join("original.input"), b'a'), b"a");
 
+    // Entering LIVE stamps the Session's access time through the Daemon.
+    h.wait_for_processed_mutations();
     h.run_cli_ok(&["serve", "--stop"]);
     h.wait_for("[ r Reconnect ]");
     let tmux_ok = |args: &[&str]| {
