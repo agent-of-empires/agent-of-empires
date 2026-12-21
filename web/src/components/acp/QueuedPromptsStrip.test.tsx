@@ -98,8 +98,16 @@ describe("QueuedPromptsStrip", () => {
     },
   );
 
-  it("offers no editor for a row whose removal is unanswered", () => {
+  it("offers no editor or send action for a row whose removal is unanswered", () => {
     renderWithProfile("claude", [mk("a", "hello"), mk("b", "later")], { unresolvedRemovals: ["a"] });
+    expect(
+      screen
+        .getAllByTestId("queued-send-now")
+        .map((b) => [b.getAttribute("aria-disabled"), b.getAttribute("aria-label")]),
+    ).toEqual([
+      ["true", "Waiting to hear whether this message was removed"],
+      [null, "Send this queued message now"],
+    ]);
     fireEvent.click(screen.getByRole("button", { name: "hello" }));
     expect(screen.queryByRole("textbox")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "later" }));

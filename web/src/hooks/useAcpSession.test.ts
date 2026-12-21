@@ -3644,21 +3644,26 @@ describe("server queue", () => {
     hook.unmount();
   });
 
-  it("retries a first removal that fails after the deadline", async () => {
+  it.each([
+    ["fails, and the retry removes it", 2],
+    ["finds the row gone", 1],
+  ] as const)("settles a first removal that %s after the deadline", async (_, deletes) => {
     vi.useFakeTimers();
     serverQueue.set("q1", row("q1", "first"));
     const hook = await openSession("sess-remove-late-failure");
     const release = Promise.withResolvers<void>();
     queueRemovalHeld = release.promise;
-    queueRemovalReplies = [500];
+    if (deletes === 2) queueRemovalReplies = [500];
     await act(async () => hook.result.current.removeQueuedPrompt("q1"));
     await act(() => vi.advanceTimersByTimeAsync(WRITE_RECEIPT_DEADLINE_MS));
     await flushAsync();
     expect(hook.result.current.state.queuedPrompts.map((q) => q.id)).toEqual(["q1"]);
+    expect(hook.result.current.state.interactionError?.message).toBe(REMOVE_FAILED);
+    if (deletes === 1) serverQueue.delete("q1");
 
     await act(async () => release.resolve());
     await flushAsync();
-    expect(calls.filter((c) => c.method === "DELETE")).toHaveLength(2);
+    expect(calls.filter((c) => c.method === "DELETE")).toHaveLength(deletes);
     expect(hook.result.current.state.queuedPrompts).toEqual([]);
     expect(hook.result.current.state.interactionError).toBeNull();
     hook.unmount();

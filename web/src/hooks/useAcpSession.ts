@@ -1242,7 +1242,7 @@ export function useAcpSession(
             if (answer === "failed") return;
             bumpQueueMutations();
             settle(answer);
-            if (answer === "removed") dispatchQueueAction(sessionId, { kind: "clear_error", owner });
+            dispatchQueueAction(sessionId, { kind: "clear_error", owner });
           });
           holdEditsDuring(sessionId, id, late);
         }

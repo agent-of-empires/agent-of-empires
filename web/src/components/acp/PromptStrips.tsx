@@ -335,6 +335,7 @@ interface QueuedPromptsStripProps {
 }
 
 const REMOVE = '[data-queue-focus="remove"]';
+const REMOVAL_UNRESOLVED = "Waiting to hear whether this message was removed";
 
 /** A × control's row among the strip's, or 0 for Clear and the header. */
 const rowOf = (strip: Element, el: Element) =>
@@ -636,8 +637,9 @@ function QueuedPromptRow({
       )}
       {!editing && !clearing && !prompt.clearPending && action !== "dropOnly" && (
         <QueuedRowAction
-          action={action}
-          disabledReason={disabledReason}
+          // The row may already be gone from the Daemon, so it offers nothing to send or stop for.
+          action={removing ? "disabled" : action}
+          disabledReason={removing ? REMOVAL_UNRESOLVED : disabledReason}
           canSendNow={canSendNow}
           onSendNow={onSendNow}
           onStartAndSend={onStartAndSend}
