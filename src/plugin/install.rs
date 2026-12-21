@@ -1659,7 +1659,11 @@ fn apply_prepared(
             .downcast_ref::<super::execution::RecoveryRequired>()
             .is_none()
         {
-            super::reload_registry();
+            // Defaults would turn off other plugins, so an unreadable config keeps the live registry.
+            if let Err(config_error) = super::reload_registry_if_config_reads() {
+                tracing::warn!(target: "plugin.install", plugin = %id, "registry kept after the rollback: {config_error:#}");
+                super::registry().forget_page_folders(id);
+            }
         }
         return Err(error);
     }

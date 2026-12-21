@@ -245,6 +245,14 @@ impl PluginRegistry {
         self.page_revisions.get(page_url).map(String::as_str)
     }
 
+    /// Drops the plugin's listed page folders, so the next request lists them again.
+    pub fn forget_page_folders(&self, plugin_id: &str) {
+        self.page_folders
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .retain(|(id, _), _| id != plugin_id);
+    }
+
     /// The files a page's document may load. Reads the folder the first time, so call it where blocking is fine.
     pub fn page_folder(&self, plugin: &LoadedPlugin, folder: &str) -> Option<Arc<PageFolder>> {
         let listing = self
