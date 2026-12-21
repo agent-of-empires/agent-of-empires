@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
 import { fetchSessionSurfaces, type SessionSurfaces } from "../lib/api";
 import {
@@ -64,8 +64,31 @@ function pluginKey(entries: readonly { plugin_id: string }[]): string {
   return [...new Set(entries.map((entry) => entry.plugin_id))].sort().join("\u0000");
 }
 
-type SurfaceRecoveryListener = (identity: string, document: SessionSurfaces) => void;
+type SurfaceRecoveryListener = (identity: string, document: SessionSurfaces, capability: string) => void;
 const surfaceRecoveryListeners = new Set<SurfaceRecoveryListener>();
+
+export function surfaceCapabilityRevision(
+  entries: readonly { plugin_id: string }[],
+  generation: number,
+  registryRevision: number,
+  configRevision: number,
+): string {
+  return `${pluginKey(entries)}\u0000${generation}\u0000${registryRevision}\u0000${configRevision}`;
+}
+
+/** Reads the current surface capability revision without re-rendering callers that only compare it later. */
+export function useSurfaceCapabilityReader(): () => string {
+  const entries = usePluginUiEntries();
+  const generation = usePluginUiGeneration();
+  const registryRevision = usePluginUiRegistryRevision();
+  const configRevision = usePluginUiConfigRevision();
+  const revision = surfaceCapabilityRevision(entries, generation, registryRevision, configRevision);
+  const revisionRef = useRef(revision);
+  useEffect(() => {
+    revisionRef.current = revision;
+  }, [revision]);
+  return useCallback(() => revisionRef.current, []);
+}
 
 function sessionSurfaceIdentity(session: SessionResponse | null): string | null {
   return session === null
@@ -73,11 +96,11 @@ function sessionSurfaceIdentity(session: SessionResponse | null): string | null 
     : [session.id, session.view ?? "", session.tool ?? "", session.agent_profile?.v ?? ""].join("\u0000");
 }
 
-/** Hands a document a switch read just recovered to any mounted renderer holding that Session. */
-export function publishSessionSurfaces(session: SessionResponse, document: SessionSurfaces): void {
+/** Hands a switch read to any mounted renderer holding that Session at the same capabilities. */
+export function publishSessionSurfaces(session: SessionResponse, document: SessionSurfaces, capability: string): void {
   const identity = sessionSurfaceIdentity(session);
   if (identity === null) return;
-  for (const listener of surfaceRecoveryListeners) listener(identity, document);
+  for (const listener of surfaceRecoveryListeners) listener(identity, document, capability);
 }
 
 /**
@@ -96,7 +119,7 @@ export function useSessionSurfaces(session: SessionResponse | null): SessionSurf
   const identity = sessionSurfaceIdentity(session);
   const expectedRuntime: SessionSurfaces["runtime"] =
     session !== null && sessionRuntime(session) === "structured" ? "worker" : "pane";
-  const trigger = `${pluginKey(plugins)}\u0000${generation}\u0000${registryRevision}\u0000${configRevision}`;
+  const trigger = surfaceCapabilityRevision(plugins, generation, registryRevision, configRevision);
   const id = session?.id ?? null;
   const [cursor, setCursor] = useState<ReadCursor>({
     identity,
@@ -139,8 +162,10 @@ export function useSessionSurfaces(session: SessionResponse | null): SessionSurf
     };
   }, [id, identity, expectedRuntime, trigger, cursor]);
   useEffect(() => {
-    const listener: SurfaceRecoveryListener = (recoveredIdentity, document) => {
-      if (recoveredIdentity !== identity || document.runtime !== expectedRuntime) return;
+    const listener: SurfaceRecoveryListener = (recoveredIdentity, document, capability) => {
+      if (recoveredIdentity !== identity || document.runtime !== expectedRuntime || capability !== trigger) {
+        return;
+      }
       setState({ identity, capability: trigger, read: "ready", document });
     };
     surfaceRecoveryListeners.add(listener);

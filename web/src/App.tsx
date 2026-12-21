@@ -82,7 +82,7 @@ import { useResolvedTheme } from "./hooks/useResolvedTheme";
 import type { ResolvedTheme } from "./lib/theme";
 import { useAppFont } from "./hooks/useAppFont";
 import { useWebSettings } from "./hooks/useWebSettings";
-import { publishSessionSurfaces, useDeviceSurface } from "./hooks/useSessionSurfaces";
+import { publishSessionSurfaces, useDeviceSurface, useSurfaceCapabilityReader } from "./hooks/useSessionSurfaces";
 import { useSwitchViewSeq } from "./hooks/useSwitchViewSeq";
 import {
   selectionRaisesKeyboard,
@@ -748,6 +748,7 @@ function AppContent({
   useOrphanSweep(sessions, sessionsLoaded, error, sessionsIncomplete, trashedCount);
 
   const pluginUiEntries = usePluginUiEntries();
+  const readSurfaceCapability = useSurfaceCapabilityReader();
   const pluginPages = usePluginPages();
   const openPluginPage = pluginPageMatch
     ? pluginPages?.find(
@@ -1798,11 +1799,17 @@ function AppContent({
     async (sessionId: string, toStructured: boolean) => {
       const session = sessions.find((s) => s.id === sessionId);
       const target: Surface = toStructured ? "structured" : "terminal";
+      const capabilityAtStart = readSurfaceCapability();
       const seq = beginSwitchView();
       const surfaces = await fetchSessionSurfaces(sessionId, AbortSignal.timeout(SWITCH_VIEW_SURFACES_DEADLINE_MS));
       if (!isCurrentSwitchView(seq)) return;
-      if (session && surfaces && surfaceSwitchIsDeviceLocal(session, surfaces, target)) {
-        publishSessionSurfaces(session, surfaces);
+      if (
+        readSurfaceCapability() === capabilityAtStart &&
+        session &&
+        surfaces &&
+        surfaceSwitchIsDeviceLocal(session, surfaces, target)
+      ) {
+        publishSessionSurfaces(session, surfaces, capabilityAtStart);
         const runtimeView = surfaces.runtime === "worker" ? "structured" : "terminal";
         setSurfacePreference(preferenceFor(target, runtimeView));
         toastBus.handler?.info(
@@ -1812,7 +1819,7 @@ function AppContent({
       }
       setSwitchViewTarget({ sessionId, toStructured, preferenceAtOpen: readSurfacePreference() });
     },
-    [sessions, setSurfacePreference, beginSwitchView, isCurrentSwitchView],
+    [sessions, setSurfacePreference, beginSwitchView, isCurrentSwitchView, readSurfaceCapability],
   );
   // The startup error banner's way out, where the server allows the switch. Each
   // mounted Structured view switches its own Session.

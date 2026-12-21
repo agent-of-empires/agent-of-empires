@@ -98,30 +98,41 @@ export function SessionActionsMenu({
   const owner = useSessionActions();
   const unreadEnabled = useUnreadIndicatorEnabled();
   const [surfacePreference] = useSurfacePreference();
-  const [menuSurfaces, setMenuSurfaces] = useState<ReadonlyMap<string, SessionSurfaces>>(new Map());
+  const [menuSurfaceCache, setMenuSurfaceCache] = useState<{
+    key: string;
+    documents: ReadonlyMap<string, SessionSurfaces>;
+  }>({ key: "", documents: new Map() });
   const menuSwitchIds = menu
     ? model.actionTargets.switchView
         .filter((session) => sessionActionEligible("switchView", session) && sessionRuntime(session) === "terminal")
         .map((session) => session.id)
     : [];
-  const menuSwitchKey = menuSwitchIds.join("\u0000");
+  const menuSurfaceKey = menu && surfacePreference === "structured" ? menuSwitchIds.join("\u0000") : "";
+  if (menuSurfaceCache.key !== menuSurfaceKey) {
+    setMenuSurfaceCache({ key: menuSurfaceKey, documents: new Map() });
+  }
   useEffect(() => {
-    if (!menu || surfacePreference !== "structured" || menuSwitchKey.length === 0) return;
+    if (menuSurfaceKey.length === 0) return;
     const controller = new AbortController();
     let active = true;
-    for (const id of menuSwitchKey.split("\u0000")) {
+    for (const id of menuSurfaceKey.split("\u0000")) {
       void fetchSessionSurfaces(id, controller.signal).then((document) => {
-        if (!active || !document) return;
-        setMenuSurfaces((previous) => new Map(previous).set(id, document));
+        if (!active || !document || document.runtime !== "pane") return;
+        setMenuSurfaceCache((previous) => {
+          const base = previous.key === menuSurfaceKey ? previous.documents : new Map();
+          return { key: menuSurfaceKey, documents: new Map(base).set(id, document) };
+        });
       });
     }
     return () => {
       active = false;
       controller.abort();
     };
-  }, [menu, surfacePreference, menuSwitchKey]);
+  }, [menuSurfaceKey]);
   const offerFor = (session: SessionResponse): Surface => {
-    const surfaces = menuSurfaces.get(session.id) ?? null;
+    const runtime = sessionRuntime(session) === "structured" ? "worker" : "pane";
+    const cached = menuSurfaceCache.key === menuSurfaceKey ? menuSurfaceCache.documents.get(session.id) : undefined;
+    const surfaces = cached?.runtime === runtime ? cached : null;
     const resolved = resolveSurface(surfaces, surfacePreference, sessionRuntime(session));
     return switchOffer(resolved);
   };
