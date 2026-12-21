@@ -57,7 +57,7 @@ function ProjectTree({
 }: Props & { sessionId: string }) {
   const { settings } = useWebSettings();
   const canEdit = settings.fileEditing && !readOnly;
-  const { root, rows, loaded, status, setOpen, reveal, load, refresh, relocate } = useFileTree(sessionId);
+  const { root, rows, loaded, isLoaded, status, setOpen, reveal, load, refresh, relocate } = useFileTree(sessionId);
   // Unopened folders are searched through the project index, which skips hidden and ignored files.
   const index = useFilesIndex(sessionId);
   const [filter, setFilterState] = useState(() => filterBySession.get(sessionId) ?? "");
@@ -78,14 +78,12 @@ function ProjectTree({
   const query = filter.trim().toLowerCase();
   const shown: TreeRow[] = useMemo(() => {
     if (!query) return rows;
-    const known = new Set(loaded.map((entry) => entry.path));
-    return [
-      ...loaded,
-      ...index.files.filter((path) => !known.has(path)).map((path) => ({ path, kind: "file" as const })),
-    ]
+    // The index is read once, so a file moved or deleted since stays in it.
+    const unopened = index.files.filter((path) => !isLoaded(parentOf(path)));
+    return [...loaded, ...unopened.map((path) => ({ path, kind: "file" as const }))]
       .filter((entry) => entry.path.toLowerCase().includes(query))
       .map((entry) => ({ ...entry, name: entry.path, depth: 0, expanded: false }));
-  }, [query, loaded, index.files, rows]);
+  }, [query, loaded, isLoaded, index.files, rows]);
 
   const fail = (action: string, error?: string) =>
     toastBus.handler?.error(`Couldn't ${action}${error ? `: ${error}` : ""}`);

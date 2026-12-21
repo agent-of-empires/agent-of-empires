@@ -111,6 +111,13 @@ describe("FilesPane", () => {
     await waitFor(() => expect(onEntryDeleted).toHaveBeenCalledWith(".env"));
     expect(del).toHaveBeenCalledWith("s4", ".env");
     expect(getFileDraft(key)).toBeUndefined();
+
+    // A file found through the index goes once deleted, though the index itself is not refetched.
+    fireEvent.change(screen.getByRole("textbox", { name: "Filter files" }), { target: { value: "guide" } });
+    fireEvent.keyDown(await screen.findByRole("button", { name: "docs/guide.md" }), { key: "Delete" });
+    fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Delete" }));
+    await waitFor(() => expect(del).toHaveBeenCalledWith("s4", "docs/guide.md"));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "docs/guide.md" })).toBeNull());
   });
 
   it("shows the Daemon's refusal and keeps the unsaved edits", async () => {
