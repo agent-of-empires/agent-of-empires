@@ -580,7 +580,10 @@ async function postQueuedRow(
   }
   // A removal can reach the server before the POST.
   if (entry.removed.has(row.id)) {
-    if ((await removeServerQueuedPrompt(sessionId, row.id)) !== "removed") return "confirmed";
+    // Tracked under the row, so an edit waits until this DELETE settles.
+    const removal = removeServerQueuedPrompt(sessionId, row.id);
+    trackQueueWrite(sessionId, removal, row.id);
+    if ((await removal) !== "removed") return "confirmed";
     // The removal that came first may have failed and put the row back.
     bumpQueueMutations();
     dispatchQueueAction(sessionId, { kind: "dequeue_prompt", id: row.id });

@@ -3582,6 +3582,39 @@ describe("server queue", () => {
     hook.unmount();
   });
 
+  it("holds an edit while the DELETE that follows a late POST is in flight", async () => {
+    const post = Promise.withResolvers<void>();
+    const started = Promise.withResolvers<void>();
+    queuePostHeld = post.promise;
+    queuePostStarted = started.resolve;
+    workerDown = true;
+    const hook = await openSession("sess-remove-after-post");
+    let sending!: Promise<PromptSendOutcome>;
+    act(() => void (sending = hook.result.current.sendPrompt("run the tests")));
+    await started.promise;
+    const shown = () => hook.result.current.state.queuedPrompts;
+    await waitFor(() => expect(shown()).toHaveLength(1));
+    const id = shown()[0]!.id;
+
+    queueRemovalReplies = [500, 500];
+    await act(async () => hook.result.current.removeQueuedPrompt(id));
+    await waitFor(() => expect(hook.result.current.state.interactionError?.message).toBe(REMOVE_FAILED));
+    const removal = Promise.withResolvers<void>();
+    queueRemovalHeld = removal.promise;
+    await act(async () => post.resolve());
+    await waitFor(() => expect(calls.filter((c) => c.method === "DELETE")).toHaveLength(3));
+    let saved: boolean | undefined;
+    await act(async () => void (saved = await hook.result.current.editQueuedPrompt(id, "run the lint")));
+    expect(saved).toBe(false);
+
+    await act(async () => removal.resolve());
+    await sending;
+    await flushAsync();
+    expect(calls.filter((c) => c.method === "PATCH")).toHaveLength(0);
+    expect(shown()).toEqual([]);
+    hook.unmount();
+  });
+
   it("reports a removal that gets no answer, holds edits until it settles, and drops the row if it comes late", async () => {
     vi.useFakeTimers();
     serverQueue.set("q1", row("q1", "first"));
