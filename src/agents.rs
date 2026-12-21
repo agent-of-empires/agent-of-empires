@@ -2122,8 +2122,9 @@ fn command_tokens(cmd: &str) -> Option<Vec<Token>> {
     }
     use State::*;
     let (mut tokens, mut word, mut state) = (Vec::new(), String::new(), Delimiter);
-    // `prev`: the last character added, if it was unquoted.
-    let (mut depth, mut prev, mut backtick) = (0usize, None, false);
+    // `prev`: the last character added, if it was unquoted. `parens`: one entry per open `(`,
+    // true where it opened a group or a substitution.
+    let (mut parens, mut prev, mut backtick) = (Vec::new(), None, false);
     let mut chars = cmd.chars().peekable();
     loop {
         let last = prev.take();
@@ -2162,7 +2163,7 @@ fn command_tokens(cmd: &str) -> Option<Vec<Token>> {
                 Unquoted
             }
             (current @ (Delimiter | Unquoted), Some(c @ (';' | '&' | '|')))
-                if depth == 0
+                if !parens.contains(&true)
                     && !backtick
                     && !(c != ';' && matches!(last, Some('>' | '<')))
                     && !(c == '&' && chars.peek() == Some(&'>')) =>
@@ -2186,13 +2187,14 @@ fn command_tokens(cmd: &str) -> Option<Vec<Token>> {
             }
             (current @ (Delimiter | Unquoted), Some(c)) => {
                 match c {
-                    // Only where it opens a group or a substitution, not inside `${X:-(}`.
-                    '(' if matches!(current, Delimiter)
-                        || matches!(last, Some('$' | '<' | '>')) =>
-                    {
-                        depth += 1
+                    // Only one that opens a group or a substitution holds splits, not one inside
+                    // `${X:-(}`; each `)` closes the latest `(` either way.
+                    '(' => parens.push(
+                        matches!(current, Delimiter) || matches!(last, Some('$' | '<' | '>')),
+                    ),
+                    ')' => {
+                        parens.pop();
                     }
-                    ')' => depth = depth.saturating_sub(1),
                     '`' => backtick = !backtick,
                     _ => {}
                 }
@@ -2951,6 +2953,8 @@ mod tests {
                 "opencode --prompt ${PROMPT:-hello(}; claude",
                 Some("claude"),
             ),
+            ("claude $(echo $((1)); opencode --version)", Some("claude")),
+            ("claude $(a=(x); opencode --version)", Some("claude")),
             ("claude 2>\\\n&1 opencode", Some("claude")),
             ("claude path\u{00a0}#name ; opencode", Some("opencode")),
             ("claude # note\ntrue && opencode", Some("opencode")),
