@@ -1346,6 +1346,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn transcript_keeps_handoff_labels_across_replay_pages() {
+        use crate::acp::state::test_support::{handoff_failed, prompt};
+        use axum::{routing::get, Router};
+
+        let instance = crate::session::Instance::new("retained prompt", "/tmp");
+        let id = instance.id.clone();
+        let state = crate::server::test_support::build_test_app_state(vec![instance]);
+        for (seq, event) in (1..).zip([prompt("first"), handoff_failed(1), prompt("second")]) {
+            state.acp_event_store.record(&id, seq, &event).unwrap();
+        }
+        let app = Router::new()
+            .route(
+                "/api/sessions/{id}/acp/replay",
+                get(crate::server::api::acp_replay),
+            )
+            .with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = crate::daemon::DaemonEndpoint::new(
+            format!("http://{}", listener.local_addr().unwrap()),
+            Some("retained-test".into()),
+            crate::daemon::Source::Env,
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let result = transcript_entries(&HttpClient::new(endpoint).unwrap(), &id, 0, 1)
+            .await
+            .unwrap();
+        let text: Vec<_> = result
+            .entries
+            .iter()
+            .map(|entry| entry.text.as_str())
+            .collect();
+        assert_eq!(text, ["first (not sent)", "second"]);
+        assert_eq!(result.highest_seq, 3);
+        assert!(!result.partial);
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
     #[serial_test::serial]
     async fn bulk_stop_settles_later_workers_after_native_failure() {
         use crate::process::worker_registry::{self, WorkerRecord};

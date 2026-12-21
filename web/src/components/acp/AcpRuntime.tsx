@@ -43,7 +43,7 @@ import { useAcpPrefs } from "../../lib/acpPrefs";
 import { useAgentProfile } from "../../lib/agentProfileContext";
 import { canOfferEarlier, earlierAction } from "../../lib/historyScroll";
 import { activityToThreadMessages, clearFoldGeneration } from "./activityMessages";
-import { withOptimisticRows } from "./optimisticRows";
+import { withOptimisticRows, withoutDismissedLabels } from "./optimisticRows";
 import { useCancelEscalation } from "./useCancelEscalation";
 
 type Session = ReturnType<typeof useAcpSession>;
@@ -106,7 +106,7 @@ export interface AcpContext {
   sendNowInterruptsTurn: boolean;
   dismissRejectedPrompt: (id: string) => void;
   /** Removes a Not sent or Not confirmed row and its stored copy. */
-  dismissLabelledPrompt: (id: string) => void;
+  dismissLabelledPrompt: (id: string, attempt: number | undefined, browserLabel?: number | null) => void;
   dismissModeSwitchFailed: () => void;
   dismissSessionNotice: (id: string) => void;
   setConfigOption: (configId: string, value: string) => Promise<void>;
@@ -212,12 +212,18 @@ export function AcpRuntime({
   }, [canLoadEarlier, hasMoreOlder, loadEarlier, loadOlder]);
 
   const displayActivity = useMemo(
-    () => withOptimisticRows(acp.state.activity, windowedActivity, acp.state.optimisticRows, hasMoreOlder),
-    [windowedActivity, acp.state.optimisticRows, acp.state.activity, hasMoreOlder],
+    () =>
+      withOptimisticRows(
+        acp.state.activity,
+        withoutDismissedLabels(windowedActivity, acp.state.dismissedLabels),
+        acp.state.optimisticRows,
+        hasMoreOlder,
+      ),
+    [windowedActivity, acp.state.dismissedLabels, acp.state.optimisticRows, acp.state.activity, hasMoreOlder],
   );
 
   // A send nothing kept goes back in the Session's composer on screen when it settles (after a reopen, another
-  // runtime's) if that holds nothing; a Daemon-published row stays, labelled Not sent. Otherwise it stays in the
+  // runtime's) if that holds nothing; a Daemon-stored row stays, with the Daemon's label. Otherwise it stays in the
   // transcript, labelled Not sent: over newer text (here, or saved by another tab), a recalled message or staged files
   // (or files not loaded yet), and with no composer mounted, where only a stored draft could take it and nothing
   // confirms that write.
@@ -254,14 +260,7 @@ export function AcpRuntime({
         owner.attachmentsLoaded.current &&
         owner.attachments.current.length === 0
       ) {
-        if (outcome.rowId)
-          restoreUnsentPrompt(
-            outcome.rowId,
-            outcome.text,
-            outcome.attachments,
-            outcome.reason,
-            outcome.message ?? undefined,
-          );
+        if (outcome.rowId) restoreUnsentPrompt(outcome.rowId, outcome.message ?? undefined);
         else if (outcome.message) showSendFailure(outcome.message);
         field.load(outcome.text);
         if (outcome.attachments?.length) owner.setAttachments(outcome.attachments);

@@ -6,7 +6,7 @@ use pulldown_cmark::disk::TextRef;
 use super::json::{Kind, ValueRef};
 use super::{invalid, Context, Disk, List};
 use crate::acp::{
-    state::{Event, ToolCall},
+    state::{Event, PromptHandoffFailure, PromptHandoffOutcome, ToolCall},
     transcript::event::View,
 };
 
@@ -246,6 +246,30 @@ impl Context {
                 },
                 origin_plugin: object.optional_text("origin_plugin")?,
                 origin_session: object.optional_text("origin_session")?,
+            });
+        }
+        if is("PromptHandoffFailed")? {
+            let payload = object()?;
+            let failure = Object::new(self, payload.required("failure")?)?;
+            let outcome = failure.text("outcome")?;
+            let outcome = if self.text_is(outcome, "refused")? {
+                PromptHandoffOutcome::Refused
+            } else if self.text_is(outcome, "unknown")? {
+                PromptHandoffOutcome::Unknown
+            } else {
+                return Err(invalid("unknown prompt handoff outcome"));
+            };
+            return Ok(View::PromptHandoffFailed {
+                row_id: payload.text("row_id")?,
+                failure: PromptHandoffFailure {
+                    outcome,
+                    reason: failure.text("reason")?,
+                    attempt: self.arena.unsigned(
+                        &self.store,
+                        &self.spool,
+                        failure.required("attempt")?,
+                    )?,
+                },
             });
         }
         if is("UserDiffCommentsPrompt")? {

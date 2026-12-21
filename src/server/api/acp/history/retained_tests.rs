@@ -8,7 +8,7 @@ use crate::acp::{
         load::{read, Cancellation},
         Context,
     },
-    state::{Event, ToolCall},
+    state::{Event, PromptHandoffFailure, PromptHandoffOutcome, ToolCall},
     transcript::{storage::Rows, TranscriptRowKind},
 };
 use axum::{
@@ -31,6 +31,8 @@ struct Snapshot {
     attachments: Vec<u64>,
     row_ids: Vec<String>,
     prompt_ids: Vec<Vec<String>>,
+    prompt_seqs: Vec<Option<u64>>,
+    handoffs: Vec<Option<PromptHandoffFailure>>,
 }
 fn string(context: &Context, text: pulldown_cmark::disk::TextRef) -> String {
     let mut bytes = Vec::new();
@@ -45,12 +47,24 @@ async fn snapshot(client: HttpClient, session: String) -> anyhow::Result<Snapsho
         let mut attachments = Vec::new();
         let mut row_ids = Vec::new();
         let mut prompt_ids = Vec::new();
+        let mut prompt_seqs = Vec::new();
+        let mut handoffs = Vec::new();
         for position in 0..loaded.invocations.rows.len() {
             if !loaded.invocations.visible(position)? {
                 continue;
             }
             let row = loaded.invocations.rows.read(position)?;
             row_ids.push(string(&loaded.context, row.id));
+            prompt_seqs.push(row.prompt_seq);
+            handoffs.push(
+                row.handoff_failure
+                    .as_ref()
+                    .map(|failure| PromptHandoffFailure {
+                        outcome: failure.outcome,
+                        reason: string(&loaded.context, failure.reason),
+                        attempt: failure.attempt,
+                    }),
+            );
             prompt_ids.push(
                 loaded
                     .context
@@ -86,6 +100,8 @@ async fn snapshot(client: HttpClient, session: String) -> anyhow::Result<Snapsho
             attachments,
             row_ids,
             prompt_ids,
+            prompt_seqs,
+            handoffs,
         })
     })
     .await?
@@ -116,25 +132,42 @@ async fn retained_queue_drain_retry_preserves_merged_ids_without_duplicate_rows(
         origin_session: None,
         origin: crate::daemon::PromptOrigin::Unknown,
     };
-    for sequence in 1..=2 {
-        state
-            .acp_event_store
-            .record(&id, sequence, &prompt)
-            .unwrap();
-    }
+    let failure = PromptHandoffFailure {
+        outcome: PromptHandoffOutcome::Refused,
+        reason: "é".repeat(RETAINED_SOURCE_BLOCK_BYTES),
+        attempt: 1,
+    };
+    let failed = Event::PromptHandoffFailed {
+        row_id: "queued-first".into(),
+        failure: failure.clone(),
+    };
+    state.acp_event_store.record(&id, 1, &prompt).unwrap();
+    state.acp_event_store.record(&id, 2, &failed).unwrap();
     let (client, server) = serve(
         Router::new()
             .route(
                 "/api/sessions/{id}/acp/retained-source",
                 get(crate::server::api::acp_retained_source),
             )
-            .with_state(state),
+            .with_state(Arc::clone(&state)),
     )
     .await;
+    let first = snapshot(client.clone(), id.clone()).await.unwrap();
+    assert_eq!(first.handoffs, [Some(failure)]);
+    assert_eq!(first.prompt_seqs, [Some(1)]);
+    assert!(!first.incomplete);
+    let mut retry = prompt;
+    if let Event::UserPromptSent { text, .. } = &mut retry {
+        *text = "edited before retry".into();
+    }
+    state.acp_event_store.record(&id, 3, &retry).unwrap();
+    state.acp_event_store.record(&id, 4, &failed).unwrap();
     let result = snapshot(client, id).await.unwrap();
     assert_eq!(result.rows.len(), 1);
     assert_eq!(result.rows[0].0, TranscriptRowKind::UserPrompt);
-    assert_eq!(result.rows[0].1, "first\n\nsecond");
+    assert_eq!(result.rows[0].1, "edited before retry");
+    assert_eq!(result.prompt_seqs, [Some(3)]);
+    assert_eq!(result.handoffs, [None]);
     assert_eq!(result.row_ids, ["queued-first"]);
     assert_eq!(result.prompt_ids, [vec!["queued-second", "queued-third"]]);
     assert!(!result.incomplete);

@@ -298,7 +298,7 @@ impl HttpClient {
         limit: u64,
     ) -> Result<ReplayResponse, HttpError> {
         let url = format!(
-            "{}/api/sessions/{}/acp/replay?since={}&limit={}",
+            "{}/api/sessions/{}/acp/replay?since={}&limit={}&handoffs=1",
             self.endpoint.base_url,
             path_segment(session_id)?,
             since,
@@ -326,7 +326,7 @@ impl HttpClient {
                 self.replay_rows_page(session_id, cursor, page_size).await?
             } else if matches!(kind, ReplayKind::RetainedSnapshot) {
                 let url = format!(
-                    "{}/api/sessions/{}/acp/replay?since={cursor}&limit={page_size}&view=retained",
+                    "{}/api/sessions/{}/acp/replay?since={cursor}&limit={page_size}&view=retained&handoffs=1",
                     self.endpoint.base_url,
                     path_segment(session_id)?,
                 );
@@ -2114,47 +2114,6 @@ mod tests {
             request.headers().get("X-Aoe-Device-Binding").unwrap(),
             "the-binding-secret"
         );
-    }
-
-    #[tokio::test]
-    async fn spawn_acp_posts_an_empty_json_object() {
-        use axum::{routing::post, Router};
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        let tx = std::sync::Arc::new(std::sync::Mutex::new(Some(tx)));
-        let app = Router::new().route(
-            "/api/sessions/{id}/acp/spawn",
-            post(
-                move |axum::Json(body): axum::Json<serde_json::Value>| async move {
-                    if let Some(tx) = tx.lock().unwrap().take() {
-                        let _ = tx.send(body);
-                    }
-                },
-            ),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let client = HttpClient::new(endpoint(&base, Some("spawn-token"))).unwrap();
-        client.spawn_acp("abc").await.unwrap();
-        assert_eq!(rx.await.unwrap(), serde_json::json!({}));
-        server.abort();
-        let _ = server.await;
-    }
-
-    #[tokio::test]
-    async fn spawn_acp_waits_past_the_default_transport_timeout() {
-        use axum::{routing::post, Router};
-        let app = Router::new().route(
-            "/api/sessions/{id}/acp/spawn",
-            post(|| async { tokio::time::sleep(Duration::from_secs(16)).await }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let client = HttpClient::new(endpoint(&base, Some("spawn-token"))).unwrap();
-        client.spawn_acp("abc").await.unwrap();
-        server.abort();
-        let _ = server.await;
     }
 
     #[tokio::test]

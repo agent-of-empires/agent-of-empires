@@ -528,9 +528,23 @@ export type AcpEvent =
   | { WorkflowRunProgress: { run_id: string; progress: WorkflowProgress } }
   | { WorkflowRunFinished: { run_id: string } }
   | { PromptRejected: { reason: string; text: string; attachments?: PromptAttachmentRefWire[] } }
+  | { PromptHandoffFailed: FailedHandoff }
   | { AgentSwitched: { from: string; to: string; reason: string } }
   | { ConversationSummary: { text: string; summarized_until_seq: number } }
   | { TurnStarted: { generation: number; ordinal: number } };
+
+export interface FailedHandoff {
+  row_id: string;
+  failure: PromptHandoffFailure;
+}
+
+/** Why a stored prompt has no confirmed handoff to the agent: it never got it, or may have acted on it. */
+export interface PromptHandoffFailure {
+  outcome: "refused" | "unknown";
+  reason: string;
+  /** The seq the prompt was stored at; a retry under the same id has its own. */
+  attempt: number;
+}
 
 export interface PromptAttachmentRefWire {
   id: string;
@@ -651,6 +665,8 @@ export interface ReducedState {
 export interface InteractionError {
   message: string;
   target?: { kind: "approval" | "elicitation"; nonce: string };
+  /** The prompt it is about: a label on that prompt's server row replaces it. */
+  promptId?: string;
 }
 
 /**
@@ -821,6 +837,10 @@ export interface AcpState {
   sessionNotices: SessionNotice[];
   /** Ids dismissed in this tab. Local, so it never clears another client. */
   dismissedNoticeIds: string[];
+  /** Failed handoffs (`handoffKey`) whose label was dismissed in this browser. */
+  dismissedLabels: string[];
+  /** Failed handoffs received since this state was created. A page read before one was stored can arrive after it. */
+  failedHandoffs: FailedHandoff[];
 }
 
 /** Progress an agent reports for a `_meta.aoe` workflow run. */
@@ -1041,19 +1061,23 @@ export interface ActivityRow {
   originPlugin?: string;
   /** Session that sent a `user_prompt` row over MCP; unset when the user typed it. */
   originSession?: string;
-  /** A `user_prompt` row whose send failed while the composer held newer text: shown, never delivered. */
+  /** A `user_prompt` row the agent never got: on a server row the Daemon says so, else this browser's send failed. */
   notSent?: true;
-  /** On a Not sent row: its text was restored to the composer, so the row is shown and stored only once a same-id server row lands (which clears this flag). */
-  restored?: true;
-  /** On a restored carrier: the strip message it raised, cleared when its server row lands. Memory only, never stored. */
-  restoredMessage?: string;
+  /** A server `user_prompt` row the agent may have acted on, says the Daemon. */
+  outcomeUnknown?: true;
+  /** On a server `user_prompt` row: the seq it was stored at. On a browser's Not sent row whose server row landed: the
+   *  last seq its attempt can have. */
+  promptSeq?: number;
+  /** On a server row shown with this browser's Not sent label: that label's `promptSeq`, null when it has none. Shown
+   *  rows only, never stored. */
+  browserLabel?: number | null;
   /** A `user_prompt` row whose send got no answer or a 5xx: the Daemon may still run it. Its server row replaces it if
    *  it does. */
   unconfirmed?: true;
   /** On a Not confirmed row: the receipt's message, raised once as the strip's error if the server row lands first.
    *  Memory only, never stored. */
   unconfirmedMessage?: string;
-  /** On a Not sent or Not confirmed row: why, from the failed send (the Daemon's status and trimmed detail). */
+  /** On a labelled row: why, from the Daemon's record or the failed send (its status and trimmed detail). */
   sendFailure?: string;
   /** On an optimistic `user_prompt` row: the last server row when it was sent, null for an empty transcript, unset if
    *  no history had loaded. A labelled row shows right after it. */
@@ -1090,6 +1114,8 @@ export interface TranscriptRow {
   origin_plugin?: string;
   origin_session?: string;
   merged_prompt_ids?: string[];
+  prompt_seq?: number;
+  handoff_failure?: PromptHandoffFailure;
   diff_comments?: {
     intro: string;
     outro: string;
@@ -1130,6 +1156,31 @@ export function storedAttachment(a: PromptAttachmentRefWire, sessionId: string):
   };
 }
 
+const handoffLabel = (failure: PromptHandoffFailure): Partial<ActivityRow> => ({
+  [failure.outcome === "refused" ? "notSent" : "outcomeUnknown"]: true,
+  sendFailure: failure.reason,
+});
+
+/** Names a server prompt row's attempt, so a retry under the same id is another one. */
+export const handoffKey = (row: ActivityRow) => `${row.id}@${row.promptSeq}`;
+
+export const isLabelled = (r: ActivityRow) => r.notSent === true || r.outcomeUnknown === true;
+
+/** A browser's Not sent row once its server row landed. A log from before `PromptHandoffFailed` doesn't say that send
+ *  failed, so the row stays to label it, until the Daemon does or stores a retry. */
+export function landedNotSent(row: ActivityRow, server: ActivityRow, lastSeq: number): ActivityRow | null {
+  if (!row.notSent || isLabelled(server)) return null;
+  // A server row cached before the upgrade has no seq; its attempt is in the log read so far.
+  if (row.promptSeq === undefined) return { ...row, promptSeq: server.promptSeq ?? lastSeq };
+  return (server.promptSeq ?? 0) > row.promptSeq ? null : row;
+}
+
+/** Labels a held prompt whose failed handoff no row update brought: its row lay outside the replayed page. */
+export function labelFailedHandoff(rows: ActivityRow[], { row_id, failure }: FailedHandoff): ActivityRow[] {
+  const at = rows.findIndex((r) => r.id === row_id && r.promptSeq === failure.attempt && !isLabelled(r));
+  return at === -1 ? rows : rows.with(at, { ...rows[at]!, ...handoffLabel(failure) });
+}
+
 export function transcriptRowToActivity(row: TranscriptRow, sessionId: string): ActivityRow {
   const tool: ToolCall | undefined = row.tool
     ? { ...row.tool, raw_name: row.tool.raw_name ?? row.tool.name }
@@ -1150,6 +1201,8 @@ export function transcriptRowToActivity(row: TranscriptRow, sessionId: string): 
     ...(row.origin_plugin ? { originPlugin: row.origin_plugin } : {}),
     ...(row.origin_session ? { originSession: row.origin_session } : {}),
     ...(row.merged_prompt_ids && row.merged_prompt_ids.length > 0 ? { mergedPromptIds: row.merged_prompt_ids } : {}),
+    ...(row.prompt_seq != null ? { promptSeq: row.prompt_seq } : {}),
+    ...(row.handoff_failure ? handoffLabel(row.handoff_failure) : {}),
     ...(row.diff_comments
       ? {
           diffComments: {
@@ -1170,6 +1223,10 @@ export function transcriptRowToActivity(row: TranscriptRow, sessionId: string): 
   };
 }
 
+/** A page and the live updates can cross, so a prompt sent again under its id keeps its later attempt. */
+const laterAttempt = (held: ActivityRow, row: ActivityRow) =>
+  (held.promptSeq ?? 0) > (row.promptSeq ?? 0) ? held : row;
+
 /** Update a row already present; a sparse `tool_start` folded on a later replay page must not clobber a richer one. */
 function mergeServerRow(prev: ActivityRow, row: ActivityRow): ActivityRow {
   if (prev.kind === "tool_start" && row.kind === "tool_start" && prev.tool && row.tool) {
@@ -1183,7 +1240,7 @@ function mergeServerRow(prev: ActivityRow, row: ActivityRow): ActivityRow {
       at: merged.started_at,
     };
   }
-  return row;
+  return laterAttempt(prev, row);
 }
 
 /**
@@ -1285,7 +1342,7 @@ export function patchServerRow(existing: ActivityRow[], row: ActivityRow): Activ
   if (prev.tool?.raw_name && row.tool && row.tool.raw_name !== prev.tool.raw_name) {
     next[idx] = { ...row, tool: { ...row.tool, raw_name: prev.tool.raw_name } };
   } else {
-    next[idx] = row;
+    next[idx] = laterAttempt(prev, row);
   }
   return next;
 }
@@ -1365,6 +1422,8 @@ export function emptyAcpState(): AcpState {
     pendingConfigOption: null,
     sessionNotices: [],
     dismissedNoticeIds: [],
+    dismissedLabels: [],
+    failedHandoffs: [],
   };
 }
 
@@ -2205,20 +2264,24 @@ function mergeToolStart(prev: ToolCall, incoming: ToolCall): ToolCall {
   };
 }
 
-/** Prepend an older page, merging a `tool_start` split across the page seam into the tail's synthesized placeholder. */
+/**
+ * Prepend an older page, merging a `tool_start` split across the page seam into the tail's synthesized placeholder.
+ * A row the tail already has stays there, with its later attempt: a prompt sent again under its id is in both pages.
+ */
 export function mergePrependedActivity(olderRows: ActivityRow[], tailRows: ActivityRow[]): ActivityRow[] {
   const startIndexById = new Map<string, number>();
   tailRows.forEach((row, i) => {
     if (row.kind === "tool_start" && row.toolCallId) startIndexById.set(row.toolCallId, i);
   });
-  if (startIndexById.size === 0) return olderRows.concat(tailRows);
-
+  const held = new Map(tailRows.map((row, i) => [row.id, i]));
   let tail = tailRows;
   const prepended: ActivityRow[] = [];
   for (const row of olderRows) {
     const idx = row.kind === "tool_start" && row.toolCallId ? startIndexById.get(row.toolCallId) : undefined;
     if (idx === undefined) {
-      prepended.push(row);
+      const at = held.get(row.id);
+      if (at === undefined) prepended.push(row);
+      else if ((row.promptSeq ?? 0) > (tail[at]!.promptSeq ?? 0)) tail = tail.with(at, row);
       continue;
     }
     const existing = tail[idx];
@@ -2348,6 +2411,8 @@ export function normaliseTurnState(
       : 0;
   return {
     ...state,
+    // Pages read after a reload have these failures.
+    failedHandoffs: [],
     oldestSeq,
     rejectedPrompts,
     agentUnresponsive,

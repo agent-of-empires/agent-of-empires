@@ -418,13 +418,13 @@ fn prior_message_marker(
     }
 }
 
-/// The chunks of `first`'s kind right below `before`, oldest first: the open
-/// message or thought a page starting with `first` continues.
+/// The chunks right below `before`, oldest first, of the message or thought
+/// `events` continues. Failed handoffs, in the page or below it, don't end it.
 fn chunk_run_before(
     store: &crate::acp::event_store::EventStore,
     session_id: &str,
     before: u64,
-    first: &crate::acp::state::Event,
+    events: &[(u64, crate::acp::state::Event)],
     batch: usize,
 ) -> Vec<(u64, crate::acp::state::Event)> {
     use crate::acp::state::Event;
@@ -433,15 +433,20 @@ fn chunk_run_before(
         Event::AgentThoughtChunk { .. } => Some(false),
         _ => None,
     };
+    let labels_only = |event: &Event| matches!(event, Event::PromptHandoffFailed { .. });
     let mut run = Vec::new();
-    if kind(first).is_none() {
+    let first = events.iter().find(|(_, event)| !labels_only(event));
+    let Some(open) = first.and_then(|(_, event)| kind(event)) else {
         return run;
-    }
+    };
     let mut cursor = before;
     loop {
         let page = store.replay_page_before(session_id, cursor, Some(batch));
         for (seq, event) in page.events.into_iter().rev() {
-            if kind(&event) != kind(first) {
+            if labels_only(&event) {
+                continue;
+            }
+            if kind(&event) != Some(open) {
                 run.reverse();
                 return run;
             }
@@ -463,14 +468,14 @@ fn page_model(
     events: &[(u64, crate::acp::state::Event)],
 ) -> crate::acp::transcript::TranscriptModel {
     use crate::acp::transcript::TranscriptModel;
-    let Some((lowest, first)) = events.first() else {
+    let Some((lowest, _)) = events.first() else {
         return TranscriptModel::new();
     };
     if let Some(grouping) = store.transcript_grouping_before(session_id, *lowest) {
         return TranscriptModel::from_grouping(grouping, lowest - 1);
     }
     let mut model = TranscriptModel::new();
-    let run = chunk_run_before(store, session_id, *lowest, first, ROWS_PRIOR_BATCH);
+    let run = chunk_run_before(store, session_id, *lowest, events, ROWS_PRIOR_BATCH);
     if let Some((seq, prior)) = prior_message_marker_for_page(run.iter().chain(events), |lowest| {
         prior_message_marker(store, session_id, lowest, ROWS_PRIOR_BATCH)
     }) {
@@ -549,8 +554,24 @@ pub async fn acp_replay(
         for (seq, event) in &page.events {
             model.apply_recorded_event(*seq, event, recorded.get(seq).copied());
         }
+        let sent = model.rows().iter().filter(|r| r.prompt_seq.is_some());
+        let prompts: Vec<_> = sent.map(|r| r.id.as_str()).collect();
+        let last = page.events.last().map_or(0, |(seq, _)| *seq);
+        if last < highest_seq && !prompts.is_empty() {
+            let store = &state.acp_event_store;
+            let Some(later) = store.handoffs_after(&id, last, &prompts) else {
+                return blocking_failed("replay read failed", "later handoffs");
+            };
+            // Each is about a row the page has: a failure labels it, a retry replaces it.
+            for (seq, event, at) in later {
+                model.apply_recorded_event(seq, &event, at);
+            }
+        }
         (Vec::new(), Some(model.rows().to_vec()), Default::default())
     } else {
+        let handoffs = q.handoffs == Some(1);
+        page.events
+            .retain(|(_, event)| event.in_raw_stream(true, handoffs));
         // Only the retained reader folds frames, so only it gets their times, and
         // only the frames sent: a scan also reads rows past the page and rows it can't decode.
         let times = match history_identity {
@@ -1063,6 +1084,7 @@ done
                 before: None,
                 view: Some("rows".into()),
                 history_identity: None,
+                handoffs: None,
             };
             let resp = acp_replay(State(state), Path(id), axum::extract::Query(q))
                 .await
@@ -1098,10 +1120,16 @@ done
     }
 
     fn state_with_log(log: &[(u64, Event)]) -> (Arc<AppState>, String) {
+        state_with_capped_log(log, 0)
+    }
+
+    /// With a cap, the store keeps no transcript grouping.
+    fn state_with_capped_log(log: &[(u64, Event)], max_events: usize) -> (Arc<AppState>, String) {
         let inst = crate::session::Instance::new("t", "/tmp");
         let id = inst.id.clone();
         let store = Arc::new(
-            crate::acp::event_store::EventStore::temporary_for_test(0).expect("event store"),
+            crate::acp::event_store::EventStore::temporary_for_test(max_events)
+                .expect("event store"),
         );
         let state = crate::server::test_support::build_test_app_state_impl_with_event_store(
             vec![inst],
@@ -1151,6 +1179,7 @@ done
             before,
             view: Some("rows".into()),
             history_identity: None,
+            handoffs: None,
         };
         let resp = acp_replay(
             State(Arc::clone(state)),
@@ -1197,6 +1226,33 @@ done
     }
 
     #[tokio::test]
+    async fn a_failed_handoff_does_not_end_the_run_a_page_continues() {
+        use crate::acp::state::test_support::handoff_failed;
+        let thought = |text: &str| Event::AgentThoughtChunk {
+            text: text.into(),
+            message_id: None,
+        };
+        for [one, two] in [
+            [agent_message("one ", None), agent_message("two", None)],
+            [thought("one "), thought("two")],
+        ] {
+            let log = numbered(vec![prompt("lost"), one, handoff_failed(1), two]);
+            let fold = folded(&log);
+            let (state, id) = state_with_capped_log(&log, 100);
+            for (cursor, limit) in [
+                // The first two pages start with the failure, the last with the chunk after it.
+                (Cursor::Since(2), None),
+                (Cursor::Before(5), Some(2)),
+                (Cursor::Since(3), None),
+            ] {
+                let rows = rows_page(&state, &id, cursor, limit).await;
+                assert_eq!(rows.len(), 1, "{cursor:?}");
+                assert_follows_fold(&rows, &fold, &format!("{:?} {cursor:?}", log[1].1));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn a_rows_page_reads_the_same_rows_whatever_the_length_of_the_run_it_continues() {
         let mut reads = Vec::new();
         for run_length in [50u64, 5000] {
@@ -1231,6 +1287,63 @@ done
                 "rows read at {} from the end of the run, {}: 50 chunks vs 5000",
                 short.0, short.1
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rows_page_labels_its_prompts_as_the_whole_log_does() {
+        use crate::acp::state::{PromptHandoffFailure, PromptHandoffOutcome};
+        let sent = |id: &str| {
+            let mut event = prompt(id);
+            if let Event::UserPromptSent { prompt_id, .. } = &mut event {
+                *prompt_id = Some(id.into());
+            }
+            event
+        };
+        let failed = |id: &str, attempt| Event::PromptHandoffFailed {
+            row_id: id.into(),
+            failure: PromptHandoffFailure {
+                outcome: PromptHandoffOutcome::Refused,
+                reason: "worker gone".into(),
+                attempt,
+            },
+        };
+        let mut edited = sent("retried");
+        if let Event::UserPromptSent { text, .. } = &mut edited {
+            *text = "edited before the retry".into();
+        }
+        let log = numbered(vec![
+            sent("retried"),
+            failed("retried", 1),
+            edited,
+            sent("lost"),
+            agent_message("x", None),
+            failed("lost", 4),
+            sent("delivered"),
+            // Its first write was refused.
+            failed("retried", 1),
+        ]);
+        let fold = folded(&log);
+        let labelled = |rows: &[TranscriptRow]| {
+            let labelled = rows.iter().filter(|r| r.handoff_failure.is_some());
+            labelled.map(|r| r.id.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(labelled(fold.rows()), ["lost"]);
+        let (state, id) = state_with_log(&log);
+        for limit in 1..=3 {
+            for seq in 0..log.len() as u64 {
+                for cursor in [Cursor::Since(seq), Cursor::Before(seq + 2)] {
+                    let rows = rows_page(&state, &id, cursor, Some(limit)).await;
+                    let has_lost = rows.iter().any(|r| r.id == "lost");
+                    let want: &[&str] = if has_lost { &["lost"] } else { &[] };
+                    assert_eq!(labelled(&rows), want, "{cursor:?} limit {limit}");
+                    for row in &rows {
+                        let same = |r: &&TranscriptRow| r.id == row.id;
+                        let whole = fold.rows().iter().find(same).unwrap();
+                        assert_eq!((&row.text, row.prompt_seq), (&whole.text, whole.prompt_seq));
+                    }
+                }
+            }
         }
     }
 
@@ -1281,6 +1394,7 @@ done
                 before: None,
                 view: view.map(str::to_string),
                 history_identity: None,
+                handoffs: None,
             };
             async move {
                 let resp = acp_replay(State(state), Path(id), axum::extract::Query(q))
@@ -1341,6 +1455,7 @@ done
                 before: None,
                 view: None,
                 history_identity: None,
+                handoffs: None,
             };
             let resp = acp_replay(
                 State(Arc::clone(&state)),
@@ -1372,6 +1487,7 @@ done
             before: None,
             view: None,
             history_identity: None,
+            handoffs: None,
         };
         let resp = acp_replay(
             State(Arc::clone(&state)),
@@ -1381,6 +1497,64 @@ done
         .await
         .into_response();
         assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[tokio::test]
+    async fn a_rows_page_fails_when_the_handoffs_after_it_cannot_be_read() {
+        let (state, id) = state_with_log(&numbered(vec![prompt("a"), prompt("b")]));
+        state.acp_event_store.test_fail_handoff_reads();
+        for (limit, status) in [
+            (1, StatusCode::INTERNAL_SERVER_ERROR),
+            // Nothing comes after the last page, so it needs no such read.
+            (2, StatusCode::OK),
+        ] {
+            let q = ReplayQuery {
+                since: 0,
+                limit: Some(limit),
+                before: None,
+                view: Some("rows".into()),
+                history_identity: None,
+                handoffs: None,
+            };
+            let resp = acp_replay(
+                State(Arc::clone(&state)),
+                Path(id.clone()),
+                axum::extract::Query(q),
+            )
+            .await
+            .into_response();
+            assert_eq!(resp.status(), status, "limit {limit}");
+        }
+    }
+
+    #[tokio::test]
+    async fn raw_frames_carry_failed_handoffs_only_when_asked() {
+        use crate::acp::state::test_support::handoff_failed;
+        let (state, id) =
+            state_with_log(&numbered(vec![prompt("a"), handoff_failed(1), prompt("b")]));
+        for view in [None, Some("retained")] {
+            for (handoffs, want) in [(None, vec![1, 3]), (Some(1), vec![1, 2, 3])] {
+                let q = ReplayQuery {
+                    view: view.map(Into::into),
+                    handoffs,
+                    ..Default::default()
+                };
+                let resp = acp_replay(
+                    State(Arc::clone(&state)),
+                    Path(id.clone()),
+                    axum::extract::Query(q),
+                )
+                .await
+                .into_response();
+                let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                let page: ReplayResponse = serde_json::from_slice(&bytes).unwrap();
+                let seqs: Vec<_> = page.frames.iter().map(|f| f.seq).collect();
+                assert_eq!(seqs, want, "{view:?} {handoffs:?}");
+                assert_eq!((page.highest_seq, page.next_cursor), (3, Some(3)));
+            }
+        }
     }
 
     #[tokio::test]
@@ -1398,6 +1572,7 @@ done
             before: None,
             view: None,
             history_identity: None,
+            handoffs: None,
         };
         let resp = acp_replay(
             State(Arc::clone(&state)),

@@ -131,6 +131,59 @@ fn rich_payloads_survive_reflow_and_full_copy_without_live_preview_limits() {
 }
 
 #[test]
+fn retained_handoff_labels_agree_in_viewport_and_copy() {
+    use crate::acp::state::{test_support::prompt, PromptHandoffFailure};
+
+    let failed = |attempt, outcome| Event::PromptHandoffFailed {
+        row_id: format!("user-seq-{attempt}"),
+        failure: PromptHandoffFailure {
+            outcome,
+            reason: "worker\nclosed".into(),
+            attempt,
+        },
+    };
+    let (context, projection, invocations) = project([
+        prompt("first"),
+        failed(1, PromptHandoffOutcome::Refused),
+        prompt("second"),
+        failed(3, PromptHandoffOutcome::Unknown),
+    ]);
+    let theme = Theme::default();
+    let document = context
+        .store
+        .with_transaction(|_| {
+            document(
+                &context,
+                &projection,
+                &invocations,
+                &theme,
+                None,
+                None,
+                || true,
+            )
+        })
+        .unwrap();
+    let index = context
+        .store
+        .with_transaction(|_| Index::build(&document, 80, || true))
+        .unwrap();
+    let viewport = index
+        .window(&document, 0..index.len(), || true)
+        .unwrap()
+        .to_string();
+    let mut copied = Vec::new();
+    window::copy_all(&document, &mut copied, || true).unwrap();
+    let copied = String::from_utf8(copied).unwrap();
+    for output in [viewport, copied] {
+        assert!(output.contains("Not sent (worker closed)"), "{output}");
+        assert!(
+            output.contains("Outcome unknown (worker closed)"),
+            "{output}"
+        );
+    }
+}
+
+#[test]
 fn retained_media_keeps_text_fallback_without_exposing_binary_payloads() {
     let image = ToolOutputBlock::Image {
         mime_type: "image/png".into(),

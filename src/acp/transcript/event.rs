@@ -2,7 +2,7 @@ use crate::time::Timestamp;
 
 use super::storage::{Backend, InputTool, Memory};
 use crate::acp::elicitations::ElicitationKind;
-use crate::acp::state::Event;
+use crate::acp::state::{Event, PromptHandoffFailure};
 
 macro_rules! event_view {
     ($lifetime:lifetime, $backend:ident; $($variant:ident $({$($field:ident: $ty:ty),* $(,)?})?),* $(,)?) => {
@@ -20,6 +20,7 @@ event_view! { 'a, B;
     AgentMessageChunk { text: B::Input<'a>, message_id: Option<B::Input<'a>> },
     AgentThoughtChunk { text: B::Input<'a>, message_id: Option<B::Input<'a>> },
     UserPromptSent { text: B::Input<'a>, attachments: B::AttachmentsInput<'a>, prompt_id: Option<B::Input<'a>>, merged_prompt_ids: B::PromptIdsInput<'a>, synthesized: bool, imported: bool, origin_plugin: Option<B::Input<'a>>, origin_session: Option<B::Input<'a>> },
+    PromptHandoffFailed { row_id: B::Input<'a>, failure: PromptHandoffFailure<B::Input<'a>> },
     UserDiffCommentsPrompt { intro: B::Input<'a>, outro: B::Input<'a>, is_multi_repo: bool, comments: B::CommentsInput<'a>, assembled_markdown: B::Input<'a> },
     ToolCallStarted { tool_call: InputTool<'a, B> },
     ToolCallCompleted { tool_call_id: B::Input<'a>, is_error: bool, content: B::Input<'a>, output: B::OutputInput<'a>, completed_at: Timestamp, async_subagent: bool },
@@ -231,6 +232,14 @@ pub(crate) fn memory(event: &Event) -> View<'_, Memory> {
             imported: *origin == crate::daemon::PromptOrigin::History,
             origin_plugin: origin_plugin.as_deref(),
             origin_session: origin_session.as_deref(),
+        },
+        Event::PromptHandoffFailed { row_id, failure } => View::PromptHandoffFailed {
+            row_id,
+            failure: PromptHandoffFailure {
+                outcome: failure.outcome,
+                reason: failure.reason.as_str(),
+                attempt: failure.attempt,
+            },
         },
         Event::UserDiffCommentsPrompt {
             intro,

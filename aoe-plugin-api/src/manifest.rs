@@ -538,6 +538,8 @@ pub const MAX_SCREENSHOTS: usize = 8;
 const PAGE_TERMINAL_API_VERSION: u32 = 61;
 /// The first schema with `files` on a page.
 const PAGE_FILES_API_VERSION: u32 = 63;
+/// The first schema with `web_images` on a page.
+const PAGE_WEB_IMAGES_API_VERSION: u32 = 64;
 
 const SCREENSHOT_EXTENSIONS: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
 
@@ -670,6 +672,9 @@ pub struct UiContribution {
     /// `page` only: the plugin-relative folder whose scripts, styles, images and fonts the page may load.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub files: Option<String>,
+    /// `page` only: the page may load `https:` images while its plugin is featured.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub web_images: bool,
     /// `page` only: the dashboard hands the page the `?link=` value of its URL.
     #[serde(default, skip_serializing_if = "is_false")]
     pub deep_link: bool,
@@ -2284,6 +2289,13 @@ impl PluginManifest {
             .and_then(|u| u.files.as_deref())
     }
 
+    /// Whether page `id` asks for `https:` images.
+    pub fn page_web_images(&self, id: &str) -> bool {
+        self.ui
+            .iter()
+            .any(|u| u.slot == UiSlot::Page && u.id == id && u.web_images)
+    }
+
     /// The `files` folders of all pages.
     pub fn page_folders(&self) -> impl Iterator<Item = &str> {
         self.ui
@@ -3317,13 +3329,14 @@ impl PluginManifest {
                         && u.icon.is_none()
                         && u.entry.is_none()
                         && u.files.is_none()
+                        && !u.web_images
                         && !u.deep_link
                         && u.placement.is_none()
                         && !u.split_view
                         && u.visible_when.is_none()
                         && u.terminal.is_empty(),
                     format!(
-                        "ui[{i}]: title, icon, entry, files, deep_link, placement, split_view, visible_when and terminal are only valid on a page slot"
+                        "ui[{i}]: title, icon, entry, files, web_images, deep_link, placement, split_view, visible_when and terminal are only valid on a page slot"
                     ),
                 );
                 continue;
@@ -3342,6 +3355,10 @@ impl PluginManifest {
                     format!("ui[{i}].visible_when {key:?} must name a bool setting this plugin declares once"),
                 );
             }
+            check(
+                !u.web_images || self.api_version >= PAGE_WEB_IMAGES_API_VERSION,
+                format!("ui[{i}].web_images requires api_version >= {PAGE_WEB_IMAGES_API_VERSION}"),
+            );
             if let Some(folder) = &u.files {
                 check(
                     self.api_version >= PAGE_FILES_API_VERSION,
@@ -3997,6 +4014,35 @@ mod tests {
             ("a parent", ui(API, "page", "dist/../.."), inside),
             ("an absolute path", ui(API, "page", "/etc"), inside),
             ("the whole plugin", ui(API, "page", "."), inside),
+        ]);
+    }
+
+    #[test]
+    fn web_images_is_asked_for_by_a_page_from_its_api_version() {
+        let ui = |api: u32, slot: &str| {
+            let page = if slot == "page" {
+                "title = \"B\"\nentry = \"x.html\"\n"
+            } else {
+                ""
+            };
+            format!(
+                "{HEAD}{api}\n\n[[ui]]\nslot = \"{slot}\"\nid = \"b\"\n{page}web_images = true\n"
+            )
+        };
+        const API: u32 = PAGE_WEB_IMAGES_API_VERSION;
+        let m = PluginManifest::from_toml_str(&ui(API, "page")).expect("parses");
+        assert!(m.page_web_images("b") && !m.page_web_images("other"));
+        rejects(&[
+            (
+                "before its api_version",
+                ui(API - 1, "page"),
+                "web_images requires api_version >= ",
+            ),
+            (
+                "on another slot",
+                ui(API, "card"),
+                "only valid on a page slot",
+            ),
         ]);
     }
 

@@ -28,8 +28,8 @@ use super::state::{
 use crate::acp::approvals::{tool_target, ToolTarget, CMD_KEYS, PATH_KEYS};
 use crate::acp::session_paths::{relative_display_path, SessionPathRoots};
 use crate::acp::state::{
-    AuthStatusKind, IntegrationLostReason, SessionUsage, SubagentRecord, SubagentState,
-    ToolOutputBlock,
+    AuthStatusKind, IntegrationLostReason, PromptHandoffOutcome, SessionUsage, SubagentRecord,
+    SubagentState, ToolOutputBlock,
 };
 use crate::acp::transcript::{TranscriptRow, TranscriptRowKind};
 use crate::tui::components::hover::paint_hover_bg;
@@ -2424,6 +2424,19 @@ fn transcript_lines(
                     text = format!("{text} [{} attachment(s)]", row.attachments.len());
                 }
                 out.extend(user_message_lines(&text, theme));
+                if let Some(failure) = &row.handoff_failure {
+                    let (label, color) = match failure.outcome {
+                        PromptHandoffOutcome::Refused => ("Not sent", theme.error),
+                        PromptHandoffOutcome::Unknown => ("Outcome unknown", theme.waiting),
+                    };
+                    out.push(Line::from(vec![
+                        Span::styled(format!("  {label}"), Style::default().fg(color)),
+                        Span::styled(
+                            format!(" ({})", failure.reason.replace('\n', " ")),
+                            Style::default().fg(theme.hint),
+                        ),
+                    ]));
+                }
                 out.push(Line::default());
             }
             TranscriptRowKind::UserDiffComments => {
@@ -3248,6 +3261,33 @@ mod tests {
             m.apply_event(i as u64 + 1, e);
         }
         m.rows().to_vec()
+    }
+
+    #[test]
+    fn a_prompt_whose_handoff_failed_says_so() {
+        use crate::acp::state::PromptHandoffFailure;
+        for (outcome, want) in [
+            (PromptHandoffOutcome::Refused, "  Not sent (worker gone)"),
+            (
+                PromptHandoffOutcome::Unknown,
+                "  Outcome unknown (worker gone)",
+            ),
+        ] {
+            let mut state = test_state();
+            state.transcript.set_rows(server_rows(&[
+                crate::acp::state::test_support::prompt("do it"),
+                Event::PromptHandoffFailed {
+                    row_id: "user-seq-1".into(),
+                    failure: PromptHandoffFailure {
+                        outcome,
+                        reason: "worker\ngone".into(),
+                        attempt: 1,
+                    },
+                },
+            ]));
+            let rendered = project(&state);
+            assert!(rendered.contains(&format!("› do it\n{want}")), "{rendered}");
+        }
     }
 
     #[test]
@@ -4076,6 +4116,8 @@ mod tests {
             origin_plugin: None,
             origin_session: None,
             merged_prompt_ids: Vec::new(),
+            prompt_seq: None,
+            handoff_failure: None,
             diff_comments: None,
             elicitation_answers: Vec::new(),
             async_subagent: false,

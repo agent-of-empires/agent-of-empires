@@ -6,7 +6,7 @@ use pulldown_cmark::disk::{Record, TextRef};
 use super::json::ValueRef;
 use super::{invalid, Context, Disk, List};
 use crate::acp::{
-    state::ToolCall,
+    state::{PromptHandoffFailure, PromptHandoffOutcome, ToolCall},
     transcript::{storage::RowOf, TranscriptRowKind},
 };
 
@@ -132,6 +132,12 @@ struct Head {
     unprompted_turn: Option<u64>,
 }
 record!(Head { id: TextRef, group: TextRef, text: TextRef, tool_id: Option<TextRef>, at: Stamp, kind: Byte, flags: Byte, unprompted_turn: Option<u64> });
+
+struct PromptRecord {
+    seq: u64,
+    failure: Option<(Byte, TextRef)>,
+}
+record!(PromptRecord { seq: u64, failure: Option<(Byte, TextRef)> });
 struct Detail {
     output: List,
     attachments: List,
@@ -175,15 +181,18 @@ thread_local! {
     pub(super) static ROW_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+const PROMPT_RECORD: u8 = 1 << 6;
+
 pub(super) struct RowArena {
     pub context: Rc<Context>,
-    collections: [i64; 6],
+    collections: [i64; 7],
     pub length: u64,
 }
 impl RowArena {
     pub fn new(context: Rc<Context>) -> io::Result<Self> {
         let store = &context.store;
         let collections = [
+            store.collection()?,
             store.collection()?,
             store.collection()?,
             store.collection()?,
@@ -206,7 +215,7 @@ impl RowArena {
         let store = &self.context.store;
         let head: Head = store.read(self.collections[0], index)?;
         let detail: Detail = store.read(self.collections[1], index)?;
-        if head.flags.0 & !63 != 0 {
+        if head.flags.0 & !(63 | PROMPT_RECORD) != 0 {
             return Err(invalid("invalid retained row flags"));
         }
         let tool = if head.flags.0 & 1 != 0 {
@@ -247,6 +256,27 @@ impl RowArena {
         } else {
             None
         };
+        let (prompt_seq, handoff_failure) = if head.flags.0 & PROMPT_RECORD != 0 {
+            let record: PromptRecord = store.read(self.collections[6], index)?;
+            let failure = match record.failure {
+                Some((outcome, reason)) => {
+                    let outcome = match outcome.0 {
+                        0 => PromptHandoffOutcome::Refused,
+                        1 => PromptHandoffOutcome::Unknown,
+                        _ => return Err(invalid("invalid prompt handoff outcome")),
+                    };
+                    Some(PromptHandoffFailure {
+                        outcome,
+                        reason,
+                        attempt: record.seq,
+                    })
+                }
+                None => None,
+            };
+            (Some(record.seq), failure)
+        } else {
+            (None, None)
+        };
         Ok(crate::acp::transcript::TranscriptRow {
             id: head.id,
             group_id: head.group,
@@ -260,6 +290,8 @@ impl RowArena {
             origin_plugin: detail.origin,
             origin_session,
             merged_prompt_ids: detail.prompt_ids,
+            prompt_seq,
+            handoff_failure,
             diff_comments,
             elicitation_answers: detail.answers,
             async_subagent: head.flags.0 & 4 != 0,
@@ -275,7 +307,8 @@ impl RowArena {
             | (u8::from(row.async_subagent) << 2)
             | (u8::from(row.message_start) << 3)
             | (u8::from(row.origin_session.is_some()) << 4)
-            | (u8::from(row.imported) << 5);
+            | (u8::from(row.imported) << 5)
+            | (u8::from(row.prompt_seq.is_some()) * PROMPT_RECORD);
         store.write(
             self.collections[0],
             index,
@@ -338,6 +371,17 @@ impl RowArena {
         }
         if let Some(origin_session) = row.origin_session {
             store.write(self.collections[5], index, &origin_session)?;
+        }
+        if let Some(seq) = row.prompt_seq {
+            let failure = row.handoff_failure.as_ref().map(|failure| {
+                debug_assert_eq!(failure.attempt, seq);
+                let outcome = match failure.outcome {
+                    PromptHandoffOutcome::Refused => 0,
+                    PromptHandoffOutcome::Unknown => 1,
+                };
+                (Byte(outcome), failure.reason)
+            });
+            store.write(self.collections[6], index, &PromptRecord { seq, failure })?;
         }
         Ok(())
     }

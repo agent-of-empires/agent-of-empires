@@ -12,6 +12,7 @@ use ratatui::style::{Modifier, Style};
 use crate::acp::{
     retained::{invocation::Invocations, Context, Disk, List},
     session_paths::SessionPathRoots,
+    state::PromptHandoffOutcome,
     transcript::{
         reducer::Projection,
         storage::{Backend, RowOf, Rows},
@@ -146,6 +147,25 @@ pub(super) fn document<'a>(
                     writer.finish()?
                 };
                 user(&source, &mut document, text, theme)?;
+                if let Some(failure) = &row.handoff_failure {
+                    let (label, color) = match failure.outcome {
+                        PromptHandoffOutcome::Refused => ("  Not sent", theme.error),
+                        PromptHandoffOutcome::Unknown => ("  Outcome unknown", theme.waiting),
+                    };
+                    document.literal(label, Style::default().fg(color))?;
+                    let hint = Style::default().fg(theme.hint);
+                    document.literal(" (", hint)?;
+                    let reason = failure.reason;
+                    let mut start = 0;
+                    while let Some(end) = source.find(&reason, b'\n', start)? {
+                        document.text(reason.subrange(start..end)?, hint)?;
+                        document.literal(" ", hint)?;
+                        start = end + 1;
+                    }
+                    document.text(reason.subrange(start..reason.len)?, hint)?;
+                    document.literal(")", hint)?;
+                    document.end_line()?;
+                }
                 document.blank_lines(1)?;
             }
             Kind::UserDiffComments => {

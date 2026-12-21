@@ -10,7 +10,7 @@ use super::storage::{
     ToolOf, Tools,
 };
 use super::{TranscriptRow, TranscriptRowKind, UnfinishedToolOutput, LOAD_FAILED_PREFIX};
-use crate::acp::state::{PayloadCollection, ToolCall};
+use crate::acp::state::{PayloadCollection, PromptHandoffFailure, ToolCall};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Buffer<Text> {
@@ -181,6 +181,9 @@ impl<B: Backend> Core<B> {
     }
 
     fn close_other_groups(&mut self, event: &View<'_, B>) {
+        if matches!(event, View::PromptHandoffFailed { .. }) {
+            return;
+        }
         if !matches!(event, View::AgentMessageChunk { .. }) {
             self.open_message_group = None;
         }
@@ -389,6 +392,7 @@ impl<B: Backend> Core<B> {
                     .map(|value| self.backend.retain(value))
                     .transpose()?;
                 row.merged_prompt_ids = self.backend.retain_prompt_ids(merged_prompt_ids)?;
+                row.prompt_seq = Some(seq);
                 let existing = if self.row_ids.contains(self.backend.borrow(&row.id))? {
                     self.find_row(|existing| {
                         self.backend
@@ -415,6 +419,28 @@ impl<B: Backend> Core<B> {
                     }
                     None => self.append_one(row),
                 }
+            }
+            View::PromptHandoffFailed { row_id, failure } => {
+                if !self.row_ids.contains(row_id)? {
+                    return Ok(self.backend.changes());
+                }
+                let index = self.find_row(|row| {
+                    Ok(row.prompt_seq == Some(failure.attempt)
+                        && self.backend.equal(&row.id, row_id)?)
+                })?;
+                let Some(index) = index else {
+                    return Ok(self.backend.changes());
+                };
+                let failure = PromptHandoffFailure {
+                    outcome: failure.outcome,
+                    reason: self.backend.retain(failure.reason)?,
+                    attempt: failure.attempt,
+                };
+                let delta = self.rows.update(index, |row| {
+                    row.handoff_failure = Some(failure);
+                    Ok(patch::<B>(row))
+                })?;
+                self.one(delta)
             }
             View::UserDiffCommentsPrompt {
                 intro,
@@ -1111,6 +1137,8 @@ impl<B: Backend> Core<B> {
             origin_plugin: None,
             origin_session: None,
             merged_prompt_ids: B::PromptIds::default(),
+            prompt_seq: None,
+            handoff_failure: None,
             diff_comments: None,
             elicitation_answers: B::Answers::default(),
             async_subagent: false,
