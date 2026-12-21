@@ -581,11 +581,7 @@ async function postQueuedRow(
   }
   // A removal can reach the server before the POST.
   if (entry.removed.has(row.id)) {
-    const removal = newRandomId();
-    const request = removeServerQueuedPrompt(sessionId, row.id, removal);
-    const settled = beforeDeadline(request, WRITE_RECEIPT_DEADLINE_MS).then(
-      (answer) => answer ?? settleUnanswered(sessionId, row.id, [removal], [request]),
-    );
+    const settled = removeAfterPost(sessionId, row.id);
     holdEditsDuring(sessionId, row.id, settled);
     if ((await settled) !== "removed") return "confirmed";
     // The removal that came first may have failed and put the row back.
@@ -768,6 +764,19 @@ async function withdrawRemovals(
     await new Promise((resolve) => setTimeout(resolve, wait));
   }
   return undefined;
+}
+
+/** The removal the user asked for while the POST was out: one keep withdrew is sent again. */
+async function removeAfterPost(sessionId: string, id: string): Promise<RemovalAnswer | "kept"> {
+  for (let attempt = 0; ; attempt++) {
+    const removal = newRandomId();
+    const request = removeServerQueuedPrompt(sessionId, id, removal);
+    const answer = await beforeDeadline(request, WRITE_RECEIPT_DEADLINE_MS);
+    const outcome = answer ?? (await settleUnanswered(sessionId, id, [removal], [request]));
+    if (outcome !== "kept") return outcome;
+    const wait = QUEUE_LIST_RETRY_MS[Math.min(attempt, QUEUE_LIST_RETRY_MS.length - 1)];
+    await new Promise((resolve) => setTimeout(resolve, wait));
+  }
 }
 
 /** Settles unanswered DELETEs by their own late answer or by keep, whichever is definite first. */

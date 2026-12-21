@@ -3801,6 +3801,29 @@ describe("server queue", () => {
     hook.unmount();
   });
 
+  it("sends the removal after a late POST again when keep finds the row still queued", async () => {
+    vi.useFakeTimers();
+    const post = Promise.withResolvers<void>();
+    queuePostHeld = post.promise;
+    workerDown = true;
+    const hook = await openSession("sess-remove-after-post-kept");
+    let sending!: Promise<PromptSendOutcome>;
+    act(() => void (sending = hook.result.current.sendPrompt("run the tests")));
+    await flushAsync();
+    const id = hook.result.current.state.queuedPrompts[0]!.id;
+    queueRemovalReplies = [500, 500, "stalled"];
+    await act(async () => hook.result.current.removeQueuedPrompt(id));
+    await flushAsync();
+    await act(async () => post.resolve());
+    await flushAsync();
+    await act(() => vi.advanceTimersByTimeAsync(WRITE_RECEIPT_DEADLINE_MS + 2000));
+    await flushAsync();
+    expect(calls.filter((c) => c.method === "DELETE")).toHaveLength(4);
+    expect(await sending).toEqual({ kind: "refused", message: "This message was removed before it was sent." });
+    expect(serverQueue.has(id)).toBe(false);
+    hook.unmount();
+  });
+
   it("clears only its own warning when an unanswered removal settles", async () => {
     vi.useFakeTimers();
     serverQueue.set("q1", row("q1", "first"));
