@@ -1642,6 +1642,7 @@ async fn restart_refusal_preserves_authoritative_launch_fields() -> anyhow::Resu
         let request = restart_session(
             State(state.clone()),
             Path(id.clone()),
+            HeaderMap::new(),
             Ok(Some(Json(crate::daemon::RestartSessionBody {
                 profile: match refusal {
                     "profile_collision" => Some("target".into()),
@@ -2781,7 +2782,7 @@ async fn terminal_start_shares_the_launch_reservation_with_start_and_restart() -
             let id = id.clone();
             async move {
                 if restart {
-                    restart_session(State(state), Path(id), Ok(None)).await
+                    restart_session(State(state), Path(id), HeaderMap::new(), Ok(None)).await
                 } else {
                     start_session(State(state), Path(id), HeaderMap::new(), None, Ok(None))
                         .await
@@ -2878,9 +2879,38 @@ async fn running_restart_respawns_while_start_remains_idempotent() -> anyhow::Re
         generation
     );
 
+    let epoch_header = crate::daemon::RUNTIME_EPOCH_HEADER;
+    let missing_epoch = restart_session(
+        State(state.clone()),
+        Path(id.clone()),
+        HeaderMap::new(),
+        Ok(Some(Json(crate::daemon::RestartSessionBody {
+            expected_terminal_profile: Some("receipt".into()),
+            ..Default::default()
+        }))),
+    )
+    .await;
+    assert_eq!(
+        missing_epoch.headers()[crate::daemon::ERROR_CODE_HEADER],
+        "runtime_epoch_mismatch"
+    );
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        epoch_header,
+        state
+            .runtime
+            .snapshot(&state)
+            .await?
+            .value
+            .cursor
+            .epoch
+            .parse()?,
+    );
+
     let refused = restart_session(
         State(state.clone()),
         Path(id.clone()),
+        headers.clone(),
         Ok(Some(Json(crate::daemon::RestartSessionBody {
             expected_terminal_profile: Some("other-profile".into()),
             ..Default::default()
@@ -2897,6 +2927,7 @@ async fn running_restart_respawns_while_start_remains_idempotent() -> anyhow::Re
     let restarted = restart_session(
         State(state.clone()),
         Path(id.clone()),
+        headers,
         Ok(Some(Json(crate::daemon::RestartSessionBody {
             expected_terminal_profile: Some("receipt".into()),
             ..Default::default()
@@ -13566,9 +13597,22 @@ async fn recreate_container_checks_the_sandbox_login_before_discarding_anything(
             crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
 
             if let Some(code) = code.filter(|_| !structured) {
+                let mut headers = HeaderMap::new();
+                headers.insert(
+                    crate::daemon::RUNTIME_EPOCH_HEADER,
+                    state
+                        .runtime
+                        .snapshot(&state)
+                        .await?
+                        .value
+                        .cursor
+                        .epoch
+                        .parse()?,
+                );
                 let refused = restart_session(
                     State(state.clone()),
                     Path(row.id.clone()),
+                    headers,
                     Ok(Some(Json(crate::daemon::RestartSessionBody {
                         expected_terminal_profile: Some("default".into()),
                         ..Default::default()
@@ -13691,6 +13735,7 @@ async fn restart_admission_decides_on_the_incoming_tool() -> anyhow::Result<()> 
             let response = restart_session(
                 State(state.clone()),
                 Path(row.id.clone()),
+                HeaderMap::new(),
                 Ok(Some(Json(crate::daemon::RestartSessionBody {
                     tool: Some(incoming.into()),
                     command_override: Some(incoming.into()),
@@ -14779,6 +14824,7 @@ async fn restart_with(
     let response = restart_session(
         State(state.clone()),
         Path(id.to_owned()),
+        HeaderMap::new(),
         Ok(Some(Json(body))),
     )
     .await;
@@ -15873,6 +15919,7 @@ async fn a_restart_that_fails_before_its_launch_keeps_the_prompt_owed() -> anyho
         let response = restart_session(
             State(state.clone()),
             Path(row.id.clone()),
+            HeaderMap::new(),
             Ok(Some(Json(body))),
         )
         .await
@@ -15933,6 +15980,7 @@ async fn a_failed_restart_of_another_agent_keeps_its_admitted_arguments() -> any
     let response = restart_session(
         State(state.clone()),
         Path(row.id.clone()),
+        HeaderMap::new(),
         Ok(Some(Json(body))),
     )
     .await

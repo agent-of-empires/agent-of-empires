@@ -2798,6 +2798,7 @@ async fn pool_choice(row: &Instance, body: &crate::daemon::RestartSessionBody) -
 pub async fn restart_session(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     body: Result<
         Option<Json<crate::daemon::RestartSessionBody>>,
         axum::extract::rejection::JsonRejection,
@@ -2819,6 +2820,12 @@ pub async fn restart_session(
         return api_error(StatusCode::BAD_REQUEST, "validation_failed", message);
     }
     if body.expected_terminal_profile.is_some() {
+        if !headers.contains_key(crate::daemon::RUNTIME_EPOCH_HEADER) {
+            return crate::server::api::api_error_with_code_header(
+                ApiErrorCode::RuntimeEpochMismatch,
+                "An epoch is required for guarded Terminal restart",
+            );
+        }
         if body.profile.is_some()
             || body.tool.is_some()
             || body.command_override.is_some()
@@ -5958,7 +5965,13 @@ mod durable_stop_tests {
             let before = state.runtime.publish(&state).await?;
             let response = match target {
                 "restart" => {
-                    restart_session(State(state.clone()), Path(row.id.clone()), Ok(None)).await
+                    restart_session(
+                        State(state.clone()),
+                        Path(row.id.clone()),
+                        HeaderMap::new(),
+                        Ok(None),
+                    )
+                    .await
                 }
                 "container-terminal" => super::super::ensure::ensure_container_terminal(
                     State(state.clone()),
