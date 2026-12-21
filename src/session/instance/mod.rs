@@ -771,9 +771,9 @@ pub struct Instance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ignored_at: Option<Timestamp>,
 
-    /// Hide marker: the session is listed in the folded Hidden section and
-    /// otherwise behaves as before, so it runs, notifies and takes every
-    /// send. Only `hide`, `unhide` and pin change it, not use. Additive: no
+    /// Hide marker: the session is listed in the folded Hidden section, keeps
+    /// running and takes every send, but goes quiet (CONTEXT.md **Hidden**).
+    /// Only `hide`, `unhide` and pin change it, not use. Additive: no
     /// migration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hidden_at: Option<Timestamp>,

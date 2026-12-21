@@ -141,7 +141,7 @@ function hiddenDetail(targets: SessionResponse[]): string | undefined {
   const only = targets.length === 1 ? targets[0]! : null;
   if (only?.hidden_at != null) return undefined;
   if (only?.hidden_group != null) return `Hidden with group ${only.hidden_group}`;
-  return "Moves it to Hidden; it still notifies";
+  return "Moves it to Hidden; it keeps running but goes quiet";
 }
 
 /** Icon-over-label button for the quick triage row. */
