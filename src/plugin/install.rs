@@ -2017,6 +2017,8 @@ pub struct ReapproveConsent {
     pub ui: Vec<UiView>,
     pub agent_integrations: Vec<AgentIntegrationContribution>,
     pub fingerprint: String,
+    /// The adapter input digests this approval grants.
+    pub adapter_digests: BTreeMap<String, String>,
 }
 
 pub fn reapprove_consent(id: &str) -> Result<ReapproveConsent> {
@@ -2064,15 +2066,22 @@ fn reapproval(id: &str) -> Result<(ReapproveConsent, CapabilityGrant)> {
             grant.env_policy.as_deref(),
             grant.takeover_policy.as_deref(),
         ),
+        adapter_digests: grant.adapter_digests.clone(),
     };
     Ok((consent, grant))
 }
 
-pub fn approve_installed(id: &str, expected_fingerprint: &str) -> Result<()> {
+pub fn approve_installed(
+    id: &str,
+    expected_fingerprint: &str,
+    expected_adapter_digests: &BTreeMap<String, String>,
+) -> Result<()> {
     let _operation = begin_operation()?;
     super::reload_registry();
     let (consent, grant) = reapproval(id)?;
-    if consent.fingerprint != expected_fingerprint {
+    if consent.fingerprint != expected_fingerprint
+        || &consent.adapter_digests != expected_adapter_digests
+    {
         bail!("{id} or its effective approval policy changed since disclosure; review it again");
     }
     update_config(|config| {
@@ -4995,8 +5004,8 @@ mod tests {
         let consent = reapprove_consent(ID).unwrap();
         assert!(!consent.agent_integrations[0].sandbox_mounts.is_empty());
         let stale = fingerprint(&hash, None, &consent.validation, None, Some(&launch_policy));
-        assert!(approve_installed(ID, &stale).is_err());
-        approve_installed(ID, &consent.fingerprint).unwrap();
+        assert!(approve_installed(ID, &stale, &consent.adapter_digests).is_err());
+        approve_installed(ID, &consent.fingerprint, &consent.adapter_digests).unwrap();
         super::super::reload_registry();
         assert_eq!(
             selected().unwrap().contribution().command.as_deref(),
@@ -5053,7 +5062,7 @@ primitive_schema_version = 3
         super::super::reload_registry();
         assert!(!available());
         let consent = reapprove_consent(ID).unwrap();
-        approve_installed(ID, &consent.fingerprint).unwrap();
+        approve_installed(ID, &consent.fingerprint, &consent.adapter_digests).unwrap();
         assert!(available());
     }
 
