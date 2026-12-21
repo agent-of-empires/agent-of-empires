@@ -23,14 +23,13 @@ import { useHistoryWindow } from "../../hooks/useHistoryWindow";
 import {
   clearSentDraft,
   exclusiveRestore,
-  getDraft,
   getDraftAttachments,
   getScheduleAttempt,
   notifyAttachmentRestoreFailure,
   setDraftAttachments,
 } from "../../lib/acpDrafts";
 import { MAX_ATTACHMENTS } from "./composerInput";
-import { claimComposer, type ComposerField, composerOwner } from "./composerField";
+import { claimComposer, type ComposerField, composerAcceptingRestore } from "./composerField";
 import { isVisiblyBusy } from "../../lib/acpTypes";
 import type {
   AcpState,
@@ -250,19 +249,11 @@ export function AcpRuntime({
     async (text: string, attachments?: PromptAttachmentInput[]) => {
       const outcome = await send(text, attachments);
       if (outcome.kind !== "unsent") return outcome;
-      const owner = composerOwner(sessionId);
-      const field = owner?.field.current;
-      if (
-        owner &&
-        field &&
-        !field.occupied() &&
-        [outcome.text, ""].includes(getDraft(sessionId)) &&
-        owner.attachmentsLoaded.current &&
-        owner.attachments.current.length === 0
-      ) {
+      const owner = composerAcceptingRestore(sessionId, outcome.text);
+      if (owner) {
         if (outcome.rowId) restoreUnsentPrompt(outcome.rowId, outcome.message ?? undefined);
         else if (outcome.message) showSendFailure(outcome.message);
-        field.load(outcome.text);
+        owner.field.current!.load(outcome.text);
         if (outcome.attachments?.length) owner.setAttachments(outcome.attachments);
         return outcome;
       }
