@@ -1877,25 +1877,41 @@ fn named_agent(word: &str) -> Option<&'static str> {
 }
 
 /// The agent `cmd` launches. In a list such as `cd dir && agent`, the last command that
-/// names one decides. Words are `shell_words::split`'s; only an unquoted operator word splits.
+/// names one decides. An unterminated quote, which `shell_words` refuses, names none, so the
+/// longest agent name decides.
 fn launched_agent(cmd: &str) -> Option<&'static str> {
-    let words = marked_words(cmd)?;
-    words
-        .split(|(word, quoted)| !quoted && matches!(word.as_str(), "&&" | "||" | ";" | "|" | "&"))
+    let tokens = command_tokens(cmd)?;
+    tokens
+        .split(|token| token.operator)
         .rev()
         .find_map(|command| {
             command_agent(
                 &command
                     .iter()
-                    .map(|(word, _)| word.clone())
+                    .map(|token| token.text.clone())
                     .collect::<Vec<_>>(),
             )
         })
         .flatten()
 }
 
-/// `shell_words::split`, each word marked when part of it was quoted or escaped.
-fn marked_words(cmd: &str) -> Option<Vec<(String, bool)>> {
+#[derive(Debug)]
+struct Token {
+    text: String,
+    operator: bool,
+}
+
+fn word_token(text: String) -> Token {
+    Token {
+        text,
+        operator: false,
+    }
+}
+
+/// `shell_words::split`'s words, with each unquoted `&&`, `||`, `;`, `|` or `&` cut out as an
+/// operator, also when glued to a word. An `&` or `|` beside a redirection (`2>&1`, `&>`,
+/// `>|`) is not an operator, and nothing splits inside `( )`.
+fn command_tokens(cmd: &str) -> Option<Vec<Token>> {
     enum State {
         Delimiter,
         Backslash,
@@ -1907,46 +1923,75 @@ fn marked_words(cmd: &str) -> Option<Vec<(String, bool)>> {
         Comment,
     }
     use State::*;
-    let (mut words, mut word, mut quoted, mut state) =
-        (Vec::new(), String::new(), false, Delimiter);
-    let mut chars = cmd.chars();
+    let (mut tokens, mut word, mut state) = (Vec::new(), String::new(), Delimiter);
+    // `redirect`: the last character added was an unquoted `>` or `<`.
+    let (mut depth, mut redirect) = (0usize, false);
+    let mut chars = cmd.chars().peekable();
     loop {
+        let after_redirect = std::mem::take(&mut redirect);
         state = match (state, chars.next()) {
             (Delimiter | Comment, None) => break,
             (Unquoted, None) => {
-                words.push((word, quoted));
+                tokens.push(word_token(word));
                 break;
             }
             (Backslash | UnquotedBackslash, None) => {
                 word.push('\\');
-                words.push((word, quoted));
+                tokens.push(word_token(word));
                 break;
             }
             (Single | Double | DoubleBackslash, None) => return None,
-            (Delimiter | Unquoted, Some('\'')) => {
-                quoted = true;
-                Single
-            }
-            (Delimiter | Unquoted, Some('"')) => {
-                quoted = true;
-                Double
-            }
+            (Delimiter | Unquoted, Some('\'')) => Single,
+            (Delimiter | Unquoted, Some('"')) => Double,
             (Delimiter, Some('\\')) => Backslash,
-            (Unquoted, Some('\\')) => UnquotedBackslash,
+            (Unquoted, Some('\\')) => {
+                redirect = after_redirect;
+                UnquotedBackslash
+            }
             (Delimiter, Some(' ' | '\t' | '\n')) => Delimiter,
             (Unquoted, Some(' ' | '\t' | '\n')) => {
-                words.push((std::mem::take(&mut word), std::mem::take(&mut quoted)));
+                tokens.push(word_token(std::mem::take(&mut word)));
                 Delimiter
             }
             (Delimiter, Some('#')) => Comment,
             (Backslash, Some('\n')) => Delimiter,
-            (UnquotedBackslash, Some('\n')) => Unquoted,
+            (UnquotedBackslash, Some('\n')) => {
+                redirect = after_redirect;
+                Unquoted
+            }
             (Backslash | UnquotedBackslash, Some(c)) => {
-                quoted = true;
                 word.push(c);
                 Unquoted
             }
+            (current @ (Delimiter | Unquoted), Some(c @ (';' | '&' | '|')))
+                if depth == 0
+                    && !(c != ';' && after_redirect)
+                    && !(c == '&' && chars.peek() == Some(&'>')) =>
+            {
+                if matches!(current, Unquoted) {
+                    tokens.push(word_token(std::mem::take(&mut word)));
+                }
+                let doubled = c != ';' && chars.next_if_eq(&c).is_some();
+                let operator = match (c, doubled) {
+                    ('&', true) => "&&",
+                    ('|', true) => "||",
+                    ('&', false) => "&",
+                    ('|', false) => "|",
+                    _ => ";",
+                };
+                tokens.push(Token {
+                    text: operator.into(),
+                    operator: true,
+                });
+                Delimiter
+            }
             (Delimiter | Unquoted, Some(c)) => {
+                match c {
+                    '(' => depth += 1,
+                    ')' => depth = depth.saturating_sub(1),
+                    '>' | '<' => redirect = true,
+                    _ => {}
+                }
                 word.push(c);
                 Unquoted
             }
@@ -1972,7 +2017,7 @@ fn marked_words(cmd: &str) -> Option<Vec<(String, bool)>> {
             (Comment, Some(_)) => Comment,
         };
     }
-    Some(words)
+    Some(tokens)
 }
 
 /// One command's agent: its program, after any variable assignments, when that names an
@@ -2702,18 +2747,51 @@ mod tests {
             ("claude # note\nopencode && codex", Some("codex")),
             ("claude 2>&1 opencode", Some("claude")),
             ("claude &>log opencode", Some("claude")),
+            ("claude >|f opencode", Some("claude")),
+            // An unquoted operator splits also when glued to a word.
+            ("opencode; claude", Some("claude")),
+            ("opencode ;claude", Some("claude")),
+            ("opencode;claude", Some("claude")),
+            ("claude;opencode", Some("opencode")),
+            ("a;claude", Some("claude")),
+            ("a&&claude", Some("claude")),
+            ("cd dir&&claude", Some("claude")),
+            ("cd /tmp/opencode;claude", Some("claude")),
+            ("opencode&&claude", Some("claude")),
+            ("opencode|claude", Some("claude")),
+            ("opencode 2>&1|claude", Some("claude")),
+            ("opencode ';'claude", Some("opencode")),
+            // A group is one command whose program is `(cd`, so the search finds its one agent.
+            ("(cd x; opencode)", Some("opencode")),
             // An agent named after an option may be its value, so the search decides.
             ("caffeinate -i opencode ~/src/codex", Some("opencode")),
             // An assignment's value is never the program.
             ("env X=/opt/claude omp", Some("omp")),
         ];
         for (cmd, expected) in cases {
-            let words = marked_words(cmd).map(|words| words.into_iter().map(|(word, _)| word));
-            assert_eq!(
-                words.map(Vec::from_iter),
-                shell_words::split(cmd).ok(),
-                "words differ from shell_words for {cmd:?}"
-            );
+            // The tokens are shell_words' words, cut further only beside an operator.
+            match (command_tokens(cmd), shell_words::split(cmd).ok()) {
+                (None, None) => {}
+                (Some(tokens), Some(words)) => {
+                    let mut tokens = tokens.iter();
+                    for word in words {
+                        let mut parts: Vec<&Token> = tokens.next().into_iter().collect();
+                        while parts.iter().map(|t| t.text.len()).sum::<usize>() < word.len() {
+                            let Some(token) = tokens.next() else { break };
+                            parts.push(token);
+                        }
+                        let joined: String = parts.iter().map(|t| t.text.as_str()).collect();
+                        let cut_at_operator =
+                            parts.windows(2).all(|pair| pair.iter().any(|t| t.operator));
+                        assert!(
+                            joined == word && cut_at_operator,
+                            "words differ from shell_words for {cmd:?} at {word:?}"
+                        );
+                    }
+                    assert!(tokens.next().is_none(), "extra tokens for {cmd:?}");
+                }
+                (tokens, words) => panic!("{cmd:?}: {tokens:?} against {words:?}"),
+            }
             assert_eq!(resolve_tool_name(cmd), expected, "{cmd:?}");
         }
     }
