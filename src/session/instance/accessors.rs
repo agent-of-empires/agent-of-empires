@@ -129,6 +129,7 @@ impl Instance {
             resume_binding: None,
             active_execution: None,
             sandbox_launch: None,
+            minted_launch: None,
             unwritten_pin: None,
             omp_capture_generation: None,
             lifecycle_generation: 0,

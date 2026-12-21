@@ -707,8 +707,9 @@ const CAPTURE_EXISTS_API_VERSION: u32 = 73;
 /// Report whether the conversation the host minted for a row exists in the provider's store.
 ///
 /// Presence promotes the row's reserved binding so the conversation can be forked and
-/// resumed as known. Absence, for the launch the row last ran while it is stopped, makes the
-/// next launch start that id fresh instead of resuming it. Both need the row's reserved
+/// resumed as known. Absence, for an id no report has confirmed that the launch the row last
+/// ran minted, once that launch has ended, makes the next launch start that id fresh instead
+/// of resuming it. Both need the row's reserved
 /// binding (reserved, or published by the sidecar) and the `launch_id` it last ran, and neither
 /// applies while a start is in progress; a report that does not fit is refused with
 /// `applied = false` and a reason.
@@ -758,6 +759,11 @@ fn session_capture_exists(
     else {
         return Ok(json!({ "applied": false, "reason": "active" }));
     };
+    // Error does not prove the agent stopped: refuse absence while a pane is still alive.
+    let live_pane = !exists
+        && matches!(instance.status, Status::Error)
+        && crate::tmux::Session::new(&instance.id, &instance.title)
+            .map_or(true, |tmux| tmux.exists() && !tmux.is_pane_dead());
     let expected = instance.conversation_state();
     let reason = storage
         .update(|instances, _groups| {
@@ -795,6 +801,13 @@ fn session_capture_exists(
                 return Ok(Some("active"));
             }
             if exists {
+                if let Some(minted) = row
+                    .minted_launch
+                    .as_mut()
+                    .filter(|minted| minted.session_id == sid)
+                {
+                    minted.confirmed = true;
+                }
                 row.unwritten_pin = None;
                 if let Some(binding) = row.agent_session_binding.as_mut() {
                     if binding.provenance == ConversationProvenance::Preallocated {
@@ -803,8 +816,16 @@ fn session_capture_exists(
                 }
                 return Ok(None);
             }
-            if !matches!(row.status, Status::Stopped | Status::Error) {
+            if !matches!(row.status, Status::Stopped | Status::Error)
+                || (live_pane && matches!(row.status, Status::Error))
+            {
                 return Ok(Some("active"));
+            }
+            // Only an unconfirmed id the reporting launch minted can be absent.
+            if !row.minted_launch.as_ref().is_some_and(|minted| {
+                minted.session_id == sid && minted.launch_id == launch_id && !minted.confirmed
+            }) {
+                return Ok(Some("stale"));
             }
             if !matches!(row.resume_intent, ResumeIntent::Default) {
                 return Ok(Some("pinned"));
@@ -2663,6 +2684,11 @@ method = "{tool}.session_id"
                 container: None,
                 container_cwd: None,
             });
+            inst.minted_launch = Some(crate::session::MintedLaunch {
+                session_id: "minted".into(),
+                launch_id: "launch-1".into(),
+                confirmed: false,
+            });
         })
     }
 
@@ -2672,6 +2698,18 @@ method = "{tool}.session_id"
             .update(|instances, _groups| {
                 for inst in instances.iter_mut().filter(|inst| inst.id == id) {
                     inst.agent_session_binding.as_mut().unwrap().provenance = provenance.clone();
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    fn storage_clear_minted(id: &str) {
+        crate::session::Storage::new_unwatched("default")
+            .unwrap()
+            .update(|instances, _groups| {
+                for inst in instances.iter_mut().filter(|inst| inst.id == id) {
+                    inst.minted_launch = None;
                 }
                 Ok(())
             })
@@ -2744,6 +2782,13 @@ method = "{tool}.session_id"
             crate::session::Status::Stopped,
         );
         storage_update_provenance(&observed, crate::session::ConversationProvenance::Observed);
+        let resumed = seed_reserved(
+            tmp.path(),
+            "capture-helper",
+            crate::session::Status::Stopped,
+        );
+        storage_clear_minted(&resumed);
+        let errored = seed_reserved(tmp.path(), "capture-helper", crate::session::Status::Error);
         let asserted = seed_reserved(
             tmp.path(),
             "capture-helper",
@@ -2757,6 +2802,7 @@ method = "{tool}.session_id"
             (&starting, "launch-1", false, "active"),
             (&plain, "launch-1", true, "unbound"),
             (&plain, "launch-1", false, "unbound"),
+            (&resumed, "launch-1", false, "stale"),
         ] {
             assert_eq!(
                 report(&state, id, launch, exists).unwrap(),
@@ -2796,6 +2842,11 @@ method = "{tool}.session_id"
             report(&state, &unbound, "launch-1", false).unwrap(),
             json!({ "applied": false, "reason": "unbound" })
         );
+        assert_eq!(
+            report(&state, &errored, "launch-1", false).unwrap(),
+            json!({ "applied": true }),
+            "an Error row with no live pane"
+        );
         assert_eq!(row(&stopped).unwritten_pin.unwrap().launch_id, "launch-1");
         assert_eq!(
             report(&state, &stopped, "launch-0", true).unwrap(),
@@ -2809,6 +2860,12 @@ method = "{tool}.session_id"
         let promoted = row(&stopped);
         assert!(promoted.unwritten_pin.is_none());
         assert!(promoted.agent_session_binding.unwrap().is_known());
+        assert_eq!(
+            report(&state, &stopped, "launch-1", false).unwrap(),
+            json!({ "applied": false, "reason": "stale" }),
+            "absence after presence"
+        );
+        assert!(row(&stopped).unwritten_pin.is_none());
     }
 
     #[test]

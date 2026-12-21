@@ -265,6 +265,7 @@ impl Instance {
                 .retroactive_capture_excludes
                 .clone_from(&self.retroactive_capture_excludes);
             instance.resume_probe_failed_sid = None;
+            instance.minted_launch.clone_from(&self.minted_launch);
             instance.unwritten_pin = None;
             if promote_one_shot {
                 instance.resume_intent = ResumeIntent::Default;

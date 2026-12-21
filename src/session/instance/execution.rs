@@ -411,6 +411,17 @@ pub struct UnwrittenPin {
     pub launch_id: String,
 }
 
+/// The launch that minted an unconfirmed conversation id, and whether a plugin report has
+/// since confirmed the conversation exists. Only an unconfirmed id from its minting launch
+/// can be reported absent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MintedLaunch {
+    pub session_id: String,
+    pub launch_id: String,
+    #[serde(default)]
+    pub confirmed: bool,
+}
+
 /// A sandboxed launch that resolved no native execution: the launch id its exec exported as
 /// its marker, and the container it ran in, so a restart can stop what it left there.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

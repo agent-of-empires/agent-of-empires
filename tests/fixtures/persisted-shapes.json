@@ -558,6 +558,11 @@
       "mcp_toggles": {
         "docs": "boolean"
       },
+      "minted_launch": {
+        "confirmed": "boolean",
+        "launch_id": "string",
+        "session_id": "string"
+      },
       "native_birth_checkpoint": {
         "capture_started_at": {
           "nanos_since_epoch": "number",

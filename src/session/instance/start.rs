@@ -1244,6 +1244,7 @@ impl Instance {
                 .container
                 .is_some()
                 .then(|| execution.inputs.cwd.to_string_lossy().into_owned());
+            let launch_id = execution.inputs.launch_id.clone();
             self.active_execution = Some(ActiveExecution {
                 launch_id: execution.inputs.launch_id,
                 binding: execution.binding.clone(),
@@ -1304,7 +1305,24 @@ impl Instance {
                 // stamped, and the save below carries whichever persists.
                 super::execution::attest_observed_default_store(&mut binding, attested.as_ref());
                 self.attest_launch_default_store(attested.as_ref());
+                if binding.provenance == ConversationProvenance::Preallocated
+                    && !matches!(prepared.expected_conversation.intent, ResumeIntent::Use(_))
+                {
+                    self.minted_launch = Some(super::MintedLaunch {
+                        session_id: sid.clone(),
+                        launch_id: launch_id.clone(),
+                        confirmed: false,
+                    });
+                } else if self
+                    .minted_launch
+                    .as_ref()
+                    .is_some_and(|minted| minted.session_id != sid)
+                {
+                    self.minted_launch = None;
+                }
                 self.set_agent_conversation(Some(sid), Some(binding), self.pi_session_path.clone());
+            } else {
+                self.minted_launch = None;
             }
         } else {
             self.active_execution = None;
