@@ -409,6 +409,23 @@ enum EnableFailure {
     },
 }
 
+fn enable_seed(instance: &Instance, acp_agent: &str, resume_sid: Option<&str>) -> StructuredSeed {
+    // The switch records an unseen conversation without the import marker. This one attempt still
+    // imports it, for its history.
+    let stored = instance
+        .acp_session_id
+        .as_deref()
+        .filter(|id| instance.import_pending == Some(true) || Some(*id) != resume_sid);
+    resolve_structured_seed(
+        &instance.execution_identity_name(acp_agent),
+        acp_agent,
+        stored,
+        resume_sid,
+        instance.import_pending == Some(true),
+        resume_sid.is_some_and(|sid| instance.claude_transcript_on_disk(sid) != Some(false)),
+    )
+}
+
 /// Built from the live row under the transition lock, since a provider switch
 /// may commit while the enable waits. `None` once the session left the
 /// structured view, or when its agent already runs or starts.
@@ -433,22 +450,7 @@ async fn deferred_enable_request(
         .as_ref()
         .map(|(sid, _)| sid.as_str())
         .or(instance.agent_session_id.as_deref());
-    let transcript_present = instance.is_sandboxed()
-        || resume_sid.is_some_and(|sid| instance.claude_transcript_on_disk(sid) != Some(false));
-    // The switch records an unseen conversation without the import marker. This one attempt still
-    // imports it, for its history.
-    let stored = instance
-        .acp_session_id
-        .as_deref()
-        .filter(|id| instance.import_pending == Some(true) || Some(*id) != resume_sid);
-    let seed = resolve_structured_seed(
-        &instance.execution_identity_name(&agent_name),
-        &agent_name,
-        stored,
-        resume_sid,
-        instance.import_pending == Some(true),
-        transcript_present,
-    );
+    let seed = enable_seed(&instance, &agent_name, resume_sid);
     let (native, exclusion) = match launch_store_for(state, &instance, exclusion).await {
         Ok(store) => store,
         Err(_) => {
@@ -5146,6 +5148,36 @@ mod tests {
             carried_conversation(&row, "claude", Some(SWITCHED_SID)),
             Some((SWITCHED_SID.to_string(), false))
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn an_enable_imports_a_sandboxed_conversation_unless_its_transcript_is_missing() {
+        use crate::session::config::container_config::sandbox_store_dir;
+        for (case, readable, transcript, imported) in [
+            ("missing", true, false, false),
+            ("present", true, true, true),
+            ("unreadable store", false, false, true),
+        ] {
+            let home = crate::session::test_support::isolate_app_dir();
+            let mut row = terminal_claude_conversation(home.path(), false);
+            crate::session::test_support::sandbox_needing_login(home.path(), &mut row);
+            if readable {
+                crate::session::test_support::admit_sandbox_store(&row);
+            }
+            if transcript {
+                let store = sandbox_store_dir("claude", home.path(), None, &row.id);
+                let workdir = row.container_workdir();
+                let dir = store.unwrap().unwrap().join("projects").join(
+                    crate::session::capture::encode_claude_project_path(&workdir),
+                );
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(dir.join(format!("{SWITCHED_SID}.jsonl")), b"{}\n").unwrap();
+            }
+            let seed = enable_seed(&row, "claude", Some(SWITCHED_SID));
+            assert_eq!(seed.stored_acp_session_id.is_some(), imported, "{case}");
+            assert_eq!(seed.import_terminal, imported, "{case}");
+        }
     }
 
     #[tokio::test]
