@@ -22,6 +22,12 @@ to a path the PR changes. The `main: review` ruleset enforces this by requiring
 code-owner review. The author or the approver squash-merges it. No PR needs
 @njbrake by default.
 
+A pin PR from the `Featured pins` workflow needs no approval: it merges itself
+once its required checks pass and each pinned tag hashes to its pin again, as
+[releases](docs/development/releases.md#featured-plugin-pins) describes. A
+maintainer tagging the plugin's release is the human step. Mark it draft or
+request changes to hold it.
+
 @Seluj78 may self-merge a PR without approval by labeling it `self-merge`
 once the `Self-merge guard` check passes: the title is `fix:`, `test:` or
 `docs:` (optionally scoped, never with `!`), CodeRabbit has reviewed the head,

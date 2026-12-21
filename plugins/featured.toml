@@ -6,11 +6,12 @@
 # claim a reserved (`aoe.*` / `agent-of-empires.*`) namespace.
 #
 # The attestation is about the source; a `tree_hash` only records which tree an
-# install must match, so a pin is only vetted by reading the release it names.
-# Each pin PR opened by the `Featured pins` workflow covers one plugin and lists
-# `https://github.com/<plugin repo>/tree/<tag>` for every pin in its commit body
-# and its description. Review those trees, diffed against that plugin's
-# previously pinned release, before approving that PR.
+# install must match. A maintainer tagging a plugin's release is the human step
+# that vets it: the `Featured pins` workflow opens one PR per plugin, listing
+# `https://github.com/<plugin repo>/tree/<tag>` for every pin, and that PR merges
+# itself once its required checks pass and each tag hashes to its pin again
+# (docs/development/releases.md). Any other change to this file, a pin added by
+# hand included, needs a code-owner approval.
 #
 # Each entry lists one or more vetted releases as `version -> tree_hash`. An
 # install whose fetched manifest version is listed and whose source tree hashes
