@@ -369,7 +369,7 @@ fn setting_notice_text(notice: &crate::session::config::SettingNotice) -> Option
         .and_then(settings_page)
         .map_or(descriptor.category.as_str(), |page| page.label);
     Some(format!(
-        "{} ({}) changed from {} to {} in {}. Set it back in Settings > {page}.",
+        "{} ({}) changed from {} to {} in {}. Reset in Settings > {page}.",
         descriptor.label,
         notice.key,
         shown(&notice.from),
