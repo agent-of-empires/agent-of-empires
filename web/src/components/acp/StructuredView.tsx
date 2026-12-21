@@ -22,7 +22,7 @@ import { openTranscript } from "../../lib/sendFailure";
 import { ChromeCollapseHandle, CollapsibleRegion } from "../CollapsibleChrome";
 import { AcpFileRefContext } from "./AcpFileRefContext";
 import { AcpRuntime, type AcpContext } from "./AcpRuntime";
-import type { AccessRequest, McpAccessChoice, PoolExhausted, PluginPrompt } from "../../lib/types";
+import type { AccessRequest, AgentProviderInfo, McpAccessChoice, PoolExhausted, PluginPrompt } from "../../lib/types";
 import type { SessionMutation } from "../../lib/api";
 import { AccessRequestCard } from "./AccessRequestCard";
 import { PluginPromptCard } from "./PluginPromptCard";
@@ -111,6 +111,7 @@ interface Props {
   /** `hasStartedBefore(session)`. */
   startedBefore?: boolean;
   acpProvider: string | null;
+  acpProviders?: AgentProviderInfo[];
   /** Start this Session, for a queued row's "Start and send". */
   onStartSession?: () => void;
   archivedAt: string | null;
@@ -649,7 +650,7 @@ function ComposerDock({
   workerStarting: boolean;
   onQueueEmptiedWithFocus: () => void;
 }) {
-  const { sessionId, acpWorkerState, acpAgent, acpProvider } = view;
+  const { sessionId, acpWorkerState, acpAgent, acpProvider, acpProviders } = view;
   const { state, status } = ctx;
   const connecting =
     acpWorkerState === "running" && status !== "open" && !state.workerStopped && !state.workerRestarting;
@@ -830,6 +831,7 @@ function ComposerDock({
           sessionId={sessionId}
           currentAgent={state.agent ?? acpAgent}
           currentProvider={acpProvider}
+          providers={acpProviders}
           waitingFor={startingAgent}
           blockedReason={blockedReason}
           sendReason={reason && !reason.blocking ? reason.text : null}

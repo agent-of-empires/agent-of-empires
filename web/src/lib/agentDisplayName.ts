@@ -1,30 +1,18 @@
 import { useSyncExternalStore } from "react";
 import { fetchAgents } from "./api";
-import type { AgentInfo, AgentProviderInfo } from "./types";
+import type { AgentInfo } from "./types";
 
 const NONE: ReadonlyMap<string, string> = new Map();
 let names = NONE;
-const NO_PROVIDERS: AgentProviderInfo[] = [];
-let providers: ReadonlyMap<string, AgentProviderInfo[]> = new Map();
 let requested = false;
 const listeners = new Set<() => void>();
 
-/** Replaces the names with the server's `display_name`s; an empty list is ignored. Providers are
- *  left alone: a project-scoped list may route a custom agent differently from existing Sessions. */
+/** Replaces the names with the server's `display_name`s; an empty list is ignored. */
 export function setAgentNames(agents: AgentInfo[]) {
   if (agents.length === 0) return;
   // A Map, so custom registry keys such as `constructor` never hit Object.prototype.
   names = new Map(agents.map((a) => [a.name, a.display_name]));
   listeners.forEach((l) => l());
-}
-
-function setAgents(agents: AgentInfo[]) {
-  // A plugin agent's Sessions run under its ACP names; an agent's own name wins.
-  providers = new Map([
-    ...agents.flatMap((a) => (a.acp_names ?? []).map((n) => [n, a.providers ?? NO_PROVIDERS] as const)),
-    ...agents.map((a) => [a.name, a.providers ?? NO_PROVIDERS] as const),
-  ]);
-  setAgentNames(agents);
 }
 
 let latest = 0;
@@ -33,7 +21,7 @@ function fetchInto() {
   const seq = ++latest;
   void fetchAgents().then((agents) => {
     if (seq !== latest) return;
-    if (agents?.length) setAgents(agents);
+    if (agents?.length) setAgentNames(agents);
     requested = !!agents?.length;
   });
 }
@@ -71,19 +59,4 @@ export function resolveAgentDisplayName(agent: string | null | undefined, known:
 export function useAgentDisplayNames(): (agent: string | null | undefined) => string {
   const known = useSyncExternalStore(subscribe, () => names);
   return (agent) => resolveAgentDisplayName(agent, known);
-}
-
-/** The providers `agent` declares; a legacy `claude-code` Session runs the `claude` row's. */
-export function resolveAgentProviders(
-  agent: string | null | undefined,
-  known: ReadonlyMap<string, AgentProviderInfo[]>,
-): AgentProviderInfo[] {
-  const key = agent === "claude-code" ? "claude" : agent;
-  return (key && known.get(key)) || NO_PROVIDERS;
-}
-
-/** The providers `agent` declares, re-rendering once the server's list arrives. */
-export function useAgentProviders(agent: string | null | undefined): AgentProviderInfo[] {
-  const known = useSyncExternalStore(subscribe, () => providers);
-  return resolveAgentProviders(agent, known);
 }

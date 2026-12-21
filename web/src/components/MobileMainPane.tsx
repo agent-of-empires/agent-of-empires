@@ -218,6 +218,7 @@ export function MobileMainPane({
                   acpAgent={session.acp_agent ?? null}
                   startedBefore={hasStartedBefore(session)}
                   acpProvider={session.acp_provider ?? null}
+                  acpProviders={session.acp_providers}
                   agentProfile={session.agent_profile}
                   onStartSession={onStartSession && (() => onStartSession(session.id))}
                   archivedAt={session.archived_at ?? null}

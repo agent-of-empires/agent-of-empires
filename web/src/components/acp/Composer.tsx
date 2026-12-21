@@ -23,7 +23,6 @@ import {
 } from "../../lib/acpDrafts";
 import { newRandomId } from "../../lib/randomId";
 import { reportError } from "../../lib/toastBus";
-import { useAgentProviders } from "../../lib/agentDisplayName";
 import type { ComposerField } from "./composerField";
 import type { AcpState, PromptAttachmentInput, PromptCapabilities, QueuedPrompt } from "../../lib/acpTypes";
 import { isImeComposing } from "../../lib/ime";
@@ -86,6 +85,7 @@ import {
 } from "./useComposerHooks";
 import { useDictationBurstGuard } from "./useDictationBurstGuard";
 import { useProviderSwitch } from "./useProviderSwitch";
+import type { AgentProviderInfo } from "../../lib/types";
 import { TRANSCRIPT_COLUMN } from "./transcriptColumn";
 import type { AcpContext } from "./AcpRuntime";
 
@@ -98,6 +98,8 @@ interface Props {
   currentAgent: AcpState["agent"];
   /** Pinned LLM backend, or null when the host environment decides. */
   currentProvider: string | null;
+  /** The providers a switch accepts for this Session, from its row. */
+  providers?: AgentProviderInfo[];
   availableModes: AcpState["availableModes"];
   currentModeId: AcpState["currentModeId"];
   /** Fallback when the agent advertises no modes. */
@@ -150,6 +152,7 @@ interface Props {
 }
 
 const STOP_AND_SAVE = "Stop and save";
+const NO_PROVIDERS: AgentProviderInfo[] = [];
 const POPOVER_CLASS = `absolute bottom-full left-0 right-0 mb-2 z-30 overflow-hidden ${MENU} !py-0`;
 
 export function Composer(props: Props) {
@@ -255,7 +258,7 @@ export function Composer(props: Props) {
     props.blockedReason ??
     (canSend ? (sendReason ?? (props.serverDown ? "Can't reach the Daemon right now." : null)) : null);
   const sendLabel = props.blockedReason ?? sendReason ?? (props.serverDown || offForClear ? "Send message" : null);
-  const providers = useAgentProviders(props.currentAgent);
+  const providers = props.providers ?? NO_PROVIDERS;
   const provider = useProviderSwitch(sessionId, providers, props.currentProvider);
   const scheduleLifetime = useRef<AbortSignal | null>(null);
   useEffect(() => {

@@ -280,6 +280,15 @@ describe("toolbar and send", () => {
     expect(trailing.contains(screen.getByTestId("composer-usage"))).toBe(true);
   });
 
+  it("offers the providers its Session row lists, and no picker without them", () => {
+    mount({ currentProvider: null, providers: [{ id: "vertex", label: "Vertex AI" }] });
+    fireEvent.click(screen.getByTestId("config-option-aoe-provider"));
+    expect(screen.getByTestId("config-option-aoe-provider-value-vertex").textContent).toContain("Vertex AI");
+    cleanup();
+    mount({ currentProvider: null });
+    expect(screen.queryByTestId("config-option-aoe-provider")).toBeNull();
+  });
+
   it("stages pasted image files and leaves text paste alone", async () => {
     const setPendingAttachments = vi.fn();
     const { textarea } = mount({

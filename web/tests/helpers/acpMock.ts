@@ -232,11 +232,6 @@ export async function mockAcpSession(page: Page, opts: AcpSessionMockOptions = {
             install_hint: "",
             acp_capable: true,
             acp_installed: true,
-            providers: [
-              { id: "api", label: "Anthropic API", description: "Direct api.anthropic.com" },
-              { id: "bedrock", label: "Bedrock", description: "AWS credentials from the host" },
-              { id: "vertex", label: "Vertex AI", description: "GCP credentials from the host" },
-            ],
           },
         ],
       }),
@@ -284,6 +279,11 @@ export async function mockAcpSession(page: Page, opts: AcpSessionMockOptions = {
         : {}),
       ...(opts.rateLimitAutoResume === undefined ? {} : { rate_limit_auto_resume: opts.rateLimitAutoResume }),
       agent_profile: CLAUDE_PROFILE,
+      acp_providers: [
+        { id: "api", label: "Anthropic API", description: "Direct api.anthropic.com" },
+        { id: "bedrock", label: "Bedrock", description: "AWS credentials from the host" },
+        { id: "vertex", label: "Vertex AI", description: "GCP credentials from the host" },
+      ],
       ...opts.sessionFields,
     };
     return r.fulfill({
