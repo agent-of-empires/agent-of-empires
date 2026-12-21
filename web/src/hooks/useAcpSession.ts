@@ -81,9 +81,9 @@ export type PromptSendOutcome =
   | { kind: "accepted"; promptId: string; queued: boolean }
   /** Nothing ran and the caller has nothing to restore: a queue retry row holds the text, or it was removed. */
   | { kind: "refused"; message: string | null }
-  /** Refused, and nowhere but `rowId`'s transcript row, which looks sent until the caller restores the text (the
-   *  row stays as a hidden Not sent carrier, labelled once a server row exists) or marks it Not sent. The caller shows
-   *  `message` as an error when no label says why, or `reason` on the row it marks. */
+  /** Refused, and nowhere but `rowId`'s transcript row, which looks sent until the caller restores the text, which
+   *  removes the row, or marks it Not sent. The caller shows `message` as an error when no label says why, or `reason`
+   *  on the row it marks. */
   | {
       kind: "unsent";
       text: string;
@@ -1071,18 +1071,10 @@ export function useAcpSession(
         return;
       }
       const outcome = await sendPrompt(prompt.text, attachments.length > 0 ? attachments : undefined);
-      // The Rejected entry stays to retry or copy from, so the row stays as a hidden Not sent carrier and the strip says why.
+      // The Rejected entry stays to retry or copy from, so the row goes and the strip says why.
       if (outcome.kind !== "unsent" || !sessionId) return;
       const message = outcome.message ?? outcome.reason;
-      if (outcome.rowId)
-        dispatchQueueAction(sessionId, {
-          kind: "unsent_prompt_restored",
-          id: outcome.rowId,
-          text: outcome.text,
-          attachments: attachmentPreviews(outcome.attachments),
-          reason: outcome.reason,
-          message,
-        });
+      if (outcome.rowId) dispatchQueueAction(sessionId, { kind: "unsent_prompt_restored", id: outcome.rowId, message });
       else dispatchQueueAction(sessionId, { kind: "error", message });
     },
     [sendPrompt, sessionId],
@@ -1376,8 +1368,7 @@ export function useAcpSession(
     [],
   );
 
-  // What a caller does with an unsent prompt's row: keep it as a hidden Not sent carrier once the text is back in
-  // the field (labelled when a server row exists), or label it. A send refused before it had a row gets one, labelled,
+  // What a caller does with an unsent prompt's row: drop it once the text is back in the field, or label it. A send refused before it had a row gets one, labelled,
   // when the field can't take it back.
   const unsentRows = useMemo(
     () => ({
@@ -1392,22 +1383,8 @@ export function useAcpSession(
           reason,
         });
       },
-      restoreUnsentPrompt: (
-        id: string,
-        text: string,
-        attachments?: PromptAttachmentInput[],
-        reason?: string,
-        message?: string,
-      ) => {
-        if (sessionId)
-          dispatchQueueAction(sessionId, {
-            kind: "unsent_prompt_restored",
-            id,
-            text,
-            attachments: attachmentPreviews(attachments),
-            reason,
-            message,
-          });
+      restoreUnsentPrompt: (id: string, message?: string) => {
+        if (sessionId) dispatchQueueAction(sessionId, { kind: "unsent_prompt_restored", id, message });
       },
       markPromptNotSent: (id: string, text: string, attachments?: PromptAttachmentInput[], reason?: string) => {
         if (sessionId)
@@ -1423,8 +1400,8 @@ export function useAcpSession(
       showSendFailure: (message: string) => {
         if (sessionId) dispatchQueueAction(sessionId, { kind: "error", message });
       },
-      dismissLabelledPrompt: (id: string) => {
-        if (sessionId) dispatchQueueAction(sessionId, { kind: "dismiss_labelled_prompt", id });
+      dismissLabelledPrompt: (id: string, attempt: number | undefined, browserLabel?: number | null) => {
+        if (sessionId) dispatchQueueAction(sessionId, { kind: "dismiss_labelled_prompt", id, attempt, browserLabel });
       },
     }),
     [sessionId],

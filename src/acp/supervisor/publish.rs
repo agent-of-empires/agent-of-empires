@@ -9,7 +9,9 @@ use super::{
 use crate::acp::approvals::ApprovalDecision;
 use crate::acp::elicitations::ElicitationOutcome;
 use crate::acp::event_store::{AttachmentBlob, UnresolvedBackgroundAgentLaunch};
-use crate::acp::state::{BackgroundAgentStatus, Event, StartupCause, SubagentState};
+use crate::acp::state::{
+    BackgroundAgentStatus, Event, PromptHandoffFailure, StartupCause, SubagentState,
+};
 
 /// A prompt to record and route through [`Supervisor::publish_user_prompt_with_attachments`].
 #[derive(Default)]
@@ -126,6 +128,17 @@ impl<S: BroadcastSink> Supervisor<S> {
             blocked.to_string(),
             Some(blocked.startup_cause()),
         );
+    }
+
+    /// Returns whether the event was stored.
+    pub fn publish_prompt_handoff_failed(
+        &self,
+        session_id: &str,
+        row_id: String,
+        failure: PromptHandoffFailure,
+    ) -> bool {
+        let event = Event::PromptHandoffFailed { row_id, failure };
+        publish_next_persisted(self.sink.as_ref(), &self.next_seqs, session_id, &event).1
     }
 
     /// Publish `Stopped { reason }` only if `expected_seq` is still the
