@@ -311,8 +311,9 @@ mod tests {
                 );
             }),
             ("dotdot key", |v| {
-                let dep = v["packages"]["node_modules/dep"].take();
-                v["packages"]["node_modules/../../x/node_modules/dep"] = dep;
+                let pkgs = v["packages"].as_object_mut().unwrap();
+                let dep = pkgs.remove("node_modules/dep").unwrap();
+                pkgs.insert("node_modules/../../x/node_modules/dep".into(), dep);
             }),
             ("missing bin", |v| {
                 v["packages"]["node_modules/up"]
@@ -329,10 +330,10 @@ mod tests {
         });
         assert!(validate(&alias, "up", "1.0.0", "cli").is_ok());
         let legacy = lock(|v| {
-            let dep = v["packages"]["node_modules/dep"].take();
-            v["packages"]["node_modules/JSONStream"] = dep;
-            v["packages"]["node_modules/JSONStream"]["resolved"] =
-                json!("https://registry.npmjs.org/JSONStream/-/JSONStream-2.0.0.tgz");
+            let pkgs = v["packages"].as_object_mut().unwrap();
+            let mut dep = pkgs.remove("node_modules/dep").unwrap();
+            dep["resolved"] = json!("https://registry.npmjs.org/JSONStream/-/JSONStream-2.0.0.tgz");
+            pkgs.insert("node_modules/JSONStream".into(), dep);
         });
         assert!(validate(&legacy, "up", "1.0.0", "cli").is_ok());
         for (name, tweak) in hostile {
