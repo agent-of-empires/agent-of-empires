@@ -2534,33 +2534,24 @@ else:
             "[sandbox]\nrequired = false\n",
         )
         .unwrap();
-        let refused = |result: Result<()>| {
-            let error = result.unwrap_err();
-            assert!(
-                error.is::<crate::session::config::SandboxRequired>(),
-                "{error:#}"
-            );
-        };
-
-        refused(inst.start());
-        refused(
-            inst.restart_with_resume_policy(None, false, ResumeAttemptPolicy::Allow)
-                .map(|_| ()),
-        );
+        let start = inst.start().unwrap_err();
+        let restart = inst
+            .restart_with_resume_policy(None, false, ResumeAttemptPolicy::Allow)
+            .unwrap_err();
+        for error in [start, restart] {
+            let named = error.is::<crate::session::config::SandboxRequired>();
+            assert!(named, "{error:#}");
+        }
         let pane = inst.tmux_session().unwrap();
         assert!(!pane.exists());
 
+        let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(pane.name());
         let created = crate::tmux::tmux_command()
             .args(["new-session", "-d", "-s", pane.name(), "sleep", "60"])
             .status();
         assert!(created.unwrap().success());
         crate::tmux::refresh_session_cache();
-        let running = inst.start();
-        let _ = crate::tmux::tmux_command()
-            .args(["kill-session", "-t", pane.name()])
-            .output();
-        crate::tmux::test_helpers::settle_server();
-        running.unwrap();
+        inst.start().unwrap();
     }
 
     /// #4118: a row that a peer archived or trashed must not reach the

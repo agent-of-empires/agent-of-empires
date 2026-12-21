@@ -2816,20 +2816,9 @@ time.sleep(60)
             .unwrap();
         let socket = worker_registry::socket_path_for(id).unwrap();
         worker_registry::touch_live_socket(&socket);
-        let record = worker_registry::WorkerRecord::new(
-            id.into(),
-            runner.id(),
-            socket,
-            "claude-agent-acp".into(),
-            "claude".into(),
-            tmp.path().to_path_buf(),
-            None,
-            vec![],
-            vec![],
-            // No stored session: attach stops right after admission instead of dialing.
-            None,
-            Some("default".into()),
-        );
+        // No stored session: attach stops right after admission instead of dialing.
+        let mut record = worker_record(id, runner.id(), socket);
+        record.source_profile = Some("default".into());
         worker_registry::save(&record).unwrap();
         let attached = Supervisor::new(VecSink::new())
             .attach(id.into(), tmp.path().to_path_buf(), vec![], false, None)
