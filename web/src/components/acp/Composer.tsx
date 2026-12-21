@@ -290,7 +290,8 @@ export function Composer(props: Props) {
       getScheduleAttempt(sessionId)?.text.trim() === client.getState().text.trim()
     )
       return;
-    dictation.sent();
+    // A Send that waits for a Clear may still be dropped, so Try again stays until it goes.
+    if (!clearing) dictation.sent();
     const cur = recall.recallRef.current;
     if (cur) {
       if (clearing) return;
