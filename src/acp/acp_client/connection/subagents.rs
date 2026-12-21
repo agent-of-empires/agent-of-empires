@@ -328,6 +328,10 @@ impl Shared {
                 if subagent.state == SubagentState::Unknown {
                     subagent.state = SubagentState::Idle;
                 }
+                self.subagents
+                    .lock()
+                    .expect("subagents mutex poisoned")
+                    .insert(subagent.session_id.clone(), subagent.clone());
                 self.emit(Event::SubagentUpdated {
                     subagent,
                     at: crate::time::Timestamp::now(),
@@ -852,6 +856,9 @@ mod tests {
             child("unknown", SubagentState::Unknown),
         ];
         shared.publish_fork_children(children).await;
+        let mut roster: Vec<_> = shared.subagents.lock().unwrap().keys().cloned().collect();
+        roster.sort();
+        assert_eq!(roster, ["unknown", "working"]);
         let rows: Vec<_> = drain_all(shared, events)
             .await
             .into_iter()
