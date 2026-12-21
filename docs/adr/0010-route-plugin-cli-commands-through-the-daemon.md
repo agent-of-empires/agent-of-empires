@@ -48,7 +48,8 @@ The selected Daemon routes only to workers it can already reach. This does not r
 
 ## Acceptance criteria
 
-- The same command runs over a local Unix socket and from a remote Client-only CLI with no plugin registry or install. Core help and completion work offline. A typo, plugin listing, or help cannot start a Daemon. Only the fixed invocation can start an eligible local Daemon; `--no-autostart` and explicit remote selection prevent it.
+- The same command runs over a local Unix socket and from a remote Client-only CLI with no plugin registry or install. Core help and completion work offline. An unrecognized CLI verb, plugin listing, or help cannot start a Daemon.
+- A syntactically valid `aoe plugin run` can start an eligible local Daemon before the catalog is checked. An unknown plugin or command ID then fails without a worker call. `--no-autostart` and explicit remote selection prevent local startup even for `run`.
 - A connection or catalog response that stalls exhausts the same five-second discovery budget without retry or fallback. A misspelled verb retains its core diagnostic with a catalog failure note; explicit listing or help reports the failure directly.
 - Core aliases and `help` retain precedence. Flat and grouped plugin help resolve to the invoked identity. A colliding FQID, changed catalog, or disabled plugin cannot dispatch a different command. Reject `cli` below its minimum manifest `api_version`. Legacy contributions remain visible to UI Clients but provide no CLI verb.
 - A daemon-context command runs from a plain shell and the worker call omits `session_id`. A session-context call carries the validated `session_id` unchanged. An omitted or unknown ID for session context, or `--session` for daemon context, reaches no worker.
