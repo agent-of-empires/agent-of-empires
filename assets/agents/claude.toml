@@ -3,7 +3,7 @@
 id = "aoe.claude-fallback"
 name = "Claude offline fallback"
 version = "1.0.0"
-api_version = 73
+api_version = 74
 
 [[agent_integrations]]
 tool = "claude"
