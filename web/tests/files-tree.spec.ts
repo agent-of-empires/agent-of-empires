@@ -6,18 +6,25 @@ import { openPanelsByDefault } from "./helpers/apiMocks";
 import { pickPhoneView } from "./helpers/phoneViews";
 import { iPhone13 } from "./helpers/viewports";
 
-test("dragging a file onto a folder moves it into that folder", async ({ page }) => {
+test("dragging a file onto a folder moves it into that folder, and a .git row refuses the drop", async ({ page }) => {
   await mockTerminalApis(page);
   await openPanelsByDefault(page);
   await page.setViewportSize({ width: 1280, height: 720 });
   await page.addInitScript(() =>
     window.localStorage.setItem("aoe-web-settings", JSON.stringify({ fileEditing: true })),
   );
-  const entries = [
-    { name: "src", kind: "dir" },
-    { name: "notes.md", kind: "file" },
-  ];
-  await page.route("**/api/sessions/*/files?*", (r) => r.fulfill({ json: { entries, truncated: false } }));
+  const listings: Record<string, { name: string; kind: string }[]> = {
+    "": [
+      { name: ".git", kind: "dir" },
+      { name: "docs", kind: "dir" },
+      { name: "src", kind: "dir" },
+    ],
+    src: [{ name: "a.rs", kind: "file" }],
+  };
+  await page.route("**/api/sessions/*/files?*", (r) => {
+    const path = new URL(r.request().url()).searchParams.get("path") ?? "";
+    return r.fulfill({ json: { entries: listings[path] ?? [], truncated: false } });
+  });
   const moved = new Promise<unknown>((resolve) => {
     void page.route("**/api/sessions/*/files/move", async (r) => {
       resolve(r.request().postDataJSON());
@@ -28,11 +35,13 @@ test("dragging a file onto a folder moves it into that folder", async ({ page })
   await page.goto("/session/pinch-test");
   await page.getByTestId("pane-menu-toggle").click();
   await page.getByTestId("pane-toggle-files").click();
-  await page
-    .getByRole("button", { name: "notes.md", exact: true })
-    .dragTo(page.getByRole("button", { name: "src", exact: true }));
+  await page.getByRole("button", { name: "src", exact: true }).click();
+  const file = page.getByRole("button", { name: "a.rs", exact: true });
+  // Not through to the project root behind the row: the first move must be the one onto docs.
+  await file.dragTo(page.getByRole("button", { name: ".git", exact: true }));
+  await file.dragTo(page.getByRole("button", { name: "docs", exact: true }));
 
-  expect(await moved).toEqual({ from: "notes.md", to: "src/notes.md" });
+  expect(await moved).toEqual({ from: "src/a.rs", to: "docs/a.rs" });
 });
 
 test.describe("phone", () => {
