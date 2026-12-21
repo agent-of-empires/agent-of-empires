@@ -6295,6 +6295,18 @@
       "components": ["web/src/components/MobileTerminalToolbar.tsx"]
     },
     {
+      "id": "acp.story.declared-agent-banners",
+      "kind": "live-playwright",
+      "risk": "high",
+      "specs": ["tests/live/acp-stories/declared-agent.spec.ts"],
+      "components": [
+        "web/src/components/acp/UsageLimitBanner.tsx",
+        "web/src/components/acp/StartupErrorBanner.tsx",
+        "web/src/components/acp/signInSteps.ts"
+      ],
+      "notes": "An Agent core does not know, installed from a plugin whose profile declares use_agent_wording, sign_in and startup_error_hints, runs on the fake ACP agent through agent_acp_cmd. A rate_limit turn_error with no reset shows no Agent wording, an auth_required turn_error shows the declared sign-in command and API key variable, and a startup error matching a declared hint shows that hint."
+    },
+    {
       "id": "acp.story.plan-strip",
       "kind": "live-playwright",
       "risk": "high",
@@ -6600,7 +6612,7 @@
         "web/src/hooks/usePairedShellModes.ts",
         "web/src/hooks/usePairedTerminalReveal.ts"
       ],
-      "notes": "Keyboard open, Escape returns focus, Copy takes claude auth login (an agent no code names gets its profile's sign_in command), Open Terminal shows the host paired shell, Restart Agent posts once; read-only and CityHall servers show only the command."
+      "notes": "Keyboard open, Escape returns focus, Copy takes claude auth login, Open Terminal shows the host paired shell, Restart Agent posts once; read-only and CityHall servers show only the command."
     },
     {
       "id": "story.wizard-open-close",
