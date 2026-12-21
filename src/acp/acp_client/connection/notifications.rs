@@ -22,9 +22,9 @@ use crate::acp::acp_client::lifecycle::{
 };
 use crate::acp::acp_client::pre_assignment::PreAssignment;
 use crate::acp::acp_client::rate_limit::{
-    captured_rate_limit_reset, classify_rate_limit_error, is_unsupported_session_error,
-    record_primitive_rate_limit, record_rate_limit_report, take_rate_limit_from_captured_rejection,
-    turn_error_limit, AgentTurnText,
+    captured_rate_limit_reset, classify_rate_limit_error, clear_captured_rejections,
+    is_unsupported_session_error, record_primitive_rate_limit, record_rate_limit_report,
+    take_rate_limit_from_captured_rejection, turn_error_limit, AgentTurnText,
 };
 use crate::acp::acp_client::session_identity::{Admitted, SessionIngress};
 use crate::acp::acp_client::session_sandbox::SessionSandbox;
@@ -873,6 +873,7 @@ impl Shared {
         match result {
             Err(error) => {
                 if cancelled {
+                    clear_captured_rejections(&self.rate_limit_rejections);
                     return None;
                 }
                 let limit = self.prompt_error_limit(error, crate::time::Timestamp::now());
@@ -891,6 +892,7 @@ impl Shared {
                 }
             }
             Ok(response) if cancelled || matches!(response.stop_reason, StopReason::Cancelled) => {
+                clear_captured_rejections(&self.rate_limit_rejections);
                 return None;
             }
             Ok(_) => {}
@@ -1145,6 +1147,10 @@ mod tests {
             assert_eq!(
                 shared.completion_rate_limit(&ok, cancelled).is_some(),
                 parks
+            );
+            assert_eq!(
+                shared.rate_limit_rejections.lock().unwrap().is_empty(),
+                cancelled
             );
         }
     }
