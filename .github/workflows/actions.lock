@@ -57,6 +57,8 @@ workflows:
         - 'actions/upload-artifact@v7.0.2'
         - 'dtolnay/rust-toolchain@master'
         - 'runs-on/action@v2.7.1'
+    '.github/workflows/featured-pin-merge.yml':
+        - 'actions/checkout@v7.0.1'
     '.github/workflows/featured-pins.yml':
         - 'actions/cache@v6.1.0'
         - 'actions/checkout@v7.0.1'

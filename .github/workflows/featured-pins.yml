@@ -281,8 +281,9 @@ jobs:
             echo "Pins the featured plugin releases for \`$ID\` below on \`main\`, so a"
             echo "nightly carries a new pin without waiting for the next stable release."
             echo
-            echo "Each line names the tagged source tree that was hashed. Read those trees,"
-            echo "diffed against that plugin's previously pinned release, before approving:"
+            echo "Each line names the tagged source tree that was hashed. This PR merges"
+            echo "itself once its required checks pass (featured-pin-merge.yml); mark it draft"
+            echo "or request changes to hold it and read those trees first:"
             echo
             cat "$PIN/$ID.md"
             echo

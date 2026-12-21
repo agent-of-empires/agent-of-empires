@@ -1,0 +1,68 @@
+name: Featured pin merge
+
+# Merges an open Featured pins PR (featured-pins.yml) once its required checks
+# pass, when it only adds released versions to its plugin's entry
+# (.github/scripts/check-pin-pr.py). Any other PR is left to review.
+#
+# The PR author is the RELEASE_TOKEN user, who cannot approve their own PR, so
+# the merge uses that user's ruleset bypass: it skips the approval and the merge
+# queue, never a required check, which the script reads as passed on the head.
+# workflow_run runs from main; the PR is read through the API as data only.
+
+on:
+  workflow_run:
+    workflows: [CI, Tests, Self-merge guard]
+    types: [completed]
+  schedule:
+    - cron: '41 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: featured-pin-merge
+  cancel-in-progress: false
+
+jobs:
+  merge:
+    name: Merge green pin PRs
+    if: >-
+      github.repository == 'agent-of-empires/agent-of-empires' &&
+      (github.event_name != 'workflow_run' || startsWith(github.event.workflow_run.head_branch, 'featured-pin/'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+
+      - name: Merge each pin PR that qualifies
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MERGE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          AUTHOR="$(GH_TOKEN="$MERGE_TOKEN" gh api user --jq .login)"
+          PRS="$(gh pr list --repo "$REPO" --base main --state open --author "$AUTHOR" \
+            --json number,headRefName,headRefOid,isCrossRepository \
+            --jq '.[] | select(.isCrossRepository == false and (.headRefName | startswith("featured-pin/"))) | "\(.number) \(.headRefOid)"')"
+          while read -r N SHA; do
+            [ -n "$N" ] || continue
+            set +e
+            python3 .github/scripts/check-pin-pr.py --pr "$N" --sha "$SHA" --repo "$REPO" --author "$AUTHOR" < /dev/null
+            CODE=$?
+            set -e
+            [ "$CODE" = 0 ] || continue
+            # Only the head the script judged: a later push waits for its own checks.
+            if ! GH_TOKEN="$MERGE_TOKEN" gh pr merge "$N" --repo "$REPO" --squash --admin --match-head-commit "$SHA" < /dev/null; then
+              echo "::warning title=Featured pin merge::#$N was not merged at $SHA; the next run tries again."
+            fi
+          done <<< "$PRS"
