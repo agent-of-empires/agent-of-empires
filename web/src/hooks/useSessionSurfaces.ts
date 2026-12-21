@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
 import { fetchSessionSurfaces, type SessionSurfaces } from "../lib/api";
 import {
@@ -84,13 +84,13 @@ export function useSurfaceCapabilityReader(): () => string {
   const configRevision = usePluginUiConfigRevision();
   const revision = surfaceCapabilityRevision(entries, generation, registryRevision, configRevision);
   const revisionRef = useRef(revision);
-  useEffect(() => {
+  useLayoutEffect(() => {
     revisionRef.current = revision;
   }, [revision]);
   return useCallback(() => revisionRef.current, []);
 }
 
-function sessionSurfaceIdentity(session: SessionResponse | null): string | null {
+export function sessionSurfaceIdentity(session: SessionResponse | null): string | null {
   return session === null
     ? null
     : [session.id, session.view ?? "", session.tool ?? "", session.agent_profile?.v ?? ""].join("\u0000");

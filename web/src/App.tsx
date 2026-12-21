@@ -53,7 +53,7 @@ import { useSessionStatusStream } from "./hooks/useSessionStatusStream";
 import { useConnectionRetry } from "./hooks/useConnectionRetry";
 import { useLiveUpdatesStatus } from "./hooks/useLiveUpdatesStatus";
 import { useDashboardPresence } from "./hooks/useDashboardPresence";
-import { useLatestRef } from "./hooks/useLatestRef";
+import { useLatestReader, useLatestRef } from "./hooks/useLatestRef";
 import { useWizardReopen } from "./hooks/app/useWizardReopen";
 import { useFocusMode, useFocusSession } from "./hooks/useFocusMode";
 import { createToasts, focusNavigation, noticedSessions, withFocusMode } from "./lib/focusMode";
@@ -82,7 +82,12 @@ import { useResolvedTheme } from "./hooks/useResolvedTheme";
 import type { ResolvedTheme } from "./lib/theme";
 import { useAppFont } from "./hooks/useAppFont";
 import { useWebSettings } from "./hooks/useWebSettings";
-import { publishSessionSurfaces, useDeviceSurface, useSurfaceCapabilityReader } from "./hooks/useSessionSurfaces";
+import {
+  publishSessionSurfaces,
+  sessionSurfaceIdentity,
+  useDeviceSurface,
+  useSurfaceCapabilityReader,
+} from "./hooks/useSessionSurfaces";
 import { useSwitchViewSeq } from "./hooks/useSwitchViewSeq";
 import {
   selectionRaisesKeyboard,
@@ -139,6 +144,7 @@ import {
   startSession,
   acpEnable,
   fetchSessionSurfaces,
+  type SessionSurfaces,
   fetchAbout,
   fetchSettings,
   reportTelemetrySeen,
@@ -547,6 +553,7 @@ function isInsideEditable(target: EventTarget | null): boolean {
 }
 
 const SWITCH_VIEW_SURFACES_DEADLINE_MS = 5_000;
+const SWITCH_VIEW_SURFACES_RETRIES = 2;
 
 const noop = (): void => {};
 
@@ -1076,6 +1083,7 @@ function AppContent({
   const activeSession = activeWorkspace?.sessions.find((s) => s.id === activeSessionId);
   // Read when a create that outlived the wizard finishes.
   const activeSessionIdRef = useLatestRef(activeSessionId);
+  const readSessions = useLatestReader(sessions);
   const focusSession = useFocusSession(focusSessionId, activeSession, openedSessionSettled);
   const view = activeSession?.view;
   // What this browser draws for the Session, which is not the runtime: a pane runtime serves a
@@ -1797,19 +1805,32 @@ function AppContent({
 
   const handleSwitchView = useCallback(
     async (sessionId: string, toStructured: boolean) => {
-      const session = sessions.find((s) => s.id === sessionId);
       const target: Surface = toStructured ? "structured" : "terminal";
-      const capabilityAtStart = readSurfaceCapability();
       const seq = beginSwitchView();
-      const surfaces = await fetchSessionSurfaces(sessionId, AbortSignal.timeout(SWITCH_VIEW_SURFACES_DEADLINE_MS));
-      if (!isCurrentSwitchView(seq)) return;
-      if (
-        readSurfaceCapability() === capabilityAtStart &&
-        session &&
-        surfaces &&
-        surfaceSwitchIsDeviceLocal(session, surfaces, target)
-      ) {
-        publishSessionSurfaces(session, surfaces, capabilityAtStart);
+      let session = readSessions().find((s) => s.id === sessionId);
+      if (!session) return;
+      let capability = readSurfaceCapability();
+      let identity = sessionSurfaceIdentity(session);
+      let surfaces: SessionSurfaces | null = null;
+      let settled = false;
+      for (let attempt = 0; attempt <= SWITCH_VIEW_SURFACES_RETRIES; attempt++) {
+        surfaces = await fetchSessionSurfaces(sessionId, AbortSignal.timeout(SWITCH_VIEW_SURFACES_DEADLINE_MS));
+        if (!isCurrentSwitchView(seq)) return;
+        const latest = readSessions().find((s) => s.id === sessionId);
+        if (!latest) return;
+        const latestIdentity = sessionSurfaceIdentity(latest);
+        const latestCapability = readSurfaceCapability();
+        session = latest;
+        if (latestIdentity === identity && latestCapability === capability) {
+          settled = true;
+          break;
+        }
+        identity = latestIdentity;
+        capability = latestCapability;
+      }
+      if (!settled) return;
+      if (surfaces && surfaceSwitchIsDeviceLocal(session, surfaces, target)) {
+        publishSessionSurfaces(session, surfaces, capability);
         const runtimeView = surfaces.runtime === "worker" ? "structured" : "terminal";
         setSurfacePreference(preferenceFor(target, runtimeView));
         toastBus.handler?.info(
@@ -1819,7 +1840,7 @@ function AppContent({
       }
       setSwitchViewTarget({ sessionId, toStructured, preferenceAtOpen: readSurfacePreference() });
     },
-    [sessions, setSurfacePreference, beginSwitchView, isCurrentSwitchView, readSurfaceCapability],
+    [setSurfacePreference, beginSwitchView, isCurrentSwitchView, readSurfaceCapability, readSessions],
   );
   // The startup error banner's way out, where the server allows the switch. Each
   // mounted Structured view switches its own Session.

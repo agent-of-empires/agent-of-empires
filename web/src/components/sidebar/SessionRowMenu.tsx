@@ -200,6 +200,7 @@ export function SingleRowMenuItems({
   unreadEnabled,
   actions: a,
   offerFor,
+  switchViewTargets,
   extraItems,
   onClose,
   menuRef,
@@ -209,6 +210,7 @@ export function SingleRowMenuItems({
   unreadEnabled: boolean;
   actions: SingleRowActions;
   offerFor: (session: SessionResponse) => Surface;
+  switchViewTargets: SessionResponse[];
   /** Plugin-contributed items, placed above Move to Trash…. */
   extraItems?: React.ReactNode;
   /** Closes the menu after a link item is picked. */
@@ -245,13 +247,14 @@ export function SingleRowMenuItems({
     action: SessionAction,
     props: Omit<TargetedItemProps, "targets" | "open" | "onToggle" | "onRun">,
     run: ((sessionId: string) => void) | undefined = write ? a[action] : undefined,
+    targets: SessionResponse[] = t[action],
   ) =>
     run &&
-    t[action].length > 0 && (
+    targets.length > 0 && (
       <TargetedItem
         key={action}
         {...props}
-        targets={t[action]}
+        targets={targets}
         open={pickerOpen === action}
         onToggle={() => setPickerOpen((o) => (o === action ? null : action))}
         onRun={run}
@@ -460,13 +463,18 @@ export function SingleRowMenuItems({
         [
           item("stop", { label: "Stop", testId: "sidebar-context-menu-stop", glyph: icon(CircleStop) }),
           item("start", { label: "Start", testId: "sidebar-context-menu-start", glyph: icon(Play) }),
-          item("switchView", {
-            label: "Switch view",
-            singleLabel: (s) => (offerFor(s) === "structured" ? "Show as cards" : "Show as terminal"),
-            targetDetail: (s) => `${s.status}, to ${offerFor(s) === "structured" ? "cards" : "terminal"}`,
-            testId: "sidebar-context-menu-switch-view",
-            glyph: icon(SquareTerminal),
-          }),
+          item(
+            "switchView",
+            {
+              label: "Switch view",
+              singleLabel: (s) => (offerFor(s) === "structured" ? "Show as cards" : "Show as terminal"),
+              targetDetail: (s) => `${s.status}, to ${offerFor(s) === "structured" ? "cards" : "terminal"}`,
+              testId: "sidebar-context-menu-switch-view",
+              glyph: icon(SquareTerminal),
+            },
+            write ? a.switchView : undefined,
+            switchViewTargets,
+          ),
         ],
         [
           item("fork", { label: "Fork session", testId: "sidebar-context-menu-fork", glyph: icon(GitFork) }),

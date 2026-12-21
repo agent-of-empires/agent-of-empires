@@ -136,6 +136,11 @@ export function SessionActionsMenu({
     const resolved = resolveSurface(surfaces, surfacePreference, sessionRuntime(session));
     return switchOffer(resolved);
   };
+  const switchViewTargets = model.actionTargets.switchView.filter((session) => {
+    if (sessionRuntime(session) !== "terminal" || surfacePreference !== "structured") return true;
+    if (menuSurfaceCache.key !== menuSurfaceKey) return false;
+    return menuSurfaceCache.documents.get(session.id)?.runtime === "pane";
+  });
   // An installed dashboard on a phone cannot open a second window.
   const canOpenWindows = !useIsCoarsePointer();
   const { label } = model;
@@ -231,6 +236,7 @@ export function SessionActionsMenu({
               unreadEnabled={unreadEnabled}
               actions={actions}
               offerFor={offerFor}
+              switchViewTargets={switchViewTargets}
               extraItems={extraItems}
               onClose={closeMenu}
               menuRef={menuRef}
