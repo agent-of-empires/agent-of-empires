@@ -8,7 +8,7 @@ import {
   type ThreadMessageLike,
 } from "@assistant-ui/react";
 
-import { getScheduleAttempt } from "../../lib/acpDrafts";
+import { clearScheduleAttempt, getScheduleAttempt } from "../../lib/acpDrafts";
 import { requestComposerPrefill } from "../../lib/composerPrefill";
 import type { PluginUiEntry, SpeechText } from "../../lib/api";
 import type { PromptAttachmentInput, QueuedPrompt } from "../../lib/acpTypes";
@@ -652,7 +652,8 @@ describe("queue recall", () => {
   });
 });
 
-it.each(["before", "after"])("keeps Try again when a Send later answers %s a dictation fails", async (at) => {
+// "settled": another tab cleared the attempt meanwhile.
+it.each(["before", "after", "settled before"])("keeps Try again: Send later answers %s a failure", async (at) => {
   let answer!: (result: "saved") => void;
   const update = vi.fn(() => new Promise<"saved">((resolve) => (answer = resolve)));
   let fail!: () => void;
@@ -674,10 +675,12 @@ it.each(["before", "after"])("keeps Try again when a Send later answers %s a dic
   fireEvent.click(await screen.findByRole("button", { name: "Stop dictating" }));
   window.localStorage.setItem("acp:draft:later-dictated", "another tab's draft");
   const steps = [() => answer("saved"), () => fail()];
-  const [first, second] = at === "before" ? steps : steps.reverse();
+  const [first, second] = at === "after" ? steps.reverse() : steps;
   await act(async () => first!());
   // Until both are in, a reload would still find the text as one that was scheduled.
-  expect(getScheduleAttempt("later-dictated")?.text).toBe("Pick up here later");
+  const attempt = getScheduleAttempt("later-dictated")!;
+  expect(attempt.text).toBe("Pick up here later");
+  if (at === "settled before") clearScheduleAttempt(attempt);
   await act(async () => second!());
   expect(getScheduleAttempt("later-dictated")).toBeUndefined();
   // The saved text goes, so Send cannot send it a second time.

@@ -170,6 +170,14 @@ export function Composer(props: Props) {
   const { recallRef } = recall;
   const dictating = props.active !== false && !props.blockedReason && !props.dictationOff;
   const dictated = useRef(false);
+  /** Loads text that replaces the draft like an edit, so it is stored even when dictation wrote the old one. */
+  const loadEdit = useCallback(
+    (text: string, focus = true) => {
+      dictated.current = false;
+      loadText(text, focus);
+    },
+    [loadText],
+  );
   const dictation = useDictation(
     {
       read: () => {
@@ -280,7 +288,10 @@ export function Composer(props: Props) {
   const settleSaved = useEffectEvent(() => {
     const attempt = savedAttempt.current;
     savedAttempt.current = null;
-    if (attempt && clearScheduleAttempt(attempt)) clearSaved(attempt.text);
+    if (!attempt) return;
+    // Another tab may have settled the attempt already; the text is scheduled all the same.
+    clearScheduleAttempt(attempt);
+    clearSaved(attempt.text);
   });
   useEffect(() => {
     if (!dictation.busy) settleSaved();
@@ -384,21 +395,14 @@ export function Composer(props: Props) {
     if (!composerFieldRef) return;
     const field = {
       occupied: () => client.getState().text.trim() !== "" || recallRef.current !== null,
-      load: (text: string) => loadText(text, false),
+      load: (text: string) => loadEdit(text, false),
     };
     composerFieldRef.current = field;
     return () => {
       if (composerFieldRef.current === field) composerFieldRef.current = null;
     };
-  }, [composerFieldRef, client, loadText, recallRef]);
-  const loadPrimer = useCallback(
-    (text: string) => {
-      dictated.current = false;
-      loadText(text);
-    },
-    [loadText],
-  );
-  usePrimerPrefill(props.primerPrefill, loadPrimer);
+  }, [composerFieldRef, client, loadEdit, recallRef]);
+  usePrimerPrefill(props.primerPrefill, loadEdit);
   const readDraftText = useCallback(
     () => recallRef.current?.stashedDraft ?? draftTextRef.current,
     [draftTextRef, recallRef],
@@ -409,13 +413,12 @@ export function Composer(props: Props) {
       const text = consumeComposerPrefill(sessionId);
       if (text === null) return;
       const current = draftTextRef.current;
-      dictated.current = false;
-      loadText(current ? `${current}\n\n${text}` : text);
+      loadEdit(current ? `${current}\n\n${text}` : text);
     };
     const unsubscribe = subscribeComposerPrefill(consume);
     consume();
     return unsubscribe;
-  }, [sessionId, draftTextRef, loadText]);
+  }, [sessionId, draftTextRef, loadEdit]);
   useInitialFocus(isMobile, taRef);
   // Sidebar session selection focuses the composer even when already mounted.
   useFocusTerminalTarget("composer", taRef, props.active);
@@ -843,7 +846,7 @@ export function Composer(props: Props) {
         sessionId={sessionId}
         currentAgent={props.currentAgent}
         onClose={() => clearPendingSwitchAgent()}
-        onPrefill={loadText}
+        onPrefill={loadEdit}
         trigger="manual"
       />
       {phoneLayout && addSheetOpen && (
