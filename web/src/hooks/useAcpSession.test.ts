@@ -1630,9 +1630,11 @@ describe("server queue", () => {
   // One per request, then "ok". "lost" removes the row and loses the reply, "stalled" never
   // answers; a status or "network" leaves the row queued.
   let queueRemovalReplies: ("ok" | "lost" | "stalled" | "network" | number)[];
-  // Removal tokens a keep withdrew; a keep waits for queueKeepHeld when set.
+  // Removal tokens a keep withdrew; a keep waits for queueKeepHeld when set, and the first
+  // queueKeepFailures keeps answer 503.
   let withdrawnRemovals: Set<string>;
   let queueKeepHeld: Promise<void> | null;
+  let queueKeepFailures: number;
   let clearReply: "ok" | "refused" | "lost" | "network" | number;
   let promptReplyHeld: Promise<void> | null;
   // Holds a PATCH before it is applied.
@@ -1666,6 +1668,7 @@ describe("server queue", () => {
     queueRemovalReplies = [];
     withdrawnRemovals = new Set();
     queueKeepHeld = null;
+    queueKeepFailures = 0;
     clearReply = "ok";
     promptReplyHeld = null;
     queuePatchHeld = null;
@@ -1686,6 +1689,10 @@ describe("server queue", () => {
         }
         if (method === "POST" && url.endsWith("/keep")) {
           const { removals } = JSON.parse(body!) as { removals: string[] };
+          if (queueKeepFailures > 0) {
+            queueKeepFailures -= 1;
+            return new Response("unavailable", { status: 503 });
+          }
           const answer = () => {
             for (const token of removals) withdrawnRemovals.add(token);
             return json({ queued: queue.has(decodeURIComponent(item!)) });
@@ -3690,6 +3697,27 @@ describe("server queue", () => {
     expect(hook.result.current.state.queuedPrompts.map((q) => q.id)).toEqual(queued ? ["q1"] : []);
     expect(hook.result.current.state.interactionError?.message ?? null).toBe(queued ? REMOVE_FAILED : null);
     expect(hook.result.current.state.unresolvedRemovals).toEqual([]);
+    hook.unmount();
+  });
+
+  it("keeps holding an unanswered removal until keep gets an answer", async () => {
+    vi.useFakeTimers();
+    serverQueue.set("q1", row("q1", "first"));
+    const hook = await openSession("sess-remove-keep-retry");
+    queueRemovalHeld = new Promise<void>(() => {});
+    queueKeepFailures = 1;
+    const keeps = () => calls.filter((c) => c.method === "POST" && c.url.endsWith("/keep")).length;
+    await act(async () => hook.result.current.removeQueuedPrompt("q1"));
+    await act(() => vi.advanceTimersByTimeAsync(WRITE_RECEIPT_DEADLINE_MS));
+    await flushAsync();
+    expect(keeps()).toBe(1);
+    expect(hook.result.current.state.unresolvedRemovals).toEqual(["q1"]);
+
+    await act(() => vi.advanceTimersByTimeAsync(2000));
+    await flushAsync();
+    expect(keeps()).toBe(2);
+    expect(hook.result.current.state.unresolvedRemovals).toEqual([]);
+    expect(hook.result.current.state.queuedPrompts.map((q) => q.id)).toEqual(["q1"]);
     hook.unmount();
   });
 
