@@ -24,7 +24,7 @@ use rmcp::{
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::api::sessions::{list_sessions_envelope, SessionFilter, SessionsView};
+use super::api::sessions::{confined_row, list_sessions_envelope, SessionFilter, SessionsView};
 use super::auth::{AuthenticatedCallerSession, ScopedMcpCaller};
 use super::state::AppState;
 use crate::daemon::SessionResponse;
@@ -163,6 +163,10 @@ impl McpServer {
             Some(self.reach_of(&id).await.level)
         } else {
             Some(aoe_daemon_client::McpAccess::Full)
+        };
+        let session = match mcp_access {
+            Some(aoe_daemon_client::McpAccess::Full) => session,
+            _ => session.map(|row| confined_row(&row, &id).into_owned()),
         };
         Ok(Json(WhoAmI {
             session,
