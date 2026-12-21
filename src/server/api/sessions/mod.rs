@@ -66,9 +66,11 @@ pub use file_tree::*;
 pub(crate) use lifecycle::recovery_restart;
 pub use lifecycle::*;
 pub use list::*;
+pub(crate) use model::overlay_hidden;
+#[cfg(test)]
+pub(crate) use model::session_response_from_instance;
 pub(crate) use model::SessionCfgStore;
 use model::*;
-pub(crate) use model::{overlay_hidden, session_response_from_instance};
 pub use rename::*;
 pub use search::*;
 pub use send::*;
