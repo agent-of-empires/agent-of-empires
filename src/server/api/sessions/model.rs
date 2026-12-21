@@ -55,14 +55,26 @@ pub(crate) fn overlay_hidden(
     );
 }
 
-/// The providers a provider switch accepts for a structured `inst`, under `session`, its
-/// repository config over its profile's.
+/// The providers a provider switch accepts for a structured `inst`: its agent picked as the
+/// switch picks it, under `session`, its repository config over its profile's.
 pub(super) fn acp_providers(
+    registry: &crate::acp::AgentRegistry,
     inst: &Instance,
     session: &crate::session::config::SessionConfig,
+    default_agent: &str,
 ) -> Vec<crate::daemon::AgentProviderInfo> {
+    let agent = match inst.agent_name.as_deref().filter(|name| !name.is_empty()) {
+        Some(name) => name.to_string(),
+        None => crate::acp::agent_registry::pick_acp_agent_name_with_default(
+            registry,
+            session,
+            default_agent,
+            &inst.tool,
+            None,
+        ),
+    };
     crate::server::api::system::provider_infos(
-        crate::plugin::agent_integration::session_agent_providers(agent_key(inst), None, session),
+        crate::plugin::agent_integration::session_agent_providers(&agent, None, session),
     )
 }
 

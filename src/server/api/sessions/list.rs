@@ -212,13 +212,12 @@ pub(crate) async fn project_sessions(
         // The solo commands of the agent that classifies this session's prompts, resolved as the
         // queue and publication resolve it, so a custom agent's declared reset is advertised.
         if inst.is_structured() {
-            resp.acp_providers = super::model::acp_providers(
-                inst,
-                session_cfg_cache.resolve(
-                    &inst.source_profile,
-                    &inst.repo_config_path().to_string_lossy(),
-                ),
+            let (session_cfg, default_agent) = session_cfg_cache.profile_config(
+                &inst.source_profile,
+                &inst.repo_config_path().to_string_lossy(),
             );
+            resp.acp_providers =
+                super::model::acp_providers(&acp_registry, inst, session_cfg, default_agent);
             use crate::acp::supervisor::SessionAgent;
             let agent = match worker_agent_keys.get(&inst.id) {
                 Some(key) => SessionAgent::Worker(key.clone()),

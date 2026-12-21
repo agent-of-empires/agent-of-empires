@@ -526,7 +526,7 @@ pub fn pick_acp_agent_name(
     )
 }
 
-pub(crate) fn pick_acp_agent_name_with_default(
+pub fn pick_acp_agent_name_with_default(
     registry: &AgentRegistry,
     session: &crate::session::config::SessionConfig,
     default_agent: &str,
