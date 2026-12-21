@@ -128,7 +128,7 @@ fn package_name_ok(name: &str) -> bool {
         !s.starts_with(['.', '_'])
             && !s.is_empty()
             && s.chars()
-                .all(|c| matches!(c, 'a'..='z' | '0'..='9' | '-' | '.' | '_' | '~'))
+                .all(|c| matches!(c, 'a'..='z' | 'A'..='Z' | '0'..='9' | '-' | '.' | '_' | '~'))
     };
     match name.strip_prefix('@') {
         Some(scoped) => scoped
@@ -328,6 +328,13 @@ mod tests {
             dep["resolved"] = json!("https://registry.npmjs.org/@scope/other/-/other-2.0.0.tgz");
         });
         assert!(validate(&alias, "up", "1.0.0", "cli").is_ok());
+        let legacy = lock(|v| {
+            let dep = v["packages"]["node_modules/dep"].take();
+            v["packages"]["node_modules/JSONStream"] = dep;
+            v["packages"]["node_modules/JSONStream"]["resolved"] =
+                json!("https://registry.npmjs.org/JSONStream/-/JSONStream-2.0.0.tgz");
+        });
+        assert!(validate(&legacy, "up", "1.0.0", "cli").is_ok());
         for (name, tweak) in hostile {
             let err = validate(&lock(tweak), "up", "1.0.0", "cli");
             assert!(
