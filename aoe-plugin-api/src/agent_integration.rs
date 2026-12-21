@@ -58,7 +58,8 @@ pub struct AgentIntegrationContribution {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sandbox_mounts: Vec<AgentSandboxMount>,
     /// Requires API 68: where the agent keeps its conversations, so the host
-    /// routes a launch to the store a conversation was recorded in.
+    /// routes a launch to the store a conversation was recorded in. Honoured
+    /// only for a reserved-namespace takeover whose store equals the fallback's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store: Option<AgentStoreDeclaration>,
 }
