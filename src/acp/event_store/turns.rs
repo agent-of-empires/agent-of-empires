@@ -5,7 +5,8 @@ use std::collections::HashMap;
 use rusqlite::{params, OptionalExtension};
 
 use super::{
-    decode_logged, logged, query_strings, EventStore, NON_SUBSTANTIVE_EVENT_DISCRIMINANTS,
+    decode_logged, logged, query_strings, try_query_strings, EventStore,
+    NON_SUBSTANTIVE_EVENT_DISCRIMINANTS,
 };
 use crate::acp::approvals::{Approval, Nonce};
 use crate::acp::state::{
@@ -670,21 +671,17 @@ impl EventStore {
     }
 
     /// Each subagent's latest snapshot, oldest first, for a fork to copy.
-    pub fn latest_subagents(&self, session_id: &str) -> Vec<SubagentRecord> {
-        query_strings(
-            &self.conn(),
-            LATEST_SUBAGENTS_SQL,
-            "latest_subagents",
-            session_id,
-        )
-        .iter()
-        .filter_map(
-            |json| match decode_logged(json, session_id, "latest_subagents")? {
-                Event::SubagentUpdated { subagent, .. } => Some(subagent),
-                _ => None,
-            },
-        )
-        .collect()
+    pub fn latest_subagents(&self, session_id: &str) -> rusqlite::Result<Vec<SubagentRecord>> {
+        let rows = try_query_strings(&self.conn(), LATEST_SUBAGENTS_SQL, session_id)?;
+        Ok(rows
+            .iter()
+            .filter_map(
+                |json| match decode_logged(json, session_id, "latest_subagents")? {
+                    Event::SubagentUpdated { subagent, .. } => Some(subagent),
+                    _ => None,
+                },
+            )
+            .collect())
     }
 
     /// Every subagent the log holds, so a `session/load` replay leaves them as logged.
@@ -1479,6 +1476,7 @@ mod tests {
         );
         let latest: Vec<_> = store
             .latest_subagents("parent")
+            .unwrap()
             .into_iter()
             .map(|c| (c.session_id, c.state))
             .collect();
@@ -1489,7 +1487,7 @@ mod tests {
                 ("b".to_string(), SubagentState::Idle)
             ]
         );
-        assert!(store.latest_subagents("other").is_empty());
+        assert!(store.latest_subagents("other").unwrap().is_empty());
         record_from(
             &store,
             "cleared",
@@ -1502,6 +1500,7 @@ mod tests {
         );
         let ids: Vec<_> = store
             .latest_subagents("cleared")
+            .unwrap()
             .into_iter()
             .map(|c| c.session_id)
             .collect();

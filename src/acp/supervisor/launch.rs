@@ -404,7 +404,18 @@ impl<S: BroadcastSink> Supervisor<S> {
         }
 
         if let (Some(_), Some(parent)) = (&config.fork_from, &req.fork_parent_session_id) {
-            config.fork_children = self.sink.latest_subagents(parent);
+            match self.sink.latest_subagents(parent) {
+                Ok(children) => config.fork_children = children,
+                Err(error) => {
+                    let error =
+                        AcpError::Spawn(format!("read the fork parent's subagents: {error}"));
+                    publish_rejection(&error, |event| {
+                        self.publish_next(session_id, &event);
+                    });
+                    self.reap_failed_launch(&lease).await;
+                    return Err(SupervisorError::Acp(error));
+                }
+            }
         }
         config.logged_subagents = self.sink.logged_subagent_ids(session_id);
         // The client observes the Lease cancellation during its handshake.

@@ -1140,15 +1140,20 @@ fn logged<T>(result: rusqlite::Result<T>, what: &str, session_id: &str) -> Optio
         .ok()
 }
 
-/// Run a single-column string query bound to `session_id`; empty on error.
+/// Run a single-column string query bound to `session_id`.
+fn try_query_strings(
+    conn: &Connection,
+    sql: &str,
+    session_id: &str,
+) -> rusqlite::Result<Vec<String>> {
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt.query_map(rusqlite::params![session_id], |row| row.get::<_, String>(0))?;
+    Ok(rows.filter_map(|r| r.ok()).collect())
+}
+
+/// [`try_query_strings`], empty on error.
 fn query_strings(conn: &Connection, sql: &str, what: &str, session_id: &str) -> Vec<String> {
-    let Some(mut stmt) = logged(conn.prepare(sql), what, session_id) else {
-        return Vec::new();
-    };
-    let rows = stmt.query_map(rusqlite::params![session_id], |row| row.get::<_, String>(0));
-    logged(rows, what, session_id)
-        .map(|rows| rows.filter_map(|r| r.ok()).collect())
-        .unwrap_or_default()
+    logged(try_query_strings(conn, sql, session_id), what, session_id).unwrap_or_default()
 }
 
 /// Variant name of a serialized event, for trace breadcrumbs that must not
