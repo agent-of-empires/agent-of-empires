@@ -5262,6 +5262,7 @@ async fn prepare_agent_session_inner(
     durable_stop_tests::pause_before_adoption(&id).await;
     let mut launch_failed_before_pane = false;
     let mut abandoned_session_id = None;
+    let mut launch_resume_command = None;
     let outcome = match result {
         Ok(Ok(Some((
             generation,
@@ -5273,6 +5274,12 @@ async fn prepare_agent_session_inner(
             send_pane,
         )))) => {
             let no_pane_created = !started.launch_created_pane;
+            // The launched row's agent owns the hint, not whatever row exists after the locks drop.
+            let hint_sid = match &outcome {
+                Ok(crate::session::StartOutcome::FreshAfterFailedResume { sid }) => Some(sid),
+                _ => prior_session_id.as_ref(),
+            };
+            let resume_command = hint_sid.and_then(|sid| started.resume_command(sid));
             let adopted = {
                 let _publication = state.publication.write().await;
                 let metadata = state.canonical_metadata.read().await;
@@ -5318,6 +5325,7 @@ async fn prepare_agent_session_inner(
                 send_launch_pane = send_pane;
                 launch_failed_before_pane = no_pane_created && outcome.is_err();
                 abandoned_session_id = prior_session_id;
+                launch_resume_command = resume_command;
                 outcome.map(Some)
             } else {
                 // Adoption fences runtime replacement, not the migration failure result.
@@ -5602,20 +5610,12 @@ async fn prepare_agent_session_inner(
         let outcome = if report_start {
             use crate::daemon::TerminalStartOutcome;
             use crate::session::StartOutcome;
-            let instance = state
-                .instances
-                .read()
-                .await
-                .iter()
-                .find(|row| row.id == id)
-                .cloned();
-            let resume_command = |sid: &str| instance.as_ref()?.resume_command(sid);
             Some(match outcome {
                 None => TerminalStartOutcome::AlreadyReady,
                 Some(StartOutcome::Resumed) => TerminalStartOutcome::Resumed,
                 Some(StartOutcome::Fresh) => match abandoned_session_id {
                     Some(prior_session_id) => TerminalStartOutcome::AssociationReplaced {
-                        resume_command: resume_command(&prior_session_id),
+                        resume_command: launch_resume_command,
                         prior_session_id,
                         after_failed_resume: false,
                     },
@@ -5623,7 +5623,7 @@ async fn prepare_agent_session_inner(
                 },
                 Some(StartOutcome::FreshAfterFailedResume { sid }) => {
                     TerminalStartOutcome::AssociationReplaced {
-                        resume_command: resume_command(&sid),
+                        resume_command: launch_resume_command,
                         prior_session_id: sid,
                         after_failed_resume: true,
                     }
