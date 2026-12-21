@@ -371,14 +371,16 @@ impl PluginAdapter {
 }
 
 /// `--ignore-scripts` would leave a package that needs its install script broken.
-fn refuse_install_scripts(lock: &[u8]) -> Result<(), AdapterError> {
+/// Optional entries are skipped when the install omits them.
+fn refuse_install_scripts(lock: &[u8], omit_optional: bool) -> Result<(), AdapterError> {
     let lock: serde_json::Value = serde_json::from_slice(lock).unwrap_or_default();
     match lock["packages"]
         .as_object()
         .into_iter()
         .flatten()
-        .find(|(_, entry)| entry["hasInstallScript"] == true)
-    {
+        .find(|(_, entry)| {
+            entry["hasInstallScript"] == true && !(omit_optional && entry["optional"] == true)
+        }) {
         Some((key, _)) => Err(AdapterError::NeedsInstallScript(key.clone())),
         None => Ok(()),
     }
@@ -577,18 +579,19 @@ pub fn install_plugin(
             "the lock differs from the one approved".into(),
         ));
     }
-    refuse_install_scripts(&inputs.package_lock)?;
+    let omit_optional = adapter.agent_cli.is_some();
+    refuse_install_scripts(&inputs.package_lock, omit_optional)?;
     let build = VersionBuild {
         binary: &adapter.binary,
         parent: adapter
             .parent(app_dir)
             .ok_or_else(|| AdapterError::UnknownAdapter(adapter.binary.clone()))?,
-        digest: plugin_install_digest(expected_digest, adapter.agent_cli.is_some()),
+        digest: plugin_install_digest(expected_digest, omit_optional),
         files: vec![
             ("package.json", &inputs.package_json[..]),
             ("package-lock.json", &inputs.package_lock[..]),
         ],
-        npm_flags: if adapter.agent_cli.is_some() {
+        npm_flags: if omit_optional {
             &["--ignore-scripts", OMIT_OPTIONAL][..]
         } else {
             &["--ignore-scripts"][..]
@@ -615,6 +618,41 @@ struct VersionBuild<'a> {
     npm_flags: &'a [&'a str],
 }
 
+/// Lock `parent/.install.lock`. An uninstall unlinks the file, so after locking, check the
+/// held file is still the one at the path; otherwise reopen and retry.
+fn lock_install(parent: &Path) -> std::io::Result<std::fs::File> {
+    let path = parent.join(".install.lock");
+    for _ in 0..8 {
+        std::fs::create_dir_all(parent)?;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)?;
+        file.lock()?;
+        if lock_is_current(&file, &path) {
+            return Ok(file);
+        }
+    }
+    Err(std::io::Error::other(
+        "the install lock keeps being removed",
+    ))
+}
+
+#[cfg(unix)]
+fn lock_is_current(file: &std::fs::File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (file.metadata(), std::fs::symlink_metadata(path)) {
+        (Ok(held), Ok(at_path)) => held.dev() == at_path.dev() && held.ino() == at_path.ino(),
+        _ => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn lock_is_current(_file: &std::fs::File, path: &Path) -> bool {
+    path.exists()
+}
+
 /// Run `npm ci` for `build` in a staging dir, check it with `verify`, then publish it as
 /// its version dir. `Ok(false)` when another install already published a version that
 /// carries its digest and passes `installed`.
@@ -629,14 +667,8 @@ fn build_version(
     let _serialized = INSTALLING.lock().unwrap_or_else(|p| p.into_inner());
     let (binary, parent) = (build.binary, &build.parent);
     let final_dir = parent.join(&build.digest[..build.digest.len().min(16)]);
-    std::fs::create_dir_all(parent)?;
     // `aoe acp doctor --fix` and the Daemon can install at once.
-    let install_lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(parent.join(".install.lock"))?;
-    install_lock.lock()?;
+    let _install_lock = lock_install(parent)?;
     let current = std::fs::read_to_string(final_dir.join(DIGEST_FILE))
         .is_ok_and(|marker| marker.trim() == build.digest);
     if current && installed() {
@@ -1277,6 +1309,23 @@ mod tests {
         assert!(!app.exists());
     }
 
+    #[test]
+    fn install_scripts_are_refused_unless_the_install_omits_the_entry() {
+        let lock = |optional: bool| {
+            serde_json::json!({"packages": {"node_modules/cli": {"hasInstallScript": true, "optional": optional}}})
+                .to_string()
+        };
+        let cases = [
+            ("optional, omitted", lock(true), true, true),
+            ("optional, not omitted", lock(true), false, false),
+            ("required, omitted", lock(false), true, false),
+        ];
+        for (label, lock, omit_optional, accepted) in cases {
+            let result = refuse_install_scripts(lock.as_bytes(), omit_optional);
+            assert_eq!(result.is_ok(), accepted, "{label}: {result:?}");
+        }
+    }
+
     fn adapter_dirs(parent: &Path) -> Vec<String> {
         let mut dirs: Vec<String> = std::fs::read_dir(parent)
             .unwrap()
@@ -1488,6 +1537,22 @@ mod tests {
         drop(lease);
         remove_plugin_adapters(&app_dir, "acme");
         assert!(!root.exists());
+    }
+
+    /// A lock file unlinked while held (an uninstall) is not trusted: the next acquire
+    /// reopens the file at the path.
+    #[test]
+    fn lock_install_reopens_a_lock_file_removed_under_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("zeta-acp");
+        let first = lock_install(&parent).unwrap();
+        let path = parent.join(".install.lock");
+        std::fs::remove_file(&path).unwrap();
+        assert!(!lock_is_current(&first, &path));
+
+        let second = lock_install(&parent).unwrap();
+        assert!(lock_is_current(&second, &path));
+        assert!(!lock_is_current(&first, &path));
     }
 
     /// The sweep clears an uninstalled plugin's leftover install and keeps an installed one's.
