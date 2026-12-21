@@ -33,6 +33,23 @@ struct Registry {
 
 static REGISTRY: LazyLock<Mutex<Registry>> = LazyLock::new(|| Mutex::new(Registry::default()));
 
+/// The declared rules currently installed, for tests that restore prior state. Each active
+/// detector is the one `compiled` built from exactly those rules, so its pointer names them.
+#[cfg(test)]
+pub(super) fn snapshot() -> Vec<(String, String, Vec<DeclaredRule>)> {
+    let registry = REGISTRY.lock().unwrap_or_else(|error| error.into_inner());
+    registry
+        .agents
+        .iter()
+        .filter_map(|(agent, declared)| {
+            let ((_, rules), _) = registry.compiled.iter().find(|((name, _), detector)| {
+                name == agent && std::ptr::eq(*detector, declared.detector)
+            })?;
+            Some((agent.clone(), declared.plugin.clone(), rules.clone()))
+        })
+        .collect()
+}
+
 /// Replaces every declared agent's detector, each as `(agent, plugin id, rules)`. An agent
 /// left out stops being read from its pane, and one whose rules do not compile keeps no
 /// detector.
@@ -135,7 +152,7 @@ mod tests {
         let declared = detector("declared-agent").expect("declared agent has a detector");
         let detect = |screen: &str| {
             declared
-                .detect(screen, &super::super::Observation::new("", None, true))
+                .detect(screen, &super::super::Observation::new("", None))
                 .status
         };
         assert_eq!(detect("Working…\nproceed?"), Some(Status::Waiting));
@@ -167,7 +184,7 @@ mod tests {
         }
         assert_eq!(
             declared
-                .detect(&screen, &super::super::Observation::new("", None, true))
+                .detect(&screen, &super::super::Observation::new("", None))
                 .status,
             Some(Status::Waiting)
         );
@@ -191,7 +208,7 @@ mod tests {
         for line in 0..40 {
             screen.push_str(&format!("log line {line}\n"));
         }
-        let detection = declared.detect(&screen, &super::super::Observation::new("", None, true));
+        let detection = declared.detect(&screen, &super::super::Observation::new("", None));
         assert_eq!(detection.status, Some(Status::Waiting));
         assert!(
             !detection.visible,
@@ -236,7 +253,7 @@ mod tests {
     fn replacing_rules_changes_the_observation_key() {
         let key = |agent: &str| {
             detector(agent).map(|detector| {
-                detector.observation_key(&super::super::Observation::new("π", None, true))
+                detector.observation_key(&super::super::Observation::new("π", None))
             })
         };
         install(vec![(

@@ -180,7 +180,8 @@ template, and [MAINTAINERS.md](MAINTAINERS.md) for review and merge rules.
   example pane detection, which a plugin's declared rules replace for status only
   for a Session whose launch declaration matches an enabled declaration, while
   mode and prompt-box readiness stay core's, per
-  [ADR 0008](docs/adr/0008-agent-integrations-are-plugins.md)). A PR that
+  [ADR 0008](docs/adr/0008-agent-integrations-are-plugins.md); OMP's pane read
+  now requires its plugin). A PR that
   contradicts an agreed migration plan is a blocking finding even when it is
   locally correct; name the issue or ADR it conflicts with.
 

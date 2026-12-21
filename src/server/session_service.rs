@@ -4232,13 +4232,50 @@ fn pane_accepts_automatic_input(
     let markers = instance.ready_markers();
     if markers.is_empty() {
         // No marker says the box is drawn, but a status rule can still show the
-        // agent parked on a question for a person: never type into that.
+        // agent parked on a question for a person: never type into that. A bundled
+        // fallback without a pane detector cannot rule out a dialog either, so hold
+        // its prompt when no matching rule decides; a launch-only plugin agent keeps
+        // the documented allowance.
+        let alias = crate::tmux::status_rules::effective_detect_as(
+            &instance.source_profile,
+            &instance.tool,
+            &instance.detect_as,
+        );
+        let detector_tool = if alias.is_empty() {
+            instance.tool.as_str()
+        } else {
+            alias.as_ref()
+        };
         match instance.detect_pane_for_input(&instance.source_profile, tmux, (&capture, 0), pane) {
             Some((Some(crate::session::Status::Waiting), _)) => {
                 return Err(TerminalPromptBlocker::AgentWaiting.into());
             }
             Some((None, crate::session::PANE_UNREADABLE_RULE)) => {
                 return Err(TerminalPromptBlocker::PaneUnreadable.into());
+            }
+            None => {
+                let rules_tool = crate::tmux::status_rules::detection_tool(
+                    &instance.source_profile,
+                    &instance.tool,
+                    &instance.detect_as,
+                );
+                match crate::tmux::status_rules::matched_rule(
+                    &instance.source_profile,
+                    rules_tool.as_ref(),
+                    &screen,
+                ) {
+                    Some(crate::session::Status::Waiting) => {
+                        return Err(TerminalPromptBlocker::AgentWaiting.into());
+                    }
+                    Some(_) => {}
+                    None if crate::tmux::is_bundled_fallback_without_pane_detector(
+                        detector_tool,
+                    ) =>
+                    {
+                        return Err(TerminalPromptBlocker::AgentWaiting.into());
+                    }
+                    None => {}
+                }
             }
             _ => {}
         }
@@ -7355,6 +7392,39 @@ mod tests {
 
         assert!(!pane_text(&pane).contains("must-not-type"));
         let turn = pending_turn(&service, "sess-dialog")
+            .await
+            .expect("turn is kept");
+        assert_eq!(turn.error_code.as_deref(), Some("agent_waiting"));
+    }
+
+    /// A markerless fallback with no pane detector cannot rule out a dialog, so
+    /// the prompt is held instead of typed into whatever the pane shows.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn terminal_initial_turn_is_refused_without_a_pane_detector() {
+        if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let mut inst =
+            terminal_turn_instance("sess-no-detector", "term-no-detector", "must-not-type");
+        inst.tool = "omp".into();
+        assert!(crate::agents::ready_markers("omp").is_empty());
+        let pane = start_terminal_pane(&inst, "printf 'Confirm?\\n'; exec cat", false);
+        let service = crate::server::test_support::build_test_app_state(vec![inst])
+            .session_service
+            .clone();
+
+        service
+            .drain_terminal_initial_turn_within(
+                "sess-no-detector",
+                std::time::Duration::from_millis(500),
+            )
+            .await;
+
+        assert!(!pane_text(&pane).contains("must-not-type"));
+        let turn = pending_turn(&service, "sess-no-detector")
             .await
             .expect("turn is kept");
         assert_eq!(turn.error_code.as_deref(), Some("agent_waiting"));
