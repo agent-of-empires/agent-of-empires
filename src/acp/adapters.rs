@@ -814,6 +814,7 @@ pub fn prebuilt_dir() -> Option<PathBuf> {
 pub fn pinned_launch_block(
     adapter: &AdapterRef,
     environment: &[(String, String)],
+    cwd: Option<&Path>,
     auto_install: bool,
 ) -> Option<String> {
     if let (AdapterRef::Core(binary), Some(dir)) = (adapter, prebuilt_dir()) {
@@ -829,7 +830,7 @@ pub fn pinned_launch_block(
     }
     if let Some(Err(error)) = adapter
         .agent_cli()
-        .map(|cli| agent_cli_env(&cli, environment))
+        .map(|cli| agent_cli_env(&cli, environment, cwd.unwrap_or(Path::new("/"))))
     {
         return Some(error.to_string());
     }
@@ -845,11 +846,12 @@ pub fn pinned_launch_block(
 }
 
 /// The `(variable, path)` that points an adapter at the user's agent `cli`.
-/// Looks on the PATH set in `environment`, then the Daemon's PATH and
-/// node-manager dirs.
+/// Looks on the PATH set in `environment`, with relative entries resolved
+/// against the Session's `cwd`, then the Daemon's PATH and node-manager dirs.
 pub fn agent_cli_env(
     cli: &AgentCli,
     environment: &[(String, String)],
+    cwd: &Path,
 ) -> Result<(String, PathBuf), AdapterError> {
     let env = cli.env.to_string();
     // A path the user set for the CLI wins over any lookup.
@@ -861,7 +863,7 @@ pub fn agent_cli_env(
         .iter()
         .rev()
         .find(|(key, _)| key == "PATH")
-        .and_then(|(_, path)| which::which_in(cli.binary.as_ref(), Some(path), "/").ok());
+        .and_then(|(_, path)| which::which_in(cli.binary.as_ref(), Some(path), cwd).ok());
     configured
         .or_else(|| crate::acp::acp_client::find_agent_binary(&cli.binary))
         .map(|path| (env, path))
@@ -1003,6 +1005,11 @@ fn remove_unused_versions(parent: &Path, current: &Path) {
 /// Remove every version of `plugin_id`'s adapters that no runner leases, and the dirs that
 /// empty out.
 pub fn remove_plugin_adapters(app_dir: &Path, plugin_id: &str) {
+    remove_plugin_adapters_inner(app_dir, plugin_id, true);
+}
+
+/// With `wait` false, a binary dir whose install lock is held is skipped for a later sweep.
+fn remove_plugin_adapters_inner(app_dir: &Path, plugin_id: &str, wait: bool) {
     let Some(root) = plugin_adapters_dir(app_dir, plugin_id) else {
         return;
     };
@@ -1022,7 +1029,12 @@ pub fn remove_plugin_adapters(app_dir: &Path, plugin_id: &str) {
             else {
                 continue;
             };
-            if install_lock.lock().is_err() {
+            let locked = if wait {
+                install_lock.lock().is_ok()
+            } else {
+                install_lock.try_lock().is_ok()
+            };
+            if !locked {
                 continue;
             }
             sweep_stale(&parent);
@@ -1040,7 +1052,7 @@ pub fn remove_plugin_adapters(app_dir: &Path, plugin_id: &str) {
 }
 
 /// Remove the adapter installs of plugins no longer installed, which an uninstall left
-/// because a runner leased them. Leased versions stay.
+/// because a runner leased them. Leased versions and installs in progress stay.
 fn sweep_orphaned_plugin_adapters(app_dir: &Path) {
     let plugins = crate::plugin::plugins_dir_in(app_dir);
     let Ok(entries) = std::fs::read_dir(app_dir.join("acp-worker").join("plugin-adapters")) else {
@@ -1049,7 +1061,7 @@ fn sweep_orphaned_plugin_adapters(app_dir: &Path) {
     for entry in entries.flatten() {
         let id = entry.file_name();
         if let Some(id) = id.to_str().filter(|id| !plugins.join(id).exists()) {
-            remove_plugin_adapters(app_dir, id);
+            remove_plugin_adapters_inner(app_dir, id, false);
         }
     }
 }
@@ -1585,6 +1597,31 @@ mod tests {
         assert!(!orphan.exists() && kept.exists());
     }
 
+    /// The best-effort sweep skips a binary dir whose install lock is held instead of
+    /// waiting on it.
+    #[test]
+    #[serial_test::serial]
+    fn sweep_skips_a_binary_dir_with_a_held_install_lock() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        let app_dir = crate::session::get_app_dir().unwrap();
+        let parent = plugin_adapters_dir(&app_dir, "gone")
+            .unwrap()
+            .join("a")
+            .join("b");
+        let version = parent.join("v");
+        std::fs::create_dir_all(&version).unwrap();
+        std::fs::write(version.join(LEASE_FILE), b"").unwrap();
+        std::fs::write(version.join(DIGEST_FILE), "v").unwrap();
+        let held = lock_install(&parent).unwrap();
+
+        sweep_orphaned_plugin_adapters(&app_dir);
+        assert!(version.exists(), "a busy dir is left for a later sweep");
+
+        drop(held);
+        sweep_orphaned_plugin_adapters(&app_dir);
+        assert!(!version.exists());
+    }
+
     /// Every relative import reachable from an in-tree adapter's entry must be
     /// in its `sources`, or the installed copy dies at import time while its
     /// digest still reports itself current (#5834).
@@ -1680,5 +1717,23 @@ mod tests {
             "pinned claude-agent-acp {pinned} is below the startup floor {floor}; \
              bump acp-worker/adapters/claude-agent-acp/package.json"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_cli_env_resolves_a_relative_path_entry_against_the_cwd() {
+        let project = tempfile::tempdir().unwrap();
+        let bin = project.path().join("node_modules/.bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        crate::session::test_support::write_stub_adapter(&bin, "aoe-relative-path-cli");
+        let cli = AgentCli {
+            binary: Cow::Borrowed("aoe-relative-path-cli"),
+            env: Cow::Borrowed("AOE_RELATIVE_PATH_CLI"),
+            display_name: Cow::Borrowed("Relative CLI"),
+        };
+        let environment = [("PATH".to_string(), "node_modules/.bin".to_string())];
+        let (_, found) = agent_cli_env(&cli, &environment, project.path()).unwrap();
+        assert_eq!(found, bin.join("aoe-relative-path-cli"));
+        assert!(agent_cli_env(&cli, &environment, Path::new("/")).is_err());
     }
 }
