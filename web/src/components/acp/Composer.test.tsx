@@ -612,7 +612,7 @@ describe("queue recall", () => {
   });
 });
 
-it("leaves the box and Try again to a recording when a Send later answers meanwhile", async () => {
+it.each(["before", "after"])("keeps Try again when a Send later answers %s a dictation fails", async (at) => {
   let answer!: (result: "saved") => void;
   const update = vi.fn(() => new Promise<"saved">((resolve) => (answer = resolve)));
   let fail!: () => void;
@@ -632,8 +632,8 @@ it("leaves the box and Try again to a recording when a Send later answers meanwh
   await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
   fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
   fireEvent.click(await screen.findByRole("button", { name: "Stop dictating" }));
-  await act(async () => answer("saved"));
-  await act(async () => fail());
+  const steps = [() => answer("saved"), () => fail()];
+  for (const step of at === "before" ? steps : steps.reverse()) await act(async () => step());
   fireEvent.click(await screen.findByRole("button", { name: "Try again" }));
   await waitFor(() => expect(textarea().value).toBe("Pick up here later and tomorrow"));
 });

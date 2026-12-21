@@ -238,6 +238,7 @@ export function Composer(props: Props) {
     const attempt = prior ?? { id: newRandomId(), text, dueAt, sessionId };
     if (!prior && !saveScheduleAttempt(attempt)) return false;
     const lifetime = scheduleLifetime.current;
+    const dictated = dictation.latest();
     const result = await scheduled.update({
       action: "create",
       id: attempt.id,
@@ -248,10 +249,10 @@ export function Composer(props: Props) {
     // A replacement Composer may already have restored this draft. Let it resolve
     // the attempt with the same ID instead of clearing text from the old mount.
     if (lifetime?.aborted || result === "unknown" || !clearScheduleAttempt(attempt)) return result === "saved";
-    // A dictation started meanwhile is writing into this text, so it stays.
+    // A dictation started meanwhile writes into this text, so it stays.
     if (
       result === "saved" &&
-      !dictation.working() &&
+      !dictation.unfinished(dictated) &&
       client.getState().text === attempt.text &&
       getDraft(sessionId) === attempt.text
     ) {

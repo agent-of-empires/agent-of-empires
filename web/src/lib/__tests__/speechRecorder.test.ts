@@ -187,6 +187,20 @@ it("sends nothing before it knows the provider, then each second once to a cloud
   expect(mic.sizes).toEqual([27, 9]);
 });
 
+it("sends nothing at Stop when the provider stayed unknown; only Try again asks for it", async () => {
+  const mic = fakeMicrophone();
+  const recorder = await mic.open(vi.fn(async () => CLOUD as SpeechPolicy | null).mockResolvedValueOnce(null));
+  mic.speak(true);
+  const final = recorder.stop()!;
+  expect(await final()).toMatchObject({ ok: false });
+  expect(transcribeSpeech).not.toHaveBeenCalled();
+
+  const again = final();
+  await vi.waitFor(() => expect(transcribeSpeech).toHaveBeenCalledOnce());
+  mic.answers[0]!.resolve({ ok: true, text: "run clippy" });
+  expect(await again).toEqual({ ok: true, text: "run clippy" });
+});
+
 it("ends at a switch of the provider; only Try again asks the new one, for the sound without text", async () => {
   const CHANGED = { ok: false, code: "speech_changed", message: null } as const;
   const mic = fakeMicrophone();

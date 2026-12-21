@@ -210,7 +210,7 @@ export async function startRecorder(
   const draft = async () => {
     if (sending) return;
     sending = true;
-    // Without an answer there are no drafts, and Stop asks again.
+    // Without an answer there are no drafts, and Stop offers Try again.
     const bound = await asked;
     while (bound && open && (cut !== null || (bound.live && cutter.spoke && blocks.length >= next))) {
       const end = cut;
@@ -304,7 +304,7 @@ export async function startRecorder(
         return { ok: true, text: texts.join(" ") };
       };
       return async () => {
-        const bound = (await asked) ?? (await (asked = policy()));
+        const bound = await (asked ??= policy());
         const answer: SpeechText = bound ? await hearAll(bound) : { ok: false, code: null, message: null };
         // Try again may go to another provider: the user asked for it.
         if (!answer.ok) asked = null;
