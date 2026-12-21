@@ -22,13 +22,27 @@ export function setAgentNames(agents: AgentInfo[]) {
   listeners.forEach((l) => l());
 }
 
-function load() {
-  if (requested) return;
-  requested = true;
-  fetchAgents().then((agents) => {
+let latest = 0;
+
+function fetchInto() {
+  const seq = ++latest;
+  void fetchAgents().then((agents) => {
+    if (seq !== latest) return;
     if (agents) setAgentNames(agents);
     requested = !!agents?.length;
   });
+}
+
+function load() {
+  if (requested) return;
+  requested = true;
+  fetchInto();
+}
+
+/** Refetches the agents after a change that can alter them, such as a plugin toggle. */
+export function refreshAgents() {
+  requested = true;
+  fetchInto();
 }
 
 function subscribe(listener: () => void) {

@@ -34,6 +34,7 @@ import { claimThemeWrite, confirmThemeWrite, isLatestThemeWrite } from "../lib/t
 import { dispatchThemePickerChanged } from "../hooks/useResolvedTheme";
 import { loadSettings, saveField, useProfileSettings } from "../lib/settingsStore";
 import type { ProfileInfo, SettingsFieldDescriptor } from "../lib/types";
+import { refreshAgents } from "../lib/agentDisplayName";
 import { SchemaSection } from "./settings/SchemaSection";
 import { SettingsGroup } from "./settings/SettingsGroup";
 import { SelectField } from "./settings/FormFields";
@@ -1028,7 +1029,10 @@ export function SettingsView({
             pluginId={pluginId}
             onOpenPlugin={(p) => onOpenPlugin?.(p.id, p.name)}
             onClosePlugin={() => onClosePlugin?.()}
-            onPluginsChanged={refreshSchema}
+            onPluginsChanged={() => {
+              refreshSchema();
+              refreshAgents();
+            }}
             renderSettings={
               cityhall
                 ? undefined
