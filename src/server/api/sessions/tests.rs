@@ -2911,8 +2911,15 @@ async fn running_restart_respawns_while_start_remains_idempotent() -> anyhow::Re
     let bytes = axum::body::to_bytes(restarted.into_body(), usize::MAX).await?;
     let body: serde_json::Value = serde_json::from_slice(&bytes)?;
     let outcome: crate::daemon::RestartOutcome = serde_json::from_value(body["outcome"].clone())?;
+    let published: crate::daemon::SessionResponse = serde_json::from_value(body)?;
     assert!(outcome.lifecycle_generation > generation);
+    assert_eq!(outcome.lifecycle_generation, published.lifecycle_generation);
+    assert_eq!(outcome.profile, published.profile);
     assert_eq!(outcome.target.as_ref().unwrap().tmux_session, name);
+    assert_eq!(
+        published.agent_pane.tmux_session.as_deref(),
+        Some(name.as_str())
+    );
     let respawn_deadline = std::time::Instant::now() + Duration::from_secs(10);
     let respawned_pid = loop {
         let pid = pane_field(&name, "#{pane_pid}");
@@ -13557,6 +13564,24 @@ async fn recreate_container_checks_the_sandbox_login_before_discarding_anything(
             );
             let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
             crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+            if let Some(code) = code.filter(|_| !structured) {
+                let refused = restart_session(
+                    State(state.clone()),
+                    Path(row.id.clone()),
+                    Ok(Some(Json(crate::daemon::RestartSessionBody {
+                        expected_terminal_profile: Some("default".into()),
+                        ..Default::default()
+                    }))),
+                )
+                .await;
+                assert_eq!(refused.status(), expected, "{case}");
+                assert_eq!(
+                    refused.headers()[crate::daemon::ERROR_CODE_HEADER],
+                    code,
+                    "{case}"
+                );
+            }
 
             let response = recreate_container(State(state.clone()), Path(row.id.clone())).await;
             let status = response.status();

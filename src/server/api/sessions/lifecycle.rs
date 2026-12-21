@@ -3396,6 +3396,32 @@ pub(super) fn apply_restart_settings(
     }
 }
 
+fn launch_rejection(
+    state: &AppState,
+    error: &anyhow::Error,
+    report_terminal: bool,
+) -> Option<axum::response::Response> {
+    let mut response = lifecycle_rejection(state, error)?;
+    if report_terminal {
+        let code = if error.is::<crate::session::SandboxLoginRequired>() {
+            Some(ApiErrorCode::SandboxLoginRequired)
+        } else if error.is::<crate::session::SandboxLoginUnsupported>() {
+            Some(ApiErrorCode::SandboxLoginUnsupported)
+        } else if error.is::<crate::session::BeforeStartHookError>() {
+            Some(ApiErrorCode::BeforeStartHookFailed)
+        } else {
+            None
+        };
+        if let Some(code) = code {
+            response.headers_mut().insert(
+                crate::daemon::ERROR_CODE_HEADER,
+                axum::http::HeaderValue::from_static(code.as_str()),
+            );
+        }
+    }
+    Some(response)
+}
+
 /// The sandbox login admission of a restart, before it takes any lock or stops or discards
 /// anything: a refusal leaves the running agent and its container as they are. It resolves a
 /// `before_start` hook the cheap decision cannot see, here and not under the locks (a hook may
@@ -3481,7 +3507,7 @@ async fn admit_restart_sandbox_login(
     .await;
     match checked {
         Ok(Ok(())) => None,
-        Ok(Err(error)) => lifecycle_rejection(state, &error),
+        Ok(Err(error)) => launch_rejection(state, &error, body.expected_terminal_profile.is_some()),
         Err(_) => Some(StatusCode::INTERNAL_SERVER_ERROR.into_response()),
     }
 }
@@ -5317,24 +5343,9 @@ async fn prepare_agent_session_inner(
                     crate::daemon::ApiErrorCode::RestoredShellCollision,
                     error.to_string(),
                 )
-            } else if let Some(mut response) = lifecycle_rejection(&state, &error) {
-                if report_start {
-                    let code = if error.is::<crate::session::SandboxLoginRequired>() {
-                        Some(ApiErrorCode::SandboxLoginRequired)
-                    } else if error.is::<crate::session::SandboxLoginUnsupported>() {
-                        Some(ApiErrorCode::SandboxLoginUnsupported)
-                    } else if error.is::<crate::session::BeforeStartHookError>() {
-                        Some(ApiErrorCode::BeforeStartHookFailed)
-                    } else {
-                        None
-                    };
-                    if let Some(code) = code {
-                        response.headers_mut().insert(
-                            crate::daemon::ERROR_CODE_HEADER,
-                            axum::http::HeaderValue::from_static(code.as_str()),
-                        );
-                    }
-                }
+            } else if let Some(response) =
+                launch_rejection(&state, &error, report_start || report_restart)
+            {
                 response
             } else if error.is::<crate::session::NativeStoreUnavailable>()
                 || error.is::<crate::session::LaunchFinalizationPending>()
@@ -5369,7 +5380,7 @@ async fn prepare_agent_session_inner(
             } else {
                 tracing::warn!(target: "http.api.sessions", session = %id, %error, "session start failed");
                 let message = "Session start failed; check the Daemon logs for the cause";
-                if report_start
+                if (report_start || report_restart)
                     && (launch_failed_before_pane
                         || error.is::<crate::session::PinnedLaunchExited>())
                 {
@@ -5438,21 +5449,65 @@ async fn prepare_agent_session_inner(
         let Some((generation, profile)) = restart_identity else {
             return StatusCode::CONFLICT.into_response();
         };
-        let receipt_unavailable = || {
-            if report_restart {
+        let target = |name: &str, profile: &str| crate::daemon::TerminalTarget {
+            tmux_session: name.to_owned(),
+            status: crate::daemon::TerminalTargetStatus::Restarted,
+            lifecycle_generation: generation,
+            profile: profile.to_owned(),
+            agent_process_confirmed: false,
+            agent_pane_id: None,
+            agent_pane_identity: None,
+            input_pane: None,
+        };
+        if report_restart {
+            let receipt_unavailable = || {
                 crate::server::api::api_error_with_code_header(
                     ApiErrorCode::OutcomeUnconfirmed,
                     "The restart may have taken effect, but no receipt could be published",
                 )
-            } else {
-                StatusCode::CONFLICT.into_response()
+            };
+            let response =
+                crate::server::runtime::session_mutation_response_with(&state, &id, |row| {
+                    let name = row
+                        .agent_pane
+                        .tmux_session
+                        .as_deref()
+                        .filter(|_| {
+                            row.lifecycle_generation == generation
+                                && row.profile == profile
+                                && row.view == crate::daemon::View::Terminal
+                                && row.agent_pane.state == crate::session::PanePresence::Alive
+                        })
+                        .ok_or_else(receipt_unavailable)?;
+                    Ok(Some(crate::daemon::RestartOutcome {
+                        lifecycle_generation: generation,
+                        target: Some(target(name, &profile)),
+                        profile,
+                        prior_session_id: match outcome {
+                            Some(crate::session::StartOutcome::FreshAfterFailedResume { sid }) => {
+                                Some(sid)
+                            }
+                            _ => None,
+                        },
+                    }))
+                })
+                .await;
+            if matches!(
+                response.status(),
+                StatusCode::NOT_FOUND | StatusCode::SERVICE_UNAVAILABLE
+            ) {
+                return receipt_unavailable();
             }
-        };
+            if response.status().is_success() {
+                tracing::info!(target: "session.restart", session = %id, view = "terminal", reason, "session restarted");
+            }
+            return response;
+        }
         let rows = state.instances.read().await;
         let Some(row) = rows.iter().find(|row| {
             row.id == id && row.lifecycle_generation == generation && row.source_profile == profile
         }) else {
-            return receipt_unavailable();
+            return StatusCode::CONFLICT.into_response();
         };
         let target = if row.is_structured() {
             None
@@ -5460,46 +5515,26 @@ async fn prepare_agent_session_inner(
             let Some(name) = row
                 .agent_pane
                 .tmux_session
-                .as_ref()
+                .as_deref()
                 .filter(|_| row.agent_pane.state == crate::session::PanePresence::Alive)
             else {
-                return receipt_unavailable();
+                return StatusCode::CONFLICT.into_response();
             };
-            Some(crate::daemon::TerminalTarget {
-                tmux_session: name.clone(),
-                status: crate::daemon::TerminalTargetStatus::Restarted,
-                lifecycle_generation: generation,
-                profile: profile.clone(),
-                agent_process_confirmed: false,
-                agent_pane_id: None,
-                agent_pane_identity: None,
-                input_pane: None,
-            })
+            Some(target(name, &profile))
         };
         drop(rows);
         tracing::info!(target: "session.restart", session = %id, view = "terminal", reason, "session restarted");
-        let response = crate::server::runtime::session_mutation_response(
+        return crate::server::runtime::session_mutation_response(
             &state,
             &id,
             Some(crate::daemon::RestartOutcome {
                 lifecycle_generation: generation,
                 profile,
                 target,
-                prior_session_id: match outcome {
-                    Some(crate::session::StartOutcome::FreshAfterFailedResume { sid })
-                        if report_restart =>
-                    {
-                        Some(sid)
-                    }
-                    _ => None,
-                },
+                prior_session_id: None,
             }),
         )
         .await;
-        if report_restart && response.status() == StatusCode::NOT_FOUND {
-            return receipt_unavailable();
-        }
-        return response;
     }
     if preparation == AgentPreparation::Ensure {
         let mut response = super::ensure::agent_target_response(&state, &id, outcome).await;
