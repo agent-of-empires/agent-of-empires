@@ -739,71 +739,67 @@ fn daemon_running_error(pid: u32) -> anyhow::Error {
     )
 }
 
-impl ServeLaunch {
-    /// Rebuild the `ServeArgs` needed to relaunch this daemon. The
-    /// effective auth mode is replayed via `--auth`; clap's `--no-auth`
-    /// alias is not needed since `--auth=none` covers it. The passphrase
-    /// is resolved and injected by the caller (see
-    /// [`resolve_launch_passphrase`]).
-    fn to_serve_args(&self, passphrase: Option<String>) -> ServeArgs {
-        ServeArgs {
-            core_only: self.core_only,
-            port: (!self.core_only).then_some(self.port),
-            host: self.host.clone(),
-            auth: (!self.core_only).then_some(self.auth_mode),
-            no_auth: false,
-            behind_proxy: self.behind_proxy,
-            dangerously_allow_plaintext_remote: self.allow_plaintext_remote,
-            read_only: self.read_only,
-            cityhall: self.cityhall,
-            remote: self.remote,
-            tunnel_name: self.tunnel_name.clone(),
-            no_tailscale: self.no_tailscale,
-            tunnel_url: self.tunnel_url.clone(),
-            funnel_port: self.funnel_port,
-            tailnet: self.tailnet,
-            daemon: false,
-            foreground: false,
-            stop: false,
-            status: false,
-            passphrase,
-            passphrase_stdin: false,
-            no_open: false,
-            daemon_child: false,
-            read_acquisition: false,
-            restart: false,
-            rollback: false,
-            allowed_host: self.allowed_host.clone(),
-            allowed_origin: self.allowed_origin.clone(),
-            env_passphrase: None,
-            bundle_token: None,
-        }
+/// Rebuild the `ServeArgs` needed to relaunch this daemon. The
+/// effective auth mode is replayed via `--auth`; clap's `--no-auth`
+/// alias is not needed since `--auth=none` covers it. The passphrase
+/// is resolved and injected by the caller (see
+/// [`resolve_launch_passphrase`]).
+fn to_serve_args(launch: &ServeLaunch, passphrase: Option<String>) -> ServeArgs {
+    ServeArgs {
+        core_only: launch.core_only,
+        port: (!launch.core_only).then_some(launch.port),
+        host: launch.host.clone(),
+        auth: (!launch.core_only).then_some(launch.auth_mode),
+        no_auth: false,
+        behind_proxy: launch.behind_proxy,
+        dangerously_allow_plaintext_remote: launch.allow_plaintext_remote,
+        read_only: launch.read_only,
+        cityhall: launch.cityhall,
+        remote: launch.remote,
+        tunnel_name: launch.tunnel_name.clone(),
+        no_tailscale: launch.no_tailscale,
+        tunnel_url: launch.tunnel_url.clone(),
+        funnel_port: launch.funnel_port,
+        tailnet: launch.tailnet,
+        daemon: false,
+        foreground: false,
+        stop: false,
+        status: false,
+        passphrase,
+        passphrase_stdin: false,
+        no_open: false,
+        daemon_child: false,
+        read_acquisition: false,
+        restart: false,
+        rollback: false,
+        allowed_host: launch.allowed_host.clone(),
+        allowed_origin: launch.allowed_origin.clone(),
+        env_passphrase: None,
+        bundle_token: None,
     }
 }
 
-impl ServeLaunch {
-    /// Replay the recorded launch, taking only what the TUI restart controls
-    /// (bind, exposure, port, dashboard enablement, passphrase) from `requested`,
-    /// so recorded policy such as `--read-only` and the allowlists survives.
-    fn overlay_tui_args(&self, requested: ServeArgs) -> ServeArgs {
-        let mut args = self.to_serve_args(None);
-        if self.core_only {
-            args.auth = requested.auth;
-        }
-        args.core_only = requested.core_only;
-        args.port = requested.port.or(args.port);
-        args.host = requested.host;
-        args.tailnet = self.tailnet && requested.remote && !requested.no_tailscale;
-        args.remote = requested.remote && !args.tailnet;
-        if !args.remote {
-            args.tunnel_name = None;
-            args.tunnel_url = None;
-        }
-        args.no_tailscale = requested.no_tailscale;
-        args.funnel_port = requested.funnel_port.or(args.funnel_port);
-        args.passphrase = requested.passphrase;
-        args
+/// Replay the recorded launch, taking only what the TUI restart controls
+/// (bind, exposure, port, dashboard enablement, passphrase) from `requested`,
+/// so recorded policy such as `--read-only` and the allowlists survives.
+fn overlay_tui_args(launch: &ServeLaunch, requested: ServeArgs) -> ServeArgs {
+    let mut args = to_serve_args(launch, None);
+    if launch.core_only {
+        args.auth = requested.auth;
     }
+    args.core_only = requested.core_only;
+    args.port = requested.port.or(args.port);
+    args.host = requested.host;
+    args.tailnet = launch.tailnet && requested.remote && !requested.no_tailscale;
+    args.remote = requested.remote && !args.tailnet;
+    if !args.remote {
+        args.tunnel_name = None;
+        args.tunnel_url = None;
+    }
+    args.no_tailscale = requested.no_tailscale;
+    args.funnel_port = requested.funnel_port.or(args.funnel_port);
+    args.passphrase = requested.passphrase;
+    args
 }
 
 fn managed_launch(pid: u32) -> Result<ServeLaunch> {
@@ -828,6 +824,13 @@ struct RollbackPassphrase<S> {
     passphrase: Option<S>,
 }
 
+fn check_serve_lock(pid: u32) -> Result<()> {
+    try_lock_serve().with_context(|| {
+        format!("Cannot use serve.lock; the Daemon (PID {pid}) was left running")
+    })?;
+    Ok(())
+}
+
 fn retain_rollback_launch(
     transaction: &crate::daemon::lifecycle::Transaction,
     launch: &ServeLaunch,
@@ -839,12 +842,7 @@ fn retain_rollback_launch(
     );
     // An invalid lock refuses the replacement, so the pair retained before it must survive.
     check_lifetime_lock(transaction, launch.pid)?;
-    try_lock_serve().with_context(|| {
-        format!(
-            "Cannot use serve.lock; the Daemon (PID {}) was left running",
-            launch.pid
-        )
-    })?;
+    check_serve_lock(launch.pid)?;
     let record = launch_file("serve.rollback.launch")?;
     let secret = launch_file("serve.rollback.passphrase")?;
     let credential = RollbackPassphrase {
@@ -916,6 +914,7 @@ async fn rollback_daemon() -> Result<()> {
     match daemon_status() {
         DaemonStatus::Verified(pid) => {
             managed_launch(pid)?;
+            check_serve_lock(pid)?;
             stop_daemon_locked(&transaction, AfterStop::Replacement, true).await?;
         }
         DaemonStatus::Unverified => bail!("Cannot verify the existing daemon; refusing rollback"),
@@ -1150,6 +1149,40 @@ pub(crate) fn recorded_launch() -> Option<ServeLaunch> {
     managed_launch(daemon_pid()?).ok()
 }
 
+/// Detached from the Daemon that spawns it, so stopping that Daemon does not stop the restart.
+/// Its output stays out of the log: the restart announces the successor's URL, which can hold the token.
+pub(crate) fn restart_command(exe: &std::path::Path) -> std::process::Command {
+    use std::process::{Command, Stdio};
+    let mut cmd = Command::new(exe);
+    cmd.args(["serve", "--restart"])
+        .env_remove(SERVE_INSTANCE_ENV)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    new_session(&mut cmd);
+    cmd
+}
+
+pub(crate) fn launch_is_replayable(pid: u32) -> bool {
+    replayable_launch(pid).is_ok_and(|launch| launch.is_some())
+}
+
+/// Create a new session so the child is not killed by SIGHUP when the parent terminal closes.
+fn new_session(cmd: &mut std::process::Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: setsid() is async-signal-safe per POSIX, which is the
+        // only requirement for pre_exec closures.
+        unsafe {
+            cmd.pre_exec(|| {
+                nix::unistd::setsid().map_err(std::io::Error::other)?;
+                Ok(())
+            });
+        }
+    }
+}
+
 /// The `serve.launch` record when it proves aoe launched `pid` and replay can use it. Replay
 /// reconciles older schemas first, so judge the record in that upgraded shape.
 fn replayable_launch(pid: u32) -> Result<Option<ServeLaunch>> {
@@ -1170,7 +1203,7 @@ fn replayable_launch(pid: u32) -> Result<Option<ServeLaunch>> {
 /// startup migration offer's rule, so `--no-autostart` only ever gets the command.
 pub(crate) fn outdated_daemon_remedy(pid: u32) -> crate::daemon::OutdatedDaemonRemedy {
     use crate::daemon::{DaemonIncarnation, OutdatedDaemonRemedy};
-    if !replayable_launch(pid).is_ok_and(|launch| launch.is_some()) {
+    if !launch_is_replayable(pid) {
         return OutdatedDaemonRemedy::External;
     }
     match DaemonIncarnation::of(pid) {
@@ -1606,6 +1639,10 @@ async fn fetch_cityhall_bundle(url: &str, token: &str) -> Result<String> {
     Ok(daemon::decode_text(response).await?)
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("Local daemon autostart is disabled; start one with `aoe serve --core-only`")]
+pub(crate) struct LocalAutostartDisabled;
+
 /// `None` selects read acquisition; `Some` preserves native profile admission.
 pub(crate) async fn ensure_local_daemon(
     native_profile: Option<&str>,
@@ -1629,10 +1666,7 @@ pub(crate) async fn ensure_local_daemon(
         DaemonStatus::Absent => None,
     };
     let started = if existing.is_none() {
-        anyhow::ensure!(
-            allow_start,
-            "Local daemon autostart is disabled; start one with `aoe serve --core-only`"
-        );
+        anyhow::ensure!(allow_start, LocalAutostartDisabled);
         let transaction = tokio::task::spawn_blocking(move || {
             let lock = try_lock_serve()?.context("Another daemon or migration owns serve.lock")?;
             crate::migrations::run_migrations_under_exclusion(None, false, &transaction, &lock)?;
@@ -1872,7 +1906,7 @@ fn daemon_child_args(args: &ServeArgs, profile: &str) -> Vec<String> {
 /// 443, the only port those builds used, so it gets 443 here rather than the setting, and the
 /// new `serve.launch` records it.
 fn rollback_args(launch: &ServeLaunch, passphrase: Option<String>) -> Result<ServeArgs> {
-    let mut args = launch.to_serve_args(passphrase);
+    let mut args = to_serve_args(launch, passphrase);
     args.fill_funnel_port(|| Ok(crate::session::config::FunnelPort::Port443))?;
     Ok(args)
 }
@@ -1911,20 +1945,7 @@ async fn start_daemon(
 
     cmd.stdin(transaction.handoff()?);
 
-    // Create a new session so the daemon is not killed by SIGHUP when the
-    // parent terminal closes. setsid() is async-signal-safe.
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        // SAFETY: setsid() is async-signal-safe per POSIX, which is the
-        // only requirement for pre_exec closures.
-        unsafe {
-            cmd.pre_exec(|| {
-                nix::unistd::setsid().map_err(std::io::Error::other)?;
-                Ok(())
-            });
-        }
-    }
+    new_session(&mut cmd);
 
     // Route the child's stdout/stderr into the configured log file so panic
     // backtraces and stray prints land alongside structured tracing rather
@@ -2225,8 +2246,8 @@ fn replay_args(
     resolve_port: impl FnOnce(&mut ServeArgs) -> Result<()>,
 ) -> Result<ServeArgs> {
     let mut args = match override_args {
-        Some(requested) => launch.overlay_tui_args(requested),
-        None => launch.to_serve_args(None),
+        Some(requested) => overlay_tui_args(launch, requested),
+        None => to_serve_args(launch, None),
     };
     args.passphrase =
         resolve_launch_passphrase(args.passphrase.take(), Some(predecessor_passphrase), || {
@@ -3535,7 +3556,7 @@ mod tests {
 
             let restored = read_serve_launch()?;
             assert_eq!(restored, launch);
-            assert_eq!(restored.to_serve_args(None).auth, Some(mode));
+            assert_eq!(to_serve_args(&restored, None).auth, Some(mode));
         }
 
         Ok(())
@@ -4008,20 +4029,26 @@ mod tests {
         };
         let mut recorded = sample_launch();
         recorded.auth_mode = AuthMode::Token;
-        let local = recorded.overlay_tui_args(tui_args(&[
-            "aoe", "serve", "--daemon", "--port", "8080", "--host", "0.0.0.0",
-        ]));
-        let tunnel = recorded.overlay_tui_args(tui_args(&[
-            "aoe",
-            "serve",
-            "--daemon",
-            "--port",
-            "8080",
-            "--remote",
-            "--host",
-            "127.0.0.1",
-            "--no-tailscale",
-        ]));
+        let local = overlay_tui_args(
+            &recorded,
+            tui_args(&[
+                "aoe", "serve", "--daemon", "--port", "8080", "--host", "0.0.0.0",
+            ]),
+        );
+        let tunnel = overlay_tui_args(
+            &recorded,
+            tui_args(&[
+                "aoe",
+                "serve",
+                "--daemon",
+                "--port",
+                "8080",
+                "--remote",
+                "--host",
+                "127.0.0.1",
+                "--no-tailscale",
+            ]),
+        );
         for args in [&local, &tunnel] {
             assert!(args.read_only && args.behind_proxy && args.cityhall);
             assert!(args.dangerously_allow_plaintext_remote);
@@ -4032,13 +4059,13 @@ mod tests {
         }
         assert!(!local.remote && local.host == "0.0.0.0");
         assert!(tunnel.remote && tunnel.host == "127.0.0.1");
-        let portless = recorded.overlay_tui_args(tui_args(&["aoe", "serve", "--daemon"]));
+        let portless = overlay_tui_args(&recorded, tui_args(&["aoe", "serve", "--daemon"]));
         assert_eq!(portless.port, Some(recorded.port));
 
         let mut tailnet = sample_launch();
         tailnet.tailnet = true;
         tailnet.remote = false;
-        let request = |argv: &[&str]| tailnet.overlay_tui_args(tui_args(argv));
+        let request = |argv: &[&str]| overlay_tui_args(&tailnet, tui_args(argv));
         let kept = request(&[
             "aoe",
             "serve",
@@ -4075,9 +4102,12 @@ mod tests {
 
         let mut core = sample_launch();
         core.core_only = true;
-        let dashboard = core.overlay_tui_args(tui_args(&[
-            "aoe", "serve", "--daemon", "--port", "8080", "--host", "0.0.0.0",
-        ]));
+        let dashboard = overlay_tui_args(
+            &core,
+            tui_args(&[
+                "aoe", "serve", "--daemon", "--port", "8080", "--host", "0.0.0.0",
+            ]),
+        );
         assert!(!dashboard.core_only);
         assert_eq!((dashboard.port, dashboard.auth), (Some(8080), None));
     }

@@ -10,7 +10,7 @@ Manage plugins through these surfaces:
 
 - **CLI**: `aoe plugin list | info <id> | logs <id> | enable <id> | disable <id> | install <source> | update <id> | uninstall <id>`.
 - **TUI**: "Manage plugins" in the command palette applies Space toggles immediately. In the Plugins settings tab, Space stages a change and Ctrl-S saves it.
-- **Web**: the Plugins settings tab. Enabling or disabling needs an elevated (passphrase) session when login is enabled and is blocked in read-only mode.
+- **Web**: the Plugins settings tab; pick a plugin there to open its page, which holds its settings. Enabling or disabling needs an elevated (passphrase) session when login is enabled and is blocked in read-only mode.
 
 A plugin's enable-state lives under `[plugins."<id>"]` in `config.toml`.
 
@@ -22,7 +22,7 @@ A repeated Boolean write is idempotent, but a configuration lock does not enforc
 
 `aoe plugin enable` and `aoe plugin disable` also report daemon errors without a local fallback. If the CLI fails to acquire an endpoint for a live owner with a missing socket, it reports the acquisition error without adding the stop/retry hint. The command-palette manager can instead reach the failed request and show the hint.
 
-The TUI Plugins settings tab remains an explicit local configuration save, separate from the command-palette manager's immediate daemon request.
+The TUI Plugins settings tab remains an explicit local configuration save, separate from the command-palette manager's immediate daemon request. Enter opens a plugin's settings there, and Esc returns to the list.
 
 Settings saves merge staged plugin toggles and settings into fresh persisted state.
 Edits for removed external entries, or entries whose source, development marker,
@@ -43,12 +43,13 @@ The host keeps the five newest logs per plugin and removes older ones when a wor
 
 ## Featured plugins
 
-Featured plugins are first-party plugins whose release hashes are pinned in `plugins/featured.toml`, so `aoe plugin list` shows them as `featured`. Install any of them with `aoe plugin install gh:agent-of-empires/<repo>`. Set `suggestions = true` on a featured entry by hand when its pinned manifest declares `[suggestions]`; discover results then carry that flag. Until the TUI e2e harness dismisses the "New: suggested sessions" tips modal it now triggers, flagging any entry fails `wait_for_runtime_ready`, which is why no entry sets it yet.
+Featured plugins are first-party plugins whose release hashes are pinned in `plugins/featured.toml`, so `aoe plugin list` shows them as `featured`. Install any of them with `aoe plugin install gh:agent-of-empires/<repo>`. Set `suggestions = true` on a featured entry by hand when its pinned manifest declares `[suggestions]`; discover results then carry that flag. `provides_agents` lists the agent ids an entry provides; an id may appear under one entry only. Until the TUI e2e harness dismisses the "New: suggested sessions" tips modal it now triggers, flagging any entry fails `wait_for_runtime_ready`, which is why no entry sets it yet.
 
 - **Board** (`agent-of-empires.kanban`): a kanban board of your sessions in the web dashboard. Install with `aoe plugin install gh:agent-of-empires/plugin-kanban`; it needs Node 22 or newer on the daemon's `PATH`.
 - **Desks** (`agent-of-empires.desks`): desks for GitHub work, each with an orchestrator session that asks you for decisions on its own page. Install with `aoe plugin install gh:agent-of-empires/plugin-desks`; it needs Python 3.11 or newer, and `git` and a signed-in [`gh`](https://cli.github.com) on the daemon's `PATH`. If you installed it as `dev.njbrake.desks`, run `aoe plugin uninstall dev.njbrake.desks` first.
 - **Reminders** (`agent-of-empires.reminders`): your open iOS/macOS Reminders as suggested sessions, so the ones already due show up where sessions start. Install with `aoe plugin install gh:agent-of-empires/plugin-reminders`; it needs [`remindctl`](https://github.com/steipete/remindctl) on the daemon's `PATH`, and publishes nothing off macOS.
 - **Grok Build** (`agent-of-empires.grok`): xAI's Grok Build as an agent, with status and resume. Install with `aoe plugin install gh:agent-of-empires/plugin-grok`; it needs the [`grok` CLI](https://x.ai/cli) installed and signed in (`grok login`) on the daemon's machine.
+- **Pi** (`agent-of-empires.pi`): Pi as an agent, with status reported by a companion Pi extension and pane detection as fallback. Prompt replies are not available on Pi yet. Install with `aoe plugin install gh:agent-of-empires/plugin-pi`; it needs the `pi` CLI 1.x on the daemon's machine, and offers to install the extension into Pi's config directory on the first Pi session.
 
 ## Installing external plugins
 
@@ -66,7 +67,7 @@ CLI install, update, and uninstall run only through the Daemon. With no explicit
 endpoint, the CLI starts the local Daemon when needed. `--no-autostart` refuses
 instead; `--daemon-url` and `AOE_DAEMON_URL` never start a local replacement.
 An empty or whitespace-only `--daemon-url` is rejected as `invalid_endpoint`.
-A blank `AOE_DAEMON_URL` means no override.
+For plugin commands, a blank `AOE_DAEMON_URL` means no override.
 Read-only, CityHall, authentication, and elevation restrictions still apply.
 
 `plugin list`, `info`, `logs`, and `outdated` inspect the local installation when
@@ -274,9 +275,9 @@ The web dashboard's Plugins settings does the same things, with a marketplace se
 
 ## Trust and capabilities
 
-Bundled plugins are `builtin` and fully trusted. Installed plugins are `community` and untrusted: the manifest declares the capabilities they need (network, filesystem, spawning processes, and so on) and install prompts once to grant that exact set. `--yes` grants without prompting, and a capability this version does not recognize is rejected rather than granted. An external plugin cannot claim the reserved `aoe.*` or `agent-of-empires.*` id namespace unless that exact release is pinned in the featured index, by version and source-tree hash. `aoe plugin install --dev <dir>` is the exception for a local checkout: the plugin is marked `dev`, is never featured, stays `dev` across `aoe plugin update`, and `aoe serve --remote` refuses to start while one is active. An approved, enabled dev plugin on a Daemon already running with `--remote` stays inactive until the Daemon runs without it; a session create or project default naming its agent is refused with that cause, and `/api/agents` lists the agent as not installed, marked `held_by_remote`, with the same reason, so the dashboard does not offer it. A name that a built-in, custom or active plugin agent already owns keeps selecting that agent, and `/api/agents` keeps its row. In `aoe add` and a project default, an executable or launch alias that only one active plugin agent has selects that agent, even if a held agent shares it, unless it is a held agent's own tool name. For any other name, the cause is given only when the name would select the held agent on a Daemon without `--remote`. If it would match several agents there, the answer is the usual unknown-agent one, and `/api/agents` adds no held row for a tool name that several plugins declare.
+Bundled plugins are `builtin` and fully trusted. Installed plugins are `community` and untrusted: the manifest declares the capabilities they need (network, filesystem, spawning processes, and so on) and install prompts once to grant that exact set. `--yes` grants without prompting, and a capability this version does not recognize is rejected rather than granted. An external plugin cannot claim the reserved `aoe.*` or `agent-of-empires.*` id namespace unless that exact release is pinned in the featured index, by version and source-tree hash. `aoe plugin install --dev <dir>` is the exception for a local checkout: the plugin is marked `dev`, is never featured, stays `dev` across `aoe plugin update`, and `aoe serve --remote` refuses to start while one is active. An approved, enabled dev plugin on a Daemon already running with `--remote` stays inactive until the Daemon runs without it; a session create or project default naming its agent is refused with that cause, and `/api/agents` lists the agent as not installed, marked `held_by_remote`, with the same reason, so the dashboard does not offer it. A name that a built-in, custom or active plugin agent already owns keeps selecting that agent, and `/api/agents` keeps its row. In `aoe add` and a project default, an executable or launch alias that only one active plugin agent has selects that agent, even if a held agent shares it, unless it is a held agent's own tool name. For any other name, the cause is given only when the name would select the held agent on a Daemon without `--remote`. If it would match several agents there, the answer is the usual unknown-agent one, and `/api/agents` adds no held row for a tool name that several plugins declare. A featured agent declared in `provides_agents` whose plugin is not installed gets a `/api/agents` row with an `unavailable` field (`plugin_id`, `install_hint`); clients must not select it. At most one row carries `default: true`, the agent a create with no tool names, and none when that agent is not installed or its plugin is missing.
 
-A grant is pinned to the installed manifest, so an update that widens what the plugin can do (new capabilities, changed build steps or UI slots, a runtime or trust change) must be approved before it becomes active. Approve with `aoe plugin update <id>` (`--yes` skips the prompt), or in-app: the web and TUI plugin managers show an Update action with a popup describing what changed. Declining keeps the current version and stops the prompt until the next version. Approval is pinned to the exact fetched content, so an update that changed since you reviewed it is refused rather than applied.
+A grant is pinned to the installed manifest, so an update that widens what the plugin can do (new capabilities, changed build steps, UI slots or terminal view commands, a runtime or trust change) must be approved before it becomes active. Approve with `aoe plugin update <id>` (`--yes` skips the prompt), or in-app: the web and TUI plugin managers show an Update action with a popup describing what changed. Declining keeps the current version and stops the prompt until the next version. Approval is pinned to the exact fetched content, so an update that changed since you reviewed it is refused rather than applied.
 
 Update also offers fingerprint-bound repair when the source is unchanged but
 the installed manifest or its approval is invalid. Refusing leaves it inactive;

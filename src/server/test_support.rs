@@ -276,6 +276,7 @@ pub(crate) fn build_test_app_state_impl_with_event_store(
         reload_lane: tokio::sync::Mutex::new(()),
         sidebar_view_lane: Arc::new(tokio::sync::Mutex::new(())),
         web_plugin_sort: std::sync::Mutex::new(None),
+        replaced_binary: Default::default(),
         canonical_metadata: RwLock::new(super::reload::CanonicalMetadata {
             default_profile: "test".into(),
             ..Default::default()
@@ -829,7 +830,7 @@ pub(crate) fn unauthenticated_launcher() -> crate::acp::supervisor::Launcher {
     Arc::new(|_config, _id| {
         Box::pin(async {
             Err::<crate::acp::acp_client::AcpClient, _>(crate::acp::acp_client::AcpError::Spawn(
-                "ACP connection failed: Authentication required".into(),
+                "Agent connection failed: Authentication required".into(),
             ))
         })
     })

@@ -3,10 +3,11 @@
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::time::Duration;
 
 use serial_test::parallel;
 
-use crate::harness::{session_by_title, TuiTestHarness};
+use crate::harness::{session_by_title, wait_until, TuiTestHarness};
 
 fn git(dir: &Path, args: &[&str]) {
     let out = std::process::Command::new("git")
@@ -34,6 +35,115 @@ fn init_repo(path: &Path) {
     std::fs::write(path.join("README.md"), "x").expect("seed file");
     git(path, &["add", "."]);
     git(path, &["commit", "-qm", "init"]);
+}
+
+#[test]
+#[parallel]
+fn add_project_keeps_local_dirty_checkout_diagnostics_multiline() {
+    if which::which("git").is_err() {
+        agent_of_empires::test_require::skip_or_fail("git not available");
+        return;
+    }
+    let mut h = TuiTestHarness::new("add_project_dirty_diagnostic");
+    h.use_claude_agent();
+    let backend = h.home_path().join("backend");
+    let frontend = h.home_path().join("frontend");
+    init_repo(&backend);
+    init_repo(&frontend);
+    h.run_cli_ok(&[
+        "add",
+        backend.to_str().unwrap(),
+        "--cmd",
+        "claude",
+        "-t",
+        "Dirty",
+    ]);
+    std::fs::write(backend.join("README.md"), "work in progress").unwrap();
+    std::fs::write(backend.join("plan\x07.txt"), "untracked").unwrap();
+
+    let stderr = h.run_cli_err(&[
+        "session",
+        "add-project",
+        "Dirty",
+        frontend.to_str().unwrap(),
+    ]);
+    assert!(
+        stderr.contains("leave them behind.\n\nCommit or stash them first, then attach.\n\n"),
+        "{stderr}"
+    );
+    for line in ["  modified README.md", "  untracked plan.txt"] {
+        assert!(stderr.lines().any(|actual| actual == line), "{stderr}");
+    }
+    assert!(!stderr.contains('\x07'));
+}
+
+#[test]
+#[parallel]
+fn failed_worktree_checkout_releases_branch_and_restores_agent() {
+    crate::harness::require_tmux!();
+    if which::which("git").is_err() {
+        agent_of_empires::test_require::skip_or_fail("git not available");
+        return;
+    }
+    let mut h = TuiTestHarness::new("add_project_checkout_failure");
+    h.use_claude_agent();
+    let backend = h.home_path().join("backend");
+    let frontend = h.home_path().join("frontend");
+    init_repo(&backend);
+    init_repo(&frontend);
+    std::fs::write(frontend.join(".gitattributes"), "*.md filter=broken\n").unwrap();
+    git(&frontend, &["add", ".gitattributes"]);
+    git(&frontend, &["commit", "-qm", "require checkout filter"]);
+    git(&frontend, &["config", "filter.broken.smudge", "false"]);
+    git(&frontend, &["config", "filter.broken.required", "true"]);
+
+    h.run_cli_ok(&["hooks", "approve"]);
+    let id = h.add_session(&[
+        backend.to_str().unwrap(),
+        "-t",
+        "Live",
+        "-w",
+        "feat/recovery",
+        "-b",
+        "--no-workspace",
+        "--cmd-override",
+        "sleep 600",
+    ]);
+    h.run_cli_ok(&["session", "start", &id]);
+    let tmux = agent_of_empires::tmux::Session::generate_name(&id, "Live");
+    assert!(h.tmux_has_session(&tmux));
+    wait_until(Duration::from_secs(8), Duration::from_millis(100), || {
+        let row: serde_json::Value =
+            serde_json::from_str(&h.run_cli_ok(&["session", "show", "--json", &id])).unwrap();
+        let status = row["status"].as_str().unwrap();
+        matches!(status, "idle" | "unknown")
+            .then_some(())
+            .ok_or_else(|| format!("agent status is {status}"))
+    });
+    let before = h.read_sessions();
+    let old = session_by_title(&before, "Live")["project_path"]
+        .as_str()
+        .unwrap();
+    std::fs::write(Path::new(old).join("uncommitted"), "keep").unwrap();
+    let stderr = h.run_cli_err(&["session", "add-project", &id, frontend.to_str().unwrap()]);
+    let branch_left = agent_of_empires::git::GitWorktree::new(frontend.clone())
+        .unwrap()
+        .branch_exists("feat/recovery")
+        .unwrap();
+    let pane_restored = h.tmux_has_session(&tmux);
+    assert!(
+        !branch_left && pane_restored,
+        "branch left: {branch_left}; agent restored: {pane_restored}; {stderr}"
+    );
+    assert!(stderr.contains("smudge filter broken failed"), "{stderr}");
+    let after = h.read_sessions();
+    let session = session_by_title(&after, "Live");
+    assert_eq!(session["project_path"], old);
+    assert!(session["workspace_info"].is_null());
+    assert_eq!(
+        std::fs::read_to_string(Path::new(old).join("uncommitted")).unwrap(),
+        "keep"
+    );
 }
 
 /// A branch that already exists in the repo being attached is refused, because
@@ -80,13 +190,22 @@ fn add_project_gates_an_existing_branch_behind_the_opt_in() {
         "a refusal must not half-convert the session"
     );
 
-    h.run_cli_ok(&[
-        "session",
-        "add-project",
-        "Branchy",
-        frontend.to_str().unwrap(),
-        "--attach-existing-branch",
-    ]);
+    let attached = h
+        .cli_command(&[
+            "session",
+            "add-project",
+            "Branchy",
+            "./frontend",
+            "--attach-existing-branch",
+        ])
+        .current_dir(h.home_path())
+        .output()
+        .unwrap();
+    assert!(
+        attached.status.success(),
+        "{}",
+        String::from_utf8_lossy(&attached.stderr)
+    );
 
     let sessions = h.read_sessions();
     let session = session_by_title(&sessions, "Branchy");
@@ -122,6 +241,42 @@ fn add_project_gates_an_existing_branch_behind_the_opt_in() {
         serde_json::Value::Null,
         "the single-repo worktree record is superseded by the workspace entry"
     );
+}
+
+#[test]
+#[parallel]
+fn add_project_accepts_path_shaped_registry_names() {
+    if which::which("git").is_err() {
+        agent_of_empires::test_require::skip_or_fail("git not available");
+        return;
+    }
+    let mut h = TuiTestHarness::new("add_project_path_shaped_names");
+    h.use_claude_agent();
+    let backend = h.home_path().join("backend");
+    init_repo(&backend);
+    h.run_cli_ok(&[
+        "add",
+        backend.to_str().unwrap(),
+        "--cmd",
+        "claude",
+        "-t",
+        "Registered",
+    ]);
+    for (name, dir) in [("~frontend", "frontend"), ("team/tools", "tools")] {
+        let path = h.home_path().join(dir);
+        init_repo(&path);
+        h.run_cli_ok(&["project", "add", path.to_str().unwrap(), "--name", name]);
+        h.run_cli_ok(&["session", "add-project", "Registered", name]);
+    }
+    let sessions = h.read_sessions();
+    let attached = session_by_title(&sessions, "Registered")["workspace_info"]["repos"]
+        .as_array()
+        .unwrap();
+    let names: Vec<_> = attached
+        .iter()
+        .map(|repo| repo["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["backend", "frontend", "tools"]);
 }
 
 /// `worktree.workspace_by_default` is resolved by the Daemon, and only worktree

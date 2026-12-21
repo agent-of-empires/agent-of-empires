@@ -21,9 +21,8 @@
 //      record-web-demo.mjs). Create the profile:
 //        $CLEAN "$AOE" profile create demo
 //   3. In $SB/home/.config/agent-of-empires/profiles/demo/config.toml, open
-//      new sessions in live mode with Claude Code:
+//      new sessions with Claude Code:
 //        [session]
-//        new_session_mode = "live_send"
 //        default_tool = "claude"
 //      Answer the first-run prompts once before recording: run
 //      `$CLEAN "$AOE" telemetry disable`, then open the TUI and skip the

@@ -1,9 +1,8 @@
-// Shared with `tests/integration/build_version_rerun.rs`.
-include!("build_git_watch.rs");
+// Shared with `aoe-core/build.rs`.
+include!("build_linker.rs");
 
 fn main() {
     check_stale_build_cache();
-    emit_build_version();
     warn_on_deprecated_serve_feature();
     use_bundled_lld_on_arm64_linux();
 
@@ -18,124 +17,6 @@ fn warn_on_deprecated_serve_feature() {
             "cargo:warning=the `serve` feature is deprecated and will be removed after the next \
              release; use `--features web` instead"
         );
-    }
-}
-
-/// GNU ld can fail to link the arm64 debug test binary (#7085) and needs minutes for it,
-/// so use the lld that ships with the toolchain, as rustc already does on x86_64.
-/// A linker chosen by the user wins, and a failed probe keeps the default linker.
-fn use_bundled_lld_on_arm64_linux() {
-    use std::path::{Path, PathBuf};
-    use std::process::Command;
-
-    let env = |key| std::env::var(key).unwrap_or_default();
-
-    let target = env("TARGET");
-    if target != "aarch64-unknown-linux-gnu" || env("PROFILE") == "release" {
-        return;
-    }
-
-    let rustflags = env("CARGO_ENCODED_RUSTFLAGS");
-    let picks_linker = ["linker", "fuse-ld", "ld-path", "-B"]
-        .iter()
-        .any(|option| rustflags.contains(option));
-    if picks_linker || std::env::var_os("RUSTC_LINKER").is_some() {
-        return;
-    }
-
-    let rustc = env("RUSTC");
-    let Ok(sysroot) = Command::new(&rustc).args(["--print", "sysroot"]).output() else {
-        return;
-    };
-    let lld_dir = Path::new(String::from_utf8_lossy(&sysroot.stdout).trim())
-        .join("lib/rustlib")
-        .join(env("HOST"))
-        .join("bin/gcc-ld");
-    let lld = lld_dir.join("ld.lld");
-    if !lld.exists() {
-        return;
-    }
-
-    let link_args = [format!("-B{}", lld_dir.display()), "-fuse-ld=lld".into()];
-    let out_dir = PathBuf::from(env("OUT_DIR"));
-    let source = out_dir.join("lld_probe.rs");
-    std::fs::write(&source, "fn main() {}").expect("Failed to write linker probe");
-    let probe = Command::new(&rustc)
-        .arg(&source)
-        .arg("-o")
-        .arg(out_dir.join("lld_probe"))
-        .args(["--target", &target])
-        .args(rustflags.split('\x1f').filter(|flag| !flag.is_empty()))
-        .args(link_args.iter().map(|arg| format!("-Clink-arg={arg}")))
-        .output();
-    if !probe.is_ok_and(|out| out.status.success()) {
-        return;
-    }
-
-    // Rerun when the toolchain moves, so a stale path never reaches the linker.
-    println!("cargo:rerun-if-changed={}", lld.display());
-    for arg in link_args {
-        println!("cargo:rustc-link-arg={arg}");
-    }
-}
-
-/// `AOE_BUILD_VERSION` lets the daemon detect a worker running an older binary. First hit
-/// wins: env override, `GITHUB_SHA`, local git sha plus a coarse dirty flag, then
-/// `CARGO_PKG_VERSION`.
-fn emit_build_version() {
-    if !stamps_git(&std::env::var("PROFILE").unwrap_or_default()) {
-        // Mask an exported AOE_BUILD_VERSION so `option_env!` cannot see it.
-        println!("cargo:rustc-env=AOE_BUILD_VERSION=");
-        return;
-    }
-    let repo_dir = std::path::Path::new(".");
-
-    for path in git_watch_paths(repo_dir) {
-        println!("cargo:rerun-if-changed={path}");
-    }
-    println!("cargo:rerun-if-env-changed=AOE_BUILD_VERSION");
-    println!("cargo:rerun-if-env-changed=GITHUB_SHA");
-
-    let pkg_version = std::env::var("CARGO_PKG_VERSION").unwrap_or_default();
-
-    let build_version = if let Ok(explicit) = std::env::var("AOE_BUILD_VERSION") {
-        explicit
-    } else if let Ok(sha) = std::env::var("GITHUB_SHA") {
-        let short: String = sha.chars().take(12).collect();
-        format!("{pkg_version}+g{short}")
-    } else if let Some(short) = git_short_sha(&mut build_git_command(repo_dir)) {
-        let dirty = git_is_dirty(&mut build_git_command(repo_dir));
-        format!(
-            "{pkg_version}+g{short}{}",
-            if dirty { "-dirty" } else { "" }
-        )
-    } else {
-        pkg_version
-    };
-
-    println!("cargo:rustc-env=AOE_BUILD_VERSION={build_version}");
-}
-
-fn git_short_sha(cmd: &mut std::process::Command) -> Option<String> {
-    let out = cmd
-        .args(["rev-parse", "--short=12", "HEAD"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let sha = String::from_utf8(out.stdout).ok()?.trim().to_string();
-    if sha.is_empty() {
-        None
-    } else {
-        Some(sha)
-    }
-}
-
-fn git_is_dirty(cmd: &mut std::process::Command) -> bool {
-    match cmd.args(["status", "--porcelain"]).output() {
-        Ok(out) => out.status.success() && !out.stdout.is_empty(),
-        Err(_) => false,
     }
 }
 

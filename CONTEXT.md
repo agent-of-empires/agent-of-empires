@@ -69,8 +69,12 @@ A Session whose `parent_session_id` names the Session that created or drives it.
 A Session that is trashed, snoozed, archived or ignored. The "do not bother me" states as one set.
 
 **Pin**:
-A user mark that lifts a Session's workspace to the top of its header in every Client, under every sort: every Session sharing the worktree rises with it, in the order it had among them. Lifted workspaces keep the sort's order among themselves, and a header holding one does not move. Pinning cancels Archive, Ignore and Snooze; Archive, Ignore and Snooze clear it.
+A user mark that lifts a Session's workspace to the top of its header in every Client, under every sort: every Session sharing the worktree rises with it, in the order it had among them. Lifted workspaces keep the sort's order among themselves, and a header holding one does not move. Pinning cancels Archive, Ignore, Snooze and the Session's own Hidden mark, and each of them clears it. A hidden Group leaves its members' Pins alone, and pinning a member does not take it out of Hidden.
 _Avoid_: favorite, star
+
+**Hidden**:
+A place in the list, not a state: a Session hidden on its own or by a hidden Group above it is listed in the folded Hidden section, below every Group and above the Archived ones. Nothing else changes: it runs, notifies, needs attention and takes every send, and using it does not unhide it. A Group's hide follows the whole Group to another Profile, not a single Session moved there. Archive and Trash outrank it while set and keep the mark. Snooze keeps it too: a snoozed Session stays in Hidden, unless the Client lists snoozed Sessions in a section of their own.
+_Avoid_: dismissed, ignored
 
 **Unread**:
 A Session with output the user has not looked at since it last changed.
@@ -151,7 +155,7 @@ An Agent not built in, defined only through settings. Detect-as maps it onto a b
 Agent Client Protocol. The JSON-RPC protocol AoE speaks to an Agent in Structured view. AoE is the client, the ACP adapter is the server.
 
 **ACP adapter**:
-The ACP-speaking program for an Agent: native, a bundled shim, or one a plugin supplies through its `acp` declaration.
+The ACP-speaking program for an Agent: native, a bundled shim, or one a plugin supplies through its `acp` declaration. The Web dashboard and the messages it shows call it the **connector**; commands, flags and settings keep `adapter`.
 _Avoid_: ACP server, agent (for the adapter process)
 
 **Proxy**:
@@ -195,7 +199,7 @@ What a Client draws for a Session, its Structured view or its Terminal view. Tod
 _Avoid_: Client (that is the program), frontend
 
 **Structured view**:
-A Session rendered from ACP state: plan, tool-call cards, diffs, approvals. Today it exists only over a Worker runtime.
+A Session rendered from cards rather than terminal output: plan, tool-call cards, diffs, approvals. A Worker runtime serves one from its own ACP log; a pane runtime serves one where its agent integration feeds the transcript (ADR 0009). A Session does not need a Worker to be drawn this way.
 _Avoid_: web dashboard (that is a Client), ACP-native, structured session
 
 **Terminal view**:

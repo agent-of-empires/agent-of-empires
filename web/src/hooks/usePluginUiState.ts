@@ -33,6 +33,8 @@ export function usePluginUiState() {
   const [entries, setEntries] = useState<PluginUiEntry[]>([]);
   const [revisions, setRevisions] = useState<Record<string, Record<string, number>>>({});
   const [generation, setGeneration] = useState(0);
+  const [registryRevision, setRegistryRevision] = useState(0);
+  const [configRevision, setConfigRevision] = useState(0);
   // `null` until the first snapshot, so a deep link waits instead of reporting an unknown page.
   const [pages, setPages] = useState<PluginPage[] | null>(null);
   const [isRefreshing, setIsRefreshing] = useState(false);
@@ -92,6 +94,8 @@ export function usePluginUiState() {
         lastRevisions = nextRevisions;
         setEntries((prev) => keepIfEqual(prev, state.entries));
         setRevisions((prev) => keepIfEqual(prev, nextRevisions));
+        setRegistryRevision(state.registry_revision ?? 0);
+        setConfigRevision(state.config_revision ?? 0);
         setPages((prev) => keepIfEqual(prev, state.pages ?? []));
         apply(state.notifications);
       } finally {
@@ -122,5 +126,5 @@ export function usePluginUiState() {
 
   const poke = useCallback(() => pokeRef.current(), []);
 
-  return { entries, revisions, generation, pages, isRefreshing, poke };
+  return { entries, revisions, generation, registryRevision, configRevision, pages, isRefreshing, poke };
 }

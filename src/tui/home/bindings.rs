@@ -68,6 +68,8 @@ pub enum ActionId {
     MoveRowDown,
     UndoOrderChange,
     ToggleSnooze,
+    /// Hide or unhide the selected session or group, as the row's menu offers.
+    ToggleHidden,
     /// Toggle the selected session's unread marker (read -> manual-unread;
     /// unread -> read). Gated behind the `session.unread_indicator` config
     /// toggle (on by default); a no-op when disabled.
@@ -125,10 +127,9 @@ pub enum ActionId {
     /// `sandbox.shared_credential = "separate_login"`.
     SandboxLogin,
     McpLogin,
-    /// Open the selected session the way `default_attach_mode` says, or toggle the
-    /// group under the cursor.
+    /// Open the selected session in live mode, or toggle the group under the cursor.
     Activate,
-    /// Whichever of live-send and tmux attach [`ActionId::Activate`] does not do.
+    /// Attach the selected session's tmux pane.
     ActivateAlt,
 }
 
@@ -187,6 +188,7 @@ impl ActionId {
                 | Self::ToggleArchive
                 | Self::TogglePin
                 | Self::ToggleSnooze
+                | Self::ToggleHidden
                 | Self::ToggleUnread
                 | Self::ToggleContainer
                 | Self::Fork
@@ -726,6 +728,22 @@ pub static BINDINGS: &[Binding] = &[
         palette: Some(PaletteMeta {
             title: "Toggle snooze",
             keywords: &["later", "defer", "wait"],
+            group: PaletteGroup::Actions,
+        }),
+    },
+    // `h`/`H` is Snooze, and many terminals send Ctrl+H for Backspace.
+    Binding {
+        id: ActionId::ToggleHidden,
+        non_strict: &[k('w')],
+        strict: &[k('W')],
+        context: Context::Always,
+        help: Some(HelpMeta {
+            section: HelpSection::Attention,
+            desc: "Hide (toggle) session or group",
+        }),
+        palette: Some(PaletteMeta {
+            title: "Toggle hide",
+            keywords: &["hide", "unhide", "hidden", "group"],
             group: PaletteGroup::Actions,
         }),
     },
@@ -1500,7 +1518,7 @@ pub static BINDINGS: &[Binding] = &[
             group: PaletteGroup::Actions,
         }),
     },
-    // Help lists these first itself, since their descriptions follow the attach mode.
+    // Help lists these first itself.
     Binding {
         id: ActionId::Activate,
         non_strict: &[code(KeyCode::Enter)],
@@ -1549,6 +1567,7 @@ pub fn palette_id(id: ActionId) -> &'static str {
         ActionId::MoveRowDown => "move-row-down",
         ActionId::UndoOrderChange => "undo-order-change",
         ActionId::ToggleSnooze => "snooze",
+        ActionId::ToggleHidden => "hide",
         ActionId::ToggleUnread => "toggle-unread",
         ActionId::TogglePreviewInfo => "toggle-preview-info",
         ActionId::ToggleSplitTerminal => "toggle-split-terminal",
@@ -1693,7 +1712,7 @@ mod tests {
         // They fall through to the dispatcher's typing-guard, not an action.
         let c = ctx();
         for ch in [
-            'd', 'r', 't', 'n', 'p', 's', 'x', 'm', 'e', 'i', 'z', 'g', 'o', 'u',
+            'd', 'r', 't', 'n', 'p', 's', 'x', 'm', 'e', 'i', 'z', 'g', 'o', 'u', 'w',
         ] {
             assert_eq!(resolve(&key(ch), true, &c), None, "strict bare '{ch}'");
         }
@@ -1762,7 +1781,6 @@ mod tests {
             ),
             (ev(KeyCode::Up, KeyModifiers::ALT), None, None),
             (ev(KeyCode::Down, KeyModifiers::ALT), None, None),
-            (ev(KeyCode::Char('w'), KeyModifiers::NONE), None, None),
         ];
         for strict in [false, true] {
             for (key, in_list, in_live) in &cases {

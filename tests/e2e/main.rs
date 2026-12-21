@@ -8,8 +8,8 @@
 //! # Running
 //!
 //! ```sh
-//! cargo test --features e2e-tests --test e2e              # run all e2e tests
-//! cargo test --features e2e-tests --test e2e -- --nocapture  # with screen dumps on failure
+//! cargo test --test e2e              # run all e2e tests
+//! cargo test --test e2e -- --nocapture  # with screen dumps on failure
 //! ```
 //!
 //! TUI tests require tmux and are skipped automatically if it is not installed.
@@ -35,6 +35,7 @@ mod fork_cli;
 mod fork_structured_e2e;
 mod ignore_direct_input;
 mod kiro_launch;
+mod live_clicks;
 mod live_send_paste_e2e;
 mod live_send_unknown_status_e2e;
 mod live_takeover;
@@ -71,4 +72,5 @@ mod stop_confirm;
 #[cfg(target_os = "linux")]
 mod systemd_scope;
 mod tool_sessions;
+mod tui_cityhall_reconnect;
 mod welcome;

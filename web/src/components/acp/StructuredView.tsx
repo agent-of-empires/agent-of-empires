@@ -1,7 +1,7 @@
 // Structured view conversation surface. assistant-ui renders the thread shell;
 // state lives in AcpRuntime and is only fed to assistant-ui, never owned by it.
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { ThreadPrimitive } from "@assistant-ui/react";
 import { ChevronDown } from "lucide-react";
 
@@ -18,6 +18,7 @@ import type { AgentProfile } from "../../lib/agentProfile";
 import { queuedReason } from "./queuedReason";
 import { conversationFontSizeRem } from "../../lib/conversationFontSize";
 import type { FileRef, FileRefSession } from "../../lib/fileRef";
+import { openTranscript } from "../../lib/sendFailure";
 import { ChromeCollapseHandle, CollapsibleRegion } from "../CollapsibleChrome";
 import { AcpFileRefContext } from "./AcpFileRefContext";
 import { AcpRuntime, type AcpContext } from "./AcpRuntime";
@@ -32,11 +33,14 @@ import { AttentionChime } from "./AttentionChime";
 import { BackgroundAgentsContext } from "./backgroundAgentsContext";
 import { CompactionReminderBanner } from "./CompactionReminderBanner";
 import { Composer } from "./Composer";
+import { ScheduledPromptRows } from "./ScheduledPrompts";
+import { useScheduledPrompts } from "./useScheduledPrompts";
 import { ContextPrimerBanner } from "./ContextPrimerBanner";
 import { PlanStrip } from "./PlanStrip";
 import { ModeSwitchFailedNotice, QueuedPromptsStrip, RejectedPromptsStrip, SessionNoticesStrip } from "./PromptStrips";
 import { ContainerGoneCard, type NewSessionLike } from "./ContainerGoneCard";
 import { SessionBanners } from "./SessionBanners";
+import { PromptBlockedNote } from "../PromptBlockedNote";
 import { composerBlockedReason, containerGoneRemedy } from "./containerGone";
 import { sessionState, type SessionState } from "./sessionState";
 import { OfflineCard, StartFailedLine, StoppedCard } from "./StateCard";
@@ -56,6 +60,7 @@ import { NeedsYouBar } from "./NeedsYouBar";
 import { UsageLimitSection } from "./UsageLimitBanner";
 import { ToolExpansionProvider } from "./ToolExpansion";
 import { ToolDensityToggle, ToolDisplayModeProvider, useToolDensityPref } from "./ToolDisplayMode";
+import { unansweredPromptId } from "./signInSteps";
 import { useTranscriptScroll } from "./useTranscriptScroll";
 import { VoiceMode } from "./VoiceMode";
 import { WorkingSpinner } from "./WorkingSpinner";
@@ -121,12 +126,20 @@ interface Props {
   serverReadOnly?: boolean;
   /** Opens the switch-view confirmation; omitted on a read-only server. */
   onSwitchToTerminal?: () => void;
+  /**
+   * A pane runtime whose plugin feeds the transcript: cards and history without the worker's
+   * chrome. The Daemon queues every prompt to a pane, so there is no composer to draw here.
+   */
+  feedOnly?: boolean;
   /** Shows this Session's paired shell; omitted where the terminal can't be used. */
   onOpenTerminal?: (mode: ShellMode) => void;
   /** Whether the server lets the dashboard restart the Agent. */
   canRestartAgent?: boolean;
   /** Opens the wizard for a Session like this one; omitted on a read-only server. */
   newSessionLike?: NewSessionLike;
+  /** `SessionResponse.initial_prompt_error`: why the initial prompt was not sent. */
+  initialPromptError?: string | null;
+  initialPromptErrorCode?: string | null;
 }
 
 const STARTER_PROMPTS = [
@@ -146,6 +159,8 @@ export function StructuredView(props: Props) {
     onOpenFileRef,
     fileRefSession,
   } = props;
+  const inView = props.active ?? true;
+  useEffect(() => (inView ? openTranscript(sessionId) : undefined), [inView, sessionId]);
   const [showClearedTurns, setShowClearedTurns] = useState(false);
   const [toolDensity, toggleToolDensity] = useToolDensityPref();
   return (
@@ -246,12 +261,14 @@ function AcpChrome({
   onToggleToolDensity,
 }: ChromeProps) {
   const { sessionId, acpWorkerState, acpAgent } = view;
+  const feedOnly = !!view.feedOnly;
   const { state, status } = ctx;
   const agentName = useAgentDisplayNames();
-  const startingAgent = isNewSessionStarting(state, ctx, acpWorkerState, !!view.startedBefore)
-    ? agentName(state.agent ?? acpAgent)
-    : null;
-  const notRunning = notRunningCopy(state, agentName(state.agent ?? acpAgent));
+  const startingAgent =
+    !feedOnly && isNewSessionStarting(state, ctx, acpWorkerState, !!view.startedBefore)
+      ? agentName(state.agent ?? acpAgent)
+      : null;
+  const notRunning = feedOnly ? null : notRunningCopy(state, agentName(state.agent ?? acpAgent));
   // Neither can start until restored or unarchived, so nothing here may send (#4116).
   const readOnly = !!view.trashedAt || !!view.archivedAt;
   // Rows before the latest `/clear` divider are the hidden history.
@@ -366,6 +383,15 @@ function AcpChrome({
           onRestarted={ctx.markRestartStarted}
           onRestartFailed={ctx.markRestartFailed}
         />
+        {view.initialPromptError && (
+          <div className={`${TRANSCRIPT_COLUMN} px-4 py-2`}>
+            <PromptBlockedNote
+              label="Initial prompt not sent"
+              code={view.initialPromptErrorCode}
+              message={view.initialPromptError}
+            />
+          </div>
+        )}
       </div>
 
       <ThreadPrimitive.Root className="flex flex-1 flex-col min-h-0">
@@ -374,13 +400,20 @@ function AcpChrome({
             autoScroll={false}
             ref={viewportRef}
             data-testid="acp-viewport"
+            {...(feedOnly ? { "data-focus-fallback": "transcript" } : {})}
             tabIndex={0}
             className="flex-1 overflow-x-hidden overflow-y-auto [overflow-anchor:none]"
           >
             <div ref={messagesContentRef} data-phone-transcript className={`${TRANSCRIPT_COLUMN} px-4 py-6`}>
               {!readOnly && (
                 <ThreadPrimitive.Empty>
-                  <EmptyState onPick={ctx.sendPrompt} notRunning={notRunning} />
+                  {feedOnly ? (
+                    <div data-testid="acp-empty-fed" className="mt-12 text-center text-sm text-text-muted">
+                      Nothing from this agent's conversation yet.
+                    </div>
+                  ) : (
+                    <EmptyState onPick={ctx.sendPrompt} notRunning={notRunning} />
+                  )}
                 </ThreadPrimitive.Empty>
               )}
 
@@ -547,7 +580,7 @@ function AcpChrome({
 
         {/* Always mounted: the scroll observers need it even for a read-only session. */}
         <div ref={belowViewportRef}>
-          {!readOnly && (
+          {!readOnly && !feedOnly && (
             <ComposerDock
               view={view}
               ctx={ctx}
@@ -626,6 +659,7 @@ function ComposerDock({
         : null,
     [sessionId, agentDefaultsHref, onOpenSettings, currentAgent],
   );
+  const scheduled = useScheduledPrompts(sessionId, view.active !== false);
   const serverDown = useServerDown();
   const { reason } = session;
   const blockedReason = reason?.blocking ? reason.text : null;
@@ -685,6 +719,14 @@ function ComposerDock({
         soloAliases={soloAliases}
         agent={agent}
         onEmptiedWithFocus={onQueueEmptiedWithFocus}
+      />
+
+      <ScheduledPromptRows
+        {...scheduled}
+        turnActive={state.turnActive}
+        readOnly={!!blockedReason}
+        rateLimitParked={state.rateLimitParked}
+        sendingPaused={clearPaused}
       />
 
       <RejectedPromptsStrip
@@ -796,6 +838,7 @@ function ComposerDock({
             sandboxed: !!view.isSandboxed,
             onOpenTerminal: view.onOpenTerminal,
             canRestart: !!view.canRestartAgent,
+            unansweredPromptId: unansweredPromptId(state),
           }}
           availableCommands={state.availableCommands}
           connected={status === "open" && !state.workerStopped && !state.workerRestarting}
@@ -810,6 +853,7 @@ function ComposerDock({
           primerPrefill={primerPrefill}
           queuedPrompts={state.queuedPrompts}
           editQueuedPrompt={ctx.editQueuedPrompt}
+          scheduled={scheduled}
           modelDefault={modelDefault}
           onOpenVoice={() => setVoiceOpen(true)}
         />

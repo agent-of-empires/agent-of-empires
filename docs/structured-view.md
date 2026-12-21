@@ -2,11 +2,11 @@
 
 The **structured view** renders agent state as plans, tool-call cards, diffs and approvals instead of terminal output. It is the web dashboard's default view and is also available in the native TUI, with mobile and multi-pane desktop layouts.
 
-AoE is the client of the [Agent Client Protocol](https://agentclientprotocol.com/) (ACP), and the agent is the server. ACP-capable agents can use structured view or terminal view per session; agents without an adapter always use terminal view.
+AoE is the client of the [Agent Client Protocol](https://agentclientprotocol.com/) (ACP), and the agent is the server. ACP-capable agents can use structured view or terminal view per session. The adapter that speaks ACP for an agent is called its **connector** on the dashboard. An agent without an adapter runs in the terminal view, but where its integration records finished turns for the Daemon, those turns still render as cards on a device that asks for them; see [Interface](structured-view/interface.md).
 
 ![The structured view rendering an agent's plan, tool-call cards, and a pending approval](assets/structured-view/overview.png)
 
-- **[Quickstart](structured-view/quickstart.md)**: the default path, the bundled `aoe-agent` on Otari, and model ids.
+- **[Quickstart](structured-view/quickstart.md)**: the default path, Pi through `pi-acp`, and the companion plugin.
 - **[Interface](structured-view/interface.md)**: surfaces, keybinds, composer (including voice mode), queued prompts, timeline grouping.
 - **[Modes, approvals & model controls](structured-view/controls.md)**: permission modes, approval cards, notifications, model selectors.
 - **[Troubleshooting](structured-view/troubleshooting.md)**: the security model and a field guide to each failure mode.
@@ -23,16 +23,15 @@ aoe ships an ACP registry entry for each tool whose ACP server we've verified. F
 | `opencode` | `opencode acp` (native, ≥1.16.0 recommended) | `curl -fsSL https://opencode.ai/install \| bash` | `opencode auth` / provider env |
 | `gemini` (deprecated) | `gemini --acp` (native) | `npm install -g @google/gemini-cli` | `GEMINI_API_KEY`, OAuth, or Vertex |
 | `vibe` | `vibe-acp` (native) | see [mistral-vibe](https://github.com/mistralai/mistral-vibe) | Mistral API key |
-| `pi` | `pi-acp` (aoe installs it) | `@earendil-works/pi-coding-agent` | the `pi` CLI's own login, or provider env |
+| `pi` (default) | `pi-acp` (aoe installs it) | `@earendil-works/pi-coding-agent` | the `pi` CLI's own login, or provider env |
 | `omp` | `omp acp` (native) | `curl -fsSL https://omp.sh/install \| sh` | provider environment or OMP login |
 | `kimi` | `kimi acp` (native) | `curl -fsSL https://code.kimi.com/kimi-code/install.sh \| bash` | `kimi login`, or provider env |
 | `prime-agent` | `prime-agent --mode acp` (native 0.10.x) | `curl -fsSL https://app.primeintellect.ai/prime-agent/install.sh \| sh` | `/login` once, or provider env |
-| `aoe-agent` (default) | bundled (Vercel AI SDK 7, runs on the resolved Node) | nothing: aoe installs it into the data dir at the first Session, or `aoe setup` does | provider env vars, or Otari via `OTARI_API_KEY` |
 
 
 Gemini CLI is deprecated upstream for individual accounts since 2026-06-18. Enterprise and API-key authentication remain valid; Antigravity CLI is the replacement for consumer accounts.
 
-aoe pins the Claude, Codex, Pi and `aoe-agent` adapters and installs its own copy into the data directory the first time a Session needs one, downloading Node when none fits. It never runs a copy from your `PATH`; to run your own build, add a custom agent under `session.custom_agents` and point its `session.agent_acp_cmd` entry at the build. The Claude and Codex adapters drive the `claude` and `codex` CLIs you already have. Installing needs the network: on a host that will be offline, run `aoe acp doctor --fix --all-adapters` while it still has access, and set `acp.auto_install_adapters = false` so a Session start never tries to download. A package that ships the adapters prebuilt sets `AOE_ACP_ADAPTERS_DIR` to the directory holding their executables; aoe then runs those and installs nothing. See [Requirements](#requirements).
+aoe pins the Claude, Codex and Pi adapters and installs its own copy into the data directory the first time a Session needs one, downloading Node when none fits. It never runs a copy from your `PATH`; to run your own build, add a custom agent under `session.custom_agents` and point its `session.agent_acp_cmd` entry at the build. The Claude and Codex adapters drive the `claude` and `codex` CLIs you already have. Installing needs the network: on a host that will be offline, run `aoe acp doctor --fix --all-adapters` while it still has access, and set `acp.auto_install_adapters = false` so a Session start never tries to download. A package that ships the adapters prebuilt sets `AOE_ACP_ADAPTERS_DIR` to the directory holding their executables; aoe then runs those and installs nothing. See [Requirements](#requirements).
 
 Tools outside the registry (cursor, copilot, droid, hermes, kiro, qwen and antigravity) use terminal view. Custom agents opt in with `agent_acp_cmd`, or inherit a supported base adapter through `agent_detect_as`. The inherited adapter does not execute the wrapper; pass account overrides explicitly. See [Configuration](guides/configuration.md#running-a-custom-agent-in-the-structured-view).
 
@@ -46,7 +45,6 @@ Each built-in adapter receives only verified provider variables from the Daemon'
 | `codex` | `CODEX_API_KEY`, `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `CODEX_HOME` |
 | `opencode` | `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GOOGLE_GENERATIVE_AI_API_KEY`, `GOOGLE_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `OPENCODE_API_KEY` |
 | `gemini` | `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `GOOGLE_GENAI_USE_VERTEXAI`, `GOOGLE_APPLICATION_CREDENTIALS`, `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_LOCATION` |
-| `aoe-agent` | `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `GOOGLE_GENERATIVE_AI_API_KEY`, `OTARI_API_KEY`, `OTARI_BASE_URL`, `AOE_AGENT_MAX_STEPS` |
 | `prime-agent` | `PRIME_API_KEY`, `PRIME_TEAM_ID`, and its verified provider, Vertex, Bedrock and AWS credential-chain keys. See the [adapter allowlists](https://github.com/agent-of-empires/agent-of-empires/blob/main/src/acp/install_hints.rs). |
 
 `vibe`, `pi`, `omp`, `kimi` and custom adapters have no ambient provider allowlist. Supply host auth through `extra_env`, `environment`, or opt-in `session.inherit_host_environment`. Sandbox auth uses `sandbox.environment`; whole-host inheritance never crosses that boundary. Verified provider keys can cross, but ambient file/directory selectors, including config roots and AWS credential files, cannot: managed config roots are already mounted at canonical container paths. Explicit `provider_env` values are separate from ambient filtering. Drops are logged under `acp` with the key and reason.
@@ -115,12 +113,11 @@ Capabilities depend on channels the adapter advertises; unavailable mode, slash-
 
 ## Quickstart
 
-One command configures the default: `aoe setup` installs the bundled `aoe-agent` adapter
-with consent, sets `acp.default_agent = "aoe-agent"` and `acp.structured_view = "structured"`
-without overwriting values you set, and prints the Otari account steps when no provider key is
-present. See [Structured View Quickstart](structured-view/quickstart.md) for the flag list,
-the model id forms (`claude-`, `gpt-`, `gemini-`, `anthropic:`, `openai:`, `google:`, and
-`openai-compatible:<vendor>/<model>` for a gateway) and undo instructions.
+One command configures the default: `aoe setup` installs the bundled `pi-acp` adapter
+with consent, sets `acp.default_agent = "pi"` and `acp.structured_view = "structured"`
+without overwriting values you set, and prints the Pi CLI and companion plugin steps when needed.
+See [Structured View Quickstart](structured-view/quickstart.md) for the flag list and undo
+instructions.
 
 In the web dashboard, create a session and choose an ACP-capable agent; **Structured** defaults on. In the TUI dialog the default is terminal view; tick Structured there. Set `acp.structured_view` to `terminal` to preselect terminal view, or `off` to hide the option. To keep one Agent in structured view while the others stay terminal, set `acp.structured_view = "terminal"` and name it in `acp.structured_view_agents`, for example `structured_view_agents = ["omp"]`. The CLI takes the same default; to opt in for a single session use:
 
@@ -135,7 +132,7 @@ aoe add . --agent codex --effort high
 
 ## Requirements
 
-- Node.js 22+ on `PATH` (the structured view spawns an ACP agent subprocess); `aoe-agent` needs 22.6+ for `--experimental-strip-types` and declares `engines.node: >=22.6.0`.
+- Node.js 22+ on `PATH` (the structured view spawns an ACP agent subprocess).
 - For Claude Code, a `claude auth login` session.
 
 For the adapters aoe pins, a Session start downloads a Node when none fits. For other adapters, a missing or too old Node makes the session fall back to the terminal view with an actionable warning. Verify with `aoe acp doctor`:
@@ -147,15 +144,16 @@ aoe acp doctor --fix --adapter codex-acp        # install a specific adapter ins
 aoe acp doctor --fix --all-adapters            # install every bundled adapter
 ```
 
+`--adapter` also takes an agent id, and `--fix` prints a manual-install hint for adapters aoe does not bundle.
+
 `--fix` installs a pinned adapter under `$AOE_DATA_DIR/acp-worker/adapter-versions/<adapter>/<version>/`, the same install a Session start runs, without sudo or a global npm install.
 
-It exits 1 if Node is missing, 2 if some agents are unreachable, else 0. Pass `--json` for machine-readable output. Install the native CLIs (opencode / gemini / vibe / omp / kimi / prime-agent) through their own channels.
+It exits 0 when Node and at least one agent are usable, 1 when neither is, and 2 for anything in between, including an outdated or unavailable agent. Pass `--json` for machine-readable output; it uses the same exit codes. Install the native CLIs (opencode / gemini / vibe / omp / kimi / prime-agent) through their own channels.
 
 ## Choosing the view per session
 
 - **Web wizard and TUI dialog:** `acp.structured_view = "auto"` defaults to structured in the web wizard and terminal in the TUI. Set it to `terminal` or `structured` to preselect that view in both, or `off` to hide the option. `off` still hides structured view for every Agent, above this list; otherwise `acp.structured_view_agents` names Agents that default to structured in place of `auto` or `terminal`, so pairing it with `acp.structured_view = "terminal"` keeps OMP structured while the rest stay terminal. The per-session choice wins, and switching the Agent in the dialog updates the toggle until you set it yourself.
 - **CLI and MCP:** `aoe add` and the MCP `create_session` tool open the Agent's configured default view, the same list first and then `acp.structured_view`, falling back to terminal for an Agent that cannot run structured view. `--structured-view`, `--terminal-view` or `--agent` (and an explicit MCP `view`) still win.
-- **The bundled agent:** a create that names `aoe-agent` as its tool, as the TUI's tool list does, is structured-only. It has no terminal UI, so an omitted view stays structured instead of following `acp.structured_view`, and a terminal create is refused with `aoe-agent runs only in Structured view`. The Daemon decides that by identity: a custom or plugin agent configured under the same name keeps normal view resolution, Terminal view included, because the name only means the bundle when no configured agent claims it. The TUI's dialog checks the name alone and keeps its `aoe-agent` row Structured either way. A structured Session whose own launch resolves no terminal command, which is the bundled agent created by naming the tool or by `aoe add --agent aoe-agent` with no `-t`, refuses a later switch to Terminal view with 409 `no_terminal_tool`, since it would only launch a bare shell. `aoe add -t claude --agent aoe-agent` keeps claude as the terminal command, so it switches. That refusal also reaches any `aoe add --agent <name>` without `-t` whose agent has no terminal tool, such as a custom ACP agent. Switching the Session to an agent that has a terminal tool permits the switch; a replacement agent without one is refused the same way.
 - Either way, an existing active session can switch views: the web sidebar's right-click menu (**Switch to terminal** / **Switch to structured view**) or the TUI's right-click context menu (requires a healthy runtime; archived, trashed, and still-creating rows are excluded until they leave that state). Both surfaces confirm first. The worktree, open files, and commits are always preserved. For a **claude** session, the conversation is kept in both directions only when AoE can resolve a shared native store. A terminal switch whose store cannot be resolved, or which the structured worker does not share, is refused with HTTP 409 and `set-session-id --store` recovery guidance. A switch that chooses `conversation: fresh` (the web dialog's start-fresh choice) starts a new conversation instead. A switch that sends the plan the dialog showed (`expected`) is refused with 409 `plan_changed` when the plan has changed since, so the dialog asks again. Every other agent starts fresh on the target surface, unless the session already has a stored conversation that Terminal view can resume: it resumes that one, and the check reports it as `earlier_conversation`. A stored conversation the Terminal launch cannot resume (a sandboxed copilot session, for example) starts fresh, and the check reports `agent_not_resumable`. A stored conversation the launch cannot attest (a Codex thread with no verifiable rollout, for example) refuses a switch without `conversation: fresh` with 409 `resume_unverifiable` while the session stays in structured view; restore the agent's store, or run `aoe session set-session-id <session> ""` to start fresh. The web dialog offers the start-fresh choice, and a switch with `conversation: fresh` starts a new conversation. A session whose command or arguments carry the agent's own session flag (`--resume <id>`, for example) lets that flag pick the conversation. A switch that also chooses a conversation is refused with 409 `command_selects_conversation`, and one where AoE also holds a conversation for the session with 409 `command_selector_conflict`; remove the flag to switch. A switch owed from before that refusal ends in Terminal view with the session in Error: restart it with the flag removed, or run `aoe session set-session-id <session> ""` and restart it to run its command as written. A switch to terminal view of a sandboxed session whose container cannot start is refused with 409 `sandbox_start_failed` and the session stays in structured view; sandbox login, hook and lifecycle failures keep their own codes. A fresh start against a stopped sandbox is refused with 409 `sandboxed`: start the container first, then switch. A switch that adopts a terminal pane that is already live launches nothing, so no container is set up. When a pending agent switch finds the previous agent's container running under the same name, the destination's container is built after the switch instead, and a failure there leaves the session in terminal view with the error in its startup banner. Fix the cause and restart the session, or switch back to structured view.
 
 If the agent cannot resume a prior conversation, the transcript reports a context reset before assigning a fresh conversation. Recorded terminal context and an explicitly selected conversation count as prior context. Reattaching to the same live conversation does not add a reset.

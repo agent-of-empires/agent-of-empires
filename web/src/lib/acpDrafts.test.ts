@@ -5,17 +5,20 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   __resetDraftPersistFailureNotifications,
   clearDraft,
+  clearSessionDraft,
   getDraft,
   getDraftAttachments,
+  getScheduleAttempt,
   hasDraft,
   hasDraftAttachments,
+  saveScheduleAttempt,
   setDraft,
   setDraftAttachments,
   subscribeDrafts,
   sweepOrphanDrafts,
 } from "./acpDrafts";
 import type { PromptAttachmentInput } from "./acpTypes";
-import { deleteAttachments, listAttachmentSessionIds, loadState } from "./attachmentStore";
+import { deleteAttachmentsUpTo, listAttachmentSessionIds, loadState } from "./attachmentStore";
 import { toastBus } from "./toastBus";
 
 // Lets a test hold a save in flight so queued-write ordering is exercised without sleeps.
@@ -79,7 +82,7 @@ function listen(filter: string[]) {
 beforeEach(async () => {
   window.localStorage.clear();
   __resetDraftPersistFailureNotifications();
-  await Promise.all((await listAttachmentSessionIds()).map((id) => deleteAttachments(id)));
+  await Promise.all((await listAttachmentSessionIds()).map((id) => deleteAttachmentsUpTo(id, [Infinity, ""])));
 });
 
 // Sorted ids that hold a draft in IndexedDB; a clear leaves a tombstone, which is not a draft.
@@ -115,22 +118,61 @@ describe("text drafts", () => {
     expect(cb).toHaveBeenCalledTimes(1);
     expect(() => clearDraft("s-missing")).not.toThrow();
   });
+
+  it("retains an unresolved scheduled save when an ordinary draft is sent", () => {
+    const attempt = { sessionId: "s-1", id: "first", text: "scheduled", dueAt: null };
+    expect(saveScheduleAttempt(attempt)).toBe(true);
+    setDraft("s-1", "another message");
+    clearDraft("s-1");
+    expect(getDraft("s-1")).toBe("");
+    expect(getScheduleAttempt("s-1")).toEqual(attempt);
+    clearSessionDraft("s-1");
+    expect(getScheduleAttempt("s-1")).toBeUndefined();
+  });
 });
 
 describe("sweepOrphanDrafts", () => {
   it("removes text and attachment drafts for inactive sessions only", async () => {
+    // The clock is fixed from the first save, so a slow setup can't move a record past the sweep's cutoff.
+    const t = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(t);
     setDraft("s-keep", "alive");
     await setDraftAttachments("s-keep", [img("keep")]);
     setDraft("s-orphan", "gone");
     await setDraftAttachments("s-orphan", [img("gone")]);
+    await setDraftAttachments("s-straddle", [img("old")]);
+    // The page loaded at t + 1000. Another tab saves "s-late" after that, and its marker hasn't reached this tab when
+    // the sweep runs later: its record must stay.
+    clock.mockReturnValue(t + 1500);
+    await setDraftAttachments("s-late", [img("late")]);
+    localStorage.removeItem("acp:draft-attachments-v2:s-late");
+    clock.mockReturnValue(t + 2000);
     localStorage.setItem("aoe:other", "untouched");
-    sweepOrphanDrafts(new Set(["s-keep"]));
+    // Another tab saves "s-straddle" with a revision a clock set back put before the cutoff, its marker landing just
+    // after the sweep's first look and its record before the delete: the check inside the delete keeps it.
+    const { saveAttachments } = await vi.importActual<typeof import("./attachmentStore")>("./attachmentStore");
+    const key = "acp:draft-attachments-v2:s-straddle";
+    const getItem = Storage.prototype.getItem;
+    let straddle: Promise<void> | undefined;
+    const reads = vi.spyOn(Storage.prototype, "getItem").mockImplementation(function (this: Storage, k: string) {
+      const value = getItem.call(this, k);
+      if (k === key && !straddle) {
+        localStorage.setItem(key, `S:${t + 500}:other`);
+        straddle = saveAttachments("s-straddle", [img("new")], [t + 500, "other"]);
+      }
+      return value;
+    });
+    sweepOrphanDrafts(new Set(["s-keep"]), t + 1000);
     expect(getDraft("s-keep")).toBe("alive");
     expect(await getDraftAttachments("s-keep")).toEqual([img("keep")]);
     expect(localStorage.getItem("acp:draft:s-orphan")).toBeNull();
     expect(localStorage.getItem("acp:draft-attachments-v2:s-orphan")).toBeNull();
     expect(localStorage.getItem("aoe:other")).toBe("untouched");
-    await vi.waitFor(async () => expect(await storedIds()).toEqual(["s-keep"]));
+    await vi.waitFor(async () => expect(await storedIds()).toEqual(["s-keep", "s-late", "s-straddle"]));
+    await straddle;
+    expect(await getDraftAttachments("s-straddle")).toEqual([img("new")]);
+    reads.mockRestore();
+    clock.mockRestore();
   });
 
   it("notifies once only when something was removed", () => {

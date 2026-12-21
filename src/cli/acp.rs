@@ -7,6 +7,7 @@ use crate::acp::agent_registry::AgentRegistry;
 use crate::acp::command_lookup::{command_present, doctor_environment, find_in_path};
 use crate::acp::install_hints::install_hint_for;
 use crate::acp::node;
+use crate::acp::resolved_agent::{AcpAgentSource, ResolvedAcpAgent};
 use crate::agents::registry_lifecycle;
 
 #[derive(Subcommand)]
@@ -23,20 +24,16 @@ pub enum AcpCommands {
         /// --adapter.
         #[arg(long)]
         fix: bool,
-        /// Adapter to install with --fix (repeatable). Defaults to
+        /// Agent id or adapter binary to fix (repeatable). Defaults to
         /// claude-agent-acp.
-        #[arg(
-            long,
-            requires = "fix",
-            value_parser = clap::builder::PossibleValuesParser::new(bundled_adapter_names())
-        )]
+        #[arg(long, requires = "fix")]
         adapter: Vec<String>,
         /// Install every pinned adapter with --fix instead of just the
         /// default one.
         #[arg(long, requires = "fix", conflicts_with = "adapter")]
         all_adapters: bool,
     },
-    /// List configured agents (claude-code, aoe-agent, etc.).
+    /// List configured agents (claude, pi, etc.).
     Agents,
     /// Check a recorded agent-to-client NDJSON stream (one JSON-RPC frame per
     /// line) against the `_meta.aoe` primitive contract. Exits 1 on any
@@ -340,12 +337,15 @@ struct NodeStatus {
 #[derive(Debug, serde::Serialize)]
 struct AgentDoctorEntry {
     name: String,
+    source: String,
     command_present: bool,
     description: String,
     #[serde(skip_serializing_if = "crate::agents::AgentLifecycle::is_active")]
     lifecycle: crate::agents::AgentLifecycle,
     #[serde(skip_serializing_if = "Option::is_none")]
     version_issue: Option<AgentVersionIssue>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    problems: Vec<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -432,27 +432,116 @@ async fn run_doctor_fix_action(binary: &str) {
     }
 }
 
-fn adapters_to_install(requested: &[String], all: bool) -> Result<Vec<&'static str>, Vec<String>> {
+#[derive(Debug, PartialEq)]
+struct FixPlan {
+    install: Vec<&'static str>,
+    hints: Vec<String>,
+}
+
+/// The bundled adapter aoe owns for `row`: its command is bundled and any declared adapter
+/// is the pinned package aoe installs, not a plugin's own build under the same name.
+fn bundled_owner(row: &ResolvedAcpAgent) -> Option<&'static crate::acp::adapters::BundledAdapter> {
+    let bundled = crate::acp::adapters::lookup(&row.spec.command)?;
+    let pinned = crate::acp::adapters::pinned_npm_spec(bundled.binary);
+    row.adapter
+        .as_ref()
+        .is_none_or(|a| pinned == Some(format!("{}@{}", a.upstream_package, a.upstream_pin)))
+        .then_some(bundled)
+}
+
+/// What `--fix` does for each row. aoe installs the adapters it bundles; any other row
+/// whose command is missing gets a manual hint, since aoe cannot install it yet.
+/// `resolve` maps a requested name to its row, as `AgentRegistry::resolved` does.
+fn fix_plan<'a>(
+    rows: &[&'a ResolvedAcpAgent],
+    resolve: impl Fn(&str) -> Option<&'a ResolvedAcpAgent>,
+    requested: &[String],
+    all: bool,
+) -> Result<FixPlan, String> {
     use crate::acp::adapters;
-    if all {
-        return Ok(adapters::BUNDLED_ADAPTERS
+    let everything = all || requested.is_empty();
+    let find = |n: &str| resolve(n).or_else(|| rows.iter().copied().find(|r| r.spec.command == n));
+    let unknown: Vec<String> = requested
+        .iter()
+        .filter(|n| !adapters::is_bundled(n) && find(n).is_none())
+        .cloned()
+        .collect();
+    if !unknown.is_empty() {
+        return Err(format!(
+            "Unknown adapter(s): {}. Use an agent id ({}) or one of: {}.",
+            unknown.join(", "),
+            rows.iter()
+                .map(|r| r.id.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+            adapters::BUNDLED_ADAPTERS
+                .iter()
+                .map(|a| a.binary)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    for n in requested.iter().filter(|n| adapters::is_bundled(n)) {
+        if let Some(row) = resolve(n).filter(|r| !adapters::is_bundled(&r.spec.command)) {
+            return Err(format!(
+                "`{n}` is a bundled adapter and also names agent {}, which runs `{}`. Use the agent id or run without ambiguity.",
+                row.id, row.spec.command
+            ));
+        }
+    }
+    let mut selected: Vec<&ResolvedAcpAgent> = if everything {
+        rows.to_vec()
+    } else {
+        requested.iter().filter_map(|n| find(n)).collect()
+    };
+    let mut ids = std::collections::HashSet::new();
+    selected.retain(|r| ids.insert(r.id.as_str()));
+    let mut install: Vec<&'static str> = if all {
+        adapters::BUNDLED_ADAPTERS
             .iter()
             .map(|a| a.binary)
-            .collect());
+            .collect()
+    } else if requested.is_empty() {
+        vec![adapters::DEFAULT_ADAPTER]
+    } else {
+        requested
+            .iter()
+            .filter_map(|n| adapters::lookup(n).map(|a| a.binary))
+            .collect()
+    };
+    let mut hints = Vec::new();
+    for row in selected {
+        if let Some(bundled) = bundled_owner(row) {
+            if !everything {
+                install.push(bundled.binary);
+            }
+        } else if !command_present(&row.spec.command) {
+            hints.push(match (&row.adapter, install_hint_for(&row.spec.command)) {
+                (Some(a), _) => format!(
+                    "{}: install {}@{} manually, built from {}. aoe does not install it yet.",
+                    row.id, a.upstream_package, a.upstream_pin, a.package_dir
+                ),
+                (None, _) if everything => continue,
+                (None, Some(hint)) => format!("{}: {hint}", row.id),
+                (None, None) => format!("aoe cannot install {}", row.id),
+            });
+        }
     }
-    if requested.is_empty() {
-        return Ok(vec![adapters::DEFAULT_ADAPTER]);
+    let mut seen = std::collections::HashSet::new();
+    install.retain(|b| seen.insert(*b));
+    Ok(FixPlan { install, hints })
+}
+
+/// Failures a row carries before any process runs.
+fn row_problems(row: &ResolvedAcpAgent) -> Vec<String> {
+    row.unavailable.iter().cloned().collect()
+}
+
+fn source_label(row: &ResolvedAcpAgent) -> String {
+    match &row.source {
+        AcpAgentSource::Builtin => "builtin".to_string(),
+        AcpAgentSource::Plugin { plugin_id } => format!("plugin {plugin_id}"),
     }
-    let (known, unknown): (Vec<_>, Vec<_>) = requested
-        .iter()
-        .partition(|name| adapters::is_bundled(name));
-    if !unknown.is_empty() {
-        return Err(unknown.into_iter().cloned().collect());
-    }
-    Ok(known
-        .into_iter()
-        .filter_map(|name| adapters::lookup(name).map(|a| a.binary))
-        .collect())
 }
 
 /// Install each named adapter into `app_dir`, downloading Node when none fits.
@@ -480,25 +569,29 @@ pub(crate) async fn install_adapters(app_dir: &std::path::Path, wanted: &[&'stat
 }
 
 async fn doctor(json: bool, fix: bool, adapter: Vec<String>, all_adapters: bool) -> Result<()> {
+    let registry = AgentRegistry::with_defaults();
+    let mut rows: Vec<&ResolvedAcpAgent> = registry.agents.values().collect();
+    rows.sort_by(|a, b| a.id.cmp(&b.id));
     if fix {
-        match crate::session::get_app_dir() {
-            Err(e) => println!(
-                "Cannot resolve the app data dir ({e}); skipping the Node and adapter install."
-            ),
-            Ok(app_dir) => match adapters_to_install(&adapter, all_adapters) {
-                Err(unknown) => println!(
-                    "Unknown adapter(s): {}. Valid values: {}.",
-                    unknown.join(", "),
-                    crate::acp::adapters::BUNDLED_ADAPTERS
-                        .iter()
-                        .map(|a| a.binary)
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
-                Ok(wanted) => {
-                    install_adapters(&app_dir, &wanted).await;
+        match fix_plan(&rows, |n| registry.resolved(n), &adapter, all_adapters) {
+            Err(message) => anyhow::bail!(message),
+            Ok(plan) => {
+                for hint in &plan.hints {
+                    if json {
+                        eprintln!("{hint}");
+                    } else {
+                        println!("{hint}");
+                    }
                 }
-            },
+                match crate::session::get_app_dir() {
+                    Err(e) => println!(
+                        "Cannot resolve the app data dir ({e}); skipping the Node and adapter install."
+                    ),
+                    Ok(app_dir) => {
+                        install_adapters(&app_dir, &plan.install).await;
+                    }
+                }
+            }
         }
         for gate in crate::acp::agent_compat::version_gates() {
             if !crate::acp::adapters::is_bundled(gate.binary) {
@@ -506,12 +599,12 @@ async fn doctor(json: bool, fix: bool, adapter: Vec<String>, all_adapters: bool)
             }
         }
     }
-    let registry = AgentRegistry::with_defaults();
 
     let node_status = check_node();
     let mut gate_issues: Vec<(&'static str, Option<AgentVersionIssue>)> = Vec::new();
     let mut agent_entries: Vec<AgentDoctorEntry> = Vec::new();
-    for (name, spec) in registry.list() {
+    for row in &rows {
+        let (name, spec) = (&row.id, &row.spec);
         let command_present = command_present(&spec.command);
         let version_issue = if command_present {
             let expected = crate::acp::agent_compat::ExpectedAgent::from_command(&spec.command);
@@ -537,14 +630,20 @@ async fn doctor(json: bool, fix: bool, adapter: Vec<String>, all_adapters: bool)
         agent_entries.push(AgentDoctorEntry {
             lifecycle: registry_lifecycle(name),
             name: name.clone(),
+            source: source_label(row),
             command_present,
             description: spec.description.clone(),
             version_issue,
+            problems: row_problems(row),
         });
     }
 
-    let any_agent_ok = agent_entries.iter().any(|e| e.command_present);
-    let any_version_issue = agent_entries.iter().any(|e| e.version_issue.is_some());
+    let any_agent_ok = agent_entries
+        .iter()
+        .any(|e| e.command_present && e.problems.is_empty());
+    let any_version_issue = agent_entries
+        .iter()
+        .any(|e| e.version_issue.is_some() || !e.problems.is_empty());
     let node_ok = node_status.meets_minimum.unwrap_or(false);
     let overall = overall_status(node_ok, any_agent_ok, any_version_issue);
     let report = DoctorReport {
@@ -555,6 +654,7 @@ async fn doctor(json: bool, fix: bool, adapter: Vec<String>, all_adapters: bool)
 
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
+        exit_unless_ok(overall);
         return Ok(());
     }
 
@@ -582,15 +682,20 @@ async fn doctor(json: bool, fix: bool, adapter: Vec<String>, all_adapters: bool)
     }
     println!();
     println!("Configured agents:");
-    let registry_for_hints = AgentRegistry::with_defaults();
     for entry in &report.agents {
         let mark = agent_mark(entry);
-        println!("{} {}  ({})", mark, entry.name, entry.description);
+        println!(
+            "{} {}  [{}]  ({})",
+            mark, entry.name, entry.source, entry.description
+        );
+        for problem in &entry.problems {
+            println!("    [!! ] {problem}");
+        }
         if let Some(notice) = entry.lifecycle.notice() {
             println!("{}", crate::cli::lifecycle_notice_line("    ", &notice));
         }
         if !entry.command_present {
-            if let Some(spec) = registry_for_hints.get(&entry.name) {
+            if let Some(spec) = registry.get(&entry.name) {
                 let bin = spec.command.split('/').next_back().unwrap_or(&spec.command);
                 let config = crate::session::Config::load_or_warn();
                 if crate::acp::adapters::is_bundled(bin) {
@@ -613,14 +718,18 @@ async fn doctor(json: bool, fix: bool, adapter: Vec<String>, all_adapters: bool)
     println!();
     println!("Overall: {}", overall);
 
-    if overall != "ok" {
-        std::process::exit(if overall == "partial" { 2 } else { 1 });
-    }
+    exit_unless_ok(overall);
     Ok(())
 }
 
+fn exit_unless_ok(overall: &str) {
+    if overall != "ok" {
+        std::process::exit(if overall == "partial" { 2 } else { 1 });
+    }
+}
+
 fn agent_mark(entry: &AgentDoctorEntry) -> &'static str {
-    if entry.command_present && entry.version_issue.is_none() {
+    if entry.command_present && entry.version_issue.is_none() && entry.problems.is_empty() {
         "[OK]"
     } else {
         "[!! ]"
@@ -664,13 +773,6 @@ fn check_node() -> NodeStatus {
         version,
         meets_minimum,
     }
-}
-
-fn bundled_adapter_names() -> Vec<&'static str> {
-    crate::acp::adapters::BUNDLED_ADAPTERS
-        .iter()
-        .map(|a| a.binary)
-        .collect()
 }
 
 fn agents() -> Result<()> {
@@ -895,83 +997,27 @@ fn logs(session: Option<String>, follow: bool) -> Result<()> {
 }
 
 async fn restart(session: &str) -> Result<()> {
-    use crate::process::worker_registry;
-    let Some(record) = worker_registry::load(session)? else {
-        // A cleanly stopped worker has no registry entry; start it like the dashboard's Retry.
-        let client = HttpClient::new(require_daemon().await?)?;
-        println!("Starting agent worker for {session}...");
-        client.spawn_acp(session).await.map_err(map_http)?;
-        println!("Started agent worker for {session}.");
-        return Ok(());
-    };
-    let native = match record.source_profile.clone() {
-        Some(profile) => {
-            let id = session.to_owned();
-            Some(
-                tokio::task::spawn_blocking(move || -> Result<_> {
-                    let storage = crate::session::Storage::open_unwatched(&profile)?;
-                    let _lifecycle = storage.acquire_instance_lifecycle_lock(&id)?;
-                    let row = storage
-                        .load()?
-                        .into_iter()
-                        .find(|row| row.id == id)
-                        .ok_or(crate::session::SessionGone)?;
-                    row.ensure_startable()?;
-                    anyhow::ensure!(
-                        row.is_structured() && row.terminal_handoff.is_none(),
-                        "session is no longer an available structured target"
-                    );
-                    Ok((storage, row.lifecycle_generation))
-                })
-                .await??,
-            )
-        }
-        None => None,
-    };
-    let intent = worker_registry::request_stop(&record)?;
-    let pid = record.pid;
-    worker_registry::terminate_record_and_wait(record.clone(), ()).await?;
-    if let Some((storage, generation)) = native {
-        let id = session.to_owned();
-        tokio::task::spawn_blocking(move || -> Result<()> {
-            let _lifecycle = storage.acquire_instance_lifecycle_lock(&id)?;
-            storage.update(|rows, _| {
-                let row = rows
-                    .iter_mut()
-                    .find(|row| row.id == id)
-                    .ok_or(crate::session::SessionGone)?;
-                row.ensure_startable()?;
-                anyhow::ensure!(
-                    row.is_structured() && row.terminal_handoff.is_none(),
-                    "session is no longer an available structured target"
-                );
-                anyhow::ensure!(
-                    row.lifecycle_generation == generation,
-                    crate::session::LifecycleReservationError::Superseded
-                );
-                worker_registry::admit_resume(
-                    &id,
-                    worker_registry::ResumeAuthority::Explicit,
-                    &Some(intent),
-                )?;
-                row.resume_structured_after_retirement(generation)?;
-                Ok(())
-            })
-        })
-        .await??;
-    } else {
-        worker_registry::admit_resume(
-            session,
-            worker_registry::ResumeAuthority::Explicit,
-            &Some(intent),
-        )?;
+    if let Some(raw) = std::env::var_os("AOE_DAEMON_URL") {
+        let url = raw.to_str().context("AOE_DAEMON_URL must be valid UTF-8")?;
+        anyhow::ensure!(!url.trim().is_empty(), "AOE_DAEMON_URL must not be empty");
     }
-    worker_registry::mark_restart_pending(session, record.generation);
-
-    println!(
-        "Stopped runner for {} (PID {}). `aoe serve` will respawn on its next reconciler tick.",
-        session, pid
-    );
+    let client = HttpClient::new(require_daemon().await?)?;
+    eprintln!("Restarting agent worker for {session}…");
+    use crate::daemon::DaemonClientError;
+    match client.restart_acp(session).await {
+        Err(
+            err @ HttpError::Daemon(
+                DaemonClientError::InvalidMutationReceipt
+                | DaemonClientError::Decode(_)
+                | DaemonClientError::AuthenticatedDecode
+                | DaemonClientError::ResponseTooLarge { .. },
+            ),
+        ) => {
+            return Err(err).with_context(|| format!("could not confirm ACP restart for {session}"))
+        }
+        result => result?,
+    }
+    println!("Agent worker for {session} is running.");
     Ok(())
 }
 
@@ -1298,135 +1344,6 @@ mod tests {
         assert!(got.partial);
     }
 
-    #[cfg(unix)]
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn native_acp_restart_consumes_only_its_retired_observed_generation() {
-        use crate::process::worker_registry::{self, WorkerRecord};
-        use crate::session::{Instance, LifecycleOperation, Status, Storage, View};
-        use tokio::io::AsyncWriteExt as _;
-        for newer_stop in [false, true] {
-            let _home = crate::session::test_support::isolate_app_dir();
-            let project = tempfile::tempdir().unwrap();
-            let term = project.path().join("term");
-            let ready = project.path().join("ready");
-            let mut row = Instance::new("native CLI restart", project.path().to_str().unwrap());
-            row.source_profile = "default".into();
-            row.view = View::Structured;
-            row.status = Status::Stopped;
-            row.mark_idle_dormant();
-            let observed = row
-                .try_acquire_lifecycle_reservation(
-                    LifecycleOperation::Stop,
-                    Instance::LIFECYCLE_RESERVATION_TTL,
-                    crate::time::Timestamp::now(),
-                )
-                .unwrap();
-            crate::server::test_support::seed_instances_on_disk_for_test(
-                "default",
-                vec![row.clone()],
-            );
-            let mut child = tokio::process::Command::new("sh")
-                .args(["-c", r#"trap 'printf term > "$1"; IFS= read -r release; exit 0' TERM; printf ready > "$2"; IFS= read -r initial"#, "sh"])
-                .arg(&term).arg(&ready).stdin(std::process::Stdio::piped())
-                .process_group(0).kill_on_drop(true).spawn().unwrap();
-            tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                while !ready.exists() {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .unwrap();
-            let record = WorkerRecord::new(
-                row.id.clone(),
-                child.id().unwrap(),
-                worker_registry::socket_path_for(&row.id).unwrap(),
-                "sh".into(),
-                "claude".into(),
-                project.path().to_owned(),
-                None,
-                Vec::new(),
-                Vec::new(),
-                None,
-                Some("default".into()),
-            )
-            .with_generation(101);
-            assert!(record.runner_identity.is_some());
-            worker_registry::save(&record).unwrap();
-            let id = row.id.clone();
-            let restarting = tokio::spawn(async move { restart(&id).await });
-            tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                while !term.exists() {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .unwrap();
-            let storage = Storage::open_unwatched("default").unwrap();
-            let newest = if newer_stop {
-                Some(
-                    storage
-                        .update(|rows, _| {
-                            let row = &mut rows[0];
-                            row.release_lifecycle_reservation_if_owned(
-                                LifecycleOperation::Stop,
-                                observed,
-                            );
-                            let generation = row.try_acquire_lifecycle_reservation(
-                                LifecycleOperation::Stop,
-                                Instance::LIFECYCLE_RESERVATION_TTL,
-                                crate::time::Timestamp::now(),
-                            )?;
-                            row.status = Status::Stopped;
-                            row.mark_idle_dormant();
-                            Ok(generation)
-                        })
-                        .unwrap(),
-                )
-            } else {
-                None
-            };
-            child.stdin.take().unwrap().write_all(b"\n").await.unwrap();
-            child.wait().await.unwrap();
-            let result = restarting.await.unwrap();
-            assert!(worker_registry::load(&row.id).unwrap().is_none());
-            let stored = storage.load().unwrap().remove(0);
-            if let Some(newest) = newest {
-                let error = result.expect_err("newer native stop wins over earlier restart");
-                assert!(error.is::<crate::session::LifecycleReservationError>());
-                assert_eq!(stored.lifecycle_generation, newest);
-                assert_eq!(stored.status, Status::Stopped);
-                assert!(stored.is_idle_dormant());
-                assert!(worker_registry::stop_intent(&row.id).unwrap().is_some());
-            } else {
-                result.unwrap();
-                assert!(stored.lifecycle_generation > observed);
-                assert_eq!(stored.status, Status::Idle);
-                assert!(!stored.is_idle_dormant());
-                assert!(stored.lifecycle_reservation.is_none());
-                assert!(worker_registry::stop_intent(&row.id).unwrap().is_none());
-                let admission = crate::acp::supervisor::LaunchAdmission {
-                    store: std::sync::Arc::new(Storage::open_unwatched("default").unwrap()),
-                    generation: stored.lifecycle_generation,
-                    namespace: None,
-                };
-                let mut admitted = crate::acp::supervisor::with_durable_launch(
-                    Some(admission),
-                    row.id.clone(),
-                    || {
-                        std::process::Command::new("true").spawn().map_err(|error| {
-                            crate::acp::acp_client::AcpError::Spawn(error.to_string())
-                        })
-                    },
-                )
-                .await
-                .unwrap();
-                assert!(admitted.wait().unwrap().success());
-                worker_registry::clear_restart_marker(&row.id);
-            }
-        }
-    }
-
     #[tokio::test]
     #[serial_test::serial]
     async fn bulk_stop_settles_later_workers_after_native_failure() {
@@ -1504,5 +1421,63 @@ mod tests {
                 "{label}: {action:?}"
             );
         }
+    }
+
+    #[test]
+    fn doctor_rows_report_unavailable_and_fix_by_ownership() {
+        use aoe_plugin_api::agent_integration::AcpAdapter;
+        let reg =
+            AgentRegistry::with_snapshot(&crate::plugin::PluginRegistry::from_test_plugins(vec![]));
+        let base = reg.resolved("claude-code").unwrap().clone();
+        let mut plugin = base.clone();
+        plugin.id = "acme".into();
+        plugin.spec.command = "acme-acp-aoe-test-absent".into();
+        plugin.adapter = Some(AcpAdapter {
+            upstream_package: "@acme/acme-acp".into(),
+            upstream_pin: "1.2.3".into(),
+            package_dir: "adapter".into(),
+            binary: None,
+        });
+        let mut bare = plugin.clone();
+        bare.id = "bare".into();
+        bare.adapter = None;
+        let mut unavailable = base.clone();
+        unavailable.unavailable = Some("cannot launch".into());
+        let cases = [
+            ("bundled", &base, vec!["claude-code"], 0, 1, 0),
+            ("registry fallback name", &base, vec!["claude"], 0, 1, 0),
+            ("plugin adapter not on PATH", &plugin, vec!["acme"], 0, 0, 1),
+            ("named, no adapter, missing", &bare, vec!["bare"], 0, 0, 1),
+            ("all rows, no adapter, missing", &bare, vec![], 0, 1, 0),
+            ("unavailable", &unavailable, vec!["claude-code"], 1, 1, 0),
+            (
+                "row command name",
+                &bare,
+                vec!["acme-acp-aoe-test-absent"],
+                0,
+                0,
+                1,
+            ),
+        ];
+        for (label, row, names, problems, installs, hints) in cases {
+            let resolve = |n: &str| reg.resolved(n).or(Some(row).filter(|r| r.answers_to(n)));
+            let requested: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+            let plan = fix_plan(&[row], resolve, &requested, false).unwrap();
+            assert_eq!(row_problems(row).len(), problems, "{label}");
+            assert_eq!(
+                (plan.install.len(), plan.hints.len()),
+                (installs, hints),
+                "{label}"
+            );
+        }
+        let mut foreign = plugin.clone();
+        foreign.spec.command = "pi-acp".into();
+        assert!(bundled_owner(&foreign).is_none() && bundled_owner(&base).is_some());
+        let mut clash = bare.clone();
+        clash.id = "claude-agent-acp".into();
+        let resolve = |n: &str| Some(&clash).filter(|r| r.answers_to(n));
+        let ambiguous = fix_plan(&[&clash], resolve, &["claude-agent-acp".into()], false);
+        assert!(ambiguous.unwrap_err().contains("acme-acp-aoe-test-absent"));
+        assert_eq!(row_problems(&unavailable), ["cannot launch"]);
     }
 }

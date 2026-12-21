@@ -93,7 +93,7 @@ fn limit_info(
 /// that names no day ("resets 6:30pm") then rolls to the next day, so only a reset that names
 /// its date is read against one; any other keeps the timed schedule.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Observation {
+pub enum Observation {
     Live,
     Recorded,
 }
@@ -101,7 +101,7 @@ pub(crate) enum Observation {
 /// Fills the reset and window a report left out from its status text, e.g.
 /// "You've hit your weekly limit · resets Nov 18, 12am (Europe/Berlin)", read
 /// relative to `now`, the time the limit was seen (`observation`).
-pub(crate) fn refine_from_status(
+pub fn refine_from_status(
     mut info: RateLimitInfo,
     now: crate::time::Timestamp,
     observation: Observation,
@@ -153,7 +153,7 @@ const JUST_ELAPSED_SECS: i64 = 600;
 const FOLD_SPAN_SECS: i64 = 2 * 3600;
 
 /// A five-hour window cannot name a reset further out than this.
-pub(crate) const FIVE_HOUR_WINDOW_SECS: i64 = 5 * 3600;
+pub const FIVE_HOUR_WINDOW_SECS: i64 = 5 * 3600;
 
 /// The quota window a status line names, as the adapter's `rateLimitType` would.
 fn status_window(status: &str) -> Option<&'static str> {
@@ -504,7 +504,7 @@ mod tests {
             ("weekly limit · resets Jan 2, 12am (UTC)".into(), None),
             // Wrapped in a flattened connection error.
             (
-                format!("ACP connection failed: {weekly} · resets Nov 18, 12am (Europe/Berlin): {{\"errorKind\":\"rate_limit\"}}"),
+                format!("Agent connection failed: {weekly} · resets Nov 18, 12am (Europe/Berlin): {{\"errorKind\":\"rate_limit\"}}"),
                 utc("2026-11-17T23:00:00Z"),
             ),
             ("usage limit reached".into(), None),
@@ -680,7 +680,7 @@ mod tests {
         // The same fingerprint inside a flattened error message.
         let resets_at = crate::time::Timestamp::now() + crate::time::Duration::minutes(20);
         for msg in [
-            "ACP connection failed: Internal error: limit: {\n  \"errorKind\":\"rate_limit\"\n}",
+            "Agent connection failed: Internal error: limit: {\n  \"errorKind\":\"rate_limit\"\n}",
             "{\n  \"errorKind\": \"rate_limit\"\n}",
         ] {
             for (window, kind) in [("", "rate_limit"), ("five_hour", "five_hour")] {

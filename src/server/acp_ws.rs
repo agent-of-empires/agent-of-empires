@@ -281,7 +281,8 @@ async fn handle(
                         }
                         // Fold the same event into the transcript render model and push
                         // each resulting row change as a `transcript_delta`.
-                        let deltas = transcript.apply_event(frame.seq, &frame.event);
+                        let deltas =
+                            transcript.apply_recorded_event(frame.seq, &frame.event, frame.recorded_at);
                         let mut socket_dead = false;
                         for delta in &deltas {
                             if !send_transcript_delta(&mut socket, &session_id, frame.seq, delta)
@@ -629,6 +630,7 @@ impl ReplayDrain {
                 self.fold_since = 0;
             }
             let through = *self.through.get_or_insert(highest);
+            let times = page.recorded_at;
             let mut events = page.events;
             events.retain(|(seq, _)| *seq <= through);
             if let Some(gap_end) = last_replay_gap_end(folds.last_applied_seq, &events) {
@@ -646,6 +648,7 @@ impl ReplayDrain {
             let forward_after = self.since.max(self.forwarded_through).max(self.fold_since);
             let to_forward = fold_connect_history(
                 events,
+                &times,
                 self.fold_since,
                 forward_after,
                 folds,
@@ -843,6 +846,7 @@ async fn drain_replay_into_socket(
                 event: Arc::new(event),
                 worker_generation: None,
                 sidebar_status: None,
+                recorded_at: None,
             };
             let payload = match serde_json::to_string(&frame) {
                 Ok(s) => s,
@@ -918,6 +922,7 @@ async fn seed_identity(state: &AppState, session_id: &str) -> (AgentName, Option
 /// the client still needs as raw frames.
 fn fold_connect_history(
     entries: Vec<(u64, Event)>,
+    recorded: &std::collections::HashMap<u64, crate::time::Timestamp>,
     since: u64,
     forward_after: u64,
     folds: &mut ConnectionFolds<'_>,
@@ -929,7 +934,9 @@ fn fold_connect_history(
         if seq <= since {
             folds.transcript.observe_prior(seq, &event);
         } else {
-            folds.transcript.apply_event(seq, &event);
+            folds
+                .transcript
+                .apply_recorded_event(seq, &event, recorded.get(&seq).copied());
         }
         let forward = (forward_frames && seq > forward_after).then(|| (seq, event.clone()));
         if seq > folds.last_applied_seq {
@@ -1885,6 +1892,7 @@ mod tests {
                 event: Arc::new(event),
                 worker_generation: None,
                 sidebar_status: None,
+                recorded_at: None,
             },
         );
         let repeated = receive_kind(&mut socket, "reduced_state").await;
@@ -1933,6 +1941,37 @@ mod tests {
     }
 
     #[tokio::test]
+    /// A live row carries the time the log stored, as a replay reads it back.
+    async fn a_live_row_carries_the_time_the_log_stored() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let (mut socket, server) = connect_test_socket(state.clone()).await;
+        receive_kind(&mut socket, "reduced_state").await;
+        receive_kind(&mut socket, "transcript_snapshot").await;
+        let stored = crate::time::Timestamp::from_millis(1_000).unwrap();
+        publish(
+            &state,
+            AcpBroadcastFrame {
+                session_id: "s-1".into(),
+                seq: 1,
+                event: Arc::new(Event::AgentMessageChunk {
+                    text: "hi".into(),
+                    message_id: None,
+                }),
+                worker_generation: None,
+                sidebar_status: None,
+                recorded_at: Some(stored),
+            },
+        );
+        let frame = receive_kind(&mut socket, "transcript_delta").await;
+        assert_eq!(frame["delta"]["Append"]["at"], serde_json::json!(stored));
+        state.shutdown.cancel();
+        drop(socket);
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
     async fn lagged_broadcast_reports_gap_and_rebuilds_control_state() {
         use crate::acp::event_store::EventStore;
 
@@ -1971,6 +2010,7 @@ mod tests {
                         event: Arc::new(event),
                         worker_generation: None,
                         sidebar_status: None,
+                        recorded_at: None,
                     },
                 );
             }
@@ -2054,6 +2094,7 @@ mod tests {
                     event: Arc::new(event),
                     worker_generation: None,
                     sidebar_status: None,
+                    recorded_at: None,
                 },
             );
         }
@@ -2092,6 +2133,7 @@ mod tests {
                     event: Arc::new(event),
                     worker_generation: None,
                     sidebar_status: None,
+                    recorded_at: None,
                 },
             );
         }

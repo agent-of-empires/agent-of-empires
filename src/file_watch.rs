@@ -121,7 +121,7 @@ struct DirState {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct WatchInstallFailure {
+pub struct WatchInstallFailure {
     pub kind: WatchErrorKind,
     pub message: String,
     retry_after: Instant,
@@ -277,7 +277,7 @@ impl FileWatchService {
     /// without latching `dispatcher_dead`. A runtime drop with the token still
     /// open still latches.
     #[track_caller]
-    pub(crate) fn new_with_shutdown(
+    pub fn new_with_shutdown(
         shutdown: tokio_util::sync::CancellationToken,
     ) -> Result<Arc<Self>, WatchError> {
         if std::env::var("AOE_FILE_WATCH").as_deref() == Ok("off") {
@@ -391,7 +391,7 @@ impl FileWatchService {
 
     /// Register without waiting for native watch setup. A refresh after installation
     /// covers writes between the caller's initial read and the watch becoming live.
-    pub(crate) fn subscribe_channel_deferred(
+    pub fn subscribe_channel_deferred(
         self: &Arc<Self>,
         spec: WatchSpec,
         capacity: usize,
@@ -539,14 +539,14 @@ pub mod test_support {
         FileWatchService::noop()
     }
 
-    #[cfg(test)]
-    pub(crate) struct ManualBackend {
+    #[cfg(any(test, debug_assertions))]
+    pub struct ManualBackend {
         service: std::sync::Weak<FileWatchService>,
         requests: std::sync::mpsc::Receiver<super::WatchRequest>,
     }
 
-    #[cfg(test)]
-    pub(crate) fn manual_filewatch() -> (Arc<FileWatchService>, ManualBackend) {
+    #[cfg(any(test, debug_assertions))]
+    pub fn manual_filewatch() -> (Arc<FileWatchService>, ManualBackend) {
         let (tx, requests) = std::sync::mpsc::channel();
         let (dispatch, _) = tokio::sync::mpsc::unbounded_channel();
         let service = FileWatchService::build(Some(tx), dispatch);
@@ -557,9 +557,9 @@ pub mod test_support {
         (service, backend)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     impl ManualBackend {
-        pub(crate) fn complete_watch(&self, result: notify::Result<()>) -> std::path::PathBuf {
+        pub fn complete_watch(&self, result: notify::Result<()>) -> std::path::PathBuf {
             loop {
                 match self
                     .requests
@@ -585,7 +585,7 @@ pub mod test_support {
             }
         }
 
-        pub(crate) fn allow_retry(&self, dir: &Path) {
+        pub fn allow_retry(&self, dir: &Path) {
             let service = self.service.upgrade().unwrap();
             let mut inner = service.inner.lock().unwrap();
             inner
@@ -850,14 +850,14 @@ fn watch_ready(
 }
 
 impl SubscriptionHandle {
-    pub(crate) fn installation_failure(&self) -> Option<WatchInstallFailure> {
+    pub fn installation_failure(&self) -> Option<WatchInstallFailure> {
         let svc = self.service.upgrade()?;
         let inner = svc.inner.lock().ok()?;
         let sub = inner.subscriptions.get(&self.id)?;
         inner.dirs.get(&sub.spec.dir)?.failure.clone()
     }
 
-    pub(crate) fn installation_pending(&self) -> bool {
+    pub fn installation_pending(&self) -> bool {
         let Some(svc) = self.service.upgrade() else {
             return false;
         };
@@ -871,7 +871,7 @@ impl SubscriptionHandle {
             .is_some_and(|state| state.pending.is_some())
     }
 
-    pub(crate) fn installation_retry_due(&self) -> bool {
+    pub fn installation_retry_due(&self) -> bool {
         self.installation_failure()
             .is_some_and(|failure| Instant::now() >= failure.retry_after)
     }

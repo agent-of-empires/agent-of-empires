@@ -215,6 +215,7 @@ pub struct ProcessBirthIdentity {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum LifecycleOperation {
+    Attach,
     Launch,
     Capture,
     Stop,
@@ -480,6 +481,9 @@ pub struct Group {
     pub collapsed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_at: Option<Timestamp>,
+    /// Hides the group and every session under it, later ones included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden_at: Option<Timestamp>,
     #[serde(skip)]
     pub children: Vec<Group>,
 }
@@ -491,6 +495,7 @@ impl Group {
             path: path.to_string(),
             collapsed: false,
             archived_at: None,
+            hidden_at: None,
             children: Vec::new(),
         }
     }

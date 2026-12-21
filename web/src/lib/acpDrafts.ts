@@ -5,7 +5,6 @@ import { useMemo, useSyncExternalStore } from "react";
 import type { PromptAttachmentInput } from "./acpTypes";
 import {
   clearAttachments,
-  deleteAttachments,
   deleteAttachmentsUpTo,
   listAttachmentSessionIds,
   loadAttachments,
@@ -20,6 +19,8 @@ import { safeGetItem, safeRemoveItem, safeSetItem } from "./safeStorage";
 import { toastBus } from "./toastBus";
 
 const DRAFT_KEY_PREFIX = "acp:draft:";
+// Keep the unresolved save with this browser's draft across navigation and reload.
+const SCHEDULE_ATTEMPT_KEY_PREFIX = "acp:draft-schedule:";
 // Attachments use their own key: text writes are debounced per keystroke while attachments write on stage/remove.
 // The value says whether a draft exists, and carries the revision of the latest save or clear, so
 // operations from any tab order against it: a late older save cannot resurrect a cleared draft,
@@ -87,9 +88,9 @@ function attachmentKey(sessionId: string): string {
   return `${ATTACHMENT_KEY_PREFIX}${sessionId}`;
 }
 
-// Covers both text and attachment keys.
 function sessionIdFromKey(key: string): string | null {
   if (key.startsWith(DRAFT_KEY_PREFIX)) return key.slice(DRAFT_KEY_PREFIX.length);
+  if (key.startsWith(SCHEDULE_ATTEMPT_KEY_PREFIX)) return key.slice(SCHEDULE_ATTEMPT_KEY_PREFIX.length);
   if (key.startsWith(ATTACHMENT_KEY_PREFIX)) return key.slice(ATTACHMENT_KEY_PREFIX.length);
   return null;
 }
@@ -150,6 +151,69 @@ export function saveOwnDraft(sessionId: string, text: string): void {
 
 export function clearDraft(sessionId: string): void {
   setDraft(sessionId, "");
+}
+
+export function clearSessionDraft(sessionId: string): void {
+  safeRemoveItem(`${SCHEDULE_ATTEMPT_KEY_PREFIX}${sessionId}`);
+  clearDraft(sessionId);
+}
+
+export interface ScheduleAttempt {
+  id: string;
+  text: string;
+  dueAt: string | null;
+  sessionId: string;
+}
+
+function parseScheduleAttempt(raw: string | null, sessionId: string): ScheduleAttempt | undefined {
+  if (raw === null) return undefined;
+  try {
+    const value: Partial<ScheduleAttempt> | null = JSON.parse(raw);
+    if (
+      value?.sessionId === sessionId &&
+      typeof value.id === "string" &&
+      typeof value.text === "string" &&
+      (value.dueAt === null || (typeof value.dueAt === "string" && Number.isFinite(Date.parse(value.dueAt))))
+    ) {
+      return { id: value.id, text: value.text, dueAt: value.dueAt, sessionId };
+    }
+  } catch {
+    // A malformed entry cannot identify a retry.
+  }
+  return undefined;
+}
+
+export function getScheduleAttempt(sessionId: string): ScheduleAttempt | undefined {
+  return parseScheduleAttempt(safeGetItem(`${SCHEDULE_ATTEMPT_KEY_PREFIX}${sessionId}`), sessionId);
+}
+
+export function useScheduleAttempt(sessionId: string): ScheduleAttempt | undefined {
+  const raw = useSyncExternalStore(
+    subscribeDrafts,
+    () => safeGetItem(`${SCHEDULE_ATTEMPT_KEY_PREFIX}${sessionId}`),
+    () => null,
+  );
+  return useMemo(() => parseScheduleAttempt(raw, sessionId), [raw, sessionId]);
+}
+
+export function saveScheduleAttempt(attempt: ScheduleAttempt): boolean {
+  const { sessionId, text } = attempt;
+  if (getDraft(sessionId) !== text && !setDraft(sessionId, text)) return false;
+  if (!safeSetItem(`${SCHEDULE_ATTEMPT_KEY_PREFIX}${sessionId}`, JSON.stringify(attempt))) {
+    notifyDraftPersistFailure(sessionId);
+    return false;
+  }
+  notify(sessionId);
+  return true;
+}
+
+export function clearScheduleAttempt(attempt: ScheduleAttempt): boolean {
+  const { sessionId, id } = attempt;
+  if (getScheduleAttempt(sessionId)?.id !== id || !safeRemoveItem(`${SCHEDULE_ATTEMPT_KEY_PREFIX}${sessionId}`)) {
+    return false;
+  }
+  notify(sessionId);
+  return true;
 }
 
 function isPromptAttachmentKind(kind: unknown): kind is PromptAttachmentInput["kind"] {
@@ -310,8 +374,9 @@ export function storedDraftSessionIds(): string[] {
   return ids;
 }
 
-// Remove drafts for sessions not in the active set (deleted in another tab or device).
-export function sweepOrphanDrafts(activeSessionIds: ReadonlySet<string>): void {
+// Remove drafts for sessions not in the active set (deleted in another tab or device). `cutoff` is when the stored
+// Sessions were recorded, before the first session list: an attachment record saved since then stays.
+export function sweepOrphanDrafts(activeSessionIds: ReadonlySet<string>, cutoff = Date.now()): void {
   if (typeof window === "undefined") return;
   const toRemove: string[] = [];
   const legacy: string[] = [];
@@ -331,15 +396,20 @@ export function sweepOrphanDrafts(activeSessionIds: ReadonlySet<string>): void {
     // localStorage blocked; the sweep is best-effort.
   }
   if (toRemove.length > 0) notify(null);
-  void sweepOrphanAttachmentRecords(activeSessionIds);
+  void sweepOrphanAttachmentRecords(activeSessionIds, cutoff);
   void deleteLegacyDatabase().catch(() => {});
 }
 
-async function sweepOrphanAttachmentRecords(activeSessionIds: ReadonlySet<string>): Promise<void> {
+async function sweepOrphanAttachmentRecords(activeSessionIds: ReadonlySet<string>, cutoff: number): Promise<void> {
+  // A gone Session's record predates the load. One saved since has a newer revision, even while its marker has yet
+  // to reach this tab (a tie goes to its tab id), so the delete leaves it.
+  const upTo = [cutoff, ""] as const;
   try {
     for (const sid of await listAttachmentSessionIds()) {
       // A marker means a Session first stored after the keep set was built; a gone one's went just before.
-      if (!activeSessionIds.has(sid) && !readMarker(sid)) await chainAttachmentWrite(sid, () => deleteAttachments(sid));
+      if (activeSessionIds.has(sid) || readMarker(sid)) continue;
+      // Asked again inside the delete, for a save whose revision a clock set back put below the cutoff.
+      await chainAttachmentWrite(sid, () => deleteAttachmentsUpTo(sid, upTo, () => readMarker(sid) !== null));
     }
   } catch {
     // IndexedDB unavailable; the sweep is best-effort.

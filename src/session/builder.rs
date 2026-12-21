@@ -22,7 +22,7 @@ use super::{civilizations, Instance, SandboxInfo, WorkspaceInfo, WorkspaceRepo, 
 /// `instance.tool`. Empty strings and `None` count as unset. Command priority:
 /// per-session > `agent_command_override` > `custom_agents` > the value already
 /// on `instance`.
-pub(crate) fn apply_agent_launch_config(
+pub fn apply_agent_launch_config(
     instance: &mut Instance,
     session: &super::config::SessionConfig,
     extra_args: &str,
@@ -122,7 +122,7 @@ pub struct BuildResult {
     pub warnings: Vec<String>,
 }
 
-pub(crate) struct InstancePlan {
+pub struct InstancePlan {
     pub result: BuildResult,
     provisioning: Provisioning,
     /// When the create was requested; a fetch that started earlier is not reused.
@@ -170,13 +170,13 @@ impl InstancePlan {
                         &mut created,
                         requested,
                     );
-                    if created.checkout_created || created.branch_created {
+                    if created.checkout_created || created.branch_created.is_some() {
                         info.managed_by_aoe = true;
                         self.result.created_worktree = Some(CreatedWorktree {
                             path,
                             main_repo_path,
                             checkout_created: created.checkout_created,
-                            owned_branch: created.branch_created.then(|| info.branch.clone()),
+                            owned_branch: created.branch_created.map(|_| info.branch.clone()),
                         });
                     }
                     self.result.warnings.extend(outcome?);
@@ -206,7 +206,7 @@ impl InstancePlan {
     }
 }
 
-pub(crate) struct BuildFailure {
+pub struct BuildFailure {
     pub result: BuildResult,
     pub error: anyhow::Error,
 }
@@ -278,7 +278,7 @@ fn resolve_repo_base_branch(
 /// An unmatched or ambiguous selector is an error rather than a silent
 /// no-op: a typo would otherwise fork the worktree from the wrong base and
 /// only show up as a confusing diff much later. See #3329.
-pub(crate) fn resolve_repo_base_selectors(
+pub fn resolve_repo_base_selectors(
     repos: &[PathBuf],
     pairs: &[(String, String)],
 ) -> Result<std::collections::HashMap<PathBuf, String>> {
@@ -615,13 +615,13 @@ impl WorkspacePlan {
         let mut errors = Vec::new();
         for ((plan, result), repo) in plans.iter().zip(parallel_results).zip(&mut info.repos) {
             repo.managed_by_aoe = plan.created.checkout_created;
-            repo.branch_preexisting = !plan.created.branch_created;
-            if plan.created.checkout_created || plan.created.branch_created {
+            repo.branch_preexisting = plan.created.branch_created.is_none();
+            if plan.created.checkout_created || plan.created.branch_created.is_some() {
                 created_worktrees.push(CreatedWorktree {
                     path: plan.worktree_subdir.clone(),
                     main_repo_path: plan.main_repo_path.clone(),
                     checkout_created: plan.created.checkout_created,
-                    owned_branch: plan.created.branch_created.then(|| branch.to_string()),
+                    owned_branch: plan.created.branch_created.map(|_| branch.to_string()),
                 });
             }
             match result {
@@ -691,14 +691,14 @@ pub fn build_instance(
 }
 
 /// A checkout marked for purging is about to be removed, so no new session may take it.
-pub(crate) fn ensure_not_purging(path: &std::path::Path) -> Result<()> {
+pub fn ensure_not_purging(path: &std::path::Path) -> Result<()> {
     if crate::git::GitWorktree::is_within_purging(path) {
         bail!("Project path is being purged: {}", path.display());
     }
     Ok(())
 }
 
-pub(crate) fn generated_worktree_title(
+pub fn generated_worktree_title(
     path: &Path,
     branch: &str,
     create_new_branch: bool,
@@ -733,12 +733,12 @@ pub(crate) fn generated_worktree_title(
     })
 }
 
-pub(crate) enum SandboxReadiness {
+pub enum SandboxReadiness {
     RequireRunning,
     InstalledOnly,
 }
 
-pub(crate) fn plan_instance(
+pub fn plan_instance(
     params: InstanceParams,
     sandbox_readiness: SandboxReadiness,
     existing_titles: &[&str],
@@ -1122,10 +1122,7 @@ pub(crate) fn plan_instance(
         &params.command_override,
         Some(params.yolo_mode),
     );
-    if instance.command.trim().is_empty()
-        && crate::agents::get_agent(&params.tool).is_none()
-        && params.tool != crate::acp::quickstart::BUNDLED_AGENT
-    {
+    if instance.command.trim().is_empty() && crate::agents::get_agent(&params.tool).is_none() {
         bail!(
             "No launch command resolved for custom agent '{}'. Config may have changed since validation.",
             params.tool
@@ -1488,7 +1485,7 @@ pub mod structured {
         let hint = crate::acp::install_hints::install_hint_for(&command)
             .unwrap_or("install via your package manager and retry");
         Err(StructuredChoiceError::AdapterMissing(format!(
-            "ACP adapter `{command}` is not installed or not on $PATH. Install: {hint}. \
+            "Connector `{command}` is not installed or not on $PATH. Install: {hint}. \
              Or run `aoe acp doctor --fix`, or turn Structured off for a terminal session."
         )))
     }
@@ -1690,7 +1687,7 @@ const PROMPT_TITLE_MAX_CHARS: usize = 50;
 /// The title an untitled session takes from its first message. A name the
 /// create already has wins: a generated one, or an explicit worktree branch,
 /// which `resolve_title` uses as the title.
-pub(crate) fn untitled_prompt_title(
+pub fn untitled_prompt_title(
     params: &InstanceParams,
     prompt: &str,
     existing_titles: &[&str],
@@ -1750,7 +1747,7 @@ pub(crate) fn title_from_prompt(prompt: &str, existing_titles: &[&str]) -> Optio
 
 /// Resolve the session title: use the provided title, then an explicit worktree
 /// branch name, then fall back to a random civilization name.
-pub(crate) fn resolve_title(
+pub fn resolve_title(
     title: &str,
     worktree_branch: Option<&str>,
     worktree_enabled: bool,
@@ -1782,7 +1779,7 @@ pub(crate) fn resolve_title(
     Ok(resolved)
 }
 
-pub(crate) fn collect_taken_branches_for_derived_dedupe(
+pub fn collect_taken_branches_for_derived_dedupe(
     existing_branches: &[&str],
     path: &str,
     extra_repo_paths: &[String],
@@ -1846,7 +1843,7 @@ fn resolve_worktree_branch(
 /// `git-check-ref-format(1)`) with '-'. Unlike `branch_name_from_title`
 /// this keeps the user's casing and preserves '/' so `feat/auth`-style
 /// branches survive when the user types them explicitly.
-pub(crate) fn git_sanitize_branch_name(s: &str) -> String {
+pub fn git_sanitize_branch_name(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut last_was_dash = false;
     for ch in s.trim().chars() {
@@ -1950,7 +1947,7 @@ fn expand_ligature(c: char) -> Option<&'static str> {
     })
 }
 
-pub(crate) fn branch_name_from_title(title: &str) -> String {
+pub fn branch_name_from_title(title: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
 
     let mut branch = String::new();
@@ -2809,15 +2806,6 @@ mod tests {
         .unwrap();
         assert_eq!(unmapped.instance.command, "ssh -t host opencode");
         assert_eq!(unmapped.instance.detect_as, "");
-
-        // The bundled agent launches its ACP adapter, so it needs no terminal command.
-        build_instance(
-            custom_agent_params(project.path(), "aoe-agent"),
-            &[],
-            &[],
-            "default",
-        )
-        .expect("the bundled agent builds");
 
         for tool in ["remote-missing", "whitespace-agent"] {
             let Err(err) = build_instance(

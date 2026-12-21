@@ -17,7 +17,12 @@ use tokio::sync::RwLock;
 use crate::acp::dispatch::PromptReceipt;
 use crate::daemon::{CreationPhase, CreationProgress, QueuedPromptEntry};
 use crate::server::session_spawn::{spawn_structured_session, SpawnOutcome, StructuredSessionSpec};
-use crate::session::{Instance, PluginCreateIdempotency};
+use crate::session::{Instance, PluginCreateIdempotency, ScheduledPrompt};
+
+mod scheduled_prompts;
+pub(crate) use scheduled_prompts::{
+    has_due_prompt, ScheduledPromptAction, ScheduledPromptError, DEFERRED_RATE_LIMIT_REPLAY,
+};
 
 /// A create currently being built for a `(plugin_id, idempotency_key)` scope.
 /// Present only between the idempotency claim and the end of the build, so a
@@ -90,16 +95,22 @@ enum IdempotentMatch {
 /// Runs when a mutation did not reach disk: restores the instance, or records a retry.
 type Undo = Box<dyn FnOnce(&mut crate::session::Instance) + Send>;
 
+enum PendingTurnClear {
+    None,
+    Any,
+    Turn(String),
+}
+
 /// The `Instance` fields `mutate_instance_persisted` copies from memory to
 /// disk. Deliberately explicit: the disk write no longer re-runs the caller's
 /// closure, so a field that is not listed here is simply not persisted.
 struct MirroredFields {
-    /// The mutation cleared `pending_initial_turn`, so the disk row must drop it in the same write.
-    pending_turn_cleared: bool,
+    pending_turn_clear: PendingTurnClear,
     /// `(lifecycle_generation, text, error, error_code)` of a failed pending turn; applied
     /// only to a disk row of the same launch and turn.
     pending_turn_failure: Option<(u64, String, String, Option<String>)>,
     queued_prompts: Vec<crate::daemon::QueuedPromptEntry>,
+    scheduled_prompts: Vec<ScheduledPrompt>,
     queued_prompt_next_seq: u64,
     prompt_receipts: Option<IndexMap<String, PromptReceipt>>,
     idle_dormant_since: Option<crate::time::Timestamp>,
@@ -233,9 +244,14 @@ pub(crate) enum PromptAdmission {
 }
 
 #[derive(Clone)]
-struct PendingPromptOutcome {
-    ids: Arc<[String]>,
-    receipt: Option<PromptReceipt>,
+enum PendingPromptOutcome {
+    Ordinary {
+        ids: Arc<[String]>,
+        receipt: Option<PromptReceipt>,
+    },
+    Scheduled {
+        prompt_id: String,
+    },
 }
 
 struct PromptHandoffGuard<'a> {
@@ -253,6 +269,13 @@ impl Drop for PromptHandoffGuard<'_> {
 }
 
 const PROMPT_RECEIPT_CAP: usize = 1_000;
+const SCHEDULED_PROMPT_RECEIPT_PREFIX: &str = "scheduled:";
+
+#[derive(Clone, Copy)]
+enum PromptReceiptScope {
+    Ordinary,
+    Scheduled,
+}
 
 fn prompt_receipt_key(id: &str) -> String {
     use sha2::{Digest, Sha256};
@@ -266,17 +289,22 @@ fn prompt_receipt_key(id: &str) -> String {
     key
 }
 
-fn evict_oldest_settled(receipts: &mut IndexMap<String, PromptReceipt>) {
-    let is_settled = |receipt: &PromptReceipt| {
-        matches!(receipt, PromptReceipt::Delivered | PromptReceipt::Cleared)
+fn evict_oldest_settled(receipts: &mut IndexMap<String, PromptReceipt>, scope: PromptReceiptScope) {
+    let is_settled = |key: &str, receipt: &PromptReceipt| {
+        key.starts_with(SCHEDULED_PROMPT_RECEIPT_PREFIX)
+            == matches!(scope, PromptReceiptScope::Scheduled)
+            && matches!(receipt, PromptReceipt::Delivered | PromptReceipt::Cleared)
     };
-    let settled = receipts.values().filter(|r| is_settled(r)).count();
+    let settled = receipts
+        .iter()
+        .filter(|(key, receipt)| is_settled(key, receipt))
+        .count();
     let mut excess = settled.saturating_sub(PROMPT_RECEIPT_CAP);
     if excess == 0 {
         return;
     }
-    receipts.retain(|_, receipt| {
-        if excess > 0 && is_settled(receipt) {
+    receipts.retain(|key, receipt| {
+        if excess > 0 && is_settled(key, receipt) {
             excess -= 1;
             false
         } else {
@@ -291,6 +319,9 @@ fn prompt_receipt(inst: &Instance, id: &str) -> Option<PromptReceipt> {
         .get(&prompt_receipt_key(id))
         .copied()
 }
+
+/// `error_code` of a plugin turn whose mode is refused: see [`SendTurnError::mode_refusal`].
+const MODE_NOT_APPLIED: &str = "mode_not_applied";
 
 fn has_unconfirmed_queued_prompt(inst: &Instance) -> bool {
     inst.prompt_receipts.is_some()
@@ -336,17 +367,17 @@ pub(crate) enum EditQueuedOutcome {
 /// unit-tested without a live worker.
 fn queue_drain_batch<'a>(
     queue: &'a [crate::daemon::QueuedPromptEntry],
-    profile: &crate::acp::agent_profiles::AgentProfile,
+    execution: &crate::acp::agent_profiles::Execution,
 ) -> (&'a [crate::daemon::QueuedPromptEntry], String) {
     if queue.is_empty() {
         return (&[], String::new());
     }
-    let batch_end = if profile.is_solo_command(&queue[0].text) {
+    let batch_end = if execution.is_solo_command(&queue[0].text) {
         1
     } else {
         queue
             .iter()
-            .position(|e| profile.is_solo_command(&e.text))
+            .position(|e| execution.is_solo_command(&e.text))
             .unwrap_or(queue.len())
     };
     // One turn has one origin, so a message never merges into another sender's.
@@ -512,9 +543,8 @@ pub(crate) enum SendTurnError {
     /// (user-created, another plugin's, or a legacy row). Nothing was
     /// published; no side effects ran.
     NotOwner,
-    /// Pre-publish: the session's persisted explicit mode could not be
-    /// re-asserted before a plugin-delivered turn. The prompt is withheld
-    /// rather than run under an unconfirmed approval posture.
+    /// Pre-publish: the adapter did not confirm the session's persisted
+    /// explicit mode before a plugin-delivered turn, so the prompt is withheld.
     ModeApplication(crate::acp::supervisor::SupervisorError),
     /// Pre-publish: reserving the resume slot failed (includes
     /// `SupervisorError::CapacityFull`). Nothing was published.
@@ -546,6 +576,17 @@ pub(crate) enum SendTurnError {
 }
 
 impl SendTurnError {
+    /// The adapter refused the plugin turn's mode or does not advertise it, or the plugin's
+    /// grants do not cover it, so a retry cannot succeed. A timeout is not a refusal.
+    pub(crate) fn mode_refusal(&self) -> Option<String> {
+        match self {
+            Self::ModeApplication(crate::acp::supervisor::SupervisorError::Acp(
+                crate::acp::acp_client::AcpError::ModeNotApplied(_),
+            )) => Some(self.to_string()),
+            _ => None,
+        }
+    }
+
     /// Whether the prompt reached the transcript before this error.
     pub(crate) fn published(&self) -> bool {
         matches!(
@@ -636,6 +677,15 @@ pub struct AcpDeps {
     pub supervisor: Arc<crate::acp::supervisor::Supervisor<crate::acp::supervisor::ChannelSink>>,
     pub event_store: Arc<crate::acp::event_store::EventStore>,
     pub control_cache: Arc<crate::acp::control_cache::ControlStateCache>,
+}
+
+#[derive(Default)]
+struct SendTurnContext<'a> {
+    classified_as: Option<crate::acp::supervisor::Classified>,
+    observed_stop: Option<Option<crate::process::worker_registry::StopIntent>>,
+    submission: Option<SubmissionHold>,
+    scheduled_prompt_id: Option<&'a str>,
+    reclassify_plugin_turn: bool,
 }
 
 impl SessionService {
@@ -1344,7 +1394,16 @@ impl SessionService {
         id: &str,
         turn: SendTurnRequest<'_>,
     ) -> Result<Option<u64>, SendTurnError> {
-        self.send_classified_turn(caller, id, turn, None).await
+        self.send_turn_inner(
+            caller,
+            id,
+            turn,
+            SendTurnContext {
+                reclassify_plugin_turn: true,
+                ..Default::default()
+            },
+        )
+        .await
     }
 
     /// [`Self::send_turn`] admitting its resume against `observed_stop` (`Some`: the stop
@@ -1359,8 +1418,17 @@ impl SessionService {
         observed_stop: Option<Option<crate::process::worker_registry::StopIntent>>,
         submission: Option<SubmissionHold>,
     ) -> Result<Option<u64>, SendTurnError> {
-        self.send_turn_inner(caller, id, turn, None, observed_stop, submission)
-            .await
+        self.send_turn_inner(
+            caller,
+            id,
+            turn,
+            SendTurnContext {
+                observed_stop,
+                submission,
+                ..Default::default()
+            },
+        )
+        .await
     }
 
     /// [`Self::send_turn`], publishing with `classified_as` when the caller already cut the
@@ -1372,8 +1440,16 @@ impl SessionService {
         turn: SendTurnRequest<'_>,
         classified_as: Option<crate::acp::supervisor::Classified>,
     ) -> Result<Option<u64>, SendTurnError> {
-        self.send_turn_inner(caller, id, turn, classified_as, None, None)
-            .await
+        self.send_turn_inner(
+            caller,
+            id,
+            turn,
+            SendTurnContext {
+                classified_as,
+                ..Default::default()
+            },
+        )
+        .await
     }
 
     async fn send_turn_inner(
@@ -1381,10 +1457,15 @@ impl SessionService {
         caller: &SessionCaller,
         id: &str,
         turn: SendTurnRequest<'_>,
-        classified_as: Option<crate::acp::supervisor::Classified>,
-        observed_stop: Option<Option<crate::process::worker_registry::StopIntent>>,
-        submission: Option<SubmissionHold>,
+        context: SendTurnContext<'_>,
     ) -> Result<Option<u64>, SendTurnError> {
+        let SendTurnContext {
+            classified_as,
+            observed_stop,
+            submission,
+            scheduled_prompt_id,
+            reclassify_plugin_turn,
+        } = context;
         let SendTurnRequest {
             resume_authority,
             text,
@@ -1399,7 +1480,7 @@ impl SessionService {
         use crate::server::acp_reconciler::ResumeTrigger;
         // Ownership gate, before ANY side effect (no wake, resume, publish, or forward for
         // a denied caller).
-        let (acp_mode_id, yolo_mode) = {
+        let (acp_mode_id, yolo_mode, agent_key, profile, project_path) = {
             let instances = self.instances.read().await;
             let Some(inst) = instances.iter().find(|i| i.id == id) else {
                 return Err(SendTurnError::SessionNotFound);
@@ -1412,7 +1493,13 @@ impl SessionService {
             if inst.terminal_handoff.is_some() || !inst.launch_is_finalized() {
                 return Err(SendTurnError::WorkerNotReady);
             }
-            (inst.acp_mode_id.clone(), inst.yolo_mode)
+            (
+                inst.acp_mode_id.clone(),
+                inst.yolo_mode,
+                inst.agent_name.clone().unwrap_or_else(|| inst.tool.clone()),
+                inst.source_profile.clone(),
+                inst.project_path.clone(),
+            )
         };
         if resume_authority == crate::process::worker_registry::ResumeAuthority::Automatic
             && crate::process::worker_registry::stop_requested(id)
@@ -1530,13 +1617,52 @@ impl SessionService {
                 other => Err(SendTurnError::ResumeFailed(other)),
             };
         }
-        // A plugin-delivered turn must run under the session's persisted explicit mode.
-        if matches!(
-            caller,
-            SessionCaller::Plugin { .. } | SessionCaller::PluginMessage { .. }
-        ) {
+        // Classified last, so every other refusal keeps its precedence. Only a turn the plugin
+        // sent (the initial turn, `sessions.turn.send`) without a stored mode, as after an agent
+        // switch, is admitted on the current agent's initial mode as `sessions.create` admits an
+        // omitted mode. A queued row is delivered as a direct prompt is, and a message's admission
+        // is the `session.message` grant, not a mode.
+        let acp_mode_id = match (caller, acp_mode_id) {
+            (SessionCaller::Plugin { plugin_id }, None) if reclassify_plugin_turn => {
+                let plugin_id = plugin_id.clone();
+                let admitted = tokio::task::spawn_blocking(move || {
+                    let config =
+                        crate::session::config::repo_config::resolve_config_with_repo_or_warn(
+                            &profile,
+                            std::path::Path::new(&project_path),
+                        );
+                    let unattended = crate::plugin::registry().get(&plugin_id).is_some_and(|p| {
+                        p.active()
+                            && p.manifest.capabilities.iter().any(|c| {
+                                c.as_str()
+                                    == crate::server::plugin_session_api::CAP_SESSION_UNATTENDED
+                            })
+                    });
+                    crate::plugin::automation_policy::plugin_turn_mode(
+                        &agent_key,
+                        unattended,
+                        &crate::acp::AgentRegistry::with_defaults(),
+                        &config.session,
+                        config.acp.resolved_default_agent(),
+                    )
+                })
+                .await
+                .map_err(|_| SendTurnError::WorkerNotReady)?;
+                admitted.map_err(|reason| {
+                    SendTurnError::ModeApplication(crate::acp::supervisor::SupervisorError::Acp(
+                        crate::acp::acp_client::AcpError::ModeNotApplied(reason),
+                    ))
+                })?
+            }
+            (_, mode) => mode,
+        };
+        // A plugin-delivered turn must run under the session's persisted explicit mode. A queued
+        // row the plugin did not send (`Plugin` without `reclassify_plugin_turn`) is the user's.
+        if matches!(caller, SessionCaller::PluginMessage { .. })
+            || (matches!(caller, SessionCaller::Plugin { .. }) && reclassify_plugin_turn)
+        {
             if let Some(mode_id) = &acp_mode_id {
-                if let Err(e) = self.acp_supervisor.set_mode(id, mode_id).await {
+                if let Err(e) = self.acp_supervisor.set_mode_confirmed(id, mode_id).await {
                     return Err(SendTurnError::ModeApplication(e));
                 }
             }
@@ -1547,10 +1673,10 @@ impl SessionService {
             return Err(SendTurnError::RevivalRefused);
         }
         let mut receiver = None;
-        let profile = match classified_as {
+        let classified = match classified_as {
             // A turn cut for one agent must not reach a worker a resume started as another.
             Some(cut) => {
-                let (client, receiving, epoch) = self
+                let (client, receiving, epoch, pinned) = self
                     .acp_supervisor
                     .classified_receiver(id)
                     .await
@@ -1565,24 +1691,48 @@ impl SessionService {
                     );
                     return Err(SendTurnError::AgentChanged);
                 }
+                // The next drain cuts the rows again against the worker's pin.
+                let pinned = match pinned {
+                    Some(execution) => Some(
+                        self.live_pin(
+                            id,
+                            crate::acp::supervisor::Classified {
+                                agent: receiving.clone(),
+                                execution,
+                            },
+                        )
+                        .await
+                        .execution,
+                    ),
+                    None => None,
+                };
+                if pinned.is_some_and(|pinned| pinned != cut.execution) {
+                    tracing::info!(
+                        target: "acp.queue",
+                        session = %id,
+                        "the ready worker runs another execution; withholding the turn"
+                    );
+                    return Err(SendTurnError::AgentChanged);
+                }
                 receiver = Some((client, receiving, epoch));
-                Some(cut.profile)
+                Some(cut)
             }
-            None => self
-                .agent_profile(id, Some(text))
-                .await
-                .map(|classified| classified.profile),
+            None => self.agent_profile(id, Some(text)).await,
         };
-        let profile = match profile {
-            Some(profile) => profile,
-            None => self.acp_supervisor.profile_for_session(id, text).await,
+        let execution = match (classified, caller.message_origin()) {
+            (Some(classified), Some(_)) => self.plugin_message_execution(id, classified).await,
+            (Some(classified), None) => classified.execution,
+            (None, _) => self.acp_supervisor.execution_for_session(id, text).await,
         };
+        let reset_yolo_mode_id = execution.yolo_mode_id.clone();
         let receipt_ids: Arc<[String]> = Arc::from(prompt_ids.as_slice());
-        let _handoff;
-        if !prompt_ids.is_empty() {
+        if !prompt_ids.is_empty() || scheduled_prompt_id.is_some() {
             self.flush_prompt_outcome(id)
                 .await
                 .map_err(|_| SendTurnError::PromptReceipt { published: false })?;
+        }
+        let _handoff;
+        if !prompt_ids.is_empty() {
             self.active_prompt_handoffs
                 .lock()
                 .insert(id.to_owned(), Arc::clone(&receipt_ids));
@@ -1591,6 +1741,16 @@ impl SessionService {
                 session_id: id,
             };
             self.persist_prompt_receipts(id, &prompt_ids, Some(PromptReceipt::DeliveryUnknown))
+                .await
+                .map_err(|_| SendTurnError::PromptReceipt { published: false })?;
+        }
+        if let Some(prompt_id) = scheduled_prompt_id {
+            if self.work.shutdown.is_cancelled() {
+                return Err(SendTurnError::WorkerNotReady);
+            }
+            // Claim only after the worker is ready. A crash after this point
+            // leaves an unconfirmed handoff for manual review.
+            self.claim_scheduled_delivery(id, prompt_id)
                 .await
                 .map_err(|_| SendTurnError::PromptReceipt { published: false })?;
         }
@@ -1615,7 +1775,7 @@ impl SessionService {
                     origin_plugin: caller.message_origin().map(str::to_string),
                     origin_session: origin_session
                         .or_else(|| caller.origin_session().map(str::to_string)),
-                    classified_as: Some(profile),
+                    classified_as: Some(execution),
                 },
             )
             .await;
@@ -1674,12 +1834,12 @@ impl SessionService {
                     }
                 },
                 crate::acp::supervisor::PromptDisposition::ResetContext => match &receiver {
-                    Some((client, agent, _)) => {
+                    Some((client, _, _)) => {
                         self.acp_supervisor
                             .reset_client_context(
                                 client,
                                 id,
-                                agent,
+                                reset_yolo_mode_id.as_deref(),
                                 text,
                                 acp_mode_id.as_deref(),
                                 yolo_mode,
@@ -1705,7 +1865,11 @@ impl SessionService {
             }
         }
         use crate::acp::supervisor::SupervisorError;
-        if !receipt_ids.is_empty()
+        let pending = if let Some(prompt_id) = scheduled_prompt_id {
+            outcome.is_ok().then(|| PendingPromptOutcome::Scheduled {
+                prompt_id: prompt_id.to_owned(),
+            })
+        } else if !receipt_ids.is_empty()
             && !matches!(
                 outcome,
                 Err(SupervisorError::Acp(
@@ -1713,16 +1877,18 @@ impl SessionService {
                 ))
             )
         {
+            Some(PendingPromptOutcome::Ordinary {
+                ids: receipt_ids,
+                receipt: outcome.is_ok().then_some(PromptReceipt::Delivered),
+            })
+        } else {
+            None
+        };
+        if let Some(pending) = pending {
             self.pending_prompt_outcomes
                 .lock()
                 .expect("pending prompt outcomes mutex poisoned")
-                .insert(
-                    id.to_string(),
-                    PendingPromptOutcome {
-                        ids: receipt_ids,
-                        receipt: outcome.is_ok().then_some(PromptReceipt::Delivered),
-                    },
-                );
+                .insert(id.to_string(), pending);
             // A confirmed handoff stands while the reconciler retries the receipt write.
             if self.flush_prompt_outcome(id).await.is_err() && outcome.is_err() {
                 return Err(SendTurnError::PromptReceipt { published: true });
@@ -1781,7 +1947,7 @@ impl SessionService {
                 .insert(pending);
         });
         let claim = self
-            .mutate_instance_persisted_with(id, false, |inst| {
+            .mutate_instance_persisted_with(id, |inst, _| {
                 (
                     !std::mem::replace(&mut inst.default_instructions_sent, true),
                     Some(record_pending),
@@ -1832,7 +1998,7 @@ impl SessionService {
             .contains(id);
         if pending
             && matches!(
-                self.mutate_instance_persisted_with(id, false, |inst| {
+                self.mutate_instance_persisted_with(id, |inst, _| {
                     inst.default_instructions_sent = true;
                     ((), None)
                 })
@@ -2086,7 +2252,7 @@ impl SessionService {
         );
         let code = error
             .downcast_ref::<TerminalPromptBlocker>()
-            .map(|blocker| blocker.code());
+            .map(|blocker| blocker.code().as_str());
         if matches!(
             code,
             Some("agent_folder_not_trusted" | "agent_folder_trust_refused")
@@ -2111,7 +2277,7 @@ impl SessionService {
     ) {
         let (waited, text) = (waited.clone(), text.to_string());
         let outcome = self
-            .mutate_instance_persisted_with(&waited.id.clone(), false, move |inst| {
+            .mutate_instance_persisted_with(&waited.id.clone(), move |inst, _| {
                 let same = inst.lifecycle_generation == waited.lifecycle_generation
                     && inst.title == waited.title
                     && inst.tool == waited.tool;
@@ -2142,7 +2308,7 @@ impl SessionService {
     /// the turn cannot be published twice concurrently and a direct prompt
     /// cannot decide its own disposition mid-delivery. A delivery failure
     /// leaves the field set; the reconciler tick retries once the worker is
-    /// live. Clearing writes memory first,
+    /// live, except after a mode refusal, which sets the turn's `error`. Clearing writes memory first,
     /// then disk: a crash (or failed persist) between the forward and the
     /// disk clear re-delivers after restart, which is the documented
     /// at-least-once contract.
@@ -2246,6 +2412,21 @@ impl SessionService {
                     inst.abandon_first_turn_handoff(&turn_key);
                 }
             }
+            if let Some(reason) = e.mode_refusal() {
+                tracing::warn!(target: "acp.supervisor", session = %id, "pending initial turn refused: {reason}");
+                self.mutate_instance_persisted(id, move |inst| {
+                    if let Some(turn) = inst
+                        .pending_initial_turn
+                        .as_mut()
+                        .filter(|turn| turn.key() == turn_key)
+                    {
+                        turn.error = Some(reason);
+                        turn.error_code = Some(MODE_NOT_APPLIED.to_string());
+                    }
+                })
+                .await;
+                return;
+            }
             tracing::warn!(
                 target: "acp.supervisor",
                 session = %id,
@@ -2303,20 +2484,15 @@ impl SessionService {
         attachments: Vec<crate::daemon::PromptAttachmentRef>,
         origin: crate::daemon::PromptOrigin,
     ) {
-        let turn = crate::session::PendingInitialTurn {
-            text,
-            attachments,
-            synthesized: true,
-            error: None,
-            error_code: None,
-            id: crate::session::PendingInitialTurn::fresh_id(),
-            origin,
-            origin_session: None,
-        };
+        let turn = crate::session::PendingInitialTurn::continuation(text, attachments, origin);
         let profile = {
             let mut instances = self.instances.write().await;
             match instances.iter_mut().find(|i| i.id == id) {
-                Some(inst) if inst.pending_initial_turn.is_none() => {
+                Some(inst)
+                    if inst.pending_initial_turn.as_ref().is_none_or(|turn| {
+                        turn.error_code.as_deref() == Some(DEFERRED_RATE_LIMIT_REPLAY)
+                    }) =>
+                {
                     inst.pending_initial_turn = Some(turn.clone());
                     self.invalidate_disk_snapshots();
                     inst.source_profile.clone()
@@ -2374,8 +2550,9 @@ impl SessionService {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
             let outcome = self
-                .mutate_instance_persisted_with(id, true, |inst| {
+                .mutate_instance_persisted_with(id, |inst, clear| {
                     inst.pending_initial_turn = None;
+                    *clear = PendingTurnClear::Any;
                     ((), None)
                 })
                 .await;
@@ -2418,7 +2595,7 @@ impl SessionService {
         T: Send + 'static,
         F: FnOnce(&mut crate::session::Instance) -> T,
     {
-        self.mutate_instance_persisted_with(id, false, |inst| (mutate(inst), None))
+        self.mutate_instance_persisted_with(id, |inst, _| (mutate(inst), None))
             .await
             .map(|(result, _persisted)| result)
     }
@@ -2427,17 +2604,14 @@ impl SessionService {
     /// whether the write reached disk. When it did not, the `Undo` the closure returned
     /// runs before the persist lock is released, so memory matches the durable state (or the
     /// hook records why it does not).
-    /// `clear_pending_turn_on_disk` drops `pending_initial_turn` from the disk row in the
-    /// same write, regardless of what memory held.
     async fn mutate_instance_persisted_with<T, F>(
         self: &Arc<Self>,
         id: &str,
-        clear_pending_turn_on_disk: bool,
         mutate: F,
     ) -> Option<(T, Result<(), QueuePersistFailed>)>
     where
         T: Send + 'static,
-        F: FnOnce(&mut crate::session::Instance) -> (T, Option<Undo>),
+        F: FnOnce(&mut crate::session::Instance, &mut PendingTurnClear) -> (T, Option<Undo>),
     {
         let persist_lock = self.persist_lock(id).await;
         let ordered = persist_lock.lock_owned().await;
@@ -2450,14 +2624,15 @@ impl SessionService {
                 _ordered: ordered,
                 _reload: reload,
             };
-            let (r, undo) = mutate(inst);
+            let mut pending_turn_clear = PendingTurnClear::None;
+            let (r, undo) = mutate(inst, &mut pending_turn_clear);
             self.invalidate_disk_snapshots();
             (
                 inst.source_profile.clone(),
                 r,
                 undo,
                 MirroredFields {
-                    pending_turn_cleared: clear_pending_turn_on_disk,
+                    pending_turn_clear,
                     pending_turn_failure: inst.pending_initial_turn.as_ref().and_then(|turn| {
                         let error = turn.error.clone()?;
                         Some((
@@ -2468,6 +2643,7 @@ impl SessionService {
                         ))
                     }),
                     queued_prompts: inst.queued_prompts.clone(),
+                    scheduled_prompts: inst.scheduled_prompts.clone(),
                     queued_prompt_next_seq: inst.queued_prompt_next_seq,
                     prompt_receipts: inst.prompt_receipts.clone(),
                     idle_dormant_since: inst.idle_dormant_since,
@@ -2488,7 +2664,13 @@ impl SessionService {
                 Ok(storage) => storage
                     .update(|instances, _groups| {
                         if let Some(inst) = instances.iter_mut().find(|i| i.id == id_persist) {
-                            if mirrored.pending_turn_cleared {
+                            let clear_pending = match &mirrored.pending_turn_clear {
+                                PendingTurnClear::None => false,
+                                PendingTurnClear::Any => true,
+                                PendingTurnClear::Turn(id) => inst.pending_initial_turn.as_ref()
+                                    .is_some_and(|turn| &turn.id == id),
+                            };
+                            if clear_pending {
                                 inst.pending_initial_turn = None;
                             }
                             if let Some((generation, text, error, code)) = mirrored.pending_turn_failure
@@ -2505,6 +2687,7 @@ impl SessionService {
                                 }
                             }
                             inst.queued_prompts = mirrored.queued_prompts;
+                            inst.scheduled_prompts = mirrored.scheduled_prompts;
                             inst.queued_prompt_next_seq = mirrored.queued_prompt_next_seq;
                             inst.prompt_receipts = mirrored.prompt_receipts;
                             inst.idle_dormant_since = mirrored.idle_dormant_since;
@@ -2623,10 +2806,7 @@ impl SessionService {
         supersede_pending_turn: bool,
     ) -> Result<Option<QueuedPromptEntry>, QueuePersistFailed> {
         let outcome = self
-            .mutate_instance_persisted_with(id, supersede_pending_turn, move |inst| {
-                let continuation = supersede_pending_turn
-                    .then(|| inst.pending_initial_turn.take())
-                    .flatten();
+            .mutate_instance_persisted_with(id, move |inst, clear| {
                 let previous_row = inst
                     .queued_prompts
                     .iter()
@@ -2634,6 +2814,27 @@ impl SessionService {
                     .cloned();
                 let previous_seq = inst.queued_prompt_next_seq;
                 let entry = enqueue_row(inst, prompt_id, text, attachments, origin_device, sender);
+                let continuation = if supersede_pending_turn {
+                    *clear = PendingTurnClear::Any;
+                    inst.pending_initial_turn.take()
+                } else if previous_row.is_none() {
+                    let superseded = inst
+                        .pending_initial_turn
+                        .as_ref()
+                        .and_then(|turn| turn.acp_restart_limit_at_ms().map(|limit| (turn, limit)))
+                        .filter(|(_, limit)| {
+                            crate::time::Timestamp::parse_rfc3339(&entry.created_at)
+                                .is_ok_and(|at| at.as_millis() > *limit)
+                        });
+                    if let Some((turn, _)) = superseded {
+                        *clear = PendingTurnClear::Turn(turn.id.clone());
+                        inst.pending_initial_turn.take()
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 let row_id = entry.id.clone();
                 let undo: Undo = Box::new(move |inst| {
                     match previous_row {
@@ -2694,7 +2895,7 @@ impl SessionService {
             return EditQueuedOutcome::PersistFailed;
         }
         let outcome = self
-            .mutate_instance_persisted_with(id, false, move |inst| {
+            .mutate_instance_persisted_with(id, move |inst, _| {
                 if prompt_receipt(inst, &prompt_id) == Some(PromptReceipt::DeliveryUnknown)
                     && inst.queued_prompts.iter().any(|row| row.id == prompt_id)
                 {
@@ -2837,12 +3038,15 @@ impl SessionService {
             return flush.map(|()| None);
         };
         if let Err(error) = flush {
-            let receipt = self
-                .pending_prompt_outcome(id)
-                .filter(|pending| pending.ids.iter().any(|pid| pid == prompt_id))
-                .and_then(|pending| pending.receipt)
-                .ok_or(error)?;
-            return Ok(Some(PromptAdmission::Recorded(receipt)));
+            return match self.pending_prompt_outcome(id) {
+                Some(PendingPromptOutcome::Ordinary {
+                    ids,
+                    receipt: Some(receipt),
+                }) if ids.iter().any(|pid| pid == prompt_id) => {
+                    Ok(Some(PromptAdmission::Recorded(receipt)))
+                }
+                _ => Err(error),
+            };
         }
         Ok(self.prompt_admission(id, prompt_id).await)
     }
@@ -2858,10 +3062,15 @@ impl SessionService {
     /// Retry a known outcome under the caller's submission guard.
     async fn flush_prompt_outcome(self: &Arc<Self>, id: &str) -> Result<(), QueuePersistFailed> {
         if let Some(outcome) = self.pending_prompt_outcome(id) {
-            let retired = self
-                .persist_prompt_receipts(id, &outcome.ids, outcome.receipt)
-                .await?;
-            self.delete_queued_attachments(id, retired);
+            match outcome {
+                PendingPromptOutcome::Ordinary { ids, receipt } => {
+                    let retired = self.persist_prompt_receipts(id, &ids, receipt).await?;
+                    self.delete_queued_attachments(id, retired);
+                }
+                PendingPromptOutcome::Scheduled { prompt_id } => {
+                    self.settle_scheduled_prompt(id, &prompt_id).await?;
+                }
+            }
             self.pending_prompt_outcomes
                 .lock()
                 .expect("pending prompt outcomes mutex poisoned")
@@ -2902,7 +3111,7 @@ impl SessionService {
             return Ok(vec![]);
         }
         let outcome = self
-            .mutate_instance_persisted_with(id, false, |inst| {
+            .mutate_instance_persisted_with(id, |inst, _| {
                 let prior_queue = inst.queued_prompts.clone();
                 let prior_receipts = inst.prompt_receipts.clone();
                 let receipts = inst.prompt_receipts.get_or_insert_with(IndexMap::new);
@@ -2920,7 +3129,7 @@ impl SessionService {
                         }
                     }
                 }
-                evict_oldest_settled(receipts);
+                evict_oldest_settled(receipts, PromptReceiptScope::Ordinary);
                 if receipts.is_empty() {
                     inst.prompt_receipts = None;
                 }
@@ -3289,8 +3498,9 @@ impl SessionService {
         let Some(classified) = self.agent_profile(id, None).await else {
             return;
         };
-        let (sub, combined) = queue_drain_batch(&queue, classified.profile);
-        if classified.profile.is_clear_command(&combined) && control.has_active_background_agent() {
+        let (sub, combined) = queue_drain_batch(&queue, &classified.execution);
+        if classified.execution.is_clear_command(&combined) && control.has_active_background_agent()
+        {
             return;
         }
         let caller = match &sub[0].origin_plugin {
@@ -3352,6 +3562,20 @@ impl SessionService {
             )
             .await
         {
+            if let Some(reason) = e.mode_refusal() {
+                // A retry cannot succeed. Retire the rows only once the rejection is stored, so
+                // the prompt text survives a failed write and the next drain retries.
+                tracing::warn!(target: "acp.queue", session = %id, "queued prompts refused: {reason}");
+                if self.acp_supervisor.publish_prompt_rejected(
+                    id,
+                    MODE_NOT_APPLIED,
+                    combined,
+                    &attachments,
+                ) {
+                    let _ = self.clear_prompt_ids(id, &sent_ids).await;
+                }
+                return;
+            }
             if !matches!(e, SendTurnError::AgentChanged) {
                 tracing::warn!(target: "acp.queue", session = %id, "queue drain delivery failed: {e}");
             }
@@ -3591,13 +3815,13 @@ impl SessionService {
     async fn is_solo_command(&self, id: &str, text: &str) -> bool {
         self.agent_profile(id, Some(text))
             .await
-            .is_some_and(|classified| classified.profile.is_solo_command(text))
+            .is_some_and(|classified| classified.execution.is_solo_command(text))
     }
 
-    /// The agent and profile that classify the session's prompts: its worker's agent, else the
+    /// The agent and execution that classify the session's prompts: its worker's agent, else the
     /// agent its next spawn picks. Queue boundaries, solo-command holds, publication and the advertised
-    /// aliases share this identity. Given `text` that cannot match a declared reset alias, a
-    /// worker's profile skips the configuration read. `None` for an unknown session.
+    /// aliases share this identity. Given `text` that is not a slash command, a worker's execution
+    /// skips the configuration read. `None` for an unknown session.
     pub(crate) async fn agent_profile(
         &self,
         id: &str,
@@ -3616,21 +3840,71 @@ impl SessionService {
                 std::path::PathBuf::from(&inst.project_path),
             )
         };
+        if let Some(pinned) = self.acp_supervisor.pinned(id).await {
+            if text.is_some_and(|t| !crate::acp::agent_profiles::could_be_declared_alias(t)) {
+                return Some(pinned);
+            }
+            return Some(pinned.live(&source_profile, &project_path).await);
+        }
         let agent = match self.acp_supervisor.worker_agent_key(id).await {
             Some(key)
                 if text
                     .is_some_and(|t| !crate::acp::agent_profiles::could_be_declared_alias(t)) =>
             {
-                let profile = crate::acp::agent_profiles::resolve(&key);
+                let execution = crate::acp::agent_profiles::resolve(&key).execution.clone();
                 return Some(Classified {
                     agent: key,
-                    profile,
+                    execution,
                 });
             }
             Some(key) => SessionAgent::Worker(key),
             None => next,
         };
         Some(agent.classify(&source_profile, &project_path).await)
+    }
+
+    /// `pinned` under the session's configuration, as [`Self::agent_profile`] reads a pin.
+    /// A plugin's message resets only with an alias core itself drives for the agent; a
+    /// declared alias reaches the agent as text.
+    async fn plugin_message_execution(
+        &self,
+        id: &str,
+        classified: crate::acp::supervisor::Classified,
+    ) -> crate::acp::agent_profiles::Execution {
+        let config = {
+            let instances = self.instances.read().await;
+            instances.iter().find(|i| i.id == id).map(|inst| {
+                (
+                    inst.source_profile.clone(),
+                    std::path::PathBuf::from(&inst.project_path),
+                )
+            })
+        };
+        let Some((profile, project_path)) = config else {
+            let core = &crate::acp::agent_profiles::resolve(&classified.agent).execution;
+            return classified.execution.resets_only_as(core);
+        };
+        classified.for_plugin_message(&profile, &project_path).await
+    }
+
+    async fn live_pin(
+        &self,
+        id: &str,
+        pinned: crate::acp::supervisor::Classified,
+    ) -> crate::acp::supervisor::Classified {
+        let config = {
+            let instances = self.instances.read().await;
+            instances.iter().find(|i| i.id == id).map(|inst| {
+                (
+                    inst.source_profile.clone(),
+                    std::path::PathBuf::from(&inst.project_path),
+                )
+            })
+        };
+        match config {
+            Some((profile, project_path)) => pinned.live(&profile, &project_path).await,
+            None => pinned,
+        }
     }
 
     /// The session's container is gone, so it waits for an explicit start or for the container
@@ -3817,14 +4091,15 @@ impl TerminalPromptBlocker {
             .then_some(Self::DeclaredBlock)
     }
 
-    pub(crate) fn code(self) -> &'static str {
+    pub(crate) fn code(self) -> crate::daemon::ApiErrorCode {
+        use crate::daemon::ApiErrorCode;
         match self {
-            Self::FolderNotTrusted => "agent_folder_not_trusted",
-            Self::FolderTrustRefused => "agent_folder_trust_refused",
-            Self::BypassNotAccepted => "agent_bypass_not_accepted",
-            Self::AgentWaiting => "agent_waiting",
-            Self::InputLineBusy => crate::daemon::ApiErrorCode::InputLineBusy.as_str(),
-            Self::DeclaredBlock => crate::daemon::ApiErrorCode::AgentBlocked.as_str(),
+            Self::FolderNotTrusted => ApiErrorCode::AgentFolderNotTrusted,
+            Self::FolderTrustRefused => ApiErrorCode::AgentFolderTrustRefused,
+            Self::BypassNotAccepted => ApiErrorCode::AgentBypassNotAccepted,
+            Self::AgentWaiting => ApiErrorCode::AgentWaiting,
+            Self::InputLineBusy => ApiErrorCode::InputLineBusy,
+            Self::DeclaredBlock => ApiErrorCode::AgentBlocked,
         }
     }
 }
@@ -3981,15 +4256,13 @@ fn wait_for_terminal_agent(instance: &Instance, budget: std::time::Duration) -> 
         // The wait reads the pane until the box clears, so a declared dialog that appears
         // during it is refused on that same read instead of after the box is already clear.
         let declarations = (!blocked.is_empty())
-            .then_some(|screen: &str| TerminalPromptBlocker::declared(&blocked, screen).is_some());
+            .then_some(|screen: &str| TerminalPromptBlocker::declared(&blocked, screen));
         match instance.wait_for_input_line_unless(&tmux, &pane, remaining, declarations) {
             crate::tmux::InputLineWait::Cleared => {}
             crate::tmux::InputLineWait::Busy => {
                 return Err(TerminalPromptBlocker::InputLineBusy.into())
             }
-            crate::tmux::InputLineWait::Blocked => {
-                return Err(TerminalPromptBlocker::DeclaredBlock.into())
-            }
+            crate::tmux::InputLineWait::Blocked(blocker) => return Err(blocker.into()),
             crate::tmux::InputLineWait::Unreadable => {
                 anyhow::bail!("the agent's pane could not be read, so the prompt was not typed")
             }
@@ -4357,7 +4630,7 @@ fn spec_payload_hash(spec: &StructuredSessionSpec) -> String {
     );
     field(
         "acp_mode_id",
-        spec.acp_mode_id.as_deref().unwrap_or_default(),
+        spec.requested_mode_id.as_deref().unwrap_or_default(),
     );
     field("view", &format!("{:?}", spec.view));
     field("agent_name", spec.agent_name.as_deref().unwrap_or_default());
@@ -4739,6 +5012,7 @@ mod tests {
             parent_session_id: None,
             mcp_access: None,
             acp_mode_id: None,
+            requested_mode_id: None,
             view: crate::session::View::Structured,
             agent_name: Some("claude".to_string()),
             agent_model: None,
@@ -5017,6 +5291,22 @@ mod tests {
             "the initial turn is part of the request identity"
         );
 
+        let mut moded = test_spec();
+        moded.requested_mode_id = Some("plan".into());
+        assert_ne!(
+            a,
+            spec_payload_hash(&moded),
+            "the requested mode is part of the request identity"
+        );
+        moded.acp_mode_id = Some("derived".into());
+        let mut moded_other = test_spec();
+        moded_other.requested_mode_id = Some("plan".into());
+        assert_eq!(
+            spec_payload_hash(&moded),
+            spec_payload_hash(&moded_other),
+            "the derived mode is not part of the request identity"
+        );
+
         let mut pulling = test_spec();
         pulling.pull_latest_image = true;
         assert_ne!(
@@ -5221,6 +5511,54 @@ mod tests {
             ),
         )
         .unwrap();
+    }
+
+    /// A custom agent's configured reset alias reaches a worker launched through its own command:
+    /// the daemon drives that reset itself. A worker a plugin row launched keeps its pin.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_custom_agent_alias_configured_while_it_runs_resets() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let id = "bridge-runs";
+        let service = crate::server::test_support::build_test_app_state(vec![structured_idle_row(
+            id, "bridge",
+        )])
+        .session_service
+        .clone();
+        service
+            .acp_supervisor
+            .test_insert_worker_cmd_recording(id)
+            .await;
+        let _live = save_agent_record(id, "bridge", true);
+        let mut pin = crate::acp::agent_profiles::resolve("bridge")
+            .execution
+            .clone();
+        pin.compact_aliases = vec!["/squash".into()];
+        declare_custom_reset("/new");
+        let pin_with = |own_command| crate::acp::agent_profiles::Execution {
+            own_command,
+            ..pin.clone()
+        };
+        service
+            .acp_supervisor
+            .test_pin(id, "bridge", pin_with(false))
+            .await;
+        assert!(!service.is_solo_command(id, "/new").await);
+        service
+            .acp_supervisor
+            .test_pin(id, "bridge", pin_with(true))
+            .await;
+        assert!(service.is_solo_command(id, "/new").await);
+        let classified = service.agent_profile(id, Some("/new")).await.unwrap();
+        assert!(classified.execution.drives_reset("/new"));
+        // The pinned compact alias survives the overlay.
+        assert!(classified.execution.is_compact_command("/squash"));
+        let executed = service
+            .acp_supervisor
+            .execution_for_session(id, "/new")
+            .await;
+        assert!(executed.drives_reset("/new"));
+        crate::process::worker_registry::delete(id).ok();
     }
 
     fn persisted_queue_service(row: Instance) -> Arc<SessionService> {
@@ -5440,28 +5778,56 @@ mod tests {
     async fn the_queue_drain_keeps_a_custom_reset_as_its_own_turn() {
         let _home = crate::session::test_support::isolate_app_dir();
         declare_custom_reset("/new");
-        // (session, queued rows, worker commands, rows left queued)
-        let cases: [(&str, &[&str], &[&str], &[&str]); 2] = [
+        // (session, queued rows, sending plugin, worker commands, rows left queued)
+        let cases: [(&str, &[&str], Option<&str>, &[&str], &[&str]); 4] = [
             (
                 "text-first",
                 &["first", "/new", "after"],
+                None,
                 &["prompt"],
                 &["/new", "after"],
             ),
             (
                 "reset-first",
                 &["/new", "after"],
+                None,
                 &["reset_session"],
                 &["after"],
             ),
+            // A plugin's message resets with core's `/clear` but not with a declared `/reset`.
+            (
+                "plugin-core",
+                &["/clear"],
+                Some("cron"),
+                &["reset_session"],
+                &[],
+            ),
+            (
+                "plugin-declared",
+                &["/reset"],
+                Some("cron"),
+                &["prompt"],
+                &[],
+            ),
         ];
-        for (id, queued, commands, left) in cases {
+        for (id, queued, plugin, commands, left) in cases {
             let service = persisted_queue_service(structured_idle_row(id, "claude"));
             let recorded = service
                 .acp_supervisor
                 .test_insert_worker_cmd_recording(id)
                 .await;
-            let _live = save_agent_record(id, "bridge", true);
+            let agent = if plugin.is_some() { "claude" } else { "bridge" };
+            let _live = save_agent_record(id, agent, true);
+            if plugin.is_some() {
+                let mut declared = crate::acp::agent_profiles::resolve("claude")
+                    .execution
+                    .clone();
+                declared.clear_aliases.push("/reset".into());
+                service
+                    .acp_supervisor
+                    .test_pin(id, "claude", declared)
+                    .await;
+            }
             for (n, text) in queued.iter().enumerate() {
                 service
                     .enqueue_prompt(
@@ -5470,7 +5836,10 @@ mod tests {
                         text.to_string(),
                         Vec::new(),
                         None,
-                        QueueSender::default(),
+                        QueueSender {
+                            plugin: plugin.map(str::to_string),
+                            ..QueueSender::default()
+                        },
                     )
                     .await
                     .unwrap();
@@ -5592,6 +5961,53 @@ mod tests {
             assert_eq!(rows[0].text, "after");
             crate::process::worker_registry::delete(id).unwrap();
         }
+    }
+
+    /// A batch cut with one execution is withheld from a worker pinned with another, so the
+    /// drain leaves its rows queued and cuts them again against the pin.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_turn_cut_with_one_execution_is_withheld_from_a_worker_pinned_with_another() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let id = "pinned-reset";
+        let service = crate::server::test_support::build_test_app_state(vec![structured_idle_row(
+            id, "claude",
+        )])
+        .session_service
+        .clone();
+        let recorded = service
+            .acp_supervisor
+            .test_insert_worker_cmd_recording(id)
+            .await;
+        let _live = save_agent_record(id, "claude", true);
+        let core = crate::acp::agent_profiles::resolve("claude")
+            .execution
+            .clone();
+        let mut pin = core.clone();
+        pin.clear_aliases = vec!["/reset".into()];
+        service.acp_supervisor.test_pin(id, "claude", pin).await;
+        let cut = crate::acp::supervisor::Classified {
+            agent: "claude".into(),
+            execution: core,
+        };
+        let request = SendTurnRequest {
+            resume_authority: crate::process::worker_registry::ResumeAuthority::Automatic,
+            text: "/reset",
+            attachments: &[],
+            woke_idle_dormant: false,
+            prompt_ids: Vec::new(),
+            synthesized: false,
+            origin_session: None,
+            no_revive: false,
+            origin: crate::daemon::PromptOrigin::Unknown,
+        };
+        let outcome = service
+            .send_classified_turn(&SessionCaller::User, id, request, Some(cut))
+            .await;
+        assert!(matches!(outcome, Err(SendTurnError::AgentChanged)));
+        service.acp_supervisor.test_flush_worker_commands(id).await;
+        assert!(recorded.lock().unwrap().is_empty());
+        crate::process::worker_registry::delete(id).ok();
     }
 
     #[tokio::test]
@@ -6265,7 +6681,7 @@ mod tests {
             // A first read loads the detection manifest; the budget measures only the wait.
             let _ =
                 inst.input_line_in(&session, &pane_id, &crate::tmux::TmuxCommandDeadline::new());
-            let no_blockers: Option<fn(&str) -> bool> = None;
+            let no_blockers: Option<fn(&str) -> Option<()>> = None;
             let got = inst.wait_for_input_line_unless(
                 &session,
                 &pane_id,
@@ -6960,6 +7376,106 @@ blocked_markers = ["reached the concurrent session limit"]
             pane_text(&pane)
         );
         assert!(!crate::tmux::utils::strip_ansi(&pane_text(&pane)).contains("hello"));
+    }
+
+    /// A later message is not typed into Claude's trust question, where Enter exits it. A screen
+    /// that only quotes the question, or one still loading, gets the message.
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial]
+    async fn a_live_send_is_refused_only_in_front_of_the_trust_question() {
+        use crate::server::api::sessions::{send_terminal_message, SendKeysError, SendPane};
+        if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let dir = tempfile::tempdir().unwrap();
+        let rule = "────────";
+        let quoted = format!("{TRUST_DIALOG_CAPTURE}{rule}\n❯ \n{rule}\n");
+        for (case, screen, shown, refused) in [
+            (
+                "asked",
+                TRUST_DIALOG_CAPTURE,
+                "Yes, I trust this folder",
+                true,
+            ),
+            ("quoted", quoted.as_str(), rule, false),
+            ("slow", "loading\n", "loading", false),
+        ] {
+            let id = format!("sess-trust-{case}");
+            let mut inst = terminal_turn_instance(&id, &format!("term-trust-{case}"), "unused");
+            inst.tool = "claude".into();
+            crate::server::test_support::seed_instances_on_disk_for_test(
+                &inst.source_profile,
+                vec![inst.clone()],
+            );
+            let file = dir.path().join(case);
+            std::fs::write(&file, screen).unwrap();
+            let script = format!("cat '{}'; exec cat", file.display());
+            let pane = start_terminal_pane(&inst, &script, false);
+            wait_for_pane(&pane, |screen| screen.contains(shown));
+            let state = crate::server::test_support::build_test_app_state(vec![inst]);
+            crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+            let service = &state.session_service;
+            let message = "hello".to_string();
+            let sent =
+                send_terminal_message(service, &id, message, false, false, SendPane::LIVE).await;
+
+            if refused {
+                assert!(matches!(
+                    sent.map_err(|e| e.error),
+                    Err(SendKeysError::FirstRunDialog(
+                        TerminalPromptBlocker::FolderNotTrusted
+                    ))
+                ));
+                assert!(!pane_text(&pane).contains("hello"), "{case}");
+            } else {
+                assert!(sent.is_ok(), "{case}: {}", pane_text(&pane));
+                wait_for_pane(&pane, |screen| screen.contains("hello"));
+            }
+        }
+    }
+
+    /// The question can come after the readiness wait too, while the send waits for the box.
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial]
+    async fn a_trust_question_during_the_input_line_wait_refuses_the_send() {
+        use crate::server::api::sessions::{send_terminal_message, SendKeysError, SendPane};
+        if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let mut inst = terminal_turn_instance("sess-late-trust", "term-late-trust", "unused");
+        inst.tool = "claude".into();
+        crate::server::test_support::seed_instances_on_disk_for_test(
+            &inst.source_profile,
+            vec![inst.clone()],
+        );
+        let pane = start_terminal_pane(&inst, INPUT_BOX_SCRIPT, false);
+        let pane_id = type_draft(&pane, "half typed");
+        let state = crate::server::test_support::build_test_app_state(vec![inst]);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+        let tty = crate::tmux::test_helpers::pane_field(pane.name(), "#{pane_tty}");
+        let session = crate::tmux::Session::from_name(pane.name());
+        crate::tmux::test_helpers::on_draft_seen(&pane_id, move || {
+            std::fs::write(tty, format!("\x1b[2J\x1b[H{TRUST_DIALOG_CAPTURE}")).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !session.capture_pane(20).unwrap().contains("Yes, I trust") {
+                assert!(std::time::Instant::now() < deadline, "the question shows");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        });
+        let service = &state.session_service;
+        let message = "hello".to_string();
+        let id = "sess-late-trust";
+        let sent = send_terminal_message(service, id, message, false, false, SendPane::LIVE).await;
+        assert!(matches!(
+            sent.map_err(|e| e.error),
+            Err(SendKeysError::FirstRunDialog(_))
+        ));
     }
 
     /// The failure write holds the reload gate through persistence, so a
@@ -8090,48 +8606,95 @@ blocked_markers = ["reached the concurrent session limit"]
         );
     }
 
-    /// A session-sent row drained on a plugin-created session keeps the creator's caller (mode
-    /// reassertion) while the sender is still recorded.
+    /// On a plugin-created session, only a row a plugin queued is held to the stored mode; a
+    /// row without `origin_plugin` (the user's, or a session's) is delivered as an ordinary
+    /// prompt. The sender is recorded either way.
     #[tokio::test]
     #[serial_test::serial]
-    async fn draining_a_session_row_keeps_the_creator_caller() {
+    async fn only_a_plugin_queued_row_reasserts_the_stored_mode() {
         let _home = crate::session::test_support::isolate_app_dir();
-        let id = "session-sender-plugin-drain";
+        for (n, (plugin, reasserts)) in [(None, false), (Some("cron"), true)]
+            .into_iter()
+            .enumerate()
+        {
+            let id = &format!("session-sender-plugin-drain-{n}");
+            let mut row = structured_idle_row(id, "claude");
+            row.created_by_plugin = Some("cron".into());
+            row.acp_mode_id = Some("plan".into());
+            let service = persisted_queue_service(row);
+            let cmds = service
+                .acp_supervisor
+                .test_insert_worker_cmd_recording(id)
+                .await;
+            let _live = save_agent_record(id, "claude", true);
+            let sender = QueueSender {
+                plugin: plugin.map(str::to_string),
+                session: Some("peer-1".into()),
+                origin: crate::daemon::PromptOrigin::Mcp,
+            };
+            let queued =
+                service.enqueue_prompt(id, "a".into(), "queued".into(), vec![], None, sender);
+            queued.await.unwrap();
+            service.drain_queued_prompts_once(id).await;
+            assert_eq!(
+                cmds.lock().unwrap().contains(&"set_mode"),
+                reasserts,
+                "{plugin:?}"
+            );
+            let delivered = service.acp_event_store.replay_from(id, 0).into_iter().any(|(_, e)| {
+                matches!(e, crate::acp::Event::UserPromptSent { origin_session: Some(s), .. } if s == "peer-1")
+            });
+            assert!(delivered, "{plugin:?}");
+            crate::process::worker_registry::delete(id).ok();
+        }
+    }
+
+    /// A refused mode keeps the queued attachment with the rejection, for Retry to reload.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_mode_refused_queued_prompt_keeps_its_attachment() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let id = "session-mode-refused-attachment";
         let mut row = structured_idle_row(id, "claude");
         row.created_by_plugin = Some("cron".into());
-        row.acp_mode_id = Some("plan".into());
+        row.acp_mode_id = Some("refused".into());
         let service = persisted_queue_service(row);
-        let cmds = service
+        service
             .acp_supervisor
             .test_insert_worker_cmd_recording(id)
             .await;
         let _live = save_agent_record(id, "claude", true);
-        service
-            .enqueue_prompt(
-                id,
-                "a".into(),
-                "queued".into(),
-                vec![],
-                None,
-                QueueSender {
-                    plugin: None,
-                    session: Some("peer-1".into()),
-                    origin: crate::daemon::PromptOrigin::Mcp,
-                },
-            )
-            .await
-            .unwrap();
+        let blob = crate::acp::event_store::AttachmentBlob {
+            id: "att-1".into(),
+            kind: crate::daemon::PromptAttachmentKind::Resource,
+            mime_type: "text/plain".into(),
+            name: None,
+            data: b"notes".to_vec(),
+        };
+        let sender = QueueSender {
+            plugin: Some("cron".into()),
+            ..QueueSender::default()
+        };
+        let queued =
+            service.enqueue_prompt(id, "a".into(), "".into(), vec![blob.to_ref()], None, sender);
+        queued.await.unwrap();
+        assert!(service
+            .acp_event_store
+            .record_pending_attachment(id, "a", &blob));
         service.drain_queued_prompts_once(id).await;
-        assert!(cmds.lock().unwrap().contains(&"set_mode"));
-        let sender = service
+
+        let rejected = service
             .acp_event_store
             .replay_from(id, 0)
             .into_iter()
             .find_map(|(_, e)| match e {
-                crate::acp::Event::UserPromptSent { origin_session, .. } => Some(origin_session),
+                crate::acp::Event::PromptRejected { attachments, .. } => Some(attachments),
                 _ => None,
             });
-        assert_eq!(sender, Some(Some("peer-1".to_string())));
+        assert_eq!(rejected, Some(vec![blob.to_ref()]));
+        assert!(service.queued_prompts_snapshot(id).await.is_empty());
+        let stored = service.acp_event_store.load_attachment(id, "att-1");
+        assert_eq!(stored.map(|(_, data)| data), Some(blob.data));
         crate::process::worker_registry::delete(id).ok();
     }
 
@@ -8150,7 +8713,7 @@ blocked_markers = ["reached the concurrent session limit"]
             origin: crate::daemon::PromptOrigin::Unknown,
         };
         // claude's profile clears with "/clear".
-        let claude = crate::acp::agent_profiles::resolve("claude");
+        let claude = &crate::acp::agent_profiles::resolve("claude").execution;
         assert!(
             !claude.clear_aliases.is_empty(),
             "test assumes claude has a clear alias"
@@ -8216,7 +8779,7 @@ blocked_markers = ["reached the concurrent session limit"]
             e.origin = origin;
             e
         };
-        let profile = crate::acp::agent_profiles::resolve("claude");
+        let profile = &crate::acp::agent_profiles::resolve("claude").execution;
         let ids = |sub: &[QueuedPromptEntry]| sub.iter().map(|e| e.id.clone()).collect::<Vec<_>>();
         let from = |mut e: QueuedPromptEntry, session: Option<&str>| {
             e.origin_session = session.map(str::to_string);
@@ -8393,6 +8956,83 @@ blocked_markers = ["reached the concurrent session limit"]
 
     const UNKNOWN: Option<PromptReceipt> = Some(PromptReceipt::DeliveryUnknown);
     const DELIVERED: Option<PromptReceipt> = Some(PromptReceipt::Delivered);
+
+    #[tokio::test]
+    async fn a_confirmed_scheduled_retry_settles_only_the_saved_row_after_write_failure() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let id = "scheduled-outcome-write";
+        let prompt_id = "same-id";
+        let mut row = structured_idle_row(id, "claude");
+        row.source_profile = "default".into();
+        let ordinary = enqueue_row(
+            &mut row,
+            prompt_id.into(),
+            "ordinary prompt".into(),
+            vec![],
+            None,
+            QueueSender::default(),
+        );
+        let delivery_attempt = Some(uuid::Uuid::new_v4());
+        row.scheduled_prompts.push(ScheduledPrompt {
+            id: prompt_id.into(),
+            text: "scheduled prompt".into(),
+            due_at: None,
+            delivery_started: true,
+            delivery_attempt,
+        });
+        let service = persisted_queue_service(row);
+        service.pending_prompt_outcomes.lock().unwrap().insert(
+            id.into(),
+            PendingPromptOutcome::Scheduled {
+                prompt_id: prompt_id.into(),
+            },
+        );
+        let retry = || ScheduledPromptAction::RetrySend {
+            id: prompt_id.into(),
+            delivery_attempt,
+        };
+        let failed = crate::server::test_support::fail_session_writes_for_test("default");
+        assert_eq!(
+            service.update_scheduled_prompt(id, retry()).await,
+            Err(ScheduledPromptError::NotPersisted)
+        );
+        assert!(service.scheduled_prompts(id).await.unwrap()[0].delivery_started);
+        drop(failed);
+        assert_eq!(
+            service.update_scheduled_prompt(id, retry()).await,
+            Err(ScheduledPromptError::Stale)
+        );
+        service
+            .settle_scheduled_prompt(id, prompt_id)
+            .await
+            .unwrap();
+        let stored = crate::session::Storage::new_unwatched("default")
+            .unwrap()
+            .load()
+            .unwrap();
+        assert!(stored[0].scheduled_prompts.is_empty());
+        assert_eq!(stored[0].queued_prompts, [ordinary]);
+        assert_eq!(prompt_receipt(&stored[0], prompt_id), None);
+    }
+
+    #[test]
+    fn scheduled_receipts_have_their_own_retention_budget() {
+        let mut receipts = IndexMap::new();
+        for i in 0..=PROMPT_RECEIPT_CAP {
+            let key = i.to_string();
+            receipts.insert(key.clone(), PromptReceipt::Delivered);
+            receipts.insert(
+                format!("{SCHEDULED_PROMPT_RECEIPT_PREFIX}{key}"),
+                PromptReceipt::Delivered,
+            );
+        }
+        evict_oldest_settled(&mut receipts, PromptReceiptScope::Scheduled);
+        assert!(receipts.contains_key("0"));
+        assert!(!receipts.contains_key(&format!("{SCHEDULED_PROMPT_RECEIPT_PREFIX}0")));
+        evict_oldest_settled(&mut receipts, PromptReceiptScope::Ordinary);
+        assert!(!receipts.contains_key("0"));
+        assert_eq!(receipts.len(), 2 * PROMPT_RECEIPT_CAP);
+    }
 
     #[tokio::test]
     async fn receipts_keep_the_newest_thousand_settled_and_never_evict_unconfirmed() {

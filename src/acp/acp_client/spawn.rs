@@ -121,6 +121,9 @@ pub struct SpawnConfig {
     /// Display name of the proxy a `NeutralBoot` fallback dropped: the adapter
     /// runs raw under the neutral profile.
     pub degraded: Option<String>,
+    /// The execution the worker is pinned with, which the runner writes into its first
+    /// record so a reattach restores it.
+    pub execution: Option<crate::acp::agent_profiles::Execution>,
 }
 
 impl SpawnConfig {
@@ -907,21 +910,11 @@ mod tests {
             ..config.spec.clone()
         };
         let custom = crate::acp::AgentSpec::from_acp_cmd("custom", "/bin/true").unwrap();
-        let cases: [(AgentSpec, &[(&str, &str)], &[&str]); 6] = [
+        let cases: [(AgentSpec, &[(&str, &str)], &[&str]); 5] = [
             (
                 reg.get("claude-code").unwrap().clone(),
                 &[("CLAUDE_CONFIG_DIR", "/operator/claude")],
                 &["OPENAI_API_KEY"],
-            ),
-            (
-                reg.get("aoe-agent").unwrap().clone(),
-                &[
-                    ("ANTHROPIC_API_KEY", "sk-anthropic"),
-                    ("OPENAI_API_KEY", "sk-openai"),
-                    ("GOOGLE_GENERATIVE_AI_API_KEY", "ai-google"),
-                    ("AOE_AGENT_SKILLS_DIR", "/host/skills"),
-                ],
-                &["GEMINI_API_KEY"],
             ),
             (
                 reg.get("codex").unwrap().clone(),

@@ -367,7 +367,7 @@ impl TerminalSession {
         PairedTerminal::resolve_name(TerminalKind::Host, id, title, index)
     }
 
-    pub(crate) fn metadata_in<'a>(
+    pub fn metadata_in<'a>(
         id: &str,
         title: &str,
         index: u32,
@@ -379,7 +379,7 @@ impl TerminalSession {
         })
     }
 
-    pub(crate) fn from_snapshot(
+    pub fn from_snapshot(
         id: &str,
         title: &str,
         index: u32,
@@ -475,7 +475,7 @@ impl ContainerTerminalSession {
         PairedTerminal::resolve_name(TerminalKind::Container, id, title, index)
     }
 
-    pub(crate) fn metadata_in<'a>(
+    pub fn metadata_in<'a>(
         id: &str,
         title: &str,
         index: u32,
@@ -493,7 +493,7 @@ impl ContainerTerminalSession {
         )
     }
 
-    pub(crate) fn from_snapshot(
+    pub fn from_snapshot(
         id: &str,
         title: &str,
         index: u32,

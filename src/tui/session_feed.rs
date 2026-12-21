@@ -54,6 +54,13 @@ pub(crate) struct VersionMismatch {
     pub detail: String,
 }
 
+impl VersionMismatch {
+    /// What a view that needs a matching Daemon tells the user to do.
+    pub(crate) fn advice(&self) -> String {
+        format!("The Daemon is {}. {}", self.detail, self.attention.detail())
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum VersionOrder {
     Older,
@@ -656,6 +663,13 @@ async fn run_namespace(
                     outcome: O::Committed,
                 })
         }
+        N::HideGroup(body) => client
+            .hide_group(&body, epoch)
+            .await
+            .map(|cursor| MutationReceipt {
+                cursor,
+                outcome: O::Committed,
+            }),
         N::MoveGroup(body) => client
             .move_group(&body, epoch)
             .await
@@ -746,6 +760,7 @@ async fn run_command_writer(
                 request: SessionRequest::EnsureAgent { .. }
                     | SessionRequest::StartAgent { .. }
                     | SessionRequest::EnsureAuxiliary { .. }
+                    | SessionRequest::AttachProject(_)
                     | SessionRequest::Mutation(
                         SessionMutation::Start(_) | SessionMutation::Restart(_)
                     ),
@@ -2078,6 +2093,55 @@ impl SessionFeed {
         Ok(NativePreparation { lease, result })
     }
 
+    /// Start a plugin page's terminal view, or find the running one. It belongs to no session, so
+    /// it doesn't wait in a session's queue.
+    pub(crate) fn open_plugin_page(
+        &self,
+        plugin_id: String,
+        page_id: String,
+        size: Option<(u16, u16)>,
+        restart: bool,
+    ) -> anyhow::Result<NativePreparation> {
+        let generation = self.native_grant.load(Ordering::SeqCst);
+        anyhow::ensure!(generation & 1 == 1, "Native interaction is unavailable");
+        let client = self
+            .quit_control
+            .borrow()
+            .as_ref()
+            .map(|control| control.client.clone())
+            .ok_or_else(|| anyhow::anyhow!("Runtime disconnected"))?;
+        let lease = NativeLease {
+            grant: self.native_grant.clone(),
+            generation,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+        let size = size.and_then(|(cols, rows)| {
+            Some(TerminalSize {
+                cols: std::num::NonZeroU16::new(cols)?,
+                rows: std::num::NonZeroU16::new(rows)?,
+            })
+        });
+        let (ready, result) = tokio::sync::oneshot::channel();
+        let body = crate::daemon::PluginPageTerminalBody { size, restart };
+        tokio::spawn(crate::task_util::supervise(
+            "tui.plugin_page",
+            crate::task_util::PanicPolicy::Log,
+            async move {
+                let opened = client
+                    .open_plugin_page_terminal(&plugin_id, &page_id, &body)
+                    .await
+                    .map(|view| PreparedTerminal {
+                        tmux_name: view.tmux_session,
+                        recovery: None,
+                        input_pane: view.input_pane,
+                    })
+                    .map_err(|error| error.to_string());
+                let _ = ready.send(opened);
+            },
+        ));
+        Ok(NativePreparation { lease, result })
+    }
+
     fn enqueue(
         &mut self,
         id: String,
@@ -2216,6 +2280,17 @@ impl SessionFeed {
 
     pub(crate) fn applied_snapshot(&self) -> Option<Arc<RuntimeSnapshot>> {
         self.applied.clone()
+    }
+
+    pub(crate) fn applied_profile_missing(&self, name: &str) -> bool {
+        self.applied.as_ref().is_some_and(|snapshot| {
+            snapshot.contents.health == crate::daemon::RuntimeHealth::Healthy
+                && !snapshot
+                    .contents
+                    .profiles
+                    .iter()
+                    .any(|profile| profile.name == name)
+        })
     }
 
     pub(crate) fn mark_snapshot_applied(&mut self, snapshot: Arc<RuntimeSnapshot>) -> bool {
@@ -2845,6 +2920,16 @@ impl SessionFeed {
             assert!(command.result.send(reply).is_ok());
             Some(patch)
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn connect_for_test(&self, client: crate::daemon::DaemonClient) {
+        set_grant(&self.native_grant, true);
+        self.quit_control.send_replace(Some(QuitCancellationHandle {
+            client,
+            epoch: "test".into(),
+            grant: self.grant.clone(),
+        }));
     }
 
     #[cfg(test)]
@@ -3873,6 +3958,102 @@ mod tests {
         drop(requests);
         writer.await.unwrap();
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn rename_of_another_session_completes_while_attachment_waits() -> anyhow::Result<()> {
+        use tokio::{
+            sync::oneshot,
+            time::{timeout, Duration},
+        };
+        let (entered, attach_seen) = oneshot::channel();
+        let entered = Arc::new(std::sync::Mutex::new(Some(entered)));
+        let release = Arc::new(tokio::sync::Notify::new());
+        let release_attach = release.clone();
+        let app = axum::Router::new()
+            .route(
+                "/api/sessions/attaching/projects",
+                axum::routing::post(move || {
+                    let release = release_attach.clone();
+                    let entered = entered.lock().unwrap().take().unwrap();
+                    async move {
+                        let _ = entered.send(());
+                        release.notified().await;
+                        axum::http::StatusCode::BAD_REQUEST
+                    }
+                }),
+            )
+            .route(
+                "/api/sessions/other",
+                axum::routing::patch(|| async {
+                    (
+                        [
+                            (crate::daemon::RUNTIME_EPOCH_HEADER, "test"),
+                            (crate::daemon::RUNTIME_REVISION_HEADER, "2"),
+                        ],
+                        axum::Json(serde_json::json!({"outcome": {"warnings": []}})),
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let client =
+            crate::daemon::DaemonClient::new(&format!("http://{}", listener.local_addr()?), None)?;
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (requests, receiver) = tokio::sync::mpsc::channel(COMMAND_CAPACITY);
+        let writer = tokio::spawn(run_command_writer(
+            client,
+            "test".into(),
+            Arc::new(AtomicU64::new(1)),
+            receiver,
+            None,
+        ));
+        let send = |id: &str, request| {
+            let (result, reply) = oneshot::channel();
+            assert!(requests
+                .try_send(SessionCommand {
+                    request: CommandRequest::Session {
+                        id: id.into(),
+                        request
+                    },
+                    lease: 1,
+                    native: None,
+                    result,
+                })
+                .is_ok());
+            reply
+        };
+        let mut attach = send(
+            "attaching",
+            SessionRequest::AttachProject(crate::daemon::AttachProjectBody {
+                project: "frontend".into(),
+                attach_existing_branch: false,
+                expected_profile: None,
+            }),
+        );
+        let deadline = Duration::from_secs(3);
+        timeout(deadline, attach_seen).await??;
+        let rename = send(
+            "other",
+            SessionRequest::Rename(crate::daemon::RenameSessionBody {
+                title: Some("New title".into()),
+                group: None,
+                profile: None,
+                rename_branch: false,
+                cli: None,
+            }),
+        );
+        let renamed = timeout(deadline, rename).await;
+        let attach_pending = matches!(attach.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        release.notify_one();
+        let attach_refused = timeout(deadline, attach).await??;
+        drop(requests);
+        writer.await?;
+        server.abort();
+        assert!(
+            matches!(renamed??, Ok(CommandReply::Rename(receipt)) if receipt.cursor.revision == 2)
+        );
+        assert!(attach_pending && attach_refused.is_err());
+        Ok(())
     }
 
     #[tokio::test]

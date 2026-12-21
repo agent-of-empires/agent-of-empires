@@ -1,9 +1,12 @@
 //! A CLI command or the TUI that needs the daemon starts one, exactly once under a race,
 //! and `--no-autostart` / `AOE_NO_AUTOSTART` opt out.
 
+use std::fs;
+
+use agent_of_empires::session::Instance;
 use serial_test::parallel;
 
-use crate::harness::{app_dir_in, TuiTestHarness};
+use crate::harness::{app_dir_in, require_tmux, TuiTestHarness};
 
 const STARTED: &str = "Started aoe daemon (pid ";
 
@@ -39,48 +42,59 @@ fn racing_clients_start_exactly_one_daemon() {
     );
 }
 
-/// With autostart off and no Daemon, the TUI refuses to open and starts nothing; once a
-/// core runs, the TUI reuses it.
 #[test]
 #[parallel]
-fn native_opt_out_refuses_to_open_and_reuses_existing_core() {
-    crate::harness::require_tmux!();
-    for use_env in [false, true] {
-        let mut h = TuiTestHarness::new_in_tmp(if use_env {
-            "native_autostart_env"
-        } else {
-            "native_autostart_flag"
-        });
+fn cold_tui_without_autostart_waits_for_explicit_reconnect() {
+    require_tmux!();
+    for (name, args) in [
+        ("cold_no_autostart_flag", &["--no-autostart"][..]),
+        ("cold_no_autostart_env", &[][..]),
+    ] {
+        let mut h = TuiTestHarness::new_in_tmp(name);
         h.stop_daemon_on_drop();
-        h.set_env("AGENT_OF_EMPIRES_PROFILE", "default");
-        let args: &[&str] = if use_env {
+        h.remove_env("AOE_CITYHALL_MODE");
+        if args.is_empty() {
             h.set_env("AOE_NO_AUTOSTART", "1");
-            &[]
-        } else {
-            &["--no-autostart"]
-        };
-        let (status, stderr) = h.run_tui_to_exit(args);
-        assert_ne!(status, 0, "the TUI opened without a Daemon");
-        assert!(stderr.contains("autostart is disabled"), "{stderr}");
+        }
         let app = app_dir_in(h.home_path());
+        let (disk_title, renamed_title) = ("DiskSeed3898", "DaemonRenamed3898");
+        let row = Instance::new(disk_title, h.project_path().to_str().unwrap());
+        fs::write(
+            app.join("profiles/default/sessions.json"),
+            serde_json::to_vec(std::slice::from_ref(&row)).unwrap(),
+        )
+        .unwrap();
+
+        h.spawn(args);
+        h.wait_for("aoe serve --core-only");
+        h.assert_screen_contains("Not responding");
+        h.assert_screen_not_contains(disk_title);
         assert!(!app.join("serve.pid").exists(), "opt-out started a daemon");
         assert!(
             !app.join("daemon/api.sock").exists(),
-            "opt-out created a native listener"
+            "opt-out bound a socket"
         );
 
         h.run_cli_ok(&["serve", "--core-only"]);
-        let original_pid = std::fs::read_to_string(app.join("serve.pid")).unwrap();
-        h.spawn(args);
-        h.wait_for_runtime_ready();
-        assert_eq!(
-            std::fs::read_to_string(app.join("serve.pid")).unwrap(),
-            original_pid,
-            "the TUI replaced the existing owner"
-        );
-        let launch: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(app.join("serve.launch")).unwrap()).unwrap();
-        assert_eq!(launch["core_only"], true, "the TUI changed exposure");
+        h.run_cli_ok(&[
+            "--no-autostart",
+            "session",
+            "rename",
+            &row.id,
+            "--title",
+            renamed_title,
+        ]);
+        h.send_keys("n"); // Fence a render after the Daemon is ready, without reconnecting.
+        h.assert_screen_contains("[ r Reconnect ]");
+        let rendered = fs::read(h.home_path().join("render.log")).unwrap();
+        let rendered = String::from_utf8_lossy(&rendered);
+        assert!(!rendered.contains(disk_title), "rendered a row from disk");
+        assert!(!rendered.contains(renamed_title), "reconnected without r");
+
+        h.send_keys("r");
+        h.wait_for(renamed_title);
+        h.assert_screen_not_contains(disk_title);
+        h.assert_screen_not_contains("Not responding");
     }
 }
 

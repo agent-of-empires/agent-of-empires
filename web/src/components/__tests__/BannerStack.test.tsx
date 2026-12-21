@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, render } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 
 import type { UpdateStatus } from "../../lib/api";
 import type { PushHealth } from "../../lib/pushHealth";
@@ -61,7 +61,11 @@ vi.mock("../../lib/platform", async (importOriginal) => ({
 }));
 
 import { BannerStack as Stack } from "../BannerStack";
+import { ErrorAnnouncer, ErrorCount } from "../ErrorBar";
 import { SandboxImageProvider } from "../SandboxImageProvider";
+import { TerminalComposeSheet } from "../TerminalComposeSheet";
+import { setAuthLockout, setServerDown } from "../../lib/connectionState";
+import { addError, clearErrors, dismissSessionErrors, setErrorsOpen, setErrorsSession } from "../../lib/errorLog";
 
 function BannerStack(props: Partial<Parameters<typeof Stack>[0]>) {
   return (
@@ -85,6 +89,7 @@ function status(): UpdateStatus {
 
 const NAMES: [RegExp, string][] = [
   [/Daemon unreachable/, "disconnected"],
+  [/Too many failed attempts/, "auth lockout"],
   [/server's settings/, "server settings"],
   [/Dashboard updated/, "dashboard updated"],
   [/Reconnected/, "reconnected"],
@@ -106,7 +111,21 @@ function shown(container: HTMLElement): string[] {
 afterEach(() => {
   cleanup();
   pushHealth = "healthy";
+  setAuthLockout(null);
+  clearErrors();
+  vi.useRealTimers();
 });
+
+const page = () => (
+  <>
+    <button>Composer</button>
+    <ErrorCount />
+    <BannerStack />
+    <ErrorAnnouncer />
+  </>
+);
+const line = () => screen.queryByTestId("error-line")?.textContent ?? null;
+const count = () => screen.queryByTestId("error-count")?.textContent ?? null;
 
 describe("BannerStack", () => {
   it("shows one connection or update banner, most urgent first, and push only while connected", () => {
@@ -119,7 +138,7 @@ describe("BannerStack", () => {
       [null, false, false, true, true, ["sandbox image", "push"]],
       ["down", true, true, true, true, ["disconnected"]],
       ["reconnected", false, true, false, true, ["reconnected", "push"]],
-      ["reconnected", true, true, false, false, ["dashboard updated"]],
+      ["reconnected", true, true, false, false, ["reconnected"]],
       [null, true, true, true, true, ["dashboard updated", "push"]],
     ];
     for (const [connection, dashboard, update, sandbox, pushUnhealthy, want] of cases) {
@@ -129,5 +148,184 @@ describe("BannerStack", () => {
       expect(shown(container), JSON.stringify({ connection, dashboard, update, sandbox, pushUnhealthy })).toEqual(want);
       unmount();
     }
+  });
+
+  it("shows an auth lockout message instead of the Daemon-down banner", () => {
+    forced = { connection: "down", dashboard: false, update: false, sandbox: false };
+    setAuthLockout({ message: "Too many failed attempts. Try again in 900 seconds.", retryAfterSecs: 900 });
+    const { container } = render(<BannerStack />);
+    expect(shown(container)).toEqual(["auth lockout"]);
+  });
+
+  it("shows an error above the quieter banners for 10 visible seconds, then only its number", () => {
+    vi.useFakeTimers();
+    forced = { connection: "down", dashboard: false, update: true, sandbox: false };
+    const { rerender } = render(page());
+    act(() => addError("Failed to stop session"));
+    act(() => void vi.advanceTimersByTime(60_000));
+    expect([line(), count()]).toEqual([null, "1"]);
+
+    forced = { ...forced, connection: null };
+    rerender(page());
+    act(() => void vi.advanceTimersByTime(9_000));
+    expect([line(), count()]).toEqual(["Failed to stop session", null]);
+    expect(screen.queryByText(/Update available/)).toBeNull();
+    act(() => void vi.advanceTimersByTime(1_000));
+    expect([line(), count()]).toEqual([null, "1"]);
+    expect(screen.getByText(/Update available/)).toBeTruthy();
+  });
+
+  it("drops the network errors that led to the Disconnected bar and keeps the rest", () => {
+    forced = { connection: null, dashboard: false, update: false, sandbox: false };
+    render(page());
+    act(() => {
+      addError("Network error contacting /api/projects. Check your connection.");
+      addError("Network error in the nightly build", { label: "Open", run: () => {} });
+      addError("Failed to stop session");
+      addError("Failed to stop session");
+      setServerDown(true);
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Show 2 errors" }));
+    const rows = screen.getAllByRole("listitem").map((row) => row.textContent);
+    expect(rows).toEqual([
+      expect.stringMatching(/^Failed to stop session.*×2$/),
+      expect.stringMatching(/^Network error in the nightly build/),
+    ]);
+    // Each button says which error it is for, as its own name is the same in every row.
+    expect(
+      screen.getAllByRole("button", { name: "Dismiss error", description: "Failed to stop session" }),
+    ).toHaveLength(1);
+    expect(
+      screen.getByRole("button", { name: "Open", description: "Network error in the nightly build" }),
+    ).toBeTruthy();
+    expect(screen.getByRole("button", { name: "2 errors", expanded: true })).toBeTruthy();
+    act(() => setServerDown(false));
+  });
+
+  it("offers to open a session only while another one is open, and keeps two of the same name apart", () => {
+    forced = { connection: null, dashboard: false, update: false, sandbox: false };
+    render(page());
+    const open = (sessionId: string) => ({ label: "Open session", run: vi.fn(), sessionId });
+    const buttons = () => screen.queryAllByRole("button", { name: "Open session" }).length;
+    act(() => {
+      setErrorsSession("a");
+      addError("Message to “Docs” failed", open("a"));
+      addError("Message to “Docs” failed", open("b"));
+      setErrorsOpen(true);
+    });
+    expect([line(), buttons()]).toEqual([expect.stringContaining("2 errors"), 1]);
+    act(() => setErrorsSession("c"));
+    expect(buttons()).toBe(2);
+    act(() => dismissSessionErrors("a"));
+    expect(buttons()).toBe(1);
+  });
+
+  it("leaves an error from before an outage as the number, and shows one that came during it", () => {
+    forced = { connection: null, dashboard: false, update: false, sandbox: false };
+    render(page());
+    act(() => {
+      addError("Failed to stop session");
+      setServerDown(true);
+      setServerDown(false);
+    });
+    expect([line(), count()]).toEqual([null, "1"]);
+    act(() => {
+      setServerDown(true);
+      addError("Session was not created");
+      setServerDown(false);
+    });
+    expect(line()).toContain("Session was not created");
+    // Dismissing the newer one in the list leaves the older one as the number.
+    fireEvent.click(screen.getByRole("button", { name: "2 errors" }));
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss error", description: "Session was not created" }));
+    act(() => setErrorsOpen(false));
+    expect([line(), count()]).toEqual([null, "1"]);
+  });
+
+  it("lifts the line over a sheet that opens, and reads the page again only for a change that holds a dim", async () => {
+    forced = { connection: null, dashboard: false, update: false, sandbox: false };
+    const { container } = render(page());
+    const sheet = document.createElement("div");
+    sheet.className = "invisible";
+    sheet.innerHTML = '<div class="page-dim"></div>';
+    document.body.append(sheet);
+    act(() => addError("Failed to stop session"));
+    const lifted = () => !container.contains(screen.getByTestId("error-line"));
+    expect(lifted()).toBe(false);
+
+    const composer = screen.getByRole("button", { name: "Composer" });
+    const reads = vi.spyOn(document, "querySelectorAll");
+    await act(async () => {
+      composer.className = "busy";
+      composer.append(document.createElement("span"), "text");
+    });
+    expect(reads).not.toHaveBeenCalled();
+    reads.mockRestore();
+
+    await act(async () => void (sheet.className = ""));
+    expect(lifted()).toBe(true);
+    await act(async () => sheet.remove());
+    expect(lifted()).toBe(false);
+
+    // The terminal's Compose sheet dims only the pane under the header, so the line stays in its slot.
+    render(
+      <TerminalComposeSheet
+        readOnly={false}
+        draftKey="compose"
+        title="api"
+        bottomInset={0}
+        onSubmit={() => true}
+        notSentReason="Not sent."
+        canSend
+        onClose={() => {}}
+      />,
+    );
+    await act(async () => {});
+    expect(lifted()).toBe(false);
+  });
+
+  it("moves the open list under the line once it replaces the number", () => {
+    forced = { connection: "down", dashboard: false, update: false, sandbox: false };
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      return { bottom: this.closest("[data-testid=error-line]") ? 88 : 40 } as DOMRect;
+    });
+    const { rerender } = render(page());
+    act(() => addError("Failed to stop session"));
+    fireEvent.click(screen.getByTestId("error-count"));
+    expect(screen.getByTestId("error-list").style.top).toBe("50px");
+    forced = { ...forced, connection: null };
+    rerender(page());
+    expect(screen.getByTestId("error-list").style.top).toBe("98px");
+    vi.restoreAllMocks();
+  });
+
+  it("hands focus on as the line, the number and the list go, and reads each error out once", async () => {
+    forced = { connection: null, dashboard: false, update: false, sandbox: false };
+    const { rerender } = render(page());
+    const composer = screen.getByRole("button", { name: "Composer" });
+    const focused = () => document.activeElement;
+    composer.focus();
+    act(() => {
+      addError("First");
+      addError("Second");
+    });
+    expect(screen.getByTestId("error-announcer").textContent).toBe("Second");
+    act(() => screen.getByRole("button", { name: "Dismiss error" }).focus());
+    fireEvent.click(focused()!);
+    // Closing it must not read "First" out again.
+    expect(screen.getByTestId("error-announcer").textContent).toBe("");
+    await vi.waitFor(() => expect(focused()).toBe(screen.getByTestId("error-count")));
+
+    fireEvent.click(focused()!);
+    expect(focused()).toBe(screen.getByRole("dialog", { name: "Errors" }));
+    fireEvent.click(screen.getByRole("button", { name: "Clear all" }));
+    await vi.waitFor(() => expect(focused()).toBe(composer));
+
+    // A connection bar takes the line away from under the keyboard.
+    act(() => addError("Third"));
+    act(() => screen.getByRole("button", { name: "Dismiss error" }).focus());
+    forced = { ...forced, connection: "down" };
+    rerender(page());
+    await vi.waitFor(() => expect(focused()).toBe(screen.getByTestId("error-count")));
   });
 });

@@ -62,6 +62,10 @@ pub struct WorkerRecord {
     /// The compat the adapter was launched under, which a reattach judges it by again.
     #[serde(default)]
     pub adapter_compat: Option<crate::acp::agent_compat::DeclaredCompat>,
+    /// The execution the daemon pinned for this runner, which a reattach restores. Older
+    /// records and a daemon that died before writing it leave it unset.
+    #[serde(default)]
+    pub execution: Option<crate::acp::agent_profiles::Execution>,
     pub scope: ScopeOwnership,
     pub started_at: u64,
     pub last_attached_at: Option<u64>,
@@ -103,6 +107,7 @@ impl WorkerRecord {
             proxy: None,
             degraded: None,
             adapter_compat: None,
+            execution: None,
             scope: ScopeOwnership::Unscoped,
             started_at: now_secs(),
             last_attached_at: None,
@@ -150,6 +155,13 @@ pub(crate) fn persisted_sample() -> serde_json::Value {
             "adapter": declared.clone(),
         },
         "adapter_compat": declared,
+        "execution": {
+            "clear_aliases": ["/reset"],
+            "compact_aliases": ["/compact"],
+            "clear_requires_driven_reset": true,
+            "yolo_mode_id": "bypass",
+            "legacy_mode_fallback": false,
+        },
         "degraded": "Proxy",
         "scope": {"state": "owned", "unit": "u"},
         "started_at": 5_000_000_000_u64,
@@ -165,7 +177,7 @@ pub enum ResumeAuthority {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct StopIntent {
+pub struct StopIntent {
     pid: u32,
     generation: u64,
     token: String,
@@ -176,7 +188,7 @@ fn stop_path(session_id: &str) -> Result<PathBuf> {
     Ok(workers_dir()?.join(format!("{session_id}.stop")))
 }
 
-pub(crate) fn stop_intent(session_id: &str) -> Result<Option<StopIntent>> {
+pub fn stop_intent(session_id: &str) -> Result<Option<StopIntent>> {
     match std::fs::read(stop_path(session_id)?) {
         Ok(bytes) => serde_json::from_slice(&bytes)
             .context("reading worker stop intent")
@@ -186,7 +198,7 @@ pub(crate) fn stop_intent(session_id: &str) -> Result<Option<StopIntent>> {
     }
 }
 
-pub(crate) fn stop_requested(session_id: &str) -> bool {
+pub fn stop_requested(session_id: &str) -> bool {
     match stop_intent(session_id) {
         Ok(intent) => intent.is_some(),
         Err(error) => {
@@ -203,7 +215,7 @@ fn same_runner(current: &WorkerRecord, selected: &WorkerRecord) -> bool {
         && current.started_at == selected.started_at
 }
 
-pub(crate) fn request_stop(selected: &WorkerRecord) -> Result<StopIntent> {
+pub fn request_stop(selected: &WorkerRecord) -> Result<StopIntent> {
     with_registry_lock(&selected.session_id, || {
         let current = load_strict_unlocked(&selected.session_id)?
             .context("worker disappeared before stop admission")?;
@@ -229,7 +241,7 @@ pub(crate) fn request_stop(selected: &WorkerRecord) -> Result<StopIntent> {
 #[error("worker stop intent fences automatic or superseded resume")]
 pub(crate) struct StopSuperseded;
 
-pub(crate) fn admit_resume(
+pub fn admit_resume(
     session_id: &str,
     authority: ResumeAuthority,
     observed: &Option<StopIntent>,
@@ -254,7 +266,7 @@ pub(crate) fn admit_resume(
     })
 }
 
-pub(crate) fn retire_selected(selected: &WorkerRecord) -> Result<()> {
+pub fn retire_selected(selected: &WorkerRecord) -> Result<()> {
     with_registry_lock(&selected.session_id, || {
         if let Some(current) = load_strict_unlocked(&selected.session_id)? {
             anyhow::ensure!(
@@ -299,7 +311,7 @@ pub(crate) fn register_runner(record: &WorkerRecord) -> Result<tokio::net::UnixL
     })
 }
 
-pub(crate) fn recover_worker(session_id: &str) -> Result<()> {
+pub fn recover_worker(session_id: &str) -> Result<()> {
     let path = record_path(session_id)?;
     let selected = std::fs::read(&path)?;
     let record: Option<WorkerRecord> = serde_json::from_slice(&selected).ok();
@@ -429,8 +441,7 @@ pub fn remove_proxy_launch_configs(session_id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Written by `aoe acp restart` before the delete and SIGTERM so the daemon treats the
-/// teardown as a pending restart. Holds the restarted runner's generation.
+/// A pending restart marker names the runner generation the reconciler may replace.
 pub fn restart_marker_path(session_id: &str) -> Result<PathBuf> {
     crate::process::worker::restart_marker_path(&workers_dir()?, session_id)
 }
@@ -558,7 +569,7 @@ pub fn load(session_id: &str) -> Result<Option<WorkerRecord>> {
 
 /// Locked, strict read for destructive ownership decisions. Unlike [`load`],
 /// malformed or unreadable state remains an error instead of looking absent.
-pub(crate) fn load_strict(session_id: &str) -> Result<Option<WorkerRecord>> {
+pub fn load_strict(session_id: &str) -> Result<Option<WorkerRecord>> {
     with_registry_lock(session_id, || load_strict_unlocked(session_id))
 }
 fn load_strict_unlocked(session_id: &str) -> Result<Option<WorkerRecord>> {
@@ -750,8 +761,8 @@ pub(crate) fn remove_runner_sockets(socket_path: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-pub(crate) fn touch_live_socket(socket_path: &Path) {
+#[cfg(any(test, debug_assertions))]
+pub fn touch_live_socket(socket_path: &Path) {
     let rec_shaped = WorkerRecord {
         runner_version: RUNNER_VERSION,
         socket_path: socket_path.to_path_buf(),
@@ -781,7 +792,7 @@ pub fn is_build_current(rec: &WorkerRecord) -> bool {
     rec.build_version == crate::build_info::build_version()
 }
 
-pub(crate) fn worker_state_label(rec: &WorkerRecord, live: bool) -> &'static str {
+pub fn worker_state_label(rec: &WorkerRecord, live: bool) -> &'static str {
     if !live {
         "dead"
     } else if rec
@@ -866,7 +877,7 @@ fn settle_runner_sync(record: &WorkerRecord, grace: std::time::Duration) -> Resu
         .with_context(|| format!("runner termination unproven; stop the original execution externally, then run aoe acp recover {} --confirm-worker-stopped", record.session_id))
 }
 
-pub(crate) async fn settle_runner(record: &WorkerRecord, grace: std::time::Duration) -> Result<()> {
+pub async fn settle_runner(record: &WorkerRecord, grace: std::time::Duration) -> Result<()> {
     let record = record.clone();
     tokio::task::spawn_blocking(move || settle_runner_sync(&record, grace)).await?
 }
@@ -882,7 +893,7 @@ pub async fn terminate_and_wait(session_id: &str) -> anyhow::Result<()> {
 }
 
 /// Holds the cleanup claim in both the async owner and any uncancellable blocking operation.
-pub(crate) async fn terminate_record_and_wait(
+pub async fn terminate_record_and_wait(
     record: WorkerRecord,
     cleanup_guard: impl Clone + Send + 'static,
 ) -> anyhow::Result<()> {
@@ -903,7 +914,7 @@ pub(crate) async fn terminate_record_and_wait(
     Ok(())
 }
 
-pub(crate) fn cleanup_runtime(record: &WorkerRecord) -> anyhow::Result<()> {
+pub fn cleanup_runtime(record: &WorkerRecord) -> anyhow::Result<()> {
     anyhow::ensure!(
         !(record.agent_key == "prime-agent" || record.prime_runtime.is_some())
             || record.prime_runtime.as_ref().is_some_and(|runtime| runtime.proof_path.is_some()),
@@ -917,7 +928,7 @@ pub(crate) fn cleanup_runtime(record: &WorkerRecord) -> anyhow::Result<()> {
 }
 
 /// Retires only missing-route Prime evidence after the caller confirms external native shutdown.
-pub(crate) fn recover_untracked_prime(selected: &WorkerRecord) -> Result<()> {
+pub fn recover_untracked_prime(selected: &WorkerRecord) -> Result<()> {
     with_registry_lock(&selected.session_id, || {
         let current = load_strict_unlocked(&selected.session_id)?
             .ok_or_else(|| anyhow::anyhow!("worker record disappeared before recovery"))?;
@@ -1457,7 +1468,6 @@ mod tests {
         });
     }
 
-    #[cfg(unix)]
     #[test]
     #[serial]
     fn pid_source_for_falls_back_to_control_socket_on_load_err() {

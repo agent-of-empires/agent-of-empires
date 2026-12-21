@@ -384,11 +384,34 @@ pub struct RenameSessionBody {
     pub profile: Option<String>,
     #[serde(default)]
     pub rename_branch: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli: Option<CliRenameOptions>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CliRenameOptions {
+    pub expected_profile: String,
+    /// Exact branch name, independent of the title and worktree directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RenameOutcome {
     pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli: Option<CliRenameOutcome>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CliRenameOutcome {
+    pub old_title: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_branch: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -427,6 +450,8 @@ pub struct AttachProjectBody {
     pub project: String,
     #[serde(default)]
     pub attach_existing_branch: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_profile: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -560,6 +585,12 @@ where
 pub struct CollapseGroupBody {
     pub group: GroupLocation,
     pub collapsed: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct HideGroupBody {
+    pub group: GroupLocation,
+    pub hidden: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1152,6 +1183,26 @@ pub struct AgentPaneIdentity {
     pub foreground_command: String,
 }
 
+/// Opens a plugin page's terminal view.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginPageTerminalBody {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<TerminalSize>,
+    /// Ends a running program first.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub restart: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct PluginPageTerminal {
+    pub tmux_session: String,
+    pub status: TerminalTargetStatus,
+    /// The pane to type into; input is refused once another one replaced it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_pane: Option<crate::LegacyToolObservation>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct TerminalTarget {
     pub tmux_session: String,
@@ -1397,6 +1448,11 @@ pub struct UpdateSnoozeBody {
 #[derive(Serialize, Deserialize)]
 pub struct UpdateIgnoredBody {
     pub ignored: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct UpdateHiddenBody {
+    pub hidden: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1736,6 +1792,8 @@ pub enum PromptOrigin {
     Plugin,
     /// AoE itself: a wake-up, continuation or other daemon-generated turn.
     Aoe,
+    /// A past prompt the agent replayed while its conversation was imported or forked.
+    History,
     /// Missing, forged or pre-origin data. Also catches values a newer daemon wrote.
     #[default]
     #[serde(other)]
@@ -2084,6 +2142,17 @@ pub struct SessionResponse {
     /// #5833.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ignored_at: Option<String>,
+    /// RFC3339 timestamp at which the session itself was hidden.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden_at: Option<String>,
+    /// Listed in the Hidden section, by `hidden_at` or by a hidden group above it; never set
+    /// on an archived or trashed row.
+    /// Placement only: status, attention, notifications and sends are unchanged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
+    /// The topmost hidden group above the session, when one hides it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden_group: Option<String>,
     /// RFC3339 timestamp at which the session was moved to trash, or
     /// omitted when not trashed. Trashed rows are excluded from the
     /// default session list; the web client requests them with
@@ -2266,10 +2335,6 @@ pub struct SessionResponse {
     /// mirroring the per-agent tables.
     #[serde(default)]
     pub agent_profile: AgentProfileWire,
-    /// Deprecated: use `agent_profile.fullscreen`. Removed in the next minor release.
-    /// True for a Claude session whose user enabled Claude's fullscreen renderer.
-    #[serde(default)]
-    pub claude_fullscreen: bool,
     /// Repos in the multi-repo workspace (empty for single-repo sessions).
     /// Each entry mirrors `WorkspaceRepo` minus paths the dashboard does
     /// not need to display.
@@ -2401,6 +2466,9 @@ pub struct SessionsEnvelope {
     /// Each profile's Group paths in the Custom order of its Group headers.
     #[serde(default)]
     pub group_order: std::collections::BTreeMap<String, Vec<String>>,
+    /// Each profile's hidden Groups with no hidden Group above them, empty ones included.
+    #[serde(default)]
+    pub hidden_groups: std::collections::BTreeMap<String, Vec<String>>,
     /// Trashed rows in the whole snapshot, whatever the scope filtered out.
     #[serde(default)]
     pub trashed_count: usize,

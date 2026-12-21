@@ -114,13 +114,14 @@ impl HomeView {
         Self::persist_app_state("split terminal", |s| s.home_split_terminal = Some(split));
     }
 
-    /// Forget one session's passive-resize bookkeeping so the next render
-    /// re-asserts its preview geometry. Call whenever the agent window's real
+    /// Forget one pane's passive-resize bookkeeping so the next render
+    /// re-asserts its preview geometry. Call whenever the window's real
     /// size changes out from under the preview (attach, live mode enter/exit).
-    pub(in crate::tui) fn clear_preview_pane_sync(&mut self, session_id: &str) {
-        self.passive_pane_synced.remove(session_id);
-        self.passive_pane_declined.remove(session_id);
-        self.passive_pane_queued.remove(session_id);
+    /// `key` is a session's ID, or the tmux name of a plugin page's view.
+    pub(in crate::tui) fn clear_preview_pane_sync(&mut self, key: &str) {
+        self.passive_pane_synced.remove(key);
+        self.passive_pane_declined.remove(key);
+        self.passive_pane_queued.remove(key);
     }
 
     /// Expand the Archived section if collapsed, for group archives where
@@ -135,8 +136,31 @@ impl HomeView {
         });
     }
 
+    pub(super) fn reveal_hidden_section(&mut self) {
+        if !self.hidden_section_collapsed {
+            return;
+        }
+        self.hidden_section_collapsed = false;
+        Self::persist_app_state("hidden section", |s| {
+            s.hidden_section_collapsed = Some(false)
+        });
+    }
+
     pub fn toggle_trashed_section(&mut self) {
         self.trashed_section_collapsed = !self.trashed_section_collapsed;
+        self.rebuild_and_clamp_cursor();
+    }
+
+    pub fn toggle_hidden_section(&mut self) {
+        if self.needs_you_only {
+            self.flash_status("Needs you keeps the Hidden section open");
+            return;
+        }
+        self.hidden_section_collapsed = !self.hidden_section_collapsed;
+        let collapsed = self.hidden_section_collapsed;
+        Self::persist_app_state("hidden section", |s| {
+            s.hidden_section_collapsed = Some(collapsed)
+        });
         self.rebuild_and_clamp_cursor();
     }
 

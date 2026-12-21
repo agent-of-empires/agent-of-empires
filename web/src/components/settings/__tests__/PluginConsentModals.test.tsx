@@ -23,7 +23,7 @@ const install: PluginInstallConsent = {
   unverified: false,
   validation: "community",
   capabilities: [],
-  ui: [],
+  ui: [{ slot: "page", id: "board", terminal: "bin/board --all" }],
   agent_integrations: [integration],
   build_steps: [],
   sandbox_report_dir: "/tmp/aoe-hooks",
@@ -37,7 +37,7 @@ const update: PluginUpdateConsent = {
   new_capabilities: [],
   added_capabilities: [],
   removed_capabilities: [],
-  ui: [],
+  ui: [{ slot: "page", id: "board", terminal: "bin/board --all" }],
   agent_integrations: [integration],
   build_steps: [],
   sandbox_report_dir: "/tmp/aoe-hooks",
@@ -78,6 +78,7 @@ describe("plugin agent consent", () => {
     expect(text).toContain("profile memory path regex (runs in the browser): memory/\\u{202e}[a-z]+\\.md$");
     expect(text).toContain('reply fallback: allow ["y"], deny ["n"]');
     expect(text).not.toContain("\u202e");
+    expect(view.getByTestId("plugin-terminal-views").textContent).toContain("$ bin/board --all");
     expect(text).not.toContain("\u001b");
   });
 });

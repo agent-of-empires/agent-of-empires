@@ -499,6 +499,131 @@ describe("SessionWizard rows", () => {
     expect(payload()).toMatchObject({ view: "terminal" });
   });
 
+  describe("an Agent that isn't installed", () => {
+    const gone = (over: Parameters<typeof agent>[1] = {}) =>
+      agent("claude", {
+        display_name: "Claude Code",
+        installed: false,
+        acp_create_ready: false,
+        install_hint: "npm install -g claude",
+        ...over,
+      });
+    const other = agent("codex");
+
+    it.each([
+      ["none is", [gone()], "No Agent is installed where aoe runs. Install one first, such as Claude Code:"],
+      ["another one is", [gone(), other], "Claude Code isn't installed where aoe runs. Install it first, or pick"],
+    ])("is named with its install command before Launch when %s", async (_label, agents, text) => {
+      vi.mocked(fetchProfileAgents).mockResolvedValueOnce(agents);
+      renderWizard({ path: "/tmp/proj", tool: "claude" });
+      const notice = await screen.findByTestId("wizard-agent-missing");
+      expect(notice.textContent).toContain(text);
+      expect(screen.getByTestId("wizard-agent-install-command").textContent).toBe("npm install -g claude");
+      expect(screen.getByTestId("wizard-structured-reason").textContent).toBe(
+        "Claude Code isn't installed where aoe runs.",
+      );
+      // Detection can miss a program, so the Daemon still decides.
+      await launch();
+      await waitFor(() => expect(createSession).toHaveBeenCalled());
+    });
+
+    it("leads to the other Agents and their install commands", async () => {
+      const codex = agent("codex", { installed: false, acp_create_ready: false, install_hint: "npm install -g codex" });
+      vi.mocked(fetchProfileAgents).mockResolvedValueOnce([gone(), codex]);
+      renderWizard({ path: "/tmp/proj", tool: "claude" });
+      fireEvent.click(await screen.findByRole("button", { name: "Show other Agents" }));
+      expect(await screen.findByText("npm install -g codex")).toBeTruthy();
+    });
+
+    it("is not called missing without the Settings", async () => {
+      let settle = (_: object) => {};
+      vi.mocked(fetchSettings).mockImplementation(() => new Promise((done) => (settle = done)) as never);
+      onTestFinished(() => void vi.mocked(fetchSettings).mockResolvedValue({} as never));
+      vi.mocked(fetchProfileAgents).mockResolvedValueOnce([gone()]);
+      renderWizard({ path: "/tmp/proj", tool: "claude" });
+      await waitFor(() => expect(screen.queryByText("checking the agent…")).toBeNull());
+      expect(screen.queryByTestId("wizard-agent-missing")).toBeNull();
+      await act(async () => settle({}));
+      expect(await screen.findByTestId("wizard-agent-missing")).toBeTruthy();
+
+      cleanup();
+      vi.mocked(fetchSettings).mockRejectedValue(new Error("offline"));
+      vi.mocked(fetchProfileAgents).mockResolvedValueOnce([gone()]);
+      renderWizard({ path: "/tmp/proj", tool: "claude" });
+      await launch();
+      await waitFor(() => expect(createSession).toHaveBeenCalled());
+      expect(screen.queryByTestId("wizard-agent-missing")).toBeNull();
+    });
+
+    it("offers no copy for a hint that isn't a command", async () => {
+      const cursor = gone({ display_name: "Cursor", install_hint: "see https://docs.cursor.com/cli" });
+      const fromPlugin = agent("acme", { ...gone(), name: "acme", install_hint: "Install acme from its vendor" });
+      vi.mocked(fetchProfileAgents).mockResolvedValueOnce([cursor, fromPlugin]);
+      renderWizard({ path: "/tmp/proj", tool: "claude" });
+      const link = await screen.findByRole("link", { name: "https://docs.cursor.com/cli (opens in a new tab)" });
+      expect(link.getAttribute("href")).toBe("https://docs.cursor.com/cli");
+      cleanup();
+      vi.mocked(fetchProfileAgents).mockResolvedValueOnce([cursor, fromPlugin]);
+      renderWizard({ path: "/tmp/proj", tool: "acme" });
+      expect(await screen.findByText("Install acme from its vendor")).toBeTruthy();
+      expect(screen.queryByTestId("wizard-agent-install-command")).toBeNull();
+    });
+
+    it.each([
+      ["a hook may install it", [gone({ acp_create_ready: true })], {}],
+      [
+        "it has no Structured view and a hook may install it",
+        [
+          gone({ acp_capable: false }),
+          agent("gemini", { installed: false, acp_installed: false, acp_create_ready: true }),
+        ],
+        {},
+      ],
+      ["it is a custom Agent", [gone({ kind: "custom" })], {}],
+      ["Settings override its command", [gone()], { session: { agent_command_override: { claude: "/opt/claude" } } }],
+    ])("is not called missing when %s", async (_label, agents, settings) => {
+      vi.mocked(fetchProfileAgents).mockResolvedValueOnce(agents);
+      vi.mocked(fetchSettings).mockResolvedValue(settings as never);
+      onTestFinished(() => void vi.mocked(fetchSettings).mockResolvedValue({} as never));
+      renderWizard({ path: "/tmp/proj", tool: "claude" });
+      await waitFor(() => expect(fetchProfileAgents).toHaveBeenCalled());
+      await waitFor(() => expect(screen.queryByText("checking the agent…")).toBeNull());
+      expect(screen.queryByTestId("wizard-agent-missing")).toBeNull();
+    });
+  });
+
+  it("preselects the agent the Daemon marks as default and shows a missing plugin's agent as unselectable", async () => {
+    vi.mocked(fetchProfileAgents).mockResolvedValueOnce([
+      agent("first"),
+      agent("daemon-pick", { default: true }),
+      agent("featured", {
+        installed: false,
+        unavailable: { plugin_id: "acme.featured", install_hint: "aoe plugin install acme.featured" },
+      }),
+    ]);
+    renderWizard({ path: "/tmp/proj" });
+    await waitFor(() => expect(screen.getByTestId("wizard-agent-row").textContent).toContain("daemon-pick"));
+    fireEvent.click(screen.getByTestId("wizard-agent-row"));
+    expect(await screen.findByText("Install the acme.featured plugin")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Back", exact: true }));
+    await launch();
+    await waitFor(() => expect(createSession).toHaveBeenCalled());
+    expect(payload()).toMatchObject({ tool: "daemon-pick" });
+  });
+
+  it("does not adopt a settings default whose plugin is missing", async () => {
+    vi.mocked(fetchSettings).mockResolvedValueOnce({ session: { default_tool: "featured" } } as never);
+    vi.mocked(fetchProfileAgents).mockResolvedValueOnce([
+      agent("first"),
+      agent("featured", { installed: false, unavailable: { plugin_id: "acme.featured", install_hint: "x" } }),
+    ]);
+    renderWizard({ path: "/tmp/proj" });
+    await waitFor(() => expect(screen.getByTestId("wizard-agent-row").textContent).toContain("first"));
+    await launch();
+    await waitFor(() => expect(createSession).toHaveBeenCalled());
+    expect(payload()).toMatchObject({ tool: "first" });
+  });
+
   describe("profile", () => {
     const PROFILES = [
       { name: "default", is_default: true, description: "Stock setup" },
@@ -1762,6 +1887,13 @@ describe("SessionWizard served-profile authority", () => {
     await launch();
     await waitFor(() => expect(createSession).toHaveBeenCalled());
     expect(payload()).toMatchObject({ tool: "codex" });
+  });
+
+  it("says why Launch waits when the title-only form has no Agent and the list fails", async () => {
+    vi.mocked(fetchProfileAgents).mockResolvedValue(null);
+    render(<SessionWizard servedProfile="Alpha" onClose={vi.fn()} onCreated={vi.fn()} nameOnly />);
+    expect(await screen.findByText(/Couldn't load the agent list/)).toBeTruthy();
+    expect(screen.getByText(/Launch session/).closest("button")!.disabled).toBe(true);
   });
 });
 // #4517: only a sandboxed launch has to wait on the Docker probe.

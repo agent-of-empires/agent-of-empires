@@ -170,7 +170,7 @@ pub struct ChannelSink {
     persister: Arc<Persister>,
     jobs: Option<mpsc::Sender<Job>>,
     writer: Option<std::thread::JoinHandle<()>>,
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     topic_deletes: std::sync::atomic::AtomicUsize,
 }
 
@@ -210,7 +210,7 @@ enum Job {
         checked: bool,
         done: std::sync::mpsc::SyncSender<anyhow::Result<()>>,
     },
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     Test(Box<dyn FnOnce() + Send>),
 }
 
@@ -342,7 +342,7 @@ impl ChannelSink {
             persister,
             jobs: writer.is_some().then_some(jobs),
             writer,
-            #[cfg(test)]
+            #[cfg(any(test, debug_assertions))]
             topic_deletes: Default::default(),
         }
     }
@@ -401,13 +401,13 @@ impl super::Supervisor<ChannelSink> {
 
     /// Wait until every queued worker event is in the store, before a probe that
     /// decides whether to stop or replace a worker.
-    pub(crate) fn flush_events(&self) {
+    pub fn flush_events(&self) {
         self.sink.flush();
     }
 
     /// Queue a gate or fault for deterministic writer tests.
-    #[cfg(test)]
-    pub(crate) fn test_run_on_writer(&self, run: impl FnOnce() + Send + 'static) {
+    #[cfg(any(test, debug_assertions))]
+    pub fn test_run_on_writer(&self, run: impl FnOnce() + Send + 'static) {
         self.sink.submit(Job::Test(Box::new(run)));
     }
 
@@ -420,8 +420,8 @@ impl super::Supervisor<ChannelSink> {
     }
 
     /// Topic deletes queued so far, so a test can tell a purge is waiting on the writer.
-    #[cfg(test)]
-    pub(crate) fn test_topic_deletes(&self) -> usize {
+    #[cfg(any(test, debug_assertions))]
+    pub fn test_topic_deletes(&self) -> usize {
         self.sink
             .topic_deletes
             .load(std::sync::atomic::Ordering::SeqCst)
@@ -523,7 +523,7 @@ impl BroadcastSink for ChannelSink {
         retired_life: Option<u64>,
         checked: bool,
     ) -> anyhow::Result<()> {
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         self.topic_deletes
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let (done, wait) = std::sync::mpsc::sync_channel(1);
@@ -718,7 +718,7 @@ impl Persister {
                     }
                     return;
                 }
-                #[cfg(test)]
+                #[cfg(any(test, debug_assertions))]
                 crate::acp::startup_claim::retry_test_gate::BlockingGate::wait(&format!(
                     "{session_id}#accepted"
                 ));
@@ -779,7 +779,7 @@ impl Persister {
                 drop(retired);
                 let _ = done.send(deleted);
             }
-            #[cfg(test)]
+            #[cfg(any(test, debug_assertions))]
             Job::Test(run) => run(),
         }
     }
@@ -852,7 +852,7 @@ impl Persister {
                     .cloned()
             })
             .flatten();
-        let (event, persisted) = match blocking_io(|| {
+        let (event, persisted, recorded_at) = match blocking_io(|| {
             let inherited = match (&inherited, &provenance) {
                 (Some((_, source_window)), Some(provenance)) => {
                     Some((provenance.observed_at_ms, source_window.as_str()))
@@ -868,10 +868,10 @@ impl Persister {
                     account.as_deref(),
                 )
             } else {
-                self.event_store.record(session_id, seq, event)
+                self.event_store.record_stamped(session_id, seq, event)
             }
         }) {
-            Ok(()) => (event, true),
+            Ok(at) => (event, true, Some(at)),
             Err(e) => {
                 tracing::warn!(
                     target: "acp.event_store",
@@ -881,7 +881,7 @@ impl Persister {
                 );
                 failure =
                     Event::startup_error(format!("event store write failed at seq {seq}: {e}"));
-                (&failure, false)
+                (&failure, false, None)
             }
         };
 
@@ -905,6 +905,7 @@ impl Persister {
             event: Arc::new(event.clone()),
             worker_generation,
             sidebar_status,
+            recorded_at,
         });
         persisted
     }
@@ -914,6 +915,18 @@ impl Persister {
 mod tests {
     use super::super::test_support::channel_sink;
     use super::*;
+
+    /// A live frame carries the time the log stored, so a live fold and a replay agree.
+    #[test]
+    fn a_live_frame_carries_the_time_the_log_stored() {
+        use crate::acp::state::test_support::prompt;
+        let (sink, store, mut rx, _tmp) = channel_sink();
+        assert!(sink.publish_persisted("s-1", 1, &prompt("go")));
+        let frame = rx.try_recv().unwrap();
+        let page = store.replay_page("s-1", 0, None);
+        assert_eq!(frame.recorded_at, page.recorded_at.get(&1).copied());
+        assert!(frame.recorded_at.is_some());
+    }
 
     #[tokio::test]
     async fn drain_stores_worker_events_when_the_writer_could_not_start() {

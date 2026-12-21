@@ -1,8 +1,11 @@
-//! Named agent registry: maps an agent name (e.g. `claude`, `aoe-agent`) to a spawn command.
+//! Named agent registry: maps an agent name (e.g. `claude`, `pi`) to a spawn command.
 
 use super::acp_client::ProxySpec;
-use super::install_hints::AOE_AGENT_BINARY;
-use super::resolved_agent::{AcpAgentSource, ResolvedAcpAgent};
+use super::resolved_agent::{AcpAgentSource, Provenance, ResolvedAcpAgent};
+
+/// The bundled adapter retired in v086. Existing sessions and commands that
+/// name it get an explicit refusal instead of a silent fallback.
+pub const RETIRED_BUNDLED_AGENT: &str = "aoe-agent";
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -41,7 +44,7 @@ impl AgentSpec {
         Ok(AgentSpec {
             command,
             args: argv.collect(),
-            description: format!("Custom ACP agent `{name}`"),
+            description: format!("Custom Agent `{name}`"),
             env_allowlist: None,
             plugin_env: None,
         })
@@ -101,7 +104,7 @@ impl AgentRegistry {
                 "claude",
                 "claude-agent-acp",
                 &[],
-                "Anthropic Claude Code via the official ACP adapter, which aoe installs",
+                "Anthropic Claude Code; aoe installs its connector",
             ),
             // Legacy alias from older session records.
             (
@@ -114,67 +117,62 @@ impl AgentRegistry {
                 "opencode",
                 "opencode",
                 &["acp"],
-                "OpenCode (SST), native ACP via `opencode acp`",
+                "OpenCode (SST), started with `opencode acp`",
             ),
             (
                 "gemini",
                 "gemini",
                 &["--acp"],
-                "Google Gemini CLI, native ACP via `gemini --acp`",
+                "Google Gemini CLI, started with `gemini --acp`",
             ),
             (
                 "codex",
                 "codex-acp",
                 &[],
-                "OpenAI Codex CLI via the ACP adapter, which aoe installs",
+                "OpenAI Codex CLI; aoe installs its connector",
             ),
             (
                 "vibe",
                 "vibe-acp",
                 &[],
-                "Mistral Vibe, native ACP via the bundled `vibe-acp` binary",
+                "Mistral Vibe, started with `vibe-acp`",
             ),
             (
                 "pi",
                 "pi-acp",
                 &[],
-                "Pi coding agent (`pi`) via the pi-acp adapter",
+                "Pi coding agent (`pi`); aoe installs its connector",
             ),
             (
                 "omp",
                 "omp",
                 &["acp"],
-                "Oh My Pi coding agent, native ACP via `omp acp`",
+                "Oh My Pi coding agent, started with `omp acp`",
             ),
             (
                 "kimi",
                 "kimi",
                 &["acp"],
-                "Kimi Code (Moonshot AI), native ACP via `kimi acp`",
+                "Kimi Code (Moonshot AI), started with `kimi acp`",
             ),
             (
                 "prime-agent",
                 "prime-agent",
                 &["--mode", "acp"],
-                "PrimeIntellect Prime Agent, native ACP via `prime-agent --mode acp`",
-            ),
-            // Installed into the app dir like the npm adapters.
-            (
-                "aoe-agent",
-                AOE_AGENT_BINARY,
-                &[],
-                "aoe's bundled multi-provider agent (Vercel AI SDK)",
+                "PrimeIntellect Prime Agent, started with `prime-agent --mode acp`",
             ),
         ];
-        #[cfg(feature = "e2e-tests")]
+        #[cfg(debug_assertions)]
         let defaults = {
             let mut defaults = defaults;
-            defaults.push((
-                "fake-agent",
-                "claude-agent-acp",
-                &[],
-                "Test-only agent, served by the fake ACP adapter",
-            ));
+            if crate::agents::fake_agent_enabled() {
+                defaults.push((
+                    "fake-agent",
+                    "claude-agent-acp",
+                    &[],
+                    "Test-only agent, served by the fake ACP adapter",
+                ));
+            }
             defaults
         };
         let agents = defaults
@@ -206,9 +204,17 @@ impl AgentRegistry {
                     })
                     .map(move |entry| (plugin, entry))
             })
-            .filter_map(|(plugin, entry)| Some((plugin, entry.tool.as_str(), entry.acp.as_ref()?)))
+            .filter_map(|(plugin, entry)| {
+                Some((
+                    plugin,
+                    entry.tool.as_str(),
+                    entry.acp.as_ref()?,
+                    entry.profile.as_ref(),
+                ))
+            })
             .collect();
         // Every name the built-in rows answer to, taken before a takeover removes any row.
+        // The retired bundled name stays reserved so no plugin can claim a legacy session.
         let reserved: std::collections::HashSet<String> = self
             .agents
             .values()
@@ -218,6 +224,7 @@ impl AgentRegistry {
                     .chain(&builtin.paired_tool)
                     .cloned()
             })
+            .chain(std::iter::once(RETIRED_BUNDLED_AGENT.to_string()))
             .collect();
         // A reserved name is claimable only by a takeover of the tool that owns it; any other
         // claim cannot make that takeover ambiguous and collides with the built-in below.
@@ -239,7 +246,7 @@ impl AgentRegistry {
         let claims = |name: &str| {
             candidates
                 .iter()
-                .filter(|(_, tool, acp)| {
+                .filter(|(_, tool, acp, _)| {
                     (acp.id == name || acp.aliases.iter().any(|a| a == name))
                         && (!reserved.contains(name)
                             || owners.contains(&(tool.to_string(), name.to_string())))
@@ -252,20 +259,20 @@ impl AgentRegistry {
                 .find(|name| reserved.contains(*name) && !replaced.contains(name))
                 .cloned()
         };
-        for (index, (plugin, tool, acp)) in candidates.iter().enumerate() {
+        for (index, (plugin, tool, acp, profile)) in candidates.iter().enumerate() {
             let ambiguous = std::iter::once(&acp.id)
                 .chain(&acp.aliases)
                 .any(|name| claims(name) > 1)
                 || candidates
                     .iter()
-                    .filter(|(_, other, _)| other == tool)
+                    .filter(|(_, other, _, _)| other == tool)
                     .count()
                     > 1
                 || candidates
                     .iter()
                     .enumerate()
                     .filter(|(other, _)| *other != index)
-                    .any(|(_, (_, other_tool, other))| {
+                    .any(|(_, (_, other_tool, other, _))| {
                         (!reserved.contains(*tool)
                             && (other.id == *tool || other.aliases.iter().any(|a| a == tool)))
                             || (!reserved.contains(*other_tool)
@@ -294,7 +301,7 @@ impl AgentRegistry {
                 .filter_map(|id| self.agents.get(id))
                 .min_by_key(|builtin| (builtin.id != *tool, builtin.id.as_str()))
                 .map(|builtin| builtin.spec.clone());
-            let agent = match ResolvedAcpAgent::from_plugin(
+            let mut agent = match ResolvedAcpAgent::from_plugin(
                 plugin.id(),
                 plugin.dir.as_deref(),
                 tool,
@@ -320,7 +327,9 @@ impl AgentRegistry {
                         == aoe_plugin_api::agent_integration::AcpFailurePolicy::Refuse
                     {
                         if let Some(bundled_row) = self.agents.get(*tool).cloned() {
-                            let row = ResolvedAcpAgent::refusing(bundled_row, plugin.id(), &error);
+                            let mut row =
+                                ResolvedAcpAgent::refusing(bundled_row, plugin.id(), &error);
+                            row.provenance = Provenance::of_plugin(plugin.validation);
                             for id in &replaced {
                                 self.agents.remove(id);
                             }
@@ -337,6 +346,8 @@ impl AgentRegistry {
                 }
                 continue;
             }
+            agent.provenance = Provenance::of_plugin(plugin.validation);
+            agent.declared_profile = profile.cloned();
             for id in replaced {
                 self.agents.remove(&id);
             }
@@ -361,7 +372,7 @@ impl AgentRegistry {
     }
 
     /// A built-in row named `name`, which no plugin or user config can shadow.
-    fn builtin_row(&self, name: &str) -> Option<&ResolvedAcpAgent> {
+    pub fn builtin_row(&self, name: &str) -> Option<&ResolvedAcpAgent> {
         self.agents
             .get(name)
             .filter(|agent| agent.source == AcpAgentSource::Builtin)
@@ -379,7 +390,7 @@ impl AgentRegistry {
 
     /// The registry row whose adapter a spawn of `name` runs, by the precedence of
     /// [`Self::resolve_spec`]; `None` when the user's own command or no row serves it.
-    pub(crate) fn launched_row(
+    pub fn launched_row(
         &self,
         name: &str,
         session: &crate::session::config::SessionConfig,
@@ -491,7 +502,6 @@ pub fn runs_always_yolo(
 pub fn display_name_for(agent: &str) -> Option<&'static str> {
     match agent {
         "claude-code" => crate::agents::native_definition("claude"),
-        "aoe-agent" => return Some("aoe-agent"),
         _ => crate::agents::native_definition(agent),
     }
     .map(|def| def.display_name)
@@ -523,32 +533,51 @@ pub(crate) fn pick_acp_agent_name_with_default(
     tool: &str,
     explicit_override: Option<&str>,
 ) -> String {
+    if let Some(name) = pick_own_acp_agent_name(registry, session, tool, explicit_override) {
+        return name;
+    }
+    let named = explicit_override
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or(tool)
+        .trim();
+    if named == RETIRED_BUNDLED_AGENT {
+        return named.to_string();
+    }
+    default_agent.to_string()
+}
+
+/// [`pick_acp_agent_name_with_default`] without the default agent: `None` when nothing
+/// configured or registered serves `tool`.
+pub(crate) fn pick_own_acp_agent_name(
+    registry: &AgentRegistry,
+    session: &crate::session::config::SessionConfig,
+    tool: &str,
+    explicit_override: Option<&str>,
+) -> Option<String> {
     if let Some(name) = explicit_override.filter(|name| !name.is_empty()) {
-        return name.to_string();
+        return Some(name.to_string());
     }
     if let Some(agent) = registry.builtin_row(tool) {
-        return agent.id.clone();
+        return Some(agent.id.clone());
     }
     let custom_cmd = session
         .agent_acp_cmd
         .get(tool)
         .is_some_and(|cmd| AgentSpec::from_acp_cmd(tool, cmd).is_ok());
     if custom_cmd {
-        return tool.to_string();
+        return Some(tool.to_string());
     }
     if let Some(base) = registry.inherited_base(tool, &session.agent_detect_as) {
-        return base;
+        return Some(base);
     }
-    if let Some(agent) = registry.for_tool(tool) {
-        // A spawn applies `agent_acp_cmd` and `agent_detect_as` to the id it is given, so
-        // name the row by its tool when the user's entry for that id would send it elsewhere.
-        let diverted = session.agent_acp_cmd.contains_key(&agent.id)
-            || registry
-                .inherited_base(&agent.id, &session.agent_detect_as)
-                .is_some();
-        return if diverted { tool } else { &agent.id }.to_string();
-    }
-    default_agent.to_string()
+    let agent = registry.for_tool(tool)?;
+    // A spawn applies `agent_acp_cmd` and `agent_detect_as` to the id it is given, so
+    // name the row by its tool when the user's entry for that id would send it elsewhere.
+    let diverted = session.agent_acp_cmd.contains_key(&agent.id)
+        || registry
+            .inherited_base(&agent.id, &session.agent_detect_as)
+            .is_some();
+    Some(if diverted { tool } else { &agent.id }.to_string())
 }
 
 /// The model pinned for the agent `tool` spawns as, if any.
@@ -984,6 +1013,8 @@ mod tests {
             ("claude", None, "claude"),
             ("unknown", None, "opencode"),
             ("bad-sp", None, "claude"),
+            ("aoe-agent", None, "aoe-agent"),
+            ("claude", Some("aoe-agent"), "aoe-agent"),
         ] {
             let with_config = pick_acp_agent_name(&registry, &session, &acp, tool, explicit);
             assert_eq!(with_config, want, "{tool} / {explicit:?}");

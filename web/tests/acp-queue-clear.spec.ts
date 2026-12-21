@@ -115,7 +115,7 @@ for (const clearStatus of [204, 403]) {
     await expect(composer).toHaveValue("");
     await expect(page.locator("[data-session-composer]").getByText("notes.txt", { exact: true })).toHaveCount(0);
     if (clearStatus === 403) {
-      await expect(page.getByText("Could not clear queued messages. Try again.")).toBeVisible();
+      await expect(page.getByTestId("error-line")).toContainText("Could not clear queued messages. Try again.");
       await expect(page.getByRole("button", { name: "first follow-up", exact: true })).toBeVisible();
     }
   });

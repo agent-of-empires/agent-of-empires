@@ -322,6 +322,7 @@ fn creation_receipt_waits_for_applied_snapshot_and_retries_profile_loading_witho
             _guard,
             _temp,
         } = setup_creation_test_env();
+        let storage = Storage::new_unwatched(profile).unwrap();
         let mut receipt_driver = view.session_feed.creation_receipt_driver_for_test();
         view.session_feed
             .publish_for_test(creation_snapshot(vec![], "test", 1));
@@ -338,7 +339,6 @@ fn creation_receipt_waits_for_applied_snapshot_and_retries_profile_loading_witho
         committed.idempotency_key = Some(key.clone());
         committed.status = Status::Idle;
         let row = crate::server::api::sessions::session_response_from_instance(&committed);
-        let storage = Storage::new_unwatched(profile).unwrap();
         storage
             .update(|rows, _| {
                 rows.push(committed.clone());
@@ -519,6 +519,7 @@ async fn unknown_creation_uses_current_canonical_authority_after_reconnection_no
         _guard,
         _temp,
     } = setup_creation_test_env();
+    let storage = Storage::new_unwatched("other").unwrap();
     let mut driver = view.session_feed.creation_driver_for_test();
     view.session_feed
         .publish_for_test(creation_snapshot(vec![], "test", 1));
@@ -533,7 +534,6 @@ async fn unknown_creation_uses_current_canonical_authority_after_reconnection_no
     committed.source_profile = "other".into();
     committed.idempotency_key = Some(key.clone());
     committed.status = Status::Idle;
-    let storage = Storage::new_unwatched("other").unwrap();
     storage
         .update(|rows, _| {
             rows.push(committed.clone());
@@ -669,36 +669,6 @@ fn a_hook_failure_offers_retry_create_without_setup_or_cancel() {
         };
         assert_eq!(same(&second), same(&first), "{case}: the same request");
         assert_eq!(second.trust_hooks, Some(true), "{case}: trust is kept");
-    }
-}
-
-/// The dialog's tool decides which ACP agent a Structured session runs.
-#[test]
-#[serial]
-fn the_dialog_tool_decides_the_structured_agent() {
-    use crate::tui::session_feed::CommandFailure;
-    let bundle = crate::acp::quickstart::BUNDLED_AGENT;
-    for (tool, agent_name) in [("claude", None), (bundle, Some(bundle))] {
-        let CreationTestEnv {
-            mut view,
-            project_dir,
-            _guard,
-            _temp,
-        } = setup_creation_test_env();
-        let mut fail = view.session_feed.creation_failure_driver_for_test();
-        view.session_feed
-            .publish_for_test(creation_snapshot(vec![], "test", 1));
-        view.apply_session_feed();
-        let mut data = creation_data(&project_dir, "First", "test");
-        data.tool = tool.to_string();
-        data.structured = true;
-        view.request_creation(data, None, None, false);
-        let body = fail(CommandFailure::Rejected("done".into()));
-        assert_eq!(
-            body.agent_name.as_deref(),
-            agent_name,
-            "the dialog's tool decides which agent {tool} runs"
-        );
     }
 }
 

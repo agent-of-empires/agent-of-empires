@@ -4,9 +4,12 @@
 use crate::acp::state::{Event, WorkflowLaunch};
 use tracing::{debug, info, warn};
 
+/// Claude cuts a longer `ScheduleWakeup` delay to this.
+const WAKEUP_MAX_DELAY_SECS: f64 = 60.0 * 60.0;
+
 /// Reads `delaySeconds` (a number, or a numeric string) into an absolute wake
-/// time. A missing, non-finite, or unrepresentable delay skips the event
-/// rather than publishing a wakeup at epoch zero or overflowing (#1091).
+/// time. A missing, non-finite, or negative delay skips the event rather than
+/// publishing a wakeup at epoch zero (#1091).
 pub(super) fn wakeup_event_from_raw(raw_input: &serde_json::Value) -> Option<Event> {
     let Some(delay_value) = raw_input.get("delaySeconds") else {
         debug!(
@@ -34,17 +37,8 @@ pub(super) fn wakeup_event_from_raw(raw_input: &serde_json::Value) -> Option<Eve
         );
         return None;
     }
-    let delay_ms = (delay_secs * 1000.0).clamp(0.0, i64::MAX as f64) as i64;
-    let Some(at) =
-        crate::time::Timestamp::now().checked_add(crate::time::Duration::milliseconds(delay_ms))
-    else {
-        warn!(
-            target: "acp.protocol.wakeup",
-            delay_secs,
-            "ScheduleWakeup `delaySeconds` overflows the representable wake time; refusing to emit"
-        );
-        return None;
-    };
+    let delay_ms = (delay_secs.min(WAKEUP_MAX_DELAY_SECS) * 1000.0) as i64;
+    let at = crate::time::Timestamp::now() + crate::time::Duration::milliseconds(delay_ms);
     let reason = raw_input
         .get("reason")
         .and_then(|v| v.as_str())
@@ -56,8 +50,17 @@ pub(super) fn wakeup_event_from_raw(raw_input: &serde_json::Value) -> Option<Eve
         reason = ?reason,
         "emitting WakeupScheduled from ScheduleWakeup tool args"
     );
-    Some(Event::WakeupScheduled { at, reason })
+    Some(Event::WakeupScheduled {
+        at,
+        reason,
+        tool_call_id: None,
+    })
 }
+
+/// What Claude gives a `Monitor` that names no `timeout_ms`.
+const MONITOR_DEFAULT_TIMEOUT_MS: u64 = 5 * 60 * 1000;
+/// The longest `timeout_ms` the tool accepts.
+const MONITOR_MAX_TIMEOUT_MS: u64 = 60 * 60 * 1000;
 
 /// `None` for a frame carrying neither `description` nor `command`:
 /// claude-agent-acp sends the initial `tool_call` with empty args, and that
@@ -76,7 +79,19 @@ pub(super) fn monitor_event_from_raw(raw_input: &serde_json::Value) -> Option<Ev
         description = ?description,
         "emitting MonitorArmed from Monitor tool args"
     );
-    Some(Event::MonitorArmed { description })
+    let persistent = raw_input.get("persistent").and_then(|v| v.as_bool()) == Some(true);
+    let timeout_ms = (!persistent).then(|| {
+        raw_input
+            .get("timeout_ms")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(MONITOR_DEFAULT_TIMEOUT_MS)
+            .min(MONITOR_MAX_TIMEOUT_MS)
+    });
+    Some(Event::MonitorArmed {
+        description,
+        timeout_ms,
+        tool_call_id: None,
+    })
 }
 
 /// A `Bash` launched with `run_in_background`: the adapter's metadata-only
@@ -88,7 +103,11 @@ pub(super) fn background_command_launched_from_value(v: &serde_json::Value) -> O
         return None;
     }
     cc.get("toolResponse")?.get("backgroundTaskId")?.as_str()?;
-    Some(Event::MonitorArmed { description: None })
+    Some(Event::MonitorArmed {
+        description: None,
+        timeout_ms: Some(0),
+        tool_call_id: None,
+    })
 }
 
 /// The background task such a `Bash` launch, or a `Workflow` run, started, so
@@ -157,6 +176,18 @@ pub(super) fn background_task_stopped_from_value(v: &serde_json::Value) -> Optio
     })
 }
 
+/// The task a `Monitor` call started, which is what a later `TaskStop` names.
+pub(super) fn monitor_task_started_from_value(v: &serde_json::Value) -> Option<Event> {
+    let cc = v.get("_meta")?.get("claudeCode")?;
+    if cc.get("toolName")?.as_str()? != "Monitor" {
+        return None;
+    }
+    Some(Event::MonitorTaskStarted {
+        tool_call_id: v.get("toolCallId")?.as_str()?.to_string(),
+        task_id: cc.get("toolResponse")?.get("taskId")?.as_str()?.to_string(),
+    })
+}
+
 /// A Claude async sub-agent launch, arriving as `_meta.claudeCode` with
 /// `toolName: "Agent"` and a `toolResponse` whose `status` is
 /// `"async_launched"`. `agentId` is the only required field; anything else
@@ -198,12 +229,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_a_persistent_monitor_has_no_limit() {
+        let null = serde_json::json!(null);
+        for (timeout, persistent, want) in [
+            (serde_json::json!(1_800_000), false, Some(1_800_000)),
+            (null.clone(), false, Some(MONITOR_DEFAULT_TIMEOUT_MS)),
+            (
+                serde_json::json!(86_400_000),
+                false,
+                Some(MONITOR_MAX_TIMEOUT_MS),
+            ),
+            (null, true, None),
+            (serde_json::json!(300_000), true, None),
+        ] {
+            let raw = serde_json::json!({
+                "command": "tail -f x", "timeout_ms": timeout, "persistent": persistent,
+            });
+            assert!(
+                matches!(
+                    monitor_event_from_raw(&raw),
+                    Some(Event::MonitorArmed { timeout_ms, .. }) if timeout_ms == want
+                ),
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
     fn background_command_launch_arms_badge() {
         let launched = |tool: &str, response: serde_json::Value| serde_json::json!({"_meta": {"claudeCode": {"toolName": tool, "toolResponse": response}}});
         let bg = serde_json::json!({"stdout": "", "backgroundTaskId": "byiee4aex"});
         assert!(matches!(
             background_command_launched_from_value(&launched("Bash", bg.clone())),
-            Some(Event::MonitorArmed { description: None })
+            Some(Event::MonitorArmed {
+                description: None,
+                timeout_ms: Some(0),
+                tool_call_id: None,
+            })
         ));
         assert!(background_command_launched_from_value(&launched("Read", bg)).is_none());
         assert!(background_command_launched_from_value(&launched(
@@ -314,6 +376,20 @@ mod tests {
                 background_task_started_from_value(&update(tool_call_id, response)).is_none(),
                 "{label}"
             );
+        }
+    }
+
+    #[test]
+    fn a_wakeup_delay_is_cut_to_an_hour() {
+        for raw in [serde_json::json!(7200), serde_json::json!(1e18)] {
+            let before = crate::time::Timestamp::now();
+            match wakeup_event_from_raw(&serde_json::json!({ "delaySeconds": raw })) {
+                Some(Event::WakeupScheduled { at, .. }) => {
+                    let delta = (at - before).whole_seconds();
+                    assert!((3600..3660).contains(&delta), "{raw}: got {delta}s");
+                }
+                other => panic!("{raw}: expected WakeupScheduled, got {other:?}"),
+            }
         }
     }
 }

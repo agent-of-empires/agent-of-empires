@@ -96,6 +96,155 @@ fn assert_refused(output: &Output, code: &str) {
     assert!(!stderr.contains("Started aoe daemon"), "{stderr}");
 }
 
+#[tokio::test]
+#[parallel]
+async fn acp_restart_requires_the_selected_daemons_ack_without_replay() {
+    use axum::{
+        body::Bytes,
+        extract::Path,
+        http::{header::CONTENT_TYPE, HeaderMap, StatusCode},
+        response::IntoResponse,
+        routing::{get, post},
+        Json, Router,
+    };
+    use serde_json::{json, Value};
+    use std::sync::{Arc, Mutex};
+
+    let fixture = Fixture::new();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let legacy_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let app = Router::new()
+        .route("/api/sessions", get(|| async { "[]" }))
+        .route(
+            "/api/sessions/legacy/acp/restart",
+            post({
+                let legacy_calls = legacy_calls.clone();
+                move |Json(_): Json<Value>| async move {
+                    legacy_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Json(json!({"session_id": "legacy", "status": "running"}))
+                }
+            }),
+        )
+        .route(
+            "/api/sessions/{id}/acp/{action}",
+            post({
+                let requests = requests.clone();
+                move |Path((id, action)): Path<(String, String)>,
+                      headers: HeaderMap,
+                      body: Bytes| {
+                    assert_eq!(
+                        headers[CONTENT_TYPE],
+                        agent_of_empires::acp::protocol::ACP_RESTART_CONTENT_TYPE
+                    );
+                    let body: Value = serde_json::from_slice(&body).unwrap();
+                    requests.lock().unwrap().push((id.clone(), action, body));
+                    async move {
+                        match id.as_str() {
+                            "accepted" => Json(
+                                json!({"session_id": id, "agent": "claude", "status": "running"}),
+                            )
+                            .into_response(),
+                            "refused" => {
+                                (StatusCode::CONFLICT, "restart_in_progress").into_response()
+                            }
+                            "missing" => {
+                                (StatusCode::NOT_FOUND, "session not found").into_response()
+                            }
+                            "unsupported" => StatusCode::NOT_FOUND.into_response(),
+                            "wrong-id" => {
+                                Json(json!({"session_id": "different", "status": "running"}))
+                                    .into_response()
+                            }
+                            _ => {
+                                Json(json!({"session_id": id, "status": "parked"})).into_response()
+                            }
+                        }
+                    }
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let ids = [
+        "accepted",
+        "refused",
+        "uncertain",
+        "wrong-id",
+        "missing",
+        "unsupported",
+    ];
+    for id in ids {
+        let command = fixture.command(&[
+            "--daemon-url",
+            &url,
+            "--profile",
+            "client-only",
+            "acp",
+            "restart",
+            id,
+        ]);
+        let output = tokio::process::Command::from(command)
+            .output()
+            .await
+            .unwrap();
+        match id {
+            "accepted" => {
+                assert!(output.status.success(), "{output:?}");
+                assert!(String::from_utf8_lossy(&output.stdout).contains("is running"));
+                assert!(String::from_utf8_lossy(&output.stderr).contains("Restarting agent worker"));
+            }
+            "refused" | "missing" | "unsupported" => {
+                let reason = match id {
+                    "refused" => "restart_in_progress",
+                    "missing" => "session not found",
+                    _ => "does not support this command",
+                };
+                assert_refused(&output, reason);
+                assert!(!String::from_utf8_lossy(&output.stderr).contains("could not confirm"));
+            }
+            _ => assert_refused(&output, "could not confirm ACP restart"),
+        }
+    }
+    assert_eq!(
+        *requests.lock().unwrap(),
+        ids.map(|id| (id.into(), "restart".into(), json!({}))),
+    );
+    let command = fixture.command(&["--daemon-url", &url, "acp", "restart", "legacy"]);
+    let legacy = tokio::process::Command::from(command)
+        .output()
+        .await
+        .unwrap();
+    assert_refused(&legacy, "upgrade and restart it on its host");
+    assert_eq!(legacy_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    server.abort();
+    let _ = server.await;
+    let empty = fixture.run(&["--daemon-url", "", "acp", "restart", "daemon-only-row"]);
+    assert_refused(
+        &empty,
+        "invalid_endpoint: daemon endpoint must not be empty",
+    );
+    for url in ["", " \t "] {
+        let blank = fixture
+            .command(&["acp", "restart", "daemon-only-row"])
+            .env("AOE_DAEMON_URL", url)
+            .output()
+            .unwrap();
+        assert_refused(&blank, "AOE_DAEMON_URL must not be empty");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        let invalid = fixture
+            .command(&["acp", "restart", "daemon-only-row"])
+            .env("AOE_DAEMON_URL", std::ffi::OsString::from_vec(vec![0xff]))
+            .output()
+            .unwrap();
+        assert_refused(&invalid, "AOE_DAEMON_URL must be valid UTF-8");
+    }
+    fixture.assert_not_started();
+}
+
 #[test]
 #[parallel]
 fn pin_writes_require_a_writable_daemon_and_stay_in_profile() {
@@ -190,6 +339,42 @@ fn pin_writes_require_a_writable_daemon_and_stay_in_profile() {
     assert!(rows[0].is_pinned());
     assert!(!rows[0].is_archived());
     assert!(!pinned(&main));
+}
+
+#[test]
+#[parallel]
+fn hide_commands_change_the_named_session_or_group() {
+    let fixture = Fixture::new();
+    let profile = fixture.app.join("profiles/main");
+    let read = |file: &str| -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(profile.join(file)).unwrap()).unwrap()
+    };
+    let mut rows = read("sessions.json");
+    rows[0]["group_path"] = "work".into();
+    std::fs::write(profile.join("sessions.json"), rows.to_string()).unwrap();
+    let groups = r#"[{"name": "work", "path": "work", "collapsed": false}]"#;
+    std::fs::write(profile.join("groups.json"), groups).unwrap();
+    let start = fixture.run(&["serve", "--core-only"]);
+    assert!(start.status.success(), "{start:?}");
+    let run = |noun, verb, name| fixture.run(&["--no-autostart", noun, verb, name]);
+
+    for (noun, verb, name, session_hidden, group_hidden) in [
+        ("session", "hide", "daemon-only-row", true, false),
+        ("group", "hide", "work", true, true),
+        ("session", "unhide", "daemon-only-row", false, true),
+        ("group", "unhide", "work", false, false),
+    ] {
+        let output = run(noun, verb, name);
+        assert!(output.status.success(), "{noun} {verb}: {output:?}");
+        let stored =
+            ["sessions.json", "groups.json"].map(|file| read(file)[0]["hidden_at"].is_string());
+        assert_eq!(stored, [session_hidden, group_hidden], "{noun} {verb}");
+    }
+    assert_refused(
+        &run("session", "hide", "missing"),
+        "Session not found: missing",
+    );
+    assert_refused(&run("group", "hide", "missing"), "HTTP 404");
 }
 
 #[tokio::test]
@@ -416,7 +601,7 @@ fn failed_local_acquisition_never_uses_the_store() {
 
 #[tokio::test]
 #[parallel]
-async fn a_cityhall_daemon_refuses_reads_with_the_typed_cityhall_mode() {
+async fn a_cityhall_daemon_answers_reads_from_its_local_owner() {
     use agent_of_empires::daemon::RUNTIME_PROTOCOL_VERSION;
     use std::process::Stdio;
     use std::time::Duration;
@@ -476,11 +661,9 @@ async fn a_cityhall_daemon_refuses_reads_with_the_typed_cityhall_mode() {
     let pid = std::fs::read_to_string(fixture.app.join("serve.pid")).unwrap();
     assert_eq!(pid.trim().parse::<u32>().unwrap(), foreground.0.id());
     let output = fixture.run(&["list", "--json", "--no-autostart"]);
-    assert_refused(&output, "daemon read: cityhall_mode");
-    assert_eq!(output.status.code(), Some(4));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!stderr.contains("--daemon-url"), "{stderr}");
-    assert!(!stderr.contains("AOE_DAEMON_URL"), "{stderr}");
+    assert!(output.status.success(), "{output:?}");
+    let rows: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(rows[0]["id"], "daemon-only-row");
     assert_eq!(
         std::fs::read_to_string(fixture.app.join("serve.pid")).unwrap(),
         pid

@@ -534,7 +534,9 @@ fn every_tool_declares_an_object_output_schema() {
 /// `--auth=none` skips the token gate entirely, but a caller presenting a valid session
 /// credential should still resolve its own identity.
 #[tokio::test]
+#[serial_test::serial]
 async fn whoami_resolves_the_calling_session_under_auth_none() {
+    let _guard = crate::session::test_support::isolate_app_dir();
     let inst = session_in("caller", "work", None);
     let id = inst.id.clone();
     let (app, secret) = app_with_mcp_session_secret_no_auth(vec![inst]);
@@ -564,7 +566,9 @@ fn tools_call(id: i64, name: &str, arguments: Value) -> Value {
 }
 
 #[tokio::test]
+#[serial_test::serial]
 async fn whoami_resolves_the_calling_session_for_a_valid_credential() {
+    let _guard = crate::session::test_support::isolate_app_dir();
     let inst = session_in("caller", "work", None);
     let id = inst.id.clone();
     let (app, secret) = app_with_mcp_session_secret(vec![inst]);
@@ -584,6 +588,34 @@ async fn whoami_resolves_the_calling_session_for_a_valid_credential() {
     let whoami = structured_content("whoami", &result);
     assert_eq!(whoami["session"]["id"], id);
     assert_eq!(whoami["mcp_access"], "full");
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn whoami_returns_the_row_list_sessions_returns_for_the_caller() {
+    let _guard = crate::session::test_support::isolate_app_dir();
+    let id = "mcp-whoami";
+    let (app, state, secret) = seeded_app_with_secret(vec![structured_session(id)], false).await;
+    state.runtime.publish(&state).await.unwrap();
+    let _worker = state
+        .acp_supervisor
+        .test_insert_worker_cmd_recording(id)
+        .await;
+    let mut execution = crate::acp::agent_profiles::resolve("claude")
+        .execution
+        .clone();
+    execution.clear_aliases = vec!["/reset".into()];
+    state.acp_supervisor.test_pin(id, "claude", execution).await;
+
+    let who = rpc_as(&app, &secret, id, tools_call(1, "whoami", json!({}))).await;
+    let listed = rpc_as(&app, &secret, id, tools_call(2, "list_sessions", json!({}))).await;
+
+    let who_row = structured_content("whoami", &who)["session"].clone();
+    assert_eq!(who_row["agent_profile"]["clear_aliases"], json!(["/reset"]));
+    assert_eq!(
+        who_row,
+        structured_content("list_sessions", &listed)["sessions"][0]
+    );
 }
 
 #[tokio::test]
@@ -2520,7 +2552,9 @@ async fn mcp_send_attributes_the_authenticated_calling_session() {
 /// The scoped credential passes the passphrase login on `/mcp` from a remote address, which no
 /// other session credential does, and names its session.
 #[tokio::test]
+#[serial_test::serial]
 async fn scoped_credential_passes_the_passphrase_wall_on_mcp_only() {
+    let _guard = crate::session::test_support::isolate_app_dir();
     let inst = session_in("caller", "work", None);
     let id = inst.id.clone();
     let (state, secret) = mcp_session_secret_state_configured(vec![inst], None, |state| {
@@ -2613,14 +2647,16 @@ async fn scoped_credential_is_confined_to_its_own_session_tree() {
     crate::session::Storage::new_unwatched("default")
         .unwrap()
         .update(|_instances, groups| {
-            groups.push(aoe_daemon_client::Group::new(
-                "seeded-group",
-                "seeded-group",
-            ));
+            for path in ["seeded-group", "seeded-group/inner"] {
+                let mut group = aoe_daemon_client::Group::new(path, path);
+                group.hidden_at = Some(crate::time::Timestamp::now());
+                groups.push(group);
+            }
             Ok(())
         })
         .unwrap();
-    let caller = session_in("caller", "work", None);
+    let mut caller = session_in("caller", "seeded-group/inner", None);
+    caller.source_profile = "default".into();
     let mut child = session_in("child", "work", Some(&caller.id));
     child.idempotency_key = Some("own-key".into());
     child.suggestion = Some(aoe_daemon_client::SuggestionOrigin {
@@ -2674,6 +2710,12 @@ async fn scoped_credential_is_confined_to_its_own_session_tree() {
     assert!(names.contains(&"create_session".to_string()), "{names:?}");
     assert!(!names.contains(&"suggest_session".to_string()), "{names:?}");
 
+    // Only the Group hides the caller, so both tools have to look it up.
+    let who = call("whoami", json!({})).await;
+    let who = &who["structuredContent"]["session"];
+    assert_eq!(who["hidden"], json!(true), "{who}");
+    assert_eq!(who["hidden_group"], json!("seeded-group"), "{who}");
+
     let listed = call("list_sessions", json!({})).await;
     let ids: Vec<String> = listed["structuredContent"]["sessions"]
         .as_array()
@@ -2700,6 +2742,7 @@ async fn scoped_credential_is_confined_to_its_own_session_tree() {
     assert_eq!(envelope["workspace_ordering"], json!([]), "{envelope}");
     assert_eq!(envelope["repository_order"], json!([]), "{envelope}");
     assert_eq!(envelope["group_order"], json!({}), "{envelope}");
+    assert_eq!(envelope["hidden_groups"], json!({}), "{envelope}");
     assert_eq!(envelope["trashed_count"], json!(0), "{envelope}");
 
     let (_, unconfined) = rpc(&app, Some(TOKEN), tools_call(9, "list_sessions", json!({}))).await;
@@ -2722,7 +2765,12 @@ async fn scoped_credential_is_confined_to_its_own_session_tree() {
             .as_object()
             .is_some_and(|profiles| profiles
                 .values()
-                .any(|groups| groups == &json!(["seeded-group"]))),
+                .any(|groups| groups == &json!(["seeded-group", "seeded-group/inner"]))),
+        "{unconfined}"
+    );
+    assert_eq!(
+        unconfined["hidden_groups"],
+        json!({"default": ["seeded-group"]}),
         "{unconfined}"
     );
 

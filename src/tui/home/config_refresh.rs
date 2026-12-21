@@ -13,27 +13,6 @@ impl HomeView {
             .unwrap_or_else(crate::session::config::resolve_default_profile)
     }
 
-    /// Resolve `live_send_on_view_switch` for an existing session row:
-    /// whether switching into Terminal or Tool view should auto-start
-    /// live-send instead of waiting for a separate Enter/Tab/click. See
-    /// `resolve_session_config_for` for resolution rules.
-    pub(in crate::tui) fn live_send_on_view_switch(&self, session_id: &str) -> bool {
-        self.resolve_session_config_for(session_id)
-            .is_some_and(|s| s.live_send_on_view_switch)
-    }
-
-    /// True when Enter on the *currently selected session row* would
-    /// enter live-send mode (and Tab would swap to a tmux attach).
-    /// Returns `None` when the cursor is not on a session row (group or
-    /// nothing selected) so the help overlay can fall back to a stable
-    /// default rather than mislabel keys that don't apply. Honors per-
-    /// profile overrides via `default_attach_mode(id)`.
-    pub(in crate::tui) fn help_live_on_enter(&self) -> Option<bool> {
-        let id = self.selected_session.as_deref()?;
-        let mode = self.default_attach_mode(id)?;
-        Some(matches!(mode, crate::session::AttachMode::LiveSend))
-    }
-
     /// Refresh config-derived state for the active profile (Interactive
     /// path). Uses the lenient `resolve_config_or_warn` so transient
     /// parse errors fall back to defaults; user-initiated callers
@@ -127,7 +106,6 @@ impl HomeView {
             worker.set_vt_enabled(self.preview_vt_enabled(self.preview_capture_target.as_deref()));
             worker.set_clipboard_capture_enabled(self.agent_clipboard_forward);
         }
-        self.profile_default_attach_mode = config.session.default_attach_mode;
         self.idle_decay_window =
             crate::tui::styles::idle_decay_window(config.theme.idle_decay_minutes);
         crate::session::set_unread_enabled(config.session.unread_indicator);

@@ -11,7 +11,8 @@ import { badgeLabel, badgeTone, resolveSkillSource, type SkillIndex } from "../.
 import { MENU, MENU_HEADING, MENU_OPTION_ROW } from "../../lib/surfaces";
 import { ProvenanceBadge } from "../ProvenanceBadge";
 import { Tooltip } from "../Tooltip";
-import { SignInButton, type SignInContext } from "./SignInPopover";
+import { authStatusExplanation, modeTone, postLegacyMode } from "./composerControlUtils";
+import { SignInButton, type SignInContext, type SignInPanelPlacement } from "./SignInPopover";
 
 /** A menu row with a second line of description, so its marker sits by the first line. */
 
@@ -97,12 +98,14 @@ export function ToolbarButton({
   icon,
   label,
   hint,
+  phone = false,
   disabled,
   onClick,
 }: {
   icon: React.ReactNode;
   label: string;
   hint?: string;
+  phone?: boolean;
   disabled?: boolean;
   onClick?: () => void;
 }) {
@@ -115,6 +118,7 @@ export function ToolbarButton({
       onClick={onClick}
       className={[
         "inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] md:text-meta text-text-dim",
+        phone ? "min-h-11 min-w-11 justify-center" : "",
         "hover:bg-surface-800 hover:text-text-secondary",
         "disabled:cursor-not-allowed disabled:opacity-60 disabled:hover:bg-transparent disabled:hover:text-text-dim",
         "transition-colors",
@@ -125,27 +129,6 @@ export function ToolbarButton({
     </button>
   );
 }
-
-/** Legacy `session/set_mode`; success arrives as a CurrentModeChanged broadcast. */
-async function postLegacyMode(sessionId: string, id: string): Promise<void> {
-  try {
-    await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/acp/mode`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ mode_id: id }),
-    });
-  } catch {
-    // On failure the UI simply stays on the current mode.
-  }
-}
-
-/** Mode chips tinted by id so destructive modes stand out. */
-const MODE_TONES: [RegExp, string][] = [
-  [/bypass|yolo/i, "border-rose-700/50 bg-rose-950/30 text-rose-300 hover:border-rose-700"],
-  [/accept/i, "border-amber-700/50 bg-amber-950/30 text-amber-300 hover:border-amber-700"],
-  [/plan/i, "border-cyan-800/50 bg-cyan-950/30 text-cyan-300 hover:border-cyan-700"],
-];
-const DEFAULT_MODE_TONE = "border-surface-700 bg-surface-800 text-text-secondary hover:border-surface-600";
 
 export function ModePicker({
   sessionId,
@@ -195,7 +178,7 @@ export function ModePicker({
 
   if (!channel) return null;
   const current = channel.modes.find((m) => m.id === channel.activeId) ?? channel.modes[0]!;
-  const tone = MODE_TONES.find(([re]) => re.test(channel.activeId))?.[1] ?? DEFAULT_MODE_TONE;
+  const tone = modeTone(channel.activeId).chip;
 
   const select = (id: string) => {
     setOpen(false);
@@ -275,22 +258,34 @@ function formatCost(amount: number, currency: string): string {
 /** The agent's own auth identity. Reporting only: the extension says which
  *  identity is in use, never whether its credentials still work, so a healthy
  *  looking chip is not a claim that the key is valid. */
-export function AuthStatusHint({ authStatus, signIn }: { authStatus: AcpState["authStatus"]; signIn?: SignInContext }) {
+export function AuthStatusHint({
+  authStatus,
+  signIn,
+  signInPlacement,
+}: {
+  authStatus: AcpState["authStatus"];
+  signIn?: SignInContext;
+  signInPlacement?: SignInPanelPlacement;
+}) {
+  // Kept here, since the button goes away while the Agent restarts and reports its sign-in again.
+  const [closedFor, setClosedFor] = useState<string | null>(null);
   // Silence means "not reported", which is not the same as logged out.
   if (!authStatus) return null;
   const loggedOut = authStatus.kind === "none";
   // Account details stay in the tooltip: this chip is on screen during every
   // screen share and recording.
-  const details = [
-    authStatus.detail,
-    authStatus.account?.email,
-    authStatus.account?.organization,
-    authStatus.account?.plan,
-  ].filter((d): d is string => !!d);
-  const explanation = loggedOut
-    ? `The agent reports it is not logged in. Prompts will fail until you authenticate.${details.length ? ` ${details.join(" · ")}` : ""}`
-    : `This session runs under ${authStatus.label}.${details.length ? ` ${details.join(" · ")}` : ""} Reported by the agent; it does not confirm the credentials are still valid.`;
-  if (loggedOut) return <SignInButton label={authStatus.label} explanation={explanation} signIn={signIn} />;
+  const explanation = authStatusExplanation(authStatus);
+  if (loggedOut)
+    return (
+      <SignInButton
+        label={authStatus.label}
+        explanation={explanation}
+        signIn={signIn}
+        panelPlacement={signInPlacement}
+        closedFor={closedFor}
+        onClosedFor={setClosedFor}
+      />
+    );
   return (
     <Tooltip text={explanation} multiline>
       <span

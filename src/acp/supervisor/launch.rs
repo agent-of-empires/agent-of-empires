@@ -46,7 +46,7 @@ impl<S: BroadcastSink> Supervisor<S> {
     /// Reserve a worker slot for callers that perform the launch body
     /// themselves. Keep this compatibility path on the same admission logic
     /// as the request-aware spawn helpers.
-    pub(crate) async fn reserve_spawn(
+    pub async fn reserve_spawn(
         &self,
         session_id: &str,
         kind: ResumeKind,
@@ -60,7 +60,7 @@ impl<S: BroadcastSink> Supervisor<S> {
 
     /// [`Self::reserve_spawn`] under the restart claim that excludes concurrent ordinary starts,
     /// so a restart is refused at capacity before it shows anything.
-    pub(crate) async fn reserve_for_restart(
+    pub async fn reserve_for_restart(
         &self,
         session_id: &str,
         kind: ResumeKind,
@@ -91,7 +91,7 @@ impl<S: BroadcastSink> Supervisor<S> {
 
     /// Admit a resume and reserve its capacity slot; only spawns count, since
     /// an attach takes over a runner the registry already counts.
-    pub(crate) async fn begin_resume(
+    pub async fn begin_resume(
         &self,
         session_id: &str,
         kind: ResumeKind,
@@ -103,7 +103,7 @@ impl<S: BroadcastSink> Supervisor<S> {
 
     /// [`Self::begin_resume`] admitting against `observed_stop` (`Some`: the stop intent the
     /// caller already observed) so a newer stop is refused instead of cleared.
-    pub(crate) async fn begin_resume_observing(
+    pub async fn begin_resume_observing(
         &self,
         session_id: &str,
         kind: ResumeKind,
@@ -246,6 +246,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         Ok(ResumeReservationOutcome::Reserved(ResumeReservation {
             lease,
             expected_lifecycle_generation: None,
+            manual_rate_limit_resume: None,
             attach_record,
             lifecycle: Arc::clone(&self.lifecycle),
             notify: Arc::clone(&self.worker_notify),
@@ -260,7 +261,7 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 
     /// Spawn body, run under the reservation from `begin_resume`.
-    pub(crate) async fn spawn_inner(
+    pub async fn spawn_inner(
         &self,
         mut req: SpawnRequest,
         reservation: ResumeReservation,
@@ -308,7 +309,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 Ok(guard) => guard,
                 Err(()) => return Err(self.cancelled_spawn(&lease).await),
             };
-        let (mut config, context_reset, mcp_notices) = match await_resume_to_completion(
+        let (mut config, context_reset, mcp_notices, resolved) = match await_resume_to_completion(
             reservation.cancellation(),
             self.spawn_config(&req, lease.epoch()),
         )
@@ -333,6 +334,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 });
                 return Err(SupervisorError::Acp(error));
             }
+            let connector = crate::acp::adapters::connector_label(adapter);
             let notice = |severity: &str, title: String| Event::SessionNotice {
                 severity: severity.into(),
                 title,
@@ -341,17 +343,20 @@ impl<S: BroadcastSink> Supervisor<S> {
             };
             self.publish_next(
                 session_id,
-                &notice("info", format!("Installing {adapter}…")),
+                &notice("info", format!("Installing {connector}…")),
             );
             // Dropping the install on Stop is safe: the blocking npm run finishes on its own
             // timeout, and the install lock serializes whatever starts next.
             let install = crate::acp::acp_client::install_pinned_adapter(adapter);
             match await_resume(reservation.cancellation(), install).await {
                 Ok(Ok(())) => {
-                    self.publish_next(session_id, &notice("info", format!("Installed {adapter}.")));
+                    self.publish_next(
+                        session_id,
+                        &notice("info", format!("Installed {connector}.")),
+                    );
                 }
                 Ok(Err(error)) => {
-                    let failed = notice("error", format!("Couldn't install {adapter}."));
+                    let failed = notice("error", format!("Couldn't install {connector}."));
                     self.publish_next(session_id, &failed);
                     publish_rejection(&error, |event| {
                         self.publish_next(session_id, &event);
@@ -359,7 +364,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                     return Err(SupervisorError::Acp(error));
                 }
                 Err(()) => {
-                    let stopped = notice("info", format!("Stopped installing {adapter}."));
+                    let stopped = notice("info", format!("Stopped installing {connector}."));
                     self.publish_next(session_id, &stopped);
                     drop(warmup_guard);
                     return Err(self.cancelled_spawn(&lease).await);
@@ -416,6 +421,11 @@ impl<S: BroadcastSink> Supervisor<S> {
             {
                 config.proxy = None;
                 config.degraded = Some(name.clone());
+                // The adapter runs without the plugin's proxy, so it runs core's fields.
+                config.execution = Some(crate::acp::agent_profiles::Execution {
+                    own_command: resolved.execution.own_command,
+                    ..resolved.profile.execution.clone()
+                });
                 degraded = Some(name);
                 launched =
                     (self.launcher)(config.clone(), AcpSessionId(session_id.to_string())).await;
@@ -493,8 +503,23 @@ impl<S: BroadcastSink> Supervisor<S> {
         lock_recover(&self.incompatible_binaries).remove(session_id);
 
         let container = enabled_container(config.sandbox_info.as_ref());
+        // The runner recorded this execution before its adapter started.
+        let execution = config
+            .execution
+            .clone()
+            .unwrap_or_else(|| resolved.profile.execution.clone());
         let kind = WorkerKind::Runner {
             spawn_config: Box::new(config),
+        };
+        // An explicit persisted mode wins over the yolo bool.
+        let spawn_mode = req.acp_mode_id.clone().or_else(|| {
+            req.yolo_mode
+                .then(|| execution.yolo_mode_id.clone())
+                .flatten()
+        });
+        let pinned = super::Classified {
+            agent: req.agent.clone(),
+            execution,
         };
         let client = self
             .install_worker(
@@ -502,7 +527,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 reservation,
                 client,
                 inbound,
-                (identity, context_reset, container),
+                (identity, context_reset, container, pinned),
                 kind,
             )
             .await?;
@@ -512,17 +537,12 @@ impl<S: BroadcastSink> Supervisor<S> {
         }
 
         if req.acp_mode_id.is_some() || req.yolo_mode {
-            #[cfg(test)]
+            #[cfg(any(test, debug_assertions))]
             crate::acp::startup_claim::retry_test_gate::RevertGate::wait(&format!(
                 "{session_id}#mode"
             ))
             .await;
-            let mode_id = req.acp_mode_id.as_deref().or_else(|| {
-                crate::acp::agent_profiles::resolve(&req.agent)
-                    .yolo_mode_id
-                    .as_deref()
-            });
-            apply_mode(&client, session_id, mode_id, "spawn").await;
+            apply_mode(&client, session_id, spawn_mode.as_deref(), "spawn").await;
         }
         Ok(())
     }
@@ -556,7 +576,15 @@ impl<S: BroadcastSink> Supervisor<S> {
         &self,
         req: &SpawnRequest,
         generation: u64,
-    ) -> Result<(SpawnConfig, Option<PendingContextReset>, Vec<Event>), SupervisorError> {
+    ) -> Result<
+        (
+            SpawnConfig,
+            Option<PendingContextReset>,
+            Vec<Event>,
+            crate::acp::agent_profiles::SessionProfile,
+        ),
+        SupervisorError,
+    > {
         let profile = req.source_profile.clone().unwrap_or_default();
         let config_path = req.config_path.clone();
         let (resolved_cfg, policy) = tokio::task::spawn_blocking(move || {
@@ -579,6 +607,13 @@ impl<S: BroadcastSink> Supervisor<S> {
             apply_agent_command_override(&req.agent, spec_from_registry, ovr, &mut spec)?;
         }
         let proxy = req.proxy.clone().or(registry_proxy);
+        // Resolved here, before the worker is installed, so no await sits between the install
+        // and `set_mode`, and pinned on the worker for its prompts.
+        let resolved = crate::acp::agent_profiles::resolve_session(
+            &registry,
+            &resolved_cfg.session,
+            &req.agent,
+        );
         let wrapper_substitution = wrapper_substitution_for(
             &registry,
             &req.tool,
@@ -765,6 +800,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 adapter_compat: proxy.as_ref().and_then(|proxy| proxy.adapter.clone()),
                 proxy,
                 degraded: None,
+                execution: Some(resolved.execution.clone()),
                 wrapper_substitution,
                 generation,
                 claude_store_pin,
@@ -776,6 +812,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             },
             context_reset,
             mcp_notices,
+            resolved,
         ))
     }
 
@@ -791,10 +828,11 @@ impl<S: BroadcastSink> Supervisor<S> {
             Option<RunnerIdentity>,
             Option<PendingContextReset>,
             Option<String>,
+            super::Classified,
         ),
         kind: WorkerKind,
     ) -> Result<Arc<AcpClient>, SupervisorError> {
-        let (identity, context_reset, container) = installation;
+        let (identity, context_reset, container, pinned) = installation;
         let lease = reservation.lease().clone();
         let mut workers = self.workers.lock().await;
         if worker_registry::stop_requested(session_id) {
@@ -844,7 +882,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             self.detach_orphaned_background_agents(session_id);
             (Vec::new(), Vec::new())
         };
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         crate::acp::startup_claim::retry_test_gate::RevertGate::wait(&format!(
             "{session_id}#retire"
         ))
@@ -855,6 +893,11 @@ impl<S: BroadcastSink> Supervisor<S> {
         );
         if context_reset.is_some() {
             lock_recover(&self.pending_context_resets).insert(session_id.to_string());
+        }
+        if let Some(resets_at) = reservation.manual_rate_limit_resume.filter(|_| {
+            !lease.cancellation().is_cancelled() && !worker_registry::stop_requested(session_id)
+        }) {
+            self.publish_rate_limit_auto_resumed(session_id, resets_at, true);
         }
         let drain_task = self.start_drain_task(
             session_id.to_string(),
@@ -875,6 +918,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 launch_epoch: lease.epoch(),
                 lease,
                 container,
+                pinned: Some(pinned),
             },
         );
         drop(workers);
@@ -1031,7 +1075,7 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 
     /// Attach body, run under a reservation from `begin_resume`.
-    pub(crate) async fn attach_inner(
+    pub async fn attach_inner(
         &self,
         session_id: String,
         cwd: PathBuf,
@@ -1078,6 +1122,19 @@ impl<S: BroadcastSink> Supervisor<S> {
             self.reap_failed_launch(reservation.lease()).await;
             return Err(SupervisorError::AgentNotAllowed(agent_key));
         }
+
+        let pinned = {
+            let mut record = record.clone();
+            record.agent_key.clone_from(&agent_key);
+            tokio::task::spawn_blocking(move || record_pin(&record))
+                .await
+                .unwrap_or_else(|_| super::Classified {
+                    execution: crate::acp::agent_profiles::resolve(&agent_key)
+                        .execution
+                        .clone(),
+                    agent: agent_key.clone(),
+                })
+        };
 
         let Some(stored_acp_session_id) = record.stored_acp_session_id.clone() else {
             return Err(SupervisorError::Acp(AcpError::Spawn(
@@ -1196,7 +1253,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             reservation,
             client,
             inbound,
-            (Some(identity), context_reset, container),
+            (Some(identity), context_reset, container, pinned),
             WorkerKind::Attached,
         )
         .await?;
@@ -1214,7 +1271,7 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 }
 
-pub(crate) fn enabled_container(sandbox: Option<&SandboxInfo>) -> Option<String> {
+pub fn enabled_container(sandbox: Option<&SandboxInfo>) -> Option<String> {
     sandbox
         .filter(|sandbox| sandbox.enabled)
         .map(|sandbox| sandbox.container_name.clone())
@@ -1318,6 +1375,7 @@ pub(super) fn publish_rejection(err: &AcpError, mut publish: impl FnMut(Event)) 
             cause: Some(crate::acp::state::StartupCause::AgentCliMissing {
                 agent: agent.clone(),
             }),
+            scheduled_wake: false,
         }),
         AcpError::AdapterUnavailable {
             adapter, reason, ..
@@ -1327,12 +1385,14 @@ pub(super) fn publish_rejection(err: &AcpError, mut publish: impl FnMut(Event)) 
                 adapter: adapter.clone(),
                 reason: *reason,
             }),
+            scheduled_wake: false,
         }),
         AcpError::AdapterSetup { adapter, .. } => publish(Event::AgentStartupError {
             message: err.to_string(),
             cause: Some(crate::acp::state::StartupCause::AdapterSetupFailed {
                 adapter: adapter.clone(),
             }),
+            scheduled_wake: false,
         }),
         // The provider limit parks the session rather than reporting a crash.
         AcpError::RateLimited(info) => {
@@ -1474,7 +1534,7 @@ async fn admit_durable_launch(
 }
 
 /// The blocking producer owns the native birth check, child spawn and publication.
-pub(crate) async fn with_durable_launch<T: Send + 'static>(
+pub async fn with_durable_launch<T: Send + 'static>(
     admission: Option<super::LaunchAdmission>,
     session_id: String,
     operation: impl FnOnce() -> Result<T, AcpError> + Send + 'static,
@@ -1532,7 +1592,7 @@ pub(crate) async fn with_durable_launch<T: Send + 'static>(
 
 /// Unsandboxed host environment as `(base, host)`: trusted global/profile `[environment]` pairs
 /// (repo overrides cannot contribute them), then `host` overlays the before_session hook output.
-pub(crate) async fn host_spawn_environment(
+pub async fn host_spawn_environment(
     cfg: &crate::session::Config,
     session_id: &str,
     tool: &str,
@@ -1658,7 +1718,7 @@ pub(super) fn apply_declared_config_dir(
 
 /// The `agent_config_dir` entry a launch of `target` under `tool` reads: the tool's own, or the
 /// target's.
-pub(crate) fn declared_config_key<'a>(
+pub fn declared_config_key<'a>(
     session: &crate::session::config::SessionConfig,
     tool: &'a str,
     target: &'a str,
@@ -1739,7 +1799,7 @@ pub(super) fn discovery_key<'a>(sandboxed: bool, agent: &'a str, native: &'a str
 /// `sandboxed` sessions never receive daemon or loopback servers.
 pub(super) struct McpPaths {
     pub(super) cwd: PathBuf,
-    pub(super) config_path: PathBuf,
+    pub config_path: PathBuf,
     pub(super) sandboxed: bool,
 }
 
@@ -2307,6 +2367,41 @@ pub(super) fn set_spawn_model(config: &mut SpawnConfig, model: Option<String>) {
     config.default_model = model;
 }
 
+/// The pin a runner's record carries, else core's execution for its agent under the session's
+/// config, for a record an older host wrote. Never the current registry's, which may name
+/// another adapter. Reads configuration, so call it off the runtime.
+pub(super) fn record_pin(
+    record: &crate::process::worker_registry::WorkerRecord,
+) -> super::Classified {
+    let execution = record.execution.clone().unwrap_or_else(|| {
+        core_execution(
+            &record.agent_key,
+            record.source_profile.as_deref(),
+            &record.cwd,
+        )
+    });
+    super::Classified {
+        agent: record.agent_key.clone(),
+        execution,
+    }
+}
+
+/// Core's execution for `agent` under the session's config: what an adapter runs without its
+/// plugin. A record from before `own_command` existed takes it from the config now. Reads
+/// configuration, so call it off the runtime.
+pub(super) fn core_execution(
+    agent: &str,
+    source_profile: Option<&str>,
+    project: &std::path::Path,
+) -> crate::acp::agent_profiles::Execution {
+    let cfg = resolve_config_with_repo_or_warn(source_profile.unwrap_or_default(), project);
+    crate::acp::agent_profiles::Execution {
+        own_command: cfg.session.runs_own_acp_cmd(agent),
+        ..crate::acp::agent_profiles::resolve_with_config(agent, &cfg.session)
+            .execution
+            .clone()
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::super::test_support::*;
@@ -2463,15 +2558,52 @@ time.sleep(60)
 
         let supervisor = Supervisor::new(VecSink::new());
         let mut request = spawn_request("fresh-declared");
-        let (config, _, _) = supervisor.spawn_config(&request, 1).await.unwrap();
+        let (config, ..) = supervisor.spawn_config(&request, 1).await.unwrap();
         assert_eq!(exported(&config), Some(declared));
 
         request.claude_store_pin = Some(crate::session::capture::ClaudeStorePin {
             store: recorded.clone(),
             exported_default_store: Some(false),
         });
-        let (config, _, _) = supervisor.spawn_config(&request, 1).await.unwrap();
+        let (config, ..) = supervisor.spawn_config(&request, 1).await.unwrap();
         assert_eq!(exported(&config), Some(recorded));
+    }
+
+    /// The execution the worker is pinned with comes back with the config, before any worker
+    /// is installed.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_featured_plugin_agent_spawns_in_its_declared_yolo_mode() {
+        let (_home, temp) = isolate_home();
+        std::fs::create_dir_all(temp.path().join("bin")).unwrap();
+        std::fs::write(temp.path().join("bin/proxy"), "").unwrap();
+        let manifest = "id = \"aoe.zeta\"\nname = \"Zeta\"\nversion = \"1.0.0\"\n\
+             api_version = 57\ncapabilities = [\"acp.agent.provide\"]\n\
+             [[agent_integrations]]\ntool = \"zeta\"\n\
+             [agent_integrations.profile]\nyolo_mode_id = \"zeta-yolo\"\n\
+             [agent_integrations.acp]\nid = \"zeta\"\ndisplay_name = \"Zeta\"\n\
+             failure_policy = \"neutral_boot\"\n[agent_integrations.acp.proxy]\n\
+             command = \"bin/proxy\"\nprotocol_version = 1\nprimitive_schema_version = 3\n";
+        let _registry = crate::plugin::install_test_registry(vec![crate::plugin::LoadedPlugin {
+            manifest: toml::from_str(manifest).unwrap(),
+            enabled: true,
+            trust: aoe_plugin_api::TrustLevel::Community,
+            validation: crate::plugin::registry::ValidationState::Featured,
+            source: None,
+            dir: Some(temp.path().to_path_buf()),
+            manifest_hash: String::new(),
+            granted: true,
+        }]);
+        let supervisor = Supervisor::new(VecSink::new());
+        let mut request = spawn_request("featured-yolo");
+        request.agent = "zeta".into();
+        let (.., resolved) = supervisor.spawn_config(&request, 1).await.unwrap();
+        assert_eq!(
+            resolved.execution.yolo_mode_id.as_deref(),
+            Some("zeta-yolo")
+        );
+        // A neutral boot runs the adapter raw, so it pins core's fields instead.
+        assert!(resolved.profile.execution.yolo_mode_id.is_none());
     }
 
     /// A supervisor built before a plugin changes still launches against the plugin as it is
@@ -2490,7 +2622,7 @@ time.sleep(60)
         ));
 
         crate::session::test_support::install_zeta_acp_plugin("");
-        let (config, _, _) = supervisor.spawn_config(&request, 1).await.unwrap();
+        let (config, ..) = supervisor.spawn_config(&request, 1).await.unwrap();
         assert!(config.proxy.is_some());
 
         crate::session::update_config(|config| {
@@ -2549,7 +2681,7 @@ time.sleep(60)
                     })
                     .unwrap();
             }
-            let (config, _, _) = supervisor.spawn_config(&request, 1).await.unwrap();
+            let (config, ..) = supervisor.spawn_config(&request, 1).await.unwrap();
 
             assert_eq!(
                 mcp_names(&config.mcp_servers),
@@ -4538,7 +4670,7 @@ time.sleep(60)
         let supervisor = Supervisor::new(VecSink::new());
 
         let plain = spawn_request("launch-plain");
-        let (config, _, _) = supervisor.spawn_config(&plain, 1).await.unwrap();
+        let (config, ..) = supervisor.spawn_config(&plain, 1).await.unwrap();
         assert_eq!(mcp_names(&config.mcp_servers), ["rewritten"]);
 
         let sandbox_info = crate::session::SandboxInfo {
@@ -4575,7 +4707,7 @@ time.sleep(60)
             &sandboxed.cwd,
             &[("alpha", std::path::Path::new(OUTSIDE_MAIN))],
         ));
-        let (config, _, _) = supervisor.spawn_config(&sandboxed, 1).await.unwrap();
+        let (config, ..) = supervisor.spawn_config(&sandboxed, 1).await.unwrap();
         assert_eq!(mcp_names(&config.mcp_servers), ["rewritten"]);
         assert_eq!(
             config.workspace_info.as_ref().map(|w| w.repos.len()),

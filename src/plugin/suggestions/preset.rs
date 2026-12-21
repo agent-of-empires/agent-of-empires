@@ -6,14 +6,14 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub(crate) enum PresetView {
+pub enum PresetView {
     Structured,
     Terminal,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Preset {
+pub struct Preset {
     pub agent: String,
     pub view: PresetView,
     pub worktree: bool,
@@ -26,12 +26,13 @@ pub(crate) struct Preset {
 }
 
 /// The new-Session defaults of `config`, with the plugin's own prompt.
-pub(crate) fn default_preset(config: &Config) -> Preset {
-    let agent = config
-        .session
-        .default_tool
-        .clone()
-        .unwrap_or_else(|| "claude".to_string());
+pub fn default_preset(config: &Config) -> Preset {
+    let available = crate::tmux::AvailableTools::detect_with_custom_agents(&config.session);
+    let agent = crate::agents::resolve_default_tool(
+        config.session.default_tool.clone(),
+        available.available_list(),
+    )
+    .unwrap_or_default();
     // Same rule as the web wizard, including the Agent's own default view; the spawn
     // fills model and effort from `acp_defaults`.
     // A suggestion starts from the dashboard, where `auto` means Structured view.
@@ -55,7 +56,7 @@ pub(crate) fn default_preset(config: &Config) -> Preset {
 
 /// The stored preset of a kind, or `None` while it follows the defaults. An
 /// undecodable row is logged and treated as absent, as [`presets`] does.
-pub(crate) fn preset(
+pub fn preset(
     conn: &Connection,
     profile: &str,
     provider_id: &str,
@@ -83,7 +84,7 @@ pub(crate) fn preset(
     }))
 }
 
-pub(crate) fn set_preset(
+pub fn set_preset(
     conn: &Connection,
     profile: &str,
     provider_id: &str,
@@ -104,7 +105,7 @@ pub(crate) fn set_preset(
     Ok(())
 }
 
-pub(crate) fn delete_preset(
+pub fn delete_preset(
     conn: &Connection,
     profile: &str,
     provider_id: &str,
@@ -120,7 +121,7 @@ pub(crate) fn delete_preset(
 
 /// Every stored preset of the profile as `(provider_id, criterion, preset)`.
 /// An undecodable row is logged and skipped, so the kind falls back to its defaults.
-pub(crate) fn presets(
+pub fn presets(
     conn: &Connection,
     profile: &str,
 ) -> rusqlite::Result<Vec<(String, String, Preset)>> {

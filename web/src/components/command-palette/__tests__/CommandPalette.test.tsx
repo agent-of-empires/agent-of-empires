@@ -80,4 +80,35 @@ describe("CommandPalette", () => {
       expect(screen.getByText("1 action")).toBeTruthy();
     });
   });
+
+  describe("focus fallback", () => {
+    const surface = (host: HTMLElement) => {
+      const element = document.createElement("div");
+      element.setAttribute("data-focus-fallback", "transcript");
+      element.tabIndex = 0;
+      host.appendChild(element);
+      return element;
+    };
+
+    it("focuses the active surface, not a retained inert one", () => {
+      const retainedHost = document.createElement("div");
+      retainedHost.setAttribute("inert", "");
+      document.body.appendChild(retainedHost);
+      const retained = surface(retainedHost);
+      const active = surface(document.body);
+      const launcher = document.createElement("button");
+      document.body.appendChild(launcher);
+      launcher.focus();
+
+      const { rerender } = open([action({ id: "action:cards", title: "Show cards" })]);
+      // The action replaced the pane the launcher lived in.
+      launcher.remove();
+      rerender(<CommandPalette open={false} onClose={() => {}} actions={[]} />);
+
+      expect(document.activeElement).toBe(active);
+      expect(document.activeElement).not.toBe(retained);
+      retainedHost.remove();
+      active.remove();
+    });
+  });
 });

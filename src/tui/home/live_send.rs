@@ -28,7 +28,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 /// cross-process uniqueness.
 static LIVE_SEND_WORKER_COUNTER: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
-#[cfg(all(unix, feature = "e2e-tests"))]
+#[cfg(all(unix, debug_assertions))]
 mod vt_arm_test_support;
 
 /// Default exit chord set: `C-q` alone, which works on mobile and restrictive SSH
@@ -286,7 +286,8 @@ pub(super) fn display_chord(spec: (KeyCode, KeyModifiers)) -> String {
 // scope from mod.rs: tighter trips `private_interfaces`, looser leaks the type.
 #[derive(Debug, Clone)]
 pub(in crate::tui) struct LiveSendState {
-    pub session_id: String,
+    /// `None` for a pane that belongs to no session.
+    pub session_id: Option<String>,
     pub title: String,
     pub tmux_name: String,
     /// Which paired pane the live-send targets, captured at entry so drift checks,
@@ -300,21 +301,13 @@ pub(in crate::tui) struct LiveSendState {
     pub leader: Option<(KeyCode, KeyModifiers)>,
 }
 
-/// A Session whose live control another window took. The footer names `taker`, and the
+/// A pane whose live control another window took. The footer names `taker`, and the
 /// preview reads `tmux_name` through capture-pane so the new owner can arm its VT pipe.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::tui) struct TakenLive {
-    pub session_id: String,
+    pub session_id: Option<String>,
     pub tmux_name: String,
     pub taker: LiveTakeover,
-}
-
-/// The key that enters live mode on a Session's row: Tab, or Enter under
-/// `default_attach_mode = LiveSend`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::tui) enum LiveKey {
-    Tab,
-    Enter,
 }
 
 /// Which kind of window took a Session's live control from this TUI, read from the
@@ -358,15 +351,18 @@ pub(in crate::tui) enum LiveSendTarget {
     ContainerTerminal,
     /// A named tool's paired tmux pane.
     Tool(String),
+    /// A plugin page's terminal view, which belongs to no session.
+    Page(super::plugin_pages::PageKey),
 }
 
 impl LiveSendTarget {
-    /// The home view that previews this target's pane.
-    pub(in crate::tui) fn view_mode(&self) -> super::ViewMode {
+    /// The home view that previews this target's pane. A page shows in every view.
+    pub(in crate::tui) fn view_mode(&self) -> Option<super::ViewMode> {
         match self {
-            Self::Agent => super::ViewMode::Structured,
-            Self::Terminal | Self::ContainerTerminal => super::ViewMode::Terminal,
-            Self::Tool(name) => super::ViewMode::Tool(name.clone()),
+            Self::Agent => Some(super::ViewMode::Structured),
+            Self::Terminal | Self::ContainerTerminal => Some(super::ViewMode::Terminal),
+            Self::Tool(name) => Some(super::ViewMode::Tool(name.clone())),
+            Self::Page(_) => None,
         }
     }
 }
@@ -376,7 +372,7 @@ impl LiveSendTarget {
 /// naming the pane the keystrokes land on.
 pub(in crate::tui) fn format_target_label(title: &str, target: &LiveSendTarget) -> String {
     match target {
-        LiveSendTarget::Agent => title.to_string(),
+        LiveSendTarget::Agent | LiveSendTarget::Page(_) => title.to_string(),
         LiveSendTarget::Terminal => format!("{title} (terminal)"),
         LiveSendTarget::ContainerTerminal => format!("{title} (container)"),
         LiveSendTarget::Tool(name) => format!("{title} ({name})"),
@@ -1088,12 +1084,12 @@ impl<T: Send + Sync + 'static> PendingArm<T> {
         arm: impl FnOnce(&str) -> Option<std::sync::Arc<T>> + Send + 'static,
     ) -> Self {
         let (sender, result) = std::sync::mpsc::channel();
-        #[cfg(feature = "e2e-tests")]
+        #[cfg(debug_assertions)]
         let native_arm = authority.is_some();
         std::thread::spawn(move || {
             // A send to a stopped worker fails and drops the channel here.
             let _undelivered = sender.send(arm(&name)).is_err();
-            #[cfg(feature = "e2e-tests")]
+            #[cfg(debug_assertions)]
             if native_arm && _undelivered {
                 vt_arm_test_support::settled();
             }
@@ -1677,7 +1673,7 @@ impl LiveCaptureWorker {
                 let mut stale_vt = Vec::new();
                 #[cfg(unix)]
                 let mut stale_osc52 = Vec::new();
-                #[cfg(all(unix, feature = "e2e-tests"))]
+                #[cfg(all(unix, debug_assertions))]
                 let e2e_vt_arm_consumed;
                 // A retarget resets the dedup so the new generation's first frame always
                 // publishes, even in an A -> B -> A switch between cycles that leaves the
@@ -1718,11 +1714,11 @@ impl LiveCaptureWorker {
                 // setting toggled off meanwhile tears the channel down at once.
                 #[cfg(unix)]
                 {
-                    #[cfg(feature = "e2e-tests")]
+                    #[cfg(debug_assertions)]
                     let was_pending = pending_vt_arm.is_some();
                     let armed =
                         PendingArm::take(&mut pending_vt_arm, generation_now, &mut stale_vt);
-                    #[cfg(feature = "e2e-tests")]
+                    #[cfg(debug_assertions)]
                     {
                         e2e_vt_arm_consumed = was_pending && pending_vt_arm.is_none();
                         if e2e_vt_arm_consumed && !vt_authorized {
@@ -1773,7 +1769,7 @@ impl LiveCaptureWorker {
                     last_vt_arm = None;
                     next_authoritative_capture = None;
                 }
-                #[cfg(all(unix, feature = "e2e-tests"))]
+                #[cfg(all(unix, debug_assertions))]
                 if let Some(source) = vt_source.as_ref().filter(|_| e2e_vt_arm_consumed) {
                     vt_arm_test_support::adopted(source);
                 }
@@ -1930,7 +1926,7 @@ impl LiveCaptureWorker {
                                 nudge_thread.clone(),
                                 Some(lease.clone()),
                                 move |name| {
-                                    #[cfg(feature = "e2e-tests")]
+                                    #[cfg(debug_assertions)]
                                     let observation = vt_arm_test_support::hold(name);
                                     let channel = lease
                                         .with_valid_effect(|| {
@@ -1945,7 +1941,7 @@ impl LiveCaptureWorker {
                                                 channel.matches_input_pane(receipt)
                                             })
                                         });
-                                    #[cfg(feature = "e2e-tests")]
+                                    #[cfg(debug_assertions)]
                                     vt_arm_test_support::report(observation, channel.as_deref());
                                     channel
                                 },

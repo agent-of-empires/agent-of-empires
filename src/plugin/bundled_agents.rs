@@ -44,6 +44,7 @@ static CLAUDE: LazyLock<AgentDef<'static>> = LazyLock::new(|| {
             backend: SessionCaptureBackend::Claude,
             host: SessionCaptureContext::PaneScoped,
             sandbox: SessionCaptureContext::PaneScoped,
+            preassign: false,
         }),
     });
     definition
@@ -84,7 +85,7 @@ fn manifests() -> [&'static aoe_plugin_api::PluginManifest; 3] {
     [&CLAUDE_MANIFEST, &OMP_MANIFEST, &ANTIGRAVITY_MANIFEST]
 }
 
-pub(crate) fn contains(tool: &str) -> bool {
+pub fn contains(tool: &str) -> bool {
     manifests()
         .into_iter()
         .flat_map(|manifest| &manifest.agent_integrations)

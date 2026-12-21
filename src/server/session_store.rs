@@ -414,6 +414,7 @@ impl NativeSessionStore {
         mutation: &mut SessionMutation<'_>,
         status: Option<super::reload::StatusCommit>,
         highest_seq: Option<(&str, u64)>,
+        attachment_checks_write: bool,
     ) -> Result<()> {
         self.check_source()?;
         let reload = self
@@ -430,11 +431,15 @@ impl NativeSessionStore {
             }
         };
         let mut rejected = false;
+        let mut staged = false;
         let mut commit = || {
             transition.update_with_snapshot(&self.storage, |rows, groups| {
-                self.validate_launch_identity(rows)
-                    .and_then(|()| mutation(rows, groups))
-                    .inspect_err(|_| rejected = true)
+                let result = self
+                    .validate_launch_identity(rows)
+                    .and_then(|()| mutation(rows, groups));
+                staged = result.is_ok();
+                rejected = result.is_err();
+                result
             })
         };
         let result = match highest_seq {
@@ -458,7 +463,8 @@ impl NativeSessionStore {
         let ((), rows, groups) = match result {
             Ok(committed) => committed,
             Err(error) => {
-                if !rejected
+                // A proven attachment rollback must still be able to restore the agent.
+                if !(rejected || attachment_checks_write && staged)
                     && !error.is::<StopHistoryAdvanced>()
                     && !error.is::<NativeStoreUnavailable>()
                 {
@@ -496,17 +502,31 @@ impl NativeSessionStore {
             mutation,
             Some(super::reload::StatusCommit::Lifecycle),
             Some((id, boundary)),
+            false,
         )
     }
 
     pub(crate) fn retire_trash_reservation(&self, id: &str, generation: u64) -> Result<()> {
-        self.settle_lifecycle_reservation(id, None, |row| {
+        self.settle_lifecycle_row(id, None, |row| {
             row.retire_trash_reservation_if_owned(generation, crate::time::Timestamp::now());
             Ok(false)
         })
     }
 
-    fn settle_lifecycle_reservation(
+    pub(crate) fn discard_acp_restart_turn(&self, id: &str, turn_id: &str) -> Result<()> {
+        self.settle_lifecycle_row(id, None, |row| {
+            if row
+                .pending_initial_turn
+                .as_ref()
+                .is_some_and(|turn| turn.id == turn_id && turn.is_acp_restart_continuation())
+            {
+                row.pending_initial_turn = None;
+            }
+            Ok(false)
+        })
+    }
+
+    fn settle_lifecycle_row(
         &self,
         id: &str,
         lifecycle: Option<crate::session::StorageFlock>,
@@ -593,7 +613,7 @@ impl SessionStore for NativeSessionStore {
             }
         }
         let birth_proven = release.probe_birth()?;
-        self.settle_lifecycle_reservation(id, lifecycle, |row| {
+        self.settle_lifecycle_row(id, lifecycle, |row| {
             release.apply(row, generation, birth_proven);
             let crate::session::LifecycleRelease::RefusedLaunch(status) = release else {
                 return Ok(false);
@@ -707,7 +727,21 @@ impl SessionStore for NativeSessionStore {
     }
 
     fn commit(&self, mutation: &mut SessionMutation<'_>) -> Result<()> {
-        self.commit_with_status(mutation, Some(super::reload::StatusCommit::Lifecycle), None)
+        self.commit_with_status(
+            mutation,
+            Some(super::reload::StatusCommit::Lifecycle),
+            None,
+            false,
+        )
+    }
+
+    fn commit_attachment(&self, mutation: &mut SessionMutation<'_>) -> Result<()> {
+        self.commit_with_status(
+            mutation,
+            Some(super::reload::StatusCommit::Lifecycle),
+            None,
+            true,
+        )
     }
 
     fn commit_launch_ready(&self, mutation: &mut SessionMutation<'_>) -> Result<()> {
@@ -715,11 +749,12 @@ impl SessionStore for NativeSessionStore {
             mutation,
             Some(super::reload::StatusCommit::LaunchReady),
             None,
+            false,
         )
     }
 
     fn commit_metadata(&self, mutation: &mut SessionMutation<'_>) -> Result<()> {
-        self.commit_with_status(mutation, None, None)
+        self.commit_with_status(mutation, None, None, false)
     }
 
     fn migrate_sandbox_store(
@@ -1023,6 +1058,51 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn acp_restart_turn_can_be_discarded_after_failed_adoption() {
+        use crate::session::{PendingInitialTurn, SessionCommitApplied};
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        let row = Instance::new("prepared restart", "/tmp");
+        let id = row.id.clone();
+        let state = crate::server::test_support::build_native_test_app_state(vec![row]).await;
+        tokio::task::spawn_blocking(move || {
+            let store = NativeSessionStore::open(state.clone(), "default", None).unwrap();
+            before_next_adoption_for_test(move || {
+                state.canonical_metadata.blocking_write().profiles.clear()
+            });
+            let turn = PendingInitialTurn::acp_restart_continuation(
+                "interrupted".to_owned(),
+                Vec::new(),
+                None,
+            );
+            let key = turn.id.clone();
+            let error = store
+                .commit_metadata(&mut |rows, _| {
+                    rows[0].pending_initial_turn = Some(turn.clone());
+                    Ok(())
+                })
+                .unwrap_err();
+            assert!(error.is::<SessionCommitApplied>());
+            assert_eq!(
+                store.storage().load().unwrap()[0]
+                    .pending_initial_turn
+                    .as_ref()
+                    .map(|turn| &turn.id),
+                Some(&key)
+            );
+            if let Err(error) = store.discard_acp_restart_turn(&id, &key) {
+                assert!(error.is::<SessionCommitApplied>());
+            }
+            assert!(store.storage().load().unwrap()[0]
+                .pending_initial_turn
+                .is_none());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn refused_launch_release_republishes_an_already_committed_status() {
         use crate::session::{LifecycleRelease, Status};
 
@@ -1142,6 +1222,7 @@ mod tests {
                         event: Arc::new(event),
                         worker_generation: None,
                         sidebar_status: None,
+                        recorded_at: None,
                     })
                     .unwrap();
                 tokio::time::timeout(std::time::Duration::from_secs(10), async {
@@ -1191,6 +1272,7 @@ mod tests {
                         event: Arc::new(event),
                         worker_generation: None,
                         sidebar_status,
+                        recorded_at: None,
                     })
                     .unwrap();
                 tokio::time::timeout(std::time::Duration::from_secs(10), async {

@@ -4,7 +4,7 @@ use anyhow::bail;
 use std::collections::{HashMap, HashSet};
 
 /// Credentials no agent may inherit. The last two are for Clients only.
-pub(crate) const SECRET_ENV: [&str; 4] = [
+pub const SECRET_ENV: [&str; 4] = [
     "AOE_SERVE_PASSPHRASE",
     "AOE_CITYHALL_BUNDLE_TOKEN",
     "AOE_DAEMON_TOKEN",
@@ -76,7 +76,7 @@ pub fn remove_hidden_env(session_name: &str, key: &str) -> anyhow::Result<()> {
 
 /// Remove `keys` from the environment a running server gives to new panes.
 /// Without tmux or a server there is nothing to remove.
-pub(crate) fn unset_global_env(keys: &[&str]) -> anyhow::Result<()> {
+pub fn unset_global_env(keys: &[&str]) -> anyhow::Result<()> {
     let args = chain_segments(keys, |_, key| strings(["set-environment", "-g", "-u", key]));
     match crate::tmux::run_tmux_command_with_timeout(crate::tmux::tmux_query_command().args(args)) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -334,6 +334,39 @@ mod tests {
         for name in SECRET_ENV {
             assert!(removed.contains(&name.as_ref()), "{name}");
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_server_does_not_keep_a_descriptor_that_was_open_when_it_started() {
+        use nix::fcntl::{fcntl, FcntlArg};
+        use std::os::fd::{FromRawFd, OwnedFd};
+
+        if !crate::tmux::test_helpers::tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        // Inheritable, as every pipe is for a moment on macOS.
+        let null = std::fs::File::open("/dev/null").unwrap();
+        let fd = fcntl(&null, FcntlArg::F_DUPFD(200)).unwrap();
+        // SAFETY: `fd` is new and owned here only.
+        let _open = unsafe { OwnedFd::from_raw_fd(fd) };
+        let temp = tempfile::tempdir().unwrap();
+        // A socket of its own, so that this command starts the server.
+        let tmux = |args: &[&str]| {
+            let mut command = crate::tmux::tmux_command();
+            command.arg("-S").arg(temp.path().join("own"));
+            let output = command.args(["-f", "/dev/null"]).args(args).output();
+            let output = output.unwrap();
+            assert!(output.status.success(), "{args:?}: {output:?}");
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let pid = tmux(&["new-session", "-d", "-P", "-F", "#{pid}", "sleep 60"]);
+        let open = std::path::Path::new("/proc").join(pid.trim()).join("fd");
+        let (stdin, kept) = (open.join("0").exists(), open.join(fd.to_string()).exists());
+        tmux(&["kill-server"]);
+        assert!(stdin, "the server's descriptors can be read");
+        assert!(!kept);
     }
 
     #[test]

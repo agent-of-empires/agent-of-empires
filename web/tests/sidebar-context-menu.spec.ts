@@ -97,6 +97,7 @@ test.describe("Sidebar context-menu viewport clamp (#1601)", () => {
 // right-click menu (the BulkActionBar popup was removed in #2312).
 test.describe("Sidebar multi-select (#1724, #2312)", () => {
   test("right-click a selected row bulk-archives the whole selection", async ({ page }) => {
+    await openSidebar(page, THREE);
     const archived: Array<{ id: string; body: unknown }> = [];
     await page.route("**/api/sessions/*/archive", (r) => {
       const id =
@@ -107,7 +108,6 @@ test.describe("Sidebar multi-select (#1724, #2312)", () => {
       archived.push({ id, body: r.request().postDataJSON() });
       return r.fulfill({ json: { id, archived_at: "now" } });
     });
-    await openSidebar(page, THREE);
     await expect(rows(page)).toHaveCount(3);
 
     // Anchor with Cmd+click (which does not navigate), then Shift+click the last.
@@ -210,7 +210,7 @@ test.describe("Sidebar Switch view (#2252)", () => {
 
     await openSwitchMenu(page, "Cannot enable");
     await page.locator("[data-testid='switch-view-confirm']").click();
-    await expect(page.getByText("Failed to switch to structured view")).toBeVisible();
+    await expect(page.getByTestId("error-line")).toContainText("Failed to switch to structured view");
     await expect(page.locator("[data-testid='switch-view-dialog']")).toBeHidden();
 
     await rows(page).filter({ hasText: "Cannot enable" }).first().click({ button: "right" });

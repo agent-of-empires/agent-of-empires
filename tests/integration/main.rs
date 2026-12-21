@@ -11,7 +11,7 @@
 //! `branch_exists_spawn_failure.rs` isolates `PATH`.
 //!
 //! Modules behind `#[cfg(debug_assertions)]` use test hooks and helpers that
-//! only debug builds compile, so release test builds (the Nix checks) skip them.
+//! only debug builds compile. The crate's own tests need a debug build too.
 
 #[cfg(all(unix, debug_assertions))]
 mod cli_read_daemon;
@@ -25,7 +25,6 @@ mod common;
 #[cfg(unix)]
 mod frozen_environment;
 
-mod acp_aoe_agent;
 mod acp_lint_stream;
 mod agents_detect;
 mod daemon_client;

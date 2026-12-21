@@ -521,7 +521,7 @@ fn read_raw(fd: std::os::fd::RawFd, buf: &mut [u8]) -> std::io::Result<usize> {
     }
 }
 
-pub(crate) fn run_pipe(socket: &str) -> std::io::Result<()> {
+pub fn run_pipe(socket: &str) -> std::io::Result<()> {
     run_pipe_from(libc::STDIN_FILENO, socket)
 }
 
@@ -681,7 +681,7 @@ struct DrainControl {
     next_generation: u64,
     #[cfg(test)]
     before_deadline: Option<TestRendezvous>,
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     next_now: Option<Instant>,
 }
 
@@ -704,9 +704,9 @@ fn drain_forwarder_with_io(
     };
     #[cfg(test)]
     let before_deadline = control.before_deadline.take();
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     let fixed_now = control.next_now.take();
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     let now = || fixed_now.unwrap_or_else(&now);
     let generation = control.next_generation;
     control.next_generation = control.next_generation.wrapping_add(1);
@@ -813,7 +813,7 @@ fn notify_change_wakeup(slot: &Mutex<Option<ChangeWakeup>>) {
 /// the pane. Matches tmux's default `history-limit` so a freshly armed channel
 /// (e.g. after switching away from a session and back) has the pane's history
 /// immediately, not just the visible screen.
-pub(crate) const SCROLLBACK_LINES: usize = 2000;
+pub const SCROLLBACK_LINES: usize = 2000;
 
 fn lookup(session: &str) -> Option<Arc<VtChannel>> {
     REGISTRY
@@ -866,7 +866,7 @@ fn lookup_osc52(session: &str) -> Option<Arc<Osc52Channel>> {
 }
 
 /// DECCKM from the live grid only if it represents the same pane as guarded input.
-pub(crate) fn cursor_mode_for_pane(
+pub fn cursor_mode_for_pane(
     session: &str,
     pane: &crate::session::LegacyToolObservation,
 ) -> Option<bool> {
@@ -1109,7 +1109,7 @@ fn lf_to_crlf(raw: &[u8]) -> Vec<u8> {
 
 /// Why no VT channel is available. `PipeOwned` is a confirmed live competing owner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum VtUnavailable {
+pub enum VtUnavailable {
     PipeOwned,
     Other,
 }
@@ -1124,10 +1124,10 @@ pub(crate) enum VtUnavailable {
 ///
 /// The seed is rendered content (`capture-pane -e`), so it carries no DEC
 /// private-mode SETs, no cursor position, and no DECTCEM state. The pane's
-/// modes, cursor, and hide flag come from [`capture_seed_snapshot`] and are
-/// woven into the byte stream by [`assemble_seed_stream`].
+/// modes, cursor, and hide flag come from `capture_seed_snapshot` and are
+/// woven into the byte stream by `assemble_seed_stream`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum VtRefreshResult {
+pub enum VtRefreshResult {
     Refreshed,
     Busy,
     Failed,
@@ -1759,7 +1759,7 @@ pub(super) fn parse_tmux_pipe_support(version: &str) -> Option<bool> {
     parse_tmux_version(version).map(|v| v >= (3, 4))
 }
 
-fn parse_tmux_version(version: &str) -> Option<(u32, u32)> {
+pub(super) fn parse_tmux_version(version: &str) -> Option<(u32, u32)> {
     let digits: String = version
         .trim()
         .trim_start_matches(|c: char| !c.is_ascii_digit())
@@ -2281,7 +2281,7 @@ fn run_reader_with_wait(
 }
 
 /// One shared vt100 grid fed by a `pipe-pane` output stream.
-pub(crate) struct VtChannel {
+pub struct VtChannel {
     /// tmux session name; the registry key.
     name: String,
     /// Fencing token for this exact pipe generation.
@@ -2465,18 +2465,18 @@ struct SampleCache {
 }
 
 /// [`VtChannel::sample_with_deadline`] output and its publishability.
-pub(crate) struct VtSample {
-    pub(crate) content: String,
-    pub(crate) cursor: Option<PaneCursor>,
+pub struct VtSample {
+    pub content: String,
+    pub cursor: Option<PaneCursor>,
     /// Rows of `content` that soft-wrap onto the next row, ascending.
-    pub(crate) wrapped: Vec<u32>,
+    pub wrapped: Vec<u32>,
     /// True when `content` was serialized from a grid inside an unclosed
     /// synchronized-output bracket, i.e. a half-drawn frame. Decided under the
     /// same parser lock that assembled `content`, so a caller's publish
     /// decision describes the state the payload came from; a later
     /// [`VtChannel::sync_hold_active`] call can see an expired hold or an
     /// entirely different bracket.
-    pub(crate) incomplete: bool,
+    pub incomplete: bool,
 }
 
 impl VtSample {
@@ -2493,7 +2493,7 @@ impl VtSample {
 /// A pane resize in progress. Holding one keeps the channel counting a resize
 /// in flight, so a geometry probe overlapping it knows not to retire the
 /// expectation the resize declared; dropping it closes the window.
-pub(crate) struct ResizeInFlight<'a> {
+pub struct ResizeInFlight<'a> {
     channel: &'a VtChannel,
     /// The declaration this resize opened, so a withdrawal names that one and
     /// not whatever has since replaced it.
@@ -2504,10 +2504,10 @@ pub(crate) struct ResizeInFlight<'a> {
 impl ResizeInFlight<'_> {
     /// The resize never ran (this caller turned out not to own the pane size):
     /// withdraw its expectation, unless a newer declaration has replaced it or
-    /// another resize is still in flight behind it (see [`ResizeState::finish`]
+    /// another resize is still in flight behind it (see `ResizeState::finish`
     /// for why both). Marks rather than acts, so closing the window and
     /// withdrawing the declaration are the one locked step below.
-    pub(crate) fn abandon(mut self) {
+    pub fn abandon(mut self) {
         self.withdrawn = true;
     }
 }
@@ -2522,14 +2522,14 @@ impl Drop for ResizeInFlight<'_> {
 
 /// One [`VtChannel::sample_rows_padded_with_deadline`] result: the visible grid
 /// as display rows, plus the same publishability [`VtSample`] carries.
-pub(crate) struct VtRowsSample {
-    pub(crate) rows: Vec<String>,
-    pub(crate) cursor: PaneCursor,
-    pub(crate) incomplete: bool,
+pub struct VtRowsSample {
+    pub rows: Vec<String>,
+    pub cursor: PaneCursor,
+    pub incomplete: bool,
 }
 
 impl VtChannel {
-    pub(crate) fn pane_id(&self) -> &str {
+    pub fn pane_id(&self) -> &str {
         &self.target
     }
 
@@ -2537,12 +2537,12 @@ impl VtChannel {
     /// tmux is too old, another process owns the pipe, or any step fails; callers
     /// then use capture/send-keys.
     #[cfg(test)]
-    pub(crate) fn acquire(session: &str) -> Option<Arc<VtChannel>> {
+    pub fn acquire(session: &str) -> Option<Arc<VtChannel>> {
         let deadline = crate::tmux::TmuxCommandDeadline::new();
         Self::acquire_with_deadline(session, &deadline).ok()
     }
 
-    pub(crate) fn acquire_with_deadline(
+    pub fn acquire_with_deadline(
         session: &str,
         deadline: &crate::tmux::TmuxCommandDeadline,
     ) -> Result<Arc<VtChannel>, VtUnavailable> {
@@ -3017,7 +3017,7 @@ impl VtChannel {
 
     /// Rebuild from an authoritative tmux snapshot even when cursor and
     /// geometry probes agree, healing cell drift those probes cannot see.
-    pub(crate) fn refresh_authoritatively(
+    pub fn refresh_authoritatively(
         &self,
         deadline: &crate::tmux::TmuxCommandDeadline,
     ) -> VtRefreshResult {
@@ -3028,7 +3028,7 @@ impl VtChannel {
             deadline,
         )
     }
-    pub(crate) fn sample_with_deadline(
+    pub fn sample_with_deadline(
         &self,
         max_lines: usize,
         deadline: &crate::tmux::TmuxCommandDeadline,
@@ -3092,7 +3092,7 @@ impl VtChannel {
     /// Sample the VISIBLE grid as `want_rows` rows padded to `want_cols`
     /// display columns, for splicing this pane into a composited window.
     ///
-    /// Unlike [`sample`](Self::sample) this never reaches into scrollback: a
+    /// Unlike `sample` this never reaches into scrollback: a
     /// composite shows the live window only, since panes have independent
     /// histories with no coherent way to stack them.
     ///
@@ -3100,7 +3100,7 @@ impl VtChannel {
     /// briefly disagree with the grid mid-resize. Padding and truncating to the
     /// requested rectangle keeps that frame merely stale instead of shifting
     /// every pane to its right.
-    pub(crate) fn sample_rows_padded_with_deadline(
+    pub fn sample_rows_padded_with_deadline(
         &self,
         want_cols: u16,
         want_rows: u16,
@@ -3158,20 +3158,20 @@ impl VtChannel {
     /// A receiver that fires on every publishable grid change, OSC 52 write, and
     /// on channel death. Each viewer holds its own so all of them wake;
     /// `changed()` also resolves at once when a bump landed since the last wait.
-    pub(crate) fn subscribe(&self) -> tokio::sync::watch::Receiver<()> {
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<()> {
         self.signals.changed_tx.subscribe()
     }
 
     /// Start a clipboard consumer at the current sequence, skipping writes
     /// that predate it (a newly opened viewer must not replay an old copy).
-    pub(crate) fn clipboard_sequence(&self) -> u64 {
+    pub fn clipboard_sequence(&self) -> u64 {
         self.signals.clipboard_seq.load(Ordering::Acquire)
     }
 
     /// The latest OSC 52 write after `seen`, advancing only this consumer's
     /// cursor. Non-consuming, unlike [`Self::take_clipboard`], so every viewer
     /// observes the event.
-    pub(crate) fn clipboard_after(&self, seen: &mut u64) -> Option<String> {
+    pub fn clipboard_after(&self, seen: &mut u64) -> Option<String> {
         osc52_clipboard_after(
             &self.signals.clipboard_latest,
             &self.signals.clipboard_seq,
@@ -3183,7 +3183,7 @@ impl VtChannel {
     /// `resize-window`, instead of waiting for the periodic reconcile. Reseeds
     /// from `capture-pane` because tmux reflows on resize while `pipe-pane`
     /// carries no reflow redraw (see `seed_parser`).
-    pub(crate) fn set_grid_size_with_deadline(
+    pub fn set_grid_size_with_deadline(
         &self,
         cols: u16,
         rows: u16,
@@ -3230,7 +3230,7 @@ impl VtChannel {
     /// guard drops. Callers that resize the pane must go through this, so a
     /// concurrent geometry probe can tell that what it read may already be
     /// obsolete.
-    pub(crate) fn begin_resize(&self, cols: u16, rows: u16) -> ResizeInFlight<'_> {
+    pub fn begin_resize(&self, cols: u16, rows: u16) -> ResizeInFlight<'_> {
         let token = self.resize_state().begin(pack_size(cols, rows));
         ResizeInFlight {
             channel: self,
@@ -3294,13 +3294,13 @@ impl VtChannel {
     /// last resized to. Its grid still describes the old layout, so viewers
     /// render from `capture-pane` (which reads the resized pane) until a reseed
     /// lands, rather than publishing cells for a pane that is gone.
-    pub(crate) fn grid_resync_pending(&self) -> bool {
+    pub fn grid_resync_pending(&self) -> bool {
         self.pending_resync_target().is_some()
     }
 
     /// The geometry still owed, for a caller that wants to drive the reseed
     /// rather than wait for the periodic reconcile.
-    pub(crate) fn pending_resync_target(&self) -> Option<(u16, u16)> {
+    pub fn pending_resync_target(&self) -> Option<(u16, u16)> {
         let mut state = self.resize_state();
         if state.owed == 0 {
             return None;
@@ -3323,18 +3323,18 @@ impl VtChannel {
     /// bypasses [`Self::sample_with_deadline`], so without this nothing would
     /// re-read the pane while the grid is out of service and the expectation
     /// could never resolve. Rate-limited inside, like every other caller.
-    pub(crate) fn reconcile_with_deadline(&self, deadline: &crate::tmux::TmuxCommandDeadline) {
+    pub fn reconcile_with_deadline(&self, deadline: &crate::tmux::TmuxCommandDeadline) {
         self.reconcile_grid(deadline);
     }
 
     /// Time since this channel armed (and seeded from `capture-pane`).
-    pub(crate) fn seed_age(&self) -> Duration {
+    pub fn seed_age(&self) -> Duration {
         self.armed_at.elapsed()
     }
 
     /// Whether the pane is inside a synchronized-output bracket, i.e. the grid
     /// currently holds a frame the app has not finished drawing.
-    pub(crate) fn sync_hold_active(&self) -> bool {
+    pub fn sync_hold_active(&self) -> bool {
         self.signals.hold_active()
     }
 
@@ -3342,15 +3342,15 @@ impl VtChannel {
     /// channel that never connected, or whose pipe has since closed, reports
     /// `false` so input and capture fall back to the legacy tmux path instead
     /// of writing into a dead socket or sampling a frozen grid.
-    pub(crate) fn is_alive(&self) -> bool {
+    pub fn is_alive(&self) -> bool {
         self.lifecycle() == VtLifecycle::Live
     }
 
     pub(crate) fn lifecycle(&self) -> VtLifecycle {
         VtLifecycle::load(&self.lifecycle)
     }
-    #[cfg(feature = "e2e-tests")]
-    pub(crate) fn e2e_owner(&self) -> &str {
+    #[cfg(debug_assertions)]
+    pub fn e2e_owner(&self) -> &str {
         &self.owner_id
     }
 
@@ -3360,7 +3360,7 @@ impl VtChannel {
     /// TUI capture worker, which forwards it to the host clipboard. Queries
     /// and empty writes are filtered out at the scanner, so a taken value is
     /// always non-empty text.
-    pub(crate) fn take_clipboard(&self) -> Option<String> {
+    pub fn take_clipboard(&self) -> Option<String> {
         self.clipboard
             .lock()
             .ok()
@@ -3372,7 +3372,7 @@ impl VtChannel {
     /// condvar pair its retarget/cadence nudges use, so pane output wakes it
     /// into an immediate sample instead of letting the echo sit out the
     /// remainder of a poll interval.
-    pub(crate) fn set_change_wakeup(&self, wakeup: ChangeWakeup) {
+    pub fn set_change_wakeup(&self, wakeup: ChangeWakeup) {
         if let Ok(mut guard) = self.wakeup.lock() {
             *guard = Some(wakeup);
         }
@@ -3385,7 +3385,7 @@ impl VtChannel {
     /// lone keystroke echo) and small during a back-to-back stream (a
     /// multi-chunk repaint). `None` until the first chunk arrives, so the caller
     /// leaves frame pacing untouched.
-    pub(crate) fn chunk_timing(&self) -> Option<(u64, u64)> {
+    pub fn chunk_timing(&self) -> Option<(u64, u64)> {
         if self.chunk_seq.load(Ordering::Relaxed) == 0 {
             return None;
         }
@@ -3393,18 +3393,15 @@ impl VtChannel {
         Some((since_last, self.prev_gap_ms.load(Ordering::Relaxed)))
     }
 
-    pub(crate) fn input_receipt(&self) -> Option<&crate::session::LegacyToolObservation> {
+    pub fn input_receipt(&self) -> Option<&crate::session::LegacyToolObservation> {
         self.physical.as_ref()
     }
 
-    pub(crate) fn matches_input_pane(
-        &self,
-        physical: &crate::session::LegacyToolObservation,
-    ) -> bool {
+    pub fn matches_input_pane(&self, physical: &crate::session::LegacyToolObservation) -> bool {
         self.physical.as_ref() == Some(physical)
     }
 
-    pub(crate) fn shutdown_with_deadline(&self, deadline: &crate::tmux::TmuxCommandDeadline) {
+    pub fn shutdown_with_deadline(&self, deadline: &crate::tmux::TmuxCommandDeadline) {
         if self.stop.swap(true, Ordering::Relaxed) {
             return;
         }
@@ -3445,7 +3442,7 @@ impl Drop for VtChannel {
 /// grid, so prompt redraws cannot affect the displayed frame. It is also the
 /// output-wake source for snapshot surfaces: [`Self::subscribe_output`] fires
 /// when the pane writes and once more when the observer dies.
-pub(crate) struct Osc52Channel {
+pub struct Osc52Channel {
     name: String,
     receipt: Option<crate::session::LegacyToolObservation>,
     /// Fencing token for this exact pipe generation.
@@ -3470,7 +3467,7 @@ impl Osc52Channel {
     /// Arm a read-only observer. `pipe-pane` is exclusive, so this uses the
     /// same cross-process owner lease as a VT grid and only runs when the grid
     /// transport is disabled for the displayed terminal pane.
-    pub(crate) fn acquire(
+    pub fn acquire(
         name: &str,
         receipt: Option<&crate::session::LegacyToolObservation>,
     ) -> Option<Arc<Self>> {
@@ -3478,7 +3475,7 @@ impl Osc52Channel {
         Self::acquire_for_pane(name, receipt, &deadline)
     }
 
-    pub(crate) fn acquire_with_deadline(
+    pub fn acquire_with_deadline(
         name: &str,
         deadline: &crate::tmux::TmuxCommandDeadline,
     ) -> Option<Arc<Self>> {
@@ -3630,43 +3627,43 @@ impl Osc52Channel {
         })
     }
 
-    pub(crate) fn is_alive(&self) -> bool {
+    pub fn is_alive(&self) -> bool {
         self.alive.load(Ordering::Relaxed)
     }
 
     /// The pane this observer's pipe is armed on.
-    pub(crate) fn target(&self) -> &str {
+    pub fn target(&self) -> &str {
         &self.target
     }
 
     /// A per-viewer receiver that changes on every pane write and when the
     /// observer dies (then [`Self::is_alive`] is false).
-    pub(crate) fn subscribe_output(&self) -> tokio::sync::watch::Receiver<u64> {
+    pub fn subscribe_output(&self) -> tokio::sync::watch::Receiver<u64> {
         self.output.subscribe()
     }
 
     /// Start a new consumer at the current event sequence. This intentionally
     /// skips a value emitted before the consumer began observing, mirroring the
     /// old per-WebSocket watch receiver's `borrow_and_update` baseline.
-    pub(crate) fn clipboard_sequence(&self) -> u64 {
+    pub fn clipboard_sequence(&self) -> u64 {
         self.clipboard_seq.load(Ordering::Acquire)
     }
 
     /// Return the latest clipboard write after `seen`, advancing only this
     /// consumer's cursor. Unlike a destructive slot read, every WebSocket can
     /// mark an event seen while only its size owner forwards it.
-    pub(crate) fn clipboard_after(&self, seen: &mut u64) -> Option<String> {
+    pub fn clipboard_after(&self, seen: &mut u64) -> Option<String> {
         osc52_clipboard_after(&self.clipboard, &self.clipboard_seq, seen)
     }
 
     /// Keep the exclusive pipe owner lease alive while the terminal snapshot
     /// worker still observes this pane.
-    pub(crate) fn refresh_owner_heartbeat(&self) {
+    pub fn refresh_owner_heartbeat(&self) {
         let deadline = crate::tmux::TmuxCommandDeadline::new();
         self.refresh_owner_heartbeat_with_deadline(&deadline);
     }
 
-    pub(crate) fn refresh_owner_heartbeat_with_deadline(
+    pub fn refresh_owner_heartbeat_with_deadline(
         &self,
         deadline: &crate::tmux::TmuxCommandDeadline,
     ) {
@@ -3681,7 +3678,7 @@ impl Osc52Channel {
         let _ = crate::tmux::Session::from_name(&self.name)
             .refresh_vt_owner_with_deadline(&self.owner_id, deadline);
     }
-    pub(crate) fn shutdown_with_deadline(&self, deadline: &crate::tmux::TmuxCommandDeadline) {
+    pub fn shutdown_with_deadline(&self, deadline: &crate::tmux::TmuxCommandDeadline) {
         if self.stop.swap(true, Ordering::Relaxed) {
             return;
         }
@@ -3767,7 +3764,7 @@ impl Drop for Osc52Channel {
 }
 
 /// Test double for a channel that never armed a pipe.
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 fn dummy_output_channel(name: &str, dir: &std::path::Path) -> (Arc<VtChannel>, Arc<AtomicU8>) {
     let lifecycle = Arc::new(AtomicU8::new(VtLifecycle::Starting as u8));
     let ch = Arc::new(VtChannel {
@@ -3807,8 +3804,8 @@ fn dummy_output_channel(name: &str, dir: &std::path::Path) -> (Arc<VtChannel>, A
 }
 
 /// Publish a test grid with the same physical receipt as a real pipe.
-#[cfg(test)]
-pub(crate) fn register_live_for_test(
+#[cfg(any(test, debug_assertions))]
+pub fn register_live_for_test(
     name: &str,
     dir: &std::path::Path,
     app_cursor: bool,
@@ -3832,8 +3829,8 @@ pub(crate) fn register_live_for_test(
 }
 
 /// [`register_live_for_test`] holding `target`, as a channel armed on that pane would.
-#[cfg(test)]
-pub(crate) fn register_live_target_for_test(
+#[cfg(any(test, debug_assertions))]
+pub fn register_live_target_for_test(
     name: &str,
     dir: &std::path::Path,
     target: &str,
@@ -3848,8 +3845,8 @@ pub(crate) fn register_live_target_for_test(
     channel
 }
 
-#[cfg(test)]
-pub(crate) struct HeldVtDrain {
+#[cfg(any(test, debug_assertions))]
+pub struct HeldVtDrain {
     drain: Arc<Mutex<DrainControl>>,
     original: Option<DrainControl>,
     peer: UnixStream,
@@ -3857,13 +3854,13 @@ pub(crate) struct HeldVtDrain {
     reader: Option<std::thread::JoinHandle<std::io::Result<()>>>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 impl HeldVtDrain {
-    pub(crate) fn observed_probe(&mut self) -> bool {
+    pub fn observed_probe(&mut self) -> bool {
         self.probes.recv_timeout(Duration::from_secs(5)).is_ok()
     }
 
-    pub(crate) fn acknowledge_next(&mut self) {
+    pub fn acknowledge_next(&mut self) {
         use std::io::Write;
         let mut control = self.drain.lock().unwrap();
         control.next_now = Some(Instant::now());
@@ -3875,7 +3872,7 @@ impl HeldVtDrain {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 impl Drop for HeldVtDrain {
     fn drop(&mut self) {
         // Wake the native reader before joining, including on assertion unwind.
@@ -3891,9 +3888,9 @@ impl Drop for HeldVtDrain {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 impl VtChannel {
-    pub(crate) fn hold_drain_for_test(&self) -> HeldVtDrain {
+    pub fn hold_drain_for_test(&self) -> HeldVtDrain {
         let (stream, peer) = UnixStream::pair().expect("held native drain socket");
         peer.set_write_timeout(Some(Duration::from_secs(5)))
             .expect("held drain ACK timeout");
@@ -3934,8 +3931,8 @@ impl VtChannel {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn unregister_for_test(name: &str) {
+#[cfg(any(test, debug_assertions))]
+pub fn unregister_for_test(name: &str) {
     REGISTRY.lock().unwrap().remove(name);
 }
 

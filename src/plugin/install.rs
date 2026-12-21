@@ -557,7 +557,7 @@ pub(crate) fn recover_stale_staging() -> Result<()> {
     recover_staging(&root)
 }
 
-pub(crate) fn check_recovery_evidence() -> Result<()> {
+pub fn check_recovery_evidence() -> Result<()> {
     recover_stale_staging()?;
     check_recovery_evidence_inner(true)
 }
@@ -586,7 +586,23 @@ fn check_recovery_evidence_inner(allow_live_staging: bool) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn recover_stale_publication() -> Result<()> {
+/// Plugins whose old version is set aside: an update puts the new files in place before their approval.
+pub(super) fn plugins_being_updated() -> Result<Vec<String>> {
+    let entries = match std::fs::read_dir(super::plugins_dir()?) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut ids = Vec::new();
+    for entry in entries {
+        if let Some(id) = entry?.file_name().to_string_lossy().strip_suffix(".bak") {
+            ids.push(id.to_owned());
+        }
+    }
+    Ok(ids)
+}
+
+pub fn recover_stale_publication() -> Result<()> {
     let app = crate::session::get_app_dir()?;
     if !publication::exists(&app)? {
         return Ok(());
@@ -596,9 +612,9 @@ pub(crate) fn recover_stale_publication() -> Result<()> {
     publication::recover(&app)
 }
 
-pub(crate) fn begin_operation() -> Result<Arc<StorageFlock>> {
+pub fn begin_operation() -> Result<Arc<StorageFlock>> {
     let root = crate::session::get_app_dir()?;
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     fetch::test_gate::reach(&root, "operation-admission");
     let lock = crate::session::try_acquire_storage_flock(&root, OPERATION_LOCK)
         .context("acquiring plugin operation lock")?
@@ -624,6 +640,9 @@ pub fn set_enabled(plugin_id: &str, enabled: bool) -> Result<()> {
     }
     enable_in_config(plugin_id, enabled)?;
     super::reload_registry();
+    if !enabled {
+        super::page_terminal::stop_undeclared();
+    }
     tracing::info!(target: "plugin.host", plugin = %plugin_id, enabled, "plugin toggled");
     Ok(())
 }
@@ -638,7 +657,7 @@ pub enum LiveToggle {
 pub(crate) const WEB_TOGGLE_RECOVERY: &str =
     "Local transport/404: run `aoe serve --stop`, inspect state, then retry";
 
-pub(crate) fn web_toggle_error(error: anyhow::Error) -> anyhow::Error {
+pub fn web_toggle_error(error: anyhow::Error) -> anyhow::Error {
     use crate::acp::client::HttpError;
     use crate::daemon::DaemonClientError;
     let daemon_recoverable = |error: &DaemonClientError| {
@@ -789,6 +808,29 @@ pub enum UpdateOutcome {
 pub struct UiView {
     pub slot: String,
     pub id: String,
+    /// The command of a page's terminal view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal: Option<String>,
+}
+
+fn ui_views(ui: &[UiContribution]) -> Vec<UiView> {
+    ui.iter()
+        .map(|u| UiView {
+            slot: u.slot.as_str().to_string(),
+            id: u.id.clone(),
+            terminal: terminal_command(u),
+        })
+        .collect()
+}
+
+/// The command a page's terminal view runs, quoted so that its arguments can be told apart.
+pub fn terminal_command(ui: &UiContribution) -> Option<String> {
+    let shown: Vec<_> = ui
+        .terminal
+        .iter()
+        .map(|arg| super::agent_integration::display_arg(arg))
+        .collect();
+    (!shown.is_empty()).then(|| shown.join(" "))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -834,7 +876,7 @@ pub enum UpdatePreview {
 
 #[derive(Debug, thiserror::Error)]
 #[error("{id} is already installed; run `aoe plugin update {id}` or uninstall it first")]
-pub(crate) struct PluginAlreadyInstalled {
+pub struct PluginAlreadyInstalled {
     id: String,
 }
 
@@ -842,7 +884,7 @@ pub(crate) struct PluginAlreadyInstalled {
 /// Each reason is its own error so a Client can name the refusal instead of
 /// reporting a generic preview failure.
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum ReservedNamespaceRefusal {
+pub enum ReservedNamespaceRefusal {
     #[error("plugin id {id:?} uses a reserved namespace (aoe.* / agent-of-empires.*); only a featured-verified plugin may claim one")]
     Unlisted { id: String },
     #[error("plugin {id:?} release {version} is not pinned in this build's featured index; upgrade aoe before installing it")]
@@ -1070,7 +1112,7 @@ fn settle_install(
         return Err(e);
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     fetch::test_gate::reach(final_dir, "metadata-commit");
     publication_working(&mut journal, final_dir)?;
     let persisted = (|| -> Result<()> {
@@ -1090,7 +1132,7 @@ fn settle_install(
         )
     })();
     if let Err(e) = persisted {
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         fetch::test_gate::reach(final_dir, "rollback");
         let metadata = prior.restore(&p.id);
         let tree = remove_published_tree(journal.as_deref(), final_dir);
@@ -1169,16 +1211,7 @@ pub async fn preview_install(input: &str, dev: bool) -> Result<InstallConsent> {
         unverified: p.unverified,
         validation: p.validation.as_str().to_string(),
         capabilities: p.capabilities,
-        ui: p
-            .fetched
-            .manifest
-            .ui
-            .iter()
-            .map(|u| UiView {
-                slot: u.slot.as_str().to_string(),
-                id: u.id.clone(),
-            })
-            .collect(),
+        ui: ui_views(&p.fetched.manifest.ui),
         build_steps: build_steps(&p.fetched.manifest)
             .iter()
             .map(|s| s.command.join(" "))
@@ -1338,6 +1371,7 @@ fn escape_acp(acp: &mut AcpDeclaration) {
         .modes
         .iter_mut()
         .for_each(|mode| mode.id = esc(&mode.id));
+    acp.profile.initial_mode = acp.profile.initial_mode.as_deref().map(esc);
 }
 
 /// Binds a confirmation to the package and to the inherited env policy it was shown with.
@@ -1758,16 +1792,7 @@ fn consent_of(p: &Prepared, changelog: UpdateChangelog) -> UpdateConsent {
         new_capabilities: p.capabilities.clone(),
         added_capabilities: p.added_capabilities.clone(),
         removed_capabilities: p.removed_capabilities.clone(),
-        ui: p
-            .fetched
-            .manifest
-            .ui
-            .iter()
-            .map(|u| UiView {
-                slot: u.slot.as_str().to_string(),
-                id: u.id.clone(),
-            })
-            .collect(),
+        ui: ui_views(&p.fetched.manifest.ui),
         build_steps: build_steps(&p.fetched.manifest)
             .iter()
             .map(|s| s.command.join(" "))
@@ -1920,15 +1945,7 @@ pub fn reapprove_consent(id: &str) -> Result<ReapproveConsent> {
             .iter()
             .map(|c| c.as_str().to_string())
             .collect(),
-        ui: plugin
-            .manifest
-            .ui
-            .iter()
-            .map(|u| UiView {
-                slot: u.slot.as_str().to_string(),
-                id: u.id.clone(),
-            })
-            .collect(),
+        ui: ui_views(&plugin.manifest.ui),
         agent_integrations: disclosure_integrations(id, &plugin.manifest.agent_integrations),
         manifest_hash: plugin.manifest_hash.clone(),
     })
@@ -2097,6 +2114,7 @@ fn remove_external(id: &str) -> Result<()> {
         lock.save()?;
     }
     super::reload_registry();
+    super::page_terminal::stop_undeclared();
     Ok(())
 }
 
@@ -2407,6 +2425,9 @@ fn confirm_capabilities(
         println!("Plugin {id} will add UI elements to these dashboard slots:");
         for u in ui {
             println!("  - {} ({})", u.slot.as_str(), u.id);
+            if let Some(command) = terminal_command(u) {
+                println!("    opening it in the terminal runs, as you and unsandboxed: {command}");
+            }
         }
     }
     if !build.is_empty() {
@@ -2622,7 +2643,7 @@ fn with_publication_copy<T>(
     if transaction.is_some() && super::execution::needs_recovery(&result) {
         return result;
     }
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     fetch::test_gate::reach(final_dir, "publication-cleanup");
     let cleanup = match &journal {
         Some(journal) => journal.clean_container(final_dir),
@@ -2890,7 +2911,7 @@ fn replace_and_build(
             None => final_dir.exists(),
         };
         if had_prior {
-            #[cfg(test)]
+            #[cfg(any(test, debug_assertions))]
             fetch::test_gate::reach(final_dir, "publication-backup");
             rename_writable(final_dir, &backup_dir, || match journal.as_deref() {
                 Some(journal) => journal.displace(final_dir),
@@ -2898,7 +2919,7 @@ fn replace_and_build(
             })
             .with_context(|| format!("backing up current {plugin_id} before update"))?;
         }
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         fetch::test_gate::reach(final_dir, "publication-displaced");
 
         let mut placed = false;
@@ -2914,7 +2935,7 @@ fn replace_and_build(
                 log,
                 fetched.budget,
             )?;
-            #[cfg(test)]
+            #[cfg(any(test, debug_assertions))]
             fetch::test_gate::reach(final_dir, "metadata-commit");
             publication_working(&mut journal, final_dir)?;
             commit_metadata()?;
@@ -2924,7 +2945,7 @@ fn replace_and_build(
         match place_and_build {
             Ok(()) => {
                 if had_prior {
-                    #[cfg(test)]
+                    #[cfg(any(test, debug_assertions))]
                     fetch::test_gate::reach(final_dir, "backup-cleanup");
                     let cleanup = match journal.as_deref() {
                         Some(journal) => journal.remove_backup(&backup_dir),
@@ -2945,7 +2966,7 @@ fn replace_and_build(
                 {
                     return Err(e);
                 }
-                #[cfg(test)]
+                #[cfg(any(test, debug_assertions))]
                 fetch::test_gate::reach(final_dir, "rollback");
                 let metadata = prior.restore(plugin_id);
                 if placed || journal.is_none() {
@@ -3048,16 +3069,16 @@ fn write_lock(id: &str, fetched: &FetchedPlugin, manifest_hash: &str, trust: &st
 }
 
 /// An install or update of a fixture plugin that stops at a chosen phase, for crash recovery tests.
-#[cfg(test)]
-pub(crate) mod publication_crash {
+#[cfg(any(test, debug_assertions))]
+pub mod publication_crash {
     use super::*;
 
-    pub(crate) const PUBLICATION_ID: &str = "acme.journal";
+    pub const PUBLICATION_ID: &str = "acme.journal";
     const PUBLICATION_SOURCE: &str = "gh:acme/journal";
-    pub(crate) const MARKER: &str = publication::MARKER;
+    pub const MARKER: &str = publication::MARKER;
 
     /// Reports on `AOE_PUBLICATION_CRASH_CONTROL` once the phase is reached, then waits there.
-    pub(crate) async fn publish_until_killed() {
+    pub async fn publish_until_killed() {
         use std::os::unix::net::UnixStream;
 
         let Some(home) = std::env::var_os("AOE_PUBLICATION_CRASH_HOME") else {
@@ -4342,12 +4363,99 @@ mod tests {
             title: None,
             icon: None,
             entry: None,
+            files: None,
             deep_link: false,
             placement: None,
             split_view: false,
             visible_when: None,
+            terminal: Vec::new(),
             lazy: false,
         }
+    }
+
+    #[test]
+    fn a_terminal_command_shows_where_each_argument_ends() {
+        let shown = |words: &[&str]| {
+            let mut page = ui(UiSlot::Page, "board");
+            page.terminal = words.iter().map(|word| word.to_string()).collect();
+            ui_views(&[page]).remove(0).terminal
+        };
+        assert_eq!(shown(&[]), None);
+        assert_eq!(shown(&["bin/view", "--all"]).unwrap(), "bin/view --all");
+        assert_eq!(
+            shown(&["bin/view", "hello  world", ""]).unwrap(),
+            "bin/view 'hello  world' ''"
+        );
+    }
+
+    /// While an update builds, the new files are in place and the old approval doesn't cover them.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial]
+    async fn a_terminal_view_outlives_an_update_but_not_turning_the_plugin_off() {
+        use crate::plugin::page_terminal::{open, stop_undeclared};
+        use crate::tmux::utils::{probe_pane, PaneProbe};
+        use std::os::unix::fs::PermissionsExt;
+        crate::tmux::test_helpers::require_tmux!();
+        let _reload = super::super::ReloadRegistryOnDrop;
+        let _home = isolate_app_dir();
+        let id = "acme.board";
+        let source = tempfile::tempdir().unwrap();
+        let write_manifest = |version: &str| {
+            std::fs::write(
+                source.path().join("aoe-plugin.toml"),
+                format!(
+                    "id = \"{id}\"\nname = \"Board\"\nversion = \"{version}\"\napi_version = {}\n\
+                     capabilities = [\"process.spawn\"]\n\n[[ui]]\nslot = \"page\"\nid = \"board\"\n\
+                     title = \"Board\"\nentry = \"board.html\"\nterminal = [\"view\"]\n",
+                    aoe_plugin_api::API_VERSION
+                ),
+            )
+            .unwrap();
+        };
+        write_manifest("1.0.0");
+        std::fs::write(source.path().join("board.html"), "<p>board</p>").unwrap();
+        let program = source.path().join("view");
+        std::fs::write(&program, "#!/bin/sh\nexec sleep 600\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let input = source.path().to_str().unwrap().to_owned();
+        install(&input, true, false).await.unwrap();
+        let (name, _) = open(id, "board", None, false).unwrap();
+        let _session = crate::tmux::test_helpers::TmuxTestSession::from_name(&name);
+
+        write_manifest("2.0.0");
+        let fingerprint = match preview_update(id, true).await.unwrap() {
+            UpdatePreview::SafeUpdate { fingerprint, .. } => fingerprint,
+            UpdatePreview::ConsentRequired { consent, .. } => consent.fingerprint,
+            other => panic!("expected an update: {other:?}"),
+        };
+        let final_dir = super::super::plugins_dir().unwrap().join(id);
+        let mut commit = fetch::test_gate::install(&final_dir, "metadata-commit");
+        let mut preparation =
+            fetch::test_gate::install(&super::super::plugins_dir().unwrap(), "source-prepared");
+        let update = tokio::spawn(apply_update(
+            id,
+            Some(fingerprint),
+            true,
+            OperationLog::Inherit,
+        ));
+        preparation.wait_for_preparation().await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), &mut commit.entered)
+            .await
+            .unwrap()
+            .unwrap();
+        // Folder order decides whether the old version, still approved, is loaded for the new one.
+        let old = final_dir.with_file_name(format!("{id}.bak"));
+        std::fs::remove_file(old.join("aoe-plugin.toml")).unwrap();
+        tokio::task::spawn_blocking(stop_undeclared).await.unwrap();
+        assert_eq!(probe_pane(&name), PaneProbe::Alive);
+        commit.release();
+        update.await.unwrap().unwrap();
+
+        // An old version that could not be removed must not keep the view of a plugin turned off.
+        std::fs::create_dir(&old).unwrap();
+        set_enabled(id, false).unwrap();
+        assert_eq!(probe_pane(&name), PaneProbe::Missing);
     }
 
     fn manifest_with_aoe_version(range: Option<&str>) -> PluginManifest {

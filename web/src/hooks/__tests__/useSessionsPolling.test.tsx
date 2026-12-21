@@ -6,8 +6,15 @@ vi.mock("../../lib/api", () => ({ fetchSessions: vi.fn() }));
 
 import { useSessions } from "../useSessions";
 import { fetchSessions, type SessionsEnvelope, type RuntimeCursor } from "../../lib/api";
-import { isServerDown, setServerDown } from "../../lib/connectionState";
-import { RESUME_HIDDEN_MIN_MS } from "../domEvents";
+import {
+  isServerDown,
+  noteAuthRejection,
+  onServerDownChange,
+  setAuthLockout,
+  setServerDown,
+  useAuthLockout,
+} from "../../lib/connectionState";
+import { RESUME_DIAL_GRACE_MS, RESUME_HIDDEN_MIN_MS } from "../domEvents";
 
 const GAP = 3000;
 const DEADLINE = 15000;
@@ -27,11 +34,13 @@ async function settle(ms = 0) {
 beforeEach(() => {
   vi.useFakeTimers();
   vi.mocked(fetchSessions).mockReset();
+  setAuthLockout(null);
   setServerDown(false);
 });
 afterEach(() => {
   cleanup();
   Reflect.deleteProperty(document, "visibilityState");
+  setAuthLockout(null);
   vi.clearAllTimers();
   vi.useRealTimers();
   setServerDown(false);
@@ -161,11 +170,12 @@ describe("useSessions polling", () => {
     },
   );
 
-  it("a page returning from a short hide leaves a hanging read in flight", async () => {
+  it("a page returning from a short hide drops the hanging read and reads now", async () => {
     vi.mocked(fetchSessions)
       .mockResolvedValueOnce(envelope(["initial"], 1n))
-      .mockImplementationOnce(() => new Promise(() => {}));
-    renderHook(() => useSessions());
+      .mockImplementationOnce(() => new Promise(() => {}))
+      .mockResolvedValue(envelope(["fresh"], 3n));
+    const { result } = renderHook(() => useSessions());
     await settle();
     await settle(GAP);
     expect(fetchSessions).toHaveBeenCalledTimes(2);
@@ -177,9 +187,76 @@ describe("useSessions polling", () => {
     });
     await settle(RESUME_HIDDEN_MIN_MS - 1);
     act(() => document.dispatchEvent(new Event("visibilitychange")));
-    window.dispatchEvent(new Event("pageshow"));
+    expect(fetchSessions).toHaveBeenCalledTimes(3);
+    expect(vi.mocked(fetchSessions).mock.calls[1]![0]!.aborted).toBe(true);
+    await settle();
+    expect(ids(result)).toEqual(["fresh"]);
+  });
+
+  it("a resume burst within RESUME_DIAL_GRACE_MS yields exactly one new read", async () => {
+    vi.mocked(fetchSessions)
+      .mockResolvedValueOnce(envelope(["initial"], 1n))
+      .mockImplementation(() => new Promise(() => {}));
+    renderHook(() => useSessions());
+    await settle();
+    await settle(GAP);
     expect(fetchSessions).toHaveBeenCalledTimes(2);
-    expect(vi.mocked(fetchSessions).mock.calls[1]![0]!.aborted).toBe(false);
+    await settle(RESUME_DIAL_GRACE_MS);
+    expect(fetchSessions).toHaveBeenCalledTimes(2);
+
+    act(() => {
+      Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+      document.dispatchEvent(new Event("visibilitychange"));
+      Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    expect(fetchSessions).toHaveBeenCalledTimes(3);
+    expect(vi.mocked(fetchSessions).mock.calls[1]![0]!.aborted).toBe(true);
+    await settle(RESUME_DIAL_GRACE_MS - 1);
+    act(() => window.dispatchEvent(new Event("pageshow")));
+    expect(fetchSessions).toHaveBeenCalledTimes(3);
+  });
+
+  it("a resume with no read in flight and the Daemon up starts a fresh read", async () => {
+    vi.mocked(fetchSessions)
+      .mockResolvedValueOnce(envelope(["initial"], 1n))
+      .mockResolvedValue(envelope(["fresh"], 2n));
+    const { result } = renderHook(() => useSessions());
+    await settle();
+    expect(fetchSessions).toHaveBeenCalledTimes(1);
+    await settle(RESUME_DIAL_GRACE_MS);
+
+    act(() => window.dispatchEvent(new Event("pageshow")));
+    expect(fetchSessions).toHaveBeenCalledTimes(2);
+    await settle();
+    expect(ids(result)).toEqual(["fresh"]);
+  });
+
+  it("dedupes a resume right after a read started", async () => {
+    vi.mocked(fetchSessions).mockResolvedValue(envelope(["initial"], 1n));
+    renderHook(() => useSessions());
+    await settle();
+    expect(fetchSessions).toHaveBeenCalledTimes(1);
+
+    act(() => window.dispatchEvent(new Event("pageshow")));
+    expect(fetchSessions).toHaveBeenCalledTimes(1);
+  });
+
+  it("an online event within RESUME_DIAL_GRACE_MS of a read starting drops it and reads now", async () => {
+    vi.mocked(fetchSessions)
+      .mockResolvedValueOnce(envelope(["initial"], 1n))
+      .mockImplementationOnce(() => new Promise(() => {}))
+      .mockResolvedValue(envelope(["fresh"], 3n));
+    const { result } = renderHook(() => useSessions());
+    await settle();
+    await settle(GAP);
+    expect(fetchSessions).toHaveBeenCalledTimes(2);
+
+    act(() => window.dispatchEvent(new Event("online")));
+    expect(fetchSessions).toHaveBeenCalledTimes(3);
+    expect(vi.mocked(fetchSessions).mock.calls[1]![0]!.aborted).toBe(true);
+    await settle();
+    expect(ids(result)).toEqual(["fresh"]);
   });
 
   it("retries an unreachable read whose deadline expired while the page was hidden", async () => {
@@ -229,6 +306,98 @@ describe("useSessions polling", () => {
     expect(ids(result)).toEqual(["fresh"]);
   });
 
+  it("reads once more at once when a read fails, and marks the Daemon down only when that fails too", async () => {
+    vi.mocked(fetchSessions)
+      .mockResolvedValueOnce(envelope(["initial"], 1n))
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(envelope(["fresh"], 2n))
+      .mockResolvedValue(null);
+    const { result } = renderHook(() => useSessions());
+    const downs: boolean[] = [];
+    const stop = onServerDownChange((down) => downs.push(down));
+    await settle();
+    await settle(GAP);
+    expect(ids(result)).toEqual(["fresh"]);
+    expect(downs).toEqual([]);
+
+    await settle(GAP);
+    expect(fetchSessions).toHaveBeenCalledTimes(5);
+    expect(downs).toEqual([true]);
+    stop();
+  });
+
+  it("does not mark the Daemon down when a failed read was an auth rejection (401/429)", async () => {
+    vi.mocked(fetchSessions).mockImplementation(async (signal) => {
+      noteAuthRejection(signal);
+      return null;
+    });
+    const { result } = renderHook(() => useSessions());
+    await settle();
+    expect(fetchSessions).toHaveBeenCalledTimes(1);
+    expect(result.current.error).toBe(true);
+    expect(isServerDown()).toBe(false);
+  });
+
+  it("does not retry an auth-rejected read or clear its lockout", async () => {
+    setAuthLockout({ message: "Too many failed attempts. Try again in 60 seconds.", retryAfterSecs: 60 });
+    vi.mocked(fetchSessions).mockImplementation(async (signal) => {
+      noteAuthRejection(signal);
+      return null;
+    });
+    const { result } = renderHook(() => {
+      const sessions = useSessions();
+      return { error: sessions.error, lockout: useAuthLockout() };
+    });
+    await settle();
+    expect(fetchSessions).toHaveBeenCalledTimes(1);
+    expect(result.current.error).toBe(true);
+    expect(isServerDown()).toBe(false);
+    expect(result.current.lockout?.message).toBe("Too many failed attempts. Try again in 60 seconds.");
+  });
+
+  it("marks a connectivity failure down even when an unrelated request was auth-rejected", async () => {
+    vi.mocked(fetchSessions).mockImplementation(async () => {
+      noteAuthRejection(new AbortController().signal);
+      return null;
+    });
+    const { result } = renderHook(() => useSessions());
+    await settle();
+    expect(result.current.error).toBe(true);
+    expect(isServerDown()).toBe(true);
+  });
+
+  it("clears a stale auth lockout when a connectivity failure marks the Daemon down", async () => {
+    setAuthLockout({ message: "Too many failed attempts. Try again in 60 seconds.", retryAfterSecs: 60 });
+    vi.mocked(fetchSessions).mockResolvedValue(null);
+    const { result } = renderHook(() => {
+      const sessions = useSessions();
+      return { error: sessions.error, lockout: useAuthLockout() };
+    });
+    await settle();
+    expect(result.current.error).toBe(true);
+    expect(isServerDown()).toBe(true);
+    expect(result.current.lockout).toBeNull();
+  });
+
+  it("marks the Daemon down at the first read's deadline when its repeat hangs", async () => {
+    vi.mocked(fetchSessions)
+      .mockImplementationOnce(() => new Promise((resolve) => setTimeout(() => resolve(null), DEADLINE - 1000)))
+      .mockImplementationOnce(
+        (signal) => new Promise((resolve) => signal!.addEventListener("abort", () => resolve(null), { once: true })),
+      )
+      .mockResolvedValue(envelope(["fresh"]));
+    const { result } = renderHook(() => useSessions());
+    await settle(DEADLINE - 1);
+    expect(fetchSessions).toHaveBeenCalledTimes(2);
+    expect(isServerDown()).toBe(false);
+    await settle(1);
+    expect(isServerDown()).toBe(true);
+    expect(fetchSessions).toHaveBeenCalledTimes(2);
+    await settle(GAP);
+    expect(ids(result)).toEqual(["fresh"]);
+    expect(isServerDown()).toBe(false);
+  });
+
   it("a returning network drops a hanging read and reads now, before any banner shows", async () => {
     vi.mocked(fetchSessions)
       .mockResolvedValueOnce(envelope(["initial"], 1n))
@@ -240,6 +409,7 @@ describe("useSessions polling", () => {
     await settle(GAP);
     expect(fetchSessions).toHaveBeenCalledTimes(2);
     expect(isServerDown()).toBe(false);
+    await settle(RESUME_DIAL_GRACE_MS);
 
     act(() => window.dispatchEvent(new Event("offline")));
     expect(fetchSessions).toHaveBeenCalledTimes(2);

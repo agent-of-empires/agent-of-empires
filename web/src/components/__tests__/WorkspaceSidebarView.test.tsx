@@ -1,11 +1,12 @@
 // @vitest-environment jsdom
 
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 
 import { WorkspaceSidebar } from "../WorkspaceSidebar";
 import { SessionActionProvider } from "../sidebar/SessionActionProvider";
 import type { SessionResponse, Workspace } from "../../lib/types";
+import { buildNestedSidebarGroups } from "../../lib/sidebarGroups";
 import { makeSession, makeWorkspace, sidebarProps, stubFetch } from "./fixtures";
 
 type Props = React.ComponentProps<typeof WorkspaceSidebar>;
@@ -15,18 +16,20 @@ const ws = (id: string, over: Partial<SessionResponse> = {}): Workspace =>
     projectPath: "/repo-a",
   });
 
+const sidebar = (workspaces: Workspace[], props: Props) => (
+  <SessionActionProvider
+    sessions={workspaces.flatMap((w) => w.sessions)}
+    runtimeEpoch="boot"
+    observedById={{}}
+    onSessionMutation={() => {}}
+  >
+    <WorkspaceSidebar {...props} />
+  </SessionActionProvider>
+);
+
 function renderSidebar(workspaces: Workspace[], over: Partial<Props> = {}) {
   const props = sidebarProps(workspaces, over);
-  render(
-    <SessionActionProvider
-      sessions={workspaces.flatMap((w) => w.sessions)}
-      runtimeEpoch="boot"
-      observedById={{}}
-      onSessionMutation={() => {}}
-    >
-      <WorkspaceSidebar {...props} />
-    </SessionActionProvider>,
-  );
+  render(sidebar(workspaces, props));
   return props;
 }
 
@@ -42,8 +45,10 @@ const toggleFilter = () => {
 };
 const titles = () => screen.queryAllByTestId("sidebar-session-row").map((r) => r.textContent ?? "");
 
+let fetchSpy: ReturnType<typeof stubFetch>;
 beforeEach(() => {
-  stubFetch();
+  window.localStorage.clear();
+  fetchSpy = stubFetch();
 });
 afterEach(() => {
   cleanup();
@@ -75,6 +80,22 @@ describe("the sidebar view button", () => {
   });
 });
 
+it("nests a child Session under its parent, until a filter hides the parent", () => {
+  const depths = () =>
+    screen
+      .getAllByTestId("sidebar-session-row")
+      .map((r) => [r.textContent, r.closest("[data-depth]")?.getAttribute("data-depth") ?? "0"]);
+  renderSidebar([ws("fix-tests", { parent_session_id: "s-lead" }), ws("other"), ws("lead")]);
+  expect(depths()).toEqual([
+    [expect.stringContaining("other"), "0"],
+    [expect.stringContaining("lead"), "0"],
+    [expect.stringContaining("fix-tests"), "1"],
+  ]);
+  toggleFilter();
+  fireEvent.change(screen.getByRole("textbox"), { target: { value: "fix-tests" } });
+  expect(depths()).toEqual([[expect.stringContaining("fix-tests"), "0"]]);
+});
+
 describe("the Needs you filter", () => {
   it("shows only workspaces needing attention, under their headers, and hides the footer", () => {
     const team = { group_path: "team" };
@@ -97,5 +118,243 @@ describe("the Needs you filter", () => {
     // Closing the filter clears it.
     toggleFilter();
     expect(titles()).toHaveLength(3);
+  });
+});
+
+describe("the Hidden section", () => {
+  const PAST = "2026-01-01T00:00:00Z";
+  const setGroupHidden = (header: HTMLElement) => {
+    fireEvent.contextMenu(header);
+    fireEvent.click(screen.getByTestId("sidebar-group-context-menu-hide"));
+  };
+  /** Focus is shown, as after a key press; jsdom can't tell. The browser tests cover keyboard and mouse. */
+  const showFocus = () => {
+    const query = Element.prototype.querySelector;
+    const spy = vi.spyOn(Element.prototype, "querySelector");
+    spy.mockImplementation(function (this: Element, selector: string) {
+      return query.call(this, selector === ":focus-visible" ? ":focus" : selector);
+    });
+    onTestFinished(() => spy.mockRestore());
+  };
+  const hideRequests = () =>
+    fetchSpy.mock.calls
+      .filter(([url]) => url === "/api/groups/hide")
+      .map(([, init]) => JSON.parse(init!.body as string));
+
+  it("folds hidden rows above the footer with their waiting count, and a filter opens it", () => {
+    const old = { group_path: "old", hidden: true, hidden_group: "old" };
+    const { onCreateSession } = renderSidebar(
+      [
+        ws("kept"),
+        ws("quiet", { hidden: true, hidden_at: PAST }),
+        ws("asks", { status: "Waiting", ...old }),
+        ws("done", { hidden: true, hidden_at: PAST, archived_at: PAST }),
+      ],
+      { hiddenGroups: { default: ["old"] }, onCreateSession: vi.fn() },
+    );
+    const section = screen.getByTestId("sidebar-hidden-section");
+    const toggle = screen.getByTestId("sidebar-hidden-toggle");
+    expect(titles().map((t) => t.match(/kept|quiet|asks|done/)?.[0])).toEqual(["kept"]);
+    expect(toggle.textContent).toContain("Hidden (2)");
+    expect(screen.getByTestId("sidebar-hidden-waiting").textContent).toBe("· 1 waiting");
+    const sunk = screen.getByTestId("sidebar-sunk-section");
+    expect(section.compareDocumentPosition(sunk) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    // Needs you lists the waiting hidden row, under its Group's header in the section.
+    toggleFilter();
+    fireEvent.click(screen.getByTestId("sidebar-filter-needs-you"));
+    expect(
+      within(section)
+        .getAllByTestId("sidebar-session-row")
+        .map((r) => r.textContent),
+    ).toEqual([expect.stringContaining("asks")]);
+    expect(within(section).getByTestId("sidebar-group-header").textContent).toContain("old");
+    toggleFilter();
+
+    fireEvent.click(toggle);
+    expect(
+      within(section)
+        .getAllByTestId("sidebar-session-row")
+        .map((r) => r.textContent),
+    ).toEqual([expect.stringContaining("asks"), expect.stringContaining("quiet")]);
+
+    // A hidden row keeps the ordinary row's project action, under a Group and on its own.
+    for (const row of within(section).getAllByTestId("sidebar-session-row")) {
+      fireEvent.contextMenu(row);
+      fireEvent.click(screen.getByTestId("sidebar-context-menu-new-session"));
+    }
+    expect(vi.mocked(onCreateSession).mock.calls).toEqual([["/repo-a"], ["/repo-a"]]);
+  });
+
+  it("unhides each Group only in the profiles that hide it, also once its last live row is archived", () => {
+    // One worktree row of two profiles, each hiding another Group above it.
+    const shared = makeWorkspace("shared", [
+      makeSession({ id: "p1", profile: "one", group_path: "a/b", hidden: true, hidden_group: "a" }),
+      makeSession({ id: "p2", profile: "two", group_path: "a/b", hidden: true, hidden_group: "a/b" }),
+    ]);
+    const archived = ws("gone", { group_path: "done", hidden_group: "done", archived_at: PAST });
+    renderSidebar([shared, archived], { hiddenGroups: { default: ["done"], one: ["a"], two: ["a/b"] } });
+    fireEvent.click(screen.getByTestId("sidebar-hidden-toggle"));
+    const headers = within(screen.getByTestId("sidebar-hidden-section")).getAllByTestId("sidebar-group-header");
+    expect(headers).toHaveLength(3);
+    headers.forEach(setGroupHidden);
+    expect(hideRequests()).toEqual([
+      { group: { profile: "one", path: "a" }, hidden: false },
+      { group: { profile: "two", path: "a/b" }, hidden: false },
+      { group: { profile: "default", path: "done" }, hidden: false },
+    ]);
+  });
+
+  /** Session ids sent to archive, after "Archive all" in `header`'s menu. */
+  const archiveAll = async (header: HTMLElement) => {
+    fireEvent.contextMenu(header);
+    fireEvent.click(screen.getByTestId("sidebar-group-context-menu-archive-all"));
+    await waitFor(() => expect(archived().length).toBeGreaterThan(0));
+    await act(async () => {});
+    return archived();
+  };
+  const archived = () =>
+    fetchSpy.mock.calls.map(([url]) => String(url).match(/sessions\/(.+)\/archive$/)?.[1]).filter((id) => id != null);
+
+  // One worktree: the first Session hidden on its own, two under another hidden Group each, and one visible.
+  const mixed = () => {
+    const under = { group_path: "a/b", hidden: true };
+    return makeWorkspace(
+      "mixed",
+      [
+        makeSession({ id: "alone", title: "alone", ...under, hidden_at: PAST }),
+        makeSession({ id: "one", title: "one", profile: "one", ...under, hidden_group: "a" }),
+        makeSession({ id: "two", title: "two", profile: "two", ...under, hidden_group: "a/b" }),
+        makeSession({ id: "shown", title: "shown", group_path: "a/b" }),
+      ],
+      { projectPath: "/repo-a" },
+    );
+  };
+  const mixedProps: Partial<Props> = { hiddenGroups: { one: ["a"], two: ["a/b"] } };
+  const rowIds = (within_: HTMLElement) =>
+    within(within_)
+      .queryAllByTestId("sidebar-session-row")
+      .map((r) => r.getAttribute("href")?.replace("/session/", ""));
+
+  it("lists each Session of a shared worktree once: the visible one outside, the rest under what hides them", () => {
+    renderSidebar([mixed()], mixedProps);
+    const nav = screen.getByRole("navigation", { name: "Sessions sidebar" });
+    expect(rowIds(nav)).toEqual(["shown"]);
+    expect(screen.getByTestId("sidebar-hidden-toggle").textContent).toContain("Hidden (3)");
+
+    fireEvent.click(screen.getByTestId("sidebar-hidden-toggle"));
+    const section = screen.getByTestId("sidebar-hidden-section");
+    expect(rowIds(section)).toEqual(["one", "two", "alone"]);
+    const [a] = within(section).getAllByTestId("sidebar-group-header");
+    fireEvent.click(within(a!).getByRole("button", { expanded: true }));
+    expect(rowIds(section), "folding a").toEqual(["two", "alone"]);
+  });
+
+  it("lists a snoozed Session in the footer while the one its Group hides with it stays in Hidden", () => {
+    const under = { group_path: "old", hidden: true, hidden_group: "old" };
+    const shared = makeWorkspace("shared", [
+      makeSession({ id: "live", title: "live", ...under }),
+      makeSession({ id: "asleep", title: "asleep", ...under, snoozed_until: "2999-01-01T00:00:00Z" }),
+    ]);
+    renderSidebar([shared], { hiddenGroups: { default: ["old"] } });
+    fireEvent.click(screen.getByTestId("sidebar-hidden-toggle"));
+    fireEvent.click(screen.getByTestId("sidebar-sunk-toggle"));
+    expect(rowIds(screen.getByTestId("sidebar-hidden-section"))).toEqual(["live"]);
+    expect(rowIds(screen.getByTestId("sidebar-sunk-section"))).toEqual(["asleep"]);
+  });
+
+  it.each([
+    ["a hidden Group", 1, "one"],
+    ["a visible Group", 0, "shown"],
+  ])("archives only the Sessions under %s", async (_name, at, expected) => {
+    vi.stubGlobal("confirm", () => true);
+    renderSidebar([mixed()], mixedProps);
+    fireEvent.click(screen.getByTestId("sidebar-hidden-toggle"));
+    expect(await archiveAll(screen.getAllByTestId("sidebar-group-header")[at]!)).toEqual([expected]);
+  });
+
+  it("archives only a Repository's visible Sessions from its header", async () => {
+    vi.stubGlobal("confirm", () => true);
+    const repo = { id: "/repo-a", repoPath: "/repo-a", displayName: "repo-a", remoteOwner: null, remoteOwnerKey: null };
+    const nestedGroups = buildNestedSidebarGroups(
+      [{ ...repo, workspaces: [mixed()], status: "idle", collapsed: false, registeredProjects: [] }],
+      { idleDecayWindowMs: 60_000, compareWorkspace: () => 0, isSubgroupCollapsed: () => false },
+    );
+    renderSidebar([mixed()], { ...mixedProps, groupBy: "project", nestedGroups });
+    expect(await archiveAll(screen.getAllByTestId("sidebar-group-header")[0]!)).toEqual(["shown"]);
+  });
+
+  it("moves focus to the Hidden toggle when the last visible Group is hidden from the keyboard", async () => {
+    showFocus();
+    const live = [ws("last", { group_path: "work" })];
+    const { rerender } = render(sidebar(live, sidebarProps(live)));
+    const header = within(screen.getByTestId("sidebar-group-header")).getByRole("button", { expanded: true });
+    header.focus();
+    fireEvent.keyDown(header, { key: "F10", shiftKey: true });
+    fireEvent.click(screen.getByTestId("sidebar-group-context-menu-hide"));
+    expect(document.activeElement).toBe(header);
+
+    const gone = [ws("last", { group_path: "work", hidden: true, hidden_group: "work" })];
+    rerender(sidebar(gone, sidebarProps(gone, { hiddenGroups: { default: ["work"] } })));
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByTestId("sidebar-hidden-toggle")));
+  });
+
+  it("moves focus to Snoozed & archived, not Hidden, when Archive all takes the only visible Group", async () => {
+    showFocus();
+    vi.stubGlobal("confirm", () => true);
+    const hidden = ws("other", { group_path: "old", hidden: true, hidden_group: "old" });
+    const over = { hiddenGroups: { default: ["old"] } };
+    const live = [ws("last", { group_path: "work" }), hidden];
+    const { rerender } = render(sidebar(live, sidebarProps(live, over)));
+    const header = within(screen.getByTestId("sidebar-group-header")).getByRole("button", { expanded: true });
+    header.focus();
+    fireEvent.keyDown(header, { key: "F10", shiftKey: true });
+    fireEvent.click(screen.getByTestId("sidebar-group-context-menu-archive-all"));
+
+    const sunk = [ws("last", { group_path: "work", archived_at: PAST }), hidden];
+    rerender(sidebar(sunk, sidebarProps(sunk, over)));
+    expect(screen.queryByTestId("sidebar-hidden-toggle")).not.toBeNull();
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByTestId("sidebar-sunk-toggle")));
+  });
+
+  it("leaves focus alone when a row is hidden with the mouse", async () => {
+    const live = [ws("a", {}), ws("b", {})];
+    const { rerender } = render(sidebar(live, sidebarProps(live)));
+    const row = screen.getAllByTestId("sidebar-session-row")[0]!;
+    fireEvent.contextMenu(row);
+    fireEvent.click(screen.getByTestId("sidebar-context-menu-more"));
+    fireEvent.click(screen.getByTestId("sidebar-context-menu-hide"));
+    const moved = [ws("a", { hidden: true, hidden_at: PAST }), ws("b", {})];
+    rerender(sidebar(moved, sidebarProps(moved)));
+    await act(async () => {});
+    expect(row.isConnected).toBe(false);
+    expect(document.activeElement).toBe(document.body);
+  });
+
+  it("moves focus to the restored header when the only Group, folded, is unhidden", async () => {
+    showFocus();
+    const hidden = [ws("last", { group_path: "work", hidden: true, hidden_group: "work" })];
+    const { rerender } = render(sidebar(hidden, sidebarProps(hidden, { hiddenGroups: { default: ["work"] } })));
+    fireEvent.click(screen.getByTestId("sidebar-hidden-toggle"));
+    within(screen.getByTestId("sidebar-group-header")).getByRole("button", { expanded: true }).focus();
+    setGroupHidden(screen.getByTestId("sidebar-group-header"));
+
+    const back = [ws("last", { group_path: "work" })];
+    const folded = sidebarProps(back);
+    rerender(sidebar(back, { ...folded, groups: folded.groups.map((g) => ({ ...g, collapsed: true })) }));
+    const header = within(screen.getByTestId("sidebar-group-header")).getByRole("button", { expanded: false });
+    await waitFor(() => expect(document.activeElement).toBe(header));
+  });
+
+  it("hides a Group only in the profiles where no other Group hides it yet", () => {
+    renderSidebar(
+      [
+        ws("shown", { profile: "one", group_path: "a/b" }),
+        ws("covered", { profile: "two", group_path: "a/b", hidden: true, hidden_group: "a" }),
+      ],
+      { hiddenGroups: { two: ["a"] } },
+    );
+    setGroupHidden(screen.getAllByTestId("sidebar-group-header")[0]!);
+    expect(hideRequests()).toEqual([{ group: { profile: "one", path: "a/b" }, hidden: true }]);
   });
 });

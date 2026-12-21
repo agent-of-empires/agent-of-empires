@@ -182,6 +182,10 @@ pub(crate) fn instance() -> Value {
         }],
         "queued_prompt_next_seq": 5_000_000_000_u64,
         "prompt_receipts": { "prompt-id": "delivered" },
+        "scheduled_prompts": [{
+            "id": "later", "text": "check", "due_at": when, "delivery_started": true,
+            "delivery_attempt": "00000000-0000-4000-8000-000000000001",
+        }],
         "acp_mode_id": "plan",
         "scratch": true,
         "created_without_setup": true,
@@ -242,6 +246,7 @@ pub(crate) fn instance() -> Value {
         }],
     });
     let rest2 = json!({
+        "hidden_at": when,
         "terminal_info": {"created": true},
         "agent_session_id": "sid",
         "agent_session_binding": conversation,
@@ -296,5 +301,29 @@ pub(crate) fn instance() -> Value {
             .unwrap()
             .extend(part.as_object().unwrap().clone());
     }
+    row.as_object_mut().unwrap().insert(
+        "pending_attach_move".to_owned(),
+        json!({
+            "from": "/work/primary",
+            "to": "/workspace/primary",
+            "primary": {"dev": 1, "ino": 2},
+            "source_parent": {"dev": 1, "ino": 3},
+            "workspace": {"dev": 1, "ino": 4},
+            "main_repo": "/repo",
+            "repair": {
+                "admin": "/repo/.git/worktrees/primary",
+                "admin_identity": {"dev": 1, "ino": 5},
+                "gitfile": [1],
+                "backlink": [2],
+                "relative": false,
+                "submodules": [{
+                    "checkout": {"relative": [1], "gitdir": [2]},
+                    "worktree_identity": {"dev": 1, "ino": 6},
+                    "admin_identity": {"dev": 1, "ino": 7},
+                    "gitfile": [3]
+                }]
+            }
+        }),
+    );
     round_trip_sample::<Instance>(row)
 }

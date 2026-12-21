@@ -18,7 +18,7 @@ use crate::daemon::{
     ContextResumeUnavailableReason, CreateSessionBody, DeleteSessionBody, ListSessionsQuery,
     PendingApproval, PlanSummary, PurgeOutcome, ReclaimOwnershipBody, SessionResponse,
     SessionSuggestion, SubagentSummary, TrashSessionBody, Tristate, UpdateArchiveBody,
-    UpdateDiffBaseBody, UpdateGroupBody, UpdateIgnoredBody, UpdateMcpAccessBody,
+    UpdateDiffBaseBody, UpdateGroupBody, UpdateHiddenBody, UpdateIgnoredBody, UpdateMcpAccessBody,
     UpdateNotificationsBody, UpdatePinBody, UpdateSnoozeBody, UpdateUnreadBody,
     WorkspaceRepoSummary,
 };
@@ -42,6 +42,7 @@ mod delete;
 mod diff;
 mod ensure;
 mod file_edit;
+mod file_tree;
 mod lifecycle;
 mod list;
 mod model;
@@ -53,16 +54,20 @@ mod update;
 
 pub use artifacts::*;
 pub(crate) use cli_create::{
-    default_sandbox, resolve_cli_parent, resolve_offer_tool, unknown_agent_message,
+    custom_agent_named_retired, default_sandbox, resolve_cli_parent, resolve_offer_tool,
+    unknown_agent_message,
 };
 pub use create::*;
 pub use delete::*;
 pub use diff::*;
 pub use ensure::*;
 pub use file_edit::*;
+pub use file_tree::*;
 pub(crate) use lifecycle::recovery_restart;
 pub use lifecycle::*;
 pub use list::*;
+pub(crate) use model::overlay_hidden;
+#[cfg(test)]
 pub(crate) use model::session_response_from_instance;
 pub(crate) use model::SessionCfgStore;
 use model::*;

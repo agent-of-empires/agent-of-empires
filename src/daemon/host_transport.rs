@@ -140,7 +140,7 @@ fn trusted_directory(metadata: &std::fs::Metadata, owner: u32) -> bool {
         && trusted_ancestor(metadata.uid(), metadata.mode(), owner)
 }
 
-pub(crate) fn local_socket_path() -> anyhow::Result<std::path::PathBuf> {
+pub fn local_socket_path() -> anyhow::Result<std::path::PathBuf> {
     Ok(crate::session::get_app_dir()?
         .canonicalize()?
         .join("daemon")
@@ -148,7 +148,7 @@ pub(crate) fn local_socket_path() -> anyhow::Result<std::path::PathBuf> {
 }
 
 /// `sockaddr_un.sun_path` is 104 bytes on macOS, including the NUL.
-pub(crate) fn ensure_socket_path_fits(path: &Path) -> anyhow::Result<()> {
+pub fn ensure_socket_path_fits(path: &Path) -> anyhow::Result<()> {
     use std::os::unix::ffi::OsStrExt;
     anyhow::ensure!(
         path.as_os_str().as_bytes().len() < 104,
@@ -158,7 +158,7 @@ pub(crate) fn ensure_socket_path_fits(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub(crate) fn prepare_runtime_directory(parent: &Path) -> anyhow::Result<()> {
+pub fn prepare_runtime_directory(parent: &Path) -> anyhow::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
     match std::fs::DirBuilder::new().mode(0o700).create(parent) {
         Ok(()) => {}
@@ -267,7 +267,7 @@ pub(crate) fn trusted_ancestor(uid: u32, mode: u32, owner: u32) -> bool {
     (uid == owner || uid == 0) && (mode & 0o022 == 0 || trusted_sticky)
 }
 
-pub(crate) async fn connect_unix(path: &Path) -> Result<tokio::net::UnixStream, DaemonClientError> {
+pub async fn connect_unix(path: &Path) -> Result<tokio::net::UnixStream, DaemonClientError> {
     aoe_daemon_client::transport::connect_unix(path, verify_peer, None).await
 }
 

@@ -62,11 +62,7 @@ export function SwitchToolDialog({
     let live = true;
     void fetchAgents(profile).then((list) => {
       if (!live) return;
-      // A structured-only agent has no terminal to restart into.
-      setAgents(
-        list?.filter((a) => a.installed && !a.structured_only && !((isSandboxed || hasWorktree) && a.host_only)) ??
-          null,
-      );
+      setAgents(list?.filter((a) => a.installed && !((isSandboxed || hasWorktree) && a.host_only)) ?? null);
       setLoaded(true);
     });
     return () => {

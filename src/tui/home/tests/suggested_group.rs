@@ -443,7 +443,7 @@ fn ctrl_k() -> KeyEvent {
 
 /// Runs `body` with `AOE_OPEN_URL_TO` pointing at a fresh file and returns the
 /// URLs recorded there.
-fn recorded_opens(body: impl FnOnce()) -> Vec<String> {
+pub(super) fn recorded_opens(body: impl FnOnce()) -> Vec<String> {
     let file = tempfile::NamedTempFile::new().unwrap();
     {
         let _env = crate::session::test_support::EnvGuard::set(&[("AOE_OPEN_URL_TO", file.path())]);
@@ -680,7 +680,7 @@ fn clicking_the_suggested_row_leaves_live_send() {
         })
         .expect("the Suggested row on screen");
     env.view.live_send = Some(LiveSendState {
-        session_id: "live".to_string(),
+        session_id: Some("live".to_string()),
         title: "live".to_string(),
         tmux_name: "aoe_test_suggestion_click".to_string(),
         target: LiveSendTarget::Agent,

@@ -2,6 +2,7 @@ import { useMemo } from "react";
 
 const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad|iPod/.test(navigator.platform);
 import type { SessionResponse } from "../lib/types";
+import type { Surface } from "../lib/sessionSurface";
 import type { ConversationSearchHit } from "../lib/api";
 import type { CommandAction } from "../components/command-palette/types";
 import { useLivePanes } from "../lib/liveControl";
@@ -74,6 +75,8 @@ interface Args {
   /** Opens the given session in a new focus-mode window; absent where a second window cannot open (phones). */
   onOpenFocusWindow?: (sessionId: string) => void;
   onExitFocusMode: () => void;
+  /** What this device draws for the active session, when its runtime serves both surfaces. */
+  deviceSurface?: { surface: Surface; choose: (surface: Surface) => void } | null;
 }
 
 export function useCommandActions({
@@ -98,6 +101,7 @@ export function useCommandActions({
   onEnterFocusMode,
   onOpenFocusWindow,
   onExitFocusMode,
+  deviceSurface,
 }: Args): CommandAction[] {
   // The agent pane first, so Take control claims the terminal the Session is about.
   const viewOnlyPane = useLivePanes(activeSessionId).find((p) => p.viewOnly);
@@ -173,6 +177,18 @@ export function useCommandActions({
         group: "Actions",
         keywords: ["home", "overview"],
         perform: onGoDashboard,
+      });
+    }
+
+    if (deviceSurface) {
+      const other = deviceSurface.surface === "structured" ? "terminal" : "structured";
+      actions.push({
+        id: "action:choose-device-surface",
+        title: other === "structured" ? "Default this device to cards" : "Default this device to the terminal",
+        subtitle: "every Session on this browser",
+        group: "Actions",
+        keywords: ["view", "surface", "structured", "terminal", "cards", "device", "phone", "desktop", "switch"],
+        perform: () => deviceSurface.choose(other),
       });
     }
 
@@ -302,6 +318,7 @@ export function useCommandActions({
     onEnterFocusMode,
     onOpenFocusWindow,
     onExitFocusMode,
+    deviceSurface,
     takeControl,
   ]);
 }
