@@ -5412,7 +5412,7 @@ api_version = 36
         ] {
             let manifest = format!(
                 "{}{store}",
-                bundled_manifest(id, 63, tool, "launch command")
+                bundled_manifest(id, 68, tool, "launch command")
             );
             let registry = test_registry(&[(manifest, true)]);
             let agent = declared_agent(registry, tool, std::iter::empty()).unwrap();

@@ -57,7 +57,7 @@ pub struct AgentIntegrationContribution {
     /// `container_dir`. Omitting it inherits the fallback; a non-empty array replaces it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sandbox_mounts: Vec<AgentSandboxMount>,
-    /// Requires API 63: where the agent keeps its conversations, so the host
+    /// Requires API 68: where the agent keeps its conversations, so the host
     /// routes a launch to the store a conversation was recorded in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store: Option<AgentStoreDeclaration>,

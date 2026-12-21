@@ -2747,8 +2747,8 @@ impl PluginManifest {
                 format!("agent_integrations[{i}].sandbox_mounts requires api_version >= 55"),
             );
             check(
-                self.api_version >= 63 || integration.store.is_none(),
-                format!("agent_integrations[{i}].store requires api_version >= 63"),
+                self.api_version >= 68 || integration.store.is_none(),
+                format!("agent_integrations[{i}].store requires api_version >= 68"),
             );
             if let Some(profile) = &integration.profile {
                 check(
