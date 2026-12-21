@@ -209,8 +209,8 @@ export function agentIntegrationDetails(agent: PluginAgentIntegration, sandboxRe
   }
   for (const provider of agent.providers ?? []) {
     const parts: string[] = [];
-    const env = Object.keys(provider.env ?? {});
-    if (env.length > 0) parts.push(`sets ${env.join(", ")}`);
+    const env = Object.entries(provider.env ?? {});
+    if (env.length > 0) parts.push(`sets ${env.map(([key, value]) => `${key}=${displayEnvValue(value)}`).join(", ")}`);
     if (provider.forward?.length) parts.push(`forwards host ${provider.forward.join(", ")} into the sandbox`);
     for (const mount of provider.mounts ?? []) {
       const source = [

@@ -1669,7 +1669,15 @@ pub fn provider_consent_line(provider: &AgentProvider) -> String {
     };
     let mut parts = Vec::new();
     if !provider.env.is_empty() {
-        parts.push(format!("sets {}", shown(&mut provider.env.keys())));
+        parts.push(format!(
+            "sets {}",
+            provider
+                .env
+                .iter()
+                .map(|(key, value)| format!("{}={value:?}", display_command(key)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
     }
     if !provider.forward.is_empty() {
         parts.push(format!(
@@ -4952,13 +4960,13 @@ api_version = 36
         );
         assert!(
             applied.contains(
-                "  provider cloud (Cloud): sets USE_CLOUD; forwards host CLOUD_REGION into the sandbox; mounts $CLOUD_CREDS, else ~/.cloud/creds.json read-only at /root/.cloud/creds.json"
+                "  provider cloud (Cloud): sets USE_CLOUD=\"1\"; forwards host CLOUD_REGION into the sandbox; mounts $CLOUD_CREDS, else ~/.cloud/creds.json read-only at /root/.cloud/creds.json"
             ),
             "{applied}"
         );
         let helper = shown("acme.helper", &integration("helper", ".helper"));
         assert!(
-            helper.contains("  provider cloud (Cloud): sets USE_CLOUD"),
+            helper.contains("  provider cloud (Cloud): sets USE_CLOUD=\"1\""),
             "{helper}"
         );
         let acp_only = AgentIntegrationContribution {
