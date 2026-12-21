@@ -7595,7 +7595,7 @@
       "risk": "medium",
       "specs": ["src/components/acp/Composer.test.tsx"],
       "components": ["web/src/components/acp/Composer.tsx", "web/src/hooks/useDictation.ts"],
-      "notes": "While the composer's microphone listens and until the final text is in the field, neither Enter nor Send sends, also mid-turn. Sending takes a failed dictation's Try again away, and dictated text leaves a newer draft another tab stored. terminal.dictation covers the recording itself."
+      "notes": "While the composer's microphone listens and until the final text is in the field, neither Enter nor Send sends, also mid-turn. Sending takes a failed dictation's Try again away. The agent's Stop stays, Escape ends dictation before it leaves a recalled message, submitting the Speech server's setup saves no recalled message, and dictated text leaves a newer draft another tab stored. terminal.dictation covers the recording itself."
     },
     {
       "id": "acp.voice-mode-read-only",

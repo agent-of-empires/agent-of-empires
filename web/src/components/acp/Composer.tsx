@@ -307,16 +307,17 @@ export function Composer(props: Props) {
   const dictationGuard = useDictationBurstGuard((text) => client.setText(text));
 
   const onKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    // Dictation first: its Escape keeps a recalled message open, and the next one leaves it.
+    if (dictation.busy && (e.key === "Enter" || e.key === "Escape")) {
+      e.preventDefault();
+      if (e.key === "Escape") dictation.cancel();
+      return;
+    }
     // Esc while browsing restores the draft, ahead of the primitive's own Escape handling.
     if (e.key === "Escape" && recall.recallRef.current != null) {
       e.preventDefault();
       e.stopPropagation();
       recall.cancelToDraft();
-      return;
-    }
-    if (dictation.busy && (e.key === "Enter" || e.key === "Escape")) {
-      e.preventDefault();
-      if (e.key === "Escape") dictation.cancel();
       return;
     }
     const el = taRef.current;
@@ -373,6 +374,8 @@ export function Composer(props: Props) {
         <ComposerPrimitive.Unstable_TriggerPopoverRoot>
           <ComposerPrimitive.Root
             onSubmit={(e) => {
+              // A form in a portal, such as the Speech server's setup, bubbles its submit here too.
+              if (e.target !== e.currentTarget) return;
               if (!clearing && !dictation.busy && !recall.recallRef.current) return dictation.sent();
               e.preventDefault();
               submitComposer();
@@ -643,14 +646,11 @@ export function Composer(props: Props) {
                 data-testid="composer-actions"
                 className={`ml-auto flex items-center gap-2 ${dictation.busy ? "min-w-0 flex-1" : "shrink-0"}`}
               >
-                {!dictation.busy && (
-                  <>
-                    {!phoneLayout && (
-                      <PluginComposerActions sessionId={sessionId} getSnapshot={() => pluginSnapshot(client, taRef)} />
-                    )}
-                    {turnActive && <StopButton />}
-                  </>
+                {!dictation.busy && !phoneLayout && (
+                  <PluginComposerActions sessionId={sessionId} getSnapshot={() => pluginSnapshot(client, taRef)} />
                 )}
+                {/* The agent can still be stopped while dictating. */}
+                {turnActive && <StopButton />}
                 {dictating && <DictationControls dictation={dictation} />}
                 {turnActive ? (
                   <QueueSendButton

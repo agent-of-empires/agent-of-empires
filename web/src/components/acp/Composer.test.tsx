@@ -409,6 +409,41 @@ describe("queue recall", () => {
     expect(banner()).toBeNull();
   });
 
+  it("ends dictation on the first Escape and leaves the recalled message on the next, with the agent's Stop kept", async () => {
+    const cancel = vi.fn();
+    vi.mocked(startRecorder).mockResolvedValue({ levels: [], stop: () => null, cancel });
+    const { textarea, enter, banner } = mountRecall();
+    await enter();
+    fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+    await screen.findByRole("button", { name: "Stop dictating" });
+    expect(screen.getByRole("button", { name: "Stop" })).toBeTruthy();
+    fireEvent.keyDown(textarea(), { key: "Escape" });
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(banner()).not.toBeNull();
+    fireEvent.keyDown(textarea(), { key: "Escape" });
+    await waitFor(() => expect(banner()).toBeNull());
+  });
+
+  it("saves no recalled message when the Speech server setup is submitted", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      Response.json({ connection: null, local_server: null, cloud_providers: [] }),
+    );
+    const editQueuedPrompt = vi.fn(() => Promise.resolve(true));
+    const { enter, banner } = mountRecall({ editQueuedPrompt });
+    await enter();
+    // The first tap opens the setup once the Daemon has said no server is connected.
+    await waitFor(() => expect(fetch).toHaveBeenCalled());
+    fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+    const setup = await waitFor(() => {
+      const form = screen.getByRole("dialog").querySelector("form");
+      expect(form).not.toBeNull();
+      return form!;
+    });
+    fireEvent.submit(setup);
+    expect(editQueuedPrompt).not.toHaveBeenCalled();
+    expect(banner()).not.toBeNull();
+  });
+
   it("clears a recalled edit on acceptance while preserving newer text", async () => {
     const first = Promise.withResolvers<boolean>();
     const rejected = Promise.withResolvers<boolean>();
