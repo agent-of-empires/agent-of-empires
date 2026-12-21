@@ -4,6 +4,7 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { TerminalComposeSheet } from "../TerminalComposeSheet";
 import { toastBus, type ToastApi } from "../../lib/toastBus";
 import { startRecorder, type Recorder } from "../../lib/speechRecorder";
+import type { SpeechText } from "../../lib/api";
 import { getComposeDraft, setComposeDraft } from "../../lib/terminalComposeDrafts";
 
 vi.mock("../../lib/speechRecorder");
@@ -19,7 +20,8 @@ afterEach(() => {
 
 const MINIMIZE = "Minimize. Your draft is kept";
 
-function renderSheet(draftKey: string, delivered = true) {
+/** A second sheet with `labelled` false stands for another tab, so `screen` queries find the first. */
+function renderSheet(draftKey: string, delivered = true, labelled = true) {
   const onSubmit = vi.fn<(text: string) => boolean>(() => delivered);
   const onClose = vi.fn<(refocusTerminal: boolean) => void>();
   const sheet = (secretPrompt: boolean) => (
@@ -36,7 +38,9 @@ function renderSheet(draftKey: string, delivered = true) {
     />
   );
   const utils = render(sheet(false));
-  const text = screen.getByLabelText<HTMLTextAreaElement>("Message");
+  const text = labelled
+    ? screen.getByLabelText<HTMLTextAreaElement>("Message")
+    : screen.getAllByLabelText<HTMLTextAreaElement>("Message")[1]!;
   const type = (value: string) => fireEvent.input(text, { target: { value } });
   const passwordPrompt = () => utils.rerender(sheet(true));
   return { ...utils, onSubmit, onClose, text, type, passwordPrompt };
@@ -254,9 +258,13 @@ describe("TerminalComposeSheet", () => {
     expect(screen.getByRole("button", { name: "Send" })).toBeTruthy();
   });
 
-  it("Cancel stops a recording also while its final text comes, and a password prompt ends one and hides the microphone", async () => {
+  it("Cancel stops a recording also while its final text comes, and a password prompt ends one with Try again and hides the microphone", async () => {
     const cancel = vi.fn();
-    vi.mocked(startRecorder).mockResolvedValue({ levels: [], stop: () => () => new Promise(() => {}), cancel });
+    const finals: Promise<SpeechText>[] = [
+      new Promise(() => {}),
+      Promise.resolve({ ok: false, code: null, message: "No answer." }),
+    ];
+    vi.mocked(startRecorder).mockResolvedValue({ levels: [], stop: () => () => finals.shift()!, cancel });
     const { passwordPrompt } = renderSheet("secret");
     fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
     fireEvent.click(await screen.findByRole("button", { name: "Stop dictating" }));
@@ -264,10 +272,35 @@ describe("TerminalComposeSheet", () => {
     expect(cancel).toHaveBeenCalledOnce();
 
     fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
-    await screen.findByRole("button", { name: "Stop dictating" });
+    fireEvent.click(await screen.findByRole("button", { name: "Stop dictating" }));
+    await screen.findByRole("button", { name: "Try again" });
     passwordPrompt();
     expect(cancel).toHaveBeenCalledTimes(2);
-    expect(screen.queryByRole("button", { name: /Dictat/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Dictat|Try again/ })).toBeNull();
+  });
+
+  it("a late draft, Cancel or final text leaves a newer draft another tab stored", async () => {
+    const final = Promise.withResolvers<SpeechText>();
+    vi.mocked(startRecorder).mockImplementation(async (_options, { onDraft }) => {
+      onDraft("fix the work tree");
+      return { levels: [], stop: () => () => final.promise, cancel: () => {} };
+    });
+    const sheet = renderSheet("two tabs");
+    const other = renderSheet("two tabs", true, false).text;
+    const dictate = () => fireEvent.click(screen.getAllByRole("button", { name: "Dictate" })[0]!);
+    dictate();
+    await vi.waitFor(() => expect(sheet.text.value).toBe("fix the work tree"));
+    expect(getComposeDraft("two tabs")).toBe("fix the work tree");
+
+    fireEvent.input(other, { target: { value: "newer" } });
+    fireEvent.click(screen.getByRole("button", { name: "Cancel dictation" }));
+    expect(sheet.text.value).toBe("");
+    expect(getComposeDraft("two tabs")).toBe("newer");
+    dictate();
+    fireEvent.click(await screen.findByRole("button", { name: "Stop dictating" }));
+    final.resolve({ ok: true, text: "fix the worktree" });
+    await vi.waitFor(() => expect(sheet.text.value).toBe("fix the worktree"));
+    expect(getComposeDraft("two tabs")).toBe("newer");
   });
 
   it("a tap while the microphone opens cancels, and one that opens later is closed", async () => {

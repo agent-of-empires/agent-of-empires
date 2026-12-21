@@ -71,6 +71,9 @@ export function useDictation(box: DictationBox, { hints, enabled }: { hints: str
       opening.current?.abort();
       recorder.current?.cancel();
       recorder.current = null;
+      // A cancelled recording cannot be finished, so Try again goes too.
+      transcribe.current = null;
+      setProblem(null);
       setPhase("idle");
     };
   }, [enabled]);
@@ -95,6 +98,11 @@ export function useDictation(box: DictationBox, { hints, enabled }: { hints: str
     };
     show(settled);
   };
+  /** Lets go of the recording once nothing can still use it. */
+  const forget = () => {
+    transcribe.current = null;
+    recorder.current = null;
+  };
   const accepts = (text: string) => {
     const { before, draft, after } = placed.current;
     if (text === whole(placed.current)) return true;
@@ -106,7 +114,7 @@ export function useDictation(box: DictationBox, { hints, enabled }: { hints: str
     if (text.startsWith(before + draft)) placed.current.after = text.slice(before.length + draft.length);
     else if (text.endsWith(draft + after)) placed.current.before = text.slice(0, -(draft + after).length);
     else {
-      transcribe.current = null;
+      forget();
       setProblem(null);
     }
     return true;
@@ -128,7 +136,7 @@ export function useDictation(box: DictationBox, { hints, enabled }: { hints: str
       setProblem({ text: result.message ?? "Could not reach the Daemon.", retry: true });
       return;
     }
-    transcribe.current = null;
+    forget();
     if (!result.text) return setProblem({ text: NOTHING_HEARD, retry: false });
     put(result.text);
   };
@@ -137,16 +145,16 @@ export function useDictation(box: DictationBox, { hints, enabled }: { hints: str
     attempt.current = null;
     opening.current?.abort();
     recorder.current?.cancel();
-    recorder.current = null;
-    transcribe.current = null;
+    forget();
     if (box.read().text === whole(placed.current)) box.write(original.current.text, original.current.caret);
     setPhase("idle");
   };
 
   const stop = () => {
-    // The recorder stays, so a cancel while the final text comes still stops it sending.
+    // The recorder stays until the final text is in, so a cancel meanwhile still stops it sending.
     transcribe.current = recorder.current?.stop() ?? null;
     if (transcribe.current) return void finish();
+    forget();
     setPhase("idle");
     setProblem({ text: NOTHING_HEARD, retry: false });
   };

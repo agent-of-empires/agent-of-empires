@@ -62,10 +62,12 @@ it("closes the microphone at once when cancelled while it opens", async () => {
   expect(close).toHaveBeenCalledOnce();
 });
 
-it("starts no request after cancel: not for a piece still being encoded, nor to resend one that fails later", async () => {
+/** A microphone and Speech server the test drives: `speak` feeds sound, `answers` holds each request's answer. */
+function fakeMicrophone() {
   // The recorder sets its handler on the node's port; all nodes share this one.
   const port = { onmessage: (_: { data: Float32Array }) => {} };
   let encoded = Promise.resolve();
+  const answers: PromiseWithResolvers<SpeechText>[] = [];
   const media = { getTracks: () => [], getAudioTracks: () => [] };
   vi.stubGlobal("navigator", { mediaDevices: { getUserMedia: async () => media } });
   vi.stubGlobal("document", { addEventListener: () => {}, removeEventListener: () => {} });
@@ -93,42 +95,69 @@ it("starts no request after cancel: not for a piece still being encoded, nor to 
       startRendering = () => encoded.then(() => ({ getChannelData: () => new Float32Array(1) }));
     },
   );
-  const answers: PromiseWithResolvers<SpeechText>[] = [];
-  vi.mocked(transcribeSpeech).mockImplementation(() => {
-    answers.push(Promise.withResolvers());
-    // Only the first two are held; a third would be a resend.
-    if (answers.length > 2) answers.at(-1)!.resolve({ ok: false, code: null, message: null });
-    return answers.at(-1)!.promise;
-  });
-  const open = () =>
-    startRecorder(
-      { hints: [], live: () => false, signal: new AbortController().signal },
-      { onDraft: () => {}, onEnded: () => {} },
-    );
-  /** A second of speech, then a pause that ends a piece when `pause`. */
-  const speak = (pause: boolean) =>
-    [...Array(8).fill(0.2), ...Array(pause ? 6 : 0).fill(0)].forEach((level) =>
-      port.onmessage({ data: new Float32Array(2048).fill(level) }),
-    );
+  vi.mocked(transcribeSpeech).mockImplementation(() => answers[answers.push(Promise.withResolvers()) - 1]!.promise);
+  return {
+    answers,
+    /** Holds the encoding of every piece until `done`. */
+    hold: (done: Promise<void>) => (encoded = done),
+    open: () =>
+      startRecorder(
+        { hints: [], live: () => false, signal: new AbortController().signal },
+        { onDraft: () => {}, onEnded: () => {} },
+      ),
+    /** A second of speech, then a pause that ends a piece when `pause`. */
+    speak: (pause: boolean) =>
+      [...Array(8).fill(0.2), ...Array(pause ? 6 : 0).fill(0)].forEach((level) =>
+        port.onmessage({ data: new Float32Array(2048).fill(level) }),
+      ),
+  };
+}
 
+const settle = () => new Promise((done) => setTimeout(done));
+const FAILED = { ok: false, code: "speech_unreachable", message: null } as const;
+
+it("starts no request after cancel: not for a piece still being encoded, nor to resend one that fails later", async () => {
+  const mic = fakeMicrophone();
   const encoding = Promise.withResolvers<void>();
-  encoded = encoding.promise;
-  const cancelled = await open();
-  speak(true);
+  mic.hold(encoding.promise);
+  const cancelled = await mic.open();
+  mic.speak(true);
   cancelled.cancel();
   encoding.resolve();
-  await new Promise((done) => setTimeout(done));
+  await settle();
   expect(transcribeSpeech).not.toHaveBeenCalled();
 
-  const stopped = await open();
-  speak(true);
-  speak(false);
+  const stopped = await mic.open();
+  mic.speak(true);
+  mic.speak(false);
   const final = stopped.stop()!();
   await vi.waitFor(() => expect(transcribeSpeech).toHaveBeenCalledTimes(2));
   stopped.cancel();
-  answers[0]!.resolve({ ok: false, code: "speech_unreachable", message: null });
-  await final;
+  mic.answers[0]!.resolve(FAILED);
+  await settle();
   expect(transcribeSpeech).toHaveBeenCalledTimes(2);
+  await final;
+});
+
+it("at Stop a cloud provider gets the rest at once and failed pieces again one at a time, joined in order", async () => {
+  const mic = fakeMicrophone();
+  const recorder = await mic.open();
+  for (const piece of [0, 1]) {
+    mic.speak(true);
+    await vi.waitFor(() => expect(transcribeSpeech).toHaveBeenCalledTimes(piece + 1));
+    mic.answers[piece]!.resolve(FAILED);
+  }
+  mic.speak(false);
+  const final = recorder.stop()!();
+  // The rest, and the first failed piece; the second waits for it.
+  await vi.waitFor(() => expect(transcribeSpeech).toHaveBeenCalledTimes(4));
+  await settle();
+  expect(transcribeSpeech).toHaveBeenCalledTimes(4);
+  mic.answers[3]!.resolve({ ok: true, text: "run" });
+  await vi.waitFor(() => expect(transcribeSpeech).toHaveBeenCalledTimes(5));
+  mic.answers[4]!.resolve({ ok: true, text: "clippy" });
+  mic.answers[2]!.resolve({ ok: true, text: "now" });
+  expect(await final).toEqual({ ok: true, text: "run clippy now" });
 });
 
 it.each([
