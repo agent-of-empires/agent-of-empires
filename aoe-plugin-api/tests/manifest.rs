@@ -2503,7 +2503,7 @@ fn sandbox_mounts_are_plain_paths_and_named_seeds_from_api_54() {
 }
 
 #[test]
-fn credential_declarations_are_pointers_under_one_subtree_from_api_71() {
+fn credential_declarations_are_pointers_under_one_subtree_from_api_73() {
     let fields = [
         ("mount", "\".agent\""),
         ("file", "\"auth.json\""),
@@ -2533,10 +2533,10 @@ fn credential_declarations_are_pointers_under_one_subtree_from_api_71() {
         )
     };
     let valid = body("", "");
-    assert!(parse(71, &valid).agent_integrations[0].credential.is_some());
-    assert!(invalid(70, &valid)
+    assert!(parse(73, &valid).agent_integrations[0].credential.is_some());
+    assert!(invalid(72, &valid)
         .iter()
-        .any(|m| m.contains("rewrite_home_paths require api_version >= 71")));
+        .any(|m| m.contains("rewrite_home_paths require api_version >= 73")));
     for (key, value, want) in [
         (
             "expires_at_pointer",
@@ -2565,14 +2565,14 @@ fn credential_declarations_are_pointers_under_one_subtree_from_api_71() {
             "argv[0] must be the integration's command",
         ),
     ] {
-        let errors = invalid(71, &body(key, value));
+        let errors = invalid(73, &body(key, value));
         assert!(
             errors.iter().any(|e| e.contains(want)),
             "{key}={value}: {errors:?}"
         );
     }
     let rewrites_credential = valid.replace("plugins/a.json", "auth.json");
-    assert!(invalid(71, &rewrites_credential)
+    assert!(invalid(73, &rewrites_credential)
         .iter()
         .any(|e| e.contains("not the credential file")));
 }
