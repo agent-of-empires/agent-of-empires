@@ -19,6 +19,8 @@ import { safeGetItem, safeRemoveItem, safeSetItem } from "./safeStorage";
 import { toastBus } from "./toastBus";
 
 const DRAFT_KEY_PREFIX = "acp:draft:";
+// Keep the unresolved save with this browser's draft across navigation and reload.
+const SCHEDULE_ATTEMPT_KEY_PREFIX = "acp:draft-schedule:";
 // Attachments use their own key: text writes are debounced per keystroke while attachments write on stage/remove.
 // The value says whether a draft exists, and carries the revision of the latest save or clear, so
 // operations from any tab order against it: a late older save cannot resurrect a cleared draft,
@@ -86,9 +88,9 @@ function attachmentKey(sessionId: string): string {
   return `${ATTACHMENT_KEY_PREFIX}${sessionId}`;
 }
 
-// Covers both text and attachment keys.
 function sessionIdFromKey(key: string): string | null {
   if (key.startsWith(DRAFT_KEY_PREFIX)) return key.slice(DRAFT_KEY_PREFIX.length);
+  if (key.startsWith(SCHEDULE_ATTEMPT_KEY_PREFIX)) return key.slice(SCHEDULE_ATTEMPT_KEY_PREFIX.length);
   if (key.startsWith(ATTACHMENT_KEY_PREFIX)) return key.slice(ATTACHMENT_KEY_PREFIX.length);
   return null;
 }
@@ -149,6 +151,69 @@ export function saveOwnDraft(sessionId: string, text: string): void {
 
 export function clearDraft(sessionId: string): void {
   setDraft(sessionId, "");
+}
+
+export function clearSessionDraft(sessionId: string): void {
+  safeRemoveItem(`${SCHEDULE_ATTEMPT_KEY_PREFIX}${sessionId}`);
+  clearDraft(sessionId);
+}
+
+export interface ScheduleAttempt {
+  id: string;
+  text: string;
+  dueAt: string | null;
+  sessionId: string;
+}
+
+function parseScheduleAttempt(raw: string | null, sessionId: string): ScheduleAttempt | undefined {
+  if (raw === null) return undefined;
+  try {
+    const value: Partial<ScheduleAttempt> | null = JSON.parse(raw);
+    if (
+      value?.sessionId === sessionId &&
+      typeof value.id === "string" &&
+      typeof value.text === "string" &&
+      (value.dueAt === null || (typeof value.dueAt === "string" && Number.isFinite(Date.parse(value.dueAt))))
+    ) {
+      return { id: value.id, text: value.text, dueAt: value.dueAt, sessionId };
+    }
+  } catch {
+    // A malformed entry cannot identify a retry.
+  }
+  return undefined;
+}
+
+export function getScheduleAttempt(sessionId: string): ScheduleAttempt | undefined {
+  return parseScheduleAttempt(safeGetItem(`${SCHEDULE_ATTEMPT_KEY_PREFIX}${sessionId}`), sessionId);
+}
+
+export function useScheduleAttempt(sessionId: string): ScheduleAttempt | undefined {
+  const raw = useSyncExternalStore(
+    subscribeDrafts,
+    () => safeGetItem(`${SCHEDULE_ATTEMPT_KEY_PREFIX}${sessionId}`),
+    () => null,
+  );
+  return useMemo(() => parseScheduleAttempt(raw, sessionId), [raw, sessionId]);
+}
+
+export function saveScheduleAttempt(attempt: ScheduleAttempt): boolean {
+  const { sessionId, text } = attempt;
+  if (getDraft(sessionId) !== text && !setDraft(sessionId, text)) return false;
+  if (!safeSetItem(`${SCHEDULE_ATTEMPT_KEY_PREFIX}${sessionId}`, JSON.stringify(attempt))) {
+    notifyDraftPersistFailure(sessionId);
+    return false;
+  }
+  notify(sessionId);
+  return true;
+}
+
+export function clearScheduleAttempt(attempt: ScheduleAttempt): boolean {
+  const { sessionId, id } = attempt;
+  if (getScheduleAttempt(sessionId)?.id !== id || !safeRemoveItem(`${SCHEDULE_ATTEMPT_KEY_PREFIX}${sessionId}`)) {
+    return false;
+  }
+  notify(sessionId);
+  return true;
 }
 
 function isPromptAttachmentKind(kind: unknown): kind is PromptAttachmentInput["kind"] {

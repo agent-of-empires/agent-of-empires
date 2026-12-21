@@ -39,7 +39,7 @@ pub use transcript_checkpoint::TRANSCRIPT_RUNGS_KEPT;
 pub use turns::{CompletedTurn, TerminalRepairProbe, UnresolvedBackgroundAgentLaunch};
 
 /// Lifecycle and metadata events that do not count as session activity. All
-/// of them are also retention-pinned. `TurnStarted` is bookkeeping that every
+/// but `PromptHandoffFailed` are also retention-pinned. `TurnStarted` is bookkeeping that every
 /// reattach re-emits for an adopted turn, and pinned so a long turn keeps the
 /// token a cold fold reads.
 const NON_SUBSTANTIVE_EVENT_DISCRIMINANTS: &[&str] = &[
@@ -50,6 +50,7 @@ const NON_SUBSTANTIVE_EVENT_DISCRIMINANTS: &[&str] = &[
     "PromptCapabilities",
     "AuthStatusUpdated",
     "TurnStarted",
+    "PromptHandoffFailed",
 ];
 
 /// Paired lifecycle events as (start, start's id path, end, end's id path).
@@ -88,7 +89,7 @@ const PAIRED_RETENTION_EVENTS: &[(&str, &str, &str, &str)] = &[
 /// `TurnStarted` rows are swept, which amortizes the delete scans.
 const COMPLETED_WORK_SWEEP_INTERVAL: u64 = 64;
 
-/// Rows the retention prune keeps: the non-substantive events above, plus the
+/// Rows the retention prune keeps: the pinned non-substantive events above, plus the
 /// background work and task events, a run's latest progress (one row per
 /// run, see [`replace_run_progress`]), and `AgentSwitched`, which bounds the
 /// subagent queries.
@@ -147,6 +148,8 @@ pub struct EventStore {
     floor_fails: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     through_fails: std::sync::atomic::AtomicBool,
+    #[cfg(any(test, debug_assertions))]
+    handoffs_fail: std::sync::atomic::AtomicBool,
     #[cfg(any(test, debug_assertions))]
     _temp_directory: Option<tempfile::TempDir>,
 }
@@ -288,6 +291,8 @@ impl EventStore {
             floor_fails: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             through_fails: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(any(test, debug_assertions))]
+            handoffs_fail: std::sync::atomic::AtomicBool::new(false),
             #[cfg(any(test, debug_assertions))]
             _temp_directory: None,
         })
@@ -433,6 +438,13 @@ impl EventStore {
     #[cfg(test)]
     pub(crate) fn test_fail_through_reads(&self) {
         self.through_fails
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Make `handoffs_after` fail while other reads keep working.
+    #[cfg(any(test, debug_assertions))]
+    pub fn test_fail_handoff_reads(&self) {
+        self.handoffs_fail
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 

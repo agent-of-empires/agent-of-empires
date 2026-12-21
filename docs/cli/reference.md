@@ -212,7 +212,9 @@ Run without arguments to launch the TUI dashboard.
 * `--daemon-url <DAEMON_URL>` — Select a Daemon endpoint for commands that use the Daemon API, or for the TUI.
 
    Explicit endpoints and `AOE_DAEMON_URL` never fall back to local storage or start a local daemon. Authenticate with `AOE_DAEMON_TOKEN` or `AOE_DAEMON_PASSPHRASE`. An unauthenticated daemon needs neither. See the HTTP API reference for transport and authentication rules.
-* `--no-autostart` — Fail instead of starting a local daemon when none is running
+* `--no-autostart` — Disable local Daemon autostart
+
+   Without a Daemon, Daemon-backed CLI commands fail and the local TUI shows start and reconnect guidance.
 
    Also read from `AOE_NO_AUTOSTART=1`. Has no effect with `--daemon-url` or `AOE_DAEMON_URL`, which never start a daemon.
 

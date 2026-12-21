@@ -334,6 +334,60 @@ pub struct PendingInitialTurn {
 }
 
 impl PendingInitialTurn {
+    // IDs are opaque to delivery. The prefix lets a committed Stop recognize
+    // restart-owned work without discarding other synthesized turns.
+    const ACP_RESTART_PREFIX: &str = "acp-restart:";
+
+    pub fn continuation(
+        text: String,
+        attachments: Vec<crate::daemon::PromptAttachmentRef>,
+        origin: crate::daemon::PromptOrigin,
+    ) -> Self {
+        Self::continuation_with_id(text, attachments, origin, Self::fresh_id())
+    }
+
+    pub fn acp_restart_continuation(
+        text: String,
+        attachments: Vec<crate::daemon::PromptAttachmentRef>,
+        limit_at_ms: Option<i64>,
+    ) -> Self {
+        let nonce = uuid::Uuid::new_v4();
+        let id = match limit_at_ms {
+            Some(at) => format!("{}{at}:{nonce}", Self::ACP_RESTART_PREFIX),
+            None => format!("{}{nonce}", Self::ACP_RESTART_PREFIX),
+        };
+        Self::continuation_with_id(text, attachments, crate::daemon::PromptOrigin::Aoe, id)
+    }
+
+    /// A newer queue entry supersedes the restart's replay only for a dated limit.
+    pub fn acp_restart_limit_at_ms(&self) -> Option<i64> {
+        let tag = self.id.strip_prefix(Self::ACP_RESTART_PREFIX)?;
+        let (at, _) = tag.split_once(':')?;
+        at.parse().ok().filter(|_| self.synthesized)
+    }
+
+    pub fn is_acp_restart_continuation(&self) -> bool {
+        self.synthesized && self.id.starts_with(Self::ACP_RESTART_PREFIX)
+    }
+
+    fn continuation_with_id(
+        text: String,
+        attachments: Vec<crate::daemon::PromptAttachmentRef>,
+        origin: crate::daemon::PromptOrigin,
+        id: String,
+    ) -> Self {
+        Self {
+            text,
+            attachments,
+            synthesized: true,
+            error: None,
+            error_code: None,
+            id,
+            origin,
+            origin_session: None,
+        }
+    }
+
     pub fn fresh_id() -> String {
         uuid::Uuid::new_v4().to_string()
     }
@@ -602,6 +656,19 @@ impl TerminalHandoffIntent {
         }
     }
 }
+/// A follow-up held outside the ordinary prompt queue.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct ScheduledPrompt {
+    pub id: String,
+    pub text: String,
+    pub due_at: Option<crate::time::Timestamp>,
+    /// Persisted before dispatch. An interrupted dispatch requires manual review.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delivery_started: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_attempt: Option<uuid::Uuid>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Instance {
     pub id: String,
@@ -877,6 +944,9 @@ pub struct Instance {
     /// here so the daemon can drain them without a connected client.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub queued_prompts: Vec<crate::daemon::QueuedPromptEntry>,
+
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scheduled_prompts: Vec<ScheduledPrompt>,
 
     /// Monotonic counter for `QueuedPromptEntry::seq`, so ordering is stable
     /// even after rows drain or are removed. Never reused within a session.

@@ -5,6 +5,7 @@ import { lastUserBoundaryIndex } from "../../lib/acpHistoryWindow";
 import {
   BACKGROUND_TASK_STATUSES,
   emptyAcpState,
+  landedNotSent,
   normaliseTurnState,
   withElicitationMode,
   type AcpState,
@@ -330,19 +331,23 @@ interface LabelledEntry {
   row: ActivityRow;
 }
 
+// A dismissed server label has its entry under its `handoffKey` with them, so it is cleared with them.
 const labelledPrefix = (sessionId: string) => `${UNSENT_KEY_PREFIX}${sessionId}:`;
+// An API prompt id may hold a colon, which would read as part of the Session id.
+const labelledKey = (sessionId: string, id: string) => labelledPrefix(sessionId) + encodeURIComponent(id);
+// Not those of a Session whose id continues this one after a colon.
+const labelledKeys = (sessionId: string) =>
+  keysWithPrefix(labelledPrefix(sessionId)).filter((k) => !k.slice(labelledPrefix(sessionId).length).includes(":"));
+const isDismissal = (key: string) =>
+  parseEntry<{ savedAt: number; dismissed?: true }>(window.localStorage.getItem(key))?.dismissed === true;
 const LABELLED_ROWS_CAP = 20;
-// Per session, the label this tab has stored for each row, so it removes only entries it wrote or read.
+// Per session, the label and attempt this tab has stored for each row, so it removes only entries it wrote or read.
 const storedLabels = new Map<string, Map<string, string>>();
 
 const labelOf = (row: ActivityRow) => (row.notSent ? "notSent" : row.unconfirmed ? "unconfirmed" : null);
+const storedLabelOf = (row: ActivityRow) => `${labelOf(row)}@${row.promptSeq ?? ""}`;
 
-function storedLabelledRow({
-  attachments,
-  unconfirmedMessage: _message,
-  restoredMessage: _restored,
-  ...row
-}: ActivityRow): ActivityRow {
+function storedLabelledRow({ attachments, unconfirmedMessage: _message, ...row }: ActivityRow): ActivityRow {
   const notKept = (attachments?.length ?? 0) + (row.attachmentsNotKept ?? 0);
   return notKept > 0 ? { ...row, attachmentsNotKept: notKept } : row;
 }
@@ -350,7 +355,7 @@ function storedLabelledRow({
 function readLabelledRows(sessionId: string): ActivityRow[] {
   const rows: ActivityRow[] = [];
   try {
-    for (const k of keysWithPrefix(labelledPrefix(sessionId))) {
+    for (const k of labelledKeys(sessionId)) {
       const parsed = parseEntry<LabelledEntry>(window.localStorage.getItem(k));
       if (parsed?.row && labelOf(parsed.row) && Date.now() - parsed.savedAt <= STATE_TTL_MS) rows.push(parsed.row);
     }
@@ -367,7 +372,7 @@ const CAPPED = "capped";
 function capLabelledRows(sessionId: string, labels: Map<string, string>): void {
   const rows = readLabelledRows(sessionId);
   for (const row of rows.slice(0, Math.max(0, rows.length - LABELLED_ROWS_CAP))) {
-    window.localStorage.removeItem(labelledPrefix(sessionId) + row.id);
+    window.localStorage.removeItem(labelledKey(sessionId, row.id));
     if (labels.has(row.id)) labels.set(row.id, CAPPED);
   }
 }
@@ -375,7 +380,7 @@ function capLabelledRows(sessionId: string, labels: Map<string, string>): void {
 function syncLabelledRows(sessionId: string, state: AcpState): void {
   if (typeof window === "undefined") return;
   const stored = storedLabels.get(sessionId);
-  const rows = state.optimisticRows.filter((r) => labelOf(r) !== null && !r.restored);
+  const rows = state.optimisticRows.filter((r) => labelOf(r) !== null);
   if (rows.length === 0 && !stored?.size) return;
   const labels = new Map<string, string>();
   try {
@@ -384,26 +389,38 @@ function syncLabelledRows(sessionId: string, state: AcpState): void {
     for (const [id, label] of stored ?? []) {
       if (live.has(id)) continue;
       try {
-        window.localStorage.removeItem(labelledPrefix(sessionId) + id);
+        window.localStorage.removeItem(labelledKey(sessionId, id));
       } catch {
         labels.set(id, label);
       }
     }
     let wrote = false;
     for (const row of rows) {
-      const label = labelOf(row)!;
-      if (stored?.get(row.id) === CAPPED) {
+      const label = storedLabelOf(row);
+      const before = stored?.get(row.id);
+      if (before === CAPPED) {
         labels.set(row.id, CAPPED);
         continue;
       }
-      if (stored?.get(row.id) !== label) {
-        const key = labelledPrefix(sessionId) + row.id;
-        const body = JSON.stringify({ savedAt: Date.now(), row: storedLabelledRow(row) } satisfies LabelledEntry);
-        // Left untracked when the write fails, so the next sync retries it.
-        if (
-          !(safeSetItem(key, body) || (evictOldestPersistedAcpState(storageKey(sessionId)) && safeSetItem(key, body)))
-        )
+      if (before !== label) {
+        const key = labelledKey(sessionId, row.id);
+        // Learning a label's attempt neither restarts its retention nor brings back an entry removed elsewhere.
+        const learned = before?.startsWith(`${labelOf(row)}@`);
+        const old = learned ? parseEntry<LabelledEntry>(window.localStorage.getItem(key)) : null;
+        if (learned && !old) {
+          labels.set(row.id, label);
           continue;
+        }
+        const savedAt = old?.savedAt ?? Date.now();
+        const body = JSON.stringify({ savedAt, row: storedLabelledRow(row) } satisfies LabelledEntry);
+        // Not tracked as stored when the write fails, so the next sync retries it.
+        if (!(
+          safeSetItem(key, body) ||
+          (evictOldestPersistedAcpState(storageKey(sessionId)) && safeSetItem(key, body))
+        )) {
+          if (before) labels.set(row.id, before);
+          continue;
+        }
         wrote = true;
       }
       labels.set(row.id, label);
@@ -413,6 +430,27 @@ function syncLabelledRows(sessionId: string, state: AcpState): void {
     // Storage unavailable.
   }
   storedLabels.set(sessionId, labels);
+}
+
+const storedDismissals = new Map<string, readonly string[]>();
+
+const storeDismissal = (key: string) => safeSetItem(key, JSON.stringify({ savedAt: Date.now(), dismissed: true }));
+
+function syncDismissedLabels(sessionId: string, labels: readonly string[]): void {
+  const before = storedDismissals.get(sessionId) ?? [];
+  if (labels === before) return;
+  // Left untracked when the write fails, so the next sync retries it.
+  const stored = labels.filter((l) => before.includes(l) || storeDismissal(labelledKey(sessionId, l)));
+  storedDismissals.set(sessionId, stored.length === labels.length ? labels : stored);
+}
+
+/** Reading renews the entries, so they expire only with a Session nobody opens. */
+function readDismissedLabels(sessionId: string): string[] {
+  const keys = labelledKeys(sessionId).filter(isDismissal);
+  keys.forEach(storeDismissal);
+  const labels = keys.map((k) => decodeURIComponent(k.slice(labelledPrefix(sessionId).length)));
+  storedDismissals.set(sessionId, labels);
+  return labels;
 }
 
 /** The Sessions with Structured view state stored in this browser. */
@@ -439,7 +477,7 @@ export function sweepOrphanAcpState(sessionIds: ReadonlySet<string>): void {
       clearAcpCache(sessionId);
 }
 
-/** The state with its stored labelled rows back in the transcript, dropping any Not confirmed one whose server row has landed. */
+/** The state with its stored labelled rows back in the transcript, dropping any whose server row replaces it. */
 function withStoredLabelledRows(sessionId: string, state: AcpState): AcpState {
   const rows = readLabelledRows(sessionId);
   const labels = new Map<string, string>();
@@ -451,12 +489,14 @@ function withStoredLabelledRows(sessionId: string, state: AcpState): AcpState {
   const shown = new Set(state.optimisticRows.map((r) => r.id));
   const back: ActivityRow[] = [];
   for (const row of rows) {
-    if (landed.has(row.id) && !row.notSent) {
-      window.localStorage.removeItem(labelledPrefix(sessionId) + row.id);
+    const server = state.activity.find((r) => r.id === row.id);
+    const held = server ? landedNotSent(row, server, state.lastSeq) : landed.has(row.id) ? null : row;
+    if (!held) {
+      window.localStorage.removeItem(labelledKey(sessionId, row.id));
       continue;
     }
-    labels.set(row.id, labelOf(row)!);
-    if (!shown.has(row.id)) back.push(row);
+    labels.set(row.id, storedLabelOf(row));
+    if (!shown.has(row.id)) back.push(held);
   }
   return back.length > 0 ? { ...state, optimisticRows: state.optimisticRows.concat(back) } : state;
 }
@@ -505,12 +545,15 @@ export function loadPersistedState(sessionId: string): AcpState | undefined {
         base.pendingElicitations = base.pendingElicitations.map(withElicitationMode);
       }
     }
-    // Unconfirmed rows outlive a missing or evicted transcript.
+    // Unconfirmed rows and dismissed labels outlive a missing or evicted transcript.
+    // The transcript's own list covers a marker that expired while the Session stayed open.
+    const dismissedLabels = [...new Set([...(base?.dismissedLabels ?? []), ...readDismissedLabels(sessionId)])];
     const loaded = withStoredLabelledRows(
       sessionId,
-      adoptPendingRows(sessionId, withStoredPendingRows(sessionId, base ?? emptyAcpState())),
+      adoptPendingRows(sessionId, withStoredPendingRows(sessionId, { ...(base ?? emptyAcpState()), dismissedLabels })),
     );
-    if (!base && loaded.queuedPrompts.length === 0 && loaded.optimisticRows.length === 0) return undefined;
+    const kept = loaded.queuedPrompts.length + loaded.optimisticRows.length + dismissedLabels.length;
+    if (!base && kept === 0) return undefined;
     return reopenState(normaliseTurnState(loaded));
   } catch {
     return undefined;
@@ -631,6 +674,7 @@ export function cacheSet(sessionId: string, value: AcpState): void {
   lruInsert(sessionId, value);
   syncPendingRows(sessionId, value);
   syncLabelledRows(sessionId, value);
+  syncDismissedLabels(sessionId, value.dismissedLabels);
   schedulePersist(sessionId, value);
   notifyStateListeners(sessionId);
 }
@@ -717,6 +761,7 @@ export function clearAcpCache(sessionId?: string): void {
     knownPendingIds.clear();
     writtenPendingText.clear();
     storedLabels.clear();
+    storedDismissals.clear();
     pageQueueClearPauses.clear();
     removePersisted(persistedKeys);
     removePersisted(() => keysWithPrefix(PENDING_KEY_PREFIX));
@@ -729,11 +774,12 @@ export function clearAcpCache(sessionId?: string): void {
     knownPendingIds.delete(sessionId);
     writtenPendingText.delete(sessionId);
     storedLabels.delete(sessionId);
+    storedDismissals.delete(sessionId);
     pageQueueClearPauses.delete(sessionId);
     removePersisted(() => [
       storageKey(sessionId),
       ...keysWithPrefix(pendingPrefix(sessionId)),
-      ...keysWithPrefix(labelledPrefix(sessionId)),
+      ...labelledKeys(sessionId),
       ...keysWithPrefix(donePrefix(sessionId)),
       ...keysWithPrefix(clearPausePrefix(sessionId)),
       SCROLL_KEY_PREFIX + sessionId,

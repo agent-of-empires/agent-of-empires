@@ -60,6 +60,7 @@ impl Instance {
             first_turn_handoff_baseline: None,
             pending_initial_turn: None,
             queued_prompts: Vec::new(),
+            scheduled_prompts: Vec::new(),
             queued_prompt_next_seq: 0,
             prompt_receipts: None,
             acp_mode_id: None,

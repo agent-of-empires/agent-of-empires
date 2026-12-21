@@ -67,7 +67,7 @@ vi.mock("../../../hooks/useAcpSession", () => ({
 }));
 
 import { AcpRuntime } from "../AcpRuntime";
-import { withOptimisticRows } from "../optimisticRows";
+import { withOptimisticRows, withoutDismissedLabels } from "../optimisticRows";
 import type { ComposerField } from "../composerField";
 
 const row = (id: string, kind: ActivityRow["kind"], text: string): ActivityRow => ({
@@ -280,13 +280,7 @@ describe("AcpRuntime", () => {
       await flush();
       await click(view, "append");
       await release();
-      expect(unsentRows.restoreUnsentPrompt).toHaveBeenCalledWith(
-        "row-1",
-        "go",
-        [staged],
-        "Refused (400): too long",
-        "Could not send prompt (400). too long",
-      );
+      expect(unsentRows.restoreUnsentPrompt).toHaveBeenCalledWith("row-1", "Could not send prompt (400). too long");
       expect(unsentRows.markPromptNotSent).not.toHaveBeenCalled();
       expect(field.load).toHaveBeenCalledWith("go");
       expect(names(view)).toBe("staged.png");
@@ -368,13 +362,7 @@ describe("AcpRuntime", () => {
       await release();
       expect(field.load).toHaveBeenCalledWith("go");
       expect(names(reopened)).toBe("staged.png");
-      expect(unsentRows.restoreUnsentPrompt).toHaveBeenCalledWith(
-        "row-r",
-        "go",
-        [staged],
-        "Refused (400): too long",
-        "Could not send prompt (400). too long",
-      );
+      expect(unsentRows.restoreUnsentPrompt).toHaveBeenCalledWith("row-r", "Could not send prompt (400). too long");
       expect(unsentRows.markPromptNotSent).not.toHaveBeenCalled();
     });
 
@@ -421,6 +409,13 @@ describe("withOptimisticRows", () => {
   const ids = (rows: ActivityRow[]) => rows.map((r) => r.id);
   const history = [row("hi", "user_prompt", "hi"), row("hi-reply", "message", "hello")];
 
+  it("shows a refused message's landed server row once, labelled Not sent", () => {
+    const refused = { ...sent("hi", "hi", "notSent"), sendFailure: "Refused (403)" };
+    const out = withOptimisticRows(history, history, [refused]);
+    expect(out).toHaveLength(2);
+    expect(out[0]).toMatchObject({ id: "hi", notSent: true, sendFailure: "Refused (403)" });
+  });
+
   it("keeps a refused message where it was sent, above a later message and its reply", () => {
     const activity = [...history, row("second", "user_prompt", "second"), row("second-reply", "message", "ok")];
     expect(ids(withOptimisticRows(activity, activity, [sent("first", "hi-reply", "notSent")]))).toEqual([
@@ -432,19 +427,18 @@ describe("withOptimisticRows", () => {
     ]);
   });
 
-  it("shows a refused message's landed server row once, labelled Not sent", () => {
-    const carrier = { ...sent("hi", "hi", "notSent"), sendFailure: "Refused (403)" };
-    const out = withOptimisticRows(history, history, [carrier]);
-    expect(out).toHaveLength(2);
-    expect(out[0]).toMatchObject({ id: "hi", notSent: true, sendFailure: "Refused (403)" });
-  });
-
-  it("never places a restored carrier as its own row, and labels its landed server row once", () => {
-    const carrier = { ...sent("hi", "hi", "notSent"), restored: true as const };
-    expect(withOptimisticRows([], [], [carrier])).toEqual([]);
-    const out = withOptimisticRows(history, history, [carrier]);
-    expect(out).toHaveLength(2);
-    expect(out[0]).toMatchObject({ id: "hi", notSent: true });
+  it("hides only the label of the dismissed attempt", () => {
+    const rows = [
+      { ...row("a", "user_prompt", "a"), promptSeq: 1, notSent: true as const },
+      { ...row("b", "user_prompt", "b"), promptSeq: 2, outcomeUnknown: true as const },
+      { ...row("c", "user_prompt", "c"), promptSeq: 3, notSent: true as const },
+    ];
+    const labels = (dismissed: string[]) =>
+      withoutDismissedLabels(rows, dismissed).map((r) => !!(r.notSent || r.outcomeUnknown));
+    expect(labels([])).toEqual([true, true, true]);
+    expect(labels(["a@1", "b@2"])).toEqual([false, false, true]);
+    // `c` failed again after its dismissed attempt.
+    expect(labels(["c@1"])).toEqual([true, true, true]);
   });
 
   it.each([

@@ -105,6 +105,7 @@ impl<S> Drain<S> {
         super::ResumeReservation {
             lease,
             expected_lifecycle_generation: None,
+            manual_rate_limit_resume: None,
             attach_record: None,
             lifecycle: Arc::clone(&self.lifecycle),
             notify: Arc::clone(&self.notify),
@@ -1671,6 +1672,7 @@ pub(super) fn container_gone_error() -> Event {
             "This Session's sandbox container is gone. Recreate it or start a new Session and container."
                 .into(),
         cause: Some(StartupCause::ContainerMissing),
+        scheduled_wake: false,
     }
 }
 
@@ -3896,7 +3898,7 @@ exit 0
             .unwrap()
             .iter()
             .filter_map(|(_, _, event)| match event {
-                Event::AgentStartupError { message, cause } => {
+                Event::AgentStartupError { message, cause, .. } => {
                     Some((message.clone(), cause.clone()))
                 }
                 _ => None,

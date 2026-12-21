@@ -493,12 +493,13 @@ for line in sys.stdin:
         !agent_of_empires::process::worker_registry::is_pid_alive(old_agent_pid),
         "timed-out agent {old_agent_pid} stayed live"
     );
+    // This runner has no managed Session row. Recover its stale ownership after proving it exited.
     let retired = Command::new(bin)
-        .args(["acp", "restart", session_id])
+        .args(["acp", "recover", session_id, "--confirm-worker-stopped"])
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", &xdg)
         .output()
-        .expect("retire cancelled runner before replacement");
+        .expect("recover cancelled runner before replacement");
     assert!(
         retired.status.success(),
         "{}",
@@ -506,7 +507,7 @@ for line in sys.stdin:
     );
     assert!(
         !record.exists() && !control.exists(),
-        "restart did not retire old ownership"
+        "recovery did not retire old ownership"
     );
     let mut replacement = KillOnDrop(spawn_runner("750", true));
     wait_for_record_pid(&record, replacement.0.id());

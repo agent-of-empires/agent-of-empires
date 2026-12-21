@@ -338,7 +338,9 @@ impl HomeView {
 }
 
 fn setting_notice_text(notice: &crate::session::config::SettingNotice) -> Option<String> {
-    use crate::session::config::settings_schema::{descriptor, WidgetKind};
+    use crate::session::config::settings_schema::{
+        descriptor, settings_page, tui_page_for_descriptor, WidgetKind,
+    };
     if notice.key == crate::session::config::SettingNotice::SESSION_OPENING {
         // Two rows of 80 columns is all a notice gets.
         return Some(format!(
@@ -363,13 +365,15 @@ fn setting_notice_text(notice: &crate::session::config::SettingNotice) -> Option
             .to_string(),
         _ => value.to_string(),
     };
+    let page = tui_page_for_descriptor(descriptor)
+        .and_then(settings_page)
+        .map_or(descriptor.category.as_str(), |page| page.label);
     Some(format!(
-        "{} ({}) changed from {} to {} in {}. Set it back in Settings, {}.",
+        "{} ({}) changed from {} to {} in {}. Reset in Settings > {page}.",
         descriptor.label,
         notice.key,
         shown(&notice.from),
         shown(&notice.to),
         notice.version,
-        descriptor.category,
     ))
 }

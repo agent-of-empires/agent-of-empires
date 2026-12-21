@@ -23,9 +23,8 @@ use crate::plugin::ui_state::UiSnapshot;
 
 /// The daemon revives, waits for readiness and delivers before it answers a terminal send.
 const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
-/// A spawn answers only after sandbox prep, hooks (which have no deadline) and the handshake,
-/// so the client waits like the dashboard Retry and the user aborts with Ctrl-C.
-const SPAWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+/// ACP restart waits for sandbox preparation, hooks and the adapter handshake.
+const ACP_RESTART_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 const PLUGIN_PREVIEW_TIMEOUT: std::time::Duration =
     crate::plugin::EXECUTION_BUDGET.saturating_add(std::time::Duration::from_secs(10 * 60));
 
@@ -129,6 +128,10 @@ pub enum HttpError {
     Transport,
     #[error("structured view session {0} not found on the daemon")]
     SessionNotFound(String),
+    #[error(
+        "the selected Daemon does not support safe ACP restart; upgrade and restart it on its host"
+    )]
+    AcpRestartUnsupported,
     #[error("structured view session {0} not found on the daemon, or the daemon predates cancelling a named turn; check the id or restart it with `aoe serve --restart`")]
     NamedCancelNotFound(String),
     #[error("approval already resolved")]
@@ -302,7 +305,7 @@ impl HttpClient {
         limit: u64,
     ) -> Result<ReplayResponse, HttpError> {
         let url = format!(
-            "{}/api/sessions/{}/acp/replay?since={}&limit={}",
+            "{}/api/sessions/{}/acp/replay?since={}&limit={}&handoffs=1",
             self.endpoint.base_url,
             path_segment(session_id)?,
             since,
@@ -321,7 +324,7 @@ impl HttpClient {
         identity: Option<&str>,
     ) -> Result<ReplayResponse, HttpError> {
         let url = format!(
-            "{}/api/sessions/{}/acp/replay?since={since}&limit={limit}&view=retained",
+            "{}/api/sessions/{}/acp/replay?since={since}&limit={limit}&view=retained&handoffs=1",
             self.endpoint.base_url,
             path_segment(session_id)?,
         );
@@ -910,20 +913,49 @@ impl HttpClient {
             .to_owned())
     }
 
-    /// `POST /api/sessions/{id}/acp/spawn`: start the worker, resuming the stored conversation.
-    pub async fn spawn_acp(&self, session_id: &str) -> Result<(), HttpError> {
+    /// Restart or start the worker and require the Daemon's running acknowledgment.
+    pub async fn restart_acp(&self, session_id: &str) -> Result<(), HttpError> {
+        #[derive(serde::Deserialize)]
+        struct RestartAck {
+            session_id: String,
+            status: String,
+        }
+
         let url = format!(
-            "{}/api/sessions/{}/acp/spawn",
+            "{}/api/sessions/{}/acp/restart",
             self.endpoint.base_url,
             path_segment(session_id)?
         );
         let request = self
             .http
             .post(&url)
-            .json(&serde_json::json!({}))
-            .timeout(SPAWN_TIMEOUT);
+            .header(
+                header::CONTENT_TYPE,
+                crate::acp::protocol::ACP_RESTART_CONTENT_TYPE,
+            )
+            .body("{}")
+            .timeout(ACP_RESTART_TIMEOUT);
         let res = self.execute(request).await?;
-        check_status(res, session_id)?;
+        if res.status() == StatusCode::UNSUPPORTED_MEDIA_TYPE {
+            return Err(HttpError::AcpRestartUnsupported);
+        }
+        if res.status() != StatusCode::OK {
+            let error = match status_error(&res, None, false) {
+                HttpError::Server { status, body } => {
+                    let text = crate::daemon::decode_text(res).await?;
+                    HttpError::Server {
+                        status,
+                        body: brief_body(status, body, &text),
+                    }
+                }
+                error => error,
+            };
+            return Err(error);
+        }
+        let ack: RestartAck = crate::daemon::decode_json(res).await?;
+        if ack.session_id != session_id || ack.status != "running" {
+            return Err(crate::daemon::DaemonClientError::InvalidMutationReceipt.into());
+        }
         Ok(())
     }
 
@@ -1739,6 +1771,42 @@ mod tests {
         DaemonEndpoint::new(base.to_string(), token.map(str::to_string), Source::Env)
     }
 
+    #[tokio::test]
+    async fn acp_restart_waits_past_the_normal_request_deadline() {
+        use axum::{routing::post, Json, Router};
+        use tokio::sync::oneshot;
+
+        let (arrived, observed) = oneshot::channel();
+        let (release, proceed) = oneshot::channel();
+        let exchange = std::sync::Arc::new(std::sync::Mutex::new(Some((arrived, proceed))));
+        let app = Router::new().route(
+            "/api/sessions/test/acp/restart",
+            post(move || {
+                let (arrived, proceed) = exchange.lock().unwrap().take().expect("one restart");
+                async move {
+                    arrived.send(()).unwrap();
+                    proceed.await.unwrap();
+                    Json(serde_json::json!({"session_id": "test", "status": "running"}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = HttpClient::new(endpoint(&url, None)).unwrap();
+        let pending = tokio::spawn(async move { client.restart_acp("test").await });
+        observed.await.unwrap();
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(60)).await;
+        tokio::time::resume();
+        release.send(()).unwrap();
+        pending
+            .await
+            .unwrap()
+            .expect("slow restart is acknowledged");
+        server.abort();
+    }
+
     /// A named cancel goes to its own route, never the unconditional one, so a
     /// Daemon without it cannot cancel the wrong turn; a stale turn maps to its
     /// own error.
@@ -1804,47 +1872,6 @@ mod tests {
         assert!(missing.to_string().contains("aoe serve --restart"));
         older_server.abort();
         server.abort();
-    }
-
-    #[tokio::test]
-    async fn spawn_acp_posts_an_empty_json_object() {
-        use axum::{routing::post, Router};
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        let tx = std::sync::Arc::new(std::sync::Mutex::new(Some(tx)));
-        let app = Router::new().route(
-            "/api/sessions/{id}/acp/spawn",
-            post(
-                move |axum::Json(body): axum::Json<serde_json::Value>| async move {
-                    if let Some(tx) = tx.lock().unwrap().take() {
-                        let _ = tx.send(body);
-                    }
-                },
-            ),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let client = HttpClient::new(endpoint(&base, Some("spawn-token"))).unwrap();
-        client.spawn_acp("abc").await.unwrap();
-        assert_eq!(rx.await.unwrap(), serde_json::json!({}));
-        server.abort();
-        let _ = server.await;
-    }
-
-    #[tokio::test]
-    async fn spawn_acp_waits_past_the_default_transport_timeout() {
-        use axum::{routing::post, Router};
-        let app = Router::new().route(
-            "/api/sessions/{id}/acp/spawn",
-            post(|| async { tokio::time::sleep(Duration::from_secs(16)).await }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let client = HttpClient::new(endpoint(&base, Some("spawn-token"))).unwrap();
-        client.spawn_acp("abc").await.unwrap();
-        server.abort();
-        let _ = server.await;
     }
 
     #[tokio::test]

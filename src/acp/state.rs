@@ -445,6 +445,17 @@ impl Event {
         Self::AgentStartupError {
             message: message.into(),
             cause: None,
+            scheduled_wake: false,
+        }
+    }
+
+    /// Whether a client that asked for raw `frames`, failed `handoffs` or both gets this event
+    /// raw. Failed handoffs need `handoffs=1`: older clients of the same protocol version
+    /// can't decode them.
+    pub fn in_raw_stream(&self, frames: bool, handoffs: bool) -> bool {
+        match self {
+            Self::PromptHandoffFailed { .. } => handoffs,
+            _ => frames,
         }
     }
 }
@@ -1038,6 +1049,24 @@ pub struct DiffComment {
 /// Terminal park reason once rate-limit auto-resume exhausts its redelivery budget.
 pub const RATE_LIMIT_EXHAUSTED_RETRIES_REASON: &str = "rate_limit_exhausted_retries";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptHandoffOutcome {
+    /// The agent never got the prompt.
+    Refused,
+    /// The agent may have acted on it.
+    Unknown,
+}
+
+/// Why a stored prompt has no confirmed handoff to the agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptHandoffFailure {
+    pub outcome: PromptHandoffOutcome,
+    pub reason: String,
+    /// The seq the prompt was stored at. A retry under the same id has its own.
+    pub attempt: u64,
+}
+
 /// A state mutation, persisted verbatim in the event log.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Event {
@@ -1283,6 +1312,9 @@ pub enum Event {
         /// Set when aoe knows why, so clients never match `message` text.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cause: Option<StartupCause>,
+        /// The launch ran only to deliver a due scheduled prompt; the wake budget counts it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        scheduled_wake: bool,
     },
     /// `initialize` completed but the adapter failed the compatibility policy.
     IncompatibleAgent {
@@ -1353,6 +1385,12 @@ pub enum Event {
         /// Refs to the prompt's stored attachments, resent with `text`.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<PromptAttachmentRef>,
+    },
+    /// The Daemon stored a prompt but its handoff to the agent failed. `row_id` is the
+    /// prompt's transcript row; a retry under the same id replaces the row.
+    PromptHandoffFailed {
+        row_id: String,
+        failure: PromptHandoffFailure,
     },
     /// Native ACP session id admitted by a successful new, load, fork, or
     /// resume. The server listener persists it on `Instance.acp_session_id` so
@@ -1974,7 +2012,8 @@ impl AcpState {
             | Event::RawAgentUpdate { .. }
             | Event::MonitorTaskStarted { .. }
             | Event::ConversationSummary { .. }
-            | Event::ConversationCompactionSummary { .. } => {}
+            | Event::ConversationCompactionSummary { .. }
+            | Event::PromptHandoffFailed { .. } => {}
             Event::TurnStarted {
                 generation,
                 ordinal,
@@ -2195,7 +2234,8 @@ pub fn projects_control_state(event: &Event) -> bool {
         | Event::RawAgentUpdate { .. }
         | Event::MonitorTaskStarted { .. }
         | Event::ConversationSummary { .. }
-        | Event::ConversationCompactionSummary { .. } => false,
+        | Event::ConversationCompactionSummary { .. }
+        | Event::PromptHandoffFailed { .. } => false,
         Event::PlanUpdated { .. }
         | Event::PlanRemoved { .. }
         | Event::TodoListUpdated { .. }
@@ -2292,6 +2332,18 @@ pub mod test_support {
             origin_plugin: None,
             origin_session: None,
             origin: crate::daemon::PromptOrigin::Unknown,
+        }
+    }
+
+    /// The failed handoff of the prompt stored at `attempt` without an id.
+    pub fn handoff_failed(attempt: u64) -> Event {
+        Event::PromptHandoffFailed {
+            row_id: format!("user-seq-{attempt}"),
+            failure: super::PromptHandoffFailure {
+                outcome: super::PromptHandoffOutcome::Refused,
+                reason: "worker gone".into(),
+                attempt,
+            },
         }
     }
 
@@ -3071,6 +3123,7 @@ mod tests {
                 Event::AgentStartupError {
                     message: "x".into(),
                     cause: Some(StartupCause::ContainerMissing),
+                    scheduled_wake: false,
                 },
                 serde_json::json!({ "AgentStartupError": {
                     "message": "x", "cause": { "kind": "container_missing" }
@@ -3084,6 +3137,7 @@ mod tests {
                         command: Some("my claude".into()),
                         profile: Some("work".into()),
                     }),
+                    scheduled_wake: false,
                 },
                 serde_json::json!({ "AgentStartupError": {
                     "message": "x",
@@ -3098,6 +3152,7 @@ mod tests {
                         command: None,
                         profile: None,
                     }),
+                    scheduled_wake: false,
                 },
                 serde_json::json!({ "AgentStartupError": {
                     "message": "x", "cause": { "kind": "sandbox_login_required" }
@@ -3107,6 +3162,7 @@ mod tests {
                 Event::AgentStartupError {
                     message: "x".into(),
                     cause: Some(StartupCause::SandboxLoginUnsupported),
+                    scheduled_wake: false,
                 },
                 serde_json::json!({ "AgentStartupError": {
                     "message": "x", "cause": { "kind": "sandbox_login_unsupported" }

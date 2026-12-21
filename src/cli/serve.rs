@@ -1639,6 +1639,10 @@ async fn fetch_cityhall_bundle(url: &str, token: &str) -> Result<String> {
     Ok(daemon::decode_text(response).await?)
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("Local daemon autostart is disabled; start one with `aoe serve --core-only`")]
+pub(crate) struct LocalAutostartDisabled;
+
 /// `None` selects read acquisition; `Some` preserves native profile admission.
 pub(crate) async fn ensure_local_daemon(
     native_profile: Option<&str>,
@@ -1662,10 +1666,7 @@ pub(crate) async fn ensure_local_daemon(
         DaemonStatus::Absent => None,
     };
     let started = if existing.is_none() {
-        anyhow::ensure!(
-            allow_start,
-            "Local daemon autostart is disabled; start one with `aoe serve --core-only`"
-        );
+        anyhow::ensure!(allow_start, LocalAutostartDisabled);
         let transaction = tokio::task::spawn_blocking(move || {
             let lock = try_lock_serve()?.context("Another daemon or migration owns serve.lock")?;
             crate::migrations::run_migrations_under_exclusion(None, false, &transaction, &lock)?;
