@@ -362,7 +362,7 @@ The install and update consent prompt lists each row a launch applies: its sourc
 
 ### Native conversation store (API 68)
 
-`[agent_integrations.store]` declares where the agent keeps its conversations, so a resumed conversation runs on the store it was recorded in. It requires `api_version >= 68` and a nonblank `command`. As with `sandbox_mounts`, it is honoured only when a reserved-namespace plugin takes over a bundled tool, and it must equal the bundled fallback's `store`. Otherwise the declaration is ignored with a warning and the fallback's store, or none, applies. An agent with `omp` or `extension_sidecar` capture is not routed through its store.
+`[agent_integrations.store]` declares where the agent keeps its conversations, so a resumed conversation runs on the store it was recorded in. It requires `api_version >= 68` and a nonblank `command`. As with `sandbox_mounts`, it is honoured only when a reserved-namespace plugin takes over a bundled tool, and it must equal the bundled fallback's `store`. Otherwise the whole declaration for that tool, launch and `acp` parts alike, is refused (dropped with a warning), including a `store` on a tool that is not a bundled fallback. An agent with `omp` or `extension_sidecar` capture is not routed through its store.
 
 ```toml
 [agent_integrations.store]

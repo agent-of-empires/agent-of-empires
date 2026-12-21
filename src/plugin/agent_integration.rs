@@ -53,11 +53,6 @@ static RESERVED_WARNED: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashSet<(String, String)>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
 
-/// Ignored stores already reported for a `(plugin, tool)`.
-static STORE_WARNED: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashSet<(String, String)>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
-
 /// Tools already reported as ambiguously claimed, so poll-time lookups warn
 /// once per process rather than on every tick.
 static AMBIGUOUS_WARNED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
@@ -161,16 +156,6 @@ fn warn_reserved(plugin: &str, tool: &str, builtin: &str, reason: &str) {
     }
 }
 
-fn warn_ignored_store(plugin: &str, tool: &str) {
-    let mut warned = STORE_WARNED
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    if warned.insert((plugin.to_owned(), tool.to_owned())) {
-        tracing::warn!(target: "plugin.agents", %plugin, %tool,
-            "only a reserved-namespace takeover may declare a store, and it must equal the bundled fallback's; ignoring its store");
-    }
-}
-
 /// The built-in a plugin tool name collides with. A bundled fallback's own name
 /// is open to takeover; names that merely contain it stay reserved.
 fn reserved_builtin(tool: &str) -> Option<&'static str> {
@@ -188,6 +173,28 @@ fn claims_bundled(entry: &AgentIntegrationContribution) -> bool {
         && entry.command.is_some()
 }
 
+/// Whether `entry`'s `store` is refused: only a reserved-namespace takeover of a
+/// bundled tool may declare one, and it must equal the fallback's.
+fn store_refused(plugin: &super::LoadedPlugin, entry: &AgentIntegrationContribution) -> bool {
+    if entry.store.is_none() {
+        return false;
+    }
+    let allowed = super::bundled_agents::contains(&entry.tool)
+        && plugin.manifest.id.is_reserved_namespace()
+        && super::bundled_agents::definition(&entry.tool)
+            .and_then(|fallback| fallback.native_store)
+            == entry.store.as_ref();
+    if !allowed {
+        warn_reserved(
+            plugin.id(),
+            &entry.tool,
+            &entry.tool,
+            "a store is only allowed on a reserved-namespace takeover and must equal the bundled fallback's",
+        );
+    }
+    !allowed
+}
+
 /// Whether `entry` of an active `plugin` is a usable launch declaration. A
 /// bundled fallback is replaced only by a reserved-namespace API 21 launch
 /// declaration for its exact tool name; every other name is unrestricted.
@@ -195,6 +202,9 @@ fn launch_declaration_applies(
     plugin: &super::LoadedPlugin,
     entry: &AgentIntegrationContribution,
 ) -> bool {
+    if store_refused(plugin, entry) {
+        return false;
+    }
     if !super::bundled_agents::contains(&entry.tool) {
         return true;
     }
@@ -220,6 +230,9 @@ pub(crate) fn acp_declaration_applies(
     plugin: &super::LoadedPlugin,
     entry: &AgentIntegrationContribution,
 ) -> bool {
+    if store_refused(plugin, entry) {
+        return false;
+    }
     let (reserved, reason) = if super::bundled_agents::contains(&entry.tool) {
         (
             (!plugin.manifest.id.is_reserved_namespace()).then_some(entry.tool.as_str()),
@@ -569,9 +582,6 @@ impl DeclaredAgent {
         // `--fork` launch as one that honours a reserved child id, and adopts a
         // placeholder the agent never learns. The store stays the fallback's,
         // which every route reads by native identity.
-        if entry.store.is_some() && !applies_store(self.plugin_id(), entry) {
-            warn_ignored_store(self.plugin_id(), &entry.tool);
-        }
         if let Some(fallback) = super::bundled_agents::definition(&entry.tool) {
             definition.fork_strategy = fallback.fork_strategy;
             definition.fork_host_only = fallback.fork_host_only;
@@ -846,16 +856,6 @@ pub(crate) fn applies_sandbox_mounts(
     claims_bundled(integration)
         && takes_over(plugin_id, integration)
         && crate::session::config::container_config::sandbox_mounts_apply(integration)
-}
-
-/// Whether `integration`'s `store` is honoured: as for `sandbox_mounts`, only a
-/// reserved-namespace takeover whose store equals the bundled fallback's.
-pub(crate) fn applies_store(plugin_id: &str, integration: &AgentIntegrationContribution) -> bool {
-    claims_bundled(integration)
-        && takes_over(plugin_id, integration)
-        && integration.store.as_ref()
-            == super::bundled_agents::definition(&integration.tool)
-                .and_then(|fallback| fallback.native_store)
 }
 
 /// Digest of the bundled env every inheriting takeover in `integrations` keeps,
@@ -5432,10 +5432,11 @@ api_version = 36
     }
 
     #[test]
-    fn only_a_takeover_pinned_to_the_fallback_store_applies_and_the_fallbacks_wins() {
+    fn a_store_that_differs_from_the_bundled_fallback_refuses_the_declaration() {
         for (tool, id, var, dir, applies) in [
             ("claude", "aoe.x", "CLAUDE_CONFIG_DIR", ".claude", true),
             ("claude", "aoe.x", "CODEX_HOME", ".ssh", false),
+            ("claude", "acme.x", "CLAUDE_CONFIG_DIR", ".claude", false),
             ("example", "acme.x", "EXAMPLE_HOME", ".example", false),
         ] {
             let manifest = format!(
@@ -5443,18 +5444,20 @@ api_version = 36
                 bundled_manifest(id, 68, tool, "launch command")
             );
             let registry = test_registry(&[(manifest, true)]);
-            let entry = &registry.all()[0].manifest.agent_integrations[0];
-            assert_eq!(applies_store(id, entry), applies, "{tool} {var}");
-            let agent = declared_agent(registry.clone(), tool, std::iter::empty()).unwrap();
-            let env = agent
-                .with_definition(|definition| {
-                    definition
-                        .native_store
-                        .map(|store| store.config_dir_env.clone())
-                })
-                .unwrap();
-            let fallback = (tool == "claude").then_some("CLAUDE_CONFIG_DIR");
-            assert_eq!(env.as_deref(), fallback, "{tool} {var}");
+            let plugin = &registry.all()[0];
+            let entry = &plugin.manifest.agent_integrations[0];
+            assert_eq!(
+                launch_declaration_applies(plugin, entry),
+                applies,
+                "{id} {var}"
+            );
+            assert_eq!(
+                acp_declaration_applies(plugin, entry),
+                applies,
+                "{id} {var}"
+            );
+            let agent = declared_agent(registry.clone(), tool, std::iter::empty());
+            assert_eq!(agent.is_some(), applies, "{id} {var}");
         }
     }
 }
