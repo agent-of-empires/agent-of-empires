@@ -1233,47 +1233,15 @@ pub async fn switch_acp_agent(
         Ok(store) => store,
         Err(response) => return response,
     };
-    // Sandbox login admission of the launch below, which runs `target`: refused here, a
-    // switch leaves the running worker alone. The container ensure after the stop checks
-    // again, on the same target. It resolves a `before_start` hook the cheap decision cannot
-    // see, once per session (the resolution is the session's, not this copy's), so the
-    // launch below reuses it.
-    let exclusion = match crate::server::acp_sandbox::admit_sandbox_launch(
-        native.clone(),
-        instance.clone(),
-        exclusion,
-        Some(target.clone()),
-        Vec::new(),
-    )
-    .await
-    {
-        Ok(exclusion) => exclusion,
-        Err(e) => return launch_error_response("sandbox login admission", &e),
-    };
-    let before_seq = state.acp_event_store.highest_seq(&id);
-
-    if let Err(e) = state
-        .acp_supervisor
-        .shutdown_and_wait(&id, std::time::Duration::from_secs(5))
-        .await
-    {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("shutdown failed before agent switch: {e}"),
-        )
-            .into_response();
-    }
-    {
-        let mut instances = state.instances.write().await;
-        if let Some(inst) = instances.iter_mut().find(|i| i.id == id) {
-            inst.acp_load_session_capable = None;
-        }
-    }
-
-    // Admitted on the allowlist of `target`, the agent this launch runs: the stored agent
-    // changes only after the spawn, in `persist_agent_switch`.
-    let (sandbox_info, exclusion) =
-        match crate::server::acp_sandbox::ensure_container_for_session_with_request_env(
+    // Admitting `target` stores it on the row: a failure below leaves the row's agent the
+    // outgoing one, so the admission must not keep steering its container to the target.
+    let response = async {
+        // Sandbox login admission of the launch below, which runs `target`: refused here, a
+        // switch leaves the running worker alone. The container ensure after the stop checks
+        // again, on the same target. It resolves a `before_start` hook the cheap decision cannot
+        // see, once per session (the resolution is the session's, not this copy's), so the
+        // launch below reuses it.
+        let exclusion = match crate::server::acp_sandbox::admit_sandbox_launch(
             native.clone(),
             instance.clone(),
             exclusion,
@@ -1282,65 +1250,106 @@ pub async fn switch_acp_agent(
         )
         .await
         {
-            Ok(info) => info,
-            Err(e) => return launch_error_response("sandbox container ensure", &e),
+            Ok(exclusion) => exclusion,
+            Err(e) => return launch_error_response("sandbox login admission", &e),
         };
+        let before_seq = state.acp_event_store.highest_seq(&id);
 
-    let model = req.model.clone();
-    let mut switched = instance.clone();
-    switched.agent_name = Some(target.clone());
+        if let Err(e) = state
+            .acp_supervisor
+            .shutdown_and_wait(&id, std::time::Duration::from_secs(5))
+            .await
+        {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("shutdown failed before agent switch: {e}"),
+            )
+                .into_response();
+        }
+        {
+            let mut instances = state.instances.write().await;
+            if let Some(inst) = instances.iter_mut().find(|i| i.id == id) {
+                inst.acp_load_session_capable = None;
+            }
+        }
 
-    // A new backend starts a fresh session. Effort and mode vocabularies are
-    // adapter-specific, so the old picks are dropped too. A yolo session keeps
-    // its mode: clearing it would fall back to the new agent's bypass mode.
-    let request = SpawnRequest {
-        account: crate::server::acp_reconciler::launch_account(&switched),
-        launch_admission: Some(crate::acp::supervisor::LaunchAdmission {
-            store: native.clone(),
-            generation: instance.lifecycle_generation,
-            namespace: Some(state.profile_namespace.clone()),
-        }),
-        model: model.clone(),
-        effort: None,
-        effort_explicit: false,
-        acp_mode_id: if instance.yolo_mode {
-            instance.acp_mode_id.clone()
-        } else {
-            None
-        },
-        model_config: Default::default(),
-        stored_acp_session_id: None,
-        fork_from: None,
-        seed_history_replay: false,
-        prior_conversation: false,
-        sandbox_continuation: crate::acp::supervisor::SandboxContinuation::Fresh,
-        claude_store_pin: None,
-        proxy: None,
-        ..spawn_request_for(&instance, target.clone(), sandbox_info)
-    };
-    if let Some(resp) = refuse_if_stored_row_shelved(&state, &instance).await {
-        return resp;
-    }
-    let reservation = match state
-        .acp_supervisor
-        .reserve_spawn(
+        // Admitted on the allowlist of `target`, the agent this launch runs: the stored agent
+        // changes only after the spawn, in `persist_agent_switch`.
+        let (sandbox_info, exclusion) =
+            match crate::server::acp_sandbox::ensure_container_for_session_with_request_env(
+                native.clone(),
+                instance.clone(),
+                exclusion,
+                Some(target.clone()),
+                Vec::new(),
+            )
+            .await
+            {
+                Ok(info) => info,
+                Err(e) => return launch_error_response("sandbox container ensure", &e),
+            };
+
+        let model = req.model.clone();
+        let mut switched = instance.clone();
+        switched.agent_name = Some(target.clone());
+
+        // A new backend starts a fresh session. Effort and mode vocabularies are
+        // adapter-specific, so the old picks are dropped too. A yolo session keeps
+        // its mode: clearing it would fall back to the new agent's bypass mode.
+        let request = SpawnRequest {
+            account: crate::server::acp_reconciler::launch_account(&switched),
+            launch_admission: Some(crate::acp::supervisor::LaunchAdmission {
+                store: native.clone(),
+                generation: instance.lifecycle_generation,
+                namespace: Some(state.profile_namespace.clone()),
+            }),
+            model: model.clone(),
+            effort: None,
+            effort_explicit: false,
+            acp_mode_id: if instance.yolo_mode {
+                instance.acp_mode_id.clone()
+            } else {
+                None
+            },
+            model_config: Default::default(),
+            stored_acp_session_id: None,
+            fork_from: None,
+            seed_history_replay: false,
+            prior_conversation: false,
+            sandbox_continuation: crate::acp::supervisor::SandboxContinuation::Fresh,
+            claude_store_pin: None,
+            proxy: None,
+            ..spawn_request_for(&instance, target.clone(), sandbox_info)
+        };
+        if let Some(resp) = refuse_if_stored_row_shelved(&state, &instance).await {
+            return resp;
+        }
+        let reservation = match state
+            .acp_supervisor
+            .reserve_spawn(
+                &id,
+                crate::acp::supervisor::ResumeKind::SpawnFirst,
+                crate::process::worker_registry::ResumeAuthority::Explicit,
+            )
+            .await
+        {
+            Ok(reservation) => reservation,
+            Err(e) => return supervisor_error_response("spawn failed", &e),
+        };
+        let launch_epoch = reservation.lease().epoch();
+        drop(exclusion);
+        if let Err(e) = state.acp_supervisor.spawn_inner(request, reservation).await {
+            return supervisor_error_response("spawn failed", &e);
+        }
+        let _exclusion = match complete_agent_switch(
+            &state,
+            native,
             &id,
-            crate::acp::supervisor::ResumeKind::SpawnFirst,
-            crate::process::worker_registry::ResumeAuthority::Explicit,
+            &target,
+            model.as_deref(),
+            launch_epoch,
         )
         .await
-    {
-        Ok(reservation) => reservation,
-        Err(e) => return supervisor_error_response("spawn failed", &e),
-    };
-    let launch_epoch = reservation.lease().epoch();
-    drop(exclusion);
-    if let Err(e) = state.acp_supervisor.spawn_inner(request, reservation).await {
-        return supervisor_error_response("spawn failed", &e);
-    }
-    let _exclusion =
-        match complete_agent_switch(&state, native, &id, &target, model.as_deref(), launch_epoch)
-            .await
         {
             Ok(exclusion) => exclusion,
             Err(error) if is_store_write_failure(&error) => {
@@ -1348,36 +1357,50 @@ pub async fn switch_acp_agent(
             }
             Err(error) => return launch_error_response("agent switch completion", &error),
         };
-    crate::telemetry::consent::bump(&state.telemetry_structured.agent_switches);
+        crate::telemetry::consent::bump(&state.telemetry_structured.agent_switches);
 
-    let reason = req
-        .reason
-        .as_deref()
-        .map(str::trim)
-        .filter(|r| !r.is_empty())
-        .unwrap_or("manual")
-        .to_string();
-    tracing::info!(
-        target: "acp.switch",
-        session = %id,
-        from = %from_agent,
-        to = %target,
-        reason = %reason,
-        "agent switched"
-    );
-    let switch_seq =
-        state
-            .acp_supervisor
-            .publish_agent_switched(&id, from_agent, target.clone(), reason);
+        let reason = req
+            .reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .unwrap_or("manual")
+            .to_string();
+        tracing::info!(
+            target: "acp.switch",
+            session = %id,
+            from = %from_agent,
+            to = %target,
+            reason = %reason,
+            "agent switched"
+        );
+        let switch_seq =
+            state
+                .acp_supervisor
+                .publish_agent_switched(&id, from_agent, target.clone(), reason);
 
-    Json(SwitchAgentResponse {
-        session_id: id,
-        agent: target,
-        before_seq,
-        switch_seq,
-        status: "running".to_string(),
-    })
-    .into_response()
+        Json(SwitchAgentResponse {
+            session_id: id.clone(),
+            agent: target.clone(),
+            before_seq,
+            switch_seq,
+            status: "running".to_string(),
+        })
+        .into_response()
+    }
+    .await;
+    if !response.status().is_success() {
+        if let Some(inst) = state
+            .instances
+            .write()
+            .await
+            .iter_mut()
+            .find(|i| i.id == id)
+        {
+            inst.forget_switch_admission(&target);
+        }
+    }
+    response
 }
 
 /// Claude's adapter's always-present model entry, which the CLI resolves to the

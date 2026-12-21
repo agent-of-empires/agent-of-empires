@@ -1676,6 +1676,18 @@ impl Instance {
             .flatten()
     }
 
+    /// Forgets an admission for a switch to `target` that the row never adopted, so a container
+    /// built later follows the stored agent again. Another launch's admission is kept.
+    pub fn forget_switch_admission(&mut self, target: &str) {
+        let admitted = self
+            .launch_admission
+            .as_ref()
+            .and_then(|a| a.agent.as_deref());
+        if admitted == Some(target) && self.agent_name.as_deref() != Some(target) {
+            self.launch_admission = None;
+        }
+    }
+
     /// [`Self::build_container_config`] with `fold` deciding what the build
     /// may put in the credential file the agent's sandboxes share.
     fn build_container_config_with(
@@ -2130,6 +2142,9 @@ mod tests {
         stored.inherit_runtime(switching, true);
         assert_eq!(stored.agent_name.as_deref(), Some("codex"));
         assert_eq!(stored.provider_agent(), Some("claude"));
+        // #7726: a failed switch gives the container back to the stored agent.
+        stored.forget_switch_admission("claude");
+        assert_eq!(stored.provider_agent(), Some("codex"));
     }
 
     /// #7723: a switch's container gets the providers of the agent it was admitted for.
