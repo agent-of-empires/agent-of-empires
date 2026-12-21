@@ -455,6 +455,8 @@ describe("queue recall", () => {
         screen.queryByRole("button", { name: "Save queued message" }),
         "Send doesn't offer a save it won't make",
       ).toBeNull();
+      screen.getByRole("button", { name: "Keep as draft" });
+      screen.getByText("Delivery unconfirmed · Enter keeps it as a draft · Esc restores draft");
       fireEvent.keyDown(textarea(), { key: "Enter" });
       await flush();
       expect(editQueuedPrompt).not.toHaveBeenCalled();
