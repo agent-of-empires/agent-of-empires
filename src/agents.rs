@@ -1774,21 +1774,6 @@ pub fn labels_for(tool: &str) -> Option<(String, String)> {
     .with_definition(|agent| (agent.display_name.to_owned(), agent.install_hint.to_owned()))
 }
 
-/// The resume command for `tool`'s prior conversation `sid`, when declared and safe to show:
-/// the listed native agent's, else the approved plugin declaration's.
-pub fn resume_command(tool: &str, sid: &str) -> Option<String> {
-    if let Some(agent) = get_agent(tool) {
-        return agent.resume_command_for(sid);
-    }
-    crate::plugin::agent_integration::declared_agent(
-        crate::plugin::registry(),
-        tool,
-        std::iter::empty(),
-    )?
-    .with_definition(|agent| agent.resume_command_for(sid))
-    .flatten()
-}
-
 pub fn get_agent(name: &str) -> Option<&'static AgentDef<'static>> {
     listed_agents().find(|a| a.name == name)
 }

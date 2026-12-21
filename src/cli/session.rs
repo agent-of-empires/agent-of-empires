@@ -1420,10 +1420,12 @@ async fn restart_all_sessions(profile: &str, parallel: usize) -> Result<()> {
             }
         }
         let id = inst_opt.as_ref().map(|i| i.id.clone()).unwrap_or_default();
-        let tool = inst_opt
-            .as_ref()
-            .map(|i| i.tool.clone())
-            .unwrap_or_default();
+        let fresh_command = match &result {
+            Ok(StartOutcome::FreshAfterFailedResume { sid }) => {
+                inst_opt.as_ref().and_then(|inst| inst.resume_command(sid))
+            }
+            _ => None,
+        };
         if let Some(inst) =
             inst_opt.filter(|_| !matches!(&result, Ok(StartOutcome::Indeterminate { .. })))
         {
@@ -1438,8 +1440,7 @@ async fn restart_all_sessions(profile: &str, parallel: usize) -> Result<()> {
                 failed.push((title, cause.message().to_owned()))
             }
             Ok(StartOutcome::FreshAfterFailedResume { sid }) => {
-                let command = crate::agents::resume_command(&tool, &sid);
-                fresh_after_failed_resume.push((title.clone(), sid, command));
+                fresh_after_failed_resume.push((title.clone(), sid, fresh_command));
                 succeeded.push((id, title));
             }
             Ok(StartOutcome::Resumed | StartOutcome::Fresh) => succeeded.push((id, title)),

@@ -385,6 +385,17 @@ impl Instance {
         self.declared_agent_in(&config.session)
     }
 
+    /// The in-agent command that reopens prior conversation `sid`, resolved through the
+    /// agent this session launches, so the declaration's guards apply as for a launch.
+    pub fn resume_command(&self, sid: &str) -> Option<String> {
+        match self.declared_agent() {
+            Some(declared) => declared
+                .with_definition(|agent| agent.resume_command_for(sid))
+                .flatten(),
+            None => self.resolved_agent()?.resume_command_for(sid),
+        }
+    }
+
     /// As [`Self::declared_agent`], with the caller's resolved `config`.
     pub fn declared_agent_in(
         &self,

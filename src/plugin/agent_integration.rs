@@ -2720,15 +2720,14 @@ deny = [{ kind = "literal", value = "n" }]
             granted: true,
         }]);
         let registry = super::super::registry();
-        assert_eq!(
-            crate::agents::resume_command("example-helper", "abc-1").as_deref(),
-            Some("/resume abc-1")
-        );
-        assert_eq!(
-            crate::agents::resume_command("example-helper", "a b; rm"),
-            None
-        );
         let agent = declared_agent(registry.clone(), "example-helper", std::iter::empty()).unwrap();
+        let resume = |sid: &str| {
+            agent
+                .with_definition(|definition| definition.resume_command_for(sid))
+                .flatten()
+        };
+        assert_eq!(resume("abc-1").as_deref(), Some("/resume abc-1"));
+        assert_eq!(resume("a b; rm"), None);
         let mut instance = Instance::new("generic-capture", "/tmp");
         instance.tool = "example-helper".into();
         instance.command = "TOKEN=local example-helper --flag".into();
