@@ -208,7 +208,12 @@ export function useDictation(box: DictationBox, { hints, enabled }: { hints: str
     stop,
     /** Ends it and puts the text back as it was before. */
     cancel,
-    retry: () => void finish(),
+    retry: () => {
+      // Cancel then undoes only this try, not edits made since the first.
+      const { text, start } = box.read();
+      original.current = { text, caret: start };
+      void finish();
+    },
     /**
      * Call it with the text after each edit. False while busy, when the edit was taken back. `readOnly` would do that
      * too, but iOS can close the keyboard for it. After a failure it follows the draft, and Try again goes away once
