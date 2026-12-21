@@ -1201,12 +1201,21 @@ impl App {
                             }
                             // Mouse-tracking agents get presses and drags as if
                             // attached; Shift falls through to aoe's selection.
-                            if self.home.forward_mouse_to_preview(
+                            // The click that focuses a pane is not for its program.
+                            let focusing = self.home.track_pane_press(
                                 mouse.kind,
                                 mouse.modifiers,
                                 mouse.column,
                                 mouse.row,
-                            ) {
+                            );
+                            if !focusing
+                                && self.home.forward_mouse_to_preview(
+                                    mouse.kind,
+                                    mouse.modifiers,
+                                    mouse.column,
+                                    mouse.row,
+                                )
+                            {
                                 if !self.needs_redraw {
                                     self.draw(terminal)?;
                                 }
@@ -1279,7 +1288,9 @@ impl App {
                                 MouseEventKind::Up(MouseButton::Left) => {
                                     // Clipboard write waits for the next draw, which
                                     // captures the cell text.
-                                    self.home.handle_drag_end()
+                                    let dragged = self.home.handle_drag_end();
+                                    self.home.focus_pressed_pane(mouse.column, mouse.row)
+                                        || dragged
                                 }
                                 MouseEventKind::Down(MouseButton::Right) if hit_list => {
                                     self.home.handle_right_click(mouse.column, mouse.row)
@@ -1511,6 +1522,7 @@ impl App {
                 }
                 needs_full_refresh = true;
             }
+            self.deliver_held_input(terminal).await?;
             needs_full_refresh |= !had_native_error && self.home.info_dialog.is_some();
             needs_full_refresh |= self.home.apply_structured_approval_results();
 
@@ -2447,6 +2459,10 @@ impl App {
             _ => None,
         };
         let done_drawn = drawn_pull.as_ref();
+        if self.home.hold_key(key) {
+            self.pull.other_key(done_drawn);
+            return Ok(());
+        }
         let ctrl_c = key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL;
         if !ctrl_c
             && (self.home.retained_reader_focused() || self.home.suggestions_pane_focused())
@@ -2749,7 +2765,25 @@ impl App {
                 .push_str(text);
             return;
         }
-        self.home.handle_paste(text);
+        if !self.home.hold_paste(text) {
+            self.home.handle_paste(text);
+        }
+    }
+
+    /// Type what was held for the pane a click just focused. A key that leaves live mode
+    /// drops the rest, which Home would run as shortcuts.
+    async fn deliver_held_input(&mut self, terminal: &mut Terminal<TuiBackend>) -> Result<()> {
+        use crate::tui::home::pane_focus::HeldInput;
+        for input in self.home.take_held_input() {
+            if self.home.live_send.is_none() {
+                break;
+            }
+            match input {
+                HeldInput::Key(key) => self.handle_key(key, terminal).await?,
+                HeldInput::Paste(text) => self.route_pasted_text(&text).await,
+            }
+        }
+        Ok(())
     }
 
     /// The row Enter is still connecting, while it is still the selected one.

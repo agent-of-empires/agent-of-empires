@@ -273,6 +273,7 @@ impl HomeView {
     pub(super) fn drop_native_attachment(&mut self, why: send::Dropped) {
         self.pending_legacy_tool_preparation = None;
         self.pending_plugin_page = None;
+        self.held_input = None;
         if let Some(pending) = self.pending_native_attachment.take() {
             self.drop_pending(pending, why);
         }

@@ -12,7 +12,9 @@ activate = ["Tab"]
 activate-alt = ["Enter"]
 ```
 
-Leave with `Ctrl+Q`, in a single press, independent of the leader below, or by clicking anywhere outside the live preview. A click on another session moves live mode there, and a click on the live session's own row leaves it. Clicks, drags and links inside the preview, the paired terminal split included, keep you live, and so does dragging the divider. The status bar shows a `● LIVE → <session>` banner with the exit chord while you are relayed.
+Leave with `Ctrl+Q`, in a single press, independent of the leader below, or by clicking anywhere outside the live preview. A click on another session moves live mode there, and a click on the live session's own row leaves it. Drags and links inside the preview keep you live, and so does dragging the divider. The status bar shows a `● LIVE → <session>` banner with the exit chord while you are relayed.
+
+A left click in a running terminal gives that pane the keys: the agent, a tool, a plugin page, or either half of the paired terminal split, in or out of live mode. That click is not sent to the program, and what you type while the pane gets ready is held for it. It starts nothing, so a click in a stopped or read-only pane does nothing. Dragging still selects text without going live.
 
 Outside live mode, resting the pointer on a session's row shows its preview without selecting the session, marking it read, or starting or resizing its pane. A structured session shows a note instead of its transcript. Leaving the list or pressing a key brings the selected session back.
 
@@ -46,7 +48,7 @@ Find the preserved shell with `tmux list-sessions` on the
 same socket under `restored-shell-<server-pid>-<shell-pid>`. If AoE refuses,
 inspect the pane before choosing **Restart**. Restart can discard work in it.
 
-Mouse input is forwarded when the pane on screen is a full-screen app that asked for it, so clicks, drags, and the wheel reach tools like lazygit and yazi, and an agent that tracks the pointer receives hover motion. Hold `Shift` to bypass forwarding and use AoE's own selection and copy.
+Mouse input is forwarded when the pane on screen is a full-screen app that asked for it, so clicks and drags in the pane that has the keys, and the wheel in any, reach tools like lazygit and yazi, and an agent that tracks the pointer receives hover motion. Hold `Shift` to bypass forwarding and use AoE's own selection and copy.
 
 Links in the preview are underlined, and a plain click opens one in your browser, ahead of that forwarding, whenever the preview is on screen. Both a marked-up hyperlink and a bare URL count. Only web links open unless you allow more with [`preview_link_prefixes`](configuration.md#session): with `vscode://file/` allowed, a marked-up hyperlink to `vscode://file/<absolute path>` (optionally `:line` or `:line:column`) opens that file in VS Code. Resting the pointer on one shows its target in the status bar, which is worth a glance: a link's visible text is chosen by whatever is running in the pane. AoE also passes the link to your terminal, so hovering highlights it and your terminal's own gesture still works (and emulators that claim shifted clicks, such as WezTerm and iTerm2, take those before AoE sees them).
 

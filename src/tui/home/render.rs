@@ -2754,8 +2754,8 @@ impl HomeView {
         worker.set_forward_empty(forward_empty);
     }
 
-    /// Paint the unfocused split half and its divider. Touches no preview geometry, so
-    /// mouse, scroll and selection keep describing the focused half.
+    /// Paint the unfocused split half and its divider. Its geometry goes to
+    /// `split_passive_view` alone, so scroll and selection keep describing the focused half.
     fn render_split_passive_half(
         &mut self,
         frame: &mut Frame,
@@ -2867,6 +2867,12 @@ impl HomeView {
                 &super::bindings::label(ActionId::Activate, self.strict_hotkeys),
             );
         }
+        self.split_passive_view = crate::tui::home::PreviewTextView {
+            pane: output,
+            first_line: preview::compute_scroll(parsed_lines, output.height as usize, scroll_offset)
+                as usize,
+            total_lines: parsed_lines,
+        };
         frame.buffer_mut().set_style(
             rect,
             Style::default().add_modifier(ratatui::style::Modifier::DIM),
@@ -3703,6 +3709,7 @@ impl HomeView {
 
     /// Paint the preview and refresh geometry used by selection and live-send.
     fn render_preview(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
+        self.split_passive_view = Default::default();
         if self.render_hover_preview(frame, area, theme) {
             return;
         }

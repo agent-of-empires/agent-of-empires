@@ -18,6 +18,7 @@ mod live_send;
 mod live_send_prep;
 mod operations;
 mod overlays;
+pub(in crate::tui) mod pane_focus;
 pub(in crate::tui) mod panes;
 mod persistence;
 pub(in crate::tui) mod plugin_pages;
@@ -632,6 +633,8 @@ pub struct HomeView {
     pub(super) preview_pane_area: Rect,
     pub(super) preview_visible_rows: usize,
     pub(super) preview_text_view: PreviewTextView,
+    /// The half of a split that isn't focused; empty while it has no pane on screen.
+    pub(super) split_passive_view: PreviewTextView,
     pub(in crate::tui) preview_outer_area: Rect,
     pub(super) diff_area: Rect,
     pub(super) list_area: Rect,
@@ -688,6 +691,8 @@ pub struct HomeView {
     pub(super) drag_state: Option<DragKind>,
 
     pub(super) mouse_forward_btn: Option<u16>,
+    pane_press: Option<pane_focus::PanePress>,
+    held_input: Option<Vec<pane_focus::HeldInput>>,
 
     pub(super) hover_forward_cell: Option<(u16, u16)>,
 

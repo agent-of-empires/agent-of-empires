@@ -215,6 +215,7 @@ mod live_send_boot_size_tests;
 mod live_send_mode;
 mod local_write_guard;
 mod open_session_keys;
+mod pane_focus;
 mod permission_response_dialog;
 mod pickers_groups_sort;
 pub(in crate::tui::home) use pickers_groups_sort::receipt_cursor;
