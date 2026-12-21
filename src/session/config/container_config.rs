@@ -865,9 +865,19 @@ fn rewrite_home_paths(
             }
         };
         if rewrite_value_home_paths(&mut value, &rewrite.keys, &host_home) {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::symlink_metadata(sandbox_dir.join(rel))
+                .map_or(0o644, |metadata| metadata.permissions().mode() & 0o777);
             let written = serde_json::to_vec(&value)
                 .map_err(anyhow::Error::from)
-                .and_then(|bytes| crate::session::replace_file_no_follow(sandbox_dir, rel, &bytes));
+                .and_then(|bytes| {
+                    crate::session::replace_file_no_follow_as(
+                        sandbox_dir,
+                        rel,
+                        &bytes,
+                        nix::sys::stat::Mode::from_bits_truncate(mode),
+                    )
+                });
             if let Err(e) = written {
                 tracing::warn!(target: "session.profile", file = %file, error = %e, "Failed to write file");
             }
@@ -8026,6 +8036,11 @@ sandbox = "pane_scoped"
             fs::write(path, &body).unwrap();
         }
         std::os::unix::fs::symlink(&outside, store.join("plugins/linked.json")).unwrap();
+        fs::set_permissions(
+            store.join("plugins/own.json"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o600),
+        )
+        .unwrap();
         let rewrite = aoe_plugin_api::agent_integration::AgentRewriteHomePaths {
             files: [
                 "plugins/own.json",
@@ -8043,6 +8058,14 @@ sandbox = "pane_scoped"
         assert_eq!(
             own["installPath"],
             format!("{CONTAINER_HOME}/.claude/plugins/x")
+        );
+        assert_eq!(
+            std::os::unix::fs::PermissionsExt::mode(
+                &fs::metadata(store.join("plugins/own.json"))
+                    .unwrap()
+                    .permissions()
+            ) & 0o777,
+            0o600
         );
         assert_eq!(
             fs::read_to_string(store.join(".credentials.json")).unwrap(),
