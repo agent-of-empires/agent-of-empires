@@ -226,6 +226,16 @@ describe("SendResultStatus", () => {
     expect(screen.getByRole("status").firstChild).toBe(said);
   });
 
+  it("keeps answering for the 100 messages sent here most recently", () => {
+    const view = render(<SendResultStatus rows={[]} serverRows={[]} />);
+    for (let i = 0; i <= 100; i++) view.rerender(<SendResultStatus rows={[sent(`m${i}`)]} serverRows={[]} />);
+    const status = screen.getByRole("status");
+    view.rerender(<SendResultStatus rows={[]} serverRows={[sent("m0", "notSent")]} />);
+    expect(status.textContent).toBe("");
+    view.rerender(<SendResultStatus rows={[]} serverRows={[sent("m0", "notSent"), sent("m100", "notSent")]} />);
+    expect(status.textContent).toBe("Your message was not sent.");
+  });
+
   it("announces a second failure with the same label as a new message", () => {
     const view = render(<SendResultStatus rows={[sent("a"), sent("b")]} />);
     const status = screen.getByRole("status");

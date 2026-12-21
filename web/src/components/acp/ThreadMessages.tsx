@@ -84,11 +84,19 @@ export function SendResultStatus({
       const before = again ? null : known?.label;
       const mine = row !== undefined || said.has(id);
       const news = label !== null && before !== label && (mine || before !== undefined);
-      if (mine) said.set(id, { label: news || again ? label : (before ?? null), seq: seq ?? known?.seq });
+      if (mine) {
+        // A send here makes the message the newest one kept.
+        if (row) said.delete(id);
+        said.set(id, { label: news || again ? label : (before ?? null), seq: seq ?? known?.seq });
+      }
       if (!news) continue;
       const reason = (row ?? serverRows.find((r) => r.id === id))?.sendFailure;
       next = LABEL_NEWS[label];
       if (reason) next = `${next} ${reason}`;
+    }
+    for (const id of said.keys()) {
+      if (said.size <= SAID_KEPT) break;
+      said.delete(id);
     }
     setSeen({ rows, serverRows, error, labels, said });
     if (next !== null) setNotice({ text: next, count: notice.count + 1 });
@@ -101,9 +109,10 @@ export function SendResultStatus({
   );
 }
 
-/** Each prompt's label, null for none. */
 /** A message's label, and the attempt it is about where a server row says. */
 type Said = { label: keyof typeof LABEL_NEWS | null; seq?: number };
+/** How many of the messages sent here the status still answers for, oldest dropped first. */
+const SAID_KEPT = 100;
 
 function labelsOf(...lists: (readonly ActivityRow[])[]): Map<string, Said> {
   const prompts = lists.flat().filter((r) => r.kind === "user_prompt");

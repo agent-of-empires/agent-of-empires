@@ -50,7 +50,8 @@ async function openSession(page: Page, title: string, status = 400, history = fa
 }
 
 /** The visible error; the sr-only status says the same. */
-const refusalStrip = (page: Page) => page.locator("span.block", { hasText: /Could not send prompt \(400\)/ });
+const refusalStrip = (page: Page) =>
+  page.getByTestId("interaction-error").filter({ hasText: /Could not send prompt \(400\)/ });
 
 test("a send the Daemon refuses goes back in the empty composer, not the transcript", async ({ page }) => {
   const { composer, sent, fail, transcript } = await openSession(page, "story-unsent-restored");
