@@ -1411,6 +1411,7 @@ environment = ["AOE_TEST_REPO_SECRET_3710", "LEAK=$AOE_TEST_REPO_SECRET_3710"]
     /// The bundled Claude declaration writes the flags the hardcoded routing did.
     #[test]
     fn bundled_claude_providers_reproduce_the_old_routing_flags() {
+        let _registry = crate::plugin::install_test_registry(Vec::new());
         let claude = crate::plugin::bundled_agents::providers("claude");
         for (pick, bedrock, vertex) in [("api", "", ""), ("bedrock", "1", ""), ("vertex", "", "1")]
         {
