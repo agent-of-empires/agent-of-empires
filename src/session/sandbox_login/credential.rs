@@ -220,4 +220,23 @@ mod tests {
         assert_eq!(ms.expires_at(&content(&format!("\"{now}\"")), now), None);
         assert_eq!(ms.expires_at(&content("1.5"), now), None);
     }
+
+    #[test]
+    fn a_nested_merge_pointer_replaces_only_its_subtree() {
+        let mut declaration = bundled_credential("claude").unwrap().declaration.clone();
+        declaration.merge_pointer = "/a/b".into();
+        let credential = Credential::new(declaration).unwrap();
+        let winner = r#"{"a":{"b":{"token":"new"}}}"#;
+        let merged = |existing: &str| -> Value {
+            serde_json::from_str(&credential.merge(Some(existing), winner)).unwrap()
+        };
+        assert_eq!(
+            merged(r#"{"a":{"b":{"token":"old"},"c":1},"d":2}"#),
+            serde_json::json!({"a":{"b":{"token":"new"},"c":1},"d":2})
+        );
+        assert_eq!(
+            merged(r#"{"a":5}"#),
+            serde_json::from_str::<Value>(winner).unwrap()
+        );
+    }
 }
