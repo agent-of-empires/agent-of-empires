@@ -877,7 +877,10 @@ fn rewrite_value_home_paths(
             for (key, val) in map.iter_mut() {
                 if keys.contains(key) {
                     if let serde_json::Value::String(path) = val {
-                        if let Some(rest) = path.strip_prefix(host_home) {
+                        if let Some(rest) = path
+                            .strip_prefix(host_home)
+                            .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+                        {
                             *path = format!("{CONTAINER_HOME}{rest}");
                             changed = true;
                         }
@@ -7936,6 +7939,18 @@ sandbox = "pane_scoped"
             .contains("credential.max_days"));
         // A tool without a bundled credential honours none, a Keychain read least of all.
         assert_eq!(credential_mismatch(Some(bundled), None), Some("keychain"));
+    }
+
+    #[test]
+    fn a_home_path_rewrite_matches_the_home_at_a_path_boundary() {
+        let mut value = serde_json::json!({
+            "a": "/h/al", "b": "/h/al/x", "c": "/h/alice/x",
+        });
+        let keys = vec!["a".into(), "b".into(), "c".into()];
+        assert!(rewrite_value_home_paths(&mut value, &keys, "/h/al"));
+        assert_eq!(value["a"], CONTAINER_HOME);
+        assert_eq!(value["b"], format!("{CONTAINER_HOME}/x"));
+        assert_eq!(value["c"], "/h/alice/x");
     }
 
     /// The store is container-writable: a rewrite never follows a link out of
