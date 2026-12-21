@@ -8,7 +8,7 @@ A manifest carries two independent version axes.
 
 | Key | Meaning |
 |---|---|
-| `api_version` | The manifest *schema* version. The current schema is `62`. The host rejects a manifest whose `api_version` is newer than it supports. |
+| `api_version` | The manifest *schema* version. The current schema is `64`. The host rejects a manifest whose `api_version` is newer than it supports. |
 | `aoe_version` | A semver requirement on the *host app* version, e.g. `">=1.11.0, <2.0.0"`. The host refuses to install, and skips loading, a plugin whose requirement excludes the running version. Optional; requires `api_version >= 4`. |
 
 Each key below notes the `api_version` it needs. Target the newest schema your plugin uses, and set `aoe_version` to the host range you have tested.
@@ -34,7 +34,7 @@ capabilities = ["runtime.worker"]
 | `id` | string | yes | Plugin id (see [Plugin id](#plugin-id)). Namespaces config, events, and action names. |
 | `name` | string | yes | Human-readable display name. |
 | `version` | string | yes | Semantic version of the plugin. |
-| `api_version` | integer | yes | Manifest schema version, `1` to `62`. |
+| `api_version` | integer | yes | Manifest schema version, `1` to `64`. |
 | `description` | string | no | Shown in plugin listings. Defaults to empty. |
 | `aoe_version` | string | no | Host-app semver requirement. Requires `api_version >= 4`. |
 | `capabilities` | array of string | no | Runtime grants the worker needs (see [Capabilities](#capabilities)). A manifest with `[runtime]` must declare `runtime.worker`. Static contributions need none; provider-native agent status and replies require `session.integration`. |
@@ -1252,7 +1252,7 @@ Put `<script src="/plugin-page-bridge.js"></script>` before the page's own scrip
 
 ##### Page updates
 
-An open page keeps running its old code when its plugin is updated. The exception is an update that drops `browser_open`: the dashboard then opens the page anew at once. One that adds it is announced like any other, and the page's [web links](#web-links) open after its `reload`. Within a few seconds the dashboard pushes `context` with `pageUpdated: true`. The page then picks a moment, for example when no text is unsent, saves what it needs through its worker, and sends `reload`:
+An open page keeps running its old code when its plugin is updated. The exception is an update that drops `browser_open` or [web images](#web-images): the dashboard then opens the page anew at once. One that adds either is announced like any other, also when the page's file is unchanged, and the page's [web links](#web-links) or images load after its `reload`. Within a few seconds the dashboard pushes `context` with `pageUpdated: true`. The page then picks a moment, for example when no text is unsent, saves what it needs through its worker, and sends `reload`:
 
 ```ts
 let updated = false;

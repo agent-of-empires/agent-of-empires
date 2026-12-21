@@ -616,6 +616,28 @@ describe("PluginPageView", () => {
     expect(screen.queryByTestId("host-menu")).toBeNull();
   });
 
+  it("offers a reload when an update with the same HTML gains web images, and reopens the page when it loses them", async () => {
+    const featured = { ...board, web_images: true };
+    const frameNow = async () => (await screen.findByTestId("plugin-page-frame")) as HTMLIFrameElement;
+    h.pages = [board];
+    const { frame, port, request, rerender, unmount } = await readyFrame();
+    h.pages = [featured];
+    rerender(<Host />);
+    expect(await frameNow()).toBe(frame);
+    expect(pushes(port, "context").map((c) => [c.pageUpdated, c.webImages])).toEqual([
+      [false, false],
+      [true, false],
+    ]);
+    await request({ aoeBridge: 1, id: "n", method: "reload" });
+    expect(await frameNow()).not.toBe(frame);
+    unmount();
+
+    const open = await readyFrame();
+    h.pages = [board];
+    open.rerender(<Host />);
+    expect(await frameNow()).not.toBe(open.frame);
+  });
+
   it("archives and trashes the target session, replying null or failed", async () => {
     h.pages = [{ ...board, capabilities: ["session.read", "session.write"] }];
     h.sessions.mockResolvedValue({ sessions: [{ id: "s" }] });

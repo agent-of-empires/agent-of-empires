@@ -254,17 +254,17 @@ export function PluginPageView({
   const side: SplitSide = roomForBeside && besidePref ? "beside" : "below";
   const ticket = page && minted?.url === page.url && minted.attempt === attempt ? minted : null;
   const webLinks = ticket?.webLinks ?? false;
+  const loadsImages = page?.web_images ?? false;
+  const webImages = ticket?.webImages ?? false;
   // A withdrawn permission ends with its document; a new one waits for the page's own reload.
-  if (webLinks && !opensLinks) setAttempt(attempt + 1);
+  if ((webLinks && !opensLinks) || (webImages && !loadsImages)) setAttempt(attempt + 1);
   const frameNonce = ticket?.nonce ?? null;
   const loaded = !!ticket && loadedNonce === frameNonce;
   const stalled = !!ticket && stalledNonce === frameNonce;
   const revision = page?.revision;
-  const loadsImages = page?.web_images ?? false;
-  const webImages = ticket?.webImages ?? false;
   // Without a revision the file could not be read, or the Daemon is an older one.
   const newFile = !!ticket?.revision && !!revision && ticket.revision !== revision;
-  const pageUpdated = newFile || (!!ticket && opensLinks && !webLinks);
+  const pageUpdated = newFile || (!!ticket && ((opensLinks && !webLinks) || (loadsImages && !webImages)));
   // The split lives inside the framed page; an error in its place takes the session pane with it.
   const framed = !lost && !stalled && !(pages !== null && !page) && ticket?.src !== null && !ticket?.refused;
   const framing = framed && !!ticket?.src;
