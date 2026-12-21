@@ -1228,14 +1228,17 @@ export function useAcpSession(
         let result = await beforeDeadline(request, WRITE_RECEIPT_DEADLINE_MS);
         // The queue list omits a row during its handoff; a second DELETE waits for the outcome, and
         // answers "gone" when only the first response was lost.
-        if (result === "failed") {
+        const retried = result === "failed";
+        if (retried) {
           request = removeServerQueuedPrompt(sessionId, id);
           result = await beforeDeadline(request, WRITE_RECEIPT_DEADLINE_MS);
         }
         if (result === "removed" || result === "gone") return settle(result);
         const owner = `remove:${id}:${++queueRemovals}`;
         if (result !== "failed") {
-          const late = request.then((answer) => {
+          const late = request.then(async (first) => {
+            // A first DELETE that fails after the deadline still gets its second one.
+            const answer = first === "failed" && !retried ? await removeServerQueuedPrompt(sessionId, id) : first;
             if (answer === "failed") return;
             bumpQueueMutations();
             settle(answer);

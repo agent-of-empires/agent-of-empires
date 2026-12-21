@@ -473,7 +473,6 @@ describe("persistState (#1833)", () => {
       restartFailure: "Server returned 500.",
       restartFailedStart: true,
       retriedError: "boom",
-      unresolvedRemovals: ["q1"],
     });
     const { state } = JSON.parse(localStorage.getItem(key("overlay"))!) as { state: AcpState };
     expect([
@@ -483,8 +482,13 @@ describe("persistState (#1833)", () => {
       state.restartFailure,
       state.restartFailedStart,
       state.retriedError,
-      state.unresolvedRemovals,
-    ]).toEqual([[], [], false, null, false, null, []]);
+    ]).toEqual([[], [], false, null, false, null]);
+  });
+
+  it("does not store an unresolved removal, also when nothing else is dropped", () => {
+    persistState("removal", { ...emptyAcpState(), unresolvedRemovals: ["q1"] });
+    const { state } = JSON.parse(localStorage.getItem(key("removal"))!) as { state: AcpState };
+    expect(state.unresolvedRemovals).toEqual([]);
   });
 });
 

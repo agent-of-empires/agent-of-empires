@@ -364,6 +364,8 @@ export function reducer(state: AcpState, action: Action): AcpState {
         optimisticRows: state.optimisticRows.filter((r) => r.notSent || r.unconfirmed),
         dismissedLabels: state.dismissedLabels,
         queuedPrompts: state.queuedPrompts.filter((q) => q.pending),
+        // Their DELETEs are still in flight, and edits stay refused until each settles.
+        unresolvedRemovals: state.unresolvedRemovals,
       };
     case "drop_rows":
       return { ...state, activity: [], oldestSeq: 0 };

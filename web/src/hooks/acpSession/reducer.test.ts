@@ -726,8 +726,10 @@ describe("bounded reset rows (#6787)", () => {
       { kind: "enqueue_prompt", id: "q1", text: "pending", attachments: [image] },
       { kind: "enqueue_prompt", id: "q2", text: "confirmed" },
       { kind: "confirm_queued_prompt", id: "q2" },
+      { kind: "removal_unresolved", id: "q2", unresolved: true },
     );
     const reset = run(before, { kind: "reset" });
+    expect(reset.unresolvedRemovals).toEqual(["q2"]);
     expect(reset.optimisticRows.map((r) => r.id)).toEqual(["p2", "p3"]);
     expect(reset.queuedPrompts).toMatchObject([{ id: "q1", pending: true, attachments: [image] }]);
     expect(reset.turnActive).toBe(false);
