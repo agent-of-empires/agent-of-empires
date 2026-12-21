@@ -13,7 +13,7 @@ import { useIsWideViewport } from "../../hooks/useIsWideViewport";
 import { useMobileKeyboard } from "../../hooks/useMobileKeyboard";
 import { useSkillIndex } from "../../hooks/useSkillIndex";
 import { consumeComposerPrefill, subscribeComposerPrefill } from "../../lib/composerPrefill";
-import { clearDraft } from "../../lib/acpDrafts";
+import { clearSentDraft } from "../../lib/acpDrafts";
 import type { ComposerField } from "./composerField";
 import type { AcpState, PromptAttachmentInput, PromptCapabilities, QueuedPrompt } from "../../lib/acpTypes";
 import { isImeComposing } from "../../lib/ime";
@@ -170,7 +170,8 @@ export function Composer(props: Props) {
         dictated.current = true;
       },
     },
-    { hints: props.sessionTitle ? [props.sessionTitle] : [], enabled: dictating },
+    // A recalled queued message is another text than the draft, so recalling or leaving it drops a recording.
+    { hints: props.sessionTitle ? [props.sessionTitle] : [], enabled: dictating, scope: recall.recallId },
   );
   const pendingSend = useRef<{ text: string; files: PromptAttachmentInput[] } | null>(null);
   const cancelPendingSend = useCallback(() => {
@@ -929,7 +930,7 @@ function sendFromTextarea(
   if (!text && attachments.length === 0) return;
   void enqueuePrompt(text, attachments.length > 0 ? attachments : undefined);
   client.setText("");
-  clearDraft(sessionId);
+  clearSentDraft(sessionId);
   clearAttachments();
   if (taRef.current) taRef.current.style.height = "auto";
 }

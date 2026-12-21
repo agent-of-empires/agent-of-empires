@@ -9,7 +9,7 @@ import {
 } from "@assistant-ui/react";
 
 import { requestComposerPrefill } from "../../lib/composerPrefill";
-import type { PluginUiEntry } from "../../lib/api";
+import type { PluginUiEntry, SpeechText } from "../../lib/api";
 import type { PromptAttachmentInput, QueuedPrompt } from "../../lib/acpTypes";
 import { buildSkillIndex, type SkillIndex } from "../../lib/skillProvenance";
 import { startRecorder } from "../../lib/speechRecorder";
@@ -424,6 +424,37 @@ describe("queue recall", () => {
     await waitFor(() => expect(banner()).toBeNull());
   });
 
+  it("drops dictation when the recalled message goes: its final text across a Clear, Try again across Escape", async () => {
+    const finals = [Promise.withResolvers<SpeechText>(), Promise.withResolvers<SpeechText>()];
+    vi.mocked(startRecorder).mockImplementation(async (_options, { onDraft }) => {
+      onDraft("fix it");
+      return { levels: [], stop: () => () => finals[0]!.promise, cancel: () => {} };
+    });
+    const { textarea, enter, rerender } = mountRecall();
+    fireEvent.change(textarea(), { target: { value: "draft" } });
+    await enter();
+    const dictate = async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+      fireEvent.click(await screen.findByRole("button", { name: "Stop dictating" }));
+    };
+    await dictate();
+    rerender(<Harness isRunning queuedPrompts={QUEUE} queueClearState="pending" />);
+    rerender(<Harness isRunning queuedPrompts={[]} queueClearState={null} />);
+    await waitFor(() => expect(textarea().value).toBe("draft"));
+    await act(async () => finals[0]!.resolve({ ok: true, text: "fix it now" }));
+    expect(textarea().value).toBe("draft");
+
+    finals.shift();
+    rerender(<Harness isRunning queuedPrompts={QUEUE} queueClearState={null} />);
+    await enter();
+    await dictate();
+    await act(async () => finals[0]!.resolve({ ok: false, code: null, message: "No answer." }));
+    await screen.findByRole("button", { name: "Try again" });
+    fireEvent.keyDown(textarea(), { key: "Escape" });
+    await waitFor(() => expect(textarea().value).toBe("draft"));
+    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+  });
+
   it("saves no recalled message when the Speech server setup is submitted", async () => {
     vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
       Response.json({ connection: null, local_server: null, cloud_providers: [] }),
@@ -720,17 +751,27 @@ describe("dictation", () => {
     expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
   });
 
-  it("leaves a newer draft another tab stored when dictation writes", async () => {
+  it("leaves a newer draft another tab stored when dictation writes, and keeps its own text until Send", async () => {
     vi.mocked(startRecorder).mockImplementation(async (_options, { onDraft }) => {
       onDraft("fix the work tree");
       return { levels: [], stop: () => null, cancel: () => {} };
     });
-    const { textarea, unmount } = mount();
+    const stored = () => window.localStorage.getItem("acp:draft:sess");
+    const enqueuePrompt = vi.fn();
+    const first = mount({ isRunning: true, enqueuePrompt });
     window.localStorage.setItem("acp:draft:sess", "theirs");
     fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
-    await waitFor(() => expect(textarea().value).toBe("fix the work tree"));
-    unmount();
-    expect(window.localStorage.getItem("acp:draft:sess")).toBe("theirs");
+    await waitFor(() => expect(first.textarea().value).toBe("fix the work tree"));
+    first.unmount();
+    expect(stored()).toBe("theirs");
+
+    const second = mount({ isRunning: true, enqueuePrompt });
+    await waitFor(() => expect(second.textarea().value).toBe("fix the work tree"));
+    fireEvent.keyDown(second.textarea(), { key: "Enter" });
+    expect(enqueuePrompt).toHaveBeenCalledWith("fix the work tree", undefined);
+    second.unmount();
+    expect(stored()).toBe("theirs");
+    await waitFor(() => expect(mount().textarea().value).toBe("theirs"));
   });
 
   it("Escape on its buttons brings the old text back, and a blocked box ends the recording with the draft kept", async () => {

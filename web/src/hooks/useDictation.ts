@@ -35,7 +35,10 @@ const whole = ({ before, draft, after }: Placed) => before + draft + after;
  * Writes what the user says into `box` at the caret, and never sends it. While `busy` the box must not be sent, since
  * the final text still replaces the draft.
  */
-export function useDictation(box: DictationBox, { hints, enabled }: { hints: string[]; enabled: boolean }) {
+export function useDictation(
+  box: DictationBox,
+  { hints, enabled, scope = null }: { hints: string[]; enabled: boolean; scope?: string | null },
+) {
   const [phase, setPhase] = useState<keyof typeof STATUS>("idle");
   const [problem, setProblem] = useState<{ text: string; retry: boolean } | null>(null);
   // Unknown counts as set up, so the first tap records at once; the Daemon's refusal then opens the form.
@@ -63,20 +66,23 @@ export function useDictation(box: DictationBox, { hints, enabled }: { hints: str
     live.current = status.connection?.provider === "own";
   };
 
+  /** Drops the recording, its final text and Try again: a cancelled recording cannot be finished. */
+  const drop = () => {
+    attempt.current = null;
+    opening.current?.abort();
+    recorder.current?.cancel();
+    recorder.current = null;
+    transcribe.current = null;
+    setProblem(null);
+    setPhase("idle");
+  };
   useEffect(() => {
     if (!enabled) return;
     void fetchSpeech().then(learn);
-    return () => {
-      attempt.current = null;
-      opening.current?.abort();
-      recorder.current?.cancel();
-      recorder.current = null;
-      // A cancelled recording cannot be finished, so Try again goes too.
-      transcribe.current = null;
-      setProblem(null);
-      setPhase("idle");
-    };
+    return drop;
   }, [enabled]);
+  // `scope` names the text being written into; another one drops the recording.
+  useEffect(() => drop, [scope]);
 
   const anchor = () => {
     const { text, start, end } = box.read();

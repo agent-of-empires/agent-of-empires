@@ -21,7 +21,7 @@ import {
 import { type PromptSendOutcome, useAcpSession } from "../../hooks/useAcpSession";
 import { useHistoryWindow } from "../../hooks/useHistoryWindow";
 import {
-  clearDraft,
+  clearSentDraft,
   exclusiveRestore,
   getDraft,
   getDraftAttachments,
@@ -311,7 +311,7 @@ export function AcpRuntime({
       const attachments = [...pendingAttachmentsRef.current];
       if (!text && attachments.length === 0) return;
       // Clear drafts before awaiting: an unmount mid-send must not rehydrate what was sent.
-      clearDraft(sessionId);
+      clearSentDraft(sessionId);
       setPendingAttachments([]);
       await sendPrompt(text, attachments);
     },
