@@ -1,4 +1,3 @@
-use std::os::fd::AsFd;
 use std::time::Duration;
 
 use super::*;
@@ -3464,6 +3463,20 @@ impl Drop for KillPane {
     }
 }
 
+/// Write a hook-base sidecar with the `0600` mode the integration report reader requires.
+fn write_hook_leaf(dir: &std::path::Path, leaf: &str, bytes: &[u8]) {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .open(dir.join(leaf))
+        .unwrap();
+    file.write_all(bytes).unwrap();
+}
+
 /// A pane Session whose plugin owns its replies and has published an approval, so the
 /// approval endpoint answers through the pane broker rather than the worker fallback.
 ///
@@ -3486,7 +3499,7 @@ struct PaneApprovalFixture {
 
 impl Drop for PaneApprovalFixture {
     fn drop(&mut self) {
-        let _ = crate::hooks::dir_guard::remove_instance_dir(&self.id);
+        let _ = std::fs::remove_dir_all(crate::hooks::hook_base_path().join(&self.id));
     }
 }
 
@@ -3545,19 +3558,18 @@ replies = true
                 },
             ),
         };
-        let dir = crate::hooks::dir_guard::open_instance_dir(&id).unwrap();
-        crate::hooks::dir_guard::write_atomic(
-            dir.as_fd(),
+        let dir = crate::hooks::ensure_instance_dir_path(&id).unwrap();
+        write_hook_leaf(
+            &dir,
             &format!("integration-{PANE_APPROVAL_PLUGIN}.json"),
             &serde_json::to_vec(&report).unwrap(),
-        )
-        .unwrap();
+        );
 
         let nonce = crate::plugin::agent_integration::prompt_nonce(
             &report,
             report.prompt.as_ref().unwrap(),
         );
-        let reply_path = crate::hooks::dir_guard::hook_base_path()
+        let reply_path = crate::hooks::hook_base_path()
             .join(&id)
             .join(format!("integration-{PANE_APPROVAL_PLUGIN}.reply.json"));
         let state = crate::server::test_support::build_test_app_state(vec![inst]);
@@ -3595,6 +3607,19 @@ replies = true
 
     fn reply(&self) -> serde_json::Value {
         serde_json::from_slice(&std::fs::read(&self.reply_path).unwrap()).unwrap()
+    }
+
+    /// Advance the report past its prompt, as a provider does after it accepts a reply.
+    fn clear_prompt(&self) {
+        let leaf = format!("integration-{PANE_APPROVAL_PLUGIN}.json");
+        let path = crate::hooks::hook_base_path().join(&self.id).join(&leaf);
+        let mut report: aoe_plugin_api::agent_integration::AgentIntegrationSnapshot =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        report.prompt = None;
+        report.status = aoe_plugin_api::agent_integration::AgentIntegrationStatus::Running;
+        report.revision += 1;
+        let dir = crate::hooks::ensure_instance_dir_path(&self.id).unwrap();
+        write_hook_leaf(&dir, &leaf, &serde_json::to_vec(&report).unwrap());
     }
 
     async fn instance(&self) -> crate::session::Instance {
@@ -3695,9 +3720,20 @@ async fn resolve_approval_pane_answers_once_and_refuses_the_competing_answer() {
         winner,
         "the provider reads the one decision that was published"
     );
+    let row = fixture.row().await;
+    assert_eq!(
+        row.pending_approvals.len(),
+        1,
+        "the prompt stays published while the report still names it"
+    );
+    assert!(
+        row.pending_approvals[0].retry,
+        "the accepted choice stays retryable until the report advances"
+    );
+    fixture.clear_prompt();
     assert!(
         fixture.row().await.pending_approvals.is_empty(),
-        "an answered approval leaves the row"
+        "the row drops the prompt once the report stops naming it"
     );
 }
 
@@ -3716,11 +3752,6 @@ async fn resolve_approval_pane_wake_failure_returns_503_with_code() {
         .await;
     assert_eq!(first.status(), StatusCode::NO_CONTENT);
     fixture.pane.as_ref().unwrap().0.kill().unwrap();
-    // A restart loses the confirmed-wake record, so the retry attempts delivery again.
-    fixture
-        .state
-        .pane_approvals
-        .mark_unwoken(&fixture.id, &fixture.nonce);
 
     let retry = fixture
         .answer(crate::acp::protocol::ApprovalDecisionWire::Allow)
@@ -3735,11 +3766,11 @@ async fn resolve_approval_pane_wake_failure_returns_503_with_code() {
     );
 }
 
-/// A prompt whose answer could not wake the pane stays on the row with the accepted
-/// choice, refuses another choice, and leaves once a same-choice retry wakes it.
+/// A prompt whose answer failed stays on the row with the accepted choice, refuses
+/// another choice, and leaves once the report moves past it.
 #[tokio::test]
 #[serial_test::serial]
-async fn resolve_approval_pane_keeps_accepted_choice_published_until_woken() {
+async fn resolve_approval_pane_keeps_accepted_choice_published_until_the_report_advances() {
     if !crate::tmux::test_helpers::tmux_available() {
         crate::test_require::skip_or_fail("tmux not available");
         return;
@@ -3772,9 +3803,17 @@ async fn resolve_approval_pane_keeps_accepted_choice_published_until_woken() {
         .answer(crate::acp::protocol::ApprovalDecisionWire::Deny)
         .await;
     assert_eq!(retry.status(), StatusCode::NO_CONTENT);
+    let row = fixture.row().await;
+    assert_eq!(row.pending_approvals.len(), 1);
+    assert_eq!(
+        row.pending_approvals[0].accepted_decision.as_deref(),
+        Some("Deny")
+    );
+    assert!(row.pending_approvals[0].retry);
+    fixture.clear_prompt();
     assert!(
         fixture.row().await.pending_approvals.is_empty(),
-        "the row drops the prompt once its wake succeeds"
+        "the row drops the prompt once the report stops naming it"
     );
 }
 
@@ -3841,6 +3880,7 @@ async fn resolve_approval_pane_recovers_the_durable_reply_after_a_save_failure()
         ),
         super::super::PaneAnswer::Answered
     ));
+    fixture.clear_prompt();
     assert!(super::super::pane_published_approval(&instance, &revived).is_none());
 }
 
@@ -3896,6 +3936,7 @@ async fn pane_approval_takes_one_decision_and_delivers_its_wake_key() {
     assert_eq!(reply["prompt_id"], "approval");
     assert_eq!(reply["instance_id"], instance.id);
     assert_eq!(reply["response"]["choice"], "deny");
+    let first_response_id = reply["response_id"].clone();
     let pane = wait_for_wakes(&fixture.pane.as_ref().unwrap().0, 1);
     assert_eq!(
         pane.matches("^[[24~").count(),
@@ -3935,13 +3976,14 @@ async fn pane_approval_takes_one_decision_and_delivers_its_wake_key() {
         1,
         "the refused answer wakes nothing"
     );
-    assert!(
-        super::super::pane_published_approval(&instance, &approvals).is_none(),
-        "the row stops publishing an answered prompt"
-    );
+    let still_published = super::super::pane_published_approval(&instance, &approvals)
+        .expect("the prompt stays published while the report names it");
+    assert_eq!(still_published.accepted_decision.as_deref(), Some("Deny"));
+    assert!(still_published.retry);
 
-    // The same decision again after a confirmed wake is idempotent success: it
-    // does not send the key a second time.
+    // The provider can reject a reply after the wake. The report still names the
+    // prompt, so repeating the accepted choice publishes a fresh reply with a new
+    // response id and wakes the pane again.
     assert!(matches!(
         super::super::pane_answer(
             &instance,
@@ -3952,23 +3994,22 @@ async fn pane_approval_takes_one_decision_and_delivers_its_wake_key() {
         ),
         super::super::PaneAnswer::Answered
     ));
+    let retried = fixture.reply();
+    assert_eq!(retried["response"]["choice"], "deny");
+    assert_ne!(
+        retried["response_id"], first_response_id,
+        "the retry carries a fresh response id"
+    );
+    let pane = wait_for_wakes(&fixture.pane.as_ref().unwrap().0, 2);
     assert_eq!(
-        fixture
-            .pane
-            .as_ref()
-            .unwrap()
-            .0
-            .capture_pane(20)
-            .unwrap()
-            .matches("^[[24~")
-            .count(),
-        1,
-        "an already-woken answer does not wake the pane again"
+        pane.matches("^[[24~").count(),
+        2,
+        "the retry wakes the pane again, got {pane:?}"
     );
 
     // A pane that is gone cannot be woken. A restarted broker recovers the durable
-    // reply, sees the wake was never confirmed, and reports the failed wake rather
-    // than a settled prompt the provider may still be waiting on.
+    // reply, sees the report still naming the prompt, and reports the failed
+    // delivery rather than a settled prompt the provider may still be waiting on.
     let restarted = super::super::PaneApprovals::default();
     let _ = fixture.pane.as_ref().unwrap().0.kill();
     assert!(matches!(
@@ -3981,4 +4022,9 @@ async fn pane_approval_takes_one_decision_and_delivers_its_wake_key() {
         ),
         super::super::PaneAnswer::WakeFailed(_)
     ));
+    fixture.clear_prompt();
+    assert!(
+        super::super::pane_published_approval(&instance, &restarted).is_none(),
+        "the row stops publishing once the report moves past the prompt"
+    );
 }

@@ -1611,13 +1611,16 @@ before the provider reads it. That record is kept in the app directory
 (`pane_approvals.json`), so a Daemon restart while the provider still awaits its
 reply keeps the accepted decision instead of taking the opposite one; if saving
 that record failed, a restarted Daemon recovers the choice from the durable reply
-before admitting another answer. A wake that fails after the reply is written
-answers `503 approval_wake_failed`: the decision stands, and repeating the same
-decision re-sends the keys without accepting a different one. Until the wake
-succeeds, the Session row keeps publishing the prompt with `accepted_decision`
-set to the accepted decision and `retry` true, so a Client offers a retry for that
-choice only. Once the wake succeeds, the row stops publishing the answered
-approval.
+before admitting another answer. Delivery is acknowledged when the plugin's report stops naming the
+prompt, not when the wake keys reach the pane. While the report still names the
+prompt, the Session row keeps publishing it with `accepted_decision` set to the
+accepted decision and `retry` true, so a Client offers a retry for that choice
+only. Repeating the accepted choice publishes a fresh reply with a new response
+id and sends the keys again, so a provider that rejected an earlier delivery can
+accept the retry. A delivery that fails answers `503 approval_wake_failed`: the
+decision stands, and repeating the same decision retries it without accepting a
+different one. Once the report stops naming the prompt, the row stops publishing
+the approval.
 `keys` is false, because a structured surface carries no raw keys.
 
 **Responses**

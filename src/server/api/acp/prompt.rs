@@ -1125,8 +1125,8 @@ pub async fn resolve_approval(
                 match answered {
                     Ok(super::PaneAnswer::NotPane) => {}
                     Ok(super::PaneAnswer::Answered) => {
-                        // The prompt is answered, so the row stops publishing it now
-                        // rather than when the plugin's report moves past it.
+                        // The accepted choice stays published while the report still
+                        // names the prompt, so refresh the row with its retry state.
                         state.runtime.bump_projection();
                         return StatusCode::NO_CONTENT.into_response();
                     }

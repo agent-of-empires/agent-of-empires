@@ -2435,7 +2435,7 @@ pub fn wake_pane(instance: &Instance, reply_keys: &[String]) -> Result<()> {
 ///
 /// The reply is written before the broker records the decision, so reading it
 /// recovers the accepted choice when that record was lost across a restart.
-pub(crate) fn published_reply_choice(
+pub fn published_reply_choice(
     instance: &Instance,
     snapshot: &AgentIntegrationSnapshot,
     prompt: &AgentIntegrationPrompt,
