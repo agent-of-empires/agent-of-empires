@@ -761,6 +761,8 @@ export interface AcpState {
   lastError: string | null;
   lastErrorEvidence: OperationErrorEvidence | null;
   interactionError: InteractionError | null;
+  /** Queued rows shown again while their DELETE is unanswered; they are not editable until it settles. */
+  unresolvedRemovals: string[];
   promptFailed: boolean;
   /** Derived from `serverTurnActive || inflightPromptIds.length > 0`; never written directly. */
   turnActive: boolean;
@@ -1387,6 +1389,7 @@ export function emptyAcpState(): AcpState {
     lastError: null,
     lastErrorEvidence: null,
     interactionError: null,
+    unresolvedRemovals: [],
     promptFailed: false,
     turnActive: false,
     serverTurnActive: false,

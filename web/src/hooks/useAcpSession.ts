@@ -580,9 +580,8 @@ async function postQueuedRow(
   }
   // A removal can reach the server before the POST.
   if (entry.removed.has(row.id)) {
-    // Tracked under the row, so an edit waits until this DELETE settles.
     const removal = removeServerQueuedPrompt(sessionId, row.id);
-    trackQueueWrite(sessionId, removal, row.id);
+    holdEditsDuring(sessionId, row.id, removal);
     if ((await removal) !== "removed") return "confirmed";
     // The removal that came first may have failed and put the row back.
     bumpQueueMutations();
@@ -726,6 +725,26 @@ function trackQueueWrite(sessionId: string, write: Promise<unknown>, editId?: st
   let writes = queueWrites.get(sessionId);
   if (!writes) queueWrites.set(sessionId, (writes = new Map()));
   writes.set(tracked, editId);
+}
+
+// Rows whose DELETE is unanswered: an edit saved now could be removed with the row. Unlike
+// queueWrites, list hydration does not wait for these, since a DELETE may never answer.
+const queueRemovalHolds = new Map<string, Map<string, number>>();
+
+function holdEditsDuring(sessionId: string, id: string, removal: Promise<unknown>): void {
+  let holds = queueRemovalHolds.get(sessionId);
+  if (!holds) queueRemovalHolds.set(sessionId, (holds = new Map()));
+  const rows = holds;
+  rows.set(id, (rows.get(id) ?? 0) + 1);
+  dispatchQueueAction(sessionId, { kind: "removal_unresolved", id, unresolved: true });
+  const release = () => {
+    const left = (rows.get(id) ?? 1) - 1;
+    if (left > 0) return void rows.set(id, left);
+    rows.delete(id);
+    if (!rows.size) queueRemovalHolds.delete(sessionId);
+    dispatchQueueAction(sessionId, { kind: "removal_unresolved", id, unresolved: false });
+  };
+  void removal.then(release, release);
 }
 
 /** Waits before re-listing after a failed queue list; then the next poll change or turn retries. */
@@ -1214,19 +1233,19 @@ export function useAcpSession(
           result = await beforeDeadline(request, WRITE_RECEIPT_DEADLINE_MS);
         }
         if (result === "removed" || result === "gone") return settle(result);
-        if (row && !held) showServerQueued(sessionId, id, row.text, row.attachments);
         const owner = `remove:${id}:${++queueRemovals}`;
+        if (result !== "failed") {
+          const late = request.then((answer) => {
+            if (answer === "failed") return;
+            bumpQueueMutations();
+            settle(answer);
+            if (answer === "removed") dispatchQueueAction(sessionId, { kind: "clear_error", owner });
+          });
+          holdEditsDuring(sessionId, id, late);
+        }
+        if (row && !held) showServerQueued(sessionId, id, row.text, row.attachments);
         dispatchQueueAction(sessionId, { kind: "error", message: QUEUE_REMOVE_FAILED, owner });
         refreshQueue();
-        if (result === "failed") return;
-        // Until the late DELETE settles, an edit could be saved and then removed with the row.
-        const late = request.then((answer) => {
-          if (answer === "failed") return;
-          bumpQueueMutations();
-          settle(answer);
-          if (answer === "removed") dispatchQueueAction(sessionId, { kind: "clear_error", owner });
-        });
-        trackQueueWrite(sessionId, late, id);
       };
       trackQueueWrite(sessionId, remove());
     },
@@ -1235,7 +1254,12 @@ export function useAcpSession(
 
   const editQueuedPrompt = useCallback(
     async (id: string, text: string): Promise<boolean> => {
-      if (!sessionId || Array.from(queueWrites.get(sessionId)?.values() ?? []).includes(id)) return false;
+      if (
+        !sessionId ||
+        queueRemovalHolds.get(sessionId)?.has(id) ||
+        Array.from(queueWrites.get(sessionId)?.values() ?? []).includes(id)
+      )
+        return false;
       const pending = queuedPromptsRef.current.some((q) => q.id === id && q.pending);
       dispatch({ kind: "edit_queued_prompt", id, text });
       const waiting = queueAdmissionOrder.get(sessionId)?.waiting;

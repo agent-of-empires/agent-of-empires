@@ -3623,10 +3623,13 @@ describe("server queue", () => {
     queueRemovalHeld = release.promise;
     const shown = () => hook.result.current.state.queuedPrompts.map((q) => q.id);
     await act(async () => hook.result.current.removeQueuedPrompt("q1"));
+    // Another tab queues a row; the re-list after the deadline must not wait for the DELETE.
+    serverQueue.set("q2", row("q2", "second"));
     await act(() => vi.advanceTimersByTimeAsync(WRITE_RECEIPT_DEADLINE_MS));
     await flushAsync();
     expect(hook.result.current.state.interactionError?.message).toBe(REMOVE_FAILED);
-    expect(shown()).toEqual(["q1"]);
+    expect(shown()).toEqual(["q1", "q2"]);
+    expect(hook.result.current.state.unresolvedRemovals).toEqual(["q1"]);
     expect(calls.filter((c) => c.method === "DELETE")).toHaveLength(1);
     let saved: boolean | undefined;
     await act(async () => void (saved = await hook.result.current.editQueuedPrompt("q1", "first, edited")));
@@ -3635,7 +3638,8 @@ describe("server queue", () => {
 
     await act(async () => release.resolve());
     await flushAsync();
-    expect(shown()).toEqual([]);
+    expect(shown()).toEqual(["q2"]);
+    expect(hook.result.current.state.unresolvedRemovals).toEqual([]);
     expect(hook.result.current.state.interactionError).toBeNull();
     hook.unmount();
   });

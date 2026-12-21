@@ -46,7 +46,7 @@ beforeEach(() => localStorage.clear());
 afterEach(() => vi.restoreAllMocks());
 
 describe("loadPersistedState", () => {
-  it.each(["pendingElicitations", "oldestSeq", "interactionError", "startupCause"])(
+  it.each(["pendingElicitations", "oldestSeq", "interactionError", "startupCause", "unresolvedRemovals"])(
     "backfills %s missing from an older entry",
     (field) => {
       const legacy: Record<string, unknown> = { ...emptyAcpState() };
@@ -473,6 +473,7 @@ describe("persistState (#1833)", () => {
       restartFailure: "Server returned 500.",
       restartFailedStart: true,
       retriedError: "boom",
+      unresolvedRemovals: ["q1"],
     });
     const { state } = JSON.parse(localStorage.getItem(key("overlay"))!) as { state: AcpState };
     expect([
@@ -482,7 +483,8 @@ describe("persistState (#1833)", () => {
       state.restartFailure,
       state.restartFailedStart,
       state.retriedError,
-    ]).toEqual([[], [], false, null, false, null]);
+      state.unresolvedRemovals,
+    ]).toEqual([[], [], false, null, false, null, []]);
   });
 });
 

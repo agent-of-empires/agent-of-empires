@@ -96,6 +96,7 @@ export type Action =
   | { kind: "prompt_answered"; promptId: string }
   // With `message`, clears that error only.
   | { kind: "clear_error"; message?: string; owner?: string }
+  | { kind: "removal_unresolved"; id: string; unresolved: boolean }
   | { kind: "approval_resolved_locally"; nonce: string }
   | {
       kind: "elicitation_resolved_locally";
@@ -605,6 +606,10 @@ export function reducer(state: AcpState, action: Action): AcpState {
           q.pending && action.ids.has(q.id) ? { ...q, clearPending: action.defer || undefined } : q,
         ),
       };
+    case "removal_unresolved": {
+      const rest = state.unresolvedRemovals.filter((id) => id !== action.id);
+      return { ...state, unresolvedRemovals: action.unresolved ? [...rest, action.id] : rest };
+    }
     case "hydrate_server_queue":
       return hydrateServerQueue(state, action.rows);
     case "confirm_queued_prompt":
