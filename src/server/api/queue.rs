@@ -10,7 +10,7 @@
 use std::sync::Arc;
 
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
@@ -23,7 +23,7 @@ use crate::acp::protocol::PromptAttachmentUpload;
 use crate::daemon::{ApiErrorCode, PromptAttachmentRef};
 use crate::server::api::sessions::cityhall_block_non_structured;
 use crate::server::session_service::{
-    EditQueuedOutcome, PromptAdmission, QueuePersistFailed, QueueRoom, QueueSender,
+    EditQueuedOutcome, PromptAdmission, QueuePersistFailed, QueueRoom, QueueSender, QueuedRemoval,
     MAX_QUEUED_PROMPTS_PER_SESSION, MAX_QUEUED_TEXT_BYTES,
 };
 use crate::server::AppState;
@@ -368,10 +368,24 @@ pub async fn queue_edit(
     }
 }
 
+const MAX_KEPT_REMOVALS: usize = 16;
+const MAX_REMOVAL_TOKEN_BYTES: usize = 64;
+
+fn valid_removal_token(token: &str) -> bool {
+    !token.is_empty() && token.len() <= MAX_REMOVAL_TOKEN_BYTES
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RemoveQuery {
+    /// Names this request for `POST .../queue/{promptId}/keep`.
+    removal: Option<String>,
+}
+
 /// `DELETE /api/sessions/{id}/queue/{promptId}`: remove one queued prompt.
 pub async fn queue_remove(
     State(state): State<Arc<AppState>>,
     Path((id, prompt_id)): Path<(String, String)>,
+    Query(RemoveQuery { removal }): Query<RemoveQuery>,
 ) -> impl IntoResponse {
     if let Some(resp) = cityhall_block_non_structured(&state, &id).await {
         return resp;
@@ -379,19 +393,76 @@ pub async fn queue_remove(
     if let Some(resp) = read_only_block(&state) {
         return resp;
     }
+    if removal
+        .as_deref()
+        .is_some_and(|token| !valid_removal_token(token))
+    {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("removal must be 1 to {MAX_REMOVAL_TOKEN_BYTES} bytes"),
+        )
+            .into_response();
+    }
     match tokio::spawn(async move {
         state
             .session_service
-            .remove_queued_prompt(&id, prompt_id)
+            .remove_queued_prompt(&id, prompt_id, removal.as_deref())
             .await
     })
     .await
     {
-        Ok(Ok(true)) => StatusCode::NO_CONTENT.into_response(),
-        Ok(Ok(false)) => (StatusCode::NOT_FOUND, "queued prompt not found").into_response(),
+        Ok(Ok(QueuedRemoval::Removed)) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Ok(QueuedRemoval::NotQueued)) => {
+            (StatusCode::NOT_FOUND, "queued prompt not found").into_response()
+        }
+        Ok(Ok(QueuedRemoval::Withdrawn)) => super::text_error_with_code_header(
+            ApiErrorCode::QueueRemovalWithdrawn,
+            "this removal was withdrawn",
+        ),
         Ok(Err(error)) => queue_clear_error(error),
         Err(_) => queue_clear_error(QueuePersistFailed::Unconfirmed),
     }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct KeepRequest {
+    removals: Vec<String>,
+}
+
+/// `POST /api/sessions/{id}/queue/{promptId}/keep`: withdraw the named removals of one row,
+/// so none of them can change it any more, and answer whether it is still queued.
+pub async fn queue_keep(
+    State(state): State<Arc<AppState>>,
+    Path((id, prompt_id)): Path<(String, String)>,
+    req: Result<Json<KeepRequest>, JsonRejection>,
+) -> impl IntoResponse {
+    if let Some(resp) = cityhall_block_non_structured(&state, &id).await {
+        return resp;
+    }
+    if let Some(resp) = read_only_block(&state) {
+        return resp;
+    }
+    let Json(KeepRequest { removals }) = match req {
+        Ok(j) => j,
+        Err(rej) => return rej.into_response(),
+    };
+    if removals.is_empty()
+        || removals.len() > MAX_KEPT_REMOVALS
+        || !removals.iter().all(|token| valid_removal_token(token))
+    {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!(
+                "expected 1 to {MAX_KEPT_REMOVALS} removals of 1 to {MAX_REMOVAL_TOKEN_BYTES} bytes"
+            ),
+        )
+            .into_response();
+    }
+    let queued = state
+        .session_service
+        .keep_queued_prompt(&id, prompt_id, removals)
+        .await;
+    Json(serde_json::json!({ "queued": queued })).into_response()
 }
 
 /// `PATCH /api/sessions/{id}/queue`: remove the supplied row ids.
@@ -584,9 +655,13 @@ mod tests {
         let storage =
             crate::session::Storage::new_unwatched(&session("target").source_profile).unwrap();
         let fail_writes = storage.fail_writes_for_test();
-        let single = queue_remove(State(state.clone()), Path(("target".into(), "b".into())))
-            .await
-            .into_response();
+        let single = queue_remove(
+            State(state.clone()),
+            Path(("target".into(), "b".into())),
+            Query(RemoveQuery { removal: None }),
+        )
+        .await
+        .into_response();
         let bulk = request(
             Method::PATCH,
             "target",
@@ -763,6 +838,94 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn keep_withdraws_a_removal_and_answers_whether_the_row_is_queued() {
+        use axum::body::to_bytes;
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let mut inst = Instance::new("queue-keep", "/tmp/aoe-queue-keep");
+        inst.view = crate::session::View::Structured;
+        let id = inst.id.clone();
+        let state = crate::server::test_support::build_test_app_state(vec![inst]);
+        crate::server::test_support::seed_native_rows_for_test(&state).await;
+        let enqueued = queue_enqueue(
+            State(state.clone()),
+            Path(id.clone()),
+            axum::http::HeaderMap::new(),
+            Ok(Json(EnqueueRequest {
+                id: "q1".into(),
+                text: "follow-up".into(),
+                origin_device: None,
+                attachments: Vec::new(),
+            })),
+        )
+        .await;
+        assert_eq!(enqueued.into_response().status(), StatusCode::OK);
+        let remove = |token: &str| {
+            queue_remove(
+                State(state.clone()),
+                Path((id.clone(), "q1".into())),
+                Query(RemoveQuery {
+                    removal: Some(token.into()),
+                }),
+            )
+        };
+        let keep = |tokens: Vec<String>| {
+            queue_keep(
+                State(state.clone()),
+                Path((id.clone(), "q1".into())),
+                Ok(Json(KeepRequest { removals: tokens })),
+            )
+        };
+        let kept = |token: &str| {
+            let response = keep(vec![token.to_string()]);
+            async move {
+                let response = response.await.into_response();
+                assert_eq!(response.status(), StatusCode::OK);
+                let body = to_bytes(response.into_body(), 8192).await.unwrap();
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap()["queued"].clone()
+            }
+        };
+
+        // Withdrawn before it runs, a DELETE is refused and the row stays.
+        assert_eq!(kept("t1").await, true);
+        let refused = remove("t1").await.into_response();
+        let [(code, value)] = ApiErrorCode::QueueRemovalWithdrawn.header();
+        assert_eq!(refused.status(), StatusCode::CONFLICT);
+        assert_eq!(refused.headers().get(code).unwrap(), value);
+        assert_eq!(
+            state
+                .session_service
+                .queued_prompts_snapshot(&id)
+                .await
+                .len(),
+            1
+        );
+        // Withdrawn after it ran, keep reports the row gone.
+        assert_eq!(
+            remove("t2").await.into_response().status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(kept("t2").await, false);
+
+        let long = "x".repeat(MAX_REMOVAL_TOKEN_BYTES + 1);
+        for tokens in [
+            Vec::new(),
+            vec!["t".to_string(); MAX_KEPT_REMOVALS + 1],
+            vec![long.clone()],
+        ] {
+            assert_eq!(
+                keep(tokens).await.into_response().status(),
+                StatusCode::UNPROCESSABLE_ENTITY
+            );
+        }
+        for token in ["", long.as_str()] {
+            assert_eq!(
+                remove(token).await.into_response().status(),
+                StatusCode::UNPROCESSABLE_ENTITY
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn single_removal_cancels_a_late_replay_with_or_without_a_stored_row() {
         let _app_dir = crate::session::test_support::isolate_app_dir();
         let mut inst = Instance::new("queue-remove", "/tmp/aoe-queue-remove");
@@ -791,8 +954,12 @@ mod tests {
                 assert_eq!(post().await.into_response().status(), StatusCode::OK);
             }
             let replay = post();
-            let removed =
-                queue_remove(State(state.clone()), Path((id.clone(), prompt.into()))).await;
+            let removed = queue_remove(
+                State(state.clone()),
+                Path((id.clone(), prompt.into())),
+                Query(RemoveQuery { removal: None }),
+            )
+            .await;
             assert_eq!(removed.into_response().status(), expected);
             let late = replay.await.into_response();
             assert_eq!(late.status(), StatusCode::OK);
@@ -850,7 +1017,12 @@ mod tests {
         let delivered = commands.lock().unwrap().len();
         assert_eq!(delivered, 1, "the drain delivered the prompt once");
 
-        let removed = queue_remove(State(state.clone()), Path((id.clone(), "q1".into()))).await;
+        let removed = queue_remove(
+            State(state.clone()),
+            Path((id.clone(), "q1".into())),
+            Query(RemoveQuery { removal: None }),
+        )
+        .await;
         assert_eq!(removed.into_response().status(), StatusCode::NOT_FOUND);
         let response = post().await;
         assert_eq!(response.status(), StatusCode::OK);

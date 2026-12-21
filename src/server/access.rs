@@ -432,6 +432,7 @@ pub(super) const CITYHALL_MUTATION_ALLOW: &[(&str, &str)] = &[
     ("PATCH", "/api/sessions/{id}/queue"),
     ("PATCH", "/api/sessions/{id}/queue/{promptId}"),
     ("DELETE", "/api/sessions/{id}/queue/{promptId}"),
+    ("POST", "/api/sessions/{id}/queue/{promptId}/keep"),
     // Curated settings surfaces (the handlers field-filter / strip color-mode).
     ("PATCH", "/api/profiles/{name}/settings"),
     ("PATCH", "/api/theme"),
@@ -2051,6 +2052,12 @@ mod tests {
         ("POST", "/api/sessions/{id}/queue", Elevation::NotElevated, "{}"),
         ("DELETE", "/api/sessions/{id}/queue/{promptId}", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/sessions/{id}/queue/{promptId}", Elevation::NotElevated, "{}"),
+        (
+            "POST",
+            "/api/sessions/{id}/queue/{promptId}/keep",
+            Elevation::NotElevated,
+            r#"{"removals":["t"]}"#,
+        ),
         ("POST", "/api/sessions/{id}/reclaim-ownership", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/recreate-container", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/restart", Elevation::NotElevated, "{}"),

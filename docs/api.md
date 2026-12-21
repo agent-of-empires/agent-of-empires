@@ -2017,6 +2017,15 @@ Remove held rows with `DELETE /api/sessions/{id}/queue/{promptId}` to let
 following prompts drain. An ID whose delivery is still unconfirmed replays
 as `delivery_unknown` after removal.
 
+A removal that gets no answer can be withdrawn. Name it with
+`?removal=<token>` (1 to 64 bytes) on the `DELETE`, then send
+`POST /api/sessions/{id}/queue/{promptId}/keep` with `{"removals": [token, ...]}`
+(1 to 16 tokens). Once it answers `200` with `{"queued": bool}`, none of those
+removals can change the row: one that arrives later answers `409` with
+`AoE-Error-Code: queue_removal_withdrawn`. `queued` says whether the row is in
+the queue at that point. The Daemon keeps withdrawn tokens in memory until the
+row leaves the queue.
+
 A queue replay returns `200` with the current row or with its ID and one of
 `delivered: true`, `cleared: true`, or `delivery_unknown: true`.
 `PATCH /api/sessions/{id}/queue/{promptId}` returns `204` once the edit is saved.

@@ -345,6 +345,14 @@ pub(crate) enum QueueRoom {
     Full,
 }
 
+/// Result of `SessionService::remove_queued_prompt`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QueuedRemoval {
+    Removed,
+    NotQueued,
+    Withdrawn,
+}
+
 /// Result of `SessionService::edit_queued_prompt`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EditQueuedOutcome {
@@ -441,6 +449,10 @@ pub struct SessionService {
     /// fast path and the reconciler tick cannot queue duplicate drains.
     /// Sync mutex: critical sections are tiny and never span an `await`.
     pending_drains: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Removal tokens a Client withdrew, per (Session, prompt id). Memory only: a DELETE sent to
+    /// an earlier Daemon process died with its connection.
+    withdrawn_removals:
+        std::sync::Mutex<HashMap<(String, String), std::collections::HashSet<String>>>,
     /// A live handoff and an interrupted one share the same durable receipt.
     active_prompt_handoffs: parking_lot::Mutex<HashMap<String, Arc<[String]>>>,
     /// Known handoff outcomes awaiting a write, at most one per Session.
@@ -706,6 +718,7 @@ impl SessionService {
             native_state: std::sync::OnceLock::new(),
             creations_by_profile: std::sync::Mutex::new(HashMap::new()),
             active_creations: std::sync::Mutex::new(HashMap::new()),
+            withdrawn_removals: std::sync::Mutex::new(HashMap::new()),
             instances,
             instance_locks,
             file_watch,
@@ -2957,30 +2970,79 @@ impl SessionService {
         }
     }
 
-    /// Remove a queued prompt by id under the same guard as the drain.
+    /// Remove a queued prompt by id under the same guard as the drain, unless the Client
+    /// withdrew `removal` first.
     pub(crate) async fn remove_queued_prompt(
         self: &Arc<Self>,
         id: &str,
         prompt_id: String,
-    ) -> Result<bool, QueuePersistFailed> {
+        removal: Option<&str>,
+    ) -> Result<QueuedRemoval, QueuePersistFailed> {
         let Some(_submission) = self.prompt_submission_for_session(id).await else {
-            return Ok(false);
+            return Ok(QueuedRemoval::NotQueued);
         };
+        if removal.is_some_and(|token| {
+            self.withdrawn_removals
+                .lock()
+                .expect("withdrawn removals mutex poisoned")
+                .get(&(id.to_owned(), prompt_id.clone()))
+                .is_some_and(|tokens| tokens.contains(token))
+        }) {
+            return Ok(QueuedRemoval::Withdrawn);
+        }
         self.flush_prompt_outcome(id).await?;
         let present = {
             let instances = self.instances.read().await;
             let Some(inst) = instances.iter().find(|inst| inst.id == id) else {
-                return Ok(false);
+                return Ok(QueuedRemoval::NotQueued);
             };
             let present = inst.queued_prompts.iter().any(|row| row.id == prompt_id);
             if !present && prompt_receipt(inst, &prompt_id).is_some() {
-                return Ok(false);
+                return Ok(QueuedRemoval::NotQueued);
             }
             present
         };
         // A single removal can reach the Daemon before the pending enqueue.
         self.clear_prompt_ids(id, &[prompt_id]).await?;
-        Ok(present)
+        Ok(if present {
+            QueuedRemoval::Removed
+        } else {
+            QueuedRemoval::NotQueued
+        })
+    }
+
+    /// Withdraw a Client's unanswered removals of one row and report whether it is still
+    /// queued. It takes the removal's guard, so once it returns none of `removals` can change
+    /// the row.
+    pub(crate) async fn keep_queued_prompt(
+        self: &Arc<Self>,
+        id: &str,
+        prompt_id: String,
+        removals: Vec<String>,
+    ) -> bool {
+        let Some(_submission) = self.prompt_submission_for_session(id).await else {
+            return false;
+        };
+        let instances = self.instances.read().await;
+        let Some(inst) = instances.iter().find(|inst| inst.id == id) else {
+            return false;
+        };
+        let mut withdrawn = self
+            .withdrawn_removals
+            .lock()
+            .expect("withdrawn removals mutex poisoned");
+        // A DELETE cannot change a row that left the queue with a receipt.
+        withdrawn.retain(|(session, prompt), _| {
+            session != id
+                || inst.queued_prompts.iter().any(|row| &row.id == prompt)
+                || prompt_receipt(inst, prompt).is_none()
+        });
+        let queued = inst.queued_prompts.iter().any(|row| row.id == prompt_id);
+        withdrawn
+            .entry((id.to_owned(), prompt_id))
+            .or_default()
+            .extend(removals);
+        queued
     }
 
     /// A selected enqueue from another tab may still be in transit.
@@ -5884,10 +5946,13 @@ mod tests {
         reopened.acp_supervisor.test_flush_worker_commands(id).await;
         assert!(commands.lock().unwrap().is_empty());
 
-        assert!(reopened
-            .remove_queued_prompt(id, "reset".into())
-            .await
-            .unwrap());
+        assert_eq!(
+            reopened
+                .remove_queued_prompt(id, "reset".into(), None)
+                .await
+                .unwrap(),
+            QueuedRemoval::Removed
+        );
         assert!(matches!(
             reopened.prompt_admission(id, "reset").await,
             Some(PromptAdmission::Recorded(PromptReceipt::DeliveryUnknown))
@@ -8617,17 +8682,40 @@ blocked_markers = ["reached the concurrent session limit"]
             Some("second edited"),
             "a refused edit must not have mutated the row"
         );
-        assert!(service
-            .remove_queued_prompt("sess-q", "a".into())
-            .await
-            .unwrap());
-        assert!(!service
-            .remove_queued_prompt("sess-q", "a".into())
-            .await
-            .unwrap());
+        assert_eq!(
+            service
+                .remove_queued_prompt("sess-q", "a".into(), None)
+                .await
+                .unwrap(),
+            QueuedRemoval::Removed
+        );
+        assert_eq!(
+            service
+                .remove_queued_prompt("sess-q", "a".into(), None)
+                .await
+                .unwrap(),
+            QueuedRemoval::NotQueued
+        );
         let snap = service.queued_prompts_snapshot("sess-q").await;
         assert_eq!(snap.len(), 1);
         assert_eq!(snap[0].text, "second edited");
+        // Withdrawn tokens of a row that left the queue with a receipt are dropped.
+        service
+            .keep_queued_prompt("sess-q", "a".into(), vec!["t".into()])
+            .await;
+        service
+            .keep_queued_prompt("sess-q", "b".into(), vec!["u".into()])
+            .await;
+        assert_eq!(
+            service
+                .withdrawn_removals
+                .lock()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>(),
+            [("sess-q".to_string(), "b".to_string())]
+        );
         service
             .clear_queued_prompts("sess-q", vec!["b".into()])
             .await

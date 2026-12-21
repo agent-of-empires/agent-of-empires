@@ -856,6 +856,10 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
                 .layer(read_only.clone()),
         )
         .route(
+            "/api/sessions/{id}/queue/{promptId}/keep",
+            post(api::queue_keep).layer(read_only.clone()),
+        )
+        .route(
             "/api/sessions/{id}/acp/approvals/{nonce}",
             post(api::resolve_approval).layer(read_only.clone()),
         )

@@ -68,6 +68,8 @@ pub enum ApiErrorCode {
     OutcomeUnconfirmed,
     RenameNotApplied,
     QueueClearNotSaved,
+    /// The Client withdrew this queue removal (`POST .../queue/{promptId}/keep`) before it ran.
+    QueueRemovalWithdrawn,
     /// The project path is not a directory on the Daemon host.
     WorkingDirMissing,
     /// A worktree checkout named a branch that exists neither locally nor on a remote.
@@ -229,6 +231,7 @@ impl ApiErrorCode {
             Self::OutcomeUnconfirmed => "outcome_unconfirmed",
             Self::RenameNotApplied => "rename_not_applied",
             Self::QueueClearNotSaved => "queue_clear_not_saved",
+            Self::QueueRemovalWithdrawn => "queue_removal_withdrawn",
             Self::WorkingDirMissing => "working_dir_missing",
             Self::BranchNotFound => "branch_not_found",
             Self::AttachBranchExists => "attach_branch_exists",
@@ -381,6 +384,7 @@ impl ApiErrorCode {
             | Self::SandboxLoginUnsupported
             | Self::AttachBranchExists
             | Self::AttachResumeBound
+            | Self::QueueRemovalWithdrawn
             | Self::WorktreeRestoreFailed => StatusCode::CONFLICT,
             Self::PluginTerminalFailed => StatusCode::INTERNAL_SERVER_ERROR,
             Self::PendingTargetGone => StatusCode::NOT_FOUND,
@@ -513,6 +517,7 @@ impl ApiErrorCode {
             b"outcome_unconfirmed" => Self::OutcomeUnconfirmed,
             b"rename_not_applied" => Self::RenameNotApplied,
             b"queue_clear_not_saved" => Self::QueueClearNotSaved,
+            b"queue_removal_withdrawn" => Self::QueueRemovalWithdrawn,
             b"agent_hooks_not_approved" => Self::AgentHooksNotApproved,
             b"resume_failed" => Self::ResumeFailed,
             b"worker_not_ready" => Self::WorkerNotReady,
@@ -965,6 +970,7 @@ mod tests {
             OutcomeUnconfirmed,
             RenameNotApplied,
             QueueClearNotSaved,
+            QueueRemovalWithdrawn,
             WorkingDirMissing,
             BranchNotFound,
             AttachBranchExists,
