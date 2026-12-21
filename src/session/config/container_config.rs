@@ -866,6 +866,14 @@ fn rewrite_home_paths(
         };
         if rewrite_value_home_paths(&mut value, &rewrite.keys, &host_home) {
             use std::os::unix::fs::PermissionsExt;
+            let unchanged = matches!(
+                crate::session::read_file_no_follow_capped(sandbox_dir, rel, STORE_FILE_READ_MAX),
+                Ok(Some(bytes)) if bytes == content.as_bytes()
+            );
+            if !unchanged {
+                tracing::warn!(target: "session.profile", file = %file, "Not rewriting a file that changed during the rewrite");
+                continue;
+            }
             let mode = std::fs::symlink_metadata(sandbox_dir.join(rel))
                 .map_or(0o644, |metadata| metadata.permissions().mode() & 0o777);
             let written = serde_json::to_vec(&value)
