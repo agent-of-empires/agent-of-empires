@@ -1013,19 +1013,37 @@ impl Instance {
             Some(pane) => tmux::utils::is_pane_dead_at(pane),
             None => session.is_pane_dead(),
         };
-        if let Some((status, reported)) = crate::plugin::agent_integration::owned_status(self, dead)
-        {
-            let rule = if reported {
-                crate::plugin::agent_integration::OWNED_RULE
-            } else {
-                crate::plugin::agent_integration::OWNED_UNAVAILABLE_RULE
-            };
-            return Some((Some(status), rule));
+        if let Some(owned) = self.owned_frame_status(dead) {
+            return Some(owned);
         }
         let alias = tmux::status_rules::effective_detect_as(profile, &self.tool, &self.detect_as);
         let manifest_tool: &str = if alias.is_empty() { &self.tool } else { &alias };
         let rules_tool = tmux::status_rules::detection_tool(profile, &self.tool, &self.detect_as);
         let plan = tmux::DetectionPlan::for_instance(self, profile, &rules_tool, manifest_tool)?;
+        self.detect_pane_with_plan(&plan, session, reuse, pane, for_input, dead)
+    }
+
+    /// The status an agent integration that owns this Session reports, with its rule.
+    fn owned_frame_status(&self, dead: bool) -> Option<(Option<Status>, &'static str)> {
+        let (status, reported) = crate::plugin::agent_integration::owned_status(self, dead)?;
+        let rule = if reported {
+            crate::plugin::agent_integration::OWNED_RULE
+        } else {
+            crate::plugin::agent_integration::OWNED_UNAVAILABLE_RULE
+        };
+        Some((Some(status), rule))
+    }
+
+    /// The read of [`Self::detect_pane_frame`] after its plan lookup, with the caller's `plan`.
+    fn detect_pane_with_plan(
+        &self,
+        plan: &tmux::DetectionPlan<'_>,
+        session: &tmux::Session,
+        reuse: Option<(&str, usize)>,
+        pane: Option<&str>,
+        for_input: bool,
+        dead: bool,
+    ) -> Option<(Option<Status>, &'static str)> {
         let policy = plan.capture_policy();
         let fresh = match reuse {
             Some((_, lines)) if policy.scope.can_reuse(lines) => None,
@@ -1055,7 +1073,7 @@ impl Instance {
         let status = Some((detection.status, detection.rule));
         match (for_input, reuse, pane) {
             (true, Some(capture), Some(pane)) => {
-                owned_input_status(&plan, status, fresh.as_deref(), capture, pane)
+                owned_input_status(plan, status, fresh.as_deref(), capture, pane)
             }
             _ => status,
         }
@@ -1151,7 +1169,18 @@ impl Instance {
         } else {
             visible.map_or(tmux::InputLine::Unknown, |rows| self.input_line_of(rows))
         };
-        let status = self.detect_pane_for_input(profile, session, (&capture, lines), pane);
+        let dead = tmux::utils::is_pane_dead_at(pane);
+        let status = self.owned_frame_status(dead).or_else(|| {
+            let plan = plan.as_ref()?;
+            self.detect_pane_with_plan(
+                plan,
+                session,
+                Some((&capture, lines)),
+                Some(pane),
+                true,
+                dead,
+            )
+        });
         // Only the visible screen, as a marker check reads it: text in the scrollback is no box
         // and no dialog.
         let screen = visible.map(tmux::utils::strip_ansi);
