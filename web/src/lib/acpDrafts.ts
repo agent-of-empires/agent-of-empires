@@ -118,6 +118,9 @@ export function getDraft(sessionId: string): string {
 // The text this tab last loaded or stored for each Session. Storage is shared by every tab, so `saveOwnDraft` uses it
 // to tell another tab's newer draft from one this tab wrote.
 const synced = new Map<string, string>();
+// Dictated text that yielded to another tab's newer draft, kept for this page's life with the stored value it yielded
+// to. A later write to storage drops it.
+const yielded = new Map<string, { text: string; over: string }>();
 
 /** Whether storage took the write. */
 export function setDraft(sessionId: string, text: string): boolean {
@@ -130,23 +133,48 @@ export function setDraft(sessionId: string, text: string): boolean {
   } else {
     clearDraftPersistFailure(sessionId);
   }
-  if (stored) synced.set(sessionId, text);
+  if (stored) {
+    synced.set(sessionId, text);
+    yielded.delete(sessionId);
+  }
   notify(sessionId);
   return stored;
 }
 
-/** The stored draft, as this tab's starting point for `saveOwnDraft`. */
+/** The draft to open with, as this tab's starting point for `saveOwnDraft`: dictated text that yielded to another
+ *  tab's draft while storage still holds that draft, else the stored one. */
 export function loadDraft(sessionId: string): string {
-  const text = getDraft(sessionId);
+  const stored = getDraft(sessionId);
+  const kept = yielded.get(sessionId);
+  if (kept?.over !== stored) yielded.delete(sessionId);
+  const text = kept?.over === stored ? kept.text : stored;
   synced.set(sessionId, text);
   return text;
 }
 
-/** Saves this tab's text, unless it is what this tab last loaded or stored and storage now holds another tab's
- *  draft. An edit here, emptying included, still saves. */
-export function saveOwnDraft(sessionId: string, text: string): void {
-  if (synced.get(sessionId) === text && getDraft(sessionId) !== text) return;
+/** Saves this tab's text, unless storage now holds another tab's draft and this text is what this tab last loaded or
+ *  stored, or `late`: written here by dictation rather than by an edit. An edit here, emptying included, still saves. */
+export function saveOwnDraft(sessionId: string, text: string, late = false): void {
+  const own = synced.get(sessionId);
+  const stored = getDraft(sessionId);
+  if (stored !== (own ?? "") && (late || own === text)) {
+    if (!late) return;
+    if (text) yielded.set(sessionId, { text, over: stored });
+    else yielded.delete(sessionId);
+    return notify(sessionId);
+  }
   setDraft(sessionId, text);
+}
+
+/** Clears the draft just sent: in storage only while storage still holds what this tab last loaded or stored, so a
+ *  newer draft another tab stored stays. */
+export function clearSentDraft(sessionId: string): void {
+  yielded.delete(sessionId);
+  const own = synced.get(sessionId);
+  if (own === undefined || getDraft(sessionId) === own) return void setDraft(sessionId, "");
+  // Not this tab's to clear: the empty box then saves nothing over it.
+  synced.set(sessionId, "");
+  notify(sessionId);
 }
 
 export function clearDraft(sessionId: string): void {
@@ -419,6 +447,8 @@ async function sweepOrphanAttachmentRecords(activeSessionIds: ReadonlySet<string
 export function hasDraft(sessionId: string): boolean {
   const v = safeGetItem(draftKey(sessionId));
   if (v !== null && v.length > 0) return true;
+  // Dictated text this tab kept over another tab's draft, which that tab may have sent since.
+  if (yielded.get(sessionId)?.over === (v ?? "")) return true;
   // Attachment-only drafts are unsent work too.
   return hasDraftAttachments(sessionId);
 }

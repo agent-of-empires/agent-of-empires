@@ -200,7 +200,7 @@ response carries the sign-in. All of it answers `403` in CityHall mode.
 | `GET /api/speech/models` | `{"models": [...]}`, as the Speech server lists them. |
 | `PUT /api/speech` | Body `{"provider": "own" \| "openai" \| "elevenlabs" \| "xai", "address"?, "model"?, "sign_in"?}`. `sign_in` is `{"kind": "none"}`, `{"kind": "key", "key"}`, `{"kind": "basic", "user", "password"}` or `{"kind": "header", "name", "value"}`; without it the saved one is kept while provider and address stay the same. An address needs no scheme, port or `/v1`. The connection is tested and saved only when it works: `{"connection", "seconds"}`. Needs an elevated session and a read-write Daemon. |
 | `DELETE /api/speech` | Forgets the connection and its sign-in (`204`). Same requirements as `PUT`. |
-| `POST /api/speech/transcriptions` | The body is a WAV file of at most 10 MB. `AoE-Speech-Hints` may carry words to expect, one per line, percent-encoded. Answers `{"text"}`. Nothing of the recording, the hints or the text is stored or logged. Refused on a read-only Daemon. |
+| `POST /api/speech/transcriptions` | The body is a WAV file of at most 10 MB. `AoE-Speech-Hints` may carry words to expect, one per line, percent-encoded. `AoE-Speech-Provider` may name the `provider` the recording began with; once another one is connected, the request is refused with `speech_changed` and no sound leaves the Daemon. Answers `{"text"}`. Nothing of the recording, the hints or the text is stored or logged. Refused on a read-only Daemon. |
 
 ElevenLabs bills a request with hints higher, by about a quarter
 ([price list](https://elevenlabs.io/pricing/api), "Keyterm prompting").
@@ -210,8 +210,9 @@ Over plain `http` the Daemon connects only to this computer, a private network o
 Speech failures carry an `AoE-Error-Code`: `speech_not_configured`, `speech_address_refused`,
 `speech_sign_in_refused` (also when the server wants a sign-in and none was given),
 `speech_unreachable`, `speech_failed`, `speech_changed` (the connection was changed or forgotten
-while a new one was tested) or `speech_busy` (too many recordings are waiting). Two failures are
-named only in the body: `not_wav` (`415`) and `speech_store_failed` (`500`).
+while a new one was tested, or changed during a recording) or `speech_busy` (too many recordings
+are waiting). Two failures are named only in the body: `not_wav` (`415`) and `speech_store_failed`
+(`500`).
 
 ## MCP server login
 

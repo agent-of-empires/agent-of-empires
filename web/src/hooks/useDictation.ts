@@ -35,15 +35,22 @@ const whole = ({ before, draft, after }: Placed) => before + draft + after;
  * Writes what the user says into `box` at the caret, and never sends it. While `busy` the box must not be sent, since
  * the final text still replaces the draft.
  */
-export function useDictation(box: DictationBox, { hints, enabled }: { hints: string[]; enabled: boolean }) {
+export function useDictation(
+  box: DictationBox,
+  { hints, enabled, scope = null }: { hints: string[]; enabled: boolean; scope?: string | null },
+) {
   const [phase, setPhase] = useState<keyof typeof STATUS>("idle");
+  // The phase as of now, for callbacks that outlive the render they came from.
+  const now = useRef<keyof typeof STATUS>("idle");
+  const enter = (next: keyof typeof STATUS) => {
+    now.current = next;
+    setPhase(next);
+  };
   const [problem, setProblem] = useState<{ text: string; retry: boolean } | null>(null);
   // Unknown counts as set up, so the first tap records at once; the Daemon's refusal then opens the form.
   const [configured, setConfigured] = useState(true);
   const [setupOpen, setSetupOpen] = useState(false);
   const [offered, setOffered] = useState(true);
-  // The cloud bills every answer, so there it writes only at pauses, not every second.
-  const live = useRef(false);
   const [silent, setSilent] = useState(false);
   const [text, setText] = useState<LiveText | null>(null);
   const recorder = useRef<Recorder | null>(null);
@@ -60,23 +67,34 @@ export function useDictation(box: DictationBox, { hints, enabled }: { hints: str
     if (status === "refused") return setOffered(false);
     if (!status) return;
     setConfigured(!!status.connection);
-    live.current = status.connection?.provider === "own";
+  };
+  /** Another tab may have changed the Speech server since, so each recording asks. */
+  const policy = async () => {
+    const status = await fetchSpeech();
+    learn(status);
+    if (!status) return null;
+    const provider = (status !== "refused" && status.connection?.provider) || "none";
+    // The cloud bills every answer, so there it writes only at pauses, not every second.
+    return { provider, live: provider === "own" };
   };
 
+  /** Drops the recording, its final text and Try again: a cancelled recording cannot be finished. */
+  const drop = () => {
+    attempt.current = null;
+    opening.current?.abort();
+    recorder.current?.cancel();
+    recorder.current = null;
+    transcribe.current = null;
+    setProblem(null);
+    enter("idle");
+  };
   useEffect(() => {
     if (!enabled) return;
     void fetchSpeech().then(learn);
-    return () => {
-      attempt.current = null;
-      opening.current?.abort();
-      recorder.current?.cancel();
-      recorder.current = null;
-      // A cancelled recording cannot be finished, so Try again goes too.
-      transcribe.current = null;
-      setProblem(null);
-      setPhase("idle");
-    };
+    return drop;
   }, [enabled]);
+  // `scope` names the text being written into; another one drops the recording.
+  useEffect(() => drop, [scope]);
 
   const anchor = () => {
     const { text, start, end } = box.read();
@@ -123,11 +141,11 @@ export function useDictation(box: DictationBox, { hints, enabled }: { hints: str
   const finish = async () => {
     if (!transcribe.current) return;
     setProblem(null);
-    setPhase("finishing");
+    enter("finishing");
     const mine = (attempt.current = {});
     const result = await transcribe.current();
     if (attempt.current !== mine) return;
-    setPhase("idle");
+    enter("idle");
     if (!result.ok) {
       if (result.code === "speech_not_configured") {
         setConfigured(false);
@@ -147,7 +165,7 @@ export function useDictation(box: DictationBox, { hints, enabled }: { hints: str
     recorder.current?.cancel();
     forget();
     if (box.read().text === whole(placed.current)) box.write(original.current.text, original.current.caret);
-    setPhase("idle");
+    enter("idle");
   };
 
   const stop = () => {
@@ -155,13 +173,13 @@ export function useDictation(box: DictationBox, { hints, enabled }: { hints: str
     transcribe.current = recorder.current?.stop() ?? null;
     if (transcribe.current) return void finish();
     forget();
-    setPhase("idle");
+    enter("idle");
     setProblem({ text: NOTHING_HEARD, retry: false });
   };
 
   const start = async () => {
     setProblem(null);
-    setPhase("opening");
+    enter("opening");
     setSilent(false);
     levels.current = [];
     transcribe.current = null;
@@ -172,16 +190,16 @@ export function useDictation(box: DictationBox, { hints, enabled }: { hints: str
     const abort = (opening.current = new AbortController());
     try {
       const opened = await startRecorder(
-        { hints: [...hints, ...COMMON_HINTS], live: () => live.current, signal: abort.signal },
+        { hints: [...hints, ...COMMON_HINTS], policy, signal: abort.signal },
         { onDraft: put, onSilent: setSilent, onEnded: stop },
       );
       if (attempt.current !== mine) return opened.cancel();
       recorder.current = opened;
       levels.current = opened.levels;
-      setPhase("listening");
+      enter("listening");
     } catch (e) {
       if (attempt.current !== mine) return;
-      setPhase("idle");
+      enter("idle");
       setProblem({ text: (e as Error).message, retry: false });
     }
   };
@@ -222,6 +240,18 @@ export function useDictation(box: DictationBox, { hints, enabled }: { hints: str
      * the draft itself is edited.
      */
     accepts,
+    /** `busy` as of now. This and the next two also work in a callback an older render made. */
+    running: () => now.current !== "idle",
+    /** The latest recording or try, for `unfinished`. */
+    latest: () => attempt.current,
+    /** Whether there are words still to come: one is under way, or failed since `latest` and can be tried again. */
+    unfinished: (latest: object | null) =>
+      now.current !== "idle" || (!!transcribe.current && attempt.current !== latest),
+    /** The text was sent: an old problem must not offer to write into the next one. */
+    sent: () => {
+      transcribe.current = null;
+      setProblem(null);
+    },
     closeSetup: (connected: boolean) => {
       setSetupOpen(false);
       if (connected) setConfigured(true);

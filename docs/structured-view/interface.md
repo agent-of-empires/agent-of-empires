@@ -94,9 +94,13 @@ The paperclip is disabled with a tooltip when the agent accepts no attachments, 
 
 Attachments persist with the transcript and queue alongside the prompt text, so sending one mid-turn parks the whole message until the session resumes. Audio and embedded resources are stored and sent but render as a labelled chip.
 
+### Dictation
+
+The microphone beside Send in the web composer writes what you say at the cursor: your own Speech server writes along about every second, with the words that may still change in a lighter shade; a cloud provider, which bills each second it hears, writes after each pause. A waveform shows that it hears you. Stop replaces the draft with the final text: your own server makes it from the whole recording, since words at a pause come out better that way, and a cloud provider hears only the rest after the last pause, so it bills each second once, unless a piece goes again after an error. Switching to another provider during a recording, such as from your own server to a cloud one, ends it when it next has sound to send, so in silence the microphone can stay open until you stop. The new one gets no sound until you press Try again. A new cloud provider then gets every piece that was not finished yet, also the part whose words already showed as a draft. A new address for your own server applies at once. ✕ or Escape brings the old text back; in a queued message you are editing, the message stays open until the next Escape. Leaving that message, or a Clear that removes it, drops a recording still finishing or waiting to be tried again. The agent's Stop stays while you dictate. It never sends; Send stays off until the final text is in. The first tap opens the Speech server's setup if none is connected. Browsers give a microphone only to a page opened over https or on the Daemon's own computer.
+
 ### Voice mode
 
-The microphone in the web composer opens a hands-free loop for a structured session: **listen**, **send**, **wait**, then **speak** the reply and listen again. It uses the browser's Web Speech API, so it needs a browser that provides speech recognition (Chrome and Safari do) and a microphone permission for the dashboard's origin. A browser without that API shows no microphone in the composer (Firefox does not provide it).
+The waveform button in the web composer, on a phone **Voice mode** under **+**, opens a hands-free loop for a structured session: **listen**, **send**, **wait**, then **speak** the reply and listen again. It uses the browser's Web Speech API, so it needs a browser that provides speech recognition (Chrome and Safari do) and a microphone permission for the dashboard's origin. A browser without that API shows no waveform button (Firefox does not provide it).
 
 There is no confirm step by default: say what you need, and the command is sent once you stop speaking. Recognition finalizes a phrase at every pause, so the panel waits about a second and a half of silence before sending, which keeps a mid-sentence breath from splitting the command in two. The wait only starts once the words on screen are all final: while the engine is still revising the end of the phrase, nothing is sent, and a phrase the engine never finalizes is offered for review rather than sent as its first half. Clear **Send when I pause** in the panel to review each command first with **Send** or **Say again** instead; the choice is remembered in the browser. While the turn runs the panel says it is waiting; when the agent goes idle it reads the reply aloud and returns to listening, so you can keep the conversation going without touching the screen. **End** stops the loop and **Close** dismisses the panel.
 
@@ -124,7 +128,7 @@ In a collapsed dashboard queue, the Clear button counts the messages on screen. 
 
 The dashboard can clear a selected message while it is still uploading. Hidden messages keep sending in order. Once Clear succeeds, a late retry from another tab cannot put a selected message back in the queue.
 
-If you press Send while Clear is pending, the composer keeps the draft and its files. An unchanged draft sends when the result is known while you stay in the session. If you leave the session or reload during the wait, you can send the draft yourself when you return.
+If you press Send while Clear is pending, the composer keeps the draft and its files. An unchanged draft sends when the result is known while you stay in the session. If you leave the session or reload during the wait, you can send the draft yourself when you return. One text does not survive that reload: when another tab has stored its own draft for the session since this page last loaded or saved one, a text you dictated here stays only in this page, so a reload loses it and shows the other tab's draft.
 
 If the dashboard cannot confirm a Clear, it retries once with the same row IDs. Sending pauses in that session and the composer keeps the draft. If the result remains unknown, click **Resume sending** to refresh the queue, then send the draft yourself. The browser won't resend messages marked **Paused**, even if you reopen the chat. Use the row's remove button to discard a paused message.
 
@@ -134,7 +138,7 @@ Click a queued row to edit it inline (on a touch-only device, tap it and tap ✓
 
 ### Held and scheduled messages
 
-Open the arrow beside **Send** in the web composer to save a text message for later. Choose a delay or **Pick a time…** to set a send time, or **Hold for later** to save it without a deadline. The Daemon stores the message against this session and can send it with the browser closed.
+Open the arrow beside **Send** in the web composer to save a text message for later. Choose a delay or **Pick a time…** to set a send time, or **Hold for later** to save it without a deadline. The Daemon stores the message against this session and can send it with the browser closed. On a phone the arrow shows only while no turn runs, since **Stop** and the microphone fill the row then.
 
 Saved messages appear above the composer. You can edit the text or change its send time, cancel the message, or use **Send now** to make it due immediately. A due message starts its own turn once the agent is idle. If the Daemon was down, it picks up due messages when it comes back. A stopped session must be started again before it can send. If delivery was interrupted and could not be confirmed, check the transcript before retrying.
 
