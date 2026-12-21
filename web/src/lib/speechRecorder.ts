@@ -124,6 +124,10 @@ const REFUSED: Record<string, string> = {
   TimeoutError: "The sound did not start. Reload the page and try again.",
 };
 
+let inUse = false;
+/** Whether something in this dashboard records: one microphone serves one text field at a time. */
+export const microphoneInUse = () => inUse;
+
 /**
  * Opens the microphone. Call it inside the tap: iOS starts sound only from one. Rejects with a message for the user.
  */
@@ -142,14 +146,19 @@ export async function startRecorder(
   { onDraft, onSilent, onEnded }: RecorderEvents,
 ): Promise<Recorder> {
   if (!navigator.mediaDevices) throw new Error("The microphone needs https. Open aoe over its https address.");
+  if (inUse) throw new Error("Another recording is still running.");
   const context = new AudioContext();
   let stream: MediaStream | undefined;
   let limit: ReturnType<typeof setTimeout> | undefined;
   let closed = false;
+  inUse = true;
   const close = () => {
+    // Also when closed already: the stream can arrive after an abort.
     stream?.getTracks().forEach((track) => track.stop());
-    if (!closed) void context.close();
+    if (closed) return;
     closed = true;
+    inUse = false;
+    void context.close();
   };
   signal.addEventListener("abort", close);
   try {

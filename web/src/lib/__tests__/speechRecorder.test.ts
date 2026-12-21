@@ -117,11 +117,12 @@ function fakeMicrophone() {
 const settle = () => new Promise((done) => setTimeout(done));
 const FAILED = { ok: false, code: "speech_unreachable", message: null } as const;
 
-it("starts no request after cancel: not for a piece still being encoded, nor to resend one that fails later", async () => {
+it("refuses a second recording until the first ends, and starts no request after cancel: not for a piece still being encoded, nor to resend one that fails later", async () => {
   const mic = fakeMicrophone();
   const encoding = Promise.withResolvers<void>();
   mic.hold(encoding.promise);
   const cancelled = await mic.open();
+  await expect(mic.open()).rejects.toThrow("Another recording is still running.");
   mic.speak(true);
   cancelled.cancel();
   encoding.resolve();

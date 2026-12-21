@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { useDictation } from "../../hooks/useDictation";
 import { BridgeRefusal } from "../../lib/pluginBridge";
+import { microphoneInUse } from "../../lib/speechRecorder";
 import { BAR_MS, barCount, barHeight } from "../../lib/waveform";
 
 /** The `speech` push: how the page's recording stands, with all its text so far. */
@@ -86,7 +87,8 @@ export function usePageSpeech({
       start: (words: string[]) => {
         // The bridge checks the installed plugin; this document may be an older one.
         if (!allowed.current) throw new BridgeRefusal("capability_denied", "Reload the page to dictate.");
-        if (latest.current.busy || starting.current) throw new BridgeRefusal("busy", "A recording is already running.");
+        if (latest.current.busy || starting.current || microphoneInUse())
+          throw new BridgeRefusal("busy", "A recording is already running.");
         // Rendered now, since the dictation takes its words from the last render.
         flushSync(() => setHints(words));
         heard.current = "";

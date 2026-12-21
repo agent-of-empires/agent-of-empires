@@ -2084,12 +2084,14 @@ fn acp_initial_mode_requires_api_60() {
 }
 
 #[test]
-fn session_transcript_provide_is_gated_on_v47() {
-    let body = "capabilities = [\"session.transcript.provide\"]\n";
-    let errors = invalid(46, body);
-    let want = "the session.transcript.provide capability requires api_version >= 47";
-    assert!(errors.iter().any(|e| e.contains(want)), "{errors:?}");
-    parse(47, body);
+fn a_capability_is_gated_on_its_version() {
+    for (capability, version) in [("session.transcript.provide", 47), ("speech.input", 73)] {
+        let body = format!("capabilities = [\"{capability}\"]\n");
+        let errors = invalid(version - 1, &body);
+        let want = format!("the {capability} capability requires api_version >= {version}");
+        assert!(errors.iter().any(|e| e.contains(&want)), "{errors:?}");
+        parse(version, &body);
+    }
 }
 
 #[test]
