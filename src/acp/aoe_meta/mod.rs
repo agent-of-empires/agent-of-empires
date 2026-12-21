@@ -36,7 +36,7 @@ pub const PROXY_PROTOCOL_VERSION: u32 =
 
 /// Longest lease a single frame may grant.
 pub const MAX_LEASE_TTL_MS: u64 = 60 * 60 * 1000;
-const MAX_RATE_LIMIT_WINDOW_BYTES: usize = 64;
+const MAX_RATE_LIMIT_WINDOW_CHARS: usize = 64;
 
 type Meta = serde_json::Map<String, serde_json::Value>;
 
@@ -525,7 +525,7 @@ pub enum EnvelopeError {
     BadWakeupAt(String),
     #[error("rate_limit.resets_at {0:?} is not an RFC 3339 time")]
     BadResetsAt(String),
-    #[error("rate_limit.window must be at most {MAX_RATE_LIMIT_WINDOW_BYTES} bytes")]
+    #[error("rate_limit.window must be at most {MAX_RATE_LIMIT_WINDOW_CHARS} characters")]
     WindowTooLong,
     #[error("background_task, workflow_run, wakeup and monitor are not allowed with ephemeral")]
     EphemeralLifecycle,
@@ -651,7 +651,7 @@ impl Envelope {
             .rate_limit
             .as_ref()
             .and_then(|r| r.window.as_ref())
-            .is_some_and(|w| w.len() > MAX_RATE_LIMIT_WINDOW_BYTES)
+            .is_some_and(|w| w.chars().count() > MAX_RATE_LIMIT_WINDOW_CHARS)
         {
             return Err(EnvelopeError::WindowTooLong);
         }
@@ -978,8 +978,18 @@ mod tests {
                 Some("RFC 3339"),
             ),
             (
-                "rate limit window over 64 bytes",
+                "rate limit window over 64 characters",
                 json!({"v": 4, "key": "k", "rate_limit": {"status": "rejected", "window": "w".repeat(65)}}),
+                Some("window"),
+            ),
+            (
+                "rate limit window of 33 two-byte characters",
+                json!({"v": 4, "key": "k", "rate_limit": {"status": "rejected", "window": "é".repeat(33)}}),
+                None,
+            ),
+            (
+                "rate limit window of 65 two-byte characters",
+                json!({"v": 4, "key": "k", "rate_limit": {"status": "rejected", "window": "é".repeat(65)}}),
                 Some("window"),
             ),
             (
