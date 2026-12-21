@@ -6,7 +6,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Check, Mic, Volume2, X } from "lucide-react";
 
 import { subscribeQueueDrops, type PromptSendOutcome } from "../../hooks/useAcpSession";
-import type { ActivityRow, Approval, ApprovalDecision } from "../../lib/acpTypes";
+import type { ActivityRow, Approval, ApprovalDecision, ApprovalOptionKind } from "../../lib/acpTypes";
 import { initialVoiceState, voiceTransition, type VoiceAction, type VoiceEvent } from "../../lib/voiceLoop";
 import { recognitionCtor, type SpeechRecognitionLike } from "../../lib/voiceSupport";
 import { holdScreenWakeLock } from "../../lib/wakeLock";
@@ -66,26 +66,38 @@ interface ApprovalAnswer {
 function approvalAnswer(approval: Approval, text: string): ApprovalAnswer | null {
   const phrase = normalizePhrase(text);
   if (!phrase) return null;
-  // Permission words win for an ordinary approval, so an agent option named "deny"
-  // cannot turn a spoken refusal into an allowing choice.
-  if (!approval.choice) {
-    if (["always", "allow always", "always allow"].includes(phrase)) return { decision: "AllowAlways" };
-    if (["allow", "allow once", "yes", "approve", "ok", "okay"].includes(phrase)) {
-      return { decision: "Allow" };
-    }
-    if (["deny", "deny once", "deny always", "no", "reject"].includes(phrase)) return { decision: "Deny" };
+  const options = approval.options ?? [];
+  if (approval.choice) {
+    const matches = options.filter(
+      (candidate) => normalizePhrase(candidate.name) === phrase || normalizePhrase(candidate.option_id) === phrase,
+    );
+    const option = matches.length === 1 ? matches[0] : undefined;
+    return option ? { decision: "Allow", optionId: option.option_id } : null;
   }
-  const matches = (approval.options ?? []).filter(
+  const exact = options.filter(
     (candidate) => normalizePhrase(candidate.name) === phrase || normalizePhrase(candidate.option_id) === phrase,
   );
-  if (matches.length !== 1) return null;
-  const option = matches[0];
-  if (!option) return null;
-  if (approval.choice) return { decision: "Allow", optionId: option.option_id };
-  // For an ordinary approval only an exact reject option is safe to match; an
-  // agent option name must not turn a spoken refusal into an allowing choice.
-  if (!option.kind.startsWith("reject")) return null;
-  return { decision: "Allow", optionId: option.option_id };
+  if (exact.length === 1 && exact[0]?.kind.startsWith("reject")) {
+    return { decision: "Allow", optionId: exact[0].option_id };
+  }
+  if (options.length > 0) {
+    const pick = (kind: ApprovalOptionKind): ApprovalAnswer | null => {
+      const matches = options.filter((candidate) => candidate.kind === kind);
+      const option = matches.length === 1 ? matches[0] : undefined;
+      return option ? { decision: "Allow", optionId: option.option_id } : null;
+    };
+    if (["always", "allow always", "always allow"].includes(phrase)) return pick("allow_always");
+    if (["allow", "allow once", "yes", "approve", "ok", "okay"].includes(phrase)) return pick("allow_once");
+    if (["deny always", "deny all"].includes(phrase)) return pick("reject_always");
+    if (["deny", "deny once", "no", "reject"].includes(phrase)) return pick("reject_once");
+    return null;
+  }
+  if (["always", "allow always", "always allow"].includes(phrase)) return { decision: "AllowAlways" };
+  if (["allow", "allow once", "yes", "approve", "ok", "okay"].includes(phrase)) return { decision: "Allow" };
+  if (["deny always", "deny all", "deny", "deny once", "no", "reject"].includes(phrase)) {
+    return { decision: "Deny" };
+  }
+  return null;
 }
 
 function approvalInstructions(approval: Approval): string {
@@ -216,11 +228,15 @@ export function VoiceMode({
     }, QUIET_MS);
   };
 
-  const disarmApprovalTimer = () => {
+  const clearApprovalTimer = () => {
     if (approvalTimerRef.current !== null) {
       window.clearTimeout(approvalTimerRef.current);
       approvalTimerRef.current = null;
     }
+  };
+
+  const disarmApprovalTimer = () => {
+    clearApprovalTimer();
     approvalTextRef.current = "";
     approvalNonceRef.current = null;
   };
@@ -368,20 +384,20 @@ export function VoiceMode({
           const last = event.results[event.results.length - 1];
           const settled = !pendingSuffix && Boolean(last?.isFinal) && settledText.trim().length > 0;
           if (!settled) {
-            disarmApprovalTimer();
+            clearApprovalTimer();
             return;
           }
           const nonce = approvingRef.current;
           approvalNonceRef.current = nonce;
           approvalTextRef.current = joinWords(approvalCarriedRef.current, settledText);
-          approvalCarriedRef.current = "";
-          if (approvalTimerRef.current !== null) window.clearTimeout(approvalTimerRef.current);
+          clearApprovalTimer();
           approvalTimerRef.current = window.setTimeout(() => {
             approvalTimerRef.current = null;
             const target = approvalNonceRef.current;
             const text = approvalTextRef.current;
             approvalNonceRef.current = null;
             approvalTextRef.current = "";
+            approvalCarriedRef.current = "";
             if (target && text && mountedRef.current && !isEnded()) {
               void handleApprovalAnswer(target, text);
             }
@@ -692,7 +708,12 @@ export function VoiceMode({
     return () => {
       wantListeningRef.current = false;
       disarmQuietTimer();
-      disarmApprovalTimer();
+      if (approvalTimerRef.current !== null) {
+        window.clearTimeout(approvalTimerRef.current);
+        approvalTimerRef.current = null;
+      }
+      approvalTextRef.current = "";
+      approvalNonceRef.current = null;
       recognitionRef.current?.abort();
       stopSpeaking();
     };

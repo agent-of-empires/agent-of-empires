@@ -557,7 +557,7 @@ describe("VoiceMode", () => {
     await act(async () => {
       vi.advanceTimersByTime(2000);
     });
-    expect(resolveApproval).toHaveBeenCalledWith("a1", "Allow", undefined);
+    expect(resolveApproval).toHaveBeenCalledWith("a1", "Allow", "o1");
   });
 
   it("leaves a destructive approval to the card", () => {
