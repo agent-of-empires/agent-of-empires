@@ -2,7 +2,7 @@
 // speech APIs. Speech is sent once the speaker pauses, and only the filtered
 // prose of the finished turn is spoken.
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Check, Mic, Volume2, X } from "lucide-react";
 
 import { subscribeQueueDrops, type PromptSendOutcome } from "../../hooks/useAcpSession";
@@ -196,9 +196,13 @@ export function VoiceMode({
   };
 
   const apply = (event: VoiceEvent) => {
-    const { state: next, actions } = voiceTransition(stateRef.current, event, { autoSend: autoSendRef.current });
+    const previous = stateRef.current;
+    const { state: next, actions } = voiceTransition(previous, event, { autoSend: autoSendRef.current });
     stateRef.current = next;
     setState(next);
+    if (next.phase === "waiting" && previous.phase !== "waiting") {
+      void playSoundFor("waiting", { sessionIds: [sessionId], activeSessionId: () => sessionId });
+    }
     for (const action of actions) runActionRef.current(action);
   };
 
@@ -209,34 +213,40 @@ export function VoiceMode({
   };
 
   /** Sets the language and the chosen voice, when this browser has that voice. */
-  const configureUtterance = (utterance: SpeechSynthesisUtterance, synth: SpeechSynthesis, language: string) => {
-    utterance.lang = language;
-    utterance.rate = 1.05;
-    const wanted = voiceRef.current;
-    if (!wanted) return;
-    const voices = typeof synth.getVoices === "function" ? synth.getVoices() : [];
-    const match = voices.find((voice) => voice.name === wanted);
-    if (match) {
-      utterance.voice = match;
-      utterance.lang = match.lang;
-    }
-  };
+  const configureUtterance = useCallback(
+    (utterance: SpeechSynthesisUtterance, synth: SpeechSynthesis, language: string) => {
+      utterance.lang = language;
+      utterance.rate = 1.05;
+      const wanted = voiceRef.current;
+      if (!wanted) return;
+      const voices = typeof synth.getVoices === "function" ? synth.getVoices() : [];
+      const match = voices.find((voice) => voice.name === wanted);
+      if (match) {
+        utterance.voice = match;
+        utterance.lang = match.lang;
+      }
+    },
+    [],
+  );
 
-  const speakText = (text: string) => {
-    if (!("speechSynthesis" in window) || typeof SpeechSynthesisUtterance === "undefined") return;
-    if (!canPlayAudio()) return;
-    speakingRef.current = true;
-    const synth = window.speechSynthesis;
-    const utterance = new SpeechSynthesisUtterance(text);
-    configureUtterance(utterance, synth, speechLanguage());
-    utterance.onend = () => {
-      speakingRef.current = false;
-    };
-    utterance.onerror = () => {
-      speakingRef.current = false;
-    };
-    synth.speak(utterance);
-  };
+  const speakText = useCallback(
+    (text: string) => {
+      if (!("speechSynthesis" in window) || typeof SpeechSynthesisUtterance === "undefined") return;
+      if (!canPlayAudio()) return;
+      speakingRef.current = true;
+      const synth = window.speechSynthesis;
+      const utterance = new SpeechSynthesisUtterance(text);
+      configureUtterance(utterance, synth, speechLanguage());
+      utterance.onend = () => {
+        speakingRef.current = false;
+      };
+      utterance.onerror = () => {
+        speakingRef.current = false;
+      };
+      synth.speak(utterance);
+    },
+    [configureUtterance],
+  );
 
   const speak = (chunks: string[]) => {
     if (!("speechSynthesis" in window) || typeof SpeechSynthesisUtterance === "undefined") {
@@ -514,7 +524,9 @@ export function VoiceMode({
     else resumeRef.current();
   }, [active, disabledReason]);
 
-  // Speak and answer pending approvals by voice.
+  // Speak and answer pending approvals by voice. Approvals arrive from the daemon's
+  // session state, not from an event here.
+  /* eslint-disable react-you-might-not-need-an-effect/no-event-handler -- approvals arrive from the daemon's session state, not from an event here */
   useEffect(() => {
     if (approvals.length === 0) {
       if (approvingRef.current) {
@@ -529,7 +541,8 @@ export function VoiceMode({
     const label = first.tool_call?.name ? first.tool_call.name : "approval";
     void playSoundFor("approval", { sessionIds: [sessionId], activeSessionId: () => sessionId });
     speakText(`Approval needed: ${label}. Say allow, deny, or always.`);
-  }, [approvals, sessionId]);
+  }, [approvals, sessionId, speakText]);
+  /* eslint-enable react-you-might-not-need-an-effect/no-event-handler */
 
   useEffect(() => {
     const onVisibility = () => {
@@ -547,13 +560,6 @@ export function VoiceMode({
     disarmQuietTimer();
     applyRef.current({ kind: "settle" });
   }, [autoSend]);
-
-  // Tone when a turn is in progress.
-  useEffect(() => {
-    if (state.phase === "waiting") {
-      void playSoundFor("waiting", { sessionIds: [sessionId], activeSessionId: () => sessionId });
-    }
-  }, [state.phase, sessionId]);
 
   // The turn is over once its rows are in and the agent is idle again. The transcript is a
   // store owned by the daemon, not a local prop event, so an effect is where it is observed.

@@ -138,13 +138,11 @@ export function SpeechVoiceWidget({ descriptor, value, save, row }: CustomWidget
   useEffect(() => {
     if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
     const synth = window.speechSynthesis;
-    const load = () => setVoices(speechVoices());
+    if (typeof synth.addEventListener !== "function") return;
     // Some browsers fill the voice list after the first call.
-    load();
-    if (typeof synth.addEventListener === "function") {
-      synth.addEventListener("voiceschanged", load);
-      return () => synth.removeEventListener("voiceschanged", load);
-    }
+    const load = () => setVoices(speechVoices());
+    synth.addEventListener("voiceschanged", load);
+    return () => synth.removeEventListener("voiceschanged", load);
   }, []);
   const current = typeof value === "string" ? value : "";
   const options = [{ value: "", label: "Browser default" }];
