@@ -1032,8 +1032,8 @@ fn shared_credential_path(sandbox_dir: &Path, name: &str) -> Option<PathBuf> {
 }
 
 /// A file's content, or `None` when it is absent, empty (the placeholder a
-/// runtime leaves under a file mount), over [`STORE_FILE_READ_MAX`] (no
-/// credential is, so a login may replace it) or not a plain file. A plain file
+/// runtime leaves under a file mount), over [`STORE_FILE_READ_MAX`]
+/// (see [`is_oversized_file`]) or not a plain file. A plain file
 /// that cannot be read is an error, never `None`: the caller would take absence
 /// as leave to write over it. The store is container-writable, so a link
 /// planted there is not followed; the host file is the user's own.
@@ -1078,6 +1078,14 @@ fn read_credential_file(dir: &Path, name: &str, follow: SymlinkPolicy) -> Result
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e).with_context(|| format!("inspecting {}", path.display())),
     }
+}
+
+/// Whether `dir/name` is a plain file over [`STORE_FILE_READ_MAX`]. A read
+/// reports it as absent, but a writer must keep it: it may hold state a
+/// rewrite would discard.
+fn is_oversized_file(dir: &Path, name: &str) -> bool {
+    std::fs::symlink_metadata(dir.join(name))
+        .is_ok_and(|metadata| metadata.is_file() && metadata.len() > STORE_FILE_READ_MAX)
 }
 
 /// A candidate that cannot be read is skipped; the file it would replace is
@@ -1163,6 +1171,11 @@ fn sync_shared_credential(
     // subprocess); the file is read again under it, right before the write,
     // so another come-up or a container's own refresh in between is seen.
     crate::hooks::with_config_lock_policy(&shared, "lock", SymlinkPolicy::Never, || {
+        if is_oversized_file(root, name) {
+            tracing::warn!(target: "session.profile", path = %shared.display(),
+                max = STORE_FILE_READ_MAX, "Keeping the shared credential: it exceeds the cap");
+            return Ok(());
+        }
         let existing = read_credential_file(root, name, SymlinkPolicy::Never)?;
         let existing_usable = credential.usable(existing.as_deref());
         let mut winner: Option<&str> = None;
@@ -2513,6 +2526,9 @@ pub(crate) fn ensure_shared_credential_file(path: &Path) -> Result<()> {
         anyhow::bail!("{} is not a credential file path", path.display());
     };
     crate::hooks::with_config_lock_policy(path, "lock", SymlinkPolicy::Never, || {
+        if is_oversized_file(root, name) {
+            return Ok(());
+        }
         match read_credential_file(root, name, SymlinkPolicy::Never)? {
             Some(_) => Ok(()),
             None => write_credential_in_place(path, "{}"),
@@ -5676,17 +5692,27 @@ mod tests {
         let mut winner: serde_json::Value = serde_json::from_str(&credential(300)).unwrap();
         winner["claudeAiOauth"]["pad"] = "y".repeat(half).into();
         fs::write(store.join(".credentials.json"), winner.to_string()).unwrap();
-        prepare_owned_fixture_from(
-            &mount,
-            host.clone(),
-            store,
-            home.path(),
-            CredentialFold::Freshest,
-            &crate::session::config::SessionConfig::default(),
-            home.path(),
-        )
-        .unwrap();
+        let prepare = || {
+            prepare_owned_fixture_from(
+                &mount,
+                host.clone(),
+                store.clone(),
+                home.path(),
+                CredentialFold::Freshest,
+                &crate::session::config::SessionConfig::default(),
+                home.path(),
+            )
+            .unwrap()
+        };
+        prepare();
         assert_eq!(fs::read_to_string(&shared).unwrap(), sibling);
+
+        // A file already over the cap reads as absent; it is still not replaced.
+        let oversized =
+            serde_json::json!({ "mcpOAuth": "x".repeat(STORE_FILE_READ_MAX as usize) }).to_string();
+        fs::write(&shared, &oversized).unwrap();
+        prepare();
+        assert_eq!(fs::read_to_string(&shared).unwrap(), oversized);
     }
 
     #[test]
