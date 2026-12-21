@@ -13,6 +13,8 @@ A manifest carries two independent version axes.
 
 Each key below notes the `api_version` it needs. Target the newest schema your plugin uses, and set `aoe_version` to the host range you have tested.
 
+The schema version rises at most once per `aoe` release, so keys added for the same release share a number. Until that release ships, a nightly can support the number without having every key that will need it.
+
 Schema 44 adds the page input hints `input.touch`, `input.key`, and `input.focus`. A page loads them with the bridge script and does not have to raise `api_version` for that. Set `api_version` to 44 when the plugin requires a host that accepts those hints.
 
 Schema 45 adds the page bridge method `openUrl`. The dashboard does not read the manifest's `api_version` for it, only the `browser_open` grant. Set `api_version` to 45 when the plugin requires a host that has it.
