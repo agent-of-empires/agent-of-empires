@@ -1,6 +1,7 @@
 import { createContext, Fragment, useContext, useMemo, useState } from "react";
 
 import { MessagePrimitive, useAui, useAuiState } from "@assistant-ui/react";
+import { FileText } from "lucide-react";
 
 import {
   isElicitationAnswersPayload,
@@ -14,6 +15,7 @@ import { pickDiffs } from "../../lib/diffPreview";
 import { pickMemoryRecall } from "../../lib/memoryRecall";
 import { pickToolPresentation } from "../../lib/toolPresentation";
 import { openInNewTab } from "../../lib/openInNewTab";
+import { attachmentCaption } from "./attachmentCaption";
 import { ArtifactImage } from "./artifactMedia";
 import { DismissLabelledPromptContext, PutBackLabelledPromptContext } from "./dismissLabelledPrompt";
 import { DiffCommentsUserCard } from "../diff/comments/DiffCommentsUserCard";
@@ -285,7 +287,34 @@ export function UserMessage() {
 // (e.g. the passphrase device-binding header), so route it through the same
 // authenticated-fetch-to-blob-URL path artifacts already use.
 function UserImage({ image }: { image: string }) {
-  return <ArtifactImage url={image} alt="attachment" expandable />;
+  const info = useAttachmentInfo(image);
+  const [pixels, setPixels] = useState<{ width: number; height: number }>();
+  const caption = attachmentCaption(pixels, info?.size);
+  return (
+    <figure data-testid="user-image" className="m-0 flex w-[150px] max-w-full flex-col items-end gap-1 self-end">
+      <ArtifactImage
+        url={image}
+        alt={info?.name ?? "attachment"}
+        expandable
+        onLoad={(img) => setPixels({ width: img.naturalWidth, height: img.naturalHeight })}
+      />
+      {(info?.name || caption) && (
+        <figcaption className="flex max-w-full min-w-0 flex-col items-end text-meta leading-tight">
+          {info?.name && <span className="max-w-full truncate text-text-primary">{info.name}</span>}
+          {caption && <span className="text-text-secondary tabular-nums">{caption}</span>}
+        </figcaption>
+      )}
+    </figure>
+  );
+}
+
+/** A sent file's name and byte size, which its message part doesn't hold. */
+function useAttachmentInfo(url: string) {
+  return useAuiState(
+    (s) =>
+      (s.message.metadata?.custom as { attachmentInfo?: Record<string, { name?: string; size: number }> } | undefined)
+        ?.attachmentInfo?.[url],
+  );
 }
 
 // Documents are not rendered; they open in a new tab through the authenticated fetch.
@@ -297,7 +326,7 @@ function UserFile({ data, filename, mimeType }: { data: string; filename?: strin
       className="flex max-w-full cursor-pointer items-center gap-1.5 self-end rounded-md border border-surface-700 bg-surface-900/60 px-2 py-1 text-left text-xs md:text-meta text-text-secondary hover:text-text-primary"
       onClick={() => void openInNewTab(data, filename)}
     >
-      <span aria-hidden>📎</span>
+      <FileText aria-hidden className="h-3.5 w-3.5 shrink-0" />
       <span className="min-w-0 truncate">{filename ?? "attachment"}</span>
     </button>
   );

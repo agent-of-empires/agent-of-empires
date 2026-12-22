@@ -4509,8 +4509,10 @@
       "specs": [
         "tests/live/acp-transcript.spec.ts",
         "tests/acp-composer-attachment-only-enter.spec.ts",
+        "tests/acp-sent-attachments.spec.ts",
         "src/components/acp/Composer.test.tsx",
-        "src/components/acp/ThreadMessages.test.tsx"
+        "src/components/acp/ThreadMessages.test.tsx",
+        "src/components/acp/attachmentCaption.test.ts"
       ],
       "components": [
         "web/src/components/acp/Composer.tsx",
@@ -4518,7 +4520,8 @@
         "web/src/components/acp/StructuredView.tsx",
         "web/src/components/acp/ComposerControls.tsx",
         "web/src/components/acp/ThreadMessages.tsx",
-        "web/src/components/acp/artifactMedia.tsx"
+        "web/src/components/acp/artifactMedia.tsx",
+        "web/src/components/acp/attachmentCaption.ts"
       ]
     },
     {

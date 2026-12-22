@@ -135,9 +135,18 @@ export function activityToThreadMessages(
         ),
         ...(row.text ? [{ type: "text" as const, text: row.text }] : []),
       ];
+      // An image part holds only its URL, so each sent file's name and size ride here, keyed by URL.
+      const attachmentInfo = row.attachments?.length
+        ? Object.fromEntries(row.attachments.map((att) => [att.url, { name: att.name, size: att.size }]))
+        : undefined;
       pushUser(row, parts.length > 0 ? parts : [{ type: "text", text: "" }], {
         metadata:
-          row.originPlugin || row.originSession || row.notSent || row.unconfirmed || row.outcomeUnknown
+          row.originPlugin ||
+          row.originSession ||
+          row.notSent ||
+          row.unconfirmed ||
+          row.outcomeUnknown ||
+          attachmentInfo
             ? {
                 custom: {
                   originPlugin: row.originPlugin,
@@ -149,6 +158,7 @@ export function activityToThreadMessages(
                   sendFailure: row.sendFailure,
                   promptSeq: row.promptSeq,
                   browserLabel: row.browserLabel,
+                  attachmentInfo,
                 },
               }
             : undefined,
