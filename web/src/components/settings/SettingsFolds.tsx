@@ -1,4 +1,4 @@
-import { useCallback, useContext, useLayoutEffect, useState, type ReactNode } from "react";
+import { useCallback, useContext, useId, useLayoutEffect, useState, type ReactNode } from "react";
 import { ChevronRight } from "lucide-react";
 
 import { CARD } from "../../lib/surfaces";
@@ -24,9 +24,11 @@ function FoldHost({ hostKey, report }: { hostKey: string; report: (key: string, 
  *  every block's rows of its kind, in page order, behind one quiet line. */
 export function SettingsFolds({ children }: { children: ReactNode }) {
   const [entries, setEntries] = useState<ReadonlyMap<string, FoldEntry>>(new Map());
-  const [clicked, setClicked] = useState<Record<FoldKind, boolean>>({ advanced: false, terminal: false });
+  // A click sets a fold open or shut; until then, it opens when a link targets one of its rows.
+  const [chosen, setChosen] = useState<Partial<Record<FoldKind, boolean>>>({});
   const [hosts, setHosts] = useState<Readonly<Record<string, HTMLElement>>>({});
   const [outletClaimed, claimOutlet] = useState(false);
+  const id = useId();
 
   const register = useCallback((id: string, entry: FoldEntry | null) => {
     setEntries((prev) => {
@@ -52,7 +54,7 @@ export function SettingsFolds({ children }: { children: ReactNode }) {
     a.marker.compareDocumentPosition(b.marker) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1,
   );
   const terminalRows = ordered.reduce((n, [, e]) => n + e.terminal.length, 0);
-  const isOpen = (kind: FoldKind) => clicked[kind] || ordered.some(([, e]) => e.target === kind);
+  const isOpen = (kind: FoldKind) => chosen[kind] ?? ordered.some(([, e]) => e.target === kind);
   const openAdvanced = isOpen("advanced");
   const openTerminal = isOpen("terminal");
 
@@ -74,34 +76,44 @@ export function SettingsFolds({ children }: { children: ReactNode }) {
     const blocks = ordered.filter(([, e]) => e[kind].length > 0);
     const labels = blocks.flatMap(([, e]) => e[kind]);
     if (labels.length === 0 || (kind === "terminal" && labels.length === 1)) return null;
-    const line =
+    const open = isOpen(kind);
+    const line = open ? (
       kind === "terminal" ? (
-        "Show terminal app settings"
-      ) : labels.length === 1 ? (
-        <>
-          Show 1 more setting <span className="text-text-secondary">{labels[0]}</span>
-        </>
+        "Hide terminal app settings"
       ) : (
-        `Show ${labels.length} more settings`
-      );
+        "Show fewer settings"
+      )
+    ) : kind === "terminal" ? (
+      "Show terminal app settings"
+    ) : labels.length === 1 ? (
+      <>
+        Show 1 more setting <span className="text-text-secondary">{labels[0]}</span>
+      </>
+    ) : (
+      `Show ${labels.length} more settings`
+    );
+    const cardId = `${id}-${kind}`;
     return (
       <SettingsGroup {...FOLDS[kind]} testId={`settings-fold-${kind}`}>
-        {isOpen(kind) ? (
-          <div className={`${CARD} overflow-hidden divide-y divide-surface-700/40`}>
-            {blocks.map(([id]) => (
-              <FoldHost key={id} hostKey={`${kind}:${id}`} report={report} />
+        <button
+          type="button"
+          aria-expanded={open}
+          aria-controls={open ? cardId : undefined}
+          onClick={() => setChosen((prev) => ({ ...prev, [kind]: !open }))}
+          className="flex min-h-11 md:min-h-8 items-center gap-2 text-left text-[13.5px] text-text-primary hover:text-text-bright cursor-pointer"
+        >
+          <ChevronRight
+            className={`h-3 w-3 shrink-0 text-text-secondary transition-transform ${open ? "rotate-90" : ""}`}
+            aria-hidden
+          />
+          <span>{line}</span>
+        </button>
+        {open && (
+          <div id={cardId} className={`${CARD} overflow-hidden divide-y divide-surface-700/40`}>
+            {blocks.map(([blockId]) => (
+              <FoldHost key={blockId} hostKey={`${kind}:${blockId}`} report={report} />
             ))}
           </div>
-        ) : (
-          <button
-            type="button"
-            aria-expanded={false}
-            onClick={() => setClicked((prev) => ({ ...prev, [kind]: true }))}
-            className="flex min-h-11 md:min-h-8 items-center gap-2 text-left text-[13.5px] text-text-primary hover:text-text-bright cursor-pointer"
-          >
-            <ChevronRight className="h-3 w-3 shrink-0 text-text-secondary" aria-hidden />
-            <span>{line}</span>
-          </button>
         )}
       </SettingsGroup>
     );

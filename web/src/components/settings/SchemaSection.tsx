@@ -253,7 +253,6 @@ export function SchemaSection({
   const rows = parts.flatMap((part) =>
     visibleFields(schema, part.section, part.onlyFields, part.hideFields).map((d) => ({ d, part })),
   );
-  const fields = rows.map((r) => r.d);
   // One terminal app row on a page stays open in its block, with its tag.
   const inlineTerminal = terminalRows <= 1;
   const isOpen = (d: SettingsFieldDescriptor) => !d.advanced && !(d.tui_only && !inlineTerminal);
@@ -262,8 +261,10 @@ export function SchemaSection({
   const terminal = rows.filter((r) => r.d.tui_only && !inlineTerminal);
 
   const slug = `${own.section}-${title.replace(/\W+/g, "-")}`;
-  const restartAbove = !guard && restartForAll(fields) ? `settings-restart-${slug}` : undefined;
-  const sharedAbove = !guard && profilePage && sharedForAll(fields) ? `settings-shared-${slug}` : undefined;
+  // The heading's tags speak for the card's open rows, a page's one open terminal app row included; folds keep theirs.
+  const shown = open.map((r) => r.d);
+  const restartAbove = !guard && restartForAll(shown) ? `settings-restart-${slug}` : undefined;
+  const sharedAbove = !guard && profilePage && sharedForAll(shown) ? `settings-shared-${slug}` : undefined;
 
   const id = useId();
   const marker = useRef<HTMLSpanElement | null>(null);
@@ -300,14 +301,15 @@ export function SchemaSection({
   const targetMounted = targetFold === "advanced" ? !!advancedHost : targetFold === "terminal" ? !!terminalHost : true;
 
   useEffect(() => {
-    if (!targetField || !targetMounted || !targetRef.current) return;
+    // A link can name a row before its settings load; the scroll waits for the row.
+    if (!showRows || !targetField || !targetMounted || !targetRef.current) return;
     const el = targetRef.current;
     const reduce = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches ?? false;
     const raf = requestAnimationFrame(() =>
       el.scrollIntoView({ block: "center", behavior: reduce ? "auto" : "smooth" }),
     );
     return () => cancelAnimationFrame(raf);
-  }, [targetField, targetMounted]);
+  }, [showRows, targetField, targetMounted]);
 
   // The note follows the text the field shows: the draft while it is edited, else the saved value, so a rejected save
   // rolls both back together.

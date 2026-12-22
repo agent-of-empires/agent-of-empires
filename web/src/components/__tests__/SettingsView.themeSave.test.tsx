@@ -168,9 +168,7 @@ describe("SettingsView theme tab save routing", () => {
     fireEvent.change(screen.getByLabelText("Editing profile"), { target: { value: "other" } });
     await waitFor(() => expect(vi.mocked(fetchSettings)).toHaveBeenCalledWith("other"));
     // A Profile's first load replaces the page with its loading line, so the row comes back as a new input.
-    await waitFor(() =>
-      expect(screen.queryByText("Idle Decay (minutes)") && inputByLabel("Idle Decay (minutes)")).not.toBe(idle),
-    );
+    await waitFor(() => expect(inputByLabel("Idle Decay (minutes)")).not.toBe(idle));
     const otherIdle = inputByLabel("Idle Decay (minutes)");
     fireEvent.focus(otherIdle);
     fireEvent.change(otherIdle, { target: { value: "7" } });

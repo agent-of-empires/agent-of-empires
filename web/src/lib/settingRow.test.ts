@@ -8,8 +8,7 @@ describe("restartForAll", () => {
   it.each([
     ["half the open rows need it", [f("a", { restart: true }), f("b")], false],
     ["most open rows need it", [f("a", { restart: true }), f("b", { restart: true }), f("c")], true],
-    ["folded rows are left out", [f("a", { restart: true }), f("b", { advanced: true })], true],
-    ["no open rows", [f("b", { restart: true, tui_only: true })], false],
+    ["no open rows", [], false],
   ])("%s", (_, fields, want) => {
     expect(restartForAll(fields)).toBe(want);
   });
@@ -21,7 +20,6 @@ describe("sharedForAll", () => {
   it.each([
     ["every open row is the same for every Profile", [f("a"), f("b")], true],
     ["one open row can differ by Profile", [f("a"), f("b", { profile_overridable: true })], false],
-    ["a folded row that can differ is left out", [f("a"), f("b", { profile_overridable: true, advanced: true })], true],
   ])("%s", (_, fields, want) => {
     expect(sharedForAll(fields)).toBe(want);
   });

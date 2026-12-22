@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { NumberField } from "../FormFields";
 import { SchemaSection } from "../SchemaSection";
 import { SettingsFolds } from "../SettingsFolds";
@@ -136,6 +136,68 @@ describe("SchemaSection", () => {
     mount([SCHEMA[0]!, ...rows]);
     expect(screen.queryByText("Terminal row 0") === null).toBe(folded);
     expect(screen.queryByRole("button", { name: "Show terminal app settings" }) !== null).toBe(folded);
+  });
+
+  it("keeps a fold's button in place, with focus, and closes the fold again", () => {
+    mount(SCHEMA);
+    const button = screen.getByRole("button", { name: /^Show 1 more setting/ });
+    button.focus();
+    fireEvent.click(button); // what Enter or Space does on a focused button
+    expect(button.getAttribute("aria-expanded")).toBe("true");
+    expect(button.textContent).toBe("Show fewer settings");
+    expect(document.activeElement).toBe(button);
+    expect(document.querySelector('[data-settings-field="sandbox.extra_volumes"]')).not.toBeNull();
+    fireEvent.click(button);
+    expect(button.getAttribute("aria-expanded")).toBe("false");
+    expect(document.querySelector('[data-settings-field="sandbox.extra_volumes"]')).toBeNull();
+  });
+
+  it("scrolls to a linked setting once its rows load", async () => {
+    const scroll = vi.fn();
+    Element.prototype.scrollIntoView = scroll;
+    const block = (loaded: boolean) => (
+      <SettingsFolds>
+        <SchemaSection
+          title="Block"
+          description=""
+          section="sandbox"
+          schema={SCHEMA}
+          values={{}}
+          onSaveField={() => true}
+          loaded={loaded}
+          focusRequest={{ section: "sandbox", field: "enabled_by_default", nonce: 1 }}
+        />
+      </SettingsFolds>
+    );
+    const { rerender } = render(block(false));
+    rerender(block(true));
+    await waitFor(() => expect(scroll).toHaveBeenCalled());
+  });
+
+  it("leaves Same for every Profile off a heading whose open terminal app row can differ by Profile", () => {
+    const schema = [
+      descriptor({ field: "web", label: "Web row", widget: { kind: "toggle" }, profile_overridable: false }),
+      descriptor({ field: "tui", label: "Terminal row", widget: { kind: "toggle" }, tui_only: true }),
+    ];
+    render(
+      <ProfilePageContext.Provider value>
+        <SettingsFolds>
+          <SchemaSection
+            title="Block"
+            description=""
+            section="sandbox"
+            schema={schema}
+            values={{}}
+            onSaveField={() => true}
+          />
+        </SettingsFolds>
+      </ProfilePageContext.Provider>,
+    );
+    expect(document.getElementById("settings-shared-sandbox-Block")).toBeNull();
+    // The shared row says it on its own line instead.
+    expect(screen.getByText("Web row").closest("[data-settings-field]")!.textContent).toContain(
+      "Same for every Profile",
+    );
   });
 
   it.each([

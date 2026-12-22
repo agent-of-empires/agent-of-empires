@@ -52,22 +52,14 @@ export function visibleFields(
   );
 }
 
-/** The rows shown open, outside the Advanced and Terminal UI folds. */
-export const primaryFields = (fields: SettingsFieldDescriptor[]) => fields.filter((d) => !d.advanced && !d.tui_only);
-
-/**
- * Most open rows need a restart, so the heading says it once and the rest say "Applies now". Folds keep their own row
- * tags.
- */
-export function restartForAll(fields: SettingsFieldDescriptor[]): boolean {
-  const primary = primaryFields(fields);
-  return primary.filter((d) => d.restart).length * 2 > primary.length;
+/** Most of a card's open rows need a restart, so the heading says it once and the rest say "Applies now". */
+export function restartForAll(open: SettingsFieldDescriptor[]): boolean {
+  return open.filter((d) => d.restart).length * 2 > open.length;
 }
 
-/** No open row can differ by Profile, so the heading says "Same for every Profile" once. Folds keep their own tags. */
-export function sharedForAll(fields: SettingsFieldDescriptor[]): boolean {
-  const primary = primaryFields(fields);
-  return primary.length > 0 && primary.every((d) => !d.profile_overridable);
+/** None of a card's open rows can differ by Profile, so the heading says "Same for every Profile" once. */
+export function sharedForAll(open: SettingsFieldDescriptor[]): boolean {
+  return open.length > 0 && open.every((d) => !d.profile_overridable);
 }
 
 export const settingKey = (d: SettingsFieldDescriptor) => `${d.section}.${d.field}`;
