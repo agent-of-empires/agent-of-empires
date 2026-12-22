@@ -2250,6 +2250,7 @@ fn handoff_may_have_ended(error: &anyhow::Error) -> bool {
 /// only the matching intent, releases the launch reservation the handoff itself holds, and
 /// leaves a newer lifecycle owner's status alone.
 fn discard_superseded_handoff_in(
+    state: &AppState,
     mut native: NativeHandoffStore,
     session_id: &str,
     intent_id: uuid::Uuid,
@@ -2294,6 +2295,10 @@ fn discard_superseded_handoff_in(
                 .is_some_and(|reservation| reservation.generation == current.lifecycle_generation));
     if owns_status {
         native.set_status_id(session_id.to_owned());
+    }
+    // The Terminal view is committed, so the cleanup stage this refusal skips is owed here.
+    if sandbox_refusal.is_some() && current.view == View::Terminal {
+        crate::server::api::sessions::forget_structured_topic(state, session_id, true)?;
     }
     (&native as &dyn SessionStore).update(|rows, _| {
         let row = rows
@@ -2451,8 +2456,15 @@ pub(crate) async fn recover_pending_terminal_handoffs(
                     let _driver = discard_driver;
                     let _exclusion = tokio::runtime::Handle::current()
                         .block_on(HandoffExclusion::acquire(&discard_state, &discard_id))?;
-                    let native = NativeHandoffStore::open(discard_state, &log_profile, None)?;
-                    discard_superseded_handoff_in(native, &discard_id, intent_id, sandbox_refusal)
+                    let native =
+                        NativeHandoffStore::open(discard_state.clone(), &log_profile, None)?;
+                    discard_superseded_handoff_in(
+                        &discard_state,
+                        native,
+                        &discard_id,
+                        intent_id,
+                        sandbox_refusal,
+                    )
                 })
                 .await;
                 match discard {
@@ -5864,18 +5876,19 @@ mod tests {
         drive_terminal_handoff(state.clone(), target, None, Some(owner), driver, true).await
     }
 
-    /// `sandbox.required` turned on under a reserved switch, new or retried: a running worker is
-    /// kept and the switch dropped, even with its socket gone, while one already stopped is retired
-    /// as usual before the refused launch ends it.
+    /// `sandbox.required` turned on under a reserved switch, new or retried: a running or starting
+    /// worker is kept with its topic and the switch dropped, even with its socket gone, while one
+    /// already stopped is retired and its topic removed before the refused launch ends it.
     #[tokio::test]
     #[serial_test::serial]
     async fn sandbox_required_ends_a_switch_without_stopping_its_worker() -> anyhow::Result<()> {
         use crate::acp::supervisor::test_support::save_child_record;
         use crate::server::test_support::seed_instances_on_disk_for_test;
-        for (runs, claimed, view, status) in [
-            (true, false, View::Structured, Status::Running),
-            (true, true, View::Structured, Status::Running),
-            (false, false, View::Terminal, Status::Error),
+        for (runs, claimed, starting, view, status) in [
+            (true, false, false, View::Structured, Status::Running),
+            (true, false, true, View::Structured, Status::Running),
+            (true, true, false, View::Structured, Status::Running),
+            (false, false, false, View::Terminal, Status::Error),
         ] {
             let _home = crate::session::test_support::isolate_app_dir();
             let mut row = structured_claude_row("reserved", "/tmp", None);
@@ -5895,6 +5908,13 @@ mod tests {
             seed_instances_on_disk_for_test("default", vec![row.clone()]);
             crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
             let worker = runs.then(|| save_child_record(&row.id));
+            let _start = starting.then(|| state.acp_supervisor.test_hold_starting(&row.id));
+            let stopped = crate::acp::Event::Stopped {
+                reason: "topic".into(),
+                initiator: None,
+            };
+            state.acp_event_store.record(&row.id, 1, &stopped)?;
+            state.acp_supervisor.observe_stored_seq(&row.id, 1);
             crate::session::update_config(|config| config.sandbox.required = true)?;
 
             if claimed {
@@ -5919,6 +5939,8 @@ mod tests {
                 .as_deref()
                 .is_some_and(|e| e.contains("sandbox.required"));
             assert_eq!(named, !runs, "{:?}", after.last_error);
+            let topic = state.acp_event_store.highest_seq_checked(&row.id)?;
+            assert_eq!(topic > 0, runs, "starting={starting}");
             if let Some(mut worker) = worker {
                 assert!(worker.0.try_wait()?.is_none(), "claimed={claimed}");
             }

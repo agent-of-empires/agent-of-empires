@@ -627,6 +627,9 @@ pub(crate) enum PromptTouch {
     /// any mutation. Checked under the per-session lock, so an ignore that
     /// committed after the caller's own read still wins.
     Ignored,
+    /// Waking the session would start a host worker that `sandbox.required` refuses; refused
+    /// before any mutation.
+    SandboxRequired,
     WorkerNotReady,
 }
 
@@ -932,8 +935,12 @@ impl SessionService {
         spec.trust_hooks = None;
         spec.trust_review = None;
         spec.skip_on_create = false;
+        // A plugin cannot ask for a host session under `sandbox.required`; the key still hashes
+        // the requested value, so a retry of a create made before it turned on replays.
+        let required = crate::session::config::sandbox_required();
 
         let Some(key) = idempotency_key else {
+            spec.sandbox |= required;
             let outcome = spawn_structured_session(self, spec).await?;
             return Ok((outcome, true));
         };
@@ -987,6 +994,7 @@ impl SessionService {
             service: Arc::clone(self),
             scope,
         };
+        spec.sandbox |= required;
         let outcome = spawn_structured_session(self, spec).await?;
         Ok((outcome, true))
     }
@@ -1177,6 +1185,11 @@ impl SessionService {
                         no_revive,
                     ) {
                         return Ok(Err(outcome));
+                    }
+                    if let Err(error) = crate::session::config::enforce_sandbox(row.is_sandboxed())
+                    {
+                        error.downcast::<crate::session::config::SandboxRequired>()?;
+                        return Ok(Err(PromptTouch::SandboxRequired));
                     }
                     Ok(Ok((native, row, namespace, guard)))
                 })
@@ -5250,6 +5263,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn create_probe_waits_for_finalization_and_rejects_an_orphan() {
         let _home = crate::session::test_support::isolate_app_dir();
         let spec = test_spec();
@@ -5296,6 +5310,13 @@ mod tests {
             panic!("must replay finalized result")
         };
         assert_eq!(instance.id, id);
+        // The key is the request's, so a requirement that arrived since does not conflict.
+        crate::session::update_config(|config| config.sandbox.required = true).unwrap();
+        let (replayed, created) = service
+            .create_structured_session(test_spec(), Some("cron"), Some("job-1"))
+            .await
+            .unwrap();
+        assert_eq!((replayed.instance.id, created), (id, false));
     }
 
     #[tokio::test]
@@ -8320,7 +8341,10 @@ blocked_markers = ["reached the concurrent session limit"]
             "no_revive",
             "unfinished",
             "superseded",
+            "sandbox_required",
         ] {
+            let required = reason == "sandbox_required";
+            crate::session::update_config(|config| config.sandbox.required = required).unwrap();
             let mut visible = Instance::new("prompt-wake", "/tmp/aoe-prompt-wake");
             visible.source_profile = "default".into();
             visible.view = crate::session::View::Structured;
@@ -8368,6 +8392,7 @@ blocked_markers = ["reached the concurrent session limit"]
                 )),
                 "ignored" => assert!(matches!(outcome, PromptTouch::Ignored)),
                 "no_revive" => assert!(matches!(outcome, PromptTouch::RevivalRefused)),
+                "sandbox_required" => assert!(matches!(outcome, PromptTouch::SandboxRequired)),
                 _ => assert!(matches!(outcome, PromptTouch::WorkerNotReady)),
             }
             assert_eq!(

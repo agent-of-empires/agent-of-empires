@@ -47,8 +47,15 @@ fn resume_failed_response(err: &SupervisorError) -> Response {
             format!("worker_capacity_full ({current}/{limit})"),
         )
             .into_response(),
+        SupervisorError::SandboxRequired(required) => {
+            crate::server::api::sandbox_required_response(required)
+        }
         e => worker_not_ready_response(format!("worker_not_ready: {e}")),
     }
+}
+
+fn sandbox_required() -> Response {
+    crate::server::api::sandbox_required_response(&crate::session::config::SandboxRequired)
 }
 
 /// A newer stop refused the start this prompt asked for. Unlike `worker_not_ready` it is
@@ -211,6 +218,7 @@ pub async fn acp_prompt(
             crate::server::api::start_blocked_response(blocked)
         }
         Err(PromptSubmitError::Ignored) => ignored_refused(),
+        Err(PromptSubmitError::SandboxRequired) => sandbox_required(),
         Err(PromptSubmitError::InvalidPromptId(message)) => {
             (StatusCode::BAD_REQUEST, message).into_response()
         }
@@ -295,6 +303,7 @@ pub(crate) enum PromptSubmitError {
     WorkerNotReady,
     Blocked(crate::session::StartBlocked),
     Ignored,
+    SandboxRequired,
     Attachments(StatusCode, String),
     InvalidPromptId(String),
     QueuedPromptGone,
@@ -411,6 +420,7 @@ async fn submit_prompt_locked(
         PromptTouch::WorkerNotReady => return Err(PromptSubmitError::WorkerNotReady),
         PromptTouch::Blocked(blocked) => return Err(PromptSubmitError::Blocked(blocked)),
         PromptTouch::Ignored => return Err(PromptSubmitError::Ignored),
+        PromptTouch::SandboxRequired => return Err(PromptSubmitError::SandboxRequired),
     };
     let origin_plugin = queued_row.as_ref().and_then(|r| r.origin_plugin.clone());
     let origin_session = match &queued_row {
@@ -830,6 +840,7 @@ pub async fn acp_prompt_diff_comments(
             return crate::server::api::start_blocked_response(blocked)
         }
         PromptTouch::Ignored => return ignored_refused(),
+        PromptTouch::SandboxRequired => return sandbox_required(),
     };
     let dispatch = state
         .session_service

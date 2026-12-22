@@ -559,9 +559,9 @@ async fn admit_and_create(
         worktree_branch: None,
         create_new_branch: false,
         base_branch: None,
-        // The plugin opts into sandboxing, or `sandbox.required` does, since a plugin cannot leave
-        // the choice open. The host resolves the image (a plugin cannot pick one).
-        sandbox: req.sandbox || crate::session::config::sandbox_required(),
+        // The host resolves the image (a plugin cannot pick one), and `create_structured_session`
+        // applies `sandbox.required`.
+        sandbox: req.sandbox,
         sandbox_image: None,
         pull_latest_image: false,
         yolo_mode: false,
@@ -687,12 +687,8 @@ fn map_create_error(e: anyhow::Error) -> DispatchError {
             e.to_string(),
         );
     }
-    if e.is::<crate::session::config::SandboxRequired>() {
-        return DispatchError::with_kind(
-            codes::FAILED_PRECONDITION,
-            "sandbox_required",
-            e.to_string(),
-        );
+    if let Some(required) = e.downcast_ref() {
+        return sandbox_required_error(required);
     }
     if e.downcast_ref::<crate::server::api::sessions::HooksNeedTrust>()
         .is_some()
@@ -805,6 +801,12 @@ async fn sessions_turn_send(
                     blocked.code(),
                     blocked.to_string(),
                 ));
+            }
+            PromptTouch::SandboxRequired => {
+                if marked_pending {
+                    clear_revival_pending(&deps.session_service, &req.session_id).await;
+                }
+                return Err(sandbox_required_error(&crate::session::config::SandboxRequired));
             }
             PromptTouch::Ignored => {
                 if marked_pending {
@@ -1475,6 +1477,11 @@ async fn deliver_structured(
         PromptTouch::RevivalRefused => return Err(map_send_error(SendTurnError::RevivalRefused)),
         PromptTouch::WorkerNotReady => return Err(map_send_error(SendTurnError::WorkerNotReady)),
         PromptTouch::Blocked(blocked) => return Err(blocked_error(blocked)),
+        PromptTouch::SandboxRequired => {
+            return Err(sandbox_required_error(
+                &crate::session::config::SandboxRequired,
+            ))
+        }
         PromptTouch::Ignored => {
             return Err(DispatchError::with_kind(
                 codes::FAILED_PRECONDITION,
@@ -1744,8 +1751,19 @@ fn map_terminal_error(e: SendKeysError) -> DispatchError {
     }
 }
 
+fn sandbox_required_error(required: &crate::session::config::SandboxRequired) -> DispatchError {
+    DispatchError::with_kind(
+        codes::FAILED_PRECONDITION,
+        "sandbox_required",
+        required.to_string(),
+    )
+}
+
 fn map_send_error(e: SendTurnError) -> DispatchError {
     match e {
+        SendTurnError::ResumeFailed(crate::acp::supervisor::SupervisorError::SandboxRequired(
+            required,
+        )) => sandbox_required_error(&required),
         SendTurnError::SessionNotFound => DispatchError::with_kind(
             codes::INVALID_PARAMS,
             "session_not_found",
