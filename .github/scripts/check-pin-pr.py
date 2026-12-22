@@ -16,7 +16,8 @@ was opened by `--author` (the token the Featured pins workflow pushes with),
 changes only `plugins/featured.toml`, and there only adds versions to the
 `<id>` entry, each a published stable release of that entry's
 `gh:agent-of-empires/...` source. That repository must require an approval on
-its default branch, and `ineligible` must have nothing against the release.
+its default branch, `ineligible` must have nothing against the release, and none
+of its pages may ask for `web_images`, which rests on a review here (ADR 0005).
 Every other byte of the file must stay as it was.
 The `<id>` entry must also be unchanged on main since the branch was cut, so the
 squash merge writes the checked entry, while other plugins' pins merged since
@@ -46,6 +47,7 @@ import urllib.parse
 from pathlib import Path
 
 INDEX = "plugins/featured.toml"
+MANIFEST = "aoe-plugin.toml"
 BRANCH = "featured-pin/"
 SOURCE = "gh:agent-of-empires/"
 # SemVer without a prerelease; build metadata stays in the key, as aoe-featured-pins writes it.
@@ -182,8 +184,8 @@ def api(path, paginate=True):
     return [x for p in pages for x in (p if isinstance(p, list) else [p])]
 
 
-def raw(repo, sha):
-    return subprocess.run(["gh", "api", "-H", "Accept: application/vnd.github.raw", f"repos/{repo}/contents/{INDEX}?ref={sha}"],
+def raw(repo, ref, path=INDEX):
+    return subprocess.run(["gh", "api", "-H", "Accept: application/vnd.github.raw", f"repos/{repo}/contents/{path}?ref={ref}"],
                           check=True, capture_output=True, text=True).stdout
 
 
@@ -260,6 +262,15 @@ def requires_approval(source, branch):
                for r in api(f"repos/{source}/rules/branches/{branch}"))
 
 
+def needs_review(source, tag):
+    """Why the pin of this release has to be reviewed here even so, or None."""
+    try:
+        manifest = tomllib.loads(raw(source, "refs/tags/" + urllib.parse.quote(tag, safe=""), MANIFEST))
+        return "asks for web_images" if any(ui.get("web_images") for ui in manifest.get("ui", [])) else None
+    except (subprocess.CalledProcessError, ValueError, TypeError, AttributeError):
+        return f"has no readable {MANIFEST}"
+
+
 def unpinned(versions, tags):
     """The release tags above the newest pinned version, which are the ones aoe-featured-pins would add."""
     core = lambda v: tuple(map(int, v.split("+")[0].split(".")))
@@ -316,6 +327,9 @@ def decide(repo, number, sha, author=None, tool=None, past=lambda plugin: set())
     refused = ineligible(source, branch, tags, past(plugin), rejected(repo, plugin))
     if refused:
         return 1, "; ".join(f"{tag} {why}" for tag, why in refused.items())
+    held = [f"{tag} {why}" for tag in tags if (why := needs_review(source, tag))]
+    if held:
+        return 1, f"{'; '.join(held)}, so this PR needs a review here"
     reviews = {}
     for r in api(f"repos/{repo}/pulls/{number}/reviews"):
         if r["state"] in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
@@ -477,6 +491,9 @@ def self_test():
         ("two tags for one version", base, added, tag, "is one of two tags"),
         ("a plugin repository with no rules", base, added, tag, "does not require an approval"),
         ("a rule that asks for no approval", base, added, tag, "does not require an approval"),
+        ("a page that asks for web_images", base, added, tag, "v1.1.0 asks for web_images"),
+        ("a manifest that does not parse", base, added, tag, "v1.1.0 has no readable"),
+        ("a release with no manifest", base, added, tag, "v1.1.0 has no readable"),
     ]
     review = lambda count: [{"type": "deletion"}, {"type": "pull_request", "parameters": {"required_approving_review_count": count}}]
     real, head_hash = (api, raw, recompute), "sha256:" + "b" * 64
@@ -502,9 +519,18 @@ def self_test():
         responses["repos/o/r/pulls?state=closed&base=main&head=o:featured-pin/acme.a&per_page=100"] = [
             closed(5, "2026", "o/r"), closed(6, None, "fork/r"),
             *([closed(7, None, "o/r")] if name == "a pin PR with this release was closed" else [])]
-        texts = {"b1": base, "m1": main_text, "s1": head_text, "c1": added}
+        page = '[[ui]]\nslot = "page"\n'
+        manifest = {"a page that asks for web_images": page * 2 + "web_images = true\n", "a manifest that does not parse": "[[ui"}
+        texts = {"b1": base, "m1": main_text, "s1": head_text, "c1": added,
+                 f"refs/tags/{ref}": manifest.get(name, page + "web_images = false\n")}
+
+        def read(repo, ref, path=INDEX):
+            if path == MANIFEST and name == "a release with no manifest":
+                raise subprocess.CalledProcessError(1, "gh")
+            return texts[ref]
+
         globals()["api"] = lambda path, paginate=True: (lambda v: v if isinstance(v, list) else [v])(responses[path])
-        globals()["raw"] = lambda repo, ref: texts[ref]
+        globals()["raw"] = read
         try:
             globals()["recompute"] = lambda tool, text, plugin, exclude: {"1.1.0": head_hash} if exclude == ["v1.2.0"] else {}
             code, why = decide("o/r", 1, "s1", tool="tool" if tag == "v1.1.0" else None,

@@ -12,12 +12,12 @@ const INTROS: Record<SettingsIntroId, { summary: ReactNode; details: string }> =
   plugins: {
     summary: (
       <>
-        Plugins add features to AoE. Browse them under Marketplace: <strong>Featured</strong> ones are reviewed by the
-        maintainers, unvetted ones aren't.
+        Plugins add features to AoE. Browse them under Marketplace: <strong>Featured</strong> ones are on a list that
+        ships with AoE, pinned to a release; unvetted ones aren't.
       </>
     ),
     details:
-      "Marketplace lists GitHub repositories tagged aoe-plugin. Install shows the capabilities a plugin asks for before anything runs. Featured means reviewed and pinned to a release.",
+      "Marketplace lists GitHub repositories tagged aoe-plugin. Install shows the capabilities a plugin asks for before anything runs. Featured means the release is pinned in this version of AoE.",
   },
   "structured-view": {
     summary: "Choose the model, mode and thinking level each agent starts with, so you don't set them every time.",

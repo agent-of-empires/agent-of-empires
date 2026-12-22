@@ -2,8 +2,9 @@ name: Featured pin merge
 
 # Merges an open Featured pins PR (featured-pins.yml) once its required checks
 # pass, when it only adds released versions to its plugin's entry, that plugin's
-# repository requires an approval, each hash matches its tag, and the bot pushed
-# its head (.github/scripts/check-pin-pr.py). Any other PR is left to review.
+# repository requires an approval, no page asks for `web_images`, each hash matches
+# its tag, and the bot pushed its head (.github/scripts/check-pin-pr.py). Any
+# other PR is left to review.
 #
 # The PR author is the RELEASE_TOKEN user, who cannot approve their own PR, so
 # the merge uses that user's ruleset bypass, which also skips the merge queue

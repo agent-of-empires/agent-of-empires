@@ -11,12 +11,13 @@
 # the tagged change got it: an admin there can skip it. The `Featured pins`
 # workflow opens one PR per plugin, listing
 # `https://github.com/<plugin repo>/tree/<tag>` for every pin. Where the plugin
-# repository requires an approval on its default branch, that PR merges itself
-# once its required checks pass and each tag hashes to its pin again
-# (docs/development/releases.md). Every other change to this file, a pin added
-# by hand included, follows MAINTAINERS.md: a code-owner approval, or
-# @Seluj78's `self-merge` lane, which is open to this file. A pin removed here,
-# or in a pin PR that was closed, is not proposed again.
+# repository requires an approval on its default branch and no page of those
+# releases asks for `web_images`, that PR merges itself once its required checks
+# pass and each tag hashes to its pin again (docs/development/releases.md).
+# Every other change to this file, a pin added by hand included, follows
+# MAINTAINERS.md: a code-owner approval, or @Seluj78's `self-merge` lane, which
+# is open to this file. A pin removed here, or in a pin PR that was closed, is
+# not proposed again.
 #
 # Each entry lists one or more vetted releases as `version -> tree_hash`. An
 # install whose fetched manifest version is listed and whose source tree hashes

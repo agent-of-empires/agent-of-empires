@@ -1251,7 +1251,7 @@ Do this when `context` has `webLinks: true`. An older host omits the field and b
 
 #### Web images
 
-A page with `web_images = true` (`api_version >= 64`) may load images from any `https:` address while its plugin is featured: the installed files are a release that this aoe pins. A pinned release that does not ask gets none, since it was reviewed without them. Neither does a page whose entry or `files` folder is in the build output `.aoe-build` or a `.git` folder, in any case, which the pin does not cover. `context` then has `webImages: true`. A page file changed in place loses this until aoe loads its plugins again. Without it, also for a development install, such an image is refused, so show a link or its text instead.
+A page with `web_images = true` (`api_version >= 64`) may load images from any `https:` address while its plugin is featured: the installed files are a release that this aoe pins. The automatic pin PR for a release that asks waits for a review in aoe's repository. A pinned release that does not ask gets none. Neither does a page whose entry or `files` folder is in the build output `.aoe-build` or a `.git` folder, in any case, which the pin does not cover. `context` then has `webImages: true`. A page file changed in place loses this until aoe loads its plugins again. Without it, also for a development install, such an image is refused, so show a link or its text instead.
 
 The image's server learns the viewer's IP address and when they looked; it gets no `Referer`. So an image in someone else's text tells its author when it was viewed: whether to load those unasked is the plugin's decision. Never put session data in an address.
 

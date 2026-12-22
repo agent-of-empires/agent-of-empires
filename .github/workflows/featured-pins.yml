@@ -316,10 +316,11 @@ jobs:
             echo "nightly carries a new pin without waiting for the next stable release."
             echo
             echo "Each line names the tagged source tree that was hashed. If that repository"
-            echo "requires an approval on its default branch, this PR merges itself once its"
-            echo "required checks pass (featured-pin-merge.yml); to hold it and read those trees"
-            echo "first, mark it draft or request changes before they finish, or close it to"
-            echo "reject these releases. Otherwise it waits for a normal review of those trees:"
+            echo "requires an approval on its default branch and no page of these releases asks"
+            echo "for \`web_images\`, this PR merges itself once its required checks pass"
+            echo "(featured-pin-merge.yml); to hold it and read those trees first, mark it draft"
+            echo "or request changes before they finish, or close it to reject these releases."
+            echo "Otherwise it waits for a normal review of those trees:"
             echo
             cat "$PIN/$ID.md"
             echo
