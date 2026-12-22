@@ -315,8 +315,8 @@ pub struct LoggingConfig {
     )]
     pub targets: std::collections::BTreeMap<String, String>,
 
-    /// Where tracing lands: file (default) or stdout. TUI / daemon child /
-    /// runner coerce to file regardless.
+    /// Where tracing lands: Log file (default) or Console. TUI / daemon child /
+    /// runner coerce to Log file regardless.
     #[serde(default)]
     #[setting(
         label = "Write to",
@@ -3252,8 +3252,8 @@ impl UpdateCheckMode {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, SettingsSection)]
 #[setting_section(name = "updates", category = "Updates")]
 pub struct UpdatesConfig {
-    /// auto = install in background on detection (picked up next launch).
-    /// notify = show banner / CLI notice (default). off = skip every check.
+    /// Install in the background: install on detection (picked up next launch).
+    /// Tell me: show a banner / CLI notice (default). Don't check: skip every check.
     #[serde(default)]
     #[setting(
         label = "When a new version is out",
@@ -3683,7 +3683,7 @@ pub struct SandboxConfig {
     )]
     pub volume_ignores: Vec<String>,
 
-    /// anonymous: default, works on Linux. named: use deterministic
+    /// Standard: default, works on Linux. Named volumes: use deterministic
     /// Docker/Podman named volumes, required on macOS/VirtioFS to reliably
     /// shadow bind-mount subdirectories.
     #[serde(default)]
@@ -3987,7 +3987,7 @@ pub struct TmuxConfig {
 
     /// Forward OSC 52 clipboard from agents to your terminal. Controls
     /// `set-clipboard on` and `allow-passthrough on` so OSC 52 from the wrapped
-    /// agent reaches the terminal, and (unless Disabled) live-send's own copy
+    /// agent reaches the terminal, and (unless Off) live-send's own copy
     /// forwarding to the host clipboard. Auto steps aside only when your own
     /// tmux config sets one of those two options.
     #[serde(default)]
