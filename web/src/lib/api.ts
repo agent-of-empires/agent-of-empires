@@ -1104,6 +1104,9 @@ export interface PluginAgentProfile {
   clear_requires_driven_reset?: boolean | null;
   yolo_mode_id?: string | null;
   legacy_mode_fallback?: boolean | null;
+  use_agent_wording?: boolean | null;
+  sign_in?: { command: string; api_key_env: string; sandbox_command?: string | null } | null;
+  startup_error_hints?: { match: string; title: string; body: string; docs_url?: string | null }[];
 }
 
 export interface PluginAcpDeclaration {
@@ -4822,6 +4825,8 @@ export interface SpeechConnection {
   address: string;
   model: string;
   signed_in: boolean;
+  /** Whether to send the words still being said about every second; a cloud provider hears each second once. */
+  live_drafts: boolean;
 }
 
 export interface SpeechCloudProvider {
@@ -4829,6 +4834,8 @@ export interface SpeechCloudProvider {
   name: string;
   /** Where the user gets a key. */
   keys_at: string;
+  /** What it costs beyond other providers. */
+  note?: string;
 }
 
 export interface SpeechStatus {
@@ -4880,13 +4887,26 @@ export function forgetSpeech(): Promise<{ ok: true } | SpeechRefusal> {
 
 export type SpeechText = { ok: true; text: string } | SpeechRefusal;
 
+/** The first hints that make a short header, since a proxy may refuse 8 KB. The Daemon uses 50 characters of each and
+ *  1,000 in all. */
+function hintHeader(hints: string[]): string {
+  let header = "";
+  for (const hint of hints) {
+    // Without half characters, as a cut label can end in: encoding throws on one.
+    const next = `${header}${header && "%0A"}${encodeURIComponent(hint.slice(0, 100).replace(/\p{Surrogate}/gu, ""))}`;
+    if (next.length > 4000) break;
+    header = next;
+  }
+  return header;
+}
+
 /** `hints` are words to expect, such as names. The Daemon refuses it once `provider` is not the connected one. */
 export function transcribeSpeech(wav: Blob, hints: string[], provider: string): Promise<SpeechText> {
   return askSpeech("/api/speech/transcriptions", {
     method: "POST",
     headers: {
       "Content-Type": "audio/wav",
-      "AoE-Speech-Hints": encodeURIComponent(hints.join("\n")),
+      "AoE-Speech-Hints": hintHeader(hints),
       "AoE-Speech-Provider": provider,
     },
     body: wav,

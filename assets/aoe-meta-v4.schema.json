@@ -52,24 +52,51 @@
         "primitive_schema_version",
         "handles"
       ],
-      "if": {
-        "properties": {
-          "handles": {
-            "contains": {
-              "const": "monitor"
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "handles": {
+                "contains": {
+                  "const": "monitor"
+                }
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "handles": {
+                "contains": {
+                  "const": "background_task"
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "primitive_schema_version": {
+                "const": 3
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "handles": {
+                "items": {
+                  "not": {
+                    "enum": [
+                      "rate_limit",
+                      "turn_error"
+                    ]
+                  }
+                }
+              }
             }
           }
         }
-      },
-      "then": {
-        "properties": {
-          "handles": {
-            "contains": {
-              "const": "background_task"
-            }
-          }
-        }
-      }
+      ]
     },
     "Primitive": {
       "description": "A primitive a proxy may claim in its hello.",
@@ -81,6 +108,8 @@
         "wakeup",
         "monitor",
         "background_task",
+        "rate_limit",
+        "turn_error",
         "workflow_run"
       ]
     },
@@ -200,6 +229,27 @@
               "type": "null"
             }
           ]
+        },
+        "rate_limit": {
+          "description": "Read on any update kind, live only, and also on an `ephemeral` frame.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RateLimit"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "turn_error": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TurnError"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "additionalProperties": false,
@@ -225,6 +275,12 @@
                 "type": "null"
               }
             ]
+          },
+          "rate_limit": {
+            "type": "null"
+          },
+          "turn_error": {
+            "type": "null"
           }
         }
       },
@@ -553,6 +609,87 @@
         }
       },
       "additionalProperties": false
+    },
+    "RateLimit": {
+      "description": "One quota window's state. `resets_at` is an RFC 3339 time; overage `allowed` means extra\nusage keeps serving turns, so the window does not park one.",
+      "type": "object",
+      "properties": {
+        "status": {
+          "$ref": "#/$defs/RateLimitStatus"
+        },
+        "resets_at": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "window": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 64
+        },
+        "overage": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OverageStatus"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "status"
+      ]
+    },
+    "RateLimitStatus": {
+      "type": "string",
+      "enum": [
+        "allowed",
+        "warning",
+        "rejected"
+      ]
+    },
+    "OverageStatus": {
+      "type": "string",
+      "enum": [
+        "allowed",
+        "rejected"
+      ]
+    },
+    "TurnError": {
+      "description": "Why the current turn is about to fail, sent before the `session/prompt` error.",
+      "type": "object",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/TurnErrorKind"
+        },
+        "message": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "kind"
+      ]
+    },
+    "TurnErrorKind": {
+      "type": "string",
+      "enum": [
+        "rate_limit",
+        "billing",
+        "auth_required",
+        "overloaded",
+        "server_error",
+        "other"
+      ]
     },
     "ToolPresentationV3": {
       "description": "A tool card header. `icon` is a name; a client draws its default icon for\none it does not know.",

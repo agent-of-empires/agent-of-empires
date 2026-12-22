@@ -3784,7 +3784,8 @@ describe("server queue", () => {
       serverQueue.set("f1", row("f1", "failing"));
       const result = await sendNow("f1", () => promptFailures.set("failing", status));
       expect(result.current.state.interactionError?.message).toBe(error);
-      expect(result.current.state.optimisticRows.filter((r) => r.notSent || r.unconfirmed)).toEqual([]);
+      expect(result.current.state.optimisticRows).toEqual([]);
+      expect(result.current.state.queuedPrompts.map((q) => q.id)).toEqual(["f1"]);
       await act(() => result.current.sendPrompt("next"));
       expect(result.current.state.interactionError).toBeNull();
     });

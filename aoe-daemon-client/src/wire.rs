@@ -24,6 +24,26 @@ pub struct FreeTextOptionsWire {
     pub labels: Vec<String>,
 }
 
+/// How a user signs the agent in.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SignInWire {
+    pub command: String,
+    pub api_key_env: String,
+    /// Replaces `command` in a sandboxed session.
+    pub sandbox_command: Option<String>,
+}
+
+/// A hint shown for a startup error whose message contains `match`, ignoring case.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct StartupErrorHintWire {
+    #[serde(rename = "match")]
+    pub pattern: String,
+    pub title: String,
+    /// Plain text.
+    pub body: String,
+    pub docs_url: Option<String>,
+}
+
 /// The client-facing agent profile, sent on each session as `agent_profile`.
 /// The fullscreen probe declaration, lifecycle and one-shot banner patterns are not part of it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -58,6 +78,10 @@ pub struct AgentProfileWire {
     pub free_text_options: Option<FreeTextOptionsWire>,
     /// Result of the profile's fullscreen probe, evaluated by the daemon.
     pub fullscreen: bool,
+    /// Without a reset time, the usage-limit banner quotes the agent's own status.
+    pub use_agent_wording: bool,
+    pub sign_in: Option<SignInWire>,
+    pub startup_error_hints: Vec<StartupErrorHintWire>,
 }
 
 impl Default for AgentProfileWire {
@@ -87,6 +111,9 @@ impl Default for AgentProfileWire {
             mobile_monitor_only: Default::default(),
             free_text_options: Default::default(),
             fullscreen: Default::default(),
+            use_agent_wording: true,
+            sign_in: Default::default(),
+            startup_error_hints: Default::default(),
         }
     }
 }
@@ -1044,6 +1071,54 @@ pub struct RestartOutcome {
     /// The declared command that reopens `prior_session_id` in the agent, when one is declared.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_command: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestartAllBody {
+    pub profile: Option<String>,
+    pub parallel: usize,
+    pub size: Option<TerminalSize>,
+    pub caller: Option<RestartAllCaller>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestartAllCaller {
+    pub context: String,
+    pub pane: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RestartAllOutcome {
+    pub profile: String,
+    pub skipped_caller: Option<String>,
+    pub targets: Vec<RestartAllTarget>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RestartAllTarget {
+    pub id: String,
+    pub title: String,
+    pub outcome: RestartAllTargetOutcome,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum RestartAllTargetOutcome {
+    Restarted {
+        generation: u64,
+        prior_session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume_command: Option<String>,
+    },
+    Skipped,
+    Failed {
+        code: String,
+        resume_session_id: Option<String>,
+    },
+    NotAttempted,
+    Unconfirmed,
 }
 
 #[derive(Debug, Clone, Serialize)]

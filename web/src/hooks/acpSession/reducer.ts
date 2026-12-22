@@ -11,6 +11,7 @@ import {
   mergeSnapshotRows,
   handoffKey,
   isLabelled,
+  putBackKey,
   labelFailedHandoff,
   landedNotSent,
   patchServerRow,
@@ -83,7 +84,14 @@ export type Action =
   /** Removes a Not sent or Not confirmed row. A Not confirmed prompt's server row still shows if it lands. */
   /** `attempt`: the `promptSeq` of the row whose Dismiss was clicked, unset for a row only this browser has.
    *  `browserLabel`: set when that row showed this browser's label, as `ActivityRow.browserLabel`. */
-  | { kind: "dismiss_labelled_prompt"; id: string; attempt: number | undefined; browserLabel?: number | null }
+  | {
+      kind: "dismiss_labelled_prompt";
+      id: string;
+      attempt: number | undefined;
+      browserLabel?: number | null;
+      /** Put back: the attempt's server row goes too, labelled or not. */
+      remove?: true;
+    }
   | {
       kind: "error";
       message: string;
@@ -523,11 +531,8 @@ export function reducer(state: AcpState, action: Action): AcpState {
         ),
         dismissedLabels: state.dismissedLabels.concat(
           state.activity
-            .filter(
-              (r) =>
-                r.id === action.id && r.promptSeq === action.attempt && action.attempt !== undefined && isLabelled(r),
-            )
-            .map(handoffKey),
+            .filter((r) => r.id === action.id && r.promptSeq === action.attempt && action.attempt !== undefined)
+            .flatMap((r) => [...(isLabelled(r) ? [handoffKey(r)] : []), ...(action.remove ? [putBackKey(r)] : [])]),
         ),
       };
     case "mark_prompt_not_sent":

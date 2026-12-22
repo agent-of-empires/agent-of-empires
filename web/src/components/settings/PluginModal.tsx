@@ -94,6 +94,30 @@ export function ModalSection({
   );
 }
 
+/** Capabilities to approve. A name that does not say what it allows gets a line, worded as `capability_note` in Rust. */
+export function CapabilityList({
+  label,
+  capabilities,
+  testId,
+}: {
+  label: string;
+  capabilities: string[];
+  testId: string;
+}) {
+  if (capabilities.length === 0) return null;
+  return (
+    <ModalSection label={label} warn testId={testId}>
+      <p className="text-meta text-status-warning">{capabilities.join(", ")}</p>
+      {capabilities.includes("speech.input") && (
+        <p className="mt-1 text-meta text-text-secondary">
+          speech.input: while one of its pages is open, it can start your microphone without a press. The sound goes to
+          your Speech server; the plugin gets the text.
+        </p>
+      )}
+    </ModalSection>
+  );
+}
+
 export function BuildSteps({ steps, testId }: { steps: string[]; testId: string }) {
   return <Commands label="Build commands (run as you, unsandboxed)" commands={steps} testId={testId} />;
 }

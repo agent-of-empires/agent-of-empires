@@ -360,6 +360,7 @@ pub struct LoggingConfig {
     #[setting(
         label = "Max size MiB",
         widget = "number",
+        unit = "mib",
         restart,
         min = 0,
         global_only,
@@ -372,6 +373,7 @@ pub struct LoggingConfig {
     #[setting(
         label = "Keep",
         widget = "number",
+        unit = "files",
         restart,
         min = 0,
         global_only,
@@ -545,7 +547,14 @@ pub struct AcpConfig {
     /// Per-session retention cap on acp events. 0 = unlimited (default);
     /// set a non-zero value to bound disk usage on long-running sessions.
     #[serde(default = "default_replay_events")]
-    #[setting(label = "Keep the last", widget = "number", min = 0)]
+    #[setting(
+        label = "Keep the last",
+        widget = "number",
+        unit = "events",
+        zero = "unlimited",
+        on_default = 10000,
+        min = 0
+    )]
     pub replay_events: u32,
     /// Override Node.js binary location. Empty resolves via
     /// AOE_ACP_NODE then PATH then the bundled fallback.
@@ -608,6 +617,7 @@ pub struct AcpConfig {
     #[setting(
         label = "Remind at",
         widget = "number",
+        unit = "percent",
         min = 1,
         max = 99,
         validate = "range:1:99",
@@ -634,6 +644,7 @@ pub struct AcpConfig {
     #[setting(
         label = "Hide banners after",
         widget = "number",
+        unit = "seconds",
         min = 1,
         max = 2147483,
         validate = "range:1:2147483"
@@ -666,6 +677,8 @@ pub struct AcpConfig {
     #[setting(
         label = "Cancel a stuck reply after",
         widget = "number",
+        unit = "seconds",
+        zero = "off",
         min = 0,
         advanced,
         summary = "If the Agent goes quiet mid-reply with nothing running, AoE cancels the turn so you can carry on."
@@ -682,6 +695,8 @@ pub struct AcpConfig {
     #[setting(
         label = "Stop Idle Structured view Sessions after",
         widget = "number",
+        unit = "seconds",
+        zero = "off",
         min = 0,
         web_tab = "idle-and-sleep",
         summary = "In seconds; 0 never stops them. Stopping frees the Agent's memory, and it starts again when you send a message."
@@ -1268,6 +1283,7 @@ pub struct SessionConfig {
     #[setting(
         label = "Narrow layout below this width",
         widget = "number",
+        unit = "columns",
         min = 0,
         max = 1000,
         validate = "range:0:1000",
@@ -1282,6 +1298,7 @@ pub struct SessionConfig {
     #[setting(
         label = "Paired terminal share of the split (%)",
         widget = "number",
+        unit = "percent",
         min = 1,
         max = 99,
         validate = "range:1:99",
@@ -1296,6 +1313,8 @@ pub struct SessionConfig {
     #[setting(
         label = "Split only when at least this wide",
         widget = "number",
+        unit = "columns",
+        zero = "off",
         min = 0,
         max = 1000,
         validate = "range:0:1000",
@@ -1310,6 +1329,8 @@ pub struct SessionConfig {
     #[setting(
         label = "Split only when at least this tall",
         widget = "number",
+        unit = "rows",
+        zero = "off",
         min = 0,
         max = 1000,
         validate = "range:0:1000",
@@ -1658,6 +1679,7 @@ pub struct SessionConfig {
     #[setting(
         label = "Snooze for",
         widget = "number",
+        unit = "minutes",
         min = 1,
         max = 43200,
         validate = "range:1:43200",
@@ -1675,6 +1697,9 @@ pub struct SessionConfig {
     #[setting(
         label = "Conversation lookup threads",
         widget = "number",
+        unit = "sessions",
+        zero = "default",
+        on_default = 50,
         restart,
         min = 0,
         global_only,
@@ -1726,6 +1751,8 @@ pub struct SessionConfig {
     #[setting(
         label = "Purge after",
         widget = "number",
+        unit = "minutes",
+        zero = "forever",
         min = 0,
         max = 5256000,
         validate = "range:0:5256000",
@@ -1747,6 +1774,9 @@ pub struct SessionConfig {
     #[setting(
         label = "Stop Idle Terminal view Sessions after",
         widget = "number",
+        unit = "seconds",
+        zero = "off",
+        on_default = 3600,
         min = 0,
         category = "Interaction",
         web_tab = "idle-and-sleep",
@@ -1780,6 +1810,7 @@ pub struct SessionConfig {
     #[setting(
         label = "Let the computer sleep after",
         widget = "number",
+        unit = "minutes",
         min = 0,
         max = 240,
         validate = "range:0:240",
@@ -2599,6 +2630,7 @@ pub struct DiffConfig {
     #[setting(
         label = "Lines around each change",
         widget = "number",
+        unit = "lines",
         min = 0,
         summary = "The Web dashboard always shows 3."
     )]
@@ -2701,6 +2733,7 @@ pub struct WebConfig {
     #[setting(
         label = "Wait before notifying",
         widget = "number",
+        unit = "seconds",
         min = 0,
         max = 600,
         validate = "range:0:600",
@@ -3147,6 +3180,9 @@ pub struct ThemeConfig {
     #[setting(
         label = "Highlight Sessions that just finished",
         widget = "number",
+        unit = "minutes",
+        zero = "off",
+        on_default = 5,
         min = 0,
         tui_only,
         web_tab = "layout",
@@ -4043,11 +4079,14 @@ pub struct SystemdSettings {
     )]
     pub memory_max: Option<String>,
 
-    /// Per-session task cap. 0 means unlimited.
+    /// Per-session task cap. 0 sets none, so systemd's default `TasksMax` applies.
     #[serde(default)]
     #[setting(
         label = "Limit processes per Session",
         widget = "number",
+        unit = "processes",
+        zero = "default",
+        on_default = 4096,
         restart,
         min = 0,
         max = 4194304,

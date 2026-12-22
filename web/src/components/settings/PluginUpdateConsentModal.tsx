@@ -1,6 +1,6 @@
 import type { PluginUpdateChangelog, PluginUpdateConsent } from "../../lib/api";
 import { agentIntegrationDetails, displayAgentText } from "./agentIntegrationDetails";
-import { BuildSteps, ModalActions, ModalSection, PluginModal, PluginUiDisclosure } from "./PluginModal";
+import { BuildSteps, CapabilityList, ModalActions, ModalSection, PluginModal, PluginUiDisclosure } from "./PluginModal";
 
 interface Props {
   /** The access disclosure, or null for a safe version bump (changelog only). */
@@ -77,10 +77,12 @@ export function PluginUpdateConsentModal({
           {consent.replaced_files.join(", ")}
         </ModalSection>
       )}
-      {consent && consent.added_capabilities.length > 0 && (
-        <ModalSection label="New capabilities" warn testId="plugin-update-added-caps">
-          {consent.added_capabilities.join(", ")}
-        </ModalSection>
+      {consent && (
+        <CapabilityList
+          label="New capabilities"
+          capabilities={consent.added_capabilities}
+          testId="plugin-update-added-caps"
+        />
       )}
 
       {consent && consent.removed_capabilities.length > 0 && (

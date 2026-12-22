@@ -268,6 +268,26 @@ test.describe("Plugin pages (#4460)", () => {
     await expect(page.getByTestId("sidebar-drawer-scrim")).toBeHidden();
   });
 
+  test("many pages leave the Sessions and the footer reachable in a short phone drawer", async ({ page }) => {
+    const pages = Array.from({ length: 8 }, (_, i) => ({ ...PAGE, id: `p${i}`, title: `Page ${i}` }));
+    await mockApis(page, pages);
+    await page.setViewportSize({ width: 390, height: 320 });
+    await page.goto("/session/sess-a");
+    await page.getByTestId("topbar-menu").click();
+    const settings = page.getByRole("button", { name: "Settings", exact: true });
+    const last = page.getByRole("navigation", { name: "Plugin pages" }).getByRole("button", { name: "Page 7" });
+    const session = page.getByRole("link", { name: /Ethiopians/ });
+    await expect(settings).toBeInViewport({ ratio: 1 });
+    expect((await last.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+    for (const target of [last, session]) {
+      await target.scrollIntoViewIfNeeded();
+      await expect(target).toBeInViewport({ ratio: 1 });
+      // Not covered by the footer: a real click would land on it.
+      await target.click({ trial: true });
+    }
+    await expect(settings).toBeInViewport({ ratio: 1 });
+  });
+
   test("a sidebar page is a sidebar row on a wide screen and a drawer row on a phone; a header page stays in the header", async ({
     page,
   }) => {
@@ -324,6 +344,16 @@ test.describe("Plugin pages (#4460)", () => {
     await expect(sidebarRow).toBeVisible();
     await expect(sidebarRow).toBeFocused();
     await expect(headerStats).toHaveCount(0);
+
+    // The same holds for a page that is not the open one.
+    await page.goto("/session/sess-a");
+    await sidebarRow.focus();
+    await page.keyboard.press("ControlOrMeta+b");
+    await expect(sidebarRow).toBeHidden();
+    await expect(headerStats).toBeFocused();
+    await page.keyboard.press("ControlOrMeta+b");
+    await sidebarRow.click();
+    await expect(page.getByTestId("plugin-page-frame")).toBeVisible();
 
     // An open sidebar becomes the phone's pushed drawer, and its scrim covers Show sessions.
     await banner.getByRole("button", { name: "Toggle sidebar" }).click();
@@ -581,6 +611,7 @@ test.describe("Plugin pages (#4460)", () => {
           headerTabs: true,
           inlineMedia: true,
           workerRequests: true,
+          speech: false,
         },
       },
       { aoeBridge: 1, event: "theme", data: { appearance: "light", cssVars: { "--color-surface-900": "#ffffff" } } },

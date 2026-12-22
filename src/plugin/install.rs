@@ -823,6 +823,14 @@ fn ui_views(ui: &[UiContribution]) -> Vec<UiView> {
         .collect()
 }
 
+/// What approving a capability allows, where its name does not say so. `CapabilityList` in the web dashboard says the
+/// same.
+pub fn capability_note(id: &str) -> Option<&'static str> {
+    (id == "speech.input").then_some(
+        "While one of its pages is open, it can start your microphone without a press. The sound goes to your Speech server; the plugin gets the text.",
+    )
+}
+
 /// The command a page's terminal view runs, quoted so that its arguments can be told apart.
 pub fn terminal_command(ui: &UiContribution) -> Option<String> {
     let shown: Vec<_> = ui
@@ -4804,7 +4812,7 @@ mod tests {
                 proxy: AcpProxy {
                     command: "bin/proxy".into(),
                     protocol_version: 2,
-                    primitive_schema_version: 3,
+                    primitive_schema_version: 4,
                 },
                 adapter: Some(AcpAdapter {
                     upstream_package: "@acme/helper-acp".into(),

@@ -663,7 +663,7 @@ mod tests {
              [agent_integrations.acp]\nid = \"{acp_id}\"\naliases = [{}]\n\
              display_name = \"Acp\"\nfailure_policy = \"refuse\"\n\
              [agent_integrations.acp.proxy]\ncommand = \"bin/proxy\"\n\
-             protocol_version = 2\nprimitive_schema_version = 3\n\
+             protocol_version = 2\nprimitive_schema_version = 4\n\
              [agent_integrations.acp.env]\nallowlist = [\"ZZ_KEY\", \"LD_PRELOAD\"]\n",
             aliases.join(", ")
         )
