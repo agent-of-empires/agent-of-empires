@@ -14,6 +14,8 @@ pub(crate) fn forget_publication(conn: &Connection, provider_id: &str) -> rusqli
         "suggestion_stale",
         "suggestion_items",
         "suggestion_providers",
+        "work_item_changes",
+        "work_items",
     ] {
         tx.execute(
             &format!("DELETE FROM {table} WHERE provider_id = ?1"),
@@ -111,21 +113,23 @@ pub(super) fn load_items(
     profile: &str,
     provider: &Provider,
 ) -> anyhow::Result<Vec<Suggestion>> {
+    let Some(spec) = &provider.spec else {
+        return Ok(Vec::new());
+    };
     let overrides = overrides(conn, profile, &provider.id)?;
     let rows: Vec<String> = conn
         .prepare(
             "SELECT item_json FROM suggestion_items
              WHERE profile = ?1 AND provider_id = ?2 AND spec_hash = ?3 ORDER BY position",
         )?
-        .query_map(
-            params![profile, provider.id, spec_hash(&provider.spec)],
-            |row| row.get(0),
-        )?
+        .query_map(params![profile, provider.id, spec_hash(spec)], |row| {
+            row.get(0)
+        })?
         .collect::<Result<_, _>>()?;
     let mut items = Vec::with_capacity(rows.len());
     for row in rows {
         let item: Suggestion = serde_json::from_str(&row)?;
-        if effective_enabled(&provider.spec, &overrides, &item.criterion) {
+        if effective_enabled(spec, &overrides, &item.criterion) {
             items.push(item);
         }
     }
@@ -138,11 +142,14 @@ pub(crate) fn find_item(
     provider: &Provider,
     id: &str,
 ) -> anyhow::Result<Option<Suggestion>> {
+    let Some(spec) = &provider.spec else {
+        return Ok(None);
+    };
     let stored: Option<String> = conn
         .query_row(
             "SELECT item_json FROM suggestion_items
              WHERE profile = ?1 AND provider_id = ?2 AND item_id = ?3 AND spec_hash = ?4",
-            params![profile, provider.id, id, spec_hash(&provider.spec)],
+            params![profile, provider.id, id, spec_hash(spec)],
             |row| row.get(0),
         )
         .optional()?;
@@ -151,7 +158,7 @@ pub(crate) fn find_item(
     };
     let item: Suggestion = serde_json::from_str(&stored)?;
     let overrides = overrides(conn, profile, &provider.id)?;
-    Ok(effective_enabled(&provider.spec, &overrides, &item.criterion).then_some(item))
+    Ok(effective_enabled(spec, &overrides, &item.criterion).then_some(item))
 }
 
 /// Whether `origin` names an active provider's live, non-stale item in the
@@ -275,6 +282,214 @@ fn interleave(lists: Vec<Vec<Value>>) -> Vec<Value> {
     }
 }
 
+/// A provider's work-source override in this profile.
+pub fn set_work_source(
+    conn: &Connection,
+    profile: &str,
+    provider_id: &str,
+    source_id: &str,
+    enabled: bool,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO work_source_overrides (profile, provider_id, source_id, enabled)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (profile, provider_id, source_id) DO UPDATE SET enabled = ?4",
+        params![profile, provider_id, source_id, enabled as i32],
+    )?;
+    Ok(())
+}
+
+/// The profile's switches for one provider's work sources; a source without a
+/// row follows the manifest default.
+pub(super) fn work_overrides(
+    conn: &Connection,
+    profile: &str,
+    provider_id: &str,
+) -> rusqlite::Result<HashMap<String, bool>> {
+    conn.prepare(
+        "SELECT source_id, enabled FROM work_source_overrides
+         WHERE profile = ?1 AND provider_id = ?2",
+    )?
+    .query_map(params![profile, provider_id], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? != 0))
+    })?
+    .collect()
+}
+
+/// What a caller asked the work feed for. `since` selects change rows as well
+/// as items newer than that cursor; `due_before` does not apply to changes,
+/// which carry no due date.
+#[derive(Debug, Default, Clone)]
+pub struct WorkFilter {
+    pub source: Option<String>,
+    pub kind: Option<String>,
+    pub state: Option<WorkState>,
+    pub repo: Option<String>,
+    pub due_before: Option<i64>,
+    pub since: Option<i64>,
+}
+
+impl WorkFilter {
+    fn matches(&self, item: &WorkItem) -> bool {
+        self.source.as_ref().is_none_or(|s| *s == item.source_id)
+            && self.kind.as_ref().is_none_or(|k| *k == item.kind)
+            && self.state.as_ref().is_none_or(|s| *s == item.state)
+            && self
+                .repo
+                .as_ref()
+                .is_none_or(|r| Some(r) == item.repo.as_ref())
+            && self
+                .due_before
+                .is_none_or(|due| item.due_at.is_some_and(|at| at <= due))
+    }
+}
+
+/// The profile's work feed: the declared sources, the items the filter matches,
+/// and the cursor a caller reads changes from.
+pub fn work_feed(
+    conn: &Connection,
+    profile: &str,
+    providers: &[Provider],
+    filter: &WorkFilter,
+) -> anyhow::Result<Value> {
+    let prefs = provider_prefs(conn, profile)?;
+    let mut sources = Vec::new();
+    let mut enabled: HashMap<(String, String), bool> = HashMap::new();
+    for provider in providers {
+        let Some(spec) = &provider.work_sources else {
+            continue;
+        };
+        let overrides = work_overrides(conn, profile, &provider.id)?;
+        let provider_on = prefs
+            .get(&provider.id)
+            .map_or(default_enabled(&provider.id), |(on, _)| *on);
+        for source in &spec.sources {
+            let on = provider_on && work_effective_enabled(spec, &overrides, &source.source_id);
+            enabled.insert((provider.id.clone(), source.source_id.clone()), on);
+            sources.push(json!({
+                "provider_id": provider.id,
+                "provider_name": provider.name,
+                "source_id": source.source_id,
+                "label": source.label,
+                "description": source.description,
+                "enabled": on,
+            }));
+        }
+    }
+
+    let rows: Vec<(String, String, String, i64, String)> = conn
+        .prepare(
+            "SELECT provider_id, source_id, item_json, seq, spec_hash FROM work_items
+             WHERE profile = ?1 ORDER BY seq DESC",
+        )?
+        .query_map([profile], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        })?
+        .collect::<Result<_, _>>()?;
+    let mut items = Vec::new();
+    for (provider_id, source_id, stored, seq, hash) in rows {
+        let Some(provider) = providers.iter().find(|p| p.id == provider_id) else {
+            continue;
+        };
+        let Some(spec) = &provider.work_sources else {
+            continue;
+        };
+        if hash != spec_hash(spec)
+            || !enabled
+                .get(&(provider_id.clone(), source_id))
+                .copied()
+                .unwrap_or(false)
+        {
+            continue;
+        }
+        let item: WorkItem = serde_json::from_str(&stored)?;
+        if !filter.matches(&item) || filter.since.is_some_and(|since| seq <= since) {
+            continue;
+        }
+        let mut value = serde_json::to_value(&item)?;
+        value["provider_id"] = json!(provider_id);
+        value["provider_name"] = json!(provider.name);
+        value["seq"] = json!(seq);
+        items.push(value);
+    }
+
+    let mut out = json!({
+        "sources": sources,
+        "items": items,
+        "cursor": cursor(conn, profile)?,
+    });
+    if let Some(since) = filter.since {
+        out["changes"] = json!(changes(
+            conn,
+            profile,
+            &enabled,
+            filter.source.as_deref(),
+            since
+        )?);
+    }
+    Ok(out)
+}
+
+pub(super) fn cursor(conn: &Connection, profile: &str) -> rusqlite::Result<i64> {
+    Ok(conn
+        .query_row(
+            "SELECT seq FROM work_item_cursors WHERE profile = ?1",
+            [profile],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or(0))
+}
+
+fn changes(
+    conn: &Connection,
+    profile: &str,
+    enabled: &HashMap<(String, String), bool>,
+    source: Option<&str>,
+    since: i64,
+) -> anyhow::Result<Vec<Value>> {
+    let rows: Vec<(String, String, String, i64, String)> = conn
+        .prepare(
+            "SELECT provider_id, source_id, item_id, seq, change FROM work_item_changes
+             WHERE profile = ?1 AND seq > ?2 ORDER BY seq",
+        )?
+        .query_map(params![profile, since], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        })?
+        .collect::<Result<_, _>>()?;
+    let mut out = Vec::new();
+    for (provider_id, source_id, item_id, seq, change) in rows {
+        if source.is_some_and(|wanted| wanted != source_id)
+            || !enabled
+                .get(&(provider_id.clone(), source_id.clone()))
+                .copied()
+                .unwrap_or(false)
+        {
+            continue;
+        }
+        out.push(json!({
+            "provider_id": provider_id,
+            "source_id": source_id,
+            "item_id": item_id,
+            "change": change,
+            "seq": seq,
+        }));
+    }
+    Ok(out)
+}
+
 pub fn snapshot(conn: &Connection, profile: &str, providers: &[Provider]) -> anyhow::Result<Value> {
     let dismissals: HashMap<(String, String), String> = conn
         .prepare(LIVE_DISMISSALS_SQL)?
@@ -309,16 +524,18 @@ pub fn snapshot(conn: &Connection, profile: &str, providers: &[Provider]) -> any
                 Some((None, _)) => "ok",
                 Some((Some(_), _)) => "error",
             },
-            "sources": provider.spec.sources.iter().map(|s| json!({
-                "criterion": s.criterion,
-                "label": s.label,
-                "description": s.description,
-                "variables": s.variables,
-                "enabled": effective_enabled(&provider.spec, &overrides, &s.criterion),
-            })).collect::<Vec<_>>(),
+            "sources": provider.spec.iter().flat_map(|spec| {
+                spec.sources.iter().map(|s| json!({
+                    "criterion": s.criterion,
+                    "label": s.label,
+                    "description": s.description,
+                    "variables": s.variables,
+                    "enabled": effective_enabled(spec, &overrides, &s.criterion),
+                }))
+            }).collect::<Vec<_>>(),
             "checks": load_checks(conn, profile, &provider.id)?,
         });
-        if provider.spec.uses_agent {
+        if provider.spec.as_ref().is_some_and(|spec| spec.uses_agent) {
             entry["uses_agent"] = json!(true);
         }
         if let Some((error, updated_at)) = status {
@@ -600,7 +817,7 @@ mod tests {
         let conn = store();
         let new = || {
             let mut p = provider();
-            p.spec.sources[0].label = "Renamed".into();
+            p.spec.as_mut().unwrap().sources[0].label = "Renamed".into();
             p
         };
         publish(&conn, "p", &[item("a", "assigned")]);
@@ -619,12 +836,167 @@ mod tests {
             &conn,
             "p",
             "acme.github",
-            &new().spec,
+            new().spec.as_ref().unwrap(),
             aoe_plugin_api::API_VERSION,
             &json!({ "items": [item("a", "assigned")] }),
         )
         .unwrap();
         assert_eq!(ids(&snapshot(&conn, "p", &[new()]).unwrap()), ["a"]);
+    }
+
+    #[test]
+    fn work_feed_honours_source_switches_and_filters() {
+        let conn = store();
+        let p = work_provider();
+        conn.execute(
+            "INSERT INTO suggestion_provider_prefs (profile, provider_id, enabled) VALUES ('p', 'acme.github', 1)",
+            [],
+        )
+        .unwrap();
+        let feed = |filter: &WorkFilter| work_feed(&conn, "p", &[work_provider()], filter).unwrap();
+        let result = publish_work(&conn, "p", &[work_item("issues", "1")]);
+        assert_eq!(result["accepted"], 1);
+        // `prs` defaults off, so its items are not stored.
+        let result = publish_work(
+            &conn,
+            "p",
+            &[work_item("issues", "1"), work_item("prs", "9")],
+        );
+        assert_eq!(result["accepted"], 1);
+        assert_eq!(result["dropped"], 1);
+        assert_eq!(
+            feed(&WorkFilter::default())["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(feed(&WorkFilter::default())["changes"].is_null());
+
+        set_work_source(&conn, "p", "acme.github", "prs", true).unwrap();
+        let mut pr = work_item("prs", "9");
+        pr.kind = "pr".into();
+        pr.state = WorkState::InProgress;
+        pr.due_at = Some(100);
+        publish_work(&conn, "p", &[work_item("issues", "1"), pr]);
+        assert_eq!(
+            feed(&WorkFilter::default())["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        for (filter, expected) in [
+            (
+                WorkFilter {
+                    source: Some("prs".into()),
+                    ..Default::default()
+                },
+                vec!["9"],
+            ),
+            (
+                WorkFilter {
+                    kind: Some("pr".into()),
+                    ..Default::default()
+                },
+                vec!["9"],
+            ),
+            (
+                WorkFilter {
+                    state: Some(WorkState::Todo),
+                    ..Default::default()
+                },
+                vec!["1"],
+            ),
+            (
+                WorkFilter {
+                    repo: Some("other/repo".into()),
+                    ..Default::default()
+                },
+                vec![],
+            ),
+            (
+                WorkFilter {
+                    due_before: Some(99),
+                    ..Default::default()
+                },
+                vec![],
+            ),
+            (
+                WorkFilter {
+                    due_before: Some(100),
+                    ..Default::default()
+                },
+                vec!["9"],
+            ),
+        ] {
+            let ids: Vec<String> = feed(&filter)["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|i| i["item_id"].as_str().unwrap().to_string())
+                .collect();
+            assert_eq!(ids, expected, "{filter:?}");
+        }
+        assert!(
+            work_feed(&conn, "other", &[p], &WorkFilter::default()).unwrap()["items"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn work_feed_reports_changes_after_a_cursor() {
+        let conn = store();
+        let p = work_provider();
+        conn.execute(
+            "INSERT INTO suggestion_provider_prefs (profile, provider_id, enabled) VALUES ('p', 'acme.github', 1)",
+            [],
+        )
+        .unwrap();
+        publish_work(
+            &conn,
+            "p",
+            &[work_item("issues", "1"), work_item("issues", "2")],
+        );
+        let first = work_feed(&conn, "p", &[work_provider()], &WorkFilter::default()).unwrap();
+        let cursor = first["cursor"].as_i64().unwrap();
+        assert_eq!(cursor, 2);
+
+        let mut moved = work_item("issues", "1");
+        moved.state = WorkState::Done;
+        publish_work(&conn, "p", &[moved]);
+        let feed = work_feed(
+            &conn,
+            "p",
+            &[p],
+            &WorkFilter {
+                since: Some(cursor),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let changes: Vec<(&str, &str)> = feed["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| {
+                (
+                    c["item_id"].as_str().unwrap(),
+                    c["change"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(changes, [("1", "state_changed"), ("2", "closed")]);
+        let items: Vec<&str> = feed["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["item_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(items, ["1"]);
+        assert!(feed["cursor"].as_i64().unwrap() > cursor);
     }
 
     #[test]

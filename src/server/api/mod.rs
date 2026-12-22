@@ -119,11 +119,11 @@ pub use skills::{
 };
 pub use suggestions::{
     delete_suggestion_mapping, delete_suggestion_preset, dismiss_suggestion,
-    get_suggestion_presets, get_suggestions, list_suggestion_mappings, list_suggestion_projects,
-    patch_suggestion_prefs, prepare_suggestion, push_suggestion, put_suggestion_auto_start,
-    put_suggestion_mapping, put_suggestion_preset, refresh_suggestions, run_suggestion_checks,
-    run_suggestion_fix, start_suggestion, start_suggestions, undismiss_suggestion,
-    update_suggestion_source, StartBody,
+    get_suggestion_presets, get_suggestions, get_work_sources, list_suggestion_mappings,
+    list_suggestion_projects, patch_suggestion_prefs, prepare_suggestion, push_suggestion,
+    put_suggestion_auto_start, put_suggestion_mapping, put_suggestion_preset, refresh_suggestions,
+    run_suggestion_checks, run_suggestion_fix, start_suggestion, start_suggestions,
+    undismiss_suggestion, update_suggestion_source, StartBody,
 };
 pub(crate) use suggestions::{push_agent_suggestion, spawn_auto_start};
 

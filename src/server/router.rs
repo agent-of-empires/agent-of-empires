@@ -452,6 +452,7 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             get(api::serve_plugin_page_file),
         )
         .route("/api/suggestions", get(api::get_suggestions))
+        .route("/api/work-sources", get(api::get_work_sources))
         .route(
             "/api/suggestions/refresh",
             post(api::refresh_suggestions).layer(read_only.clone()),

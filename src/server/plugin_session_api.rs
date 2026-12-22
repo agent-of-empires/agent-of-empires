@@ -1832,6 +1832,7 @@ mod tests {
             deep_link_pages: Default::default(),
             ui_generation: 1,
             suggestions_spec: None,
+            work_sources: None,
         }
     }
 

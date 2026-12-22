@@ -23,8 +23,9 @@ pub use manifest::{
     PROVIDER_CALL_MAX_TIMEOUT_MS, PROVIDER_CALL_METHOD_PREFIX,
 };
 pub use suggestions::{
-    CheckStatus, SetChecks, SetSuggestions, SetupCheck, Suggestion, SuggestionDraft, SuggestionFix,
-    SuggestionSource, SuggestionsError, SuggestionsSpec,
+    CheckStatus, SetChecks, SetSuggestions, SetWorkItems, SetupCheck, Suggestion, SuggestionDraft,
+    SuggestionFix, SuggestionSource, SuggestionsError, SuggestionsSpec, WorkFacet, WorkItem,
+    WorkLink, WorkSource, WorkSourceMetadata, WorkSourcesSpec, WorkState,
 };
 
 pub use mcp::{

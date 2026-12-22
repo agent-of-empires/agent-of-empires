@@ -2,6 +2,28 @@
 
 use super::*;
 
+/// The enabled state of one provider's work sources: only what is declared,
+/// with the manifest default unless the profile switched it.
+pub(crate) fn work_sources(
+    conn: &Connection,
+    profile: &str,
+    provider_id: &str,
+    spec: &WorkSourcesSpec,
+) -> Result<Value, DispatchError> {
+    let overrides = work_overrides(conn, profile, provider_id).map_err(db_error)?;
+    let sources: Vec<Value> = spec
+        .sources
+        .iter()
+        .map(|s| {
+            json!({
+                "source_id": s.source_id,
+                "enabled": work_effective_enabled(spec, &overrides, &s.source_id),
+            })
+        })
+        .collect();
+    Ok(json!({ "sources": sources }))
+}
+
 pub(crate) fn sources(
     conn: &Connection,
     profile: &str,
@@ -369,6 +391,258 @@ fn is_http_url(url: &str) -> bool {
     })
 }
 
+/// Validates one publish against the declared sources and the field bounds,
+/// before anything is stored. Every item must be valid: a worker that publishes
+/// a broken item publishes none of them.
+fn validate_work_items(spec: &WorkSourcesSpec, items: &[WorkItem]) -> Result<(), String> {
+    if items.len() > MAX_ITEMS {
+        return Err(format!("work_items.set accepts at most {MAX_ITEMS} items"));
+    }
+    let mut seen = HashSet::new();
+    for item in items {
+        if !spec.sources.iter().any(|s| s.source_id == item.source_id) {
+            return Err(format!(
+                "work item {:?}: undeclared source {:?}",
+                item.item_id, item.source_id
+            ));
+        }
+        let bounded = [
+            ("source_id", item.source_id.len(), MAX_KEY_BYTES),
+            ("item_id", item.item_id.len(), MAX_KEY_BYTES),
+            ("kind", item.kind.len(), MAX_WORK_KIND_BYTES),
+            ("title", item.title.len(), MAX_TITLE_BYTES),
+            ("summary", item.summary.len(), MAX_WORK_SUMMARY_BYTES),
+            ("url", item.url.len(), MAX_URL_BYTES),
+            ("source_state", item.source_state.len(), MAX_KEY_BYTES),
+            (
+                "repo",
+                item.repo.as_ref().map_or(0, String::len),
+                MAX_KEY_BYTES,
+            ),
+        ];
+        if let Some((name, _, max)) = bounded.iter().find(|(_, len, max)| len > max) {
+            return Err(format!(
+                "work item {:?}: {name} is limited to {max} bytes",
+                item.item_id
+            ));
+        }
+        for (name, text) in [
+            ("item_id", item.item_id.as_str()),
+            ("kind", item.kind.as_str()),
+            ("title", item.title.as_str()),
+            ("source_state", item.source_state.as_str()),
+        ] {
+            if text.trim().is_empty() {
+                return Err(format!("work item {name} must not be empty"));
+            }
+        }
+        if !is_http_url(&item.url) {
+            return Err(format!(
+                "work item {:?}: url must be an http(s) address",
+                item.item_id
+            ));
+        }
+        if item.links.len() > MAX_WORK_LINKS {
+            return Err(format!(
+                "work item {:?}: at most {MAX_WORK_LINKS} links",
+                item.item_id
+            ));
+        }
+        for link in &item.links {
+            if !is_http_url(&link.url)
+                || link
+                    .label
+                    .as_ref()
+                    .is_some_and(|l| l.len() > MAX_TITLE_BYTES)
+            {
+                return Err(format!(
+                    "work item {:?}: every link needs an http(s) url and a label of at most {MAX_TITLE_BYTES} bytes",
+                    item.item_id
+                ));
+            }
+        }
+        if item.facets.len() > MAX_WORK_FACETS {
+            return Err(format!(
+                "work item {:?}: at most {MAX_WORK_FACETS} facets",
+                item.item_id
+            ));
+        }
+        for facet in &item.facets {
+            if facet.id.len() > MAX_KEY_BYTES
+                || facet.label.len() > MAX_TITLE_BYTES
+                || facet.value.len() > MAX_TITLE_BYTES
+            {
+                return Err(format!(
+                    "work item {:?}: facet {:?} is too long",
+                    item.item_id, facet.id
+                ));
+            }
+        }
+        if item
+            .metadata
+            .as_ref()
+            .is_some_and(|m| m.source.len() > MAX_KEY_BYTES)
+        {
+            return Err(format!(
+                "work item {:?}: metadata.source is limited to {MAX_KEY_BYTES} bytes",
+                item.item_id
+            ));
+        }
+        if !seen.insert((item.source_id.as_str(), item.item_id.as_str())) {
+            return Err(format!(
+                "duplicate work item {:?} in source {:?}",
+                item.item_id, item.source_id
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Everything a caller sees of an item except its state, so a republish that
+/// only moves state apart from one that rewrites content.
+fn work_content(item: &WorkItem) -> Value {
+    let mut value = serde_json::to_value(item).unwrap_or(Value::Null);
+    if let Value::Object(map) = &mut value {
+        map.remove("state");
+    }
+    value
+}
+
+/// Stores one publish, recording a change for every item that appeared, moved
+/// state or content, or went away, and advances the profile's cursor over them.
+fn store_work_items(
+    conn: &Connection,
+    profile: &str,
+    provider_id: &str,
+    spec: &WorkSourcesSpec,
+    items: &[WorkItem],
+) -> Result<i64, DispatchError> {
+    let previous: HashMap<(String, String), (String, i64)> = conn
+        .prepare(
+            "SELECT source_id, item_id, item_json, seq FROM work_items
+             WHERE profile = ?1 AND provider_id = ?2",
+        )
+        .and_then(|mut query| {
+            query
+                .query_map(params![profile, provider_id], |row| {
+                    Ok(((row.get(0)?, row.get(1)?), (row.get(2)?, row.get(3)?)))
+                })?
+                .collect()
+        })
+        .map_err(db_error)?;
+    // `unchecked_`: the connection is only reachable as `&Connection` behind the host mutex.
+    let tx = conn.unchecked_transaction().map_err(db_error)?;
+    let start = cursor(&tx, profile).map_err(db_error)?;
+    let mut next = start;
+    let mut changes: Vec<(String, String, &str, i64)> = Vec::new();
+    let hash = spec_hash(spec);
+    let mut incoming = HashSet::new();
+    for item in items {
+        incoming.insert((item.source_id.as_str(), item.item_id.as_str()));
+        let key = (item.source_id.clone(), item.item_id.clone());
+        let change = match previous.get(&key) {
+            None => Some("new"),
+            Some((stored, _)) => match serde_json::from_str::<WorkItem>(stored) {
+                Ok(old) if old.state != item.state => Some("state_changed"),
+                Ok(old) if work_content(&old) != work_content(item) => Some("edited"),
+                Ok(_) => None,
+                Err(_) => Some("new"),
+            },
+        };
+        let seq = match change {
+            Some(change) => {
+                next += 1;
+                changes.push((item.source_id.clone(), item.item_id.clone(), change, next));
+                next
+            }
+            None => previous.get(&key).map_or(0, |(_, seq)| *seq),
+        };
+        let json = serde_json::to_string(item)
+            .map_err(|e| DispatchError::internal(format!("encode work item: {e}")))?;
+        tx.execute(
+            "INSERT INTO work_items (profile, provider_id, source_id, item_id, item_json, state, updated_at, seq, spec_hash)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT (profile, provider_id, source_id, item_id)
+             DO UPDATE SET item_json = ?5, state = ?6, updated_at = ?7, seq = ?8, spec_hash = ?9",
+            params![
+                profile,
+                provider_id,
+                item.source_id,
+                item.item_id,
+                json,
+                item.state.as_str(),
+                item.updated_at,
+                seq,
+                hash
+            ],
+        )
+        .map_err(db_error)?;
+    }
+    // A source the worker stopped publishing closes what it left behind.
+    for (source_id, item_id) in previous.keys() {
+        if incoming.contains(&(source_id.as_str(), item_id.as_str())) {
+            continue;
+        }
+        next += 1;
+        changes.push((source_id.clone(), item_id.clone(), "closed", next));
+        tx.execute(
+            "DELETE FROM work_items WHERE profile = ?1 AND provider_id = ?2 AND source_id = ?3 AND item_id = ?4",
+            params![profile, provider_id, source_id, item_id],
+        )
+        .map_err(db_error)?;
+    }
+    for (source_id, item_id, change, seq) in &changes {
+        tx.execute(
+            "INSERT INTO work_item_changes (profile, provider_id, source_id, item_id, seq, change)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT (profile, provider_id, source_id, item_id)
+             DO UPDATE SET seq = ?5, change = ?6",
+            params![profile, provider_id, source_id, item_id, seq, change],
+        )
+        .map_err(db_error)?;
+    }
+    if next != start {
+        tx.execute(
+            "INSERT INTO work_item_cursors (profile, seq) VALUES (?1, ?2)
+             ON CONFLICT (profile) DO UPDATE SET seq = ?2",
+            params![profile, next],
+        )
+        .map_err(db_error)?;
+    }
+    tx.commit().map_err(db_error)?;
+    Ok(next)
+}
+
+/// Validates and stores one publish of a provider's work items.
+pub fn work_set(
+    conn: &Connection,
+    profile: &str,
+    provider_id: &str,
+    spec: &WorkSourcesSpec,
+    params: &Value,
+) -> Result<Value, DispatchError> {
+    let request: SetWorkItems = serde_json::from_value(params.clone()).map_err(|e| {
+        DispatchError::invalid_params(format!("invalid work_items.set params: {e}"))
+    })?;
+    let total = request.items.len();
+    validate_work_items(spec, &request.items).map_err(DispatchError::invalid_params)?;
+    let overrides = work_overrides(conn, profile, provider_id).map_err(db_error)?;
+    // A source the profile switched off is not stored; switching it back on
+    // shows it again at the next publish.
+    let items: Vec<WorkItem> = request
+        .items
+        .into_iter()
+        .filter(|item| work_effective_enabled(spec, &overrides, &item.source_id))
+        .collect();
+    let cursor = store_work_items(conn, profile, provider_id, spec, &items)?;
+    Ok(json!({
+        "ok": true,
+        "accepted": items.len(),
+        "dropped": total - items.len(),
+        "cursor": cursor,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::fixtures::*;
@@ -472,6 +746,48 @@ mod tests {
                 .unwrap_err()
                 .contains("at most 500")
         );
+    }
+
+    #[test]
+    fn work_item_contract_violations_are_rejected() {
+        type Mutate = fn(&mut WorkItem);
+        let cases: [(&str, Mutate); 8] = [
+            ("undeclared source", |i| i.source_id = "nope".into()),
+            ("must not be empty", |i| i.title = " ".into()),
+            ("http(s)", |i| i.url = "file:///etc/passwd".into()),
+            ("limited to 512", |i| i.title = "x".repeat(513)),
+            ("at most 16 links", |i| {
+                i.links = (0..=MAX_WORK_LINKS)
+                    .map(|_| aoe_plugin_api::WorkLink {
+                        url: "https://example.com".into(),
+                        label: None,
+                    })
+                    .collect()
+            }),
+            ("at most 32 facets", |i| {
+                i.facets = (0..=MAX_WORK_FACETS)
+                    .map(|_| aoe_plugin_api::WorkFacet {
+                        id: "a".into(),
+                        label: "A".into(),
+                        value: "v".into(),
+                    })
+                    .collect()
+            }),
+            ("duplicate work item", |i| i.item_id = "1".into()),
+            ("limited to 4096", |i| i.summary = "x".repeat(4097)),
+        ];
+        for (expected, mutate) in cases {
+            let mut bad = work_item("issues", "1");
+            mutate(&mut bad);
+            let items = if expected.starts_with("duplicate") {
+                vec![work_item("issues", "1"), bad]
+            } else {
+                vec![bad]
+            };
+            let err = validate_work_items(&work_spec(), &items).unwrap_err();
+            assert!(err.contains(expected), "{expected:?} not in {err:?}");
+        }
+        assert!(validate_work_items(&work_spec(), &[work_item("issues", "1")]).is_ok());
     }
 
     #[test]
@@ -588,7 +904,7 @@ mod tests {
             Some("suggestions.fix.sign-in")
         );
         let mut agent = provider();
-        agent.spec.uses_agent = true;
+        agent.spec.as_mut().unwrap().uses_agent = true;
         let entry = snapshot(&conn, "p", &[agent]).unwrap()["providers"][0].clone();
         assert_eq!(entry["uses_agent"], true);
         assert_eq!(entry["fix"], json!({ "label": "Fix in Linear settings" }));

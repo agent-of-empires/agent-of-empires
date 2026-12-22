@@ -7,10 +7,10 @@
 //! presets are stored.
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use aoe_plugin_api::suggestions::{MAX_KEY_BYTES, SUGGESTIONS_FIX_PREFIX};
+use aoe_plugin_api::suggestions::{WorkSourcesSpec, MAX_KEY_BYTES, SUGGESTIONS_FIX_PREFIX};
 use aoe_plugin_api::{
-    SetChecks, SetSuggestions, SetupCheck, Suggestion, SuggestionDraft, SuggestionFix,
-    SuggestionsError, SuggestionsSpec,
+    SetChecks, SetSuggestions, SetWorkItems, SetupCheck, Suggestion, SuggestionDraft,
+    SuggestionFix, SuggestionsError, SuggestionsSpec, WorkItem, WorkState,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
@@ -38,12 +38,18 @@ const MAX_CHECK_TEXT_BYTES: usize = 2048;
 /// The payload `api_version` a suggestion's `author` field needs.
 const AUTHOR_API_VERSION: u32 = 33;
 pub const MAX_MAPPING_PROJECTS: usize = 16;
+/// Bounds of one published work item and of a publish as a whole.
+const MAX_WORK_KIND_BYTES: usize = 64;
+const MAX_WORK_SUMMARY_BYTES: usize = 4096;
+const MAX_WORK_LINKS: usize = 16;
+const MAX_WORK_FACETS: usize = 32;
 
-/// An active plugin that declares `[suggestions]` and has a worker.
+/// An active plugin that declares `[suggestions]` or `[work_sources]` and has a worker.
 pub struct Provider {
     pub id: String,
     pub name: String,
-    pub spec: SuggestionsSpec,
+    pub spec: Option<SuggestionsSpec>,
+    pub work_sources: Option<WorkSourcesSpec>,
 }
 
 pub fn providers() -> Vec<Provider> {
@@ -54,10 +60,13 @@ pub fn providers() -> Vec<Provider> {
                 .active()
                 .filter(|p| p.manifest.runtime.is_some())
                 .filter_map(|p| {
-                    Some(Provider {
+                    let spec = p.manifest.suggestions.clone();
+                    let work_sources = p.manifest.work_sources.clone();
+                    (spec.is_some() || work_sources.is_some()).then_some(Provider {
                         id: p.id().to_string(),
                         name: p.manifest.name.clone(),
-                        spec: p.manifest.suggestions.clone()?,
+                        spec,
+                        work_sources,
                     })
                 }),
         )
@@ -78,7 +87,7 @@ pub fn provider_name(id: &str) -> Option<String> {
 /// Identifies the manifest spec a publication was validated against. Reads show
 /// only items stamped with the provider's current spec, so a worker that
 /// publishes late under an older manifest never surfaces under a newer one.
-pub fn spec_hash(spec: &SuggestionsSpec) -> String {
+pub fn spec_hash<T: serde::Serialize>(spec: &T) -> String {
     use sha2::{Digest, Sha256};
     let bytes = serde_json::to_vec(spec).unwrap_or_default();
     Sha256::digest(bytes)
@@ -254,6 +263,39 @@ pub(crate) fn init(conn: &Connection) -> rusqlite::Result<()> {
              item_id     TEXT NOT NULL,
              note        TEXT NOT NULL,
              PRIMARY KEY (profile, provider_id, item_id)
+         );
+         CREATE TABLE IF NOT EXISTS work_items (
+             profile     TEXT NOT NULL,
+             provider_id TEXT NOT NULL,
+             source_id   TEXT NOT NULL,
+             item_id     TEXT NOT NULL,
+             item_json   TEXT NOT NULL,
+             state       TEXT NOT NULL,
+             updated_at  INTEGER NOT NULL,
+             -- The change that last rewrote this row, for the `since` cursor.
+             seq         INTEGER NOT NULL,
+             spec_hash   TEXT NOT NULL DEFAULT '',
+             PRIMARY KEY (profile, provider_id, source_id, item_id)
+         );
+         CREATE TABLE IF NOT EXISTS work_item_changes (
+             profile     TEXT NOT NULL,
+             provider_id TEXT NOT NULL,
+             source_id   TEXT NOT NULL,
+             item_id     TEXT NOT NULL,
+             seq         INTEGER NOT NULL,
+             change      TEXT NOT NULL,
+             PRIMARY KEY (profile, provider_id, source_id, item_id)
+         );
+         CREATE TABLE IF NOT EXISTS work_item_cursors (
+             profile TEXT PRIMARY KEY,
+             seq     INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS work_source_overrides (
+             profile     TEXT NOT NULL,
+             provider_id TEXT NOT NULL,
+             source_id   TEXT NOT NULL,
+             enabled     INTEGER NOT NULL,
+             PRIMARY KEY (profile, provider_id, source_id)
          );",
     )?;
     Ok(())
@@ -292,6 +334,19 @@ fn effective_enabled(
     })
 }
 
+pub(super) fn work_effective_enabled(
+    spec: &WorkSourcesSpec,
+    overrides: &HashMap<String, bool>,
+    source_id: &str,
+) -> bool {
+    overrides.get(source_id).copied().unwrap_or_else(|| {
+        spec.sources
+            .iter()
+            .find(|s| s.source_id == source_id)
+            .is_some_and(|s| s.default_enabled)
+    })
+}
+
 mod agent;
 mod auto;
 mod ingest;
@@ -315,6 +370,7 @@ pub use store::*;
 #[cfg(test)]
 mod fixtures {
     use super::*;
+    use aoe_plugin_api::suggestions::WorkSource;
     use aoe_plugin_api::{SuggestionDraft, SuggestionSource};
 
     pub(super) fn spec() -> SuggestionsSpec {
@@ -369,8 +425,68 @@ mod fixtures {
         Provider {
             id: "acme.github".into(),
             name: "GitHub".into(),
-            spec: spec(),
+            spec: Some(spec()),
+            work_sources: None,
         }
+    }
+
+    pub(super) fn work_spec() -> WorkSourcesSpec {
+        WorkSourcesSpec {
+            sources: vec![
+                WorkSource {
+                    source_id: "issues".into(),
+                    label: "Issues".into(),
+                    description: String::new(),
+                    default_enabled: true,
+                },
+                WorkSource {
+                    source_id: "prs".into(),
+                    label: "Pull requests".into(),
+                    description: String::new(),
+                    default_enabled: false,
+                },
+            ],
+        }
+    }
+
+    pub(super) fn work_item(source_id: &str, item_id: &str) -> WorkItem {
+        WorkItem {
+            source_id: source_id.into(),
+            item_id: item_id.into(),
+            kind: "issue".into(),
+            title: "Fix it".into(),
+            summary: String::new(),
+            url: "https://example.com/1".into(),
+            links: Vec::new(),
+            repo: Some("acme/widgets".into()),
+            state: WorkState::Todo,
+            source_state: "open".into(),
+            priority: None,
+            due_at: None,
+            updated_at: 7,
+            metadata: None,
+            facets: Vec::new(),
+        }
+    }
+
+    pub(super) fn work_provider() -> Provider {
+        Provider {
+            id: "acme.github".into(),
+            name: "GitHub".into(),
+            spec: Some(spec()),
+            work_sources: Some(work_spec()),
+        }
+    }
+
+    pub(super) fn publish_work(conn: &Connection, profile: &str, items: &[WorkItem]) -> Value {
+        work_set(
+            conn,
+            profile,
+            "acme.github",
+            &work_spec(),
+            &json!({ "items": items }),
+        )
+        .unwrap()
     }
 
     pub(super) fn publish(conn: &Connection, profile: &str, items: &[Suggestion]) -> Value {

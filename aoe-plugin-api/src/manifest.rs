@@ -74,6 +74,10 @@ pub struct PluginManifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suggestions: Option<crate::suggestions::SuggestionsSpec>,
 
+    /// Work items the provider publishes into the shared work-source feed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_sources: Option<crate::suggestions::WorkSourcesSpec>,
+
     /// Host hooks the worker serves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hooks: Option<HooksSpec>,
@@ -3529,6 +3533,43 @@ impl PluginManifest {
                 "suggestions require the runtime.worker capability".into(),
             );
         }
+        if let Some(work_sources) = &self.work_sources {
+            check(
+                self.api_version >= API_VERSION,
+                format!("work_sources require api_version >= {API_VERSION}"),
+            );
+            check(
+                !work_sources.sources.is_empty(),
+                "work_sources must declare at least one source".into(),
+            );
+            let mut source_ids = std::collections::HashSet::new();
+            for source in &work_sources.sources {
+                let source_id = source.source_id.as_str();
+                check(
+                    !source_id.trim().is_empty()
+                        && source_id.len() <= crate::suggestions::MAX_KEY_BYTES,
+                    "work source source_id must be non-empty and at most 256 bytes".into(),
+                );
+                check(
+                    source_ids.insert(source_id),
+                    format!("duplicate work source source_id {source_id:?}"),
+                );
+                check(
+                    !source.label.trim().is_empty(),
+                    format!("work source {source_id:?} needs a label"),
+                );
+            }
+            check(
+                self.runtime.is_some(),
+                "work_sources require a runtime worker".into(),
+            );
+            check(
+                self.capabilities
+                    .iter()
+                    .any(|cap| cap.as_str() == "runtime.worker"),
+                "work_sources require the runtime.worker capability".into(),
+            );
+        }
         if let Some(hook) = self.hooks.as_ref().and_then(|h| h.mcp_rewrite.as_ref()) {
             check(
                 self.api_version >= 24,
@@ -4029,6 +4070,97 @@ mod tests {
             let err = PluginManifest::from_toml_str(toml).unwrap_err().to_string();
             assert!(err.contains(needle), "{label}: {err}");
         }
+    }
+
+    #[test]
+    fn work_sources_are_validated() {
+        let manifest = |api_version: u32, caps: &str, runtime: bool, block: &str| {
+            let runtime = if runtime {
+                "[runtime]\nkind = \"command\"\ncommand = [\"bin/worker\"]\n"
+            } else {
+                ""
+            };
+            format!(
+                "id = \"acme.work\"\nname = \"Work\"\nversion = \"1.0.0\"\napi_version = {api_version}\n\
+                 capabilities = [{caps}]\n{runtime}\n{block}"
+            )
+        };
+        let source = |id: &str, label: &str| {
+            format!("[[work_sources.sources]]\nsource_id = \"{id}\"\nlabel = \"{label}\"\n")
+        };
+        rejects(&[
+            (
+                "below v74",
+                manifest(73, "\"runtime.worker\"", true, &source("issues", "Issues")),
+                "api_version >= 74",
+            ),
+            (
+                "missing capability",
+                manifest(API_VERSION, "", true, &source("issues", "Issues")),
+                "runtime.worker capability",
+            ),
+            (
+                "missing runtime",
+                manifest(
+                    API_VERSION,
+                    "\"runtime.worker\"",
+                    false,
+                    &source("issues", "Issues"),
+                ),
+                "runtime worker",
+            ),
+            (
+                "no sources",
+                manifest(
+                    API_VERSION,
+                    "\"runtime.worker\"",
+                    true,
+                    "[work_sources]\nsources = []\n",
+                ),
+                "at least one source",
+            ),
+            (
+                "blank source_id",
+                manifest(
+                    API_VERSION,
+                    "\"runtime.worker\"",
+                    true,
+                    &source(" ", "Issues"),
+                ),
+                "source_id must be non-empty",
+            ),
+            (
+                "duplicate source_id",
+                manifest(
+                    API_VERSION,
+                    "\"runtime.worker\"",
+                    true,
+                    &(source("issues", "Issues") + &source("issues", "Issues again")),
+                ),
+                "duplicate work source source_id",
+            ),
+            (
+                "blank label",
+                manifest(
+                    API_VERSION,
+                    "\"runtime.worker\"",
+                    true,
+                    &source("issues", " "),
+                ),
+                "needs a label",
+            ),
+        ]);
+        let block = source("issues", "Issues") + &source("prs", "Pull requests");
+        let parsed = PluginManifest::from_toml_str(&manifest(
+            API_VERSION,
+            "\"runtime.worker\"",
+            true,
+            &block,
+        ))
+        .expect("a declared work source is valid");
+        let spec = parsed.work_sources.expect("the block parsed");
+        assert_eq!(spec.sources.len(), 2);
+        assert!(spec.sources[0].default_enabled);
     }
 
     #[test]

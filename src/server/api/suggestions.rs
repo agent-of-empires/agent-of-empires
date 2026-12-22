@@ -176,6 +176,54 @@ fn find_provider(id: &str) -> Option<Provider> {
     suggestions::providers().into_iter().find(|p| p.id == id)
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkFeedQuery {
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub state: Option<aoe_plugin_api::WorkState>,
+    #[serde(default)]
+    pub repo: Option<String>,
+    #[serde(default)]
+    pub due_before: Option<i64>,
+    #[serde(default)]
+    pub since: Option<i64>,
+}
+
+/// `GET /api/work-sources`: the profile's work-source feed, filtered and
+/// optionally carrying the changes after `since`.
+pub async fn get_work_sources(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<WorkFeedQuery>,
+) -> impl IntoResponse {
+    let Some(host) = state.plugin_host.clone() else {
+        return Json(json!({ "sources": [], "items": [], "cursor": 0 })).into_response();
+    };
+    let filter = suggestions::WorkFilter {
+        source: query.source,
+        kind: query.kind,
+        state: query.state,
+        repo: query.repo,
+        due_before: query.due_before,
+        since: query.since,
+    };
+    let result = tokio::task::spawn_blocking(move || {
+        let providers = suggestions::providers();
+        host.with_suggestions_db(|conn, profile| {
+            suggestions::work_feed(conn, profile, &providers, &filter)
+        })
+    })
+    .await;
+    match result {
+        Ok(Ok(feed)) => Json(feed).into_response(),
+        Ok(Err(error)) => internal(error),
+        Err(error) => internal(error),
+    }
+}
+
 pub async fn get_suggestions(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let Some(host) = state.plugin_host.clone() else {
         return Json(json!({
@@ -490,9 +538,8 @@ pub async fn update_suggestion_source(
     };
     if !provider
         .spec
-        .sources
-        .iter()
-        .any(|s| s.criterion == body.criterion)
+        .as_ref()
+        .is_some_and(|spec| spec.sources.iter().any(|s| s.criterion == body.criterion))
     {
         return api_error(
             StatusCode::BAD_REQUEST,
@@ -1272,9 +1319,8 @@ fn check_declared(
     let provider = provider.ok_or_else(unknown_provider)?;
     if provider
         .spec
-        .sources
-        .iter()
-        .any(|s| s.criterion == criterion)
+        .as_ref()
+        .is_some_and(|spec| spec.sources.iter().any(|s| s.criterion == criterion))
     {
         Ok(provider)
     } else {
@@ -1360,9 +1406,12 @@ pub async fn get_suggestion_presets(State(state): State<Arc<AppState>>) -> impl 
             .flat_map(|provider| {
                 provider
                     .spec
-                    .sources
                     .iter()
-                    .map(|source| (provider.id.clone(), source.criterion.clone()))
+                    .flat_map(|spec| {
+                        spec.sources
+                            .iter()
+                            .map(|source| (provider.id.clone(), source.criterion.clone()))
+                    })
                     .collect::<Vec<_>>()
             })
             .map(|key| {

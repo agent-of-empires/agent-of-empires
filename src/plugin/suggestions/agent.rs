@@ -10,7 +10,7 @@ pub(crate) fn provider() -> Provider {
     Provider {
         id: PROVIDER_ID.to_string(),
         name: "Agent".to_string(),
-        spec: SuggestionsSpec {
+        spec: Some(SuggestionsSpec {
             sources: vec![aoe_plugin_api::suggestions::SuggestionSource {
                 criterion: CRITERION.to_string(),
                 label: "Agent suggestions".to_string(),
@@ -19,7 +19,8 @@ pub(crate) fn provider() -> Provider {
                 default_enabled: true,
             }],
             uses_agent: false,
-        },
+        }),
+        work_sources: None,
     }
 }
 
@@ -60,7 +61,8 @@ pub fn push(conn: &Connection, profile: &str, input: Push) -> Result<Value, Disp
             prompt: input.prompt,
         },
     };
-    ingest::validate_item(&provider.spec, &item, true).map_err(DispatchError::invalid_params)?;
+    let spec = provider.spec.as_ref().expect("agent provider has a spec");
+    ingest::validate_item(spec, &item, true).map_err(DispatchError::invalid_params)?;
     let json = serde_json::to_string(&item)
         .map_err(|e| DispatchError::internal(format!("encode suggestion: {e}")))?;
     let tx = conn.unchecked_transaction().map_err(db_error)?;

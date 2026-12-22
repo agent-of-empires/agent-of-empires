@@ -148,6 +148,130 @@ pub struct SetChecks {
     pub checks: Vec<SetupCheck>,
 }
 
+/// Normalized state for cross-organizer matching.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkState {
+    Todo,
+    InProgress,
+    Waiting,
+    Done,
+    Closed,
+}
+
+impl WorkState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            WorkState::Todo => "todo",
+            WorkState::InProgress => "in_progress",
+            WorkState::Waiting => "waiting",
+            WorkState::Done => "done",
+            WorkState::Closed => "closed",
+        }
+    }
+}
+
+/// A facet for filtering work items.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkFacet {
+    pub id: String,
+    pub label: String,
+    pub value: String,
+}
+
+/// A link on a work item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkLink {
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+/// One normalized work item from a plugin provider.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkItem {
+    /// Stable identifier of the source plugin (e.g. "agent-of-empires.github").
+    pub source_id: String,
+    /// Stable identifier of the item within the source.
+    pub item_id: String,
+    /// Kind of work item ("issue", "pr", "reminder", ...).
+    pub kind: String,
+    /// Human-readable title.
+    pub title: String,
+    /// Brief summary/description.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub summary: String,
+    /// Canonical URL for the item.
+    pub url: String,
+    /// Additional links (e.g. related PRs, docs).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<WorkLink>,
+    /// Repository hint (e.g. "owner/repo").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    /// Normalized state for cross-organizer rules.
+    pub state: WorkState,
+    /// The source's own state string.
+    pub source_state: String,
+    /// Optional priority (higher = more important).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<i64>,
+    /// Optional due date (unix timestamp).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due_at: Option<i64>,
+    /// When the item was last updated in the source (unix timestamp).
+    pub updated_at: i64,
+    /// Optional source-specific metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<WorkSourceMetadata>,
+    /// Optional filter facets for rules matching.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub facets: Vec<WorkFacet>,
+}
+
+/// Optional metadata about the source of a work item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkSourceMetadata {
+    /// The source system (e.g. "github", "linear", "reminders").
+    pub source: String,
+    /// When the item was created in the source (unix timestamp).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<i64>,
+}
+
+/// Manifest `[work_sources]` block: the sources a provider publishes work items from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkSourcesSpec {
+    #[serde(default)]
+    pub sources: Vec<WorkSource>,
+}
+
+/// One work source a provider publishes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkSource {
+    /// Stable key for this source (e.g. "issues", "prs", "reminders").
+    pub source_id: String,
+    /// Plural, user-facing ("Issues", "Pull requests").
+    pub label: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(default = "default_true", skip_serializing_if = "Clone::clone")]
+    pub default_enabled: bool,
+}
+
+/// Params of `work_items.set`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetWorkItems {
+    pub items: Vec<WorkItem>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -168,6 +292,34 @@ mod tests {
             r#"{"message":"x","fix":{"label":"Fix","method":"m","extra":1}}"#
         )
         .is_err());
+    }
+
+    #[test]
+    fn work_items_default_their_optional_fields_and_reject_unknown_ones() {
+        let item: WorkItem = serde_json::from_str(
+            r#"{"source_id":"issues","item_id":"1","kind":"issue","title":"T","url":"https://h/1","state":"todo","source_state":"open","updated_at":7}"#,
+        )
+        .unwrap();
+        assert!(item.summary.is_empty() && item.links.is_empty());
+        assert!(item.repo.is_none() && item.facets.is_empty());
+        assert_eq!(item.state, WorkState::Todo);
+        let spec: WorkSourcesSpec =
+            serde_json::from_str(r#"{"sources":[{"source_id":"issues","label":"Issues"}]}"#)
+                .unwrap();
+        assert!(spec.sources[0].default_enabled);
+        assert!(spec.sources[0].description.is_empty());
+        for bad in [
+            r#"{"source_id":"issues","item_id":"1","kind":"issue","title":"T","url":"https://h/1","state":"todo","source_state":"open","updated_at":7,"extra":1}"#,
+        ] {
+            assert!(serde_json::from_str::<WorkItem>(bad).is_err(), "{bad}");
+        }
+        assert!(serde_json::from_str::<WorkSourcesSpec>(
+            r#"{"sources":[{"source_id":"issues","label":"Issues"}],"extra":1}"#
+        )
+        .is_err());
+        let state: WorkState = serde_json::from_str(r#""in_progress""#).unwrap();
+        assert_eq!(state, WorkState::InProgress);
+        assert!(serde_json::from_str::<WorkState>(r#""open""#).is_err());
     }
 
     #[test]

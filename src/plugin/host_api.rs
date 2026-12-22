@@ -5,7 +5,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
-use aoe_plugin_api::{SuggestionsSpec, UiSlot};
+use aoe_plugin_api::{SuggestionsSpec, UiSlot, WorkSourcesSpec};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
 
@@ -280,6 +280,8 @@ pub struct PluginRpcContext {
     pub ui_generation: u64,
     /// The `[suggestions]` spec of the manifest this worker was launched from.
     pub suggestions_spec: Option<SuggestionsSpec>,
+    /// The `[work_sources]` spec of the manifest this worker was launched from.
+    pub work_sources: Option<WorkSourcesSpec>,
 }
 
 impl PluginRpcContext {
@@ -390,6 +392,20 @@ pub fn dispatch(
                 suggestions::sources(conn, profile, &ctx.plugin_id, &spec)
             })
         }
+        "work_items.set" => {
+            ctx.require(CAP_WORKER)?;
+            let spec = work_sources_spec(ctx)?;
+            state.with_suggestions_db_as(ctx, |conn, profile| {
+                suggestions::work_set(conn, profile, &ctx.plugin_id, &spec, params)
+            })
+        }
+        "work_items.sources" => {
+            ctx.require(CAP_WORKER)?;
+            let spec = work_sources_spec(ctx)?;
+            state.with_suggestions_db_as(ctx, |conn, profile| {
+                suggestions::work_sources(conn, profile, &ctx.plugin_id, &spec)
+            })
+        }
         "projects.list" => {
             ctx.require(CAP_SESSION_READ)?;
             projects_list(state)
@@ -483,6 +499,30 @@ fn suggestions_spec(ctx: &PluginRpcContext) -> Result<SuggestionsSpec, DispatchE
         .get(&ctx.plugin_id)
         .filter(|p| p.active())
         .and_then(|p| p.manifest.suggestions.clone())
+        .ok_or_else(forbidden)?;
+    if suggestions::spec_hash(&current) != suggestions::spec_hash(&launched) {
+        return Err(DispatchError {
+            code: codes::FAILED_PRECONDITION,
+            message: "plugin manifest changed since this worker launched".into(),
+            data: None,
+        });
+    }
+    Ok(launched)
+}
+
+/// The `[work_sources]` spec the worker launched with, refused once the
+/// installed manifest has moved on.
+fn work_sources_spec(ctx: &PluginRpcContext) -> Result<WorkSourcesSpec, DispatchError> {
+    let forbidden = || DispatchError {
+        code: codes::FORBIDDEN,
+        message: "plugin did not declare work_sources".into(),
+        data: None,
+    };
+    let launched = ctx.work_sources.clone().ok_or_else(forbidden)?;
+    let current = crate::plugin::registry()
+        .get(&ctx.plugin_id)
+        .filter(|p| p.active())
+        .and_then(|p| p.manifest.work_sources.clone())
         .ok_or_else(forbidden)?;
     if suggestions::spec_hash(&current) != suggestions::spec_hash(&launched) {
         return Err(DispatchError {
@@ -1310,6 +1350,7 @@ mod tests {
             deep_link_pages: Default::default(),
             ui_generation: 0,
             suggestions_spec: None,
+            work_sources: None,
         }
     }
 
@@ -1506,6 +1547,7 @@ mod tests {
         let worker = |generation| PluginRpcContext {
             ui_generation: generation,
             suggestions_spec: None,
+            work_sources: None,
             ..ctx_for("acme.worker", &[CAP_WORKER])
         };
         let write = |ctx: &PluginRpcContext| {
@@ -1561,6 +1603,7 @@ mod tests {
             deep_link_pages: Default::default(),
             ui_generation: 0,
             suggestions_spec: None,
+            work_sources: None,
         }
     }
 
@@ -1951,6 +1994,7 @@ mod tests {
             deep_link_pages: Default::default(),
             ui_generation: 0,
             suggestions_spec: None,
+            work_sources: None,
         };
         assert_eq!(
             get(&other, "poll_interval_ms").unwrap()["value"],
@@ -1972,6 +2016,7 @@ mod tests {
             deep_link_pages: Default::default(),
             ui_generation: state.begin_ui_generation("acme.worker"),
             suggestions_spec: None,
+            work_sources: None,
         }
     }
 

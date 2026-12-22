@@ -1215,6 +1215,7 @@ impl PluginHost {
             deep_link_pages,
             ui_generation,
             suggestions_spec: plugin.manifest.suggestions.clone(),
+            work_sources: plugin.manifest.work_sources.clone(),
         });
         serve_connection(
             &self.api,
@@ -2257,6 +2258,7 @@ mod tests {
             deep_link_pages: Default::default(),
             ui_generation: 0,
             suggestions_spec: None,
+            work_sources: None,
         });
 
         // The worker: request a forbidden method, then publish the error code it
@@ -2341,6 +2343,7 @@ process.stdout.write(JSON.stringify({jsonrpc:"2.0",id:1,method:"session.meta.set
             deep_link_pages: Default::default(),
             ui_generation: 0,
             suggestions_spec: None,
+            work_sources: None,
         });
 
         const WORKER: &str = r#"
@@ -2420,6 +2423,7 @@ rl.on('line', (line) => {
             ui_contributions: std::collections::HashSet::new(),
             ui_generation: 0,
             suggestions_spec: None,
+            work_sources: None,
             deep_link_pages: Default::default(),
         });
         let pending = Arc::new(PendingRequests::new());
@@ -2503,6 +2507,7 @@ process.stdout.write(JSON.stringify({jsonrpc:"2.0",method:"events.publish",param
                 deep_link_pages: Default::default(),
                 ui_generation: 0,
                 suggestions_spec: None,
+                work_sources: None,
             });
             let mut child = tokio::process::Command::new("node")
                 .arg("-e")
@@ -2561,6 +2566,7 @@ process.stdout.write(JSON.stringify({jsonrpc:"2.0",method:"events.publish",param
             deep_link_pages: Default::default(),
             ui_generation: 0,
             suggestions_spec: None,
+            work_sources: None,
         });
         let mut child = tokio::process::Command::new("node")
             .arg("-e")
@@ -2649,6 +2655,7 @@ send({method:"events.publish", params:{topic:"last",payload:{ok:true}}});
             deep_link_pages: Default::default(),
             ui_generation: 0,
             suggestions_spec: None,
+            work_sources: None,
         });
         let pending = Arc::new(PendingRequests::new());
         const WORKER: &str = r#"
@@ -2753,6 +2760,7 @@ require('readline').createInterface({ input: process.stdin }).on('line', () => {
             ui_contributions: std::collections::HashSet::new(),
             ui_generation: 0,
             suggestions_spec: None,
+            work_sources: None,
             deep_link_pages: Default::default(),
         });
         let pending = Arc::new(PendingRequests::new());
