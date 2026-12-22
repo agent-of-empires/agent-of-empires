@@ -1039,70 +1039,80 @@ fn shared_credential_path(sandbox_dir: &Path, name: &str) -> Option<PathBuf> {
     (root.file_name()? == SANDBOX_PRIVATE_SUBDIR).then(|| root.join(name))
 }
 
-/// A file's content, or `None` when it is absent, empty (the placeholder a
-/// runtime leaves under a file mount), over [`STORE_FILE_READ_MAX`]
-/// (see [`is_oversized_file`]) or not a plain file. A plain file
-/// that cannot be read is an error, never `None`: the caller would take absence
-/// as leave to write over it. The store is container-writable, so a link
-/// planted there is not followed; the host file is the user's own.
-fn read_credential_file(dir: &Path, name: &str, follow: SymlinkPolicy) -> Result<Option<String>> {
+/// A credential file as read.
+#[derive(Debug, PartialEq, Eq)]
+enum CredentialRead {
+    /// Missing, empty (the placeholder a runtime leaves under a file mount) or
+    /// not a plain file.
+    Absent,
+    Present(String),
+    /// Over [`STORE_FILE_READ_MAX`]. A writer keeps it: it may hold state a
+    /// rewrite would discard.
+    Oversized,
+}
+
+/// Reads a credential file. A plain file that cannot be read is an error, never
+/// absent: the caller would take absence as leave to write over it. The store
+/// is container-writable, so a link planted there is not followed; the host
+/// file is the user's own.
+fn read_credential_file(dir: &Path, name: &str, follow: SymlinkPolicy) -> Result<CredentialRead> {
+    use std::io::Read;
     let path = dir.join(name);
-    let content = match follow {
-        SymlinkPolicy::Follow => {
-            let oversized =
-                std::fs::metadata(&path).is_ok_and(|metadata| metadata.len() > STORE_FILE_READ_MAX);
-            if oversized {
-                tracing::warn!(target: "session.profile", path = %path.display(),
-                    max = STORE_FILE_READ_MAX, "Ignoring file larger than the cap");
-                return Ok(None);
+    let bytes = match follow {
+        SymlinkPolicy::Follow => match std::fs::File::open(&path) {
+            Ok(file) => {
+                let mut bytes = Vec::new();
+                file.take(STORE_FILE_READ_MAX + 1)
+                    .read_to_end(&mut bytes)
+                    .with_context(|| format!("reading {}", path.display()))?;
+                Some(bytes)
             }
-            follow.read(&path)?
-        }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        },
         SymlinkPolicy::Never => {
-            let bytes = crate::session::read_file_no_follow_capped(
-                dir,
-                Path::new(name),
-                STORE_FILE_READ_MAX,
-            )?;
-            if bytes
-                .as_ref()
-                .is_some_and(|bytes| bytes.len() as u64 > STORE_FILE_READ_MAX)
-            {
-                tracing::warn!(target: "session.profile", path = %path.display(),
-                    max = STORE_FILE_READ_MAX, "Ignoring file larger than the cap");
-                return Ok(None);
-            }
-            bytes.and_then(|bytes| String::from_utf8(bytes).ok())
+            crate::session::read_file_no_follow_capped(dir, Path::new(name), STORE_FILE_READ_MAX)?
         }
     };
-    if let Some(content) = content {
-        return Ok(Some(content).filter(|content| !content.trim().is_empty()));
-    }
-    match std::fs::symlink_metadata(&path) {
-        Ok(metadata) if metadata.is_file() => {
-            anyhow::bail!("{} exists but could not be read", path.display())
+    classify_credential_read(&path, bytes)
+}
+
+/// Decided on the bytes read from the open file, never on an earlier size
+/// check, so a file that grew past the cap in between is still over it.
+fn classify_credential_read(path: &Path, bytes: Option<Vec<u8>>) -> Result<CredentialRead> {
+    match bytes {
+        Some(bytes) if bytes.len() as u64 > STORE_FILE_READ_MAX => {
+            tracing::warn!(target: "session.profile", path = %path.display(),
+                max = STORE_FILE_READ_MAX, "Credential file is larger than the cap");
+            Ok(CredentialRead::Oversized)
         }
-        Ok(_) => Ok(None),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e).with_context(|| format!("inspecting {}", path.display())),
+        Some(bytes) => match String::from_utf8(bytes) {
+            Ok(content) if content.trim().is_empty() => Ok(CredentialRead::Absent),
+            Ok(content) => Ok(CredentialRead::Present(content)),
+            Err(_) => anyhow::bail!("{} is not UTF-8", path.display()),
+        },
+        None => match std::fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.is_file() => {
+                anyhow::bail!("{} exists but could not be read", path.display())
+            }
+            Ok(_) => Ok(CredentialRead::Absent),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(CredentialRead::Absent),
+            Err(e) => Err(e).with_context(|| format!("inspecting {}", path.display())),
+        },
     }
 }
 
-/// Whether `dir/name` is a plain file over [`STORE_FILE_READ_MAX`]. A read
-/// reports it as absent, but a writer must keep it: it may hold state a
-/// rewrite would discard.
-fn is_oversized_file(dir: &Path, name: &str) -> bool {
-    std::fs::symlink_metadata(dir.join(name))
-        .is_ok_and(|metadata| metadata.is_file() && metadata.len() > STORE_FILE_READ_MAX)
-}
-
-/// A candidate that cannot be read is skipped; the file it would replace is
-/// still the one every sandbox mounts.
+/// A candidate that cannot be read, or is over the cap, is skipped; the file it
+/// would replace is still the one every sandbox mounts.
 fn read_credential_candidate(dir: &Path, name: &str, follow: SymlinkPolicy) -> Option<String> {
-    read_credential_file(dir, name, follow).unwrap_or_else(|e| {
-        tracing::warn!(target: "session.profile", "Skipping credential candidate: {}", e);
-        None
-    })
+    match read_credential_file(dir, name, follow) {
+        Ok(CredentialRead::Present(content)) => Some(content),
+        Ok(CredentialRead::Absent | CredentialRead::Oversized) => None,
+        Err(e) => {
+            tracing::warn!(target: "session.profile", "Skipping credential candidate: {}", e);
+            None
+        }
+    }
 }
 
 /// Which candidates a fold may put over a credential the shared file holds.
@@ -1179,12 +1189,15 @@ fn sync_shared_credential(
     // subprocess); the file is read again under it, right before the write,
     // so another come-up or a container's own refresh in between is seen.
     crate::hooks::with_config_lock_policy(&shared, "lock", SymlinkPolicy::Never, || {
-        if is_oversized_file(root, name) {
-            tracing::warn!(target: "session.profile", path = %shared.display(),
-                max = STORE_FILE_READ_MAX, "Keeping the shared credential: it exceeds the cap");
-            return Ok(());
-        }
-        let existing = read_credential_file(root, name, SymlinkPolicy::Never)?;
+        let existing = match read_credential_file(root, name, SymlinkPolicy::Never)? {
+            CredentialRead::Present(content) => Some(content),
+            CredentialRead::Absent => None,
+            CredentialRead::Oversized => {
+                tracing::warn!(target: "session.profile", path = %shared.display(),
+                    "Keeping the shared credential: it exceeds the cap");
+                return Ok(());
+            }
+        };
         let existing_usable = credential.usable(existing.as_deref());
         let mut winner: Option<&str> = None;
         for (candidate, sandbox_chain) in &candidates {
@@ -1313,9 +1326,10 @@ fn shadowed_copy_is_folded(shared_root: &Path, store: &Path, name: &str) -> bool
     let shared = read_credential_file(shared_root, name, SymlinkPolicy::Never);
     let copy = read_credential_file(store, name, SymlinkPolicy::Never);
     match (shared, copy) {
-        (Ok(Some(shared)), Ok(Some(copy))) => {
+        (Ok(CredentialRead::Present(shared)), Ok(CredentialRead::Present(copy))) => {
             !should_overwrite_credential(credential, &shared, &copy)
         }
+        // A side that is absent, over the cap or unreadable keeps the copy.
         _ => false,
     }
 }
@@ -2513,6 +2527,7 @@ pub fn login_capable_agents() -> impl Iterator<Item = &'static str> {
 
 /// The file's content read under its config lock; `None` when absent or empty.
 /// A missing file is not locked: taking the lock would create its root and lock file.
+/// A file over the cap is an error, so no login is started over it.
 pub(crate) fn read_shared_credential(path: &Path) -> Result<Option<String>> {
     let (Some(root), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str()))
     else {
@@ -2522,7 +2537,14 @@ pub(crate) fn read_shared_credential(path: &Path) -> Result<Option<String>> {
         return Ok(None);
     }
     crate::hooks::with_config_lock_policy(path, "lock", SymlinkPolicy::Never, || {
-        read_credential_file(root, name, SymlinkPolicy::Never)
+        match read_credential_file(root, name, SymlinkPolicy::Never)? {
+            CredentialRead::Present(content) => Ok(Some(content)),
+            CredentialRead::Absent => Ok(None),
+            CredentialRead::Oversized => anyhow::bail!(
+                "{} is over the {STORE_FILE_READ_MAX} byte cap; delete it to log in again",
+                path.display()
+            ),
+        }
     })
 }
 
@@ -2534,12 +2556,14 @@ pub(crate) fn ensure_shared_credential_file(path: &Path) -> Result<()> {
         anyhow::bail!("{} is not a credential file path", path.display());
     };
     crate::hooks::with_config_lock_policy(path, "lock", SymlinkPolicy::Never, || {
-        if is_oversized_file(root, name) {
-            return Ok(());
-        }
         match read_credential_file(root, name, SymlinkPolicy::Never)? {
-            Some(_) => Ok(()),
-            None => write_credential_in_place(path, "{}"),
+            CredentialRead::Present(_) => Ok(()),
+            CredentialRead::Oversized => {
+                tracing::warn!(target: "session.profile", path = %path.display(),
+                    "Keeping the shared credential: it exceeds the cap");
+                Ok(())
+            }
+            CredentialRead::Absent => write_credential_in_place(path, "{}"),
         }
     })
 }
@@ -5715,12 +5739,25 @@ mod tests {
         prepare();
         assert_eq!(fs::read_to_string(&shared).unwrap(), sibling);
 
-        // A file already over the cap reads as absent; it is still not replaced.
+        // A file already over the cap is kept by the fold and the placeholder writer.
         let oversized =
             serde_json::json!({ "mcpOAuth": "x".repeat(STORE_FILE_READ_MAX as usize) }).to_string();
         fs::write(&shared, &oversized).unwrap();
         prepare();
+        ensure_shared_credential_file(&shared).unwrap();
         assert_eq!(fs::read_to_string(&shared).unwrap(), oversized);
+    }
+
+    #[test]
+    fn a_read_past_the_cap_is_oversized_though_the_file_was_under_it() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join(".credentials.json");
+        fs::write(&path, "{}").unwrap();
+        let grown = vec![b' '; STORE_FILE_READ_MAX as usize + 1];
+        assert_eq!(
+            classify_credential_read(&path, Some(grown)).unwrap(),
+            CredentialRead::Oversized
+        );
     }
 
     #[test]
