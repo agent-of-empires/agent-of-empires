@@ -1763,7 +1763,7 @@ pub fn provider_consent_line(provider: &AgentProvider) -> String {
         .collect::<Vec<_>>()
         .join(", else ");
         parts.push(format!(
-            "mounts {source} read-only at /root/{}",
+            "mounts {source} at /root/{} (read-only; writable on a runtime that cannot enforce read-only, such as Apple Container)",
             display_command(&mount.container_path)
         ));
     }
@@ -5023,7 +5023,7 @@ api_version = 36
         );
         assert!(
             applied.contains(
-                "  provider cloud (Cloud): sets USE_CLOUD=\"1\"; forwards host CLOUD_REGION into the sandbox; mounts $CLOUD_CREDS, else ~/.cloud/creds.json read-only at /root/.cloud/creds.json"
+                "  provider cloud (Cloud): sets USE_CLOUD=\"1\"; forwards host CLOUD_REGION into the sandbox; mounts $CLOUD_CREDS, else ~/.cloud/creds.json at /root/.cloud/creds.json (read-only; writable on a runtime that cannot enforce read-only, such as Apple Container)"
             ),
             "{applied}"
         );
@@ -5085,7 +5085,7 @@ api_version = 36
             },
         );
         assert!(
-            inherited.contains("mounts $GOOGLE_APPLICATION_CREDENTIALS, else ~/.config/gcloud/application_default_credentials.json read-only at /root/.config/gcloud/application_default_credentials.json"),
+            inherited.contains("mounts $GOOGLE_APPLICATION_CREDENTIALS, else ~/.config/gcloud/application_default_credentials.json at /root/.config/gcloud/application_default_credentials.json (read-only; writable on a runtime that cannot enforce read-only, such as Apple Container)"),
             "{inherited}"
         );
     }

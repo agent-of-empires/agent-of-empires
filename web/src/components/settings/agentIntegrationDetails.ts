@@ -217,7 +217,9 @@ export function agentIntegrationDetails(agent: PluginAgentIntegration, sandboxRe
         mount.host_path_env !== undefined ? `$${mount.host_path_env}` : null,
         mount.host_path !== undefined ? `~/${mount.host_path}` : null,
       ].filter((part) => part !== null);
-      parts.push(`mounts ${source.join(", else ")} read-only at /root/${mount.container_path}`);
+      parts.push(
+        `mounts ${source.join(", else ")} at /root/${mount.container_path} (read-only; writable on a runtime that cannot enforce read-only, such as Apple Container)`,
+      );
     }
     details.push(`provider ${provider.id} (${provider.label})${parts.length ? `: ${parts.join("; ")}` : ""}`);
   }

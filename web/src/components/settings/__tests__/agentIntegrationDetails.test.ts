@@ -155,7 +155,7 @@ describe("agentIntegrationDetails", () => {
       }),
     ).toEqual([
       "native replies: no",
-      'provider cloud (Cloud): sets USE_CLOUD="1"; forwards host CLOUD_REGION into the sandbox; mounts $CLOUD_CREDS, else ~/.cloud/creds.json read-only at /root/.cloud/creds.json',
+      'provider cloud (Cloud): sets USE_CLOUD="1"; forwards host CLOUD_REGION into the sandbox; mounts $CLOUD_CREDS, else ~/.cloud/creds.json at /root/.cloud/creds.json (read-only; writable on a runtime that cannot enforce read-only, such as Apple Container)',
       "provider plain (Plain)",
     ]);
   });
