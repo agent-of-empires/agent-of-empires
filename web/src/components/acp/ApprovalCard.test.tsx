@@ -294,7 +294,11 @@ describe("ApprovalCard option lists", () => {
     fireEvent.focus(screen.getByRole("button", { name: "Option Bravo" }));
     fireEvent.mouseEnter(screen.getByRole("button", { name: "Option Bravo" }));
     expect(screen.getByTestId("option-preview").querySelector("strong")?.textContent).toBe("alpha detail");
+    // Unpinning hides the preview even though Bravo was hovered meanwhile; hover shows it again.
     fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.queryByTestId("option-preview")).toBeNull();
+    fireEvent.mouseEnter(screen.getByRole("button", { name: "Option Bravo" }));
     expect(screen.getByTestId("option-preview").querySelector("strong")?.textContent).toBe("bravo detail");
     expect(onResolve).not.toHaveBeenCalled();
   });

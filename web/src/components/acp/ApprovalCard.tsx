@@ -78,7 +78,11 @@ export function ApprovalCard({ approval, onResolve }: Props) {
         className={`${PROMPT_SECONDARY} shrink-0 gap-1`}
         aria-expanded={pinnedOption === id}
         aria-label={inRow ? `Preview ${label}` : undefined}
-        onClick={() => setPinnedOption((p) => (p === id ? null : (id ?? null)))}
+        onClick={() => {
+          // Unpinning also drops the stale hover or focus, or the preview would stay.
+          if (pinnedOption === id) setFocusedOption(null);
+          setPinnedOption(pinnedOption === id ? null : (id ?? null));
+        }}
       >
         <Eye className="h-3.5 w-3.5" />
         {inRow ? "Preview" : `Preview ${label}`}
