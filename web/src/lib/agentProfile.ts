@@ -10,6 +10,21 @@ export interface FreeTextOptions {
   labels: string[];
 }
 
+/** How the agent signs in; `sandbox_command` replaces `command` inside a Container. */
+export interface SignIn {
+  command: string;
+  api_key_env: string;
+  sandbox_command: string | null;
+}
+
+/** A hint for a startup error whose message contains `match`, ignoring case. */
+export interface StartupErrorHint {
+  match: string;
+  title: string;
+  body: string;
+  docs_url: string | null;
+}
+
 /** Wire shape of `SessionResponse.agent_profile`; mirrors `AgentProfileWire` in src/acp/agent_profiles.rs. */
 export interface AgentProfile {
   v: number;
@@ -47,6 +62,12 @@ export interface AgentProfile {
   /** Enter on one of these choices opens a phone's keyboard. */
   free_text_options: FreeTextOptions | null;
   fullscreen: boolean;
+  /** Quote the agent's own rate-limit wording when no reset time is known. Absent from an older daemon: true. */
+  use_agent_wording?: boolean;
+  /** Null when aoe doesn't know the agent's sign-in. Absent from an older daemon. */
+  sign_in?: SignIn | null;
+  /** First match wins. Absent from an older daemon. */
+  startup_error_hints?: StartupErrorHint[];
 }
 
 /** Kind-only dispatch, for a missing profile (an older daemon) or outside a session. */

@@ -5532,7 +5532,7 @@
         "web/src/components/acp/RecoveryActionRow.tsx",
         "web/src/components/acp/signInSteps.ts"
       ],
-      "notes": "Auth-required startup errors name the agent's own sign-in step from signInSteps.ts: Claude gets claude auth login and ANTHROPIC_API_KEY, Codex gets codex login (codex login --device-auth in a Container) and OPENAI_API_KEY, other agents get generic sign-in copy with no Claude or Codex commands. A sandboxed Session with install off runs the command inside the container and points new Sessions at the dashboard's \"Sandbox image update available\" banner, which offers Update now to pull it or shows the command to run, never at the TUI. A Session stopped with aoe acp stop shows a was stopped headline and says its queued message waits for Retry, with no adapter install hint or Install button."
+      "notes": "Auth-required startup errors name the agent's own sign-in step, read from its profile's sign_in by signInSteps.ts, and show its profile's startup_error_hints (first case-insensitive match, with its docs link) for any agent id: Claude gets claude auth login and ANTHROPIC_API_KEY, Codex gets codex login (codex login --device-auth in a Container) and OPENAI_API_KEY, other agents get generic sign-in copy with no Claude or Codex commands. A sandboxed Session with install off runs the command inside the container and points new Sessions at the dashboard's \"Sandbox image update available\" banner, which offers Update now to pull it or shows the command to run, never at the TUI. A Session stopped with aoe acp stop shows a was stopped headline and says its queued message waits for Retry, with no adapter install hint or Install button."
     },
     {
       "id": "acp.container-gone-banner",
@@ -6320,6 +6320,18 @@
       "risk": "low",
       "specs": ["src/components/__tests__/MobileTerminalToolbar.test.tsx"],
       "components": ["web/src/components/MobileTerminalToolbar.tsx"]
+    },
+    {
+      "id": "acp.story.declared-agent-banners",
+      "kind": "live-playwright",
+      "risk": "high",
+      "specs": ["tests/live/acp-stories/declared-agent.spec.ts"],
+      "components": [
+        "web/src/components/acp/UsageLimitBanner.tsx",
+        "web/src/components/acp/StartupErrorBanner.tsx",
+        "web/src/components/acp/signInSteps.ts"
+      ],
+      "notes": "An Agent core does not know, installed from a plugin whose profile declares use_agent_wording, sign_in and startup_error_hints, runs on the fake ACP agent through agent_acp_cmd. A rate_limit turn_error with no reset shows no Agent wording, an auth_required turn_error shows the declared sign-in command and API key variable, and a startup error matching a declared hint shows that hint."
     },
     {
       "id": "acp.story.plan-strip",

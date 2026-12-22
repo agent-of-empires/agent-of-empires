@@ -6,21 +6,14 @@ import { statusLegend, type StatusLegendRow, type StatusMeaning } from "../../li
 import { useContextMenu } from "../useContextMenu";
 import { MARK_MEANING } from "../../lib/sidebarMarks";
 import { STATUS_DOT_CLASS } from "../../lib/session";
-import { usePrefersReducedMotion } from "../../hooks/usePrefersReducedMotion";
 
 const INTERACTIVE = 'a[href], button, input, select, textarea, [contenteditable], [tabindex]:not([tabindex="-1"])';
 
-function LegendGlyph({ row, animate }: { row: StatusLegendRow; animate: boolean }) {
+function LegendGlyph({ row }: { row: StatusLegendRow }) {
   // The fresh and Dormant rows draw Idle's glyph in their variant.
   const status = row.statuses[0] ?? "Idle";
   return (
-    <StatusGlyph
-      status={status}
-      createdAt={null}
-      fresh={row.variant === "fresh"}
-      dormant={row.variant === "dormant"}
-      animate={animate}
-    />
+    <StatusGlyph status={status} createdAt={null} fresh={row.variant === "fresh"} dormant={row.variant === "dormant"} />
   );
 }
 
@@ -55,7 +48,6 @@ export function SidebarLegend({
   const returnFocusTo = useRef(opener);
   const bodyRef = useRef<HTMLDivElement>(null);
   const { menu, menuRef, openMenu, closeMenu } = useContextMenu<{ x: number; y: number }>();
-  const reducedMotion = usePrefersReducedMotion();
   const [initialAnchor] = useState(anchor);
   useEffect(() => openMenu(initialAnchor), [initialAnchor, openMenu]);
 
@@ -119,7 +111,7 @@ export function SidebarLegend({
                   key={row.label}
                   mark={
                     <span className={row.colorClass}>
-                      <LegendGlyph row={row} animate={!reducedMotion} />
+                      <LegendGlyph row={row} />
                     </span>
                   }
                   meaning={row}
