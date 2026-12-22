@@ -24,6 +24,10 @@ const BASE_SCHEMA_VERSION: u32 = 1;
 /// instead of silently dropping the section.
 const MCP_SCHEMA_VERSION: u32 = 2;
 
+/// Format version of a bundle with `[[plugins]]`. An older aoe refuses it outright
+/// instead of silently ignoring the section.
+const PLUGINS_SCHEMA_VERSION: u32 = 3;
+
 /// Subdirectory of the app dir bundle repos are cloned into.
 const REPOS_DIR: &str = "repos";
 
@@ -60,6 +64,11 @@ pub struct CityHallBundle {
     /// leaves managed servers alone and an empty v2 list removes them. Never written by [`export`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp_servers: Vec<BundleMcpServer>,
+
+    /// Plugin sources to install in the workspace. Needs `schema_version = 3`. A plugin the
+    /// bundle does not name is left alone: the section installs, it never uninstalls.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugins: Vec<BundlePlugin>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -97,6 +106,13 @@ impl std::fmt::Debug for BundleMcpServer {
             .field("headers", &self.headers.keys().collect::<Vec<_>>())
             .finish()
     }
+}
+
+/// A plugin source to install in the workspace: `gh:owner/repo[@ref]` (remote, what an
+/// operator provisions) or a local directory path.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct BundlePlugin {
+    pub source: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -146,6 +162,9 @@ pub struct ApplyReport {
     /// Names of managed MCP servers this run removed from `mcp.json`.
     #[serde(default)]
     pub mcp_removed: Vec<String>,
+    /// Ids of plugins this run installed.
+    #[serde(default)]
+    pub plugins_installed: Vec<String>,
     /// Per-section failures, pre-formatted for display.
     pub failures: Vec<String>,
 }
@@ -163,14 +182,17 @@ impl CityHallBundle {
 
     /// Refuses versions this aoe does not understand and MCP servers an older aoe would ignore.
     fn check_version(&self) -> Result<()> {
-        if !(BASE_SCHEMA_VERSION..=MCP_SCHEMA_VERSION).contains(&self.schema_version) {
+        if !(BASE_SCHEMA_VERSION..=PLUGINS_SCHEMA_VERSION).contains(&self.schema_version) {
             bail!(
-                "unsupported CityHall bundle schema_version {} (this aoe understands {BASE_SCHEMA_VERSION} to {MCP_SCHEMA_VERSION})",
+                "unsupported CityHall bundle schema_version {} (this aoe understands {BASE_SCHEMA_VERSION} to {PLUGINS_SCHEMA_VERSION})",
                 self.schema_version
             );
         }
         if self.schema_version < MCP_SCHEMA_VERSION && !self.mcp_servers.is_empty() {
             bail!("a CityHall bundle with mcp_servers needs schema_version {MCP_SCHEMA_VERSION}");
+        }
+        if self.schema_version < PLUGINS_SCHEMA_VERSION && !self.plugins.is_empty() {
+            bail!("a CityHall bundle with plugins needs schema_version {PLUGINS_SCHEMA_VERSION}");
         }
         Ok(())
     }
@@ -228,6 +250,7 @@ pub fn export() -> Result<CityHallBundle> {
         projects: projects_out,
         git: None,
         mcp_servers: Vec::new(),
+        plugins: export_plugins()?,
     })
 }
 
@@ -249,6 +272,7 @@ pub fn apply(bundle: &CityHallBundle) -> Result<ApplyReport> {
     if bundle.schema_version >= MCP_SCHEMA_VERSION {
         apply_mcp_servers(&bundle.mcp_servers, &mut report);
     }
+    apply_plugins(&bundle.plugins, &mut report);
 
     Ok(report)
 }
@@ -273,6 +297,69 @@ fn apply_mcp_servers(wanted: &[BundleMcpServer], report: &mut ApplyReport) {
         }
         Err(e) => report.failures.push(format!("mcp_servers: {e:#}")),
     }
+}
+
+/// Install each bundle plugin source, non-interactively. Only remote `gh:` sources are
+/// installable; a source the install pipeline would refuse (a local path, a `--dev`
+/// claim) is recorded as a failure instead, and an install that fails is recorded
+/// rather than failing the whole apply. A plugin already installed is left alone:
+/// the bundle installs, it never uninstalls.
+fn apply_plugins(wanted: &[BundlePlugin], report: &mut ApplyReport) {
+    for plugin in wanted {
+        let source = plugin.source.trim();
+        if source.is_empty() {
+            report
+                .failures
+                .push("plugins: plugin source is empty".to_string());
+            continue;
+        }
+        if !source.starts_with("gh:") {
+            report.failures.push(format!(
+                "plugins: {source}: plugin source must be a gh:owner/repo slug"
+            ));
+            continue;
+        }
+        // Run the install on a dedicated thread with its own runtime: `apply` can run
+        // inside a tokio runtime (serve path), where block_on on a fresh runtime panics.
+        let owned = source.to_string();
+        let handle = std::thread::Builder::new()
+            .name("cityhall-plugin-install".into())
+            .spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("plugin install runtime")
+                    .block_on(crate::plugin::install::install(&owned, true, false))
+            })
+            .expect("spawning plugin install thread");
+        match handle.join() {
+            Ok(Ok(install)) => report.plugins_installed.push(install.id),
+            Ok(Err(e)) => report.failures.push(format!("plugins: {source}: {e:#}")),
+            Err(_) => {
+                report
+                    .failures
+                    .push(format!("plugins: {source}: install thread panicked"));
+            }
+        }
+    }
+}
+
+/// The install's external plugins, so an exported bundle round-trips what an operator
+/// provisioned on another machine.
+fn export_plugins() -> Result<Vec<BundlePlugin>> {
+    Ok(crate::session::Config::load()?
+        .plugins
+        .iter()
+        .filter_map(|(_, entry)| {
+            let source = entry.source.as_ref()?;
+            if !source.starts_with("gh:") {
+                return None;
+            }
+            Some(BundlePlugin {
+                source: source.clone(),
+            })
+        })
+        .collect())
 }
 
 /// Merge the sparse settings patch into the global `config.toml`, going through
@@ -904,5 +991,97 @@ headers = { Authorization = "Bearer secret-token" }
         for bad in ["", "..", "a/b", "a\\b"] {
             assert!(check_project_name(bad).is_err(), "{bad} must be refused");
         }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn v3_bundle_with_plugins_parses_and_an_older_one_without_them_still_does() {
+        let bundle = CityHallBundle::from_toml(
+            r#"
+schema_version = 3
+
+[[plugins]]
+source = "gh:acme/widget"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            bundle.plugins,
+            vec![BundlePlugin {
+                source: "gh:acme/widget".into(),
+            }]
+        );
+        assert!(bundle.check_version().is_ok());
+
+        let bare = CityHallBundle::from_toml("schema_version = 2\n").unwrap();
+        assert!(bare.plugins.is_empty());
+        assert!(!bare.to_toml().unwrap().contains("plugins"));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_v2_bundle_with_plugins_is_refused() {
+        let err = CityHallBundle::from_toml(
+            r#"
+schema_version = 2
+
+[[plugins]]
+source = "gh:acme/widget"
+"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("needs schema_version 3"), "{err}");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_bad_plugin_source_is_recorded_and_the_rest_still_applies() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        // Each of these would need a network fetch, so the rejection paths that stay local
+        // are the ones a bundle apply can guarantee deterministically.
+        let bundle = CityHallBundle {
+            schema_version: PLUGINS_SCHEMA_VERSION,
+            plugins: vec![
+                BundlePlugin { source: "".into() },
+                BundlePlugin {
+                    source: "/some/local/path".into(),
+                },
+            ],
+            settings: json!({"acp": {"max_concurrent_workers": 7}}),
+            ..Default::default()
+        };
+        let report = apply(&bundle).unwrap();
+        assert_eq!(report.settings_applied, 1);
+        assert_eq!(report.plugins_installed.len(), 0);
+        assert_eq!(report.failures.len(), 2, "{:?}", report.failures);
+        assert!(report.failures[0].contains("plugin source is empty"));
+        assert!(report.failures[1].contains("/some/local/path"));
+        assert!(report.failures[1].contains("gh:owner/repo"));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn export_round_trips_the_gh_plugins_from_config() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        std::fs::write(
+            super::super::config::config_path().unwrap(),
+            r#"
+[plugins."acme.widget"]
+source = "gh:acme/widget"
+
+[plugins."acme.local"]
+source = "/opt/acme/local"
+"#,
+        )
+        .unwrap();
+        let bundle = export().unwrap();
+        assert_eq!(
+            bundle.plugins,
+            vec![BundlePlugin {
+                source: "gh:acme/widget".into(),
+            }],
+            "only the installable gh: source round-trips"
+        );
     }
 }

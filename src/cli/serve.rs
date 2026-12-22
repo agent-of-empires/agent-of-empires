@@ -1609,6 +1609,7 @@ async fn apply_cityhall_bundle(token: Option<String>) -> Result<()> {
         registered = ?report.registered,
         preserved = ?report.preserved,
         mcp_servers = ?report.mcp_servers,
+        plugins_installed = ?report.plugins_installed,
         "applied the CityHall config bundle"
     );
     for failure in &report.failures {
