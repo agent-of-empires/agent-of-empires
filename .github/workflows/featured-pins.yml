@@ -28,6 +28,8 @@ jobs:
     runs-on: ${{ vars.RUNS_ON_DISABLED == 'true' && 'ubuntu-latest' || format('runs-on={0}-featured-pins-{1}/runner=2cpu-linux-x64/family=m8a+c8i+m8i+c7i+m7i/image=ubuntu26-full-x64/volume=80gb:125mbs/extras=s3-cache', github.run_id, github.run_attempt) }}
     permissions:
       contents: read
+      # Closed pin PRs, whose releases stay out.
+      pull-requests: read
       # The kache build cache.
       id-token: write
     outputs:
@@ -73,7 +75,7 @@ jobs:
           # the ones around it.
           pin_one() {
             local tags tag skip=()
-            tags="$(python3 .github/scripts/check-pin-pr.py --ineligible "$1")" || return 1
+            tags="$(python3 .github/scripts/check-pin-pr.py --ineligible "$1" --repo "$GITHUB_REPOSITORY")" || return 1
             while IFS= read -r tag; do
               [ -z "$tag" ] || skip+=(--exclude "$tag")
             done <<< "$tags"
@@ -269,23 +271,6 @@ jobs:
             --state open --json number,isCrossRepository \
             --jq '[.[] | select(.isCrossRepository == false)] | .[0].number // empty')"
 
-          # Closing a pin PR rejects that pin set: opening it again would let it
-          # merge itself. This compares the entry, not the commit, which is a new
-          # one when the closed PR's branch was deleted.
-          if [ -z "$OPEN_PR" ]; then
-            CLOSED="$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$BRANCH" --base main \
-              --state closed --json number,isCrossRepository,mergedAt \
-              --jq '.[] | select(.isCrossRepository == false and .mergedAt == null) | .number')"
-            for N in $CLOSED; do
-              git fetch -q --depth=1 origin "refs/pull/$N/head"
-              git show FETCH_HEAD:plugins/featured.toml > "$RUNNER_TEMP/closed.toml"
-              if python3 .github/scripts/check-pin-pr.py --same-entry "$ID" "$RUNNER_TEMP/closed.toml" plugins/featured.toml; then
-                echo "::notice title=Featured pins::#$N with this pin set was closed, so it is not opened again; reopen it to pin these releases."
-                exit 0
-              fi
-            done
-          fi
-
           # A run that adds no new pin for this plugin must not restart the open
           # PR's CI, but it still has to publish: a push can land and its PR
           # creation fail, and the retry carries the same pin set.
@@ -321,7 +306,7 @@ jobs:
             echo "requires an approval on its default branch, this PR merges itself once its"
             echo "required checks pass (featured-pin-merge.yml); to hold it and read those trees"
             echo "first, mark it draft or request changes before they finish, or close it to"
-            echo "reject this pin set. Otherwise it waits for a normal review of those trees:"
+            echo "reject these releases. Otherwise it waits for a normal review of those trees:"
             echo
             cat "$PIN/$ID.md"
             echo

@@ -3,8 +3,7 @@
 
     python3 .github/scripts/check-pin-pr.py --pr <number> --sha <head> --repo <owner/repo> --recompute <aoe-featured-pins>
     python3 .github/scripts/check-pin-pr.py --pr <number> --sha <head> --repo <owner/repo> --author <login>
-    python3 .github/scripts/check-pin-pr.py --ineligible <plugin id>
-    python3 .github/scripts/check-pin-pr.py --same-entry <plugin id> <index> <index>
+    python3 .github/scripts/check-pin-pr.py --ineligible <plugin id> --repo <owner/repo>
     python3 .github/scripts/check-pin-pr.py --self-test
 
 Exit 0: it may merge. 2: not yet (checks still running, or a draft). 1: never
@@ -29,8 +28,7 @@ merges itself.
 
 `--ineligible` prints the tags of the unpinned releases the merge would refuse,
 from the index and history checked out here, so the publisher leaves them out
-and they do not hold back the releases around them. `--same-entry` exits 0 when
-two index files hold the same entry for the plugin.
+and they do not hold back the releases around them.
 """
 import argparse
 import json
@@ -200,26 +198,42 @@ def pinned_on_main(plugin):
     return versions
 
 
+def rejected(repo, plugin):
+    """{version: PR number} for every version in a pin PR of `plugin` that was closed unmerged."""
+    owner = repo.split("/")[0]
+    versions = {}
+    for pr in api(f"repos/{repo}/pulls?state=closed&base=main&head={owner}:{urllib.parse.quote(BRANCH + plugin)}&per_page=100"):
+        if pr["merged_at"] is None and (pr["head"]["repo"] or {}).get("full_name") == repo:
+            entry = tomllib.loads(raw(repo, pr["head"]["sha"]))["plugins"].get(plugin, {})
+            versions |= dict.fromkeys(entry.get("versions", {}), pr["number"])
+    return versions
+
+
 def stable_tags(source):
     """The tags of a plugin repository's published stable releases."""
     return [r["tag_name"] for r in api(f"repos/{source}/releases")
             if not r["draft"] and not r["prerelease"] and VERSION.match(r["tag_name"].removeprefix("v"))]
 
 
-def ineligible(source, branch, tags, past):
-    """{tag: why} for the release tags of `source` that only a maintainer may pin."""
+def ineligible(source, branch, tags, past, closed):
+    """{tag: why} for the release tags of `source` that only a maintainer may pin.
+
+    `past` holds the versions main ever pinned, `closed` those a closed pin PR held.
+    """
     why = {}
     named = [t.removeprefix("v") for t in tags]
     for tag in tags:
         ref = urllib.parse.quote(tag, safe="")
         if tag.removeprefix("v") in past:
             why[tag] = "was pinned before and removed from main"
+        elif tag.removeprefix("v") in closed:
+            why[tag] = f"was in #{closed[tag.removeprefix('v')]}, which was closed"
         elif named.count(tag.removeprefix("v")) > 1:
             why[tag] = "is one of two tags for its version"
         # A same-named branch wins over the tag, in the compare below and in the clone that is hashed.
         elif any(r["ref"] == f"refs/heads/{tag}" for r in api(f"repos/{source}/git/matching-refs/heads/{ref}")):
             why[tag] = "shares its name with a branch"
-        # The plugin repository reviews what reaches its default branch, so a tag elsewhere skipped that.
+        # The approval rule covers the default branch, so a tag elsewhere never came under it.
         elif api(f"repos/{source}/compare/{ref}...{branch}", paginate=False)[0]["behind_by"] != 0:
             why[tag] = f"is not on {branch}"
     return why
@@ -242,7 +256,7 @@ def unpinned(versions, tags):
     return [t for t in tags if t.removeprefix("v") not in versions and core(t.removeprefix("v")) >= newest]
 
 
-def list_ineligible(plugin):
+def list_ineligible(repo, plugin):
     """Prints the tags to leave out of `plugin`'s pin PR, with the reasons on stderr."""
     entry = tomllib.loads(Path(INDEX).read_text())["plugins"][plugin]
     # No other source merges itself, so a maintainer reads all of its pins.
@@ -251,7 +265,7 @@ def list_ineligible(plugin):
     source = entry["source"][len("gh:"):].split("@")[0]
     tags = unpinned(entry.get("versions", {}), stable_tags(source))
     if tags:
-        for tag, why in ineligible(source, default_branch(source), tags, pinned_on_main(plugin)).items():
+        for tag, why in ineligible(source, default_branch(source), tags, pinned_on_main(plugin), rejected(repo, plugin)).items():
             print(f"::warning title=Featured pins::{plugin} {tag} {why}, so it is left out; pin it by hand if it should be featured.", file=sys.stderr)
             print(tag)
 
@@ -288,7 +302,7 @@ def decide(repo, number, sha, author=None, tool=None, past=lambda plugin: set())
     branch = default_branch(source)
     if not requires_approval(source, branch):
         return 1, f"{source} does not require an approval on {branch}, so its pins need a review here"
-    refused = ineligible(source, branch, tags, past(plugin))
+    refused = ineligible(source, branch, tags, past(plugin), rejected(repo, plugin))
     if refused:
         return 1, "; ".join(f"{tag} {why}" for tag, why in refused.items())
     reviews = {}
@@ -395,6 +409,7 @@ def self_test():
         ("a tag off the plugin's main", base, added, tag, "v1.1.0 is not on main"),
         ("a branch named like the tag", base, added, tag, "shares its name with a branch"),
         ("a pin that main withdrew", base, added, tag, "was pinned before and removed"),
+        ("a pin PR with this release was closed", base, added, tag, "was in #7, which was closed"),
         ("two tags for one version", base, added, tag, "is one of two tags"),
         ("a plugin repository with no rules", base, added, tag, "does not require an approval"),
         ("a rule that asks for no approval", base, added, tag, "does not require an approval"),
@@ -417,7 +432,13 @@ def self_test():
             "repos/o/r/pulls/1/reviews": [], "repos/o/r/rules/branches/main": checks,
             "repos/o/r/commits/s1/check-runs?per_page=100": {"check_runs": [run("Clippy")]},
         }
-        texts = {"b1": base, "m1": main_text, "s1": head_text}
+        # A merged one, a fork's and, in its own case, a rejected one, each with 1.1.0.
+        closed = lambda number, merged, full_name: {
+            "number": number, "merged_at": merged, "head": {"sha": "c1", "repo": {"full_name": full_name}}}
+        responses["repos/o/r/pulls?state=closed&base=main&head=o:featured-pin/acme.a&per_page=100"] = [
+            closed(5, "2026", "o/r"), closed(6, None, "fork/r"),
+            *([closed(7, None, "o/r")] if name == "a pin PR with this release was closed" else [])]
+        texts = {"b1": base, "m1": main_text, "s1": head_text, "c1": added}
         globals()["api"] = lambda path, paginate=True: (lambda v: v if isinstance(v, list) else [v])(responses[path])
         globals()["raw"] = lambda repo, ref: texts[ref]
         try:
@@ -485,15 +506,11 @@ def main():
     p.add_argument("--author")
     p.add_argument("--recompute", metavar="AOE_FEATURED_PINS")
     p.add_argument("--ineligible", metavar="PLUGIN_ID")
-    p.add_argument("--same-entry", nargs=3, metavar=("PLUGIN_ID", "INDEX", "INDEX"))
     a = p.parse_args()
     if a.self_test:
         return self_test()
     if a.ineligible:
-        return list_ineligible(a.ineligible)
-    if a.same_entry:
-        plugin, one, other = a.same_entry
-        return 0 if carries(Path(one).read_text(), Path(other).read_text(), plugin) else 1
+        return list_ineligible(a.repo, a.ineligible)
     if bool(a.author) == bool(a.recompute):
         p.error("give one of --author and --recompute")
     # The merge job has no history, and needs none: a pin withdrawn since the first job changed main's
