@@ -255,6 +255,25 @@ describe("ApprovalCard option lists", () => {
     expect(screen.queryByTestId("option-preview")).toBeNull();
   });
 
+  it("pins an option's preview with a toggle that never submits", () => {
+    const onResolve = mount(
+      question({
+        options: [
+          { option_id: "a", name: "Option Alpha", kind: "allow_once", preview: "**alpha detail**" },
+          { option_id: "b", name: "Option Bravo", kind: "allow_once" },
+        ],
+      }),
+    );
+    expect(screen.getAllByRole("button", { name: "Preview Option Alpha" })).toHaveLength(1);
+    const toggle = screen.getByRole("button", { name: "Preview Option Alpha" });
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect(screen.getByTestId("option-preview").querySelector("strong")?.textContent).toBe("alpha detail");
+    fireEvent.click(toggle);
+    expect(screen.queryByTestId("option-preview")).toBeNull();
+    expect(onResolve).not.toHaveBeenCalled();
+  });
+
   // A bare Deny would be mapped to the first reject-kind option and sent as an answer.
   it("dismisses by cancelling, while an explicitly picked reject option still answers", () => {
     // Each card is its own request: one nonce's state carries across a remount.
