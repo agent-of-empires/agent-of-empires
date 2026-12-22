@@ -187,8 +187,9 @@ function tapUrl({ url, seq }) {
   return `${url}&push=${seq}`;
 }
 
-// Newer WebKit shows a declarative payload itself, opens its `navigate` URL and never runs this handler. An engine
-// that does not know the marker still delivers the same JSON here, so put it back into the shape below reads.
+// WebKit 18.4+ may show a declarative payload itself and open its `navigate` URL without running this handler. A
+// registered worker can still receive the payload, and older engines deliver it here, so put it back into the shape
+// below reads.
 function readable(payload) {
   if (!payload || payload.web_push !== 8030 || !payload.notification) return payload;
   const n = payload.notification;

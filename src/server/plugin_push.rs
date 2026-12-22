@@ -31,15 +31,24 @@ struct Message {
     toast: bool,
 }
 
-/// WebKit shows a payload with this marker itself and opens its `navigate` URL, without running the service
-/// worker. It is the only path the WebKit bug tracker reports as stable while a Home Screen app is backgrounded
-/// (bugs 268797 and 263687 lose `notificationclick`, `openWindow` and `showNotification`'s `navigate`).
+/// WebKit 18.4+ may show a payload with this marker itself and open its `navigate` URL, without running the
+/// service worker. It is the only path the WebKit bug tracker reports as stable while a Home Screen app is
+/// backgrounded (bugs 268797 and 263687 lose `notificationclick`, `openWindow` and `showNotification`'s
+/// `navigate`). A registered worker can still receive the payload, which `readable()` converts back.
 const DECLARATIVE_WEB_PUSH: u16 = 8030;
 
+/// Carries the declarative fields and the legacy top-level ones, so an older worker still shows and opens it.
 #[derive(Serialize)]
 struct Declarative {
     web_push: u16,
     notification: DeclarativeNotification,
+    title: String,
+    body: String,
+    url: String,
+    tag: String,
+    seq: i64,
+    session_id: String,
+    toast: bool,
 }
 
 #[derive(Serialize)]
@@ -88,6 +97,13 @@ fn body(sub: &Subscription, message: &Message) -> serde_json::Value {
                 toast: message.toast,
             },
         },
+        title: payload.title.clone(),
+        body: payload.body.clone(),
+        url: payload.url.clone(),
+        tag: payload.tag.clone(),
+        seq: message.seq,
+        session_id: payload.session_id.clone(),
+        toast: message.toast,
     })
     .expect("a declarative message serializes")
 }
@@ -377,10 +393,17 @@ mod tests {
         assert_eq!(value["notification"]["tag"], "plugin:acme.desks:c-1");
         // What the service worker needs if an engine still hands it the payload.
         assert_eq!(value["notification"]["data"]["seq"], 7);
-        assert!(
-            value.get("title").is_none(),
-            "the worker reads `notification`"
+        // Legacy top-level fields let an older worker show the message and open the link.
+        assert_eq!(value["title"], "Desks: Ship it?");
+        assert_eq!(value["body"], "Two checks.");
+        assert_eq!(
+            value["url"],
+            "https://aoe.example/plugins/acme.desks/desk?link=c-1"
         );
+        assert_eq!(value["tag"], "plugin:acme.desks:c-1");
+        assert_eq!(value["seq"], 7);
+        assert_eq!(value["session_id"], "");
+        assert_eq!(value["toast"], true);
 
         // Anything else keeps the payload the service worker already handles.
         let legacy = body(&sub("https://fcm.googleapis.com/fcm/send/x"), &message);
