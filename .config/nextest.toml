@@ -1,3 +1,8 @@
 [profile.default]
 # The slowest test takes about 70 seconds, on the macOS runner.
 slow-timeout = { period = "60s", terminate-after = 5 }
+
+# Setup (up to 90 s) plus eight checkout gates (30 s each) can pass 300 s on a loaded Mac.
+[[profile.default.overrides]]
+filter = 'test(=plugin::fetch::tests::staging_volume_secondary_branch_preserves_trusted_user_git_configuration)'
+slow-timeout = { period = "60s", terminate-after = 10 }
