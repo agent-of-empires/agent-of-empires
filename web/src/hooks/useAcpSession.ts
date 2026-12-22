@@ -778,20 +778,25 @@ async function withdrawRemovals(
 }
 
 /**
- * The removal the user asked for while the POST was out. It is not withdrawn: the row could be
- * delivered before the next one. It is sent again under the same token, which repeats the answer
+ * The removal the user asked for while the POST was out. It is not withdrawn while it is tried: the
+ * row could be delivered before the next one. It is sent again under the same token, which repeats the answer
  * of one that ran, until one takes the row or all have failed. The first stays open for a late
  * answer; each later one ends when the next is sent.
  */
 async function removeAfterPost(sessionId: string, id: string): Promise<RemovalAnswer> {
   const removal = newRandomId();
+  const requests: Promise<RemovalAnswer>[] = [];
   let open = 0;
+  let cut = false;
   let settle!: (answer: RemovalAnswer) => void;
   const settled = new Promise<RemovalAnswer>((resolve) => (settle = resolve));
   const send = async (signal?: AbortSignal) => {
     open += 1;
-    const answer = await removeServerQueuedPrompt(sessionId, id, removal, signal);
+    const request = removeServerQueuedPrompt(sessionId, id, removal, signal);
+    requests.push(request);
+    const answer = await request;
     open -= 1;
+    cut ||= !!signal?.aborted;
     if (tookRow(answer) || open === 0) settle(answer);
   };
   let last: AbortController | undefined;
@@ -804,7 +809,14 @@ async function removeAfterPost(sessionId: string, id: string): Promise<RemovalAn
     const answer = await beforeDeadline(settled, WRITE_RECEIPT_DEADLINE_MS + wait);
     if (answer === undefined) continue;
     last?.abort();
-    return answer;
+    if (answer === "gone" && attempt > 0) {
+      // A Daemon that does not know tokens says so when the first DELETE took the row.
+      return (await beforeDeadline(requests[0]!, WRITE_RECEIPT_DEADLINE_MS)) === "removed" ? "removed" : "gone";
+    }
+    if (tookRow(answer) || !cut) return answer;
+    // One that was cut off may have run, or still may: keep says what became of the row.
+    const outcome = await settleUnanswered(sessionId, id, [removal], requests);
+    return outcome === "kept" ? "failed" : outcome;
   }
 }
 

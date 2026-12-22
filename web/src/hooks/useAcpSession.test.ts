@@ -1638,6 +1638,9 @@ describe("server queue", () => {
   let withdrawnRemovals: Set<string>;
   let usedRemovals: Set<string>;
   let noKeepRoute: boolean;
+  /** When a "late" DELETE answers after all. */
+  let queueRemovalLate: Promise<void>;
+  let queueRemovalOffline: boolean;
   let queueKeepHeld: Promise<void> | null;
   let queueKeepFailures: number;
   let clearReply: "ok" | "refused" | "lost" | "network" | number;
@@ -1674,6 +1677,8 @@ describe("server queue", () => {
     withdrawnRemovals = new Set();
     usedRemovals = new Set();
     noKeepRoute = false;
+    queueRemovalLate = new Promise(() => {});
+    queueRemovalOffline = false;
     clearedIds = new Set();
     queueKeepHeld = null;
     queueKeepFailures = 0;
@@ -1748,7 +1753,8 @@ describe("server queue", () => {
               if (token && withdrawnRemovals.has(token)) {
                 return new Response(null, { status: 409, headers: { "AoE-Error-Code": "queue_removal_withdrawn" } });
               }
-              if (token && usedRemovals.has(token)) return new Response(null, { status: 204 });
+              if (queueRemovalOffline) throw new TypeError("connection lost");
+              if (!noKeepRoute && token && usedRemovals.has(token)) return new Response(null, { status: 204 });
               const reply = queueRemovalReplies.shift() ?? "ok";
               if (reply === "stalled") return new Promise<Response>(() => {});
               if (reply === "network") throw new TypeError("connection lost");
@@ -1758,7 +1764,7 @@ describe("server queue", () => {
               }
               clearedIds.add(decodeURIComponent(item));
               if (token) usedRemovals.add(token);
-              if (reply === "late") return new Promise<Response>(() => {});
+              if (reply === "late") return queueRemovalLate.then(() => new Response(null, { status: 204 }));
               if (reply === "lost") throw new TypeError("response lost");
             } else {
               if (clearReply === "network") throw new Error("connection lost");
@@ -3902,6 +3908,41 @@ describe("server queue", () => {
     expect(serverQueue.has(id)).toBe(false);
     expect(await sending).toEqual(REMOVED);
     expect(deletes()).toHaveLength(3);
+    hook.unmount();
+  });
+
+  it("asks keep what became of the row when a retry that took it was cut off", async () => {
+    const first = Promise.withResolvers<void>();
+    const { hook, sending, id, deletes, keeps } = await removedDuringPost("sess-after-post-cut", () => {
+      queueRemovalHeld = first.promise;
+    });
+    queueRemovalHeld = null;
+    queueRemovalReplies = ["late"];
+    await act(() => vi.advanceTimersByTimeAsync(WRITE_RECEIPT_DEADLINE_MS + 2000));
+    expect(serverQueue.has(id)).toBe(false);
+    queueRemovalOffline = true;
+    await act(() => vi.advanceTimersByTimeAsync(WRITE_RECEIPT_DEADLINE_MS + 5000));
+    expect(deletes()).toHaveLength(5);
+    await act(async () => first.resolve());
+    await flushAsync();
+    expect(keeps()).toHaveLength(1);
+    expect(await sending).toEqual(REMOVED);
+    hook.unmount();
+  });
+
+  it("waits for the first DELETE's late answer when a Daemon without tokens says the row is gone", async () => {
+    const answer = Promise.withResolvers<void>();
+    const { hook, sending, deletes } = await removedDuringPost("sess-after-post-old-daemon", () => {
+      noKeepRoute = true;
+      queueRemovalReplies = ["late"];
+      queueRemovalLate = answer.promise;
+    });
+    await act(() => vi.advanceTimersByTimeAsync(WRITE_RECEIPT_DEADLINE_MS + 2000));
+    await flushAsync();
+    expect(deletes()).toHaveLength(4);
+    await act(async () => answer.resolve());
+    await flushAsync();
+    expect(await sending).toEqual(REMOVED);
     hook.unmount();
   });
 
