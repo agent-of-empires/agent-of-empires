@@ -41,7 +41,7 @@ export interface SpeechStatus {
 }
 
 export type SpeechEvent =
-  | { type: "result"; resultIndex: number; results: Array<{ transcript: string; isFinal: boolean }>; }
+  | { type: "result"; resultIndex: number; results: Array<{ transcript: string; isFinal: boolean }> }
   | { type: "error"; error: string }
   | { type: "end" };
 

@@ -300,10 +300,7 @@ const METHODS = new Map<string, { capabilities?: string[]; mutates?: boolean; pa
     },
   ],
   ["speech.cancel", { capabilities: ["speech"], parse: () => ({ method: "speech.cancel" }) }],
-  [
-    "wakeLock.acquire",
-    { capabilities: ["speech"], mutates: true, parse: () => ({ method: "wakeLock.acquire" }) },
-  ],
+  ["wakeLock.acquire", { capabilities: ["speech"], mutates: true, parse: () => ({ method: "wakeLock.acquire" }) }],
   ["wakeLock.release", { capabilities: ["speech"], parse: () => ({ method: "wakeLock.release" }) }],
 ]);
 
@@ -337,7 +334,10 @@ export const bridgeError = (id: BridgeId, code: BridgeErrorCode, message: string
   error: { code, message },
 });
 
-export const bridgePush = (event: "context" | "theme" | "selection" | "link" | "blur" | "tab" | "speech", data: unknown) => ({
+export const bridgePush = (
+  event: "context" | "theme" | "selection" | "link" | "blur" | "tab" | "speech",
+  data: unknown,
+) => ({
   aoeBridge: BRIDGE_VERSION,
   event,
   data,

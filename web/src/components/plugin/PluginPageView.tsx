@@ -244,8 +244,12 @@ export function PluginPageView({
   const loads = useRef(0);
   // Transferred by the page with `ready`; a later document can never reach it, so nothing crosses a navigation.
   const port = useRef<MessagePort | null>(null);
+  // The host exists before `ready` hands over the port, so it emits on a bus this instance owns and drains.
+  const [speechBus] = useState(() => new EventTarget());
   const [speech] = useState<PluginSpeechHost>(() =>
-    createPluginSpeechHost((event) => window.dispatchEvent(new CustomEvent<SpeechEvent>("aoe:plugin-speech", { detail: event }))),
+    createPluginSpeechHost((event) =>
+      speechBus.dispatchEvent(new CustomEvent<SpeechEvent>("speech", { detail: event })),
+    ),
   );
   // The modes the page last heard in `context`, so a re-render with the same ones sends nothing.
   const pushedModes = useRef<string | null>(null);
@@ -377,27 +381,37 @@ export function PluginPageView({
     [],
   );
 
-  const attachFrame = useCallback((frame: HTMLIFrameElement | null) => {
-    frameRef.current = frame;
-    loads.current = 0;
-    speech.dispose();
-    closePort(port);
-    setTabs(null);
-    menuResolve.current?.(null);
-    setMenuRequest(null);
-  }, [speech]);
+  const attachFrame = useCallback(
+    (frame: HTMLIFrameElement | null) => {
+      frameRef.current = frame;
+      loads.current = 0;
+      speech.dispose();
+      closePort(port);
+      setTabs(null);
+      menuResolve.current?.(null);
+      setMenuRequest(null);
+    },
+    [speech],
+  );
 
+  // Drains the host to the port `ready` handed over, which arrives after the host exists.
   useEffect(() => {
     const forward = (event: Event) => {
       const speechEvent = (event as CustomEvent<SpeechEvent>).detail;
       port.current?.postMessage(bridgePush("speech", speechEvent));
     };
-    window.addEventListener("aoe:plugin-speech", forward);
+    speechBus.addEventListener("speech", forward);
     return () => {
-      window.removeEventListener("aoe:plugin-speech", forward);
+      speechBus.removeEventListener("speech", forward);
       speech.dispose();
     };
-  }, [speech]);
+  }, [speechBus, speech]);
+
+  // A poll replaces `page` without touching the frame, so only a lost `speech` grant
+  // stops the host; a refresh must not.
+  useEffect(() => {
+    if (!page?.capabilities?.includes("speech")) speech.dispose();
+  }, [speech, page]);
 
   const installed = useRef({ revision, webLinks: opensLinks, webImages: loadsImages });
   useEffect(() => {

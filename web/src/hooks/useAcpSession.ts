@@ -1197,7 +1197,7 @@ export function useAcpSession(
       }
       markQueuedRemoved(sessionId, [id]);
       bumpQueueMutations();
-      const settle = (result: "removed" | "gone") => {
+      const settle = () => {
         dispatchQueueAction(sessionId, { kind: "dequeue_prompt", id });
       };
       const remove = async () => {
@@ -1210,7 +1210,7 @@ export function useAcpSession(
           request = removeServerQueuedPrompt(sessionId, id);
           result = await beforeDeadline(request, WRITE_RECEIPT_DEADLINE_MS);
         }
-        if (result === "removed" || result === "gone") return settle(result);
+        if (result === "removed" || result === "gone") return settle();
         const owner = `remove:${id}:${++queueRemovals}`;
         if (result !== "failed") {
           const late = request.then(async (first) => {
@@ -1218,7 +1218,7 @@ export function useAcpSession(
             const answer = first === "failed" && !retried ? await removeServerQueuedPrompt(sessionId, id) : first;
             if (answer === "failed") return;
             bumpQueueMutations();
-            settle(answer);
+            settle();
             dispatchQueueAction(sessionId, { kind: "clear_error", owner });
           });
           holdEditsDuring(sessionId, id, late);
