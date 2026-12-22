@@ -34,10 +34,12 @@ const PLUGIN_PREVIEW_TIMEOUT: std::time::Duration =
 /// installed on the TUI's own machine, so its local registry cannot resolve or
 /// execute it. Mirrors the server's `PluginCommandView`; only the execution
 /// fields are kept.
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 pub struct PluginCommandView {
     pub fqid: String,
     pub plugin_id: String,
+    #[serde(default)]
+    pub title: String,
     #[serde(default)]
     pub keybinds: Vec<String>,
     #[serde(default)]

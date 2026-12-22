@@ -3,11 +3,12 @@
 use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, Instant};
 
-use crate::acp::client::{DiscoveryError, HttpClient, HttpError, ManagerError};
+use crate::acp::client::{DiscoveryError, HttpClient, HttpError, ManagerError, PluginCommandView};
 use crate::plugin::ui_state::UiSnapshot;
 use crate::tui::worker::Worker;
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(3);
+const INVOKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 struct PluginUiUpdate {
@@ -16,8 +17,11 @@ struct PluginUiUpdate {
 
 #[derive(Default)]
 enum PluginUiFetch {
-    /// A freshly fetched snapshot to apply.
-    Snapshot(UiSnapshot),
+    /// A freshly fetched snapshot and command list to apply.
+    Snapshot {
+        snapshot: UiSnapshot,
+        commands: Vec<PluginCommandView>,
+    },
     /// A transient failure: keep the last good snapshot and retry next tick.
     #[default]
     Failed,
@@ -30,9 +34,9 @@ enum PluginUiFetch {
 }
 
 impl PluginUiUpdate {
-    fn snapshot(snapshot: UiSnapshot) -> Self {
+    fn snapshot(snapshot: UiSnapshot, commands: Vec<PluginCommandView>) -> Self {
         Self {
-            status: PluginUiFetch::Snapshot(snapshot),
+            status: PluginUiFetch::Snapshot { snapshot, commands },
         }
     }
     fn failed() -> Self {
@@ -85,8 +89,22 @@ async fn fetch_plugin_ui() -> PluginUiUpdate {
             return PluginUiUpdate::failed();
         }
     };
-    match client.plugin_ui_state().await {
-        Ok(snapshot) => PluginUiUpdate::snapshot(snapshot),
+    let snapshot = match client.plugin_ui_state().await {
+        Ok(snapshot) => snapshot,
+        Err(HttpError::Unauthorized) => {
+            tracing::debug!(
+                target: "tui.plugin_ui",
+                "plugin UI poll stopped: daemon auth rejected"
+            );
+            return PluginUiUpdate::unauthorized();
+        }
+        Err(error) => {
+            tracing::debug!(target: "tui.plugin_ui", error = %error, "plugin UI fetch failed");
+            return PluginUiUpdate::failed();
+        }
+    };
+    match client.plugin_commands().await {
+        Ok(commands) => PluginUiUpdate::snapshot(snapshot, commands),
         Err(HttpError::Unauthorized) => {
             tracing::debug!(
                 target: "tui.plugin_ui",
@@ -95,8 +113,36 @@ async fn fetch_plugin_ui() -> PluginUiUpdate {
             PluginUiUpdate::unauthorized()
         }
         Err(error) => {
-            tracing::debug!(target: "tui.plugin_ui", error = %error, "plugin UI fetch failed");
+            tracing::debug!(
+                target: "tui.plugin_ui",
+                error = %error,
+                "plugin command list fetch failed"
+            );
             PluginUiUpdate::failed()
+        }
+    }
+}
+
+async fn invoke_plugin_command(fqid: &str, session_id: &str) -> bool {
+    let endpoint = match crate::acp::client::locate_daemon().await {
+        Ok(endpoint) => endpoint,
+        Err(error) => {
+            tracing::debug!(target: "tui.plugin_ui", error = %error, "daemon lookup failed");
+            return false;
+        }
+    };
+    let client = match HttpClient::new(endpoint) {
+        Ok(client) => client,
+        Err(error) => {
+            tracing::debug!(target: "tui.plugin_ui", error = %error, "plugin command client failed");
+            return false;
+        }
+    };
+    match client.invoke_plugin_command(fqid, session_id).await {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::debug!(target: "tui.plugin_ui", fqid, error = %error, "plugin command invoke failed");
+            false
         }
     }
 }
@@ -130,12 +176,35 @@ impl PluginUiPoller {
 /// clears it when the daemon is genuinely gone, keeps the last good snapshot on
 /// transient failures, and stops on a rejected bearer token. The worker thread
 /// and its runtime spawn lazily on the first refresh, so a test fixture never spawns one.
+#[cfg(test)]
+pub(crate) struct InvokeSeam {
+    calls: std::sync::Mutex<Vec<(String, String)>>,
+    result: bool,
+}
+
+#[cfg(test)]
+impl InvokeSeam {
+    pub(crate) fn new(result: bool) -> Self {
+        Self {
+            calls: std::sync::Mutex::new(Vec::new()),
+            result,
+        }
+    }
+
+    pub(crate) fn calls(&self) -> Vec<(String, String)> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
 pub(crate) struct PluginUiState {
     pub(crate) snapshot: UiSnapshot,
+    pub(crate) commands: Vec<PluginCommandView>,
     poller: Option<PluginUiPoller>,
     pending: bool,
     stopped: bool,
     last_refresh: Instant,
+    #[cfg(test)]
+    pub(crate) invoke_seam: Option<std::sync::Arc<InvokeSeam>>,
 }
 
 impl PluginUiState {
@@ -158,10 +227,12 @@ impl PluginUiState {
             Ok(update) => {
                 self.pending = false;
                 match update.status {
-                    PluginUiFetch::Snapshot(snapshot) => {
+                    PluginUiFetch::Snapshot { snapshot, commands } => {
                         let changed = self.snapshot.entries != snapshot.entries
-                            || self.snapshot.terminal_pages != snapshot.terminal_pages;
+                            || self.snapshot.terminal_pages != snapshot.terminal_pages
+                            || self.commands != commands;
                         self.snapshot = snapshot;
+                        self.commands = commands;
                         changed
                     }
                     // Keep the last good snapshot so one bad poll does not blank
@@ -171,8 +242,10 @@ impl PluginUiState {
                     // keep stale ones for a dead local daemon.
                     PluginUiFetch::NoDaemon => {
                         let shown = !self.snapshot.entries.is_empty()
-                            || !self.snapshot.terminal_pages.is_empty();
+                            || !self.snapshot.terminal_pages.is_empty()
+                            || !self.commands.is_empty();
                         self.snapshot = UiSnapshot::default();
+                        self.commands.clear();
                         shown
                     }
                     // A rejected bearer token cannot recover here; stop instead
@@ -187,10 +260,55 @@ impl PluginUiState {
             Err(TryRecvError::Disconnected) => {
                 tracing::error!(target: "tui.plugin_ui", "plugin UI worker gone; respawning");
                 self.snapshot = UiSnapshot::default();
+                self.commands.clear();
                 self.poller = Some(PluginUiPoller::new());
                 self.stopped = false;
                 self.pending = false;
                 true
+            }
+        }
+    }
+
+    /// Run a plugin command in `session_id`. True when the daemon accepted it.
+    pub(crate) fn invoke_command(&self, fqid: &str, session_id: &str) -> bool {
+        #[cfg(test)]
+        if let Some(seam) = &self.invoke_seam {
+            seam.calls
+                .lock()
+                .unwrap()
+                .push((fqid.to_string(), session_id.to_string()));
+            return seam.result;
+        }
+        let fqid = fqid.to_string();
+        let session_id = session_id.to_string();
+        let log_fqid = fqid.clone();
+        let worker = Worker::spawn("aoe-plugin-command-invoke", move |()| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build();
+            match runtime {
+                Ok(runtime) => runtime.block_on(invoke_plugin_command(&fqid, &session_id)),
+                Err(error) => {
+                    tracing::warn!(
+                        target: "tui.plugin_ui",
+                        error = %error,
+                        "plugin command runtime build failed"
+                    );
+                    false
+                }
+            }
+        });
+        worker.request(());
+        match worker.recv_timeout(INVOKE_TIMEOUT) {
+            Ok(ok) => ok,
+            Err(error) => {
+                tracing::debug!(
+                    target: "tui.plugin_ui",
+                    fqid = %log_fqid,
+                    error = %error,
+                    "plugin command invoke did not finish"
+                );
+                false
             }
         }
     }
@@ -200,10 +318,13 @@ impl Default for PluginUiState {
     fn default() -> Self {
         Self {
             snapshot: UiSnapshot::default(),
+            commands: Vec::new(),
             poller: None,
             pending: false,
             stopped: false,
             last_refresh: Instant::now() - REFRESH_INTERVAL,
+            #[cfg(test)]
+            invoke_seam: None,
         }
     }
 }
@@ -243,12 +364,14 @@ mod tests {
     fn state(current: UiSnapshot, update: PluginUiUpdate) -> PluginUiState {
         PluginUiState {
             snapshot: current,
+            commands: Vec::new(),
             poller: Some(PluginUiPoller {
                 worker: Worker::seeded_for_test("aoe-plugin-ui-poller-test", update),
             }),
             pending: true,
             stopped: false,
             last_refresh: Instant::now(),
+            invoke_seam: None,
         }
     }
 

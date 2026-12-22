@@ -4992,6 +4992,28 @@ impl HomeView {
             });
         }
 
+        for command in &self.plugin_ui.commands {
+            if command.action.is_some() {
+                continue;
+            }
+            let title = if command.title.is_empty() {
+                command.fqid.clone()
+            } else {
+                command.title.clone()
+            };
+            entries.push(PaletteCommand {
+                id: "plugin-command",
+                title,
+                group: PaletteGroup::Actions,
+                keywords: vec!["plugin"],
+                hotkey: command.keybinds.first().cloned().unwrap_or_default(),
+                payload: PaletteAction::PluginCommand {
+                    fqid: command.fqid.clone(),
+                    title: command.title.clone(),
+                },
+            });
+        }
+
         if self.web_dashboard_link().is_some() {
             entries.push(PaletteCommand {
                 id: "open-web-dashboard",
@@ -5074,8 +5096,29 @@ impl HomeView {
                 self.open_web_dashboard();
                 None
             }
+            PaletteAction::PluginCommand { fqid, .. } => {
+                self.run_plugin_command(&fqid, update_info)
+            }
             PaletteAction::Cheat(message) => Some(Action::SetTransientStatus(message)),
         }
+    }
+
+    fn run_plugin_command(
+        &mut self,
+        fqid: &str,
+        _update_info: Option<&crate::update::UpdateInfo>,
+    ) -> Option<Action> {
+        let Some(session_id) = self.selected_session.clone() else {
+            self.info_dialog = Some(InfoDialog::new(
+                "Select a session first",
+                "Plugin commands run in the selected session. Select a session, then run the command again.",
+            ));
+            return None;
+        };
+        if !self.plugin_ui.invoke_command(fqid, &session_id) {
+            self.flash_status("The plugin command could not be run");
+        }
+        None
     }
 
     pub(super) fn jump_to_session_id(&mut self, id: &str) {

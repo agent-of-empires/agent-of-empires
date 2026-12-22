@@ -51,6 +51,7 @@ mod permission_response_e2e;
 mod pi_fork_e2e;
 mod pinned_session_id_e2e;
 mod plugin_command_executor_e2e;
+mod plugin_command_palette_e2e;
 mod plugins;
 mod preview_hyperlink_e2e;
 mod profile_lazy_creation;

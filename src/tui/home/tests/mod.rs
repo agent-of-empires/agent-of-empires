@@ -219,6 +219,7 @@ mod permission_response_dialog;
 mod pickers_groups_sort;
 pub(in crate::tui::home) use pickers_groups_sort::receipt_cursor;
 mod mcp_login_dialog;
+mod plugin_commands;
 mod plugin_pages;
 mod preview_drag_select;
 mod preview_links;

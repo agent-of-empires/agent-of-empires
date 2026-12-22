@@ -93,6 +93,14 @@ impl<Req: Send + 'static, Res: Send + 'static> Worker<Req, Res> {
         self.result_rx.try_recv()
     }
 
+    /// Wait up to `timeout` for the next result, for a one-shot request.
+    pub fn recv_timeout(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<Res, mpsc::RecvTimeoutError> {
+        self.result_rx.recv_timeout(timeout)
+    }
+
     /// Test-only worker with one pre-seeded result; requests are ignored.
     #[cfg(test)]
     pub(crate) fn seeded_for_test(thread_name: &str, result: Res) -> Self {

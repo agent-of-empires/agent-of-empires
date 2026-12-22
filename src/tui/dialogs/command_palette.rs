@@ -79,6 +79,11 @@ pub enum PaletteAction {
     },
     /// Open the running web dashboard in the browser.
     OpenWebDashboard,
+    /// Run an action-less plugin command in the selected session.
+    PluginCommand {
+        fqid: String,
+        title: String,
+    },
     /// The query matched an Age of Empires cheat code; toast its message.
     Cheat(String),
 }
@@ -513,6 +518,28 @@ mod tests {
         match CommandPaletteDialog::new(entries).handle_key(key(KeyCode::Enter)) {
             DialogResult::Submit(PaletteAction::JumpToSession(id)) => assert_eq!(id, "s7"),
             _ => panic!("expected JumpToSession"),
+        }
+    }
+
+    #[test]
+    fn a_plugin_command_entry_submits_its_fqid_and_title() {
+        let entries = vec![PaletteCommand {
+            id: "plugin-command",
+            title: "Open desks".to_string(),
+            group: PaletteGroup::Actions,
+            keywords: vec!["plugin"],
+            hotkey: String::new(),
+            payload: PaletteAction::PluginCommand {
+                fqid: "plugin.acme.desks.open".into(),
+                title: "Open desks".into(),
+            },
+        }];
+        match CommandPaletteDialog::new(entries).handle_key(key(KeyCode::Enter)) {
+            DialogResult::Submit(PaletteAction::PluginCommand { fqid, title }) => {
+                assert_eq!(fqid, "plugin.acme.desks.open");
+                assert_eq!(title, "Open desks");
+            }
+            _ => panic!("expected PluginCommand"),
         }
     }
 }
