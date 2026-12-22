@@ -36,6 +36,7 @@ import {
 } from "../../lib/switchAgentTrigger";
 import { DictationControls, DictationNotices } from "../Dictation";
 import { MessageField } from "../MessageField";
+import { SendButton } from "../SendButton";
 import { MESSAGE_FRAME, messageFieldClass } from "../messageFieldClasses";
 import { PluginComposerActionRows, PluginComposerActions, PluginComposerStatus } from "../plugin/PluginSlots";
 import { composerDraftOperation, type ComposerDraftOperation } from "../plugin/composerDraftOperation";
@@ -44,7 +45,6 @@ import {
   ModePicker,
   PopoverItems,
   QueueSendButton,
-  SendButton,
   StopButton,
   ToolbarButton,
   AuthStatusHint,
@@ -630,7 +630,7 @@ export function Composer(props: Props) {
                   addFiles(files);
                 }}
                 autoFocus={!isMobile}
-                className={messageFieldClass(dictation.busy, "text-sm")}
+                className={messageFieldClass(dictation.busy, "text-sm", "max-h-[200px]")}
               >
                 <textarea />
               </ComposerPrimitive.Input>

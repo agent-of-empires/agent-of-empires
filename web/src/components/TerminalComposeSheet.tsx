@@ -13,7 +13,7 @@ import {
   setComposeDraftIfHeld,
 } from "../lib/terminalComposeDrafts";
 import { toastBus } from "../lib/toastBus";
-import { SendButton } from "./acp/ComposerControls";
+import { SendButton } from "./SendButton";
 import { DictationControls, DictationNotices } from "./Dictation";
 import { MessageField } from "./MessageField";
 import { MESSAGE_FRAME, messageFieldClass } from "./messageFieldClasses";
@@ -217,7 +217,7 @@ export function TerminalComposeSheet({
                 if (dictation.accepts(e.currentTarget.value)) changed(e.currentTarget.value);
               }}
               // text-base, 16px, stops iOS from zooming the page on focus.
-              className={messageFieldClass(dictation.busy, "text-base")}
+              className={messageFieldClass(dictation.busy, "text-base", "max-h-[40vh] overflow-y-auto")}
             />
           </MessageField>
           {refused !== null && (
