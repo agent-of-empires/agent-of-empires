@@ -1326,14 +1326,16 @@ impl AdapterSetup {
     }
 }
 
-/// Install the adapter `config` runs when it is missing or behind its pin and
-/// `acp.auto_install_adapters` is on, posting progress under one notice key.
+/// Take a plugin adapter as its registry row declares it now, then install the adapter
+/// `config` runs when it is missing or behind its pin and `acp.auto_install_adapters` is
+/// on, posting progress under one notice key.
 pub(super) async fn set_up_adapter(
     installer: Option<&super::AdapterInstaller>,
     config: &mut SpawnConfig,
     cancellation: &CancellationToken,
     mut publish: impl FnMut(&Event),
 ) -> AdapterSetup {
+    crate::acp::acp_client::revalidate_plugin_adapter(&mut config.spec);
     let Some(installer) = installer else {
         return AdapterSetup::Ready;
     };

@@ -409,15 +409,22 @@ impl AgentRegistry {
         self.get(base).map(|_| base.clone())
     }
 
-    /// The approval `adapter` launches under now: its row's grant, `None` once that agent is
-    /// gone, disabled or unapproved. A captured spec may predate an update or a withdrawal.
-    pub fn current_grant(&self, adapter: &crate::acp::adapters::PluginAdapter) -> Option<String> {
+    /// The adapter `adapter`'s agent declares now, with its current grant; `None` once that
+    /// agent is gone, disabled or names another binary. A captured spec may predate an update
+    /// or a withdrawal.
+    pub fn current_adapter(
+        &self,
+        adapter: &crate::acp::adapters::PluginAdapter,
+    ) -> Option<crate::acp::adapters::PluginAdapter> {
         self.agents
             .values()
             .filter_map(|agent| agent.spec.plugin_adapter.as_ref())
-            .find(|row| row.plugin_id == adapter.plugin_id && row.agent_id == adapter.agent_id)?
-            .granted_digest
-            .clone()
+            .find(|row| {
+                row.plugin_id == adapter.plugin_id
+                    && row.agent_id == adapter.agent_id
+                    && row.binary == adapter.binary
+            })
+            .cloned()
     }
 
     /// The registry row whose adapter a spawn of `name` runs, by the precedence of
@@ -679,7 +686,7 @@ mod tests {
 
     /// The row carries the digest the user approved, never one re-read from disk, so a
     /// lock changed after approval no longer matches what the install checks. A spec captured
-    /// earlier launches under the approval in force now.
+    /// earlier launches the adapter and approval in force now.
     #[test]
     fn plugin_adapter_carries_the_approved_digest_not_the_disk_one() {
         use crate::acp::adapter_lock::{inputs_digest, read_inputs};
@@ -691,7 +698,7 @@ mod tests {
         std::fs::write(dir.join("adapter/package-lock.json"), "{}").unwrap();
         let approved = inputs_digest(&read_inputs(&dir, "adapter").unwrap());
         std::fs::write(dir.join("adapter/package-lock.json"), "{\"changed\":1}").unwrap();
-        let registry = |grant: Option<&str>| {
+        let updated = |grant: Option<&str>, pin: &str, package_dir: &str| {
             let mut loaded = acp_plugin("acme.zeta", "zzzeta", "zeta-acp", &[], &dir);
             loaded.manifest.agent_integrations[0]
                 .acp
@@ -699,8 +706,8 @@ mod tests {
                 .unwrap()
                 .adapter = Some(AcpAdapter {
                 upstream_package: "@acme/zeta-acp".into(),
-                upstream_pin: "2.1.0".into(),
-                package_dir: "adapter".into(),
+                upstream_pin: pin.into(),
+                package_dir: package_dir.into(),
                 binary: None,
                 agent_cli: None,
             });
@@ -711,6 +718,7 @@ mod tests {
             }
             AgentRegistry::with_snapshot(&plugins)
         };
+        let registry = |grant: Option<&str>| updated(grant, "2.1.0", "adapter");
         let adapter = |grant: Option<&str>| {
             let agent = registry(grant).resolved("zeta-acp").cloned().unwrap();
             agent.spec.plugin_adapter.unwrap()
@@ -720,9 +728,16 @@ mod tests {
         assert_eq!(adapter(None).granted_digest, None);
         let captured = adapter(Some(&approved));
         assert_eq!(captured.granted_digest, Some(approved));
-        let update = registry(Some("update")).current_grant(&captured);
-        assert_eq!(update.as_deref(), Some("update"));
-        assert_eq!(registry(None).current_grant(&captured), None);
+        let update = updated(Some("update"), "2.2.0", "adapter-v2")
+            .current_adapter(&captured)
+            .unwrap();
+        assert_eq!(update.granted_digest.as_deref(), Some("update"));
+        assert_eq!(
+            (update.upstream_pin.as_str(), update.package_dir.as_str()),
+            ("2.2.0", "adapter-v2")
+        );
+        let withdrawn = registry(None).current_adapter(&captured).unwrap();
+        assert_eq!(withdrawn.granted_digest, None);
     }
 
     #[test]

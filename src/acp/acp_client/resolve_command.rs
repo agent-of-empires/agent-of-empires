@@ -117,6 +117,19 @@ pub fn inject_agent_cli_env(config: &mut super::SpawnConfig) -> Result<(), super
     Ok(())
 }
 
+/// Every new process runs the adapter its plugin declares now, under the approval in force
+/// now; a running one keeps its lease. A gone row keeps the captured adapter without a
+/// grant, so nothing installs or runs it.
+pub fn revalidate_plugin_adapter(spec: &mut crate::acp::AgentSpec) {
+    let Some(adapter) = spec.plugin_adapter.as_mut() else {
+        return;
+    };
+    match crate::acp::agent_registry::AgentRegistry::with_defaults().current_adapter(adapter) {
+        Some(current) => *adapter = current,
+        None => adapter.granted_digest = None,
+    }
+}
+
 /// The adapter to install before this Session starts: missing or predating
 /// this build, with `acp.auto_install_adapters` on.
 pub async fn adapter_needing_setup(

@@ -1233,6 +1233,28 @@ impl<S: BroadcastSink> Drain<S> {
             log_wrapper_substitution(session_id, &config.tool, wrapper, base);
         }
         config.logged_subagents = self.sink.logged_subagent_ids(session_id);
+        match set_up_adapter(
+            self.adapter_installer.as_ref(),
+            &mut config,
+            reservation.cancellation(),
+            |event| self.publish(event.clone()),
+        )
+        .await
+        {
+            AdapterSetup::Ready => {}
+            AdapterSetup::Failed(error) => {
+                self.refuse_if_dismissed(&config).await;
+                self.fail_launch(&respawn_lease, previous, &config, error)
+                    .await;
+                return None;
+            }
+            AdapterSetup::Cancelled => {
+                if lock_recover(&self.lifecycle).convert_to_stopping(&respawn_lease) {
+                    self.finish_cancelled(&respawn_lease, previous).await;
+                }
+                return None;
+            }
+        }
         // Like spawn_inner, keep the cooperative handshake result so a
         // concurrent permanent stop can retire its adapter-side session.
         let mut launched = (self.launcher)(config.clone(), AcpSessionId(session_id.clone())).await;
@@ -3343,6 +3365,58 @@ mod tests {
             sup.worker_state("s-late-respawn").await,
             AcpWorkerState::Absent
         );
+    }
+
+    /// A crash respawn sets up the adapter it relaunches, as a first launch does.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_crash_respawn_sets_up_its_adapter_before_relaunching() {
+        let _home = isolate_home();
+        let _unset = crate::session::test_support::EnvGuard::unset(&["AOE_ACP_ADAPTERS_DIR"]);
+        let control =
+            Arc::new(crate::acp::runner_lifecycle::test_support::FakeProcessControl::default());
+        control.alive(4242);
+        let steps: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        let launcher: Launcher = {
+            let steps = Arc::clone(&steps);
+            Arc::new(move |_: SpawnConfig, _: AcpSessionId| {
+                steps.lock().unwrap().push("launch".into());
+                Box::pin(async { Err(AcpError::Spawn("dial deadline".into())) })
+            })
+        };
+        let installer: super::super::AdapterInstaller = {
+            let steps = Arc::clone(&steps);
+            Arc::new(move |adapter: crate::acp::adapters::AdapterRef| {
+                steps
+                    .lock()
+                    .unwrap()
+                    .push(format!("install {}", adapter.binary()));
+                Box::pin(async { Ok(()) })
+            })
+        };
+        let sup = Arc::new(
+            Supervisor::new(VecSink::new())
+                .with_process_control(control.clone())
+                .with_launcher(launcher)
+                .with_adapter_installer(installer),
+        );
+        save_attested_test_record("s-respawn-setup", 4242, 0);
+        let mut config =
+            runner_config(worker_registry::socket_path_for("s-respawn-setup").unwrap());
+        config.spec.command = "pi-acp".into();
+        let identity = Some(attested_test_identity(4242, 0));
+        let lease = sup
+            .test_install_runner("s-respawn-setup", config, identity)
+            .await;
+        let (inbound_tx, inbound_rx) = mpsc::channel::<Event>(4);
+        let drain = sup.start_drain_task("s-respawn-setup".into(), lease, inbound_rx, None);
+        drop(inbound_tx);
+
+        tokio::time::timeout(Duration::from_secs(5), drain)
+            .await
+            .expect("drain task must finish")
+            .unwrap();
+        assert_eq!(*steps.lock().unwrap(), ["install pi-acp", "launch"]);
     }
 
     /// A failed respawn with no stop retires only its replacement and keeps
