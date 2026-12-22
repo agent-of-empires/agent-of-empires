@@ -3,6 +3,7 @@
 import { transcribeSpeech, type SpeechText } from "./api";
 // Served as a file, since the page's policy allows no inline script.
 import workletUrl from "./speechWorklet.js?url&no-inline";
+import { holdSounds } from "./soundPlayer";
 import { holdScreenWakeLock } from "./wakeLock";
 
 /** What Speech servers take. */
@@ -18,12 +19,12 @@ const SHORTEST_S = 0.4;
 const LIVE_S = 1;
 /** This long without any sound is worth a word to the user. */
 const SILENT_S = 3;
-/** A microphone just opened is stuck when no block comes for this long: one takes a twentieth of a second. The second
- *  one may be slow, such as a headset that connects. */
-const STUCK_MS = [2000, 5000] as const;
-/** The same in a recording, for nothing but zeros or no more blocks. A headset muted by its own switch, or that sends
- *  zeros for a quiet room, can look so too: the second one gets time until somebody speaks. */
-const DEAD_MS = [2000, 6000] as const;
+/** This long for the microphone itself: iOS may be asking for the permission. */
+const ASK_MS = 30_000;
+/** This long for each later step, and between two blocks of sound: one takes a twentieth of a second. */
+const SOUND_MS = 5000;
+/** Opening longer than this is worth a word to the user. */
+const SLOW_MS = 8000;
 
 /** Follows the loudness of a recording and says when a piece of it is worth a draft. */
 export class PauseCutter {
@@ -112,12 +113,10 @@ export interface SpeechPolicy {
 export interface RecorderEvents {
   /** Everything recognised so far, and how much of it still holds next time. The final text replaces it. */
   onDraft: (text: string, settled?: number) => void;
-  /** True after a few seconds without any sound, false once there is some. */
+  /** True after a few seconds without any sound, also while it still opens, false once there is some. */
   onSilent?: (silent: boolean) => void;
-  /** The recording ended without `stop`: too long, the app went to the background, the microphone is gone. */
+  /** The recording ended without `stop`: too long, the app went to the background, no more sound comes. */
   onEnded: () => void;
-  /** No sound came at all, also not after the microphone was opened anew. The recording is over. */
-  onNoSound?: (why: NoSound) => void;
 }
 
 export interface Recorder {
@@ -135,20 +134,27 @@ const REFUSED: Record<string, string> = {
   NotReadableError: "Another app is using the microphone.",
 };
 
-/** The microphone is allowed and open, but no sound comes from it. */
+/** No sound came from the microphone in time. */
 export class NoSound extends Error {
   constructor() {
     super("The microphone sends no sound. If it stays so, close the app and open it again.");
   }
 }
 
+/** WebKit can leave any of the opening's steps unanswered. */
+const inTime = <T>(step: Promise<T>, ms: number) => {
+  let limit: ReturnType<typeof setTimeout>;
+  const late = new Promise<never>((_, reject) => (limit = setTimeout(() => reject(new NoSound()), ms)));
+  return Promise.race([step, late]).finally(() => clearTimeout(limit));
+};
+
 let inUse = false;
 /** Whether something in this dashboard records: one microphone serves one text field at a time. */
 export const microphoneInUse = () => inUse;
 
 /**
- * Opens the microphone, and resolves once sound comes from it. Call it inside the tap: iOS starts sound only from one.
- * Rejects with a message for the user.
+ * Opens the microphone, and resolves once sound comes from it. Rejects with a message for the user; with `NoSound`,
+ * trying again can help.
  */
 export async function startRecorder(
   {
@@ -162,111 +168,82 @@ export async function startRecorder(
     /** Aborting it while the microphone opens closes it at once. */
     signal: AbortSignal;
   },
-  { onDraft, onSilent, onEnded, onNoSound }: RecorderEvents,
+  { onDraft, onSilent, onEnded }: RecorderEvents,
 ): Promise<Recorder> {
   if (!navigator.mediaDevices) throw new Error("The microphone needs https. Open aoe over its https address.");
   if (inUse) throw new Error("Another recording is still running.");
-  let context: AudioContext | null = new AudioContext();
+  inUse = true;
+  holdSounds(true);
   let asked: Promise<SpeechPolicy | null> | null = policy();
   let stream: MediaStream | undefined;
-  let node!: AudioWorkletNode;
+  let context: AudioContext | undefined;
   let closed = false;
-  inUse = true;
-  /** Closes what is open, for good or before it is opened anew. */
-  const release = () => {
+  const close = () => {
     stream?.getTracks().forEach((track) => track.stop());
     context?.close().catch(() => {});
-    context = null;
-  };
-  const close = () => {
-    release();
+    context = undefined;
     if (closed) return;
     closed = true;
     inUse = false;
+    holdSounds(false);
   };
-  /** After each wait: what came too late is closed too. */
   const stillWanted = () => {
-    if (!closed) return;
-    release();
-    throw new DOMException("", "AbortError");
+    if (closed) throw new DOMException("", "AbortError");
   };
   /** What came before the recording began. */
-  let early: Float32Array<ArrayBuffer>[] = [];
+  const early: Float32Array<ArrayBuffer>[] = [];
   const openSound = async () => {
-    early = [];
-    stream = await navigator.mediaDevices.getUserMedia({
-      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    const given = navigator.mediaDevices
+      .getUserMedia({
+        audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      })
+      .then((media) => {
+        stream = media;
+        // Given after the limit or a cancel, it is still on.
+        if (closed) close();
+      });
+    await inTime(given, ASK_MS);
+    stillWanted();
+    // After the microphone, which changes the kind of sound on iOS. A page that records needs no tap to start sound.
+    const sound = (context = new AudioContext());
+    sound.resume().catch(() => {});
+    await inTime(sound.audioWorklet.addModule(workletUrl), SOUND_MS);
+    stillWanted();
+    const node = new AudioWorkletNode(sound, "aoe-speech");
+    const first = new Promise<void>((come) => {
+      node.port.onmessage = ({ data }: MessageEvent<Float32Array<ArrayBuffer>>) => come(void early.push(data));
     });
-    stillWanted();
-    // The first one was made in the tap. A later one comes after the microphone: only a page that records may start
-    // sound without a tap.
-    const mine = (context ??= new AudioContext());
-    await mine.audioWorklet.addModule(workletUrl);
-    stillWanted();
-    node = new AudioWorkletNode(mine, "aoe-speech");
-    node.port.onmessage = ({ data }: MessageEvent<Float32Array<ArrayBuffer>>) => void early.push(data);
     // It puts out silence; only a connected node runs in every browser.
-    mine.createMediaStreamSource(stream).connect(node).connect(mine.destination);
-  };
-  /** Whether sound comes; null when the page went to the background meanwhile, where iOS cuts the microphone. */
-  const sounds = async (ms: number) => {
-    for (let waited = 0; waited < ms; waited += 25) {
-      // Never waited for: iOS leaves it pending while it interrupts the sound.
-      if (waited % 1000 === 0) context?.resume().catch(() => {});
-      await new Promise((done) => setTimeout(done, 25));
-      stillWanted();
-      if (document.hidden) return null;
-      if (early.length && stream!.getAudioTracks().every((track) => !track.muted && track.readyState !== "ended"))
-        return true;
-    }
-    return false;
-  };
-  /** Whether all of it was opened a second time, without the user. That happens once. */
-  let anew = false;
-  /**
-   * iOS can leave the sound dead after its permission prompt or a time in the background, with a context that says it
-   * runs. Then all of it is built once more, when the page is in sight.
-   */
-  const openAgain = async () => {
-    release();
-    if (document.hidden) {
-      await new Promise<void>((shown) => document.addEventListener("visibilitychange", () => shown(), { once: true }));
-      stillWanted();
-      return openAgain();
-    }
-    try {
-      await openSound();
-    } catch (e) {
-      // What the user can do is the same where the browser refused it.
-      throw closed ? e : new NoSound();
-    }
+    sound.createMediaStreamSource(stream!).connect(node).connect(sound.destination);
+    await inTime(first, SOUND_MS);
+    stillWanted();
+    // Nobody sees that it records.
+    if (document.hidden) throw new NoSound();
+    return { node, rate: sound.sampleRate };
   };
   signal.addEventListener("abort", close);
+  let slow = false;
+  const slowly = setTimeout(() => !closed && onSilent?.((slow = true)), SLOW_MS);
+  let opened: Awaited<ReturnType<typeof openSound>>;
   try {
-    context.resume().catch(() => {});
-    await openSound();
-    for (let came = await sounds(STUCK_MS[0]); !came; came = await sounds(STUCK_MS[anew ? 1 : 0])) {
-      if (came === false) {
-        if (anew) throw new NoSound();
-        anew = true;
-      }
-      await openAgain();
-    }
+    opened = await openSound();
   } catch (e) {
     close();
     if (e instanceof NoSound) throw e;
     throw new Error(REFUSED[(e as Error).name] ?? "The microphone did not open.", { cause: e });
   } finally {
+    clearTimeout(slowly);
     signal.removeEventListener("abort", close);
   }
+  if (slow) onSilent?.(false);
 
-  let rate = context.sampleRate;
-  let perSecond = rate / BLOCK;
+  const { node, rate } = opened;
+  const perSecond = rate / BLOCK;
   const blocks: Float32Array<ArrayBuffer>[] = [];
   const levels: number[] = [];
-  let cutter = new PauseCutter();
-  /** When the microphone was opened, or last sent anything but zeros. */
-  let alive = 0;
+  const cutter = new PauseCutter();
+  /** Ends the recording when no more sound comes. */
+  let limit: ReturnType<typeof setTimeout>;
   let open = true;
   let silent = false;
   /** The cut pieces in order; with a cloud provider they make the final text. */
@@ -336,7 +313,7 @@ export async function startRecorder(
   const releaseScreen = holdScreenWakeLock();
   const end = () => {
     open = false;
-    clearInterval(watch);
+    clearTimeout(limit);
     releaseScreen();
     document.removeEventListener("visibilitychange", onHidden);
     close();
@@ -350,51 +327,20 @@ export async function startRecorder(
   };
   document.addEventListener("visibilitychange", onHidden);
 
-  /** Opens the microphone anew once, in the same recording: nothing was heard in it yet, so nothing is lost. */
-  let reviving = false;
-  const revive = async () => {
-    if (reviving || !open) return;
-    reviving = true;
-    try {
-      if (anew) throw new NoSound();
-      anew = true;
-      node.port.onmessage = null;
-      await openAgain();
-      if (!(await sounds(STUCK_MS[1]))) throw new NoSound();
-      rate = context!.sampleRate;
-      perSecond = rate / BLOCK;
-      blocks.length = 0;
-      cutter = new PauseCutter();
-      attach();
-    } catch (e) {
-      if (!open) return;
-      end();
-      onNoSound?.(e as NoSound);
-    } finally {
-      reviving = false;
-    }
-  };
   const take = (data: Float32Array<ArrayBuffer>) => {
     if (!open) return;
+    clearTimeout(limit);
+    limit = setTimeout(finish, SOUND_MS);
     blocks.push(data);
-    if (data.some(Boolean)) alive = Date.now();
     levels.push(loudness(data));
     if (cutter.push(levels.at(-1)!, 1 / perSecond)) cut = blocks.length;
     void draft();
     if (silent !== (!cutter.heard && blocks.length >= SILENT_S * perSecond)) onSilent?.((silent = !silent));
     if (blocks.length >= LONGEST_S * perSecond) finish();
   };
-  const attach = () => {
-    alive = Date.now();
-    for (const track of stream!.getAudioTracks()) track.onended = () => (cutter.heard ? finish() : void revive());
-    node.port.onmessage = ({ data }: MessageEvent<Float32Array<ArrayBuffer>>) => take(data);
-    early.forEach(take);
-  };
-  attach();
-  // By the clock, since a dead microphone may send no block to notice it by.
-  const watch = setInterval(() => {
-    if (!cutter.heard && Date.now() - alive >= DEAD_MS[anew ? 1 : 0]) void revive();
-  }, 250);
+  for (const track of stream!.getAudioTracks()) track.onended = finish;
+  node.port.onmessage = ({ data }: MessageEvent<Float32Array<ArrayBuffer>>) => take(data);
+  early.forEach(take);
 
   return {
     levels,

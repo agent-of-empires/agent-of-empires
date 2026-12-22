@@ -6,6 +6,8 @@ export const fakeAudio = {
   played: [] as { sound: string; gain: number }[],
   /** Sounds decoded so far: a load that finished, whether or not it then played. */
   decoded: 0,
+  /** Contexts closed so far. */
+  closed: 0,
   state: "running" as AudioContextState,
   /** Whether `resume` starts the context, as after a gesture; otherwise it never settles. */
   resumable: true,
@@ -22,6 +24,10 @@ class FakeAudioContext {
   resume(): Promise<void> {
     if (!fakeAudio.resumable) return new Promise(() => {});
     fakeAudio.state = "running";
+    return Promise.resolve();
+  }
+  close(): Promise<void> {
+    fakeAudio.closed++;
     return Promise.resolve();
   }
   decodeAudioData(bytes: ArrayBuffer) {
@@ -50,6 +56,7 @@ class FakeAudioContext {
 export function installFakeAudioContext(): void {
   fakeAudio.played = [];
   fakeAudio.decoded = 0;
+  fakeAudio.closed = 0;
   fakeAudio.state = "running";
   fakeAudio.resumable = true;
   vi.stubGlobal("AudioContext", FakeAudioContext);

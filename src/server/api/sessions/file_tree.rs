@@ -132,11 +132,24 @@ fn is_git_name(name: &std::ffi::OsStr) -> bool {
 }
 
 /// The layout git itself looks for, so a `.bare` or any other git dir counts
-/// whatever its name and whether or not a repository library can open it.
+/// whatever its name and whether or not a repository library can open it. A
+/// linked worktree's admin folder has `commondir` in place of `objects` and `refs`.
+fn git_layout(has: impl Fn(&str) -> bool) -> bool {
+    has("HEAD") && (has("commondir") || (has("objects") && has("refs")))
+}
+
 fn is_git_dir(dir: &Dir) -> bool {
-    ["HEAD", "objects", "refs"]
-        .iter()
-        .all(|name| dir.symlink_metadata(name).is_ok())
+    git_layout(|name| dir.symlink_metadata(name).is_ok())
+}
+
+/// Whether `path`, under the session root `root`, is or lies in git data. Both canonical.
+pub(super) fn in_git_data(root: &FsPath, path: &FsPath) -> bool {
+    path.ancestors()
+        .take_while(|dir| dir.starts_with(root))
+        .any(|dir| {
+            dir.file_name().is_some_and(is_git_name)
+                || git_layout(|name| dir.join(name).symlink_metadata().is_ok())
+        })
 }
 
 /// Walks up from `fd` through `..` until the folder with identity `root`.
@@ -458,11 +471,16 @@ fn delete(roots: &[PathBuf], instance: &Instance, path: &str) -> Result<(), Tree
     let entry = protected.recheck(path, &entry)?;
     let dir = &entry.folder.dir;
     if entry.metadata()?.is_dir() {
-        dir.remove_dir_all(&entry.leaf)
+        // The removal can fail after deleting part of the folder.
+        dir.remove_dir_all(&entry.leaf).map_err(|error| {
+            (
+                io_error(error).0,
+                "Could not delete the whole folder; part of it may be gone",
+            )
+        })
     } else {
-        dir.remove_file(&entry.leaf)
+        dir.remove_file(&entry.leaf).map_err(io_error)
     }
-    .map_err(io_error)
 }
 
 pub async fn list_session_dir(
@@ -653,6 +671,10 @@ mod tests {
             fs::create_dir_all(roots[0].join("nested/.bare").join(sub)).unwrap();
         }
         fs::write(roots[0].join("nested/.bare/HEAD"), "garbage").unwrap();
+        // A linked worktree's admin folder, whose common repository is elsewhere.
+        fs::create_dir(roots[0].join("admin")).unwrap();
+        fs::write(roots[0].join("admin/HEAD"), "ref: refs/heads/b\n").unwrap();
+        fs::write(roots[0].join("admin/commondir"), "/elsewhere/.git\n").unwrap();
         // A workspace repo outside the project, reached through an alias to its `.git`.
         let external = tempfile::tempdir().unwrap();
         let external = external.path().canonicalize().unwrap();
@@ -660,7 +682,7 @@ mod tests {
         std::os::unix::fs::symlink(external.join(".git"), roots[0].join("ext-git")).unwrap();
         let with_external = [roots[0].clone(), external.clone()];
 
-        let cases: [(&str, Result<(), TreeError>, StatusCode); 17] = [
+        let cases: [(&str, Result<(), TreeError>, StatusCode); 18] = [
             (
                 "parent dir",
                 create(&roots, &inst, &new("../x")),
@@ -732,6 +754,11 @@ mod tests {
                 StatusCode::FORBIDDEN,
             ),
             (
+                "move a linked worktree's admin folder",
+                move_entry(&roots, &inst, &mv("admin", "admin2")),
+                StatusCode::FORBIDDEN,
+            ),
+            (
                 "delete through an external repo's .git alias",
                 delete(&with_external, &inst, "ext-git/objects"),
                 StatusCode::FORBIDDEN,
@@ -755,6 +782,7 @@ mod tests {
         assert!(roots[0].join(".git/objects").is_dir());
         assert!(bare[0].join(".bare").is_dir() && roots[0].join("vendor/lib/.git").is_dir());
         assert!(roots[0].join("nested/.bare/objects").is_dir());
+        assert!(roots[0].join("admin/commondir").is_file());
         assert!(external.join(".git/objects").is_dir());
     }
 

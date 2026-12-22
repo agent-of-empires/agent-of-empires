@@ -233,6 +233,9 @@ pub struct CapabilityGrant {
     /// Digest of the bundled env the manifest's inheriting takeovers keep; `None` when it has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env_policy: Option<String>,
+    /// Digest of the effective Terminal and ACP takeovers and sandbox mount eligibility.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub takeover_policy: Option<String>,
     /// When the user approved the grant.
     pub granted_at: crate::time::Timestamp,
 }

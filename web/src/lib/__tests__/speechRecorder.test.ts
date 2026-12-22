@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, it, vi, type Mock } from "vitest";
 import { transcribeSpeech, type SpeechText } from "../api";
+import { holdSounds } from "../soundPlayer";
 import { microphoneInUse, NoSound, settledLength, startRecorder, type SpeechPolicy } from "../speechRecorder";
 
 vi.mock("../api");
+vi.mock("../soundPlayer", () => ({ holdSounds: vi.fn() }));
 
 const CLOUD: SpeechPolicy = { provider: "elevenlabs", live: false };
 const OWN: SpeechPolicy = { provider: "own", live: true };
@@ -12,135 +14,156 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-describe("a microphone that is open but dead, as an iPhone's can be after its first permission or a time in the background", () => {
-  type Kind =
-    | "sound"
-    | "none"
-    | "one zero block"
-    | "one block"
-    | "zeros"
-    | "muted"
-    | "ended"
-    | "once resumed again"
-    | "one block, then zeros"
-    | "ends before a word";
-  /** How loud its blocks are; too quiet for a voice, where it is one block only. */
-  const LEVEL: Partial<Record<Kind, number>> = {
-    zeros: 0,
-    muted: 0,
-    "one zero block": 0,
-    "one block": 0.001,
-    "one block, then zeros": 0.001,
-    "ends before a word": 0.001,
-  };
-  /** The microphone opened first, second and so on is of these kinds. */
+describe("a microphone that does not open as it should, as an iPhone's can after its permission or a time in the background", () => {
+  type Kind = "sound" | "never given" | "no worklet" | "no block" | "stops" | "ends" | "zeros";
+  /** The microphones of one start after the other; each start opens one. */
   function phone(...kinds: Kind[]) {
     vi.useFakeTimers();
-    const tracks: { stop: Mock }[] = [];
-    const getUserMedia = vi.fn(async () => {
-      const kind = kinds[tracks.length];
-      const track = {
-        stop: vi.fn(),
-        muted: kind === "muted",
-        readyState: kind === "ended" ? "ended" : "live",
-        onended: () => {},
-      };
-      if (kind === "ends before a word") setTimeout(() => track.onended(), 500);
+    const tracks: { stop: Mock; onended: () => void }[] = [];
+    const contexts: { close: Mock }[] = [];
+    const page = Object.assign(new EventTarget(), { hidden: false });
+    let give!: () => void;
+    let asked = 0;
+    /** Of the microphone that is open. */
+    let kind: Kind;
+    const getUserMedia = async () => {
+      const mine = kinds[asked++]!;
+      if (mine === "never given") await new Promise<void>((resolve) => (give = resolve));
+      kind = mine;
+      const track = { stop: vi.fn(), onended: () => {} };
       tracks.push(track);
       return { getTracks: () => [track], getAudioTracks: () => [track] };
-    });
+    };
     vi.stubGlobal("navigator", { mediaDevices: { getUserMedia } });
-    const page = Object.assign(new EventTarget(), { hidden: false });
     vi.stubGlobal("document", page);
-    const contexts: { close: Mock }[] = [];
     vi.stubGlobal(
       "AudioContext",
       class {
         sampleRate = 48_000;
-        audioWorklet = { addModule: async () => {} };
-        resumed = 0;
+        audioWorklet = { addModule: () => (kind === "no worklet" ? new Promise(() => {}) : Promise.resolve()) };
         close = vi.fn(async () => {});
         // An interrupted one never answers.
-        resume = () => (this.resumed++, new Promise<void>(() => {}));
+        resume = () => new Promise<void>(() => {});
+        createMediaStreamSource = () => ({ connect: () => ({ connect: () => {} }) });
         constructor() {
           contexts.push(this);
         }
-        createMediaStreamSource = () => ({ connect: () => ({ connect: () => {} }) });
       },
     );
     vi.stubGlobal(
       "AudioWorkletNode",
       class {
-        port = { onmessage: null as ((e: { data: Float32Array }) => void) | null };
-        constructor(context: { resumed: number }) {
-          const kind = kinds[tracks.length - 1];
-          const before = context.resumed;
-          let sent = 0;
-          setInterval(() => {
-            if (kind === "none" || (kind === "once resumed again" && context.resumed < before + 2)) return;
-            const first = !sent++;
-            if (!first && kind!.startsWith("one") && kind !== "one block, then zeros") return;
-            const level = !first && kind === "one block, then zeros" ? 0 : (LEVEL[kind!] ?? 0.2);
-            this.port.onmessage?.({ data: new Float32Array(2048).fill(level) });
-          }, 43);
+        port = { onmessage: (_: { data: Float32Array }) => {} };
+        constructor() {
+          if (kind === "no block") return;
+          const level = kind === "sound" ? 0.2 : 0;
+          const block = () => this.port.onmessage({ data: new Float32Array(2048).fill(level) });
+          if (kind === "stops") setTimeout(block, 43);
+          else setInterval(block, 43);
         }
       },
     );
-    const onNoSound = vi.fn();
-    const started = startRecorder(
-      { hints: [], policy: async () => CLOUD, signal: new AbortController().signal },
-      { onDraft: () => {}, onEnded: () => {}, onNoSound },
-    );
-    const refused = started.then(() => null, onNoSound);
-    return { started, refused, tracks, contexts, page, onNoSound };
+    const events = { onDraft: () => {}, onEnded: vi.fn(), onSilent: vi.fn() };
+    const start = (signal = new AbortController().signal) => {
+      const started = startRecorder({ hints: [], policy: async () => CLOUD, signal }, events);
+      return {
+        started,
+        refused: started.then(
+          () => null,
+          (e: unknown) => e,
+        ),
+      };
+    };
+    return { start, tracks, contexts, page, ...events, give: () => give() };
   }
 
-  it.each<[Kind, number]>([
-    ["once resumed again", 1],
-    ["none", 2],
-    ["one zero block", 2],
-    ["one block", 2],
-    ["one block, then zeros", 2],
-    ["ends before a word", 2],
-    ["zeros", 2],
-    ["muted", 2],
-    ["ended", 2],
-  ])("%s: hears by itself, the microphone opened %i times", async (kind, opened) => {
-    const { started, tracks, contexts, onNoSound } = phone(kind, "sound");
-    await vi.advanceTimersByTimeAsync(4000);
-    const recorder = await started;
-    expect([tracks.length, contexts.length]).toEqual([opened, opened]);
-    if (opened === 2) {
-      expect(tracks[0]!.stop).toHaveBeenCalled();
-      expect(recorder.levels.at(-1)).toBeCloseTo(0.2);
-    }
-    expect(onNoSound).not.toHaveBeenCalled();
-    recorder.cancel();
-  });
-
-  it.each<Kind>(["none", "zeros", "muted"])("%s twice: says so, and lets go of the microphone", async (kind) => {
-    const { refused, tracks, contexts, onNoSound } = phone(kind, kind);
-    await vi.advanceTimersByTimeAsync(12_000);
-    await refused;
-    expect(onNoSound).toHaveBeenCalledExactlyOnceWith(expect.any(NoSound));
-    expect(onNoSound.mock.lastCall![0].message).toContain("close the app and open it again");
-    expect(tracks.map((track) => track.stop.mock.calls.length > 0)).toEqual([true, true]);
-    expect(contexts.every((context) => context.close.mock.calls.length > 0)).toBe(true);
+  it.each<[string, Kind, number]>([
+    ["the microphone never comes", "never given", 30_000],
+    ["the sound worklet never loads", "no worklet", 5000],
+    ["no sound comes", "no block", 5000],
+    ["the page is hidden", "zeros", 100],
+  ])("%s: says so in time, lets go of all of it, and opens at the next try", async (why, kind, ms) => {
+    const { start, tracks, contexts, page } = phone(kind, "sound");
+    page.hidden = why === "the page is hidden";
+    const { refused } = start();
+    await vi.advanceTimersByTimeAsync(ms - 50);
+    expect(microphoneInUse()).toBe(!page.hidden);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(await refused).toBeInstanceOf(NoSound);
     expect(microphoneInUse()).toBe(false);
-  });
-
-  it("allowed while another app is in front: lets go, and opens anew once the page is back", async () => {
-    const { started, tracks, contexts, page } = phone("sound", "sound");
-    page.hidden = true;
-    await vi.advanceTimersByTimeAsync(60_000);
-    expect(tracks).toHaveLength(1);
-    expect(tracks[0]!.stop).toHaveBeenCalled();
-    expect(contexts[0]!.close).toHaveBeenCalled();
+    expect(tracks.every(({ stop }) => stop.mock.calls.length === 1)).toBe(true);
+    expect(contexts.every(({ close }) => close.mock.calls.length === 1)).toBe(true);
+    expect(vi.mocked(holdSounds).mock.calls).toEqual([[true], [false]]);
     page.hidden = false;
-    page.dispatchEvent(new Event("visibilitychange"));
+    const { started } = start();
     await vi.advanceTimersByTimeAsync(100);
     (await started).cancel();
-    expect(tracks).toHaveLength(2);
+    expect(tracks.at(-1)!.stop).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ["the limit", 30_000],
+    ["a cancel", 1000],
+  ])(
+    "the microphone comes after %s: switches it off, and leaves the recording that runs by then alone",
+    async (_, ms) => {
+      const { start, tracks, give } = phone("never given", "sound");
+      const abort = new AbortController();
+      const { refused } = start(abort.signal);
+      await vi.advanceTimersByTimeAsync(ms);
+      abort.abort();
+      const { started } = start();
+      await vi.advanceTimersByTimeAsync(100);
+      give();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(await refused).toBeInstanceOf(Error);
+      expect(tracks.map(({ stop }) => stop.mock.calls.length > 0)).toEqual([false, true]);
+      expect(microphoneInUse()).toBe(true);
+      (await started).cancel();
+      expect(vi.mocked(holdSounds).mock.calls).toEqual([[true], [false], [true], [false]]);
+    },
+  );
+
+  it("opens slowly: says so and takes the word back; cancelled before, says none", async () => {
+    const late = phone("never given");
+    const { started } = late.start();
+    await vi.advanceTimersByTimeAsync(9000);
+    expect(late.onSilent.mock.calls).toEqual([[true]]);
+    late.give();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(late.onSilent.mock.calls).toEqual([[true], [false]]);
+    (await started).cancel();
+    const cancelled = phone("never given");
+    const abort = new AbortController();
+    void cancelled.start(abort.signal);
+    abort.abort();
+    await vi.advanceTimersByTimeAsync(9000);
+    expect(cancelled.onSilent).not.toHaveBeenCalled();
+  });
+
+  it.each<[string, Kind]>([
+    ["no more sound comes", "stops"],
+    ["the system takes the microphone away", "ends"],
+  ])("%s in a recording: ends it", async (_, kind) => {
+    const { start, tracks, onEnded } = phone(kind);
+    const { started } = start();
+    await vi.advanceTimersByTimeAsync(100);
+    const recorder = await started;
+    expect(onEnded).not.toHaveBeenCalled();
+    if (kind === "ends") tracks[0]!.onended();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(onEnded).toHaveBeenCalledOnce();
+    expect(recorder.stop()).toBeNull();
+    expect(tracks[0]!.stop).toHaveBeenCalledOnce();
+  });
+
+  it("only zeros come: says that it hears nothing, and goes on", async () => {
+    const { start, onSilent, onEnded } = phone("zeros");
+    const { started } = start();
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(onSilent.mock.calls).toEqual([[true]]);
+    expect(onEnded).not.toHaveBeenCalled();
+    expect((await started).stop()).toBeNull();
   });
 });
 
