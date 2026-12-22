@@ -936,8 +936,8 @@ impl HomeView {
         let status = match crate::util::open_url::open_url(url) {
             Ok(()) => format!("opened {what}"),
             Err(e) => {
-                crate::tui::clipboard::copy_to_clipboard(url);
-                format!("{e}; copied the link to {what}")
+                let status = crate::tui::clipboard::copy_to_clipboard(url);
+                format!("{e}; {what}: {status}")
             }
         };
         self.flash_status(status);
@@ -1536,8 +1536,8 @@ impl HomeView {
             "stop_session" => self.pending_stop_session.take().map(Action::StopSession),
             "copy_undelivered_prompt" => {
                 if let Some(text) = self.undelivered_prompt.take() {
-                    crate::tui::clipboard::copy_to_clipboard(&text);
-                    self.flash_status("Prompt copied");
+                    let status = crate::tui::clipboard::copy_to_clipboard(&text);
+                    self.flash_status(status);
                 }
                 None
             }
@@ -3171,8 +3171,8 @@ impl HomeView {
                 }
                 DialogResult::Submit(crate::tui::dialogs::McpLoginRequest::CopyLink) => {
                     if let Some(url) = dialog.url().map(crate::cli::mcp::printable) {
-                        crate::tui::clipboard::copy_to_clipboard(&url);
-                        self.flash_status("copied the login link");
+                        let status = crate::tui::clipboard::copy_to_clipboard(&url);
+                        self.flash_status(status);
                     }
                 }
                 DialogResult::Submit(request) => dialog.dispatch(request),
@@ -5683,6 +5683,15 @@ impl HomeView {
         (cursor.alternate_on && cursor.mouse_tracking).then_some(cursor)
     }
 
+    // Complete a gesture already sent to the pane even if a new frame is pending.
+    pub(in crate::tui) fn finish_preview_mouse_release(
+        &mut self,
+        mouse: crossterm::event::MouseEvent,
+    ) -> bool {
+        matches!(mouse.kind, crossterm::event::MouseEventKind::Up(_))
+            && self.forward_mouse_to_preview(mouse.kind, mouse.modifiers, mouse.column, mouse.row)
+    }
+
     /// Forward a mouse button event (press / release / drag) over the preview to the
     /// previewed agent, as a direct tmux attach would. A Shift-held event returns `false`
     /// and falls through to aoe's own text-selection. Wheel and bare-motion events have
@@ -5726,8 +5735,12 @@ impl HomeView {
             }
             // A drag / release only forwards if its press was forwarded (we're
             // mid-gesture); position is no longer gated so the release lands.
-            MouseEventKind::Drag(b) if self.mouse_forward_btn.is_some() => (base(b), false, true),
-            MouseEventKind::Up(b) if self.mouse_forward_btn.is_some() => (base(b), true, false),
+            MouseEventKind::Drag(b) if self.mouse_forward_btn == Some(base(b)) => {
+                (base(b), false, true)
+            }
+            MouseEventKind::Up(b) if self.mouse_forward_btn == Some(base(b)) => {
+                (base(b), true, false)
+            }
             _ => return false,
         };
         // The single mouse-forwarding gate shared by press/drag/release: a press over a

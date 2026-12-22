@@ -325,7 +325,7 @@ pub struct AuthStatus {
     pub account: Option<AuthStatusAccount>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AvailableCommand {
     pub name: String,
     pub description: String,

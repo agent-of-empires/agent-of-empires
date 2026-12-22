@@ -496,9 +496,12 @@ async fn apply_ws_message(
             state.snapshot_fresh = true;
             let was_active = state.transcript.turn_active;
             let prior_failure = state.transcript.config_option_switch_failed.clone();
-            state
+            if state
                 .transcript
-                .apply_reduced_state(seq, *reduced, &unchanged);
+                .apply_reduced_state(seq, *reduced, &unchanged)
+            {
+                state.interaction_changed();
+            }
             toast_new_switch_failure(state, toast_deadline, prior_failure);
             state.reconcile_selection();
             state.prune_dismissed_notices();
@@ -773,6 +776,8 @@ async fn handle_terminal_event(
             | Intent::ChoicePick(_)
             | Intent::ChoiceAccept
             | Intent::SubmitPrompt
+            | Intent::ClearQueue
+            | Intent::SlashAccept
             | Intent::StopSubagent
             | Intent::OpenModePicker
     ) && !state.interaction_presented()
@@ -2942,6 +2947,22 @@ mod tests {
             state.set_composer_text("keep this draft");
             let mut deadline = None;
             let key = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
+
+            let mut stale_rows = state.queue.entries().to_vec();
+            stale_rows[0].entry.id = "previously shown".into();
+            let current_rows = state.queue.entries().to_vec();
+            state.set_queue_snapshot(stale_rows);
+            draw(&mut state);
+            let stale_revision = state.interaction_revision;
+            state.set_queue_snapshot(current_rows);
+            state.confirm_presentation(stale_revision);
+            handle_terminal_event(&mut state, CrosstermEvent::Key(key), &mut deadline)
+                .await
+                .unwrap();
+            assert!(requests.try_recv().is_err(), "unseen entry was cleared");
+            assert_eq!(state.queue.id_at(0), Some("test-0"));
+
+            draw(&mut state);
             let result =
                 handle_terminal_event(&mut state, CrosstermEvent::Key(key), &mut deadline).await;
             server.abort();
@@ -3691,6 +3712,66 @@ mod tests {
             })
             .expect("draw");
         state.confirm_presentation(revision);
+    }
+
+    #[tokio::test]
+    async fn slash_picker_cannot_accept_replacement_from_an_old_frame() {
+        use crate::acp::state::{AcpSessionId, AcpState, AgentName, AvailableCommand};
+
+        let message = |seq, name: &str, unchanged: Vec<String>| {
+            let mut reduced =
+                AcpState::new(AcpSessionId("s-1".into()), AgentName("claude".into()), None);
+            reduced.available_commands = vec![AvailableCommand {
+                name: name.into(),
+                description: String::new(),
+                accepts_input: false,
+                input_hint: None,
+            }];
+            Ok(WsMessage::ReducedState {
+                seq,
+                state: Box::new(reduced),
+                unchanged,
+            })
+        };
+        let mut state = test_state();
+        state.set_composer_text("/");
+        let mut deadline = None;
+        apply_ws_message(&mut state, &mut deadline, message(1, "old", vec![])).await;
+        draw(&mut state);
+        let rows = state.mouse_targets.borrow().picker.unwrap().rows;
+
+        for update in [
+            message(2, "old", vec![]),
+            message(3, "", vec!["available_commands".into()]),
+            message(2, "stale", vec![]),
+        ] {
+            apply_ws_message(&mut state, &mut deadline, update).await;
+            assert!(state.interaction_presented());
+        }
+
+        let old_revision = state.interaction_revision;
+        apply_ws_message(&mut state, &mut deadline, message(4, "new", vec![])).await;
+        state.confirm_presentation(old_revision);
+        for event in [
+            left_click(rows.x, rows.y),
+            CrosstermEvent::Key(KeyEvent::from(KeyCode::Enter)),
+            CrosstermEvent::Key(KeyEvent::from(KeyCode::Tab)),
+        ] {
+            handle_terminal_event(&mut state, event, &mut deadline)
+                .await
+                .unwrap();
+            assert_eq!(composer_text(&state), "/");
+        }
+
+        draw(&mut state);
+        handle_terminal_event(
+            &mut state,
+            CrosstermEvent::Key(KeyEvent::from(KeyCode::Enter)),
+            &mut deadline,
+        )
+        .await
+        .unwrap();
+        assert_eq!(composer_text(&state), "/new ");
     }
 
     fn left_click(column: u16, row: u16) -> CrosstermEvent {

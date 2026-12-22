@@ -1060,6 +1060,18 @@ fn web_link_click_and_palette_entry_open_the_dashboard() {
     assert!(env.view.command_palette.is_none());
     assert_eq!(read(), format!("{url}\n{url}\n"));
 
+    // A failed browser launch reports clipboard admission, not delivery.
+    {
+        let _env = crate::session::test_support::EnvGuard::set(&[("AOE_OPEN_URL_TO", dir.path())]);
+        assert!(env.view.handle_web_link_click(rect.right() - 1, rect.y));
+        let status = env.view.status_flash_text().unwrap();
+        assert!(
+            status.contains("Copy queued") || status.contains("Copy failed:"),
+            "{status}"
+        );
+        assert!(!status.contains("secret"), "{status}");
+    }
+
     // With no dashboard served the palette offers no such entry.
     env.view.serve_running = false;
     open_palette(&mut env);

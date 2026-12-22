@@ -1106,7 +1106,9 @@ impl App {
                                                 super::terminal_output::request_redraw();
                                             }
                                             Event::Mouse(mouse) => {
-                                                if !self.home.presentation_ready { continue; }
+                                                if self.home.finish_preview_mouse_release(mouse)
+                                                    || !self.home.presentation_ready
+                                                { continue; }
                                                 let hit_list = self.home.hit_list(mouse.column, mouse.row);
                                                 let hit_preview = self.home.hit_preview(mouse.column, mouse.row);
                                                 let hit_diff = self.home.is_diff_open()
@@ -1180,7 +1182,10 @@ impl App {
                             continue;
                         }
                         Some(Ok(Event::Mouse(mouse))) => {
-                            if !self.home.presentation_ready { continue; }
+                            if !self.home.presentation_ready {
+                                self.home.finish_preview_mouse_release(mouse);
+                                continue;
+                            }
                             if !matches!(mouse.kind, MouseEventKind::Moved) {
                                 crate::session::write_tui_activity();
                             }

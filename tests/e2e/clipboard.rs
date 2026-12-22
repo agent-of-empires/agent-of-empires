@@ -187,17 +187,66 @@ fn app_processes_input_and_exits_while_terminal_output_stays_stalled() {
         unsafe { nix::libc::tcgetattr(slave_fd, original.as_mut_ptr()) },
         0
     );
-    let original = unsafe { original.assume_init() };
+    let mut original = unsafe { original.assume_init() };
     let input_modes = nix::libc::ICANON | nix::libc::ECHO | nix::libc::ISIG;
     assert_eq!(original.c_lflag & input_modes, input_modes);
-    struct OwnedChild(Child);
+    original.c_iflag &= !nix::libc::IXANY;
+    // SAFETY: this test is the sole owner of the private terminal.
+    assert_eq!(
+        unsafe { nix::libc::tcsetattr(slave_fd, nix::libc::TCSANOW, &original) },
+        0
+    );
+
+    let exited = harness.home_path().join("app-exited");
+    let gate = harness.home_path().join("terminal-custody");
+    nix::unistd::mkfifo(
+        &gate,
+        nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+    )
+    .unwrap();
+    let mut release = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&gate)
+        .unwrap();
+
+    struct OwnedChild(Child, std::os::fd::RawFd);
     impl Drop for OwnedChild {
         fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
+            if !matches!(self.0.try_wait(), Ok(Some(_))) {
+                // SAFETY: the slave outlives the guard; the child owns a private process group.
+                unsafe {
+                    nix::libc::kill(-(self.0.id() as nix::libc::pid_t), nix::libc::SIGKILL);
+                    nix::libc::tcflush(self.1, nix::libc::TCOFLUSH);
+                    nix::libc::tcflow(self.1, nix::libc::TCOON);
+                }
+                let _ = self.0.wait();
+            }
         }
     }
-    let mut command = harness.cli_command(&[]);
+    let cli = harness.cli_command(&[]);
+    let mut command = std::process::Command::new("/bin/sh");
+    // Darwin revokes the slave when the session leader exits. Keep the wrapper
+    // alive while the test reads the restored modes after AoE exits.
+    command
+        .args([
+            "-c",
+            r#""$1"
+status=$?
+printf '%s\n' "$status" > "$2"
+IFS= read -r _ < "$3"
+exit "$status""#,
+            "terminal-custodian",
+        ])
+        .arg(cli.get_program())
+        .args([&exited, &gate]);
+    for (name, value) in cli.get_envs() {
+        if let Some(value) = value {
+            command.env(name, value);
+        } else {
+            command.env_remove(name);
+        }
+    }
     command
         .env_remove("TMUX")
         .env("TERM", "xterm-256color")
@@ -216,7 +265,7 @@ fn app_processes_input_and_exits_while_terminal_output_stays_stalled() {
             Ok(())
         });
     }
-    let mut child = OwnedChild(command.spawn().unwrap());
+    let mut child = OwnedChild(command.spawn().unwrap(), slave_fd);
     let mut initial = Vec::new();
     wait_until(Duration::from_secs(20), Duration::from_millis(10), || {
         let mut bytes = [0; 8192];
@@ -267,14 +316,16 @@ fn app_processes_input_and_exits_while_terminal_output_stays_stalled() {
     );
     master.write_all(b"q").unwrap();
     wait_until(Duration::from_secs(3), Duration::from_millis(10), || {
-        child
-            .0
-            .try_wait()
-            .unwrap()
-            .map(|status| {
-                assert!(status.success(), "App exit failed: {status}");
-            })
-            .ok_or_else(|| "App exit blocked on permanently stalled terminal".into())
+        assert_eq!(child.0.try_wait().unwrap(), None, "lost terminal custody");
+        match fs::read_to_string(&exited) {
+            Ok(status) if status.ends_with('\n') => {
+                assert_eq!(status.trim(), "0", "App exit failed");
+                Ok(())
+            }
+            result => Err(format!(
+                "waiting for App exit while output is stalled: {result:?}"
+            )),
+        }
     });
     let mut restored = std::mem::MaybeUninit::<nix::libc::termios>::uninit();
     assert_eq!(
@@ -285,4 +336,17 @@ fn app_processes_input_and_exits_while_terminal_output_stays_stalled() {
         unsafe { restored.assume_init() }.c_lflag & input_modes,
         original.c_lflag & input_modes
     );
+    assert_eq!(unsafe { nix::libc::tcflow(slave_fd, nix::libc::TCOON) }, 0);
+    writeln!(release, "release").unwrap();
+    wait_until(Duration::from_secs(3), Duration::from_millis(10), || {
+        let mut bytes = [0; 8192];
+        while matches!(master.read(&mut bytes), Ok(count) if count > 0) {}
+        match child.0.try_wait().unwrap() {
+            Some(status) => {
+                assert!(status.success(), "PTY custodian exit failed: {status}");
+                Ok(())
+            }
+            None => Err("waiting for PTY custodian exit".into()),
+        }
+    });
 }

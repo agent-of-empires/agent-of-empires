@@ -763,7 +763,9 @@ impl StructuredViewState {
             .recall
             .as_ref()
             .and_then(|r| self.queue.id_at(r.index).map(str::to_string));
-        self.queue.set_snapshot(entries);
+        if self.queue.set_snapshot(entries) {
+            self.interaction_changed();
+        }
         if let Some(r) = self.recall.as_mut() {
             match browsed_id.and_then(|id| self.queue.index_of(&id)) {
                 Some(idx) => r.index = idx,

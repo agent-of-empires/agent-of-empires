@@ -178,7 +178,7 @@ fn wheel_over_preview_forwards_only_for_alternate_screen() {
 #[test]
 #[serial]
 fn forward_mouse_to_preview_tracks_press_through_release() {
-    use crossterm::event::{KeyModifiers, MouseButton, MouseEventKind};
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
     // (label, passive preview, drag/release point)
     for (label, passive, (x, y)) in [("live", false, (1, 1)), ("passive", true, (55, 12))] {
         let cursor = alt_screen_cursor(true, true, true);
@@ -190,7 +190,6 @@ fn forward_mouse_to_preview_tracks_press_through_release() {
         let steps = [
             (MouseEventKind::Down(MouseButton::Left), (50, 10), Some(0)),
             (MouseEventKind::Drag(MouseButton::Left), (x, y), Some(0)),
-            (MouseEventKind::Up(MouseButton::Left), (x, y), None),
         ];
         for (kind, (col, row), held) in steps {
             assert!(
@@ -200,6 +199,27 @@ fn forward_mouse_to_preview_tracks_press_through_release() {
             );
             assert_eq!(env.view.mouse_forward_btn, held, "{label}: {kind:?}");
         }
+        env.view.invalidate_presentation();
+        let event = |kind| MouseEvent {
+            kind,
+            column: x,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert!(!env
+            .view
+            .finish_preview_mouse_release(event(MouseEventKind::Down(MouseButton::Left))));
+        assert!(!env
+            .view
+            .finish_preview_mouse_release(event(MouseEventKind::Up(MouseButton::Right))));
+        assert_eq!(env.view.mouse_forward_btn, Some(0), "{label}");
+        let release = event(MouseEventKind::Up(MouseButton::Left));
+        assert!(env.view.finish_preview_mouse_release(release), "{label}");
+        assert_eq!(env.view.mouse_forward_btn, None, "{label}");
+        assert!(
+            !env.view.finish_preview_mouse_release(release),
+            "{label}: repeated release"
+        );
         assert!(env.view.drag_state.is_none(), "{label}");
         assert!(env.view.preview_selection.is_none(), "{label}");
     }

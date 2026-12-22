@@ -416,8 +416,9 @@ impl AcpTranscript {
     ///
     /// `unchanged` names cold fields the server omitted because this
     /// connection already holds them; they arrive as empty defaults, so
-    /// adopting them blindly would blank the pickers.
-    pub fn apply_reduced_state(&mut self, seq: u64, state: AcpState, unchanged: &[String]) {
+    /// adopting them blindly would blank the pickers. Returns whether the
+    /// advertised slash commands changed.
+    pub fn apply_reduced_state(&mut self, seq: u64, state: AcpState, unchanged: &[String]) -> bool {
         if seq < self.last_seq {
             tracing::debug!(
                 target: "acp.tui.reducer",
@@ -426,7 +427,7 @@ impl AcpTranscript {
                 last_seq = self.last_seq,
                 "dropped stale reduced_state frame"
             );
-            return;
+            return false;
         }
         self.last_seq = seq;
 
@@ -459,7 +460,9 @@ impl AcpTranscript {
         self.cancelling = state.cancelling;
         self.compacting = state.compacting;
         self.usage = state.usage;
-        if !holds("available_commands") {
+        let commands_changed =
+            !holds("available_commands") && self.available_commands != state.available_commands;
+        if commands_changed {
             self.available_commands = state.available_commands;
         }
         if !holds("available_modes") {
@@ -541,6 +544,7 @@ impl AcpTranscript {
                 kind: e.kind,
             })
             .collect();
+        commands_changed
     }
 
     /// Derived from the rows, so it survives a reconnect with no client-side
