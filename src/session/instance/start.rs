@@ -1737,8 +1737,9 @@ mod tests {
         );
     }
 
-    /// An accepted absence report survives reload, makes the next launch start the same id fresh, and
-    /// is consumed by the commit that publishes that launch, whose own absence is then reportable.
+    /// An accepted absence report survives reload, makes the next declared launch start the same id
+    /// fresh, and is consumed by the commit that publishes that launch, whose own absence is then
+    /// reportable.
     #[test]
     #[serial_test::serial]
     fn an_accepted_absence_report_is_consumed_by_the_next_launchs_publication() {
@@ -1748,6 +1749,11 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let _reload = crate::plugin::ReloadRegistryOnDrop;
         let _home = crate::session::test_support::isolate_app_dir_at(tmp.path());
+        let _path = crate::session::test_support::install_login_shell_path_command(
+            tmp.path(),
+            "capture-helper",
+            "#!/bin/sh\nexit 1\n",
+        );
         install_capture_plugin_at("acme.capture", "capture-helper", 74);
         let state = state(tmp.path());
         let id = seed_reserved(
@@ -1774,34 +1780,27 @@ mod tests {
             ("minted", "launch-1")
         );
 
-        let binding = inst.active_execution.as_ref().unwrap().binding.clone();
-        let execution = restart_execution(binding, "launch-2");
-        let expected = inst.conversation_state();
-        assert_eq!(
-            inst.acquire_session_id_with(Some(&execution), &|_| None),
-            (Some("minted".into()), false),
-            "the reported id starts a new session under the same id"
+        let mut prepared = inst
+            .prepare_launch_command(inst.conversation_state())
+            .unwrap();
+        let command = prepared.command.clone().unwrap();
+        assert!(
+            !prepared.is_existing
+                && command.contains("--session-id minted")
+                && !command.contains("--resume"),
+            "the reported id starts a new session under the same id: {command}"
         );
-        let mut prepared = PreparedLaunch {
-            command: None,
-            is_existing: false,
-            omp_capture_plan: None,
-            fork_mints_child: false,
-            fork_child_capturable: false,
-            launch_env: Default::default(),
-            expected_conversation: expected.clone(),
-            sandbox_context_reset: None,
-            canonical_conversation: None,
-            expected_prior_omp_generation: None,
-            execution: Some(execution),
-            sandbox_launch: None,
-            launch_declaration: None,
-            require_conversation_publication: false,
-        };
+        let launch = prepared
+            .execution
+            .as_ref()
+            .unwrap()
+            .inputs
+            .launch_id
+            .clone();
         inst.apply_prepared_launch_state(&mut prepared, None);
         assert!(inst.unwritten_pin.is_some(), "memory only until the commit");
         assert_eq!(
-            inst.persist_session_id_with_storage(&storage, &expected),
+            inst.persist_session_id_with_storage(&storage, &prepared.expected_conversation),
             SidPersistOutcome::Published
         );
 
@@ -1810,13 +1809,13 @@ mod tests {
         let minted = published.minted_launch.unwrap();
         assert_eq!(
             (minted.launch_id.as_str(), minted.confirmed),
-            ("launch-2", false)
+            (launch.as_str(), false)
         );
         assert_eq!(
             report(&state, &id, "launch-1", false).unwrap(),
             serde_json::json!({ "applied": false, "reason": "stale" })
         );
-        assert_eq!(report(&state, &id, "launch-2", false).unwrap(), applied);
+        assert_eq!(report(&state, &id, &launch, false).unwrap(), applied);
     }
 
     /// A launch replaces the process whose hooks wrote `status`, so that value must not be served
