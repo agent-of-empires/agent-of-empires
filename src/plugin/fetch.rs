@@ -157,9 +157,11 @@ impl Staging {
 
 impl Drop for Staging {
     fn drop(&mut self) {
-        // Cleanup is explicit. Unwinding must never detach an uncertain volume.
+        // Cleanup is explicit. Unwinding must never detach an uncertain volume, except a test's.
         if let Some(volume) = self.volume.take() {
-            std::mem::forget(volume);
+            if cfg!(not(all(test, target_os = "macos"))) {
+                std::mem::forget(volume);
+            }
         }
     }
 }
@@ -175,7 +177,7 @@ fn cleanup_staging(
         ))
         .into());
         super::install::log_recovery::<()>(&result);
-        std::mem::forget((staging, operation));
+        std::mem::forget(operation);
         result
     } else {
         Ok(())
@@ -238,7 +240,7 @@ impl Drop for FetchedPlugin {
                 )
                 .into());
                 super::install::log_recovery::<()>(&result);
-                std::mem::forget((staging, self.operation.take()));
+                std::mem::forget(self.operation.take());
                 return;
             }
             let operation = self.operation.take();
@@ -419,9 +421,9 @@ fn stage_with_limits(
                 .downcast_ref::<super::execution::RecoveryRequired>()
                 .is_some()
             {
-                std::mem::forget(staging);
-            } else if let Err(cleanup_error) = staging.close() {
-                std::mem::forget(staging);
+                return Err(error);
+            }
+            if let Err(cleanup_error) = staging.close() {
                 return Err(super::execution::RecoveryRequired(format!(
                     "plugin preparation failed: {error:#}; staging cleanup unproven: {cleanup_error:#}"
                 )).into());
@@ -665,7 +667,7 @@ pub(super) fn ls_remote_with_operation(
     });
     if super::execution::needs_recovery(&result) {
         super::install::log_recovery(&result);
-        std::mem::forget((staging, operation));
+        std::mem::forget(operation);
     } else {
         cleanup_staging(staging, operation)?;
     }
