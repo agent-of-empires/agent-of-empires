@@ -1700,32 +1700,92 @@ pub(super) fn processes_matching(
 }
 
 pub(super) fn runner_group_executing(group: u32) -> anyhow::Result<bool> {
-    let mut command = Command::new("ps");
-    command
-        .args(["-A", "-o", "pid=,pgid=,stat="])
-        .env("LC_ALL", "C");
-    let output = crate::session::capture::run_with_timeout_limit(
-        command,
-        std::time::Duration::from_secs(2),
-        "runner group census",
-        1024 * 1024,
-    )?;
-    for line in std::str::from_utf8(&output)?.lines() {
-        let mut fields = line.split_ascii_whitespace();
-        fields
-            .next()
-            .context("missing process PID")?
-            .parse::<u32>()?;
-        let process_group = fields
-            .next()
-            .context("missing process group")?
-            .parse::<u32>()?;
-        let state = fields.next().context("missing process state")?;
-        if process_group == group && !state.starts_with('Z') {
-            return Ok(true);
+    Ok(list_processes()?
+        .iter()
+        .any(|process| process.group == group && !process.zombie))
+}
+
+struct ListedProcess {
+    pid: u32,
+    parent: u32,
+    group: u32,
+    zombie: bool,
+}
+
+/// Every account's processes, from the call `ps -A` makes. Starting `ps` can stall past any
+/// deadline on a Mac short of memory (#7821).
+fn list_processes() -> anyhow::Result<Vec<ListedProcess>> {
+    let mut name = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_ALL, 0];
+    let mut read = |buffer: *mut libc::c_void, length: &mut usize| {
+        // SAFETY: the kernel writes at most `length` bytes, all owned by `buffer`; a null one
+        // only asks for the size.
+        let result = unsafe {
+            libc::sysctl(
+                name.as_mut_ptr(),
+                name.len() as libc::c_uint,
+                buffer,
+                length,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        match result {
+            0 => Ok(()),
+            _ => Err(std::io::Error::last_os_error()),
         }
+    };
+    for _ in 0..8 {
+        let mut length = 0;
+        read(std::ptr::null_mut(), &mut length).context("sizing the process list")?;
+        // Room for processes that start before the second call.
+        length += length / 4;
+        let mut bytes = vec![0u8; length];
+        match read(bytes.as_mut_ptr().cast(), &mut length) {
+            Err(error) if error.raw_os_error() == Some(libc::ENOMEM) => continue,
+            result => result.context("reading the process list")?,
+        }
+        bytes.truncate(length);
+        return parse_process_list(&bytes);
     }
-    Ok(false)
+    anyhow::bail!("the process list outgrew its buffer")
+}
+
+/// A short or odd list is an error: read as "no process left", it would let a writer live.
+fn parse_process_list(bytes: &[u8]) -> anyhow::Result<Vec<ListedProcess>> {
+    // `struct kinfo_proc` from <sys/sysctl.h>, which libc does not declare.
+    const RECORD: usize = 648;
+    const STATE: usize = 36;
+    const PID: usize = 40;
+    const PARENT: usize = 560;
+    const GROUP: usize = 564;
+    let (records, partial) = bytes.as_chunks::<RECORD>();
+    anyhow::ensure!(partial.is_empty(), "process list has a partial record");
+    let mut processes = records
+        .iter()
+        .map(|record| {
+            let id = |at: usize| {
+                let raw = record[at..at + 4].try_into().expect("four bytes");
+                u32::try_from(i32::from_ne_bytes(raw)).context("negative process id")
+            };
+            Ok(ListedProcess {
+                pid: id(PID)?,
+                parent: id(PARENT)?,
+                group: id(GROUP)?,
+                zombie: u32::from(record[STATE]) == libc::SZOMB,
+            })
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    // SAFETY: getpgrp only reads this process's group.
+    let (pid, group) = (std::process::id(), unsafe { libc::getpgrp() } as u32);
+    anyhow::ensure!(
+        processes
+            .iter()
+            .any(|process| process.pid == pid && process.group == group && !process.zombie),
+        "process list omits this process"
+    );
+    // Oldest first, as `ps` lists them: a runner is signalled before its children.
+    processes.sort_unstable_by_key(|process| process.pid);
+    Ok(processes)
 }
 
 #[repr(C)]
@@ -2163,33 +2223,17 @@ impl ProcessHandle {
 pub(super) fn runner_group_identities(
     group: u32,
 ) -> anyhow::Result<Vec<super::PrimeProcessIdentity>> {
-    let mut command = Command::new("ps");
-    command.args(["-A", "-o", "pid=,pgid=,stat="]);
-    let output = crate::session::capture::run_with_timeout_limit(
-        command,
-        std::time::Duration::from_secs(2),
-        "runner group identities",
-        1024 * 1024,
-    )?;
     let mut identities = Vec::new();
-    for line in std::str::from_utf8(&output)?.lines() {
-        let mut fields = line.split_whitespace();
-        let pid = fields.next().context("missing process PID")?.parse()?;
-        let pgrp = fields
-            .next()
-            .context("missing process group")?
-            .parse::<u32>()?;
-        let zombie = fields
-            .next()
-            .context("missing process state")?
-            .starts_with('Z');
-        if pgrp == group && !zombie {
-            if let Some(start_id) = process_start_id(pid)? {
-                if process_group_id(pid)? == Some(group)
-                    && process_start_id(pid)?.as_ref() == Some(&start_id)
-                {
-                    identities.push(super::PrimeProcessIdentity { pid, start_id });
-                }
+    for ListedProcess { pid, .. } in list_processes()?
+        .into_iter()
+        .filter(|process| process.group == group && !process.zombie)
+    {
+        // The list has no birth, and a pid can be reused before it is read.
+        if let Some(start_id) = process_start_id(pid)? {
+            if process_group_id(pid)? == Some(group)
+                && process_start_id(pid)?.as_ref() == Some(&start_id)
+            {
+                identities.push(super::PrimeProcessIdentity { pid, start_id });
             }
         }
     }
@@ -2294,14 +2338,7 @@ fn process_tree_samples_with_root(
     root: &super::PrimeProcessIdentity,
     owned_root: bool,
 ) -> anyhow::Result<Vec<super::PrimeProcessSample>> {
-    let mut command = Command::new("ps");
-    command.args(["-A", "-o", "pid=,ppid=,stat="]);
-    let output = crate::session::capture::run_with_timeout_limit(
-        command,
-        std::time::Duration::from_secs(2),
-        "tool process census",
-        1024 * 1024,
-    )?;
+    let processes = list_processes()?;
     let mut candidates = Vec::new();
     if owned_root {
         candidates.push(super::PrimeProcessSample {
@@ -2310,18 +2347,17 @@ fn process_tree_samples_with_root(
             marked: false,
         });
     }
-    for line in std::str::from_utf8(&output)?.lines() {
-        let mut fields = line.split_ascii_whitespace();
-        let pid = fields.next().context("missing process PID")?.parse()?;
-        let parent = fields.next().context("missing process parent")?.parse()?;
+    for ListedProcess {
+        pid,
+        parent,
+        zombie,
+        ..
+    } in processes
+    {
         if owned_root && pid == root.pid {
             continue;
         }
-        if !fields
-            .next()
-            .context("missing process state")?
-            .starts_with('Z')
-        {
+        if !zombie {
             candidates.push(super::PrimeProcessSample {
                 identity: super::PrimeProcessIdentity {
                     pid,
@@ -2973,6 +3009,65 @@ impl super::SleepInhibit for CaffeinateInhibitor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The census decides that no plugin writer is left, so it must see what `ps -A` sees.
+    #[test]
+    fn the_process_list_shows_a_tree_its_zombie_and_other_accounts() {
+        use std::io::BufRead as _;
+        use std::os::unix::process::CommandExt as _;
+        struct Group(std::process::Child);
+        impl Drop for Group {
+            fn drop(&mut self) {
+                // SAFETY: the unreaped leader still owns its group id.
+                unsafe { libc::killpg(self.0.id() as i32, libc::SIGKILL) };
+                let _ = self.0.wait();
+            }
+        }
+        let script = "sh -c 'echo $$; sleep 300 & echo $!; wait' & exec sleep 300";
+        let mut shell = Group(
+            Command::new("sh")
+                .args(["-c", script])
+                .process_group(0)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let root = shell.0.id();
+        let mut pids = std::io::BufReader::new(shell.0.stdout.take().unwrap())
+            .lines()
+            .map(|line| line.unwrap().parse::<u32>().unwrap());
+        let mut next = || pids.next().unwrap();
+        let (child, grandchild) = (next(), next());
+        let mut finished = Command::new("true").spawn().unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let listed = loop {
+            let listed = list_processes().unwrap();
+            if listed.iter().any(|p| p.pid == finished.id() && p.zombie) {
+                break listed;
+            }
+            assert!(std::time::Instant::now() < deadline, "no zombie appeared");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        let row = |pid| {
+            let row = listed.iter().find(|p| p.pid == pid).unwrap();
+            (row.parent, row.group, row.zombie)
+        };
+        assert_eq!(row(root), (std::process::id(), root, false));
+        assert_eq!(row(finished.id()).0, std::process::id());
+        assert_eq!(row(child), (root, root, false));
+        assert_eq!(row(grandchild), (child, root, false));
+        assert_eq!(row(1).0, 0, "launchd belongs to root");
+        finished.wait().unwrap();
+    }
+
+    #[test]
+    fn an_unusable_process_list_is_an_error_not_an_empty_one() {
+        for bytes in [vec![], vec![0; 647], vec![0; 648]] {
+            assert!(parse_process_list(&bytes).is_err(), "{} bytes", bytes.len());
+        }
+    }
 
     #[test]
     fn codex_managed_preferences_refuse_either_key() {

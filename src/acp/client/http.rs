@@ -142,6 +142,8 @@ pub enum HttpError {
     LocalPluginSourceRequired,
     #[error("plugin preview failed; check the source, manifest, host compatibility and GitHub access on the Daemon host")]
     PluginPreviewFailed,
+    #[error("plugin changes are blocked on the Daemon host: aoe could not prove that a plugin command had finished. There, {steps}", steps = crate::plugin::install::RECOVERY_STEPS)]
+    PluginRecoveryRequired,
     #[error("plugin id uses a reserved namespace (aoe.* / agent-of-empires.*) and is not featured-verified; only a featured-verified plugin may claim one")]
     PluginReservedNamespace,
     #[error("plugin release is not pinned in this build's featured index; upgrade aoe before installing it")]
@@ -1741,6 +1743,7 @@ fn classify_code(
         (_, Some(ApiErrorCode::ReadOnly)) => HttpError::ReadOnly,
         (_, Some(ApiErrorCode::LocalPluginSourceRequired)) => HttpError::LocalPluginSourceRequired,
         (_, Some(ApiErrorCode::PluginPreviewFailed)) => HttpError::PluginPreviewFailed,
+        (_, Some(ApiErrorCode::PluginRecoveryRequired)) => HttpError::PluginRecoveryRequired,
         (_, Some(ApiErrorCode::PluginReservedNamespace)) => HttpError::PluginReservedNamespace,
         (_, Some(ApiErrorCode::PluginVersionUnpinned)) => HttpError::PluginVersionUnpinned,
         (_, Some(ApiErrorCode::PluginTreeHashMismatch)) => HttpError::PluginTreeHashMismatch,
@@ -2064,6 +2067,7 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         for (status, code) in [
             (502, "preview_failed"),
+            (502, "plugin_recovery_required"),
             (502, "plugin_reserved_namespace"),
             (502, "plugin_version_unpinned"),
             (502, "plugin_tree_hash_mismatch"),
@@ -2114,6 +2118,9 @@ mod tests {
                 }
                 // Each refusal keeps its own reason, so the Client never falls
                 // back to the generic "check GitHub access" preview hint.
+                (502, "plugin_recovery_required", HttpError::PluginRecoveryRequired) => {
+                    assert!(error.to_string().contains(".plugin-recovery-required"));
+                }
                 (502, "plugin_reserved_namespace", HttpError::PluginReservedNamespace) => {
                     assert!(error.to_string().contains("reserved namespace"));
                 }

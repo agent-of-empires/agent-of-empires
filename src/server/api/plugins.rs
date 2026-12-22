@@ -1660,6 +1660,8 @@ fn preview_failure(error: anyhow::Error) -> Response {
     let already_installed = error.is::<plugin::install::PluginAlreadyInstalled>();
     let code = if already_installed {
         crate::daemon::ApiErrorCode::PluginAlreadyInstalled
+    } else if plugin::install::is_fenced(&error) {
+        crate::daemon::ApiErrorCode::PluginRecoveryRequired
     } else {
         match error.downcast_ref::<Refusal>() {
             Some(Refusal::Unlisted { .. }) => crate::daemon::ApiErrorCode::PluginReservedNamespace,
@@ -1962,7 +1964,15 @@ mod tests {
                     .is_none(),
                 "{boundary}: mutation exclusion was released"
             );
-            assert!(plugin::install::begin_operation().is_err());
+            let retry = preview_failure(
+                plugin::install::begin_operation()
+                    .err()
+                    .expect("a fenced Daemon refuses"),
+            );
+            assert_eq!(
+                crate::daemon::ApiErrorCode::from_headers(retry.status(), retry.headers(), false),
+                Some(crate::daemon::ApiErrorCode::PluginRecoveryRequired)
+            );
             assert_eq!(
                 serde_json::to_value(Config::load().unwrap().plugins).unwrap(),
                 before

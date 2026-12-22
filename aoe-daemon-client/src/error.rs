@@ -20,6 +20,8 @@ pub enum ApiErrorCode {
     PluginVersionUnpinned,
     /// A pinned version whose fetched tree hash is not the attested one.
     PluginTreeHashMismatch,
+    /// A plugin command's end was not proven, so plugin changes are fenced.
+    PluginRecoveryRequired,
     PluginJobActive,
     PluginAlreadyInstalled,
     PluginInactive,
@@ -189,6 +191,7 @@ impl ApiErrorCode {
             Self::PluginReservedNamespace => "plugin_reserved_namespace",
             Self::PluginVersionUnpinned => "plugin_version_unpinned",
             Self::PluginTreeHashMismatch => "plugin_tree_hash_mismatch",
+            Self::PluginRecoveryRequired => "plugin_recovery_required",
             Self::PluginJobActive => "plugin_job_active",
             Self::PluginAlreadyInstalled => "plugin_already_installed",
             Self::PluginInactive => "plugin_inactive",
@@ -430,6 +433,7 @@ impl ApiErrorCode {
             | Self::PluginReservedNamespace
             | Self::PluginVersionUnpinned
             | Self::PluginTreeHashMismatch
+            | Self::PluginRecoveryRequired
             | Self::BeforeStartHookFailed
             | Self::McpAuthFailed
             | Self::SpeechSignInRefused
@@ -490,6 +494,7 @@ impl ApiErrorCode {
             b"plugin_reserved_namespace" => Self::PluginReservedNamespace,
             b"plugin_version_unpinned" => Self::PluginVersionUnpinned,
             b"plugin_tree_hash_mismatch" => Self::PluginTreeHashMismatch,
+            b"plugin_recovery_required" => Self::PluginRecoveryRequired,
             b"plugin_job_active" => Self::PluginJobActive,
             b"plugin_already_installed" => Self::PluginAlreadyInstalled,
             b"plugin_inactive" => Self::PluginInactive,
@@ -925,6 +930,7 @@ mod tests {
             PluginReservedNamespace,
             PluginVersionUnpinned,
             PluginTreeHashMismatch,
+            PluginRecoveryRequired,
             PluginJobActive,
             PluginAlreadyInstalled,
             PluginInactive,
