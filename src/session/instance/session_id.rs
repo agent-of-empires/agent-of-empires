@@ -234,10 +234,18 @@ impl Instance {
                 None => stored,
             };
             // A plugin's absence report for the last launch's minted id; commit clears it.
+            // It covers only that launch's store, so an unverifiable destination keeps resume.
             let reported_unwritten = self.unwritten_pin.as_ref().is_some_and(|pin| {
                 pin.session_id == stored
-                    && crate::plugin::agent_integration::active_launch(self)
-                        == Some(pin.launch_id.as_str())
+                    && self.active_execution.as_ref().is_some_and(|reported| {
+                        reported.launch_id == pin.launch_id
+                            && execution.is_some_and(|execution| {
+                                Self::execution_identity_matches(
+                                    &reported.binding,
+                                    &execution.binding,
+                                )
+                            })
+                    })
             });
             // An unwritten Claude pin can be created under the same ID. Uncertain reads preserve resume;
             // a container's store counts only when it is a host directory.

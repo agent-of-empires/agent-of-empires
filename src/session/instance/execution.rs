@@ -4344,16 +4344,19 @@ preassign = true
             (Some("stored-id".into()), true)
         );
 
-        // An absence report starts the id fresh only for the launch it names.
-        for (pin, fresh) in [
-            (Some(("stored-id", "last")), true),
-            (Some(("stored-id", "earlier")), false),
-            (Some(("other-id", "last")), false),
-            (None, false),
+        // An absence report starts the id fresh only for the launch and store it covered.
+        let mut container = execution.binding.clone();
+        container.filesystem = "container".into();
+        for (pin, reported, fresh) in [
+            (Some(("stored-id", "last")), &execution.binding, true),
+            (Some(("stored-id", "last")), &container, false),
+            (Some(("stored-id", "earlier")), &execution.binding, false),
+            (Some(("other-id", "last")), &execution.binding, false),
+            (None, &execution.binding, false),
         ] {
             inst.active_execution = Some(ActiveExecution {
                 launch_id: "last".into(),
-                binding: execution.binding.clone(),
+                binding: reported.clone(),
                 capture: None,
                 container: None,
                 container_cwd: None,
@@ -4365,7 +4368,8 @@ preassign = true
             assert_eq!(
                 inst.acquire_session_id_with(Some(&execution), &|_| None),
                 (Some("stored-id".into()), !fresh),
-                "{pin:?}"
+                "{pin:?} {}",
+                reported.filesystem
             );
         }
     }
