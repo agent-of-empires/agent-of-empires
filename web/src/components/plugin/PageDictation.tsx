@@ -61,18 +61,14 @@ export function PageDictation({
   const { busy, problem } = dictation;
   const shown = busy || !!problem;
   const inside = useRef(false);
-  const left = useEffectEvent(() => {
-    // The focused button went: a keyboard user goes on at Try again or Close, else in the page.
+  const keepFocus = useEffectEvent(() => {
     if (!inside.current || document.activeElement !== document.body) return;
-    if (problem) return over.current!.querySelector("button")?.focus();
+    // The focused button went: a keyboard user goes on at the row's next one, else in the page.
+    if (shown) return over.current!.querySelector<HTMLElement>(busy ? "[data-main]" : "button")?.focus();
     inside.current = false;
     focusFrame();
   });
-  useEffect(() => {
-    // It also goes by itself, when the final text is in.
-    // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler
-    if (!busy) left();
-  }, [busy, problem]);
+  useEffect(() => keepFocus(), [busy, problem]);
   return (
     <div
       ref={over}

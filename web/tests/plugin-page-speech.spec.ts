@@ -116,7 +116,7 @@ for (const [name, device] of [
       final = true;
       await reply.focus();
       // A recording under half a second counts as nothing heard.
-      await expect(row.getByText(/^0:0[1-9]$/)).toBeVisible();
+      await expect(row.getByText(/^(?!0:00$)\d+:\d\d$/)).toBeVisible();
       const send = page.getByRole("button", { name: "Stop and send" });
       await (device === iPhone13 ? send.tap() : send.click());
       await expect(frame.getByRole("status")).toHaveText("Run Clippy again.");

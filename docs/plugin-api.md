@@ -1314,7 +1314,7 @@ Pass `send: true` when the field can be sent by itself. An arrow then stops and 
 After `speech.start`, `speech` pushes `{ "id", "state", "text", "settled", "send"? }`:
 
 - `state` goes from `opening` over `recording` and `finishing` to `done`, `cancelled` or `failed`. The user can end it in the row, and it also ends by itself, after five minutes for one, so follow the pushes, not your own calls.
-- `text` is everything heard so far and replaces the text of the push before. Only its first `settled` characters are unlikely to change; the dashboard's own fields draw the rest lighter. It is final with `done` and empty with `cancelled`, so take the draft out of your field there. `failed` keeps the draft; once the user closes the message, or may no longer dictate, `done` follows with that draft.
+- `text` is everything heard so far and replaces the text of the push before. Only its first `settled` characters are unlikely to change; the dashboard's own fields draw the rest lighter. It is final with `done` and empty with `cancelled`, so take the draft out of your field there. `failed` keeps the draft. A `done` right after `failed` is not final: the user closed the message, or may no longer dictate, and `text` is still that draft.
 - After `failed`, Try again in the row starts over at `finishing`, or at `opening` when the microphone gave no sound. Send `speech.cancel` once the user edits, sends or leaves the text: that takes the row away, with no further push. The next `speech.start` does too.
 
 The row comes after your page in the Tab order. For keyboard users, answer Escape in the field with `speech.cancel` while a recording runs. The focus goes back to your page when the row goes.

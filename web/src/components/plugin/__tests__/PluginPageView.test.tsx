@@ -10,7 +10,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { PluginPageView } from "../PluginPageView";
 import { feedDrawerSwipe, useDrawerSwipe } from "../../../hooks/useDrawerSwipe";
 import { mayHaveSoftKeyboard } from "../../../lib/editingFocus";
-import { NoSound, startRecorder } from "../../../lib/speechRecorder";
+import { microphoneInUse, NoSound, startRecorder } from "../../../lib/speechRecorder";
 import { toastBus, type ToastApi } from "../../../lib/toastBus";
 import { useSplitPaneSession } from "../../../lib/splitPaneSession";
 import type { SessionMenuRequest } from "../PluginSessionMenu";
@@ -866,13 +866,18 @@ describe("PluginPageView", () => {
     });
 
     it("keeps the focus of a button that goes: at Try again after a failure, then back in the page", async () => {
-      const { ask, answers, frame, last } = await record();
-      answers.push({ ok: false, text: "", message: "Busy." }, { ok: true, text: "Run Clippy." });
+      const { ask, answers, frame, heard, last } = await record();
+      answers.push({ ok: false, text: "", message: "Busy." });
       screen.getByRole("button", { name: "Stop dictating" }).focus();
       await press("Stop dictating");
       const again = await screen.findByRole("button", { name: "Try again" });
       expect(document.activeElement).toBe(again);
+      const final = Promise.withResolvers<{ ok: boolean; text: string }>();
+      heard.mockReturnValueOnce(final.promise);
       await press("Try again");
+      // Escape reaches the row while the text is on its way.
+      expect(screen.getByTestId("plugin-page-dictation").contains(document.activeElement)).toBe(true);
+      await act(async () => final.resolve({ ok: true, text: "Run Clippy." }));
       await waitFor(() => expect(last()).toMatchObject({ state: "done" }));
       expect(document.activeElement).toBe(frame);
 
@@ -910,7 +915,7 @@ describe("PluginPageView", () => {
     });
 
     it.each([
-      ["the row's Close", () => press("Close"), { id: 1, state: "done", text: "run clipy", settled: 9 }],
+      ["the row's Close", () => press("Close"), { id: 1, state: "done", text: "run clipy", settled: 4 }],
       [
         "the page's cancel",
         (ask: Awaited<ReturnType<typeof record>>["ask"]) => ask("cancel", { id: 1 }),
@@ -1021,6 +1026,13 @@ describe("PluginPageView", () => {
       await request({ aoeBridge: 1, id: 1, method: "speech.start", params: { hints: ["Desks"] } });
       await waitFor(() => expect(last()).toMatchObject({ id: 1, state: "failed" }));
       vi.mocked(startRecorder).mockResolvedValueOnce({ levels: [], stop: () => null, cancel: () => {} });
+      // Another field records: it says so, and Try again stays.
+      vi.mocked(startRecorder).mockClear();
+      vi.mocked(microphoneInUse).mockReturnValueOnce(true);
+      await press("Try again");
+      expect(screen.getByRole("alert").textContent).toContain("Another recording is still running.");
+      expect(last()).toMatchObject({ id: 1, state: "failed" });
+      expect(startRecorder).not.toHaveBeenCalled();
       await press("Try again");
       await waitFor(() => expect(last()).toMatchObject({ id: 1, state: "recording" }));
       expect(vi.mocked(startRecorder).mock.lastCall![0].hints).toEqual(["Desks"]);

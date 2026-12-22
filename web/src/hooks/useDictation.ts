@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { fetchSpeech, type SpeechStatus, type SpeechText } from "../lib/api";
-import { NoSound, startRecorder, type Recorder } from "../lib/speechRecorder";
+import { microphoneInUse, NoSound, startRecorder, type Recorder } from "../lib/speechRecorder";
 
 /** The text box the words go into. */
 export interface DictationBox {
@@ -253,7 +253,11 @@ export function useDictation(
     /** Ends it and puts the text back as it was before. */
     cancel,
     retry: () => {
-      if (problem?.anew) return begin(wanted.current);
+      if (problem?.anew) {
+        // It keeps Try again for when the microphone is free.
+        if (microphoneInUse()) return setProblem({ ...problem, text: "Another recording is still running." });
+        return begin(wanted.current);
+      }
       // An edit after a failure that wrote nothing left no draft to follow: the words then go to the caret.
       if (box.read().text !== whole(placed.current)) anchor();
       // Cancel then undoes only this try, not edits made since the first.

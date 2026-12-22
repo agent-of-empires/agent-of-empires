@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { useDictation } from "../../hooks/useDictation";
+import { useDictation, type Dictation } from "../../hooks/useDictation";
 import { BridgeRefusal, type PageStrip } from "../../lib/pluginBridge";
 import { microphoneInUse } from "../../lib/speechRecorder";
 import type { PageDictationRow } from "./PageDictation";
@@ -28,6 +28,8 @@ export interface PageSpeechCalls {
 /** Each start brings its own. */
 const NO_HINTS: string[] = [];
 const RUNNING = { opening: "opening", listening: "recording", finishing: "finishing" } as const;
+
+const settledOf = ({ text }: Pick<Dictation, "text">, heard: string) => Math.min(text?.settled ?? 0, heard.length);
 
 /**
  * Records for a plugin page, which gets the text and never the sound. The dictation writes into a box of its own here,
@@ -125,10 +127,10 @@ export function usePageSpeech({
       /** The user closed what failed: the page keeps its draft, and the room for the row can go. */
       dismiss: () => {
         const id = run.current;
-        const text = heard.current;
+        const said = { text: heard.current, settled: settledOf(latest.current, heard.current) };
         if (id === null) return;
         drop();
-        send.current({ id, state: "done", text, settled: text.length });
+        send.current({ id, state: "done", ...said });
       },
       /** The page is gone: its recording ends unheard. */
       drop: () => {
@@ -148,7 +150,7 @@ export function usePageSpeech({
   useEffect(() => {
     const id = run.current;
     if (id === null) return;
-    const said = { id, text: heard.current, settled: Math.min(text?.settled ?? 0, heard.current.length) };
+    const said = { id, text: heard.current, settled: settledOf({ text }, heard.current) };
     if (phase !== "idle") {
       failed.current = false;
       return send.current({ ...said, state: RUNNING[phase] });
