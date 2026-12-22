@@ -109,7 +109,8 @@ describe("FilesPane", () => {
     expect(getFileDraft(key)).toBeDefined();
 
     // The delete dialog says the edits go too, and they go only once the Daemon deleted the file.
-    fireEvent.keyDown(screen.getByRole("button", { name: ".env" }), { key: "Delete" });
+    // Cmd+Backspace too, since a Mac laptop's delete key sends Backspace.
+    fireEvent.keyDown(screen.getByRole("button", { name: ".env" }), { key: "Backspace", metaKey: true });
     const dialog = await screen.findByRole("dialog");
     expect(within(dialog).getByText(/Unsaved changes to its files are discarded too/)).toBeTruthy();
     fireEvent.click(within(dialog).getByRole("button", { name: "Delete" }));

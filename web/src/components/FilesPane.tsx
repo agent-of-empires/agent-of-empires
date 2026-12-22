@@ -171,7 +171,8 @@ function ProjectTree({
     else if (row.kind === "dir" && (e.key === "ArrowRight" || e.key === "ArrowLeft")) {
       setOpen(row.path, e.key === "ArrowRight");
     } else if (writable(row.path) && e.key === "F2") setEditing({ kind: "rename", path: row.path });
-    else if (writable(row.path) && e.key === "Delete") askDelete(row);
+    // A Mac laptop's delete key sends Backspace; Cmd+Backspace deletes, as in Finder.
+    else if (writable(row.path) && (e.key === "Delete" || (e.key === "Backspace" && e.metaKey))) askDelete(row);
     else return;
     e.preventDefault();
   };
