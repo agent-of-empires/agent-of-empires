@@ -305,11 +305,15 @@ const requestCases: RequestCase[] = [
     () => api.editServerQueuedPrompt("s1", "q1", "edited"),
     { body: { text: "edited" }, result: "saved" },
   ],
-  ["DELETE /api/sessions/a%2Fb/queue/c%20d", () => api.removeServerQueuedPrompt("a/b", "c d"), { result: "removed" }],
+  [
+    "DELETE /api/sessions/a%2Fb/queue/c%20d",
+    () => api.removeServerQueuedPrompt("a/b", "c d"),
+    { respond: new Response(null, { status: 204 }), result: "removed" },
+  ],
   [
     "DELETE /api/sessions/s1/queue/q1?removal=t%2F1",
     () => api.removeServerQueuedPrompt("s1", "q1", "t/1"),
-    { result: "removed" },
+    { respond: new Response(null, { status: 204 }), result: "removed" },
   ],
   [
     "POST /api/sessions/s1/queue/q1/keep",
@@ -1067,6 +1071,10 @@ describe("removeServerQueuedPrompt", () => {
     expect(await remove()).toBe("failed");
     fetchSpy.mockResolvedValueOnce(new Response("read-only", { status: 403 }));
     expect(await remove()).toBe("refused");
+    fetchSpy.mockResolvedValueOnce(new Response("404 page not found", { status: 404 }));
+    expect(await remove()).toBe("unanswered");
+    fetchSpy.mockResolvedValueOnce(new Response("<!doctype html>", { status: 200 }));
+    expect(await remove()).toBe("unanswered");
     fetchSpy.mockRejectedValueOnce(new TypeError("offline"));
     expect(await remove()).toBe("unanswered");
     for (const status of [408, 500, 502, 503, 504]) {

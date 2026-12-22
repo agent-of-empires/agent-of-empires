@@ -2521,7 +2521,8 @@ export async function editServerQueuedPrompt(
 
 /**
  * Remove one queued prompt (DELETE /queue/{id}); `removal` names it for `keepServerQueuedPrompt`.
- * "unanswered": the request ended without the Daemon's word, so it may still run.
+ * "unanswered": the request ended without the Daemon's word, so it may still run. A sign-in page, a router's own
+ * 404 and a proxy's 5xx are not its word.
  * "refused": this dashboard may not remove rows, now or on a retry.
  */
 export async function removeServerQueuedPrompt(
@@ -2533,14 +2534,14 @@ export async function removeServerQueuedPrompt(
   const query = removal === undefined ? "" : `?removal=${encodeURIComponent(removal)}`;
   try {
     const response = await fetch(`${queuePath(sessionId, promptId)}${query}`, { method: "DELETE", signal });
-    if (response.ok) return "removed";
+    if (response.status === 204) return "removed";
+    if (response.status === 404 && (await response.text()) === "queued prompt not found") return "gone";
     if (response.status === 409 && response.headers.get("AoE-Error-Code") === "queue_removal_withdrawn") {
       return "withdrawn";
     }
     if (response.status === 401 || response.status === 403) return "refused";
-    // A proxy that gave up on the Daemon, or a write the Daemon could not confirm.
-    if (response.status === 408 || (response.status >= 500 && !removalNotSaved(response))) return "unanswered";
-    return response.status === 404 ? "gone" : "failed";
+    const refused = response.status >= 400 && response.status < 500 && ![404, 408].includes(response.status);
+    return refused || removalNotSaved(response) ? "failed" : "unanswered";
   } catch {
     return "unanswered";
   }

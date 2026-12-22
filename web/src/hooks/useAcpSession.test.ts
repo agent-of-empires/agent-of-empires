@@ -1629,8 +1629,18 @@ describe("server queue", () => {
   let queueRemovalHeld: Promise<void> | null;
   // One per request, then "ok". "lost" removes the row and loses the reply, "late" removes it
   // and never answers, "stalled" never answers; a status or "network" leaves the row queued.
-  // 500 is the Daemon's own, "proxy 500" one it did not write.
-  let queueRemovalReplies: ("ok" | "lost" | "late" | "stalled" | "network" | "proxy 500" | number)[];
+  // 404 and 500 are the Daemon's own; "sign-in", "proxy 404" and "proxy 500" are not.
+  let queueRemovalReplies: (
+    | "ok"
+    | "lost"
+    | "late"
+    | "stalled"
+    | "network"
+    | "sign-in"
+    | "proxy 404"
+    | "proxy 500"
+    | number
+  )[];
   // Rows a removal took out, which keep reports as cleared.
   let clearedIds: Set<string>;
   // Removal tokens a keep withdrew, and those whose DELETE took its row. A keep waits for
@@ -1759,10 +1769,12 @@ describe("server queue", () => {
               const reply = queueRemovalReplies.shift() ?? "ok";
               if (reply === "stalled") return new Promise<Response>(() => {});
               if (reply === "network") throw new TypeError("connection lost");
+              if (reply === "sign-in") return new Response("<!doctype html>", { status: 200 });
+              if (reply === "proxy 404") return new Response("404 page not found", { status: 404 });
               if (reply === "proxy 500") return new Response("no", { status: 500 });
               if (typeof reply === "number") {
                 const headers = reply === 500 ? { "AoE-Error-Code": "queue_clear_not_saved" } : undefined;
-                return new Response("no", { status: reply, headers });
+                return new Response(reply === 404 ? "queued prompt not found" : "no", { status: reply, headers });
               }
               if (!queue.delete(decodeURIComponent(item))) {
                 return new Response("queued prompt not found", { status: 404 });
@@ -4008,6 +4020,8 @@ describe("server queue", () => {
     ["the second of its two", [500, "network"]],
     ["one of its two, the other refused,", ["network", 403]],
     ["the first of its two, to a proxy's own 500,", ["proxy 500", 500]],
+    ["both, the second to a sign-in page,", ["network", "sign-in"]],
+    ["both, the second to a router's 404,", ["network", "proxy 404"]],
   ] as const)("without a keep route, holds a row whose removal lost the answer to %s DELETEs", async (_, replies) => {
     vi.useFakeTimers();
     serverQueue.set("q1", row("q1", "first"));
@@ -4147,6 +4161,28 @@ describe("server queue", () => {
     await act(async () => post.resolve());
     await act(() => vi.advanceTimersByTimeAsync(WRITE_RECEIPT_DEADLINE_MS));
     await flushAsync();
+    expect((await sending).kind).toBe("uncertain");
+    hook.unmount();
+  });
+
+  it("reports an uncertain send while the user's own removal has no answer and the one after the POST fails", async () => {
+    vi.useFakeTimers();
+    const post = Promise.withResolvers<void>();
+    queuePostUncommitted = post.promise;
+    workerDown = true;
+    noKeepRoute = true;
+    const hook = await openSession("sess-after-post-own-open");
+    let sending!: Promise<PromptSendOutcome>;
+    act(() => void (sending = hook.result.current.sendPrompt("run the tests")));
+    await flushAsync();
+    const id = hook.result.current.state.queuedPrompts[0]!.id;
+    queueRemovalReplies = ["network", "network", 500, 500, 500, 500];
+    await act(async () => hook.result.current.removeQueuedPrompt(id));
+    await act(() => vi.advanceTimersByTimeAsync(WRITE_RECEIPT_DEADLINE_MS));
+    await act(async () => post.resolve());
+    await act(() => vi.advanceTimersByTimeAsync(WRITE_RECEIPT_DEADLINE_MS));
+    await flushAsync();
+    expect(hook.result.current.state.unresolvedRemovals).toEqual([id]);
     expect((await sending).kind).toBe("uncertain");
     hook.unmount();
   });

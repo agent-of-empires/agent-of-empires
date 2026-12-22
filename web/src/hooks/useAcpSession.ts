@@ -589,8 +589,11 @@ async function postQueuedRow(
       drop();
       return "cleared";
     }
-    // A POST that landed left its row queued when the removal failed; of one without an answer nothing is known.
-    return answer === "gone" || (posted && answer !== "unknown") ? "confirmed" : "unresolved";
+    if (answer === "gone") return "confirmed";
+    // A POST that landed left its row queued when the removal failed, unless an earlier one may still take it. Of a
+    // POST without an answer nothing is known.
+    const open = answer === "unknown" || !!queueRemovalHolds.get(sessionId)?.has(row.id);
+    return posted && !open ? "confirmed" : "unresolved";
   };
   if (saved === "unconfirmed" && entry.removed.has(row.id) && !posting.retired) return removeLate(false);
   if (saved === "refused" || saved === "unconfirmed") {
