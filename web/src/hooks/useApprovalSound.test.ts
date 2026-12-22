@@ -71,7 +71,7 @@ describe("useApprovalSound", () => {
     expect(playedSounds()).toEqual(["approval"]);
   });
 
-  it("drops a chime still loading when the session is hidden", async () => {
+  it.each(["hidden", "deselected"])("drops a chime still loading when the session is %s", async (how) => {
     let release = () => {};
     fetchSound.mockImplementation(async (event: string) => {
       await new Promise<void>((resolve) => (release = resolve));
@@ -87,7 +87,8 @@ describe("useApprovalSound", () => {
     await flushPlayback();
     await flushPlayback();
     expect(fetchSound).toHaveBeenCalledWith("approval");
-    view.rerender({ count: 1, muted: true });
+    if (how === "hidden") view.rerender({ count: 1, muted: true });
+    else view.unmount();
     release();
     await flushPlayback();
     expect(playedSounds()).toEqual([]);

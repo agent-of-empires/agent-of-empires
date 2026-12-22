@@ -22,17 +22,22 @@ export function useApprovalSound(pendingCount: number, sessionId?: string, muted
 
   useEffect(() => {
     if (playbackToken === 0) return;
+    // Once this unmounts, `mutedRef` no longer follows the session, so a chime still loading must not start.
+    let cancelled = false;
     const timer = setTimeout(() => {
       if (mutedRef.current) return;
       void playSoundFor("approval", {
         sessionIds: sessionId ? [sessionId] : [],
         activeSessionId: () => sessionId ?? null,
-        wanted: () => !mutedRef.current,
+        wanted: () => !cancelled && !mutedRef.current,
       }).then((played) => {
         if (played && sessionId) noteApprovalChime(sessionId);
       });
     }, 0);
-    return () => clearTimeout(timer);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
   }, [playbackToken, sessionId, mutedRef]);
 
   if (pendingCount !== trackedPendingCount) {
