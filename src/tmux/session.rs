@@ -5887,10 +5887,10 @@ mod tests {
         );
     }
 
-    /// A new server reuses pane ids, so a command for one that was exiting must fail, not run
-    /// again on another session's pane.
+    /// A new server reuses pane ids and can hold a new session of the same name, so a key, capture
+    /// or kill for one that was exiting must not run again there. The kill still succeeds.
     #[test]
-    fn a_pane_command_for_an_exiting_server_does_not_reach_the_next_one() {
+    fn a_command_for_an_exiting_server_does_not_reach_the_next_one() {
         const CHILD: &str = "AOE_TEST_EXITING_SERVER_INPUT_CHILD";
         if !tmux_available() {
             crate::test_require::skip_or_fail("tmux not available");
@@ -5898,9 +5898,9 @@ mod tests {
         }
         let Some(action) = std::env::var_os(CHILD) else {
             let _env = crate::session::test_support::EnvGuard::read_lock();
-            for action in ["key", "capture"] {
+            for action in ["key", "capture", "kill"] {
                 let root = tempfile::tempdir().unwrap();
-                let name = "a_pane_command_for_an_exiting_server_does_not_reach_the_next_one";
+                let name = "a_command_for_an_exiting_server_does_not_reach_the_next_one";
                 let child = std::process::Command::new(std::env::current_exe().unwrap())
                     .args([name, "--nocapture"])
                     .env(CHILD, action)
@@ -5920,7 +5920,9 @@ mod tests {
         };
         let socket = std::env::var_os(crate::tmux::TMUX_SOCKET_ENV).unwrap();
         let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let killing = action == "kill";
         let ran = std::thread::spawn(move || match action.to_str() {
+            Some("kill") => super::super::utils::kill_session_if_present("next"),
             Some("key") => InputPane::Resolved("%0").send_keys(&["-l", "--", "y"]),
             _ => Session::from_name("a")
                 .try_capture_pane_in("%0", 5)
@@ -5929,12 +5931,24 @@ mod tests {
         let client = listener.accept().unwrap();
         drop(listener);
         std::fs::remove_file(socket).unwrap();
-        let next = tmux(&["new-session", "-d", "-P", "-F", "#{pane_id}", "cat"]);
+        let start = [
+            "new-session",
+            "-d",
+            "-s",
+            "next",
+            "-P",
+            "-F",
+            "#{pane_id}",
+            "cat",
+        ];
+        let next = tmux(&start);
         drop(client);
         let ran = ran.join().unwrap();
+        let kept = tmux(&["has-session", "-t", "=next"]).status.success();
         tmux(&["kill-server"]);
         assert_eq!(next.stdout, b"%0\n", "{next:?}");
-        assert!(ran.is_err(), "the command reached the next server's pane");
+        assert!(kept, "the kill reached the next server's session");
+        assert_eq!(ran.is_ok(), killing, "{ran:?}");
     }
 
     /// #5850: a tmux client without a UTF-8 locale prints every byte outside printable ASCII

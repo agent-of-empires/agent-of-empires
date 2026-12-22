@@ -606,17 +606,20 @@ fn names_server_id(cmd: &Command) -> bool {
     })
 }
 
+/// Whether the command reached a server that was exiting. All of that server's sessions are gone.
+pub(crate) fn tmux_server_exited(stderr: &[u8]) -> bool {
+    String::from_utf8_lossy(stderr)
+        .lines()
+        .any(|line| line.trim() == "server exited unexpectedly")
+}
+
 /// Runs a tmux command again when it reached a server that was exiting after its last session
 /// ended. Such a server never ran the command.
 fn rerun_if_server_exited(
     mut run: impl FnMut() -> std::io::Result<Output>,
 ) -> std::io::Result<Output> {
     let output = run()?;
-    let exited = !output.status.success()
-        && String::from_utf8_lossy(&output.stderr)
-            .lines()
-            .any(|line| line.trim() == "server exited unexpectedly");
-    if exited {
+    if !output.status.success() && tmux_server_exited(&output.stderr) {
         run()
     } else {
         Ok(output)
