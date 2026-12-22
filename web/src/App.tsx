@@ -2058,7 +2058,8 @@ function AppContent({
       const moved = new Map<object, NonNullable<typeof selectedFile>>();
       const follow = (file: typeof selectedFile) => {
         if (!file || file.repoName || !isWithin(from, file.path)) return file;
-        if (!moved.has(file)) moved.set(file, { ...file, path: to + file.path.slice(from.length) });
+        // Cited, so a Diff pick is not closed for missing from a diff list that has not caught up.
+        if (!moved.has(file)) moved.set(file, { ...file, path: to + file.path.slice(from.length), cited: true });
         return moved.get(file)!;
       };
       setSelectedFile(follow);
