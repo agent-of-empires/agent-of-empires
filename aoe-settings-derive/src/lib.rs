@@ -196,6 +196,9 @@ struct FieldAttrs {
     step: Option<i64>,
     multiline: bool,
     mono: bool,
+    unit: Option<String>,
+    zero: Option<String>,
+    on_default: Option<i64>,
 }
 
 fn parse_field_attrs(field: &syn::Field, field_name: &str) -> syn::Result<FieldAttrs> {
@@ -234,6 +237,11 @@ fn parse_field_attrs(field: &syn::Field, field_name: &str) -> syn::Result<FieldA
                 "min" => out.min = Some(meta.value()?.parse::<LitInt>()?.base10_parse()?),
                 "max" => out.max = Some(meta.value()?.parse::<LitInt>()?.base10_parse()?),
                 "step" => out.step = Some(meta.value()?.parse::<LitInt>()?.base10_parse()?),
+                "unit" => out.unit = Some(meta.value()?.parse::<LitStr>()?.value()),
+                "zero" => out.zero = Some(meta.value()?.parse::<LitStr>()?.value()),
+                "on_default" => {
+                    out.on_default = Some(meta.value()?.parse::<LitInt>()?.base10_parse()?)
+                }
                 other => return Err(meta.error(format!("unknown setting key `{other}`"))),
             }
             Ok(())
@@ -254,6 +262,14 @@ fn build_widget(field: &syn::Field, attrs: &FieldAttrs) -> syn::Result<proc_macr
     })?;
     let multiline = attrs.multiline;
     let mono = attrs.mono;
+    if widget != "number"
+        && (attrs.unit.is_some() || attrs.zero.is_some() || attrs.on_default.is_some())
+    {
+        return Err(syn::Error::new_spanned(
+            field,
+            "`unit`, `zero` and `on_default` need `widget = \"number\"`",
+        ));
+    }
     let ts = match widget {
         "toggle" => quote!(WidgetKind::Toggle),
         "text" => quote!(WidgetKind::Text { multiline: #multiline, mono: #mono }),
@@ -262,7 +278,54 @@ fn build_widget(field: &syn::Field, attrs: &FieldAttrs) -> syn::Result<proc_macr
         "number" => {
             let min = opt_i64(attrs.min);
             let max = opt_i64(attrs.max);
-            quote!(WidgetKind::Number { min: #min, max: #max })
+            let unit = match attrs.unit.as_deref() {
+                None => quote!(::core::option::Option::None),
+                Some(u) => {
+                    let variant = match u {
+                        "seconds" => quote!(Seconds),
+                        "minutes" => quote!(Minutes),
+                        "mib" => quote!(Mib),
+                        "percent" => quote!(Percent),
+                        "columns" => quote!(Columns),
+                        "rows" => quote!(Rows),
+                        "events" => quote!(Events),
+                        "processes" => quote!(Processes),
+                        "sessions" => quote!(Sessions),
+                        "files" => quote!(Files),
+                        "lines" => quote!(Lines),
+                        other => {
+                            return Err(syn::Error::new_spanned(
+                                field,
+                                format!("unknown unit `{other}`"),
+                            ))
+                        }
+                    };
+                    quote!(::core::option::Option::Some(crate::session::config::settings_schema::NumberUnit::#variant))
+                }
+            };
+            let zero = match attrs.zero.as_deref() {
+                None => quote!(::core::option::Option::None),
+                Some(z) => {
+                    let variant = match z {
+                        "off" => quote!(Off),
+                        "unlimited" => quote!(Unlimited),
+                        "forever" => quote!(Forever),
+                        "default" => quote!(Default),
+                        other => {
+                            return Err(syn::Error::new_spanned(
+                                field,
+                                format!("unknown zero meaning `{other}`"),
+                            ))
+                        }
+                    };
+                    quote!(::core::option::Option::Some(crate::session::config::settings_schema::ZeroMeaning::#variant))
+                }
+            };
+            if attrs.on_default.is_some() && attrs.zero.is_none() {
+                return Err(syn::Error::new_spanned(field, "`on_default` needs `zero`"));
+            }
+            let on_default = opt_i64(attrs.on_default);
+            quote!(WidgetKind::Number { min: #min, max: #max, unit: #unit, zero: #zero, on_default: #on_default })
         }
         "slider" => {
             let (min, max, step) = (attrs.min, attrs.max, attrs.step);

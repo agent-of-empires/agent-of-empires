@@ -7,9 +7,9 @@ use crate::acp::protocol::PromptAttachmentUpload;
 use crate::daemon::PromptAttachmentKind;
 use crate::server::AppState;
 
-const MAX_ATTACHMENTS: usize = 8;
+pub(crate) const MAX_ATTACHMENTS: usize = 8;
 const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
-const MAX_TOTAL_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
+pub(crate) const MAX_TOTAL_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
 
 /// Accepted MIME types per kind. SVG is excluded (scriptable XML).
 fn mime_allowed(kind: PromptAttachmentKind, mime: &str) -> bool {

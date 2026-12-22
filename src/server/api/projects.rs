@@ -836,6 +836,7 @@ fn resolve_project_tool(
             held.unwrap_or_else(|| {
                 super::sessions::unknown_agent_message(
                     &format!("Unknown tool: {tool}"),
+                    &registry,
                     custom_agents,
                 )
             })

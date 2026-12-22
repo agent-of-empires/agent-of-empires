@@ -10,6 +10,7 @@ import {
 } from "./helpers/acpMock";
 import { test, expect } from "./helpers/mockedTest";
 import { iPhone13 } from "./helpers/viewports";
+import { CODEX_PROFILE } from "../src/lib/__tests__/agentProfileFixtures";
 
 test.use(iPhone13);
 
@@ -300,7 +301,7 @@ test("an unanswered message opens the steps at the footer, and the Options sheet
 test("the sign-in panel stays inside the viewport over a one-row Options sheet", async ({ page }) => {
   const mock = await mockAcpSession(page, {
     title: "phone-one-row-sign-in",
-    sessionFields: { acp_agent: "codex" },
+    sessionFields: { acp_agent: "codex", agent_profile: CODEX_PROFILE },
     about: { read_only: true },
     initialEvents: [
       configOptionsUpdated([MODEL]),

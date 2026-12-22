@@ -288,6 +288,18 @@ pub fn terminal_agent_can_fork_in(agent: &str, sandboxed: bool) -> bool {
         && native_definition(agent).is_some_and(|def| def.can_fork_in(sandboxed))
 }
 
+/// The child of an unattributed parent would launch another agent than the parent's.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "Nothing to fork: the new session would launch agent '{launched}', but the parent session \
+     runs agent '{parent}', and a fork can only carry a conversation from the agent that recorded \
+     it."
+)]
+pub struct ForkAgentMismatch {
+    pub parent: String,
+    pub launched: String,
+}
+
 /// Hold a fork child to the parent's identity when the parent is an
 /// unattributed id, which the launch cannot identity-check. `launched` is the
 /// agent the child's own command and profile actually resolve to, not the
@@ -297,18 +309,17 @@ pub fn terminal_agent_can_fork_in(agent: &str, sandboxed: bool) -> bool {
 pub fn ensure_child_matches_parent_agent(
     parent_agent: Option<&str>,
     launched: &str,
-) -> Result<(), String> {
+) -> Result<(), ForkAgentMismatch> {
     let Some(parent_agent) = parent_agent else {
         return Ok(());
     };
     if parent_agent == launched {
         return Ok(());
     }
-    Err(format!(
-        "Nothing to fork: the new session would launch agent '{launched}', but the parent \
-         session runs agent '{parent_agent}', and a fork can only carry a conversation from the \
-         agent that recorded it."
-    ))
+    Err(ForkAgentMismatch {
+        parent: parent_agent.to_owned(),
+        launched: launched.to_owned(),
+    })
 }
 
 /// Apply a terminal fork seed to the freshly built child row, for every entry
@@ -331,8 +342,7 @@ pub(crate) fn apply_terminal_fork_seed(
             &instance.get_tool_command(),
             session,
         )?;
-        ensure_child_matches_parent_agent(Some(parent_agent), launched.name)
-            .map_err(anyhow::Error::msg)?;
+        ensure_child_matches_parent_agent(Some(parent_agent), launched.name)?;
     }
     instance.agent_session_id = Some(child_session_id);
     instance.resume_intent = crate::session::ResumeIntent::Fork {

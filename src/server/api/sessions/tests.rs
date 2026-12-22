@@ -5874,6 +5874,21 @@ fn public_create_session_error_forwards_typed_causes_as_fixed_templates() {
             generic.clone(),
         ),
         (
+            "fork that would launch another agent",
+            anyhow::Error::from(
+                crate::session::fork::ensure_child_matches_parent_agent(Some("claude"), "codex")
+                    .unwrap_err(),
+            )
+            .context("build instance"),
+            (
+                "fork_unsupported",
+                "Nothing to fork: the new session would launch agent 'codex', but the parent \
+                 session runs agent 'claude', and a fork can only carry a conversation from the \
+                 agent that recorded it."
+                    .into(),
+            ),
+        ),
+        (
             "untyped",
             anyhow::anyhow!("something internal at /home/user/.config/{SECRET}"),
             generic.clone(),
