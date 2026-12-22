@@ -52,24 +52,51 @@
         "primitive_schema_version",
         "handles"
       ],
-      "if": {
-        "properties": {
-          "handles": {
-            "contains": {
-              "const": "monitor"
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "handles": {
+                "contains": {
+                  "const": "monitor"
+                }
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "handles": {
+                "contains": {
+                  "const": "background_task"
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "primitive_schema_version": {
+                "const": 3
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "handles": {
+                "items": {
+                  "not": {
+                    "enum": [
+                      "rate_limit",
+                      "turn_error"
+                    ]
+                  }
+                }
+              }
             }
           }
         }
-      },
-      "then": {
-        "properties": {
-          "handles": {
-            "contains": {
-              "const": "background_task"
-            }
-          }
-        }
-      }
+      ]
     },
     "Primitive": {
       "description": "A primitive a proxy may claim in its hello.",

@@ -44,10 +44,16 @@ type Meta = serde_json::Map<String, serde_json::Value>;
 /// unchanged `agent_info`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-#[schemars(extend(
-    "if" = {"properties": {"handles": {"contains": {"const": "monitor"}}}},
-    "then" = {"properties": {"handles": {"contains": {"const": "background_task"}}}}
-))]
+#[schemars(extend("allOf" = [
+    {
+        "if": {"properties": {"handles": {"contains": {"const": "monitor"}}}},
+        "then": {"properties": {"handles": {"contains": {"const": "background_task"}}}}
+    },
+    {
+        "if": {"properties": {"primitive_schema_version": {"const": 3}}},
+        "then": {"properties": {"handles": {"items": {"not": {"enum": ["rate_limit", "turn_error"]}}}}}
+    }
+]))]
 pub struct ProxyHello {
     #[schemars(regex(pattern = r"\S"))]
     pub plugin_id: String,
@@ -135,6 +141,9 @@ pub enum HelloError {
     UnsupportedSchema(u32),
     #[error("proxy hello handles monitor without background_task, which ends it")]
     MonitorWithoutBackgroundTask,
+    /// A v3 frame cannot carry it, yet the claim turns core's own parsing off.
+    #[error("proxy hello on primitive_schema_version 3 handles {}, which needs v 4", .0.as_str())]
+    NeedsV4(Primitive),
 }
 
 impl ProxyHello {
@@ -163,6 +172,15 @@ impl ProxyHello {
             && !self.handles.contains(&Primitive::BackgroundTask)
         {
             return Err(HelloError::MonitorWithoutBackgroundTask);
+        }
+        if self.primitive_schema_version < 4 {
+            if let Some(&p) = self
+                .handles
+                .iter()
+                .find(|p| matches!(p, Primitive::RateLimit | Primitive::TurnError))
+            {
+                return Err(HelloError::NeedsV4(p));
+            }
         }
         Ok(())
     }
@@ -836,6 +854,16 @@ mod tests {
                 "handles required",
                 json!({"aoe": {"proxy": {"plugin_id": "p", "protocol_version": 2, "primitive_schema_version": 4}}}),
                 Err("handles"),
+            ),
+            (
+                "v3 rate_limit",
+                json!({"aoe": {"proxy": {"plugin_id": "p", "protocol_version": 2, "primitive_schema_version": 3, "handles": ["rate_limit"]}}}),
+                Err("handles rate_limit, which needs v 4"),
+            ),
+            (
+                "v3 turn_error",
+                json!({"aoe": {"proxy": {"plugin_id": "p", "protocol_version": 2, "primitive_schema_version": 3, "handles": ["turn_error"]}}}),
+                Err("handles turn_error, which needs v 4"),
             ),
             (
                 "monitor without background_task",
