@@ -2023,7 +2023,7 @@ A removal that gets no answer can be withdrawn. Name it with
 (1 to 16 tokens). Once it answers `200` with `{"queued": bool, "cleared": bool}`,
 none of those removals can take the row while it is queued: one that arrives
 later answers `409` with `AoE-Error-Code: queue_removal_withdrawn`. A row takes at
-most 64 withdrawn tokens; more answer `503` with `outcome_unconfirmed` and change
+most 1,024 withdrawn tokens; more answer `503` with `outcome_unconfirmed` and change
 nothing. `queued` says whether the row is in
 the queue at that point; `cleared` says it is not because a removal cleared it.
 A prompt the Daemon has no record of is removed too, since its enqueue may still
