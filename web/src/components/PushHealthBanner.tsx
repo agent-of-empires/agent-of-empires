@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { usePushSubscription } from "../hooks/usePushSubscription";
 import { deniedGuidance, needsAttention, type PushHealth } from "../lib/pushHealth";
 import { safeGetItem, safeRemoveItem, safeSetItem } from "../lib/safeStorage";
@@ -9,6 +9,40 @@ const DISMISSED_KEY = "aoe.push.bannerDismissed";
 function writeDismissed(health: PushHealth | null): void {
   if (health) safeSetItem(DISMISSED_KEY, health);
   else safeRemoveItem(DISMISSED_KEY);
+}
+
+/** Keep keyboard focus on a surviving control when recovery or dismissal removes the notice. */
+function useFocusHandOff(shown: boolean) {
+  const removed = useRef<{ hadFocus: boolean; target: HTMLElement | null } | null>(null);
+  const rootRef = useCallback((el: HTMLDivElement) => {
+    removed.current = null;
+    return () => {
+      const controlsWithin = (scope: ParentNode) =>
+        [...scope.querySelectorAll<HTMLElement>("button:not([disabled]), a[href]")].filter(
+          (candidate) =>
+            !el.contains(candidate) &&
+            candidate.getClientRects().length > 0 &&
+            getComputedStyle(candidate).visibility !== "hidden" &&
+            !candidate.closest("[inert]"),
+        );
+      const nearby = el.parentElement ? controlsWithin(el.parentElement) : [];
+      const controls = nearby.length > 0 ? nearby : controlsWithin(el.ownerDocument);
+      const next = controls.find(
+        (candidate) => el.compareDocumentPosition(candidate) & Node.DOCUMENT_POSITION_FOLLOWING,
+      );
+      removed.current = {
+        hadFocus: el.contains(document.activeElement),
+        target: next ?? controls.at(-1) ?? null,
+      };
+    };
+  }, []);
+  useLayoutEffect(() => {
+    if (shown || !removed.current?.hadFocus) return;
+    const target = removed.current.target;
+    removed.current = null;
+    if (target?.isConnected) target.focus();
+  }, [shown]);
+  return rootRef;
 }
 
 /**
@@ -26,11 +60,14 @@ export function PushHealthBanner({ hidden = false }: { hidden?: boolean }) {
   }, [health]);
   if (health === "healthy" && dismissed !== null) setDismissed(null);
 
-  if (hidden || !needsAttention(health) || dismissed === health) return null;
+  const shown = !hidden && needsAttention(health) && dismissed !== health;
+  const rootRef = useFocusHandOff(shown);
+  if (!shown) return null;
   const busy = state.kind === "asking" || state.kind === "subscribing";
 
   return (
     <div
+      ref={rootRef}
       role="alert"
       aria-label="Notifications stopped"
       className="bg-status-waiting/10 border-b border-status-waiting/30 px-4 py-2 flex items-center justify-center gap-3 text-meta text-text-primary animate-fade-in"

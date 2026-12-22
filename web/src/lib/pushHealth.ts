@@ -20,6 +20,8 @@ export type PushHealth =
 /** What `/api/push/status?endpoint=` reports about one subscription. */
 export interface ServerSubscriptionStatus {
   registered: boolean;
+  /** Whether the server bound this row to the login that registered it; older rows are not. */
+  session_bound?: boolean;
   owned: boolean;
   last_success_at: string | null;
   last_failure_at: string | null;
@@ -72,7 +74,11 @@ export function classifyPushHealth(input: PushHealthInput): PushHealth {
 /** Health states that need the user to act. */
 export function needsAttention(health: PushHealth): boolean {
   return (
-    health === "revoked" || health === "key-mismatch" || health === "delivery-failed" || health === "permission-denied"
+    health === "revoked" ||
+    health === "key-mismatch" ||
+    health === "delivery-failed" ||
+    health === "permission-denied" ||
+    health === "server-forgot"
   );
 }
 

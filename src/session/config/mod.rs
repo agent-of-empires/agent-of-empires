@@ -2707,6 +2707,29 @@ pub struct WebConfig {
     )]
     pub notify_wait_for_response_secs: u64,
 
+    /// Show the command or path being approved, and the question and answer text, with an
+    /// approval or question notification.
+    #[serde(default = "default_true")]
+    #[setting(
+        label = "Show request details in notifications",
+        widget = "toggle",
+        restart,
+        global_only,
+        summary = "Show the command or path and the question text on the lock screen. Off uses generic text such as 'Wants to run a command'."
+    )]
+    pub notify_show_request_details: bool,
+
+    /// Offer Allow once, Deny and answer buttons on approval and question notifications.
+    #[serde(default = "default_true")]
+    #[setting(
+        label = "Answer from the notification",
+        widget = "toggle",
+        restart,
+        global_only,
+        summary = "Show Allow once, Deny and answer buttons on the notification. Off means tapping it opens the session."
+    )]
+    pub notify_inline_actions: bool,
+
     /// Ids of plugins that may not send push notifications to the user's devices. Their messages
     /// in AoE itself still show.
     #[serde(default)]
@@ -2802,6 +2825,8 @@ impl Default for WebConfig {
             notify_on_error: true,
             notify_on_wake_fire: true,
             notify_wait_for_response_secs: default_attention_wait_secs(),
+            notify_show_request_details: true,
+            notify_inline_actions: true,
             notify_muted_plugins: Vec::new(),
             auto_open_diff_pane: false,
             auto_open_terminal_pane: false,

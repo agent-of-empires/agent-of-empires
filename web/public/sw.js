@@ -235,16 +235,26 @@ self.addEventListener("push", (event) => {
   const title = payload.title || "Agent of Empires";
   recordSeq(tag, payload.seq);
 
+  // Inline response buttons (approval allow/deny, a two-option question). The token
+  // stays in data so a click can resolve it without opening the dashboard.
+  const actions = Array.isArray(payload.actions) ? payload.actions : [];
+  const actionTokens = {};
+  for (const action of actions) {
+    if (action && action.action && action.token) actionTokens[action.action] = action.token;
+  }
   const options = {
     body: payload.body || "",
     tag,
     renotify: true,
     // Store tag + seq so a later "clear" push can match this notification
     // and the seq guard can avoid closing it if a newer one supersedes it.
-    data: { url: tapUrl(payload), tag: payload.tag, seq: payload.seq },
+    data: { url: tapUrl(payload), tag: payload.tag, seq: payload.seq, actions: actionTokens },
     icon: "/icon-192.png",
     badge: "/icon-192.png",
   };
+  if (actions.length) {
+    options.actions = actions.map((action) => ({ action: action.action, title: action.title }));
+  }
 
   event.waitUntil(
     (async () => {
@@ -281,45 +291,101 @@ self.addEventListener("push", (event) => {
 // (and navigate if needed) rather than opening a second instance. A focus-mode
 // window already showing the session is focused as is; other focus windows
 // are never navigated away from their session.
-self.addEventListener("notificationclick", (event) => {
-  event.notification.close();
-  const target = (event.notification.data && event.notification.data.url) || "/";
+async function openTarget(target) {
   const targetSession = sessionOfUrl(target);
-  event.waitUntil(
-    (async () => {
-      let windows = [];
+  let windows = [];
+  try {
+    const clientList = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+    windows = clientList.filter((c) => "focus" in c);
+  } catch (err) {
+    console.error("aoe sw: notificationclick matchAll failed", err);
+  }
+  const focusWindow = targetSession && windows.find((c) => focusSessionOf(c) === targetSession);
+  const candidates = focusWindow ? [focusWindow] : windows.filter((c) => !focusSessionOf(c));
+  for (const client of candidates) {
+    let toFocus = client;
+    if (client !== focusWindow && client.url !== target && "navigate" in client) {
       try {
-        const clientList = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
-        windows = clientList.filter((c) => "focus" in c);
+        // navigate() resolves with the window's new WindowClient; focus that one, not the stale object.
+        toFocus = (await client.navigate(target)) || client;
       } catch (err) {
-        console.error("aoe sw: notificationclick matchAll failed", err);
+        console.error("aoe sw: notificationclick navigate failed", err);
+        continue; // Not controlled by this worker, or still starting: try the next window.
       }
-      const focusWindow = targetSession && windows.find((c) => focusSessionOf(c) === targetSession);
-      const candidates = focusWindow ? [focusWindow] : windows.filter((c) => !focusSessionOf(c));
-      for (const client of candidates) {
-        let toFocus = client;
-        if (client !== focusWindow && client.url !== target && "navigate" in client) {
-          try {
-            // navigate() resolves with the window's new WindowClient; focus that one, not the stale object.
-            toFocus = (await client.navigate(target)) || client;
-          } catch (err) {
-            console.error("aoe sw: notificationclick navigate failed", err);
-            continue; // Not controlled by this worker, or still starting: try the next window.
-          }
-        }
-        // focus() spends the click's single window-interaction allowance, so a failure here ends the handler.
-        try {
-          await toFocus.focus();
-        } catch (err) {
-          console.error("aoe sw: notificationclick focus failed", err);
-        }
-        return;
-      }
-      try {
-        if (self.clients.openWindow) await self.clients.openWindow(target);
-      } catch (err) {
-        console.error("aoe sw: notificationclick openWindow failed", err);
-      }
-    })(),
-  );
+    }
+    // focus() spends the click's single window-interaction allowance, so a failure here ends the handler.
+    try {
+      await toFocus.focus();
+    } catch (err) {
+      console.error("aoe sw: notificationclick focus failed", err);
+    }
+    return;
+  }
+  try {
+    if (self.clients.openWindow) await self.clients.openWindow(target);
+  } catch (err) {
+    console.error("aoe sw: notificationclick openWindow failed", err);
+  }
+}
+
+// The click's window interaction token expires ~10s after the last waitUntil, so the
+// POST gets a bounded wait; past that the session opens and the dashboard shows the
+// outcome, whatever the daemon ended up doing with the request.
+const ACTION_TIMEOUT_MS = 4000;
+
+// ACP pushes link to the dashboard session route (/session/<id>). Older payloads may carry
+// the ACP API path (/sessions/<id>/acp); taps and action failures map it to the dashboard
+// page so the user lands on the session.
+function dashboardSessionUrl(target) {
+  try {
+    const url = new URL(target, self.location.origin);
+    const match = /^\/sessions\/([^/]+)\/acp\/*$/i.exec(url.pathname);
+    if (!match) return target;
+    url.pathname = `/session/${match[1]}`;
+    return url.href;
+  } catch {
+    return target;
+  }
+}
+
+// A button press resolves the approval or answer through the daemon, using the
+// signed token the notification carried. Only a refusal opens the session, so a
+// tap that already answered the agent does not steal focus.
+async function resolveAction(token, target) {
+  let resolved = false;
+  const stalled = new Promise((resolve) => setTimeout(() => resolve(null), ACTION_TIMEOUT_MS));
+  try {
+    const response = await Promise.race([
+      fetch("/api/push/action", {
+        method: "POST",
+        credentials: "include",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ token }),
+      }),
+      stalled,
+    ]);
+    // Only a tagged gone-target means another device already resolved it. A bare 404
+    // (push disabled, daemon restarted) answered nothing, so it falls back like a refusal.
+    const goneTarget =
+      response &&
+      response.status === 404 &&
+      response.headers &&
+      response.headers.get("aoe-error-code") === "pending_target_gone";
+    resolved = Boolean(response && (response.ok || goneTarget));
+  } catch {
+    resolved = false;
+  }
+  if (!resolved) await openTarget(dashboardSessionUrl(target));
+}
+
+self.addEventListener("notificationclick", (event) => {
+  const data = event.notification.data || {};
+  event.notification.close();
+  const target = data.url || "/";
+  const token = event.action && data.actions && data.actions[event.action];
+  if (token) {
+    event.waitUntil(resolveAction(token, target));
+    return;
+  }
+  event.waitUntil(openTarget(dashboardSessionUrl(target)));
 });

@@ -351,6 +351,8 @@ mod tests {
             created_at: crate::time::Timestamp::now(),
             generation: 0,
             origin: "http://localhost:8080".to_string(),
+            login_session: None,
+            registration: String::new(),
             client: None,
         };
 

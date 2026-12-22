@@ -1686,7 +1686,7 @@
       "risk": "medium",
       "specs": ["src/__tests__/sw.test.ts"],
       "components": ["web/public/sw.js"],
-      "notes": "Tags are per request, so a clear for one resolved approval or question must not suppress a still-pending request's delayed notify under its own tag."
+      "notes": "Tags are per request, so a clear for one resolved approval or question must not suppress a still-pending request's delayed notify under its own tag. Also covers inline response actions: a notify's allow/deny or answer buttons keep their signed tokens in notification data, a button click POSTs the token to `/api/push/action` without opening a window, and a refusal (500/401/403), a bare 404, a rejected request or a stalled one falls back to opening the session, while a 404 tagged `pending_target_gone` just closes."
     },
     {
       "id": "notifications.push-subscription",
@@ -1718,9 +1718,9 @@
       "id": "notifications.push-health-banner",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/components/__tests__/PushHealthBanner.test.tsx"],
+      "specs": ["src/components/__tests__/PushHealthBanner.test.tsx", "tests/push-health-banner-phone.spec.ts"],
       "components": ["web/src/components/PushHealthBanner.tsx"],
-      "notes": "The dismiss test asserts the contrast-safe token classes: text-subtle dismiss, text-primary body, no hover opacity on Re-enable."
+      "notes": "The dismiss test asserts the contrast-safe token classes: text-subtle dismiss, text-primary body, no hover opacity on Re-enable. Recovery or dismissal hands focused banner controls to the next visible surviving control, including a page control outside a banner-only phone container, and leaves outside focus unchanged. A mocked iPhone viewport spec checks focus after dismissal lands on a visible control outside the inactive phone layer (visibility hidden and inert excluded)."
     },
     {
       "id": "notifications.toast-lifetime",

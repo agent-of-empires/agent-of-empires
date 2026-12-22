@@ -246,6 +246,8 @@ mod tests {
                 created_at: crate::time::Timestamp::now(),
                 generation: 0,
                 origin: "https://aoe.example".into(),
+                login_session: None,
+                registration: "reg-1".into(),
                 client: None,
             })
             .await

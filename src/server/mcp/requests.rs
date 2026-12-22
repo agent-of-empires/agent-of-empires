@@ -185,17 +185,19 @@ async fn publish(state: &Arc<AppState>) {
     }
 }
 
-/// What the session asks, for the notification.
-fn ask_text(request: &AccessRequestKind) -> String {
+/// What the session asks, for the notification. With `show_details` off, search words
+/// stay off the lock screen.
+fn ask_text(request: &AccessRequestKind, show_details: bool) -> String {
     match request {
         AccessRequestKind::Escalate { level } => {
             format!("Asks for {} access to aoe sessions", level.as_str())
         }
         AccessRequestKind::Link { .. } => "Asks to be linked to another session".to_string(),
         AccessRequestKind::Adopt { .. } => "Asks to adopt another session".to_string(),
-        AccessRequestKind::Find { keywords } => {
+        AccessRequestKind::Find { keywords } if show_details => {
             format!("Asks to search sessions for {}", keywords.join(", "))
         }
+        AccessRequestKind::Find { .. } => "Asks to search sessions".to_string(),
     }
 }
 
@@ -305,16 +307,12 @@ async fn answered(
         .get(session)
         .filter(|info| info.id == id && !cancelled)
         .map(|info| {
+            let ask = ask_text(&info.request, state.web_config.notify_show_request_details);
             let state = state.clone();
             let session = session.to_string();
             tokio::spawn(async move {
-                crate::server::acp_ws::trigger_access_request_push(
-                    &state,
-                    &session,
-                    &ask_text(&info.request),
-                    info.id,
-                )
-                .await;
+                crate::server::acp_ws::trigger_access_request_push(&state, &session, &ask, info.id)
+                    .await;
             })
         });
     let outcome = |status| RequestOutcome {
@@ -705,6 +703,18 @@ mod tests {
         let outcome = answered(&state, "a", request, Duration::from_millis(20), None).await;
         assert_eq!(outcome.status, "timed_out");
         assert!(state.access_requests.get("a").is_none());
+    }
+
+    #[test]
+    fn ask_text_hides_search_words_when_request_details_are_off() {
+        let request = AccessRequestKind::Find {
+            keywords: vec!["secret".to_string(), "plan".to_string()],
+        };
+        assert_eq!(
+            ask_text(&request, true),
+            "Asks to search sessions for secret, plan"
+        );
+        assert_eq!(ask_text(&request, false), "Asks to search sessions");
     }
 
     #[test]
