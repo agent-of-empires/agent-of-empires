@@ -26,6 +26,7 @@ import {
   getDraftAttachments,
   getScheduleAttempt,
   setDraft,
+  subscribeDrafts,
   notifyAttachmentRestoreFailure,
   setDraftAttachments,
 } from "../../lib/acpDrafts";
@@ -109,7 +110,12 @@ export interface AcpContext {
   /** Removes a Not sent or Not confirmed row and its stored copy. */
   dismissLabelledPrompt: (id: string, attempt: number | undefined, browserLabel?: number | null) => void;
   /** Moves a Not sent row back into an empty composer; "busy" leaves the composer and the row as they are. */
-  putBackLabelledPrompt: (id: string, attempt: number | undefined, browserLabel?: number | null) => "put" | "busy";
+  putBackLabelledPrompt: (
+    id: string,
+    attempt: number | undefined,
+    browserLabel?: number | null,
+    onFree?: () => void,
+  ) => "put" | "busy";
   dismissModeSwitchFailed: () => void;
   dismissSessionNotice: (id: string) => void;
   setConfigOption: (configId: string, value: string) => Promise<void>;
@@ -271,11 +277,37 @@ export function AcpRuntime({
     },
     [send, restoreUnsentPrompt, markPromptNotSent, keepNotSent, showSendFailure, sessionId],
   );
+  // One per message: a later press replaces it.
+  const freeWatches = useRef(new Map<string, () => void>());
+  useEffect(() => {
+    const watches = freeWatches.current;
+    return () => {
+      for (const stop of watches.values()) stop();
+      watches.clear();
+    };
+  }, [sessionId]);
   const putBackLabelledPrompt = useCallback(
-    (id: string, attempt: number | undefined, browserLabel?: number | null) => {
+    (id: string, attempt: number | undefined, browserLabel?: number | null, onFree?: () => void) => {
+      freeWatches.current.get(id)?.();
+      freeWatches.current.delete(id);
       const row = displayActivity.find((r) => r.id === id && r.kind === "user_prompt");
       const owner = row && composerAcceptingRestore(sessionId, row.text);
-      if (!row || !owner) return "busy" as const;
+      if (!row || !owner) {
+        // The box counts as emptied once its draft is saved empty.
+        if (onFree) {
+          const stop = subscribeDrafts(
+            () => {
+              if (!composerAcceptingRestore(sessionId, "")) return;
+              stop();
+              freeWatches.current.delete(id);
+              onFree();
+            },
+            new Set([sessionId]),
+          );
+          freeWatches.current.set(id, stop);
+        }
+        return "busy" as const;
+      }
       // A landed server row the Daemon didn't label shows this browser's attempt, which may still hold the bytes. A
       // file is in memory as a data URL; one read back after a reload, or from the Daemon, isn't.
       const browser = acp.state.optimisticRows.find((r) => r.id === id && r.notSent);

@@ -122,7 +122,12 @@ describe("AcpRuntime", () => {
     pendingAttachments: PromptAttachmentInput[];
     setPendingAttachments: (u: (p: PromptAttachmentInput[]) => PromptAttachmentInput[]) => void;
     composerFieldRef: { current: ComposerField | null };
-    putBackLabelledPrompt: (id: string, attempt: number | undefined) => "put" | "busy";
+    putBackLabelledPrompt: (
+      id: string,
+      attempt: number | undefined,
+      browserLabel?: number | null,
+      onFree?: () => void,
+    ) => "put" | "busy";
   };
   function Panel({ ctx, field }: { ctx: Ctx; field?: ComposerField }) {
     const thread = useAui().thread;
@@ -143,7 +148,18 @@ describe("AcpRuntime", () => {
         <button type="button" onClick={() => ctx.setPendingAttachments((p) => [...p, staged])}>
           stage
         </button>
-        <button type="button" onClick={(e) => (e.currentTarget.dataset.result = ctx.putBackLabelledPrompt("row-1", 3))}>
+        <button
+          type="button"
+          onClick={(e) => {
+            const button = e.currentTarget;
+            button.dataset.result = ctx.putBackLabelledPrompt(
+              "row-1",
+              3,
+              undefined,
+              () => (button.dataset.free = "yes"),
+            );
+          }}
+        >
           put back
         </button>
       </>
@@ -365,6 +381,24 @@ describe("AcpRuntime", () => {
       expect(unsentRows.dismissLabelledPrompt).not.toHaveBeenCalled();
       expect(notes).toEqual(notKept ? [expect.stringContaining(`its ${notKept} attachments`)] : []);
       expect(unsentRows.showSendFailure).not.toHaveBeenCalled();
+    });
+
+    it("tells a press that found the box in use when the box is emptied", async () => {
+      session.activity = [{ ...row("row-1", "user_prompt", "go"), promptSeq: 3, notSent: true }];
+      session.optimistic = [];
+      let text = "newer";
+      const field = { occupied: () => text !== "", load: vi.fn() };
+      const view = mount("sess-put-back-free", field);
+      await flush();
+      await click(view, "put back");
+      const button = view.getByText("put back");
+      expect(button.dataset.result).toBe("busy");
+      setDraft("sess-put-back-free", "newer");
+      expect(button.dataset.free).toBeUndefined();
+      text = "";
+      // The box saves its draft 250 ms after typing stops.
+      setDraft("sess-put-back-free", "");
+      expect(button.dataset.free).toBe("yes");
     });
 
     it("stays Not sent while a reopened Session's stored files are loading, which stay as stored", async () => {

@@ -200,7 +200,9 @@ export function UserMessage() {
           {notSent === true && putBack && (
             <button
               type="button"
-              onClick={() => setPutBackBusy(putBack(messageId, attempt, browserLabel) === "busy")}
+              onClick={() =>
+                setPutBackBusy(putBack(messageId, attempt, browserLabel, () => setPutBackBusy(false)) === "busy")
+              }
               aria-label="Put this unsent message back in the message box"
               className={LABEL_DISMISS}
             >
