@@ -907,10 +907,17 @@ mod tests {
             remove("t2").await.into_response().status(),
             StatusCode::NO_CONTENT
         );
-        assert_eq!(
-            kept("t2").await,
-            serde_json::json!({ "queued": false, "cleared": true })
-        );
+        // Sent again, that DELETE repeats its answer, and so does keep.
+        for _ in 0..2 {
+            assert_eq!(
+                kept("t2").await,
+                serde_json::json!({ "queued": false, "cleared": true })
+            );
+            assert_eq!(
+                remove("t2").await.into_response().status(),
+                StatusCode::NO_CONTENT
+            );
+        }
 
         let long = "x".repeat(MAX_REMOVAL_TOKEN_BYTES + 1);
         for tokens in [

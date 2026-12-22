@@ -353,7 +353,7 @@ const REMOVAL_TOKENS_KEPT: usize = 4096;
 enum RemovalToken {
     /// Withdrawn by keep: a DELETE carrying it is refused.
     Withdrawn,
-    /// Its DELETE took the row out of the queue.
+    /// Its DELETE took the row out of the queue: a repeat gets that answer and does nothing.
     Removed,
 }
 
@@ -3029,14 +3029,16 @@ impl SessionService {
         let Some(_submission) = self.prompt_submission_for_session(id).await else {
             return Ok(QueuedRemoval::NotQueued);
         };
-        if removal.is_some_and(|token| {
+        let seen = removal.and_then(|token| {
             self.withdrawn_removals
                 .lock()
                 .expect("withdrawn removals mutex poisoned")
                 .get(id, token)
-                == Some(RemovalToken::Withdrawn)
-        }) {
-            return Ok(QueuedRemoval::Withdrawn);
+        });
+        match seen {
+            Some(RemovalToken::Withdrawn) => return Ok(QueuedRemoval::Withdrawn),
+            Some(RemovalToken::Removed) => return Ok(QueuedRemoval::Removed),
+            None => {}
         }
         self.flush_prompt_outcome(id).await?;
         let present = {
@@ -8769,7 +8771,15 @@ blocked_markers = ["reached the concurrent session limit"]
         );
         assert_eq!(
             service
-                .remove_queued_prompt("sess-q", "a".into(), None)
+                .remove_queued_prompt("sess-q", "a".into(), Some("used"))
+                .await
+                .unwrap(),
+            QueuedRemoval::Removed
+        );
+        // Sent again, it repeats its answer and removes nothing, whatever row it names.
+        assert_eq!(
+            service
+                .remove_queued_prompt("sess-q", "b".into(), Some("used"))
                 .await
                 .unwrap(),
             QueuedRemoval::Removed
