@@ -2020,7 +2020,8 @@ as `delivery_unknown` after removal.
 A removal that gets no answer can be withdrawn. Name it with
 `?removal=<token>` (1 to 64 bytes) on the `DELETE`, then send
 `POST /api/sessions/{id}/queue/{promptId}/keep` with `{"removals": [token, ...]}`
-(1 to 16 tokens). Once it answers `200` with `{"queued": bool, "cleared": bool}`,
+(1 to 16 tokens). A count or length outside these limits answers `422` on either
+route and changes nothing. Once `keep` answers `200` with `{"queued": bool, "cleared": bool}`,
 none of those removals can take the row while it is queued: one that arrives
 later answers `409` with `AoE-Error-Code: queue_removal_withdrawn`. A row takes at
 most 1,024 withdrawn tokens; more answer `503` with `outcome_unconfirmed` and change
