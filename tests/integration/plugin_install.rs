@@ -1224,54 +1224,72 @@ async fn sweep_notifies_then_respects_a_dismissal() {
     std::env::remove_var("AOE_GITHUB_CLONE_BASE");
 }
 
-/// One file that cannot be read must not hide an edit to another, nor hold up the repair.
+/// Damage to an installed plugin must not hide an edit to a file it runs, nor hold up the repair.
 #[cfg(unix)]
 #[tokio::test]
 #[serial]
-async fn an_unreadable_run_file_hides_no_later_edit() {
+async fn a_damaged_install_hides_no_later_edit() {
     use std::os::unix::fs::PermissionsExt;
-    // Root reads every file.
-    if nix::unistd::geteuid().is_root() {
-        return;
-    }
-    let _home = isolate();
     let id = "acme.scripts";
-    let source = tempfile::tempdir().unwrap();
-    let manifest = format!(
-        "id = \"{id}\"\nname = \"Scripts\"\nversion = \"1.0.0\"\napi_version = 2\ncapabilities = [\"runtime.worker\"]\n\
-         [runtime]\nkind = \"command\"\nsystem = true\ncommand = [\"sh\", \"a.sh\", \"z.sh\"]\n"
-    );
-    let dir = write_plugin_dir(source.path(), &manifest);
-    for file in ["a.sh", "z.sh"] {
-        std::fs::write(dir.join(file), "original").unwrap();
-    }
-    install::install(dir.to_str().unwrap(), true, false)
-        .await
-        .unwrap();
-    let installed = agent_of_empires::plugin::plugins_dir().unwrap().join(id);
-    let unreadable = std::fs::Permissions::from_mode(0o000);
-    std::fs::set_permissions(installed.join("z.sh"), unreadable).unwrap();
-    let preview = || async {
-        match install::preview_update(id, true).await.unwrap() {
-            UpdatePreview::ConsentRequired { consent, .. } => {
-                (consent.replaced_files, consent.fingerprint)
-            }
-            other => panic!("repair needs explicit approval: {other:?}"),
-        }
+    let manifest = |command: &str| {
+        format!(
+            "id = \"{id}\"\nname = \"Scripts\"\nversion = \"1.0.0\"\napi_version = 2\ncapabilities = [\"runtime.worker\"]\n\
+             [runtime]\nkind = \"command\"\nsystem = true\ncommand = {command}\n"
+        )
     };
-    let apply =
-        |token| install::apply_update(id, Some(token), true, install::OperationLog::Inherit);
+    for damage in [
+        "unreadable file",
+        "broken manifest",
+        "manifest without a.sh",
+    ] {
+        let unreadable = damage == "unreadable file";
+        // Root reads every file.
+        if unreadable && nix::unistd::geteuid().is_root() {
+            continue;
+        }
+        let _home = isolate();
+        let source = tempfile::tempdir().unwrap();
+        let dir = write_plugin_dir(source.path(), &manifest("[\"sh\", \"a.sh\", \"z.sh\"]"));
+        for file in ["a.sh", "z.sh"] {
+            std::fs::write(dir.join(file), "original").unwrap();
+        }
+        install::install(dir.to_str().unwrap(), true, false)
+            .await
+            .unwrap();
+        let installed = agent_of_empires::plugin::plugins_dir().unwrap().join(id);
+        let toml = installed.join("aoe-plugin.toml");
+        match damage {
+            "broken manifest" => std::fs::write(toml, "[").unwrap(),
+            "manifest without a.sh" => {
+                std::fs::write(toml, manifest("[\"sh\", \"z.sh\"]")).unwrap()
+            }
+            _ => {
+                let mode = std::fs::Permissions::from_mode(0o000);
+                std::fs::set_permissions(installed.join("z.sh"), mode).unwrap();
+            }
+        }
+        let preview = || async {
+            match install::preview_update(id, true).await.unwrap() {
+                UpdatePreview::ConsentRequired { consent, .. } => {
+                    (consent.replaced_files, consent.fingerprint)
+                }
+                other => panic!("{damage}: repair needs explicit approval: {other:?}"),
+            }
+        };
+        let apply =
+            |token| install::apply_update(id, Some(token), true, install::OperationLog::Inherit);
 
-    let (shown, stale) = preview().await;
-    std::fs::write(installed.join("a.sh"), "edited").unwrap();
-    assert!(apply(stale).await.is_err());
-    assert_eq!(shown, ["z.sh"]);
-    assert_eq!(std::fs::read(installed.join("a.sh")).unwrap(), b"edited");
+        let (shown, stale) = preview().await;
+        std::fs::write(installed.join("a.sh"), "edited").unwrap();
+        assert!(apply(stale).await.is_err(), "{damage}");
+        assert_eq!(shown.contains(&"z.sh".to_string()), unreadable, "{damage}");
+        assert_eq!(std::fs::read(installed.join("a.sh")).unwrap(), b"edited");
 
-    let (shown, token) = preview().await;
-    assert_eq!(shown, ["a.sh", "z.sh"]);
-    apply(token).await.unwrap();
-    assert!(load_registry().get(id).unwrap().active());
+        let (shown, token) = preview().await;
+        assert!(shown.contains(&"a.sh".to_string()), "{damage}: {shown:?}");
+        apply(token).await.unwrap();
+        assert!(load_registry().get(id).unwrap().active(), "{damage}");
+    }
 }
 
 #[tokio::test]

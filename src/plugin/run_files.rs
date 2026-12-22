@@ -12,17 +12,24 @@ pub type RunFiles = BTreeMap<String, String>;
 
 pub fn read(dir: &Path, manifest: &PluginManifest) -> Result<RunFiles> {
     let mut files = RunFiles::new();
-    for (word, digest) in digests(dir, manifest) {
+    for (word, digest) in digests(dir, words(manifest)) {
         let digest = digest.with_context(|| format!("reading {word:?}"))?;
         files.extend(digest.map(|digest| (word, digest)));
     }
     Ok(files)
 }
 
-/// What an update replaces. An unreadable file differs from any approved one, but fails nothing:
-/// the update repairs it.
-pub fn read_replaced(dir: &Path, manifest: &PluginManifest) -> RunFiles {
-    digests(dir, manifest)
+/// What an update replaces: the approved files, also when the installed manifest is damaged and no
+/// longer names them, and those it names. An unreadable file differs from any approved one, but
+/// fails nothing: the update repairs it.
+pub fn read_replaced(
+    dir: &Path,
+    manifest: Option<&PluginManifest>,
+    approved: &RunFiles,
+) -> RunFiles {
+    let mut paths = manifest.map(words).unwrap_or_default();
+    paths.extend(approved.keys().cloned());
+    digests(dir, paths)
         .filter_map(|(word, digest)| {
             let digest = digest.unwrap_or_else(|_| Some("unreadable".into()))?;
             Some((word, digest))
@@ -32,10 +39,7 @@ pub fn read_replaced(dir: &Path, manifest: &PluginManifest) -> RunFiles {
 
 /// Every word of a command counts when it names a file, since `node dist/worker.js` runs the
 /// script. What those programs load themselves is not covered.
-fn digests<'a>(
-    dir: &'a Path,
-    manifest: &PluginManifest,
-) -> impl Iterator<Item = (String, Result<Option<String>>)> + 'a {
+fn words(manifest: &PluginManifest) -> BTreeSet<String> {
     let mut words = BTreeSet::new();
     match &manifest.runtime {
         Some(RuntimeSpec::Command { command, .. }) => words.extend(command.iter().cloned()),
@@ -54,6 +58,13 @@ fn digests<'a>(
             .iter()
             .filter_map(|agent| Some(agent.acp.as_ref()?.proxy.command.clone())),
     );
+    words
+}
+
+fn digests(
+    dir: &Path,
+    words: BTreeSet<String>,
+) -> impl Iterator<Item = (String, Result<Option<String>>)> + '_ {
     words.into_iter().map(move |word| {
         let digest = digest(dir, &word);
         (word, digest)
