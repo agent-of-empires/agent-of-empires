@@ -260,7 +260,7 @@ describe("ApprovalCard option lists", () => {
       question({
         options: [
           { option_id: "a", name: "Option Alpha", kind: "allow_once", preview: "**alpha detail**" },
-          { option_id: "b", name: "Option Bravo", kind: "allow_once" },
+          { option_id: "b", name: "Option Bravo", kind: "allow_once", preview: "**bravo detail**" },
         ],
       }),
     );
@@ -269,8 +269,12 @@ describe("ApprovalCard option lists", () => {
     fireEvent.click(toggle);
     expect(toggle.getAttribute("aria-expanded")).toBe("true");
     expect(screen.getByTestId("option-preview").querySelector("strong")?.textContent).toBe("alpha detail");
+    // Competing focus and hover keep the pinned preview.
+    fireEvent.focus(screen.getByRole("button", { name: "Option Bravo" }));
+    fireEvent.mouseEnter(screen.getByRole("button", { name: "Option Bravo" }));
+    expect(screen.getByTestId("option-preview").querySelector("strong")?.textContent).toBe("alpha detail");
     fireEvent.click(toggle);
-    expect(screen.queryByTestId("option-preview")).toBeNull();
+    expect(screen.getByTestId("option-preview").querySelector("strong")?.textContent).toBe("bravo detail");
     expect(onResolve).not.toHaveBeenCalled();
   });
 
