@@ -132,18 +132,6 @@ pub fn claim_auto_occurrence(
     Ok(attempt)
 }
 
-fn current_item_id(
-    conn: &Connection,
-    profile: &str,
-    provider_id: &str,
-    item_id: &str,
-) -> rusqlite::Result<String> {
-    Ok(
-        renamed_item_id(conn, profile, provider_id, item_id)?
-            .unwrap_or_else(|| item_id.to_string()),
-    )
-}
-
 /// Keeps the ledger row and records why the create failed.
 pub fn fail_auto(
     conn: &Connection,
@@ -152,7 +140,6 @@ pub fn fail_auto(
     item_id: &str,
     reason: &str,
 ) -> rusqlite::Result<()> {
-    let item_id = current_item_id(conn, profile, provider_id, item_id)?;
     conn.execute(
         "UPDATE suggestion_auto_started SET failure = ?4
          WHERE profile = ?1 AND provider_id = ?2 AND item_id = ?3",
@@ -169,18 +156,10 @@ pub fn release_auto(
     provider_id: &str,
     item_id: &str,
 ) -> rusqlite::Result<()> {
-    let item_id = current_item_id(conn, profile, provider_id, item_id)?;
     conn.execute(
         "DELETE FROM suggestion_auto_started
          WHERE profile = ?1 AND provider_id = ?2 AND item_id = ?3",
         params![profile, provider_id, item_id],
-    )?;
-    clear_blocked_source(
-        conn,
-        profile,
-        provider_id,
-        &item_id,
-        "suggestion_auto_started",
     )?;
     Ok(())
 }
@@ -208,28 +187,11 @@ pub fn release_auto_attempt(
     provider_id: &str,
     attempt: i64,
 ) -> rusqlite::Result<()> {
-    let item_id: Option<String> = conn
-        .query_row(
-            "SELECT item_id FROM suggestion_auto_started
-             WHERE profile = ?1 AND provider_id = ?2 AND rowid = ?3",
-            params![profile, provider_id, attempt],
-            |row| row.get(0),
-        )
-        .optional()?;
     conn.execute(
         "DELETE FROM suggestion_auto_started
          WHERE profile = ?1 AND provider_id = ?2 AND rowid = ?3",
         params![profile, provider_id, attempt],
     )?;
-    if let Some(item_id) = item_id {
-        clear_blocked_source(
-            conn,
-            profile,
-            provider_id,
-            &item_id,
-            "suggestion_auto_started",
-        )?;
-    }
     Ok(())
 }
 

@@ -258,20 +258,7 @@ pub(crate) fn init(conn: &Connection) -> rusqlite::Result<()> {
              item_id     TEXT NOT NULL,
              note        TEXT NOT NULL,
              PRIMARY KEY (profile, provider_id, item_id)
-         );
-         CREATE TABLE IF NOT EXISTS suggestion_item_renames (
-             id          INTEGER PRIMARY KEY,
-             profile     TEXT NOT NULL,
-             provider_id TEXT NOT NULL,
-             old_item_id TEXT NOT NULL,
-             new_item_id TEXT NOT NULL,
-             batch       INTEGER NOT NULL,
-             blocked     TEXT NOT NULL DEFAULT ''
-         );
-         CREATE INDEX IF NOT EXISTS idx_suggestion_item_renames_pair
-             ON suggestion_item_renames (profile, provider_id, old_item_id, new_item_id, batch);
-         CREATE INDEX IF NOT EXISTS idx_suggestion_item_renames_incoming
-             ON suggestion_item_renames (profile, provider_id, new_item_id, batch);",
+         );",
     )?;
     Ok(())
 }
