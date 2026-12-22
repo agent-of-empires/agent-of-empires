@@ -24,7 +24,7 @@ import { useServerDown, OFFLINE_TITLE } from "../../lib/connectionState";
 import { hasArgsBody, humanizePermissionTitle, parseJsonObject, previewFromArgs } from "../../lib/acpArgs";
 import { OptionPreview } from "./OptionPreview";
 import { PlanModal } from "./PlanModal";
-import { approvalLabel, isChoiceApproval } from "./approvalLabel";
+import { approvalLabel, canDeclineApproval, isChoiceApproval } from "./approvalLabel";
 import { useRequestState, type RequestPhase } from "./requestState";
 import {
   PROMPT_CARD,
@@ -285,6 +285,7 @@ export function ApprovalCard({ approval, onResolve }: Props) {
           plan={approval.plan}
           submitting={submitting}
           offline={offline}
+          canDeny={canDeclineApproval(approval)}
           options={isChoice ? options : undefined}
           onDecide={(decision, optionId) => void submit(decision, optionId)}
           onClose={() => setPlanOpen(false)}

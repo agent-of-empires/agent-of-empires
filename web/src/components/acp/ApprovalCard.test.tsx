@@ -255,6 +255,14 @@ describe("ApprovalCard option lists", () => {
     expect(screen.queryByTestId("option-preview")).toBeNull();
   });
 
+  it("offers no Deny in the plan modal when the request has no reject option", () => {
+    mount(makeApproval({ plan: "# Plan", options: [{ option_id: "ok", name: "Yes", kind: "allow_once" }] }));
+    fireEvent.click(screen.getByRole("button", { name: "View plan" }));
+    const dialog = screen.getByRole("dialog");
+    expect(within(dialog).getByRole("button", { name: "Allow" })).toBeTruthy();
+    expect(within(dialog).queryByRole("button", { name: "Deny" })).toBeNull();
+  });
+
   it("labels the trio's preview toggles and shares one toggle when Allow and Always are the same option", () => {
     const opt = (option_id: string, kind: ApprovalOption["kind"]) => ({
       option_id,
