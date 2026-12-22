@@ -508,6 +508,24 @@ impl StagingVolume {
     }
 }
 
+/// The product keeps an unproven image as evidence. A failed test must not: it would stay
+/// attached until the machine restarts.
+#[cfg(test)]
+impl Drop for StagingVolume {
+    fn drop(&mut self) {
+        if self.closed {
+            return;
+        }
+        // Another image may have the device number once this one is detached.
+        if self.verify_inventory(false).is_err() {
+            let _ = Command::new("/usr/bin/hdiutil")
+                .args(["detach", "-force", &self.device])
+                .output();
+        }
+        let _ = std::fs::remove_file(&self.image);
+    }
+}
+
 // Only a complete, noncontradictory snapshot lacking the anchored image may
 // converge. Parse errors, unknown image aliases, duplicate records, changed
 // ownership and device/mount mismatches are final errors, never retry signals.
@@ -1252,6 +1270,21 @@ mod staging_volume_tests {
         std::fs::remove_file(&volume.image).unwrap();
         std::fs::rename(&retained, &volume.image).unwrap();
         volume.close().unwrap();
+    }
+
+    #[test]
+    fn a_volume_dropped_open_leaves_no_attached_image() {
+        let (parent, volume) = volume();
+        let image = volume.image.clone();
+        let folder = parent.path().file_name().unwrap().to_str().unwrap();
+        let attached = || {
+            let info = success(Command::new("/usr/bin/hdiutil").arg("info"));
+            String::from_utf8_lossy(&info).contains(folder)
+        };
+        assert!(attached());
+        drop(volume);
+        assert!(!attached());
+        assert!(!image.exists());
     }
 
     #[test]
