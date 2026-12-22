@@ -2560,7 +2560,13 @@ fn validate_response(
     Ok(())
 }
 
+/// The reply is published, but the keys that wake the provider failed. Holds the cause.
+#[derive(Debug, thiserror::Error)]
+#[error("Your answer is saved, but waking the agent failed: {0}.")]
+pub struct ReplyNotWoken(pub String);
+
 /// Validate the current provider identity, publish its reply atomically, then send only declared keys.
+/// [`ReplyNotWoken`] when only the keys failed.
 pub fn respond(
     instance: &Instance,
     expected: &AgentIntegrationSnapshot,
@@ -2642,6 +2648,7 @@ pub fn respond(
         .map(|name| crate::agents::KeyToken::Named(name))
         .collect();
     tmux.send_key_tokens(&tokens)
+        .map_err(|error| ReplyNotWoken(error.to_string()).into())
 }
 
 #[cfg(test)]
@@ -4514,7 +4521,7 @@ api_version = 36
         let response = AgentIntegrationResponse::Approval {
             choice: IntegrationApprovalChoice::Allow,
         };
-        respond(&instance, &current, response).unwrap();
+        respond(&instance, &current, response.clone()).unwrap();
 
         let reply_path = _hook_tmp
             .path()
@@ -4524,7 +4531,7 @@ api_version = 36
         let reply_meta = std::fs::metadata(&reply_path).unwrap();
         assert_eq!(reply_meta.mode() & 0o7777, 0o600);
         let reply: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(reply_path).unwrap()).unwrap();
+            serde_json::from_slice(&std::fs::read(&reply_path).unwrap()).unwrap();
         assert_eq!(reply["prompt_id"], "approval");
         assert_eq!(reply["instance_id"], instance.id);
         assert_eq!(reply["response"]["choice"], "allow");
@@ -4542,6 +4549,23 @@ api_version = 36
             pane.contains("^[[24~"),
             "provider-declared F12 must be delivered to the pane, got {pane:?}"
         );
+
+        // tmux would send the wake key to every pane, so it is refused; the answer stays.
+        assert!(crate::tmux::tmux_command()
+            .args([
+                "set-window-option",
+                "-t",
+                tmux.name(),
+                "synchronize-panes",
+                "on"
+            ])
+            .status()
+            .unwrap()
+            .success());
+        std::fs::remove_file(&reply_path).unwrap();
+        let error = respond(&instance, &current, response).unwrap_err();
+        assert!(error.is::<ReplyNotWoken>(), "{error:#}");
+        assert!(reply_path.exists());
         drop(registry);
     }
 
