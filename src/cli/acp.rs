@@ -65,6 +65,8 @@ pub enum AcpCommands {
         /// Refuses if the Daemon cannot verify and take ownership of the exact worker.
         /// The stop continues if the CLI disconnects, but forced Daemon exit can interrupt it.
         /// Profile creation, rename, deletion, and default changes wait while the stop settles.
+        /// A profile request can time out after 15 seconds and still run later on the Daemon.
+        /// Check its outcome before retrying.
         /// Mutually exclusive with `--all`.
         session: Option<String>,
         /// Stop every running agent worker.

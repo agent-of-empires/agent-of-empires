@@ -363,7 +363,7 @@ pub(crate) fn build_test_app_state_impl_with_event_store(
         telemetry_session_creates,
         telemetry_structured: StructuredTelemetryCounters::default(),
         telemetry_last_reported: std::sync::Mutex::new(None),
-        acp_orphan_cleanups: std::sync::Mutex::new(std::collections::HashSet::new()),
+        acp_worker_retirements: std::sync::Mutex::new(std::collections::HashSet::new()),
         shutdown,
         file_watch,
         disk_changed: Arc::new(tokio::sync::Notify::new()),

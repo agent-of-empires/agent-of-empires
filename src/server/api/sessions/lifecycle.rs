@@ -1741,6 +1741,7 @@ struct StructuredStopCommit {
     generation: u64,
     target: crate::acp::supervisor::RetirementTarget,
     publication: anyhow::Result<()>,
+    worker_claim: Option<crate::server::acp_reconciler::WorkerRetirementClaim>,
 }
 
 /// A conditional stop's turn ended before the worker was captured.
@@ -1783,7 +1784,7 @@ fn commit_structured_user_stop(
     let _lifecycle = native.storage().acquire_instance_lifecycle_lock(id)?;
     // Capture after the birth flock: a child born before this fence is ours to settle.
     let exact = matches!(selected, StructuredStopTarget::Worker { .. });
-    let (target, highest_seq) = match selected {
+    let (target, highest_seq, worker_claim) = match selected {
         StructuredStopTarget::Session { turn, highest_seq } => {
             let target = state.acp_supervisor.capture_retirement(id)?;
             let epoch = target
@@ -1793,13 +1794,18 @@ fn commit_structured_user_stop(
             if turn.is_some_and(|turn| !turn_is_owned(&turn, epoch)) {
                 return Err(StaleStopTarget.into());
             }
-            (target, highest_seq)
+            (target, highest_seq, None)
         }
         StructuredStopTarget::Worker { runner, term_grace } => {
+            // The orphan sweep can see the Stopped row before the supervisor takes ownership.
+            let claim = crate::server::acp_reconciler::WorkerRetirementClaim::try_acquire(
+                &state, id, runner,
+            )
+            .ok_or(LifecycleTargetError::Busy)?;
             let target = state
                 .acp_supervisor
                 .capture_worker_retirement(id, profile, runner, term_grace)?;
-            (target, None)
+            (target, None, Some(claim))
         }
     };
     let mut generation = None;
@@ -1843,6 +1849,7 @@ fn commit_structured_user_stop(
         generation,
         target,
         publication,
+        worker_claim,
     })
 }
 
@@ -1858,6 +1865,7 @@ async fn finish_structured_user_stop(
         generation,
         target,
         publication,
+        worker_claim: _worker_claim,
     } = committed;
     let retirement = state
         .acp_supervisor
@@ -6566,6 +6574,44 @@ mod durable_stop_tests {
         release_tx.send(()).unwrap();
         commit.await.unwrap().expect("conditional stop commits");
         assert_eq!(publisher.await.unwrap(), Status::Stopped);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn acp_stop_worker_reserves_retirement_across_the_commit_to_adoption_gap() {
+        use crate::acp::runner_lifecycle::RunnerIdentity;
+        use crate::server::acp_reconciler::WorkerRetirementClaim;
+        let (_guards, state, row) = conditional_stop_fixture().await;
+        let (_child, record) = live_runner(&row).await;
+        let runner = RunnerIdentity::from_record(&record);
+        let committed = tokio::task::spawn_blocking({
+            let state = state.clone();
+            let id = row.id.clone();
+            move || {
+                commit_structured_user_stop(
+                    state,
+                    "default",
+                    &id,
+                    StructuredStopTarget::Worker {
+                        runner,
+                        term_grace: std::time::Duration::ZERO,
+                    },
+                )
+            }
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            Storage::open_unwatched("default").unwrap().load().unwrap()[0].status,
+            Status::Stopped
+        );
+        assert!(!state.acp_supervisor.is_owned(&row.id).await);
+        assert!(WorkerRetirementClaim::try_acquire(&state, &row.id, runner).is_none());
+        finish_structured_user_stop(&state, &row.id, committed, None)
+            .await
+            .unwrap();
+        assert!(WorkerRetirementClaim::try_acquire(&state, &row.id, runner).is_some());
     }
 
     /// A worker respawned since the claim (another epoch) does not own the turn.

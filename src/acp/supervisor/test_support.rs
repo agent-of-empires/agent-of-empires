@@ -928,9 +928,9 @@ impl ProcessControl for ObservedProcessControl {
         self.inner.is_alive(identity)
     }
 
-    fn terminate_group(&self, identity: RunnerIdentity) {
+    fn terminate_group(&self, identity: RunnerIdentity) -> bool {
         self.signals.lock().unwrap().push((identity, "TERM"));
-        self.inner.terminate_group(identity);
+        self.inner.terminate_group(identity)
     }
 
     fn kill_group(&self, identity: RunnerIdentity) {

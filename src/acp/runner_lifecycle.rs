@@ -955,7 +955,8 @@ pub trait ProcessControl: Send + Sync + 'static {
     fn is_alive(&self, identity: RunnerIdentity) -> bool;
     /// Snapshots the runner's descendants before anything can reparent them.
     fn capture_stop(&self, _identity: RunnerIdentity) {}
-    fn terminate_group(&self, identity: RunnerIdentity);
+    /// Whether TERM completed without a signalling error.
+    fn terminate_group(&self, identity: RunnerIdentity) -> bool;
     fn kill_group(&self, identity: RunnerIdentity);
     fn forget(&self, identity: RunnerIdentity);
     /// Retire only captured scopes and prove them empty; failure retains the lease.
@@ -1018,9 +1019,13 @@ impl ProcessControl for SystemProcessControl {
         });
     }
 
-    fn terminate_group(&self, identity: RunnerIdentity) {
-        if let Err(error) = self.with_guard(identity, |guard| guard.signal_stop(libc::SIGTERM)) {
-            tracing::warn!(pid = identity.pid, %error, "runner termination unproven");
+    fn terminate_group(&self, identity: RunnerIdentity) -> bool {
+        match self.with_guard(identity, |guard| guard.signal_stop(libc::SIGTERM)) {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(pid = identity.pid, %error, "runner termination unproven");
+                false
+            }
         }
     }
 
@@ -1923,6 +1928,7 @@ pub mod test_support {
         alive: Mutex<HashSet<u32>>,
         /// Pids that ignore SIGTERM and SIGKILL.
         immortal: Mutex<HashSet<u32>>,
+        failed_term: Mutex<HashSet<u32>>,
         signals: Mutex<Vec<(u32, &'static str)>>,
         terminated: tokio::sync::Notify,
         /// Each scope release, with the session's phase at that moment.
@@ -1943,6 +1949,11 @@ pub mod test_support {
             self.alive(pid);
             self.immortal.lock().unwrap().insert(pid);
             self
+        }
+
+        #[cfg(test)]
+        pub(crate) fn fail_next_term(&self, pid: u32) {
+            self.failed_term.lock().unwrap().insert(pid);
         }
 
         /// Let an immortal process finally exit.
@@ -2000,13 +2011,15 @@ pub mod test_support {
             self.alive.lock().unwrap().contains(&identity.pid)
         }
 
-        fn terminate_group(&self, identity: RunnerIdentity) {
+        fn terminate_group(&self, identity: RunnerIdentity) -> bool {
             let pid = identity.pid;
             self.signals.lock().unwrap().push((pid, "TERM"));
-            if !self.immortal.lock().unwrap().contains(&pid) {
+            let sent = !self.failed_term.lock().unwrap().remove(&pid);
+            if sent && !self.immortal.lock().unwrap().contains(&pid) {
                 self.alive.lock().unwrap().remove(&pid);
             }
             self.terminated.notify_one();
+            sent
         }
 
         fn kill_group(&self, identity: RunnerIdentity) {

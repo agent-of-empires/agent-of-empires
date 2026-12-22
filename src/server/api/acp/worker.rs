@@ -1892,6 +1892,7 @@ mod tests {
     async fn acp_stop_worker_refuses_unbound_and_replaced_workers() {
         use crate::acp::runner_lifecycle::RunnerIdentity;
         use crate::process::worker_registry;
+        use crate::server::acp_reconciler::WorkerRetirementClaim;
         use crate::session::{Instance, Status, Storage, View};
         let _home = crate::session::test_support::isolate_app_dir();
         let mut row = Instance::new("replaced worker", "/");
@@ -1918,6 +1919,32 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(refused.headers()["AoE-Error-Code"], "stale_target");
+
+        let old_claim = WorkerRetirementClaim::try_acquire(
+            &state,
+            &row.id,
+            RunnerIdentity::from_record(&original),
+        )
+        .unwrap();
+        let current = worker_registry::load_strict(&row.id).unwrap().unwrap();
+        let sweep_claim = WorkerRetirementClaim::try_acquire(
+            &state,
+            &row.id,
+            RunnerIdentity::from_record(&current),
+        )
+        .unwrap();
+        drop(old_claim);
+        let refused = stop_acp_worker(
+            State(state.clone()),
+            Path(row.id.clone()),
+            Ok(Json(StopAcpWorkerBody { timeout_secs: 0 })),
+        )
+        .await;
+        assert_eq!(
+            refused.headers()["AoE-Error-Code"],
+            crate::daemon::ApiErrorCode::LifecycleLocked.as_str()
+        );
+        drop(sweep_claim);
 
         state.instances.write().await.clear();
         let refused = stop_acp_worker(
