@@ -2541,7 +2541,7 @@ export async function removeServerQueuedPrompt(
 /**
  * Withdraw unanswered removals of one row (POST /queue/{id}/keep). Once it answers, none of
  * them can change anything; `cleared` says a removal took the row out of the queue.
- * "unsupported": the Daemon has no such route.
+ * "unsupported": the Daemon has no such route, or refuses it for good.
  */
 export async function keepServerQueuedPrompt(
   sessionId: string,
@@ -2552,7 +2552,7 @@ export async function keepServerQueuedPrompt(
   try {
     const init = { ...jsonInit("POST", { removals }), signal };
     const response = await fetch(`${queuePath(sessionId, promptId)}/keep`, init);
-    if (response.status === 404 || response.status === 405) return "unsupported";
+    if ([403, 404, 405, 422].includes(response.status)) return "unsupported";
     if (!response.ok) return "failed";
     const { queued, cleared } = (await response.json()) as { queued?: unknown; cleared?: unknown };
     return typeof queued === "boolean" ? { queued, cleared: cleared === true } : "unsupported";

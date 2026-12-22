@@ -430,7 +430,8 @@ pub struct KeepRequest {
 }
 
 /// `POST /api/sessions/{id}/queue/{promptId}/keep`: withdraw the named removals of one row,
-/// so none of them can change it any more, and answer whether it is still queued.
+/// so none of them can change it any more, and answer whether it is still queued. One the Daemon
+/// does not know is removed: its enqueue may still arrive.
 pub async fn queue_keep(
     State(state): State<Arc<AppState>>,
     Path((id, prompt_id)): Path<(String, String)>,
@@ -458,11 +459,20 @@ pub async fn queue_keep(
         )
             .into_response();
     }
-    let kept = state
-        .session_service
-        .keep_queued_prompt(&id, prompt_id, removals)
-        .await;
-    Json(serde_json::json!({ "queued": kept.queued, "cleared": kept.cleared })).into_response()
+    // A Client that hangs up must not stop the write between the row and its receipt.
+    match tokio::spawn(async move {
+        state
+            .session_service
+            .keep_queued_prompt(&id, prompt_id, removals)
+            .await
+    })
+    .await
+    {
+        Ok(Ok(kept)) => Json(serde_json::json!({ "queued": kept.queued, "cleared": kept.cleared }))
+            .into_response(),
+        Ok(Err(error)) => queue_clear_error(error),
+        Err(_) => queue_clear_error(QueuePersistFailed::Unconfirmed),
+    }
 }
 
 /// `PATCH /api/sessions/{id}/queue`: remove the supplied row ids.

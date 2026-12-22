@@ -1079,6 +1079,7 @@ describe("removeServerQueuedPrompt", () => {
     for (const response of [
       new Response("not found", { status: 404 }),
       new Response(null, { status: 405 }),
+      new Response("read-only", { status: 403 }),
       new Response("<!doctype html>", { status: 200 }),
       json({}),
     ]) {

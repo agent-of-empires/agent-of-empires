@@ -3069,43 +3069,44 @@ impl SessionService {
     }
 
     /// Withdraw a Client's unanswered removals and report what became of the row. It takes the
-    /// removal's guard, so once it returns none of `removals` can change anything.
+    /// removal's guard, so once it returns none of `removals` can change anything. A prompt with
+    /// neither row nor receipt may still be on its way: the removal is carried out for it.
     pub(crate) async fn keep_queued_prompt(
         self: &Arc<Self>,
         id: &str,
         prompt_id: String,
         removals: Vec<String>,
-    ) -> KeptRow {
+    ) -> Result<KeptRow, QueuePersistFailed> {
         let Some(_submission) = self.prompt_submission_for_session(id).await else {
-            return KeptRow::default();
+            return Ok(KeptRow::default());
         };
-        let removed = {
-            let mut withdrawn = self
-                .withdrawn_removals
-                .lock()
-                .expect("withdrawn removals mutex poisoned");
-            let removed = removals
-                .iter()
-                .any(|token| withdrawn.get(id, token) == Some(RemovalToken::Removed));
-            for token in removals {
-                withdrawn.record(id, token, RemovalToken::Withdrawn);
-            }
-            removed
+        let (queued, receipt) = {
+            let instances = self.instances.read().await;
+            let Some(inst) = instances.iter().find(|inst| inst.id == id) else {
+                return Ok(KeptRow::default());
+            };
+            (
+                inst.queued_prompts.iter().any(|row| row.id == prompt_id),
+                prompt_receipt(inst, &prompt_id),
+            )
         };
-        let instances = self.instances.read().await;
-        let Some(inst) = instances.iter().find(|inst| inst.id == id) else {
-            return KeptRow::default();
-        };
-        let queued = inst.queued_prompts.iter().any(|row| row.id == prompt_id);
-        KeptRow {
-            queued,
-            cleared: !queued
-                && (removed
-                    || matches!(
-                        prompt_receipt(inst, &prompt_id),
-                        Some(PromptReceipt::Cleared)
-                    )),
+        if !queued && receipt.is_none() {
+            self.clear_prompt_ids(id, &[prompt_id]).await?;
         }
+        let mut withdrawn = self
+            .withdrawn_removals
+            .lock()
+            .expect("withdrawn removals mutex poisoned");
+        let removed = removals
+            .iter()
+            .any(|token| withdrawn.get(id, token) == Some(RemovalToken::Removed));
+        for token in removals {
+            withdrawn.record(id, token, RemovalToken::Withdrawn);
+        }
+        Ok(KeptRow {
+            queued,
+            cleared: !queued && (removed || matches!(receipt, None | Some(PromptReceipt::Cleared))),
+        })
     }
 
     /// A selected enqueue from another tab may still be in transit.
@@ -6024,7 +6025,8 @@ mod tests {
         assert_eq!(
             reopened
                 .keep_queued_prompt(id, "reset".into(), vec!["r1".into()])
-                .await,
+                .await
+                .unwrap(),
             KeptRow {
                 queued: false,
                 cleared: true
@@ -8798,7 +8800,8 @@ blocked_markers = ["reached the concurrent session limit"]
         assert_eq!(
             service
                 .keep_queued_prompt("sess-q", "a".into(), vec!["t".into()])
-                .await,
+                .await
+                .unwrap(),
             KeptRow {
                 queued: false,
                 cleared: true
@@ -8816,6 +8819,22 @@ blocked_markers = ["reached the concurrent session limit"]
             .await
             .unwrap();
         assert!(service.queued_prompts_snapshot("sess-q").await.is_empty());
+
+        // Neither queued nor known: its enqueue may be on its way, and must find it removed.
+        assert_eq!(
+            service
+                .keep_queued_prompt("sess-q", "late".into(), vec!["v".into()])
+                .await
+                .unwrap(),
+            KeptRow {
+                queued: false,
+                cleared: true
+            }
+        );
+        assert!(matches!(
+            service.prompt_admission("sess-q", "late").await,
+            Some(PromptAdmission::Recorded(PromptReceipt::Cleared))
+        ));
 
         // A gone session is a None/no-op, never a panic.
         assert!(service

@@ -2025,6 +2025,9 @@ none of those removals can change the Session's queue while the Daemon remembers
 its token: one that arrives later answers `409` with
 `AoE-Error-Code: queue_removal_withdrawn`. `queued` says whether the row is in
 the queue at that point; `cleared` says it is not because a removal cleared it.
+A prompt the Daemon has no record of is removed too, since its enqueue may still
+arrive, and counts as `cleared`. With both `false`, the row left the queue
+another way, such as delivery.
 A repeated `DELETE` whose token already removed its row answers `204` again and
 changes nothing. The Daemon remembers the last 4,096 tokens across Sessions, in
 memory until it restarts, each for the Session it was sent to.
