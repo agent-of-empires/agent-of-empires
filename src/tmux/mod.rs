@@ -593,7 +593,8 @@ pub(crate) fn run_tmux_command_with_timeout(cmd: &mut Command) -> std::io::Resul
 }
 
 /// Runs a tmux command again when it reached a server that was exiting after its last session
-/// ended. That server never ran the command.
+/// ended. Such a server never ran the command. Input to a bare pane id must not use this: on the
+/// next server that id can be another agent's pane.
 fn rerun_if_server_exited(
     mut run: impl FnMut() -> std::io::Result<Output>,
 ) -> std::io::Result<Output> {
