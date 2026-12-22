@@ -278,33 +278,35 @@ export function AcpRuntime({
     [send, restoreUnsentPrompt, markPromptNotSent, keepNotSent, showSendFailure, sessionId],
   );
   // One per message: a later press replaces it.
-  const freeWatches = useRef(new Map<string, () => void>());
+  const freeWatches = useRef(new Map<string, { check: () => void; stop: () => void }>());
   useEffect(() => {
     const watches = freeWatches.current;
     return () => {
-      for (const stop of watches.values()) stop();
+      for (const { stop } of watches.values()) stop();
       watches.clear();
     };
   }, [sessionId]);
+  // Loading the stored files can free the box without a draft change.
+  useEffect(() => {
+    for (const { check } of [...freeWatches.current.values()]) check();
+  }, [pendingAttachments]);
   const putBackLabelledPrompt = useCallback(
     (id: string, attempt: number | undefined, browserLabel?: number | null, onFree?: () => void) => {
-      freeWatches.current.get(id)?.();
+      freeWatches.current.get(id)?.stop();
       freeWatches.current.delete(id);
       const row = displayActivity.find((r) => r.id === id && r.kind === "user_prompt");
       const owner = row && composerAcceptingRestore(sessionId, row.text);
       if (!row || !owner) {
         // The box counts as emptied once its draft is saved empty.
         if (onFree) {
-          const stop = subscribeDrafts(
-            () => {
-              if (!composerAcceptingRestore(sessionId, "")) return;
-              stop();
-              freeWatches.current.delete(id);
-              onFree();
-            },
-            new Set([sessionId]),
-          );
-          freeWatches.current.set(id, stop);
+          const check = () => {
+            if (!composerAcceptingRestore(sessionId, "")) return;
+            stop();
+            freeWatches.current.delete(id);
+            onFree();
+          };
+          const stop = subscribeDrafts(check, new Set([sessionId]));
+          freeWatches.current.set(id, { check, stop });
         }
         return "busy" as const;
       }

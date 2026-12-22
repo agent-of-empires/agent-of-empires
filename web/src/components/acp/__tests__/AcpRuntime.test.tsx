@@ -33,6 +33,9 @@ const unsentRows = vi.hoisted(() => ({
 // Gates and counts the restore read/save so ordering is controlled, never slept on.
 const store = vi.hoisted(() => ({
   gate: null as Promise<void> | null,
+  saveGate: null as Promise<void> | null,
+  // Another tab's save, which no gate holds.
+  saveElsewhere: null as unknown as typeof import("../../../lib/attachmentStore").saveAttachments,
   fail: false,
   reads: 0,
   saves: 0,
@@ -40,6 +43,7 @@ const store = vi.hoisted(() => ({
 }));
 vi.mock("../../../lib/attachmentStore", async (importOriginal) => {
   const real = await importOriginal<typeof import("../../../lib/attachmentStore")>();
+  store.saveElsewhere = real.saveAttachments;
   return {
     ...real,
     loadAttachments: (id: string) => {
@@ -52,8 +56,9 @@ vi.mock("../../../lib/attachmentStore", async (importOriginal) => {
       store.lastRead = read.catch(() => {});
       return read;
     },
-    saveAttachments: (...args: Parameters<typeof real.saveAttachments>) => {
+    saveAttachments: async (...args: Parameters<typeof real.saveAttachments>) => {
       store.saves += 1;
+      await store.saveGate;
       return real.saveAttachments(...args);
     },
   };
@@ -82,6 +87,7 @@ const row = (id: string, kind: ActivityRow["kind"], text: string): ActivityRow =
 
 afterEach(async () => {
   store.gate = null;
+  store.saveGate = null;
   store.fail = false;
   store.reads = 0;
   store.saves = 0;
@@ -174,14 +180,15 @@ describe("AcpRuntime", () => {
     act(async () => {
       await new Promise((r) => setTimeout(r, 0));
     });
-  const holdReads = () => {
+  const hold = (gate: "gate" | "saveGate") => {
     let release: () => void = () => {};
-    store.gate = new Promise<void>((resolve) => (release = resolve));
+    store[gate] = new Promise<void>((resolve) => (release = resolve));
     return () => {
-      store.gate = null;
+      store[gate] = null;
       release();
     };
   };
+  const holdReads = () => hold("gate");
 
   // The idle Enter path submits through onNew, not the composer, and an unmount
   // mid-send must not rehydrate the sent text or image.
@@ -337,6 +344,7 @@ describe("AcpRuntime", () => {
         "staged.png",
         0,
       ],
+      ["files another tab stored first leave the message to retry from", "", "superseded", "put", "staged.png", 0],
     ] as const)("Put back: %s", async (_label, text, shape, result, files, notKept, savedHere?: string) => {
       const file = (url: string) => [
         { id: "a", kind: "image" as const, mimeType: "image/png", name: "staged.png", size: 6, url },
@@ -367,16 +375,30 @@ describe("AcpRuntime", () => {
       const view = mount(id, field);
       await flush();
       if (shape === "elsewhere") await setDraftAttachments(id, [stored]);
+      const releaseSave = hold("saveGate");
       await click(view, "put back");
-      // Send's clear queues behind Put back's write, so a read of storage afterwards finds nothing.
+      // Send's clear queues behind Put back's held write, so a read of storage afterwards finds nothing.
       if (shape === "sent") void setDraftAttachments(id, []);
+      if (shape === "superseded") await store.saveElsewhere(id, [stored], [Date.now() + 10_000, "tab"]);
+      if (shape === "sent" || shape === "superseded") {
+        await flush();
+        expect(unsentRows.removeLabelledPrompt).not.toHaveBeenCalled();
+      }
+      releaseSave();
       expect(view.getByText("put back").dataset.result).toBe(result);
       expect(names(view)).toBe(files);
       await flush();
+      // Settle Put back's write and any read of storage after it before checking the message stayed.
+      if (shape === "superseded") {
+        await getDraftAttachments(id);
+        await store.lastRead;
+        await flush();
+      }
       refuse.mockRestore();
       if (result === "put") expect(field.load).toHaveBeenCalledWith("go");
       else expect(field.load).not.toHaveBeenCalled();
-      if (result === "busy" || shape === "refused") expect(unsentRows.removeLabelledPrompt).not.toHaveBeenCalled();
+      if (result === "busy" || shape === "refused" || shape === "superseded")
+        expect(unsentRows.removeLabelledPrompt).not.toHaveBeenCalled();
       else await vi.waitFor(() => expect(unsentRows.removeLabelledPrompt).toHaveBeenCalledWith("row-1", 3, undefined));
       expect(unsentRows.dismissLabelledPrompt).not.toHaveBeenCalled();
       expect(notes).toEqual(notKept ? [expect.stringContaining(`its ${notKept} attachments`)] : []);
@@ -399,6 +421,22 @@ describe("AcpRuntime", () => {
       // The box saves its draft 250 ms after typing stops.
       setDraft("sess-put-back-free", "");
       expect(button.dataset.free).toBe("yes");
+    });
+
+    it("tells a press that found the stored files loading when they load and none are left", async () => {
+      session.activity = [{ ...row("row-1", "user_prompt", "go"), promptSeq: 3, notSent: true }];
+      session.optimistic = [];
+      await setDraftAttachments("sess-put-back-loading", [stored]);
+      const releaseReads = holdReads();
+      const view = mount("sess-put-back-loading", typed(""));
+      await click(view, "put back");
+      const button = view.getByText("put back");
+      expect(button.dataset.result).toBe("busy");
+      // Another tab sends them meanwhile.
+      await setDraftAttachments("sess-put-back-loading", []);
+      expect(button.dataset.free).toBeUndefined();
+      releaseReads();
+      await vi.waitFor(() => expect(button.dataset.free).toBe("yes"));
     });
 
     it("stays Not sent while a reopened Session's stored files are loading, which stay as stored", async () => {
