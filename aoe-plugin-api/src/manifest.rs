@@ -3733,7 +3733,7 @@ impl PluginManifest {
             if self.capabilities.iter().any(|c| c.as_str() == cap) {
                 check(
                     self.api_version >= 74,
-                    format!("the {cap} capability requires api_version >= 74").into(),
+                    format!("the {cap} capability requires api_version >= 74"),
                 );
             }
         }

@@ -76,6 +76,27 @@ pub(super) fn eligible(
     let Some(path) = prefill["project"]["path"].as_str() else {
         return Err("no Project is linked to it".into());
     };
+    if let Some(reason) = yolo_refusal(prefill, session) {
+        return Err(reason.into());
+    }
+    if prefill["extra_projects"]
+        .as_array()
+        .is_some_and(|extras| !extras.is_empty())
+    {
+        return Err("more than one Project is linked to it".into());
+    }
+    Ok(path.to_string())
+}
+
+/// Why the prefill would start in YOLO mode, if it would: its preset or an
+/// agent that always runs in YOLO mode.
+pub(super) fn yolo_refusal(
+    prefill: &serde_json::Value,
+    session: &crate::session::config::SessionConfig,
+) -> Option<&'static str> {
+    if prefill["yolo"].as_bool().unwrap_or(false) {
+        return Some("its preset runs the agent in YOLO mode, which needs your approval");
+    }
     let tool = prefill["tool"].as_str().unwrap_or_default();
     // An override replaces the plugin's command, and its launch declaration with it.
     let declared = session
@@ -112,19 +133,7 @@ pub(super) fn eligible(
             &session.agent_detect_as,
         )
     });
-    if prefill["yolo"].as_bool().unwrap_or(false) {
-        return Err("its preset runs the agent in YOLO mode, which needs your approval".into());
-    }
-    if always_yolo {
-        return Err("its agent always runs in YOLO mode, which needs your approval".into());
-    }
-    if prefill["extra_projects"]
-        .as_array()
-        .is_some_and(|extras| !extras.is_empty())
-    {
-        return Err("more than one Project is linked to it".into());
-    }
-    Ok(path.to_string())
+    always_yolo.then_some("its agent always runs in YOLO mode, which needs your approval")
 }
 
 /// The settings an auto start launches its agent with: the profile's, with the
@@ -570,6 +579,7 @@ async fn sweep_criterion(
                 review_fingerprint: None,
             })),
             auto,
+            None,
             None,
         )
         .await;

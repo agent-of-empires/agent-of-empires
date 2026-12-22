@@ -1036,6 +1036,7 @@ pub async fn start_suggestions(
                 })),
                 None,
                 Some(batch),
+                None,
             )
             .await;
             let (status, answer) = response_json(response).await;
@@ -1055,7 +1056,7 @@ pub async fn start_suggestion(
     State(state): State<Arc<AppState>>,
     body: Result<Json<StartBody>, axum::extract::rejection::JsonRejection>,
 ) -> axum::response::Response {
-    start_suggestion_with(&state, body, None, None).await
+    start_suggestion_with(&state, body, None, None, None).await
 }
 
 /// `POST /api/suggestions/start`. `auto` is set when auto start asked for the
@@ -1067,6 +1068,7 @@ pub(super) async fn start_suggestion_with(
     body: Result<Json<StartBody>, axum::extract::rejection::JsonRejection>,
     auto: Option<crate::plugin::suggestions::AutoOrigin>,
     batch: Option<BatchStart>,
+    worker: Option<&crate::plugin::host_api::PluginRpcContext>,
 ) -> axum::response::Response {
     if state.read_only {
         return super::read_only_response();
@@ -1156,6 +1158,33 @@ pub(super) async fn start_suggestion_with(
             Ok(Err(reason)) => {
                 return api_error(StatusCode::CONFLICT, "eligibility_changed", reason)
             }
+            Err(error) => return internal(error),
+        }
+    }
+
+    // A YOLO preset starts an unattended Session; a worker needs the grant for it.
+    if let Some(ctx) = worker {
+        let (profile, prefill) = (profile.clone(), prefill.clone());
+        let yolo = tokio::task::spawn_blocking(move || {
+            auto::yolo_refusal(&prefill, &auto::launch_session(&profile, &prefill))
+        })
+        .await;
+        match yolo {
+            Ok(Some(_)) => {
+                let cap = crate::server::plugin_session_api::CAP_SESSION_UNATTENDED;
+                if ctx.require(cap).is_err() {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({
+                            "error": "unattended_grant_required",
+                            "message": "Starting this suggestion runs the agent in YOLO mode and needs the session.unattended grant",
+                            "required_capability": cap,
+                        })),
+                    )
+                        .into_response();
+                }
+            }
+            Ok(None) => {}
             Err(error) => return internal(error),
         }
     }
@@ -1615,23 +1644,6 @@ fn parse_params<T: serde::de::DeserializeOwned>(params: &Value) -> Result<T, Dis
         .map_err(|error| DispatchError::invalid_params(format!("invalid params: {error}")))
 }
 
-fn required_str<'a>(params: &'a Value, key: &str) -> Result<&'a str, DispatchError> {
-    params
-        .get(key)
-        .and_then(Value::as_str)
-        .ok_or_else(|| DispatchError::invalid_params(format!("missing string param {key:?}")))
-}
-
-fn optional_str<'a>(params: &'a Value, key: &str) -> Result<Option<&'a str>, DispatchError> {
-    match params.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(value)) => Ok(Some(value)),
-        Some(_) => Err(DispatchError::invalid_params(format!(
-            "param {key:?} must be a string"
-        ))),
-    }
-}
-
 fn host_unavailable() -> DispatchError {
     DispatchError::with_kind(
         crate::plugin::protocol::codes::SERVICE_UNAVAILABLE,
@@ -1664,11 +1676,60 @@ fn handler(state: &AppState) -> Result<&Arc<crate::plugin::host::PluginHost>, Di
 }
 
 async fn response_value(response: axum::response::Response) -> Result<Value, DispatchError> {
-    let (status, body) = response_json(response).await;
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .map_err(rpc_internal)?;
+    let body: Value = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).map_err(rpc_internal)?
+    };
     if status.is_success() {
         return Ok(if body.is_null() { json!({}) } else { body });
     }
     Err(handler_error(status, body))
+}
+
+fn check_profile(
+    host: &crate::plugin::host::PluginHost,
+    expected: Option<&str>,
+) -> Result<(), DispatchError> {
+    let served = host.suggestions_profile();
+    match expected.filter(|expected| *expected != served) {
+        Some(_) => Err(DispatchError::with_kind(
+            crate::plugin::protocol::codes::CONFLICT,
+            "profile_mismatch",
+            format!(
+                "This Daemon serves profile {served}, not the one you selected; nothing changed"
+            ),
+        )),
+        None => Ok(()),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProfileOnly {
+    #[serde(default)]
+    expected_profile: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RefreshParams {
+    #[serde(default)]
+    expected_profile: Option<String>,
+    #[serde(default)]
+    provider_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProviderParams {
+    #[serde(default)]
+    expected_profile: Option<String>,
+    provider_id: String,
 }
 
 /// Maps an HTTP handler's error body to the worker RPC error shape: the JSON-RPC
@@ -1683,9 +1744,11 @@ fn handler_error(status: StatusCode, body: Value) -> DispatchError {
         | "already_started"
         | "project_changed"
         | "eligibility_changed"
-        | "trust_changed" => codes::CONFLICT,
+        | "trust_changed"
+        | "profile_mismatch" => codes::CONFLICT,
         "hooks_need_trust" | "start_failed" => codes::FAILED_PRECONDITION,
-        "read_only" | "cityhall_mode" => codes::FORBIDDEN,
+        "read_only" | "cityhall_mode" | "hooks_user_approval" => codes::FORBIDDEN,
+        "unattended_grant_required" => codes::POLICY_DENIED,
         _ => codes::INTERNAL_ERROR,
     };
     let message = body["message"]
@@ -1719,17 +1782,46 @@ pub(super) async fn dispatch_from_worker(
     ctx.require(cap)?;
     match method {
         "suggestions.get" => {
+            let params: ProfileOnly = parse_params(params)?;
+            let host = handler(state)?.clone();
+            check_profile(&host, params.expected_profile.as_deref())?;
             let mut body =
                 response_value(get_suggestions(State(state.clone())).await.into_response()).await?;
-            let host = handler(state)?;
-            let links = host
-                .with_suggestions_db(suggestions::links)
-                .map_err(rpc_internal)?;
-            let mappings = host
-                .with_suggestions_db(suggestions::list_mappings)
-                .map_err(rpc_internal)?;
+            let reads = {
+                let host = host.clone();
+                tokio::task::spawn_blocking(move || {
+                    host.with_suggestions_db(|conn, profile| {
+                        Ok::<_, anyhow::Error>((
+                            suggestions::links(conn, profile)?,
+                            suggestions::list_mappings(conn, profile)?,
+                        ))
+                    })
+                })
+                .await
+                .map_err(rpc_internal)?
+                .map_err(rpc_internal)?
+            };
+            let (links, mappings) = reads;
+            // CityHall hides terminal Sessions; keep their links out too.
+            let visible: Option<std::collections::HashSet<String>> = if state.cityhall_mode {
+                let instances = state.instances.read().await;
+                Some(
+                    instances
+                        .iter()
+                        .filter(|inst| !inst.is_trashed() && inst.is_structured())
+                        .map(|inst| inst.id.clone())
+                        .collect(),
+                )
+            } else {
+                None
+            };
             let links: Vec<Value> = links
                 .into_iter()
+                .filter(|link| {
+                    visible
+                        .as_ref()
+                        .is_none_or(|visible| visible.contains(&link.session_id))
+                })
                 .map(|link| {
                     json!({
                         "provider_id": link.provider_id,
@@ -1745,6 +1837,9 @@ pub(super) async fn dispatch_from_worker(
             Ok(body)
         }
         "suggestions.projects" => {
+            let params: ProfileOnly = parse_params(params)?;
+            let host = handler(state)?;
+            check_profile(host, params.expected_profile.as_deref())?;
             response_value(
                 list_suggestion_projects(State(state.clone()))
                     .await
@@ -1766,19 +1861,28 @@ pub(super) async fn dispatch_from_worker(
         }
         "suggestions.refresh" => {
             write_guard(state)?;
+            let params: RefreshParams = parse_params(params)?;
             let host = handler(state)?;
-            let provider_id = optional_str(params, "provider_id")?;
-            let notified = host.refresh_suggestions(provider_id).await;
+            check_profile(host, params.expected_profile.as_deref())?;
+            let notified = host
+                .refresh_suggestions(params.provider_id.as_deref())
+                .await;
             Ok(json!({ "ok": true, "notified": notified }))
         }
         "suggestions.checks.run" => {
             write_guard(state)?;
-            let notified = handler(state)?.run_suggestion_checks().await;
+            let params: ProfileOnly = parse_params(params)?;
+            let host = handler(state)?;
+            check_profile(host, params.expected_profile.as_deref())?;
+            let notified = host.run_suggestion_checks().await;
             Ok(json!({ "ok": true, "notified": notified }))
         }
         "suggestions.fix" => {
             write_guard(state)?;
-            let provider_id = required_str(params, "provider_id")?;
+            let params: ProviderParams = parse_params(params)?;
+            let host = handler(state)?;
+            check_profile(host, params.expected_profile.as_deref())?;
+            let provider_id = params.provider_id.as_str();
             if find_provider(provider_id).is_none() {
                 return Err(handler_error(
                     StatusCode::NOT_FOUND,
@@ -1915,12 +2019,20 @@ pub(super) async fn dispatch_from_worker(
         "suggestions.start" => {
             write_guard(state)?;
             let body: StartBody = parse_params(params)?;
+            if body.approve_hooks || body.review_fingerprint.is_some() {
+                return Err(DispatchError::with_kind(
+                    codes::FORBIDDEN,
+                    "hooks_user_approval",
+                    "Only the user can approve repository hooks; a plugin cannot send approve_hooks or review_fingerprint",
+                ));
+            }
             response_value(
                 start_suggestion_with(
                     state,
                     Ok::<_, axum::extract::rejection::JsonRejection>(Json(body)),
                     None,
                     None,
+                    Some(ctx),
                 )
                 .await
                 .into_response(),

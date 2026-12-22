@@ -1129,12 +1129,14 @@ An item may carry an opaque `mapping_key` (a repository, a team). Core stores, p
 A consumer plugin (for example a replacement Suggested Sessions UI) uses these
 worker RPCs to read and act on suggestions through the host. It needs only
 `runtime.worker` and the two capabilities below; a provider's `[suggestions]`
-block is not required. Every method acts on the profile the Daemon serves, and
-params reject unknown fields. `expected_profile` is not used.
+block is not required. Every method acts on the profile the Daemon serves and
+rejects unknown params fields. An optional `expected_profile` is checked against
+the served profile, as the HTTP routes do: a mismatch is refused with
+`profile_mismatch`.
 
 | Method | Capability | Params | Result |
 |---|---|---|---|
-| `suggestions.get` | `suggestions.read` | `{}` | The `GET /api/suggestions` snapshot plus `links: [{ provider_id, item_id, session_id, started_via, started_prompt }]` and `mappings: [{ provider_id, mapping_key, projects }]` |
+| `suggestions.get` | `suggestions.read` | `{}` | The `GET /api/suggestions` snapshot plus `links: [{ provider_id, item_id, session_id, started_via, started_prompt }]` (CityHall hides links of terminal Sessions) and `mappings: [{ provider_id, mapping_key, projects }]` |
 | `suggestions.projects` | `suggestions.read` | `{}` | `{ projects: [{ name, path, origin }] }`, the registered projects and their git origin slug for mappings |
 | `suggestions.prepare` | `suggestions.read` | `{ provider_id, id }` | The wizard prefill, as `POST /api/suggestions/prepare` |
 | `suggestions.refresh` | `suggestions.write` | `{ provider_id? }` | `{ ok, notified }`; asks all enabled providers, or one, to refresh |
@@ -1149,27 +1151,36 @@ params reject unknown fields. `expected_profile` is not used.
 | `suggestions.mapping.set` | `suggestions.write` | `{ provider_id, mapping_key, projects }` | `{ provider_id, mapping_key, projects }` |
 | `suggestions.mapping.delete` | `suggestions.write` | `{ provider_id, mapping_key }` | `{ ok, deleted }` |
 | `suggestions.auto_start.set` | `suggestions.write` | `{ provider_id, criterion, enabled, cap?, in_flight? }` | `{ provider_id, criterion, auto_start: { cap, in_flight } \| null }`; switching on wakes the sweep |
-| `suggestions.start` | `suggestions.write` | `{ provider_id, id, project?: { path }, approve_hooks?, review_fingerprint? }` | `{ session_id, title }`; creates the Session as `POST /api/suggestions/start` does |
+| `suggestions.start` | `suggestions.write` (+ `session.unattended` for a YOLO start) | `{ provider_id, id, project?: { path } }` | `{ session_id, title }`; creates the Session as `POST /api/suggestions/start` does |
 
 Values, defaults and validation match the [Suggestions API](#suggestions-api)
 routes. The host owns creation, profile checks and the hooks trust gate: a
-plugin cannot pre-approve repository hooks or confirm trust.
+plugin cannot pre-approve repository hooks or confirm trust. Only the user
+approves hooks, in AoE: a worker call that sends `approve_hooks` or
+`review_fingerprint` is refused with `-32001` and `data.kind =
+"hooks_user_approval"`, and starting on an untrusted repository answers
+`hooks_need_trust` until the user approves the review. A start that runs the
+agent in YOLO mode (the preset sets `yolo`, or the agent always runs in YOLO
+mode) also needs `session.unattended`; without it the call is refused with
+`-32002` and `data.kind = "unattended_grant_required"`.
 
 Write methods are refused with JSON-RPC `-32001` and `data.kind` `read_only` in
 read-only mode and `cityhall_mode` in CityHall mode. `suggestions.get`,
 `suggestions.projects` and `suggestions.prepare` stay readable in both.
 
-Errors carry a JSON-RPC code that follows the HTTP error kind, and `data.kind`
-with the same stable name the HTTP route uses, plus its extra fields. For
-example, `hooks_need_trust` is `-32005` with `data.kind = "hooks_need_trust"`,
-`commands`, `needs_mcp_trust`, `mcp_summaries` and `review_fingerprint`; repeat
-`suggestions.start` with `approve_hooks: true` and that fingerprint to approve
-and start. `already_started` is `-32003` with `data.session_id` when the caller
-may see it; `no_project` is `-32602` with `data.hint = "link_project"`;
+Handler errors carry a JSON-RPC code that follows the HTTP error kind, and
+`data.kind` with the same stable name the HTTP route uses, plus its extra
+fields. Parameter errors (`-32602`) and internal errors (`-32603`) may have no
+`data`. For example, `hooks_need_trust` is `-32005` with `data.kind =
+"hooks_need_trust"`, `commands`, `needs_mcp_trust`, `mcp_summaries` and
+`review_fingerprint`; have the user approve the repository hooks in AoE, then
+retry the start. `already_started` is `-32003` with `data.session_id` when the
+caller may see it; `no_project` is `-32602` with `data.hint = "link_project"`;
 `start_failed` is `-32005` with `data.reason`, `data.hint` and
-`data.retryable`; `stale_suggestion` is `-32003`; `validation_failed` and
-`unknown_provider` are `-32602`; a missing `suggestions.read` or
-`suggestions.write` grant is `-32001` with `data.kind = "capability_missing"`.
+`data.retryable`; `stale_suggestion` and `profile_mismatch` are `-32003`;
+`validation_failed` and `unknown_provider` are `-32602`; a missing
+`suggestions.read` or `suggestions.write` grant is `-32001` with
+`data.kind = "capability_missing"`.
 
 ## UI slots
 
