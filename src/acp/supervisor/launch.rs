@@ -555,7 +555,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 reservation,
                 client,
                 inbound,
-                (identity, context_reset, container, pinned),
+                (identity, context_reset, container, pinned, false),
                 kind,
             )
             .await?;
@@ -858,10 +858,11 @@ impl<S: BroadcastSink> Supervisor<S> {
             Option<PendingContextReset>,
             Option<String>,
             super::Classified,
+            bool,
         ),
         kind: WorkerKind,
     ) -> Result<Arc<AcpClient>, SupervisorError> {
-        let (identity, context_reset, container, pinned) = installation;
+        let (identity, context_reset, container, pinned, adopted_fork) = installation;
         let lease = reservation.lease().clone();
         let mut workers = self.workers.lock().await;
         if worker_registry::stop_requested(session_id) {
@@ -928,10 +929,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         }) {
             self.publish_rate_limit_auto_resumed(session_id, resets_at, true);
         }
-        let fork_launch = matches!(
-            &kind,
-            WorkerKind::Runner { spawn_config } if spawn_config.fork_from.is_some()
-        );
+        let fork_launch = owes_fork_children(&kind, adopted_fork);
         let drain_task = self.start_drain_task(
             session_id.to_string(),
             lease.clone(),
@@ -1269,6 +1267,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         };
 
         // A fork adopted before its children were durable still owes them.
+        let adopted_fork = fork.is_some();
         let fork = fork.map(|(from, children)| crate::acp::acp_client::ForkRoster {
             from,
             children,
@@ -1327,7 +1326,13 @@ impl<S: BroadcastSink> Supervisor<S> {
             reservation,
             client,
             inbound,
-            (Some(identity), context_reset, container, pinned),
+            (
+                Some(identity),
+                context_reset,
+                container,
+                pinned,
+                adopted_fork,
+            ),
             WorkerKind::Attached,
         )
         .await?;
@@ -1343,6 +1348,13 @@ impl<S: BroadcastSink> Supervisor<S> {
         );
         Ok(())
     }
+}
+
+/// Whether the worker's first events carry a fork's children, which must be
+/// stored before the session is assigned.
+fn owes_fork_children(kind: &WorkerKind, adopted_fork: bool) -> bool {
+    adopted_fork
+        || matches!(kind, WorkerKind::Runner { spawn_config } if spawn_config.fork_from.is_some())
 }
 
 pub fn enabled_container(sandbox: Option<&SandboxInfo>) -> Option<String> {
@@ -5842,5 +5854,20 @@ time.sleep(60)
         assert!(matches!(result, Err(SupervisorError::Acp(_))));
         assert_eq!(configs.len(), 1, "an unsettled runner blocks the relaunch");
         assert!(degraded_notices(&events).is_empty());
+    }
+
+    /// An adopted pending fork publishes its roster like a fresh fork launch.
+    #[test]
+    fn an_adopted_pending_fork_waits_for_its_stored_children() {
+        let mut forked = runner_config(PathBuf::from("/tmp/unused.sock"));
+        forked.fork_from = Some("parent".into());
+        let plain = || runner_config(PathBuf::from("/tmp/unused.sock"));
+        let runner = |config| WorkerKind::Runner {
+            spawn_config: Box::new(config),
+        };
+        assert!(owes_fork_children(&WorkerKind::Attached, true));
+        assert!(owes_fork_children(&runner(forked), false));
+        assert!(!owes_fork_children(&WorkerKind::Attached, false));
+        assert!(!owes_fork_children(&runner(plain()), false));
     }
 }
