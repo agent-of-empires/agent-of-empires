@@ -1289,6 +1289,50 @@ fn agent_profile_mcp_title_separator_needs_api_49_and_is_bounded() {
 }
 
 #[test]
+fn agent_profile_help_needs_api_76_and_is_bounded() {
+    let with = |extra: &str| PROFILE.replace("todos = true\n", &format!("todos = true\n{extra}\n"));
+    let ok = with(
+        "use_agent_wording = false\n\
+         sign_in = { command = \"x login\", api_key_env = \"X_API_KEY\", sandbox_command = \"x login --device\" }\n\
+         startup_error_hints = [{ match = \"failed to launch\", title = \"T\", body = \"B\", docs_url = \"https://e.com/#a\" }]",
+    );
+    let profile = parse(76, &ok).agent_integrations[0]
+        .profile
+        .clone()
+        .unwrap();
+    assert_eq!(
+        profile.sign_in.unwrap().sandbox_command.as_deref(),
+        Some("x login --device")
+    );
+    assert_eq!(profile.startup_error_hints[0].pattern, "failed to launch");
+    parse(
+        76,
+        &with("startup_error_hints = [{ match = \"fail\", title = \"T\", body = \"B\" }]"),
+    );
+    let errors = invalid(75, &ok);
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("require api_version >= 76")),
+        "{errors:?}"
+    );
+    for (extra, want) in [
+        ("sign_in = { command = \" \", api_key_env = \"K\" }", "sign_in.command"),
+        ("sign_in = { command = \"x\", api_key_env = \"1K\" }", "sign_in.api_key_env"),
+        ("startup_error_hints = [{ match = \"\", title = \"T\", body = \"B\" }]", ".match must be"),
+        ("startup_error_hints = [{ match = \"abc\", title = \"T\", body = \"B\" }]", ".match must be"),
+        ("startup_error_hints = [{ match = \"abc \", title = \"T\", body = \"B\" }]", ".match must be"),
+        (
+            "startup_error_hints = [{ match = \"fail\", title = \"T\", body = \"B\", docs_url = \"javascript:alert(1)\" }]",
+            "docs_url",
+        ),
+    ] {
+        let errors = invalid(76, &with(extra));
+        assert!(errors.iter().any(|e| e.contains(want)), "{extra}: {errors:?}");
+    }
+}
+
+#[test]
 fn agent_profile_is_validated() {
     let with = |extra: &str| PROFILE.replace("todos = true\n", &format!("todos = true\n{extra}\n"));
     let with_regex = |regex: &str| {

@@ -7,7 +7,7 @@ use crate::acp::approvals::{
     is_choice_list, ApprovalDecision, ApprovalOption, ApprovalOptionKind, Nonce,
 };
 use crate::acp::elicitations::{parse_elicitation, ElicitationOutcome};
-use crate::acp::permissions::build_approval;
+use crate::acp::permissions::build_approval_for_input;
 use crate::acp::state::{Event, ToolCall};
 use agent_client_protocol::v1::schema::{
     CreateElicitationRequest, CreateElicitationResponse, ElicitationAction, PermissionOptionKind,
@@ -268,7 +268,7 @@ pub(super) async fn handle_permission_request(
     // generic client rendered no labels and sent no option id, so by-kind
     // selection would answer the agent's first option for the user (#3741).
     let choice_list = is_choice_list(&offered);
-    let mut approval = build_approval(tool_call, offered);
+    let mut approval = build_approval_for_input(tool_call, offered, enriched_raw_input.as_ref());
     // A destructive approval keeps the card's hold-to-allow, which the plan
     // modal's Allow would bypass.
     if !approval.destructive {
@@ -656,7 +656,8 @@ mod tests {
         }
     }
     /// The plan modal's Allow is a single click, so a destructive approval must
-    /// not carry a plan even when its input has a `plan` field.
+    /// not carry a plan even when its input has a `plan` field. A file too long for
+    /// the preview is judged by its path, not by its text (#7255).
     #[tokio::test]
     async fn plan_is_only_attached_to_non_destructive_approvals() {
         use agent_client_protocol::v1::schema::{
@@ -666,6 +667,10 @@ mod tests {
         use std::sync::Arc;
         use tokio::sync::Mutex;
 
+        let long_write = |path: &str| {
+            let content = format!("#!/usr/bin/env bash\n{}", "x".repeat(20 * 1024));
+            serde_json::json!({ "content": content, "file_path": path, "plan": "# Plan" })
+        };
         for (title, raw_input, want_plan) in [
             (
                 "Ready to code?",
@@ -677,6 +682,9 @@ mod tests {
                 serde_json::json!({ "command": "rm -rf /tmp/x", "plan": "# Plan" }),
                 false,
             ),
+            ("Write", long_write("/home/me/app/scripts/x.sh"), true),
+            ("Write", long_write("/etc/x"), false),
+            ("Write", long_write("/home/me/.ssh/config"), false),
         ] {
             let (event_tx, mut event_rx) = mpsc::channel(16);
             let pending: PendingResponders = Arc::new(Mutex::new(HashMap::new()));

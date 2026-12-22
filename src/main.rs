@@ -437,7 +437,6 @@ async fn run(
         Some(Commands::Session {
             command:
                 command @ cli::session::SessionCommands::Restart(cli::session::RestartArgs {
-                    all: false,
                     tool: None,
                     to_profile: None,
                     ..

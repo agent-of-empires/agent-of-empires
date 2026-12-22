@@ -82,7 +82,7 @@ export interface MobileLiveTerminalProps {
   captureWriteAdmission: () => () => boolean;
   /** Takes a plain Tab from either input instead of the pane when it returns true. */
   onTabEscape?: () => boolean;
-  forwardWheel: (up: boolean, sgr: boolean, col: number, row: number) => void;
+  forwardWheel: (up: boolean, sgr: boolean, col: number, row: number, count?: number) => void;
   forwardButton: (
     baseButton: number,
     release: boolean,
