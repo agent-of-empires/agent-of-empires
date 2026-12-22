@@ -1054,14 +1054,15 @@ pub struct AgentProvider {
     /// Honoured only for a reserved-namespace takeover of a bundled tool.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub forward: Vec<String>,
-    /// Host files mounted read-only into a sandbox while this provider is in effect.
+    /// Host files mounted into a sandbox while this provider is in effect, read-only where
+    /// the runtime can.
     /// Unlike `sandbox_mounts`, these may carry credentials, so they are honoured
     /// only for a reserved-namespace takeover of a bundled tool.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mounts: Vec<AgentProviderMount>,
 }
 
-/// A host file a provider mounts read-only: the file a host variable names when it
+/// A host file a provider mounts: the file a host variable names when it
 /// is set, else `host_path` under the home directory.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

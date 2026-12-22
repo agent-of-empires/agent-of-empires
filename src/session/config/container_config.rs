@@ -3312,9 +3312,8 @@ fn mount_hook_status_dir(
     }
 }
 
-/// The files `provider` mounts read-only. A set variable naming a missing file mounts
-/// nothing rather than the home fallback. A runtime that mounts read-only volumes
-/// writable (`read_only_volumes` false) gets none, so the agent cannot rewrite them.
+/// The files `provider` mounts, read-only where the runtime can (`read_only_volumes`). A set
+/// variable naming a missing file mounts nothing rather than the home fallback.
 pub(crate) fn provider_mounts(
     provider: Option<&aoe_plugin_api::agent_integration::AgentProvider>,
     home: &Path,
@@ -3322,10 +3321,6 @@ pub(crate) fn provider_mounts(
 ) -> Vec<VolumeMount> {
     let mut volumes = Vec::new();
     for mount in provider.map_or(&[][..], |provider| &provider.mounts) {
-        if !read_only_volumes {
-            tracing::warn!(target: "session.profile", container_path = %mount.container_path, "the container runtime cannot mount the provider's file read-only; not mounting it");
-            continue;
-        }
         let from_env = mount
             .host_path_env
             .as_deref()
@@ -3344,7 +3339,7 @@ pub(crate) fn provider_mounts(
         volumes.push(VolumeMount {
             host_path: host_path.to_string_lossy().to_string(),
             container_path: format!("{CONTAINER_HOME}/{}", mount.container_path),
-            read_only: true,
+            read_only: read_only_volumes,
         });
     }
     volumes
@@ -8697,12 +8692,13 @@ volume_ignores = ["target", "node_modules"]
             assert_eq!(mount, mounted, "{agent}");
         }
 
-        // A runtime that would mount the file writable gets none of it.
+        // A runtime that cannot mount read-only still gets the file, writable.
         let providers = crate::plugin::bundled_agents::providers("claude");
         let vertex = providers.iter().find(|p| p.id == "vertex");
-        for (read_only_volumes, mounted) in [(true, true), (false, false)] {
+        for read_only_volumes in [true, false] {
             let mounts = provider_mounts(vertex, temp_home.path(), read_only_volumes);
-            assert_eq!(mounts.iter().any(|v| v.container_path == TARGET), mounted);
+            let mount = mounts.iter().find(|v| v.container_path == TARGET).unwrap();
+            assert_eq!(mount.read_only, read_only_volumes);
         }
 
         // An update that withdraws a provider's mount changes the binding a reuse compares.
