@@ -60,7 +60,7 @@ afterEach(() => {
 });
 
 describe("UserMessage attachment bubble", () => {
-  it("renders the image and the text in one bubble, image first", async () => {
+  it("renders the image with its name and sizes, and the text, in one bubble, image first", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, blob: async () => new Blob(["x"]) }));
     const rows: ActivityRow[] = [
       {
@@ -68,7 +68,9 @@ describe("UserMessage attachment bubble", () => {
         kind: "user_prompt",
         text: "look at this",
         at: "2026-10-06T00:00:00Z",
-        attachments: [{ id: "att1", kind: "image", mimeType: "image/png", url: ATTACHMENT_URL }],
+        attachments: [
+          { id: "att1", kind: "image", mimeType: "image/png", name: "screen.png", size: 217_088, url: ATTACHMENT_URL },
+        ],
       },
     ];
     const { container } = render(<Harness messages={activityToThreadMessages(rows, false)} />);
@@ -79,6 +81,37 @@ describe("UserMessage attachment bubble", () => {
     const img = bubbles[0]!.querySelector("img.acp-artifact-image")!;
     const text = Array.from(bubbles[0]!.querySelectorAll("p")).find((p) => p.textContent === "look at this")!;
     expect(img.compareDocumentPosition(text) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(img.getAttribute("alt")).toBe("screen.png");
+    const card = bubbles[0]!.querySelector('[data-testid="user-image"] figcaption')!;
+    expect(card.textContent).toBe("screen.png212 KB");
+    Object.defineProperties(img, { naturalWidth: { value: 390 }, naturalHeight: { value: 844 } });
+    fireEvent.load(img);
+    expect(card.textContent).toBe("screen.png390 × 844 · 212 KB");
+  });
+
+  it("keeps each image's own name on a Not sent row whose two images share a URL", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, blob: async () => new Blob(["x"]) }));
+    // Two files with the same bytes get the same in-browser URL, and a Not sent row keeps those URLs.
+    const same = { kind: "image" as const, mimeType: "image/png", size: 1_024, url: "data:image/png;base64,AAAA" };
+    const rows: ActivityRow[] = [
+      {
+        id: "u2",
+        kind: "user_prompt",
+        text: "",
+        at: "2026-10-06T00:00:00Z",
+        notSent: true,
+        attachments: [
+          { ...same, id: "a", name: "before.png" },
+          { ...same, id: "b", name: "after.png" },
+        ],
+      },
+    ];
+    const { container } = render(<Harness messages={activityToThreadMessages(rows, false)} />);
+    await waitFor(() => expect(container.querySelectorAll("img.acp-artifact-image")).toHaveLength(2));
+    const images = Array.from(container.querySelectorAll("img.acp-artifact-image"));
+    expect(images.map((img) => img.getAttribute("alt"))).toEqual(["before.png", "after.png"]);
+    const names = Array.from(container.querySelectorAll('[data-testid="user-image"] figcaption span:first-child'));
+    expect(names.map((n) => n.textContent)).toEqual(["before.png", "after.png"]);
   });
 });
 
