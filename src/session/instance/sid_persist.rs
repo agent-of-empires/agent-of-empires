@@ -560,6 +560,7 @@ mod tests {
             resume_binding: None,
             active: None,
             pi_session_path: None,
+            minted_launch: None,
         }
     }
 

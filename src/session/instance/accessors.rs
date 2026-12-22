@@ -1249,6 +1249,7 @@ impl Instance {
             resume_binding: Some(binding),
             active: None,
             pi_session_path: None,
+            minted_launch: None,
         })
     }
 

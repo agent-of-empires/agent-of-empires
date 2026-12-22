@@ -664,6 +664,11 @@
             "kind": "string",
             "value": "string"
           },
+          "minted_launch": {
+            "confirmed": "boolean",
+            "launch_id": "string",
+            "session_id": "string"
+          },
           "pi_session_path": "string",
           "resume_binding": {
             "execution": {
@@ -791,6 +796,11 @@
           "intent": {
             "kind": "string",
             "value": "string"
+          },
+          "minted_launch": {
+            "confirmed": "boolean",
+            "launch_id": "string",
+            "session_id": "string"
           },
           "pi_session_path": "string",
           "resume_binding": {
@@ -1315,6 +1325,11 @@
               "kind": "string",
               "value": "string"
             },
+            "minted_launch": {
+              "confirmed": "boolean",
+              "launch_id": "string",
+              "session_id": "string"
+            },
             "pi_session_path": "string",
             "resume_binding": {
               "execution": {
@@ -1442,6 +1457,11 @@
             "intent": {
               "kind": "string",
               "value": "string"
+            },
+            "minted_launch": {
+              "confirmed": "boolean",
+              "launch_id": "string",
+              "session_id": "string"
             },
             "pi_session_path": "string",
             "resume_binding": {
@@ -1633,6 +1653,11 @@
             "kind": "string",
             "value": "string"
           },
+          "minted_launch": {
+            "confirmed": "boolean",
+            "launch_id": "string",
+            "session_id": "string"
+          },
           "pi_session_path": "string",
           "resume_binding": {
             "execution": {
@@ -1750,6 +1775,11 @@
           "intent": {
             "kind": "string",
             "value": "string"
+          },
+          "minted_launch": {
+            "confirmed": "boolean",
+            "launch_id": "string",
+            "session_id": "string"
           },
           "pi_session_path": "string",
           "resume_binding": {

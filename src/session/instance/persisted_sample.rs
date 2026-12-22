@@ -57,6 +57,7 @@ pub(crate) fn instance() -> Value {
         "resume_binding": conversation,
         "active": active,
         "pi_session_path": "/pi",
+        "minted_launch": {"session_id": "sid", "launch_id": "l", "confirmed": true},
     });
     let scopes = json!([{"state": "owned", "unit": "u"}, {"state": "unscoped"}]);
     let prime = json!({"state": "owned", "runtime": crate::process::prime::persisted_sample()});

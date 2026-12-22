@@ -3306,6 +3306,8 @@ pub struct ConversationState {
     pub resume_binding: Option<ConversationBinding>,
     pub active: Option<ActiveExecution>,
     pub pi_session_path: Option<String>,
+    #[serde(default)]
+    pub minted_launch: Option<MintedLaunch>,
 }
 
 impl ConversationState {
@@ -3385,6 +3387,7 @@ impl Instance {
             resume_binding: self.resume_binding.clone(),
             active: self.active_execution.clone(),
             pi_session_path: self.pi_session_path.clone(),
+            minted_launch: self.minted_launch.clone(),
         }
     }
 
@@ -3595,6 +3598,7 @@ impl Instance {
         self.resume_intent = state.intent;
         self.resume_binding = state.resume_binding;
         self.active_execution = state.active;
+        self.minted_launch = state.minted_launch;
     }
 
     /// Take on the execution `src` launched, settling the session-id poller with it.
@@ -3630,6 +3634,30 @@ impl Instance {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reloaded_conversation_state_restores_the_mint_record() {
+        let mut launched = Instance::new("session", "/tmp/project");
+        launched.agent_session_id = Some("sid".into());
+        launched.minted_launch = Some(MintedLaunch {
+            session_id: "sid".into(),
+            launch_id: "fresh".into(),
+            confirmed: false,
+        });
+        let reloaded: ConversationState =
+            serde_json::from_str(&serde_json::to_string(&launched.conversation_state()).unwrap())
+                .unwrap();
+
+        let mut recovered = Instance::new("session", "/tmp/project");
+        recovered.minted_launch = Some(MintedLaunch {
+            session_id: "sid".into(),
+            launch_id: "older".into(),
+            confirmed: true,
+        });
+        recovered.adopt_conversation_state(reloaded);
+
+        assert_eq!(recovered.minted_launch, launched.minted_launch);
+    }
 
     /// The session-id hook finds a nested agent by this path, so a wrapper must not be named, and no
     /// configured value may stand in for it.
