@@ -774,6 +774,8 @@ describe("PluginPageView", () => {
       expect(pushes(port, "speech")).toEqual([{ id: 1, state: "cancelled", text: "", settled: 0 }]);
       await ask("start");
       expect(pushes(port, "speech").at(-1)).toMatchObject({ id: 2, state: "opening" });
+      act(() => vi.mocked(startRecorder).mock.lastCall![1].onSilent!(true));
+      expect(pushes(port, "speech").at(-1)).toMatchObject({ id: 2, state: "opening", silent: true });
     });
 
     it("ends a recording whose permission goes while its start arrives", async () => {

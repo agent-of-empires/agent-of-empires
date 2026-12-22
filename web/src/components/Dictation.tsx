@@ -122,7 +122,7 @@ export function DictationControls({ dictation }: { dictation: Dictation }) {
           <button type="button" aria-label="Cancel dictation" title="Cancel" onClick={cancel} className={QUIET}>
             <X className="h-4 w-4 max-md:h-5 max-md:w-5" aria-hidden />
           </button>
-          {silent && phase === "listening" ? (
+          {silent && phase !== "finishing" ? (
             <span role="alert" className="min-w-0 flex-1 text-[13px] md:text-body text-status-warning-text">
               No sound yet. Is the right microphone on?
             </span>

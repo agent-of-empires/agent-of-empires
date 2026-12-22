@@ -23,7 +23,9 @@ describe("a microphone that is open but dead, as an iPhone's can be after its fi
     | "ended"
     | "once resumed again"
     | "one block, then zeros"
-    | "ends before a word";
+    | "ends before a word"
+    | "never handed over"
+    | "no worklet";
   /** How loud its blocks are; too quiet for a voice, where it is one block only. */
   const LEVEL: Partial<Record<Kind, number>> = {
     zeros: 0,
@@ -37,10 +39,12 @@ describe("a microphone that is open but dead, as an iPhone's can be after its fi
   function phone(...kinds: Kind[]) {
     vi.useFakeTimers();
     const tracks: { stop: Mock }[] = [];
+    let handOver!: () => void;
     const getUserMedia = vi.fn(async () => {
       const kind = kinds[tracks.length];
+      if (kind === "never handed over") await new Promise<void>((resolve) => (handOver = resolve));
       const track = {
-        stop: vi.fn(),
+        stop: vi.fn(() => void told.push("let go")),
         muted: kind === "muted",
         readyState: kind === "ended" ? "ended" : "live",
         onended: () => {},
@@ -49,7 +53,10 @@ describe("a microphone that is open but dead, as an iPhone's can be after its fi
       tracks.push(track);
       return { getTracks: () => [track], getAudioTracks: () => [track] };
     });
-    vi.stubGlobal("navigator", { mediaDevices: { getUserMedia } });
+    /** What iOS is told, and when a context or a track changes. */
+    const told: string[] = [];
+    const audioSession = Object.defineProperty({}, "type", { set: (type) => told.push(type) });
+    vi.stubGlobal("navigator", { mediaDevices: { getUserMedia }, audioSession });
     const page = Object.assign(new EventTarget(), { hidden: false });
     vi.stubGlobal("document", page);
     const contexts: { close: Mock }[] = [];
@@ -57,13 +64,16 @@ describe("a microphone that is open but dead, as an iPhone's can be after its fi
       "AudioContext",
       class {
         sampleRate = 48_000;
-        audioWorklet = { addModule: async () => {} };
+        audioWorklet = {
+          addModule: () => (kinds[tracks.length - 1] === "no worklet" ? new Promise(() => {}) : Promise.resolve()),
+        };
         resumed = 0;
         close = vi.fn(async () => {});
         // An interrupted one never answers.
         resume = () => (this.resumed++, new Promise<void>(() => {}));
         constructor() {
           contexts.push(this);
+          told.push("sound");
         }
         createMediaStreamSource = () => ({ connect: () => ({ connect: () => {} }) });
       },
@@ -87,12 +97,14 @@ describe("a microphone that is open but dead, as an iPhone's can be after its fi
       },
     );
     const onNoSound = vi.fn();
+    const onSilent = vi.fn();
+    const abort = new AbortController();
     const started = startRecorder(
-      { hints: [], policy: async () => CLOUD, signal: new AbortController().signal },
-      { onDraft: () => {}, onEnded: () => {}, onNoSound },
+      { hints: [], policy: async () => CLOUD, signal: abort.signal },
+      { onDraft: () => {}, onEnded: () => {}, onNoSound, onSilent },
     );
     const refused = started.then(() => null, onNoSound);
-    return { started, refused, tracks, contexts, page, onNoSound };
+    return { started, refused, tracks, contexts, page, onNoSound, onSilent, abort, told, handOver: () => handOver() };
   }
 
   it.each<[Kind, number]>([
@@ -129,16 +141,71 @@ describe("a microphone that is open but dead, as an iPhone's can be after its fi
     expect(microphoneInUse()).toBe(false);
   });
 
+  it.each<[Kind, Kind]>([
+    ["none", "never handed over"],
+    ["no worklet", "sound"],
+  ])("%s, then %s: says so instead of opening for ever", async (...kinds) => {
+    const { refused, tracks, onNoSound } = phone(...kinds);
+    await vi.advanceTimersByTimeAsync(8000);
+    await refused;
+    expect(onNoSound).toHaveBeenCalledExactlyOnceWith(expect.any(NoSound));
+    expect(tracks.every((track) => track.stop.mock.calls.length > 0)).toBe(true);
+    expect(microphoneInUse()).toBe(false);
+  });
+
+  it("not handed over at first: waits, says so, and closes one that comes after the cancel", async () => {
+    const { tracks, onSilent, onNoSound, abort, handOver, told } = phone("never handed over");
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(onSilent.mock.calls).toEqual([[true]]);
+    expect(onNoSound).not.toHaveBeenCalled();
+    abort.abort();
+    expect(microphoneInUse()).toBe(false);
+    handOver();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(tracks[0]!.stop).toHaveBeenCalled();
+    // A newer recording may run by then: iOS is told no second time that it is over.
+    expect(told.filter((x) => x === "auto")).toHaveLength(1);
+  });
+
+  it("handed over late: takes the word back; cancelled before, says none", async () => {
+    const late = phone("never handed over");
+    await vi.advanceTimersByTimeAsync(9000);
+    late.handOver();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(late.onSilent.mock.calls).toEqual([[true], [false]]);
+    (await late.started).cancel();
+    const cancelled = phone("never handed over");
+    cancelled.abort.abort();
+    await vi.advanceTimersByTimeAsync(9000);
+    expect(cancelled.onSilent).not.toHaveBeenCalled();
+  });
+
+  it("tells iOS that it records before any sound starts, until the recording is over", async () => {
+    const { started, told } = phone("none", "sound");
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(told).toEqual(["play-and-record", "sound", "let go", "sound"]);
+    (await started).cancel();
+    expect(told.slice(4, 6)).toEqual(["auto", "let go"]);
+  });
+
   it("allowed while another app is in front: lets go, and opens anew once the page is back", async () => {
-    const { started, tracks, contexts, page } = phone("sound", "sound");
+    const { started, tracks, contexts, page, told } = phone("sound", "sound");
     page.hidden = true;
     await vi.advanceTimersByTimeAsync(60_000);
     expect(tracks).toHaveLength(1);
     expect(tracks[0]!.stop).toHaveBeenCalled();
     expect(contexts[0]!.close).toHaveBeenCalled();
+    expect(told.at(-2)).toBe("auto");
     page.hidden = false;
     page.dispatchEvent(new Event("visibilitychange"));
     await vi.advanceTimersByTimeAsync(100);
+    expect(told.filter((x) => x !== "let go")).toEqual([
+      "play-and-record",
+      "sound",
+      "auto",
+      "play-and-record",
+      "sound",
+    ]);
     (await started).cancel();
     expect(tracks).toHaveLength(2);
   });
