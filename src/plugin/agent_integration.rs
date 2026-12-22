@@ -951,32 +951,51 @@ pub(super) fn display_arg(arg: &str) -> String {
 
 /// Whether `integration` of `plugin_id` replaces the bundled support for its tool.
 pub(crate) fn takes_over(plugin_id: &str, integration: &AgentIntegrationContribution) -> bool {
-    let acp_takeover = integration.acp.as_ref().is_some_and(|acp| {
-        super::bundled_agents::contains(&integration.tool) && acp.id == integration.tool
-    });
-    (claims_bundled(integration) || acp_takeover)
+    (claims_bundled(integration) || claims_bundled_acp(integration))
         && aoe_plugin_api::PluginId::new(plugin_id).is_ok_and(|id| id.is_reserved_namespace())
 }
 
-pub(super) struct TerminalTakeoverPolicy<'a>(Option<Vec<(&'a str, bool)>>);
+fn claims_bundled_acp(entry: &AgentIntegrationContribution) -> bool {
+    super::bundled_agents::contains(&entry.tool)
+        && entry.acp.as_ref().is_some_and(|acp| acp.id == entry.tool)
+}
 
-impl<'a> TerminalTakeoverPolicy<'a> {
+#[derive(Ord, PartialOrd, Eq, PartialEq, serde::Serialize)]
+enum TakeoverEffect {
+    Terminal { sandbox_mounts: bool },
+    Acp,
+}
+
+pub(super) struct TakeoverPolicy<'a>(Option<Vec<(&'a str, TakeoverEffect)>>);
+
+impl<'a> TakeoverPolicy<'a> {
     pub(super) fn for_manifest(manifest: &'a aoe_plugin_api::PluginManifest) -> Self {
-        if manifest.api_version < 21 || !manifest.id.is_reserved_namespace() {
+        if !manifest.id.is_reserved_namespace() {
             return Self(None);
         }
         let mut effects = None;
         for entry in &manifest.agent_integrations {
-            if entry.command.is_none() || entry.launch.is_none() {
+            let terminal =
+                manifest.api_version >= 21 && entry.command.is_some() && entry.launch.is_some();
+            if !terminal && entry.acp.is_none() {
                 continue;
             }
-            // An empty policy records a decision too: none of these launches took over.
+            // An empty policy records that none of the declarations took over.
             let effects = effects.get_or_insert_with(Vec::new);
-            if claims_bundled(entry) && matches_bundled_store(entry) {
+            if !matches_bundled_store(entry) {
+                continue;
+            }
+            if terminal && claims_bundled(entry) {
                 effects.push((
                     entry.tool.as_str(),
-                    crate::session::config::container_config::sandbox_mounts_apply(entry),
+                    TakeoverEffect::Terminal {
+                        sandbox_mounts:
+                            crate::session::config::container_config::sandbox_mounts_apply(entry),
+                    },
                 ));
+            }
+            if claims_bundled_acp(entry) {
+                effects.push((entry.tool.as_str(), TakeoverEffect::Acp));
             }
         }
         Self(effects)
@@ -993,12 +1012,21 @@ impl<'a> TerminalTakeoverPolicy<'a> {
         if let Some(approved) = approved {
             return self.digest().as_deref() == Some(approved);
         }
-        // Before grants recorded this policy, Claude could replace mounts and OMP
-        // could replace launch only. Do not extend this baseline to later takeovers.
-        self.0
-            .into_iter()
-            .flatten()
-            .all(|effect| matches!(effect, ("claude", _) | ("omp", false)))
+        // Before grants recorded this policy, Claude and OMP could take over,
+        // but only Claude could replace sandbox mounts.
+        self.0.into_iter().flatten().all(|effect| {
+            matches!(
+                effect,
+                ("claude", _)
+                    | (
+                        "omp",
+                        TakeoverEffect::Acp
+                            | TakeoverEffect::Terminal {
+                                sandbox_mounts: false
+                            }
+                    )
+            )
+        })
     }
 }
 
@@ -3400,9 +3428,9 @@ send_keys_enter_delay_ms = {delay_ms}
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("aoe-plugin.toml"), manifest).unwrap();
         // A reserved id loads only as a local dev plugin.
-        let reserved = aoe_plugin_api::PluginId::new(plugin_id.to_owned())
-            .unwrap()
-            .is_reserved_namespace();
+        let parsed = aoe_plugin_api::PluginManifest::from_toml_str(manifest).unwrap();
+        let reserved = parsed.id.is_reserved_namespace();
+        let takeover_policy = TakeoverPolicy::for_manifest(&parsed).digest();
         crate::session::update_config(|config| {
             config.plugins.insert(
                 plugin_id.to_string(),
@@ -3415,7 +3443,7 @@ send_keys_enter_delay_ms = {delay_ms}
                         ),
                         capabilities: capabilities.iter().map(|c| (*c).to_owned()).collect(),
                         env_policy: None,
-                        terminal_policy: None,
+                        takeover_policy,
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..PluginConfig::default()
@@ -3463,7 +3491,7 @@ oneshot_flag = "-p"
                         ),
                         capabilities: Vec::new(),
                         env_policy: None,
-                        terminal_policy: None,
+                        takeover_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..Default::default()
@@ -3550,7 +3578,7 @@ oneshot_flag = "-p"
                             ),
                             capabilities: Vec::new(),
                             env_policy: None,
-                            terminal_policy: None,
+                            takeover_policy: None,
                             granted_at: crate::time::Timestamp::now(),
                         }),
                         ..Default::default()
@@ -3723,7 +3751,7 @@ mode = "native_only"
                         ),
                         capabilities: vec!["session.integration".into()],
                         env_policy: None,
-                        terminal_policy: None,
+                        takeover_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..Default::default()

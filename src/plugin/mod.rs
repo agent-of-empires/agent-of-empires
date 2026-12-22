@@ -348,7 +348,7 @@ command = {command}
                     manifest_hash: aoe_plugin_api::PluginManifest::hash_bytes(manifest.as_bytes()),
                     capabilities: capabilities.iter().map(|c| c.to_string()).collect(),
                     env_policy: None,
-                    terminal_policy: None,
+                    takeover_policy: None,
                     granted_at: crate::time::Timestamp::now(),
                 }),
                 ..PluginConfig::default()

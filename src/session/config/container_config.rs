@@ -7617,7 +7617,7 @@ sandbox = "pane_scoped"
                         ),
                         capabilities: vec!["session.integration".into()],
                         env_policy: None,
-                        terminal_policy: None,
+                        takeover_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..crate::session::PluginConfig::default()

@@ -716,7 +716,7 @@ pub fn install_agent_plugin(id: &str, manifest: &str) {
                     manifest_hash: aoe_plugin_api::PluginManifest::hash_bytes(manifest.as_bytes()),
                     capabilities,
                     env_policy: None,
-                    terminal_policy: None,
+                    takeover_policy: None,
                     granted_at: crate::time::Timestamp::now(),
                 }),
                 ..crate::session::PluginConfig::default()
