@@ -173,17 +173,19 @@ fn claims_bundled(entry: &AgentIntegrationContribution) -> bool {
         && entry.command.is_some()
 }
 
+fn matches_bundled_store(entry: &AgentIntegrationContribution) -> bool {
+    entry.store.is_none()
+        || super::bundled_agents::definition(&entry.tool).and_then(|fallback| fallback.native_store)
+            == entry.store.as_ref()
+}
+
 /// Whether `entry`'s `store` is refused: only a reserved-namespace takeover of a
 /// bundled tool may declare one, and it must equal the fallback's.
 fn store_refused(plugin: &super::LoadedPlugin, entry: &AgentIntegrationContribution) -> bool {
     if entry.store.is_none() {
         return false;
     }
-    let allowed = super::bundled_agents::contains(&entry.tool)
-        && plugin.manifest.id.is_reserved_namespace()
-        && super::bundled_agents::definition(&entry.tool)
-            .and_then(|fallback| fallback.native_store)
-            == entry.store.as_ref();
+    let allowed = plugin.manifest.id.is_reserved_namespace() && matches_bundled_store(entry);
     if !allowed {
         warn_reserved(
             plugin.id(),
@@ -949,10 +951,7 @@ pub(super) fn display_arg(arg: &str) -> String {
 
 /// Whether `integration` of `plugin_id` replaces the bundled support for its tool.
 pub(crate) fn takes_over(plugin_id: &str, integration: &AgentIntegrationContribution) -> bool {
-    let acp_takeover = integration.acp.as_ref().is_some_and(|acp| {
-        super::bundled_agents::contains(&integration.tool) && acp.id == integration.tool
-    });
-    (claims_bundled(integration) || acp_takeover)
+    (claims_bundled(integration) || claims_bundled_acp(integration))
         && aoe_plugin_api::PluginId::new(plugin_id).is_ok_and(|id| id.is_reserved_namespace())
 }
 
@@ -973,6 +972,86 @@ pub(crate) fn effective_rewrite_home_paths(
     })
 }
 
+fn claims_bundled_acp(entry: &AgentIntegrationContribution) -> bool {
+    super::bundled_agents::contains(&entry.tool)
+        && entry.acp.as_ref().is_some_and(|acp| acp.id == entry.tool)
+}
+
+#[derive(Ord, PartialOrd, Eq, PartialEq, serde::Serialize)]
+enum TakeoverEffect {
+    Terminal { sandbox_mounts: bool },
+    Acp,
+}
+
+pub(super) struct TakeoverPolicy<'a>(Option<Vec<(&'a str, TakeoverEffect)>>);
+
+impl<'a> TakeoverPolicy<'a> {
+    pub(super) fn for_manifest(manifest: &'a aoe_plugin_api::PluginManifest) -> Self {
+        if !manifest.id.is_reserved_namespace() {
+            return Self(None);
+        }
+        let mut effects = None;
+        for entry in &manifest.agent_integrations {
+            let terminal =
+                manifest.api_version >= 21 && entry.command.is_some() && entry.launch.is_some();
+            if !terminal && entry.acp.is_none() {
+                continue;
+            }
+            // An empty policy records that none of the declarations took over.
+            let effects = effects.get_or_insert_with(Vec::new);
+            if !matches_bundled_store(entry) {
+                continue;
+            }
+            if terminal && claims_bundled(entry) {
+                effects.push((
+                    entry.tool.as_str(),
+                    TakeoverEffect::Terminal {
+                        sandbox_mounts:
+                            crate::session::config::container_config::sandbox_mounts_apply(entry),
+                    },
+                ));
+            }
+            if claims_bundled_acp(entry) {
+                effects.push((entry.tool.as_str(), TakeoverEffect::Acp));
+            }
+        }
+        Self(effects)
+    }
+
+    pub(super) fn digest(self) -> Option<String> {
+        let mut effects = self.0?;
+        effects.sort_unstable();
+        let bytes = serde_json::to_vec(&effects).expect("takeover policy serializes");
+        Some(aoe_plugin_api::PluginManifest::hash_bytes(&bytes))
+    }
+
+    pub(super) fn covered_by(self, approved: Option<&str>) -> bool {
+        if let Some(approved) = approved {
+            return self.digest().as_deref() == Some(approved);
+        }
+        // Before grants recorded this policy, Claude and OMP could take over,
+        // but only Claude could replace sandbox mounts.
+        self.0.into_iter().flatten().all(|effect| {
+            matches!(
+                effect,
+                ("claude", _)
+                    | (
+                        "omp",
+                        TakeoverEffect::Acp
+                            | TakeoverEffect::Terminal {
+                                sandbox_mounts: false
+                            }
+                    )
+            )
+        })
+    }
+}
+
+#[cfg(any(test, debug_assertions))]
+pub(crate) fn fixture_takeover_policy(manifest: &aoe_plugin_api::PluginManifest) -> Option<String> {
+    TakeoverPolicy::for_manifest(manifest).digest()
+}
+
 /// Whether a launch applies `integration`'s `sandbox_mounts`, which is what
 /// consent may list as copied. Mirrors `launch_declaration_applies`: a
 /// reserved-namespace launch declaration (manifest validation gives it API 21),
@@ -983,6 +1062,7 @@ pub(crate) fn applies_sandbox_mounts(
 ) -> bool {
     claims_bundled(integration)
         && takes_over(plugin_id, integration)
+        && matches_bundled_store(integration)
         && crate::session::config::container_config::sandbox_mounts_apply(integration)
 }
 
@@ -3414,9 +3494,9 @@ send_keys_enter_delay_ms = {delay_ms}
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("aoe-plugin.toml"), manifest).unwrap();
         // A reserved id loads only as a local dev plugin.
-        let reserved = aoe_plugin_api::PluginId::new(plugin_id.to_owned())
-            .unwrap()
-            .is_reserved_namespace();
+        let parsed = aoe_plugin_api::PluginManifest::from_toml_str(manifest).unwrap();
+        let reserved = parsed.id.is_reserved_namespace();
+        let takeover_policy = TakeoverPolicy::for_manifest(&parsed).digest();
         crate::session::update_config(|config| {
             config.plugins.insert(
                 plugin_id.to_string(),
@@ -3429,6 +3509,7 @@ send_keys_enter_delay_ms = {delay_ms}
                         ),
                         capabilities: capabilities.iter().map(|c| (*c).to_owned()).collect(),
                         env_policy: None,
+                        takeover_policy,
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..PluginConfig::default()
@@ -3476,6 +3557,7 @@ oneshot_flag = "-p"
                         ),
                         capabilities: Vec::new(),
                         env_policy: None,
+                        takeover_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..Default::default()
@@ -3562,6 +3644,7 @@ oneshot_flag = "-p"
                             ),
                             capabilities: Vec::new(),
                             env_policy: None,
+                            takeover_policy: None,
                             granted_at: crate::time::Timestamp::now(),
                         }),
                         ..Default::default()
@@ -3734,6 +3817,7 @@ mode = "native_only"
                         ),
                         capabilities: vec!["session.integration".into()],
                         env_policy: None,
+                        takeover_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..Default::default()
@@ -4935,6 +5019,10 @@ api_version = 36
             replaces("aoe.x", &declaration("omp", true)).as_deref(),
             Some("  Replaces bundled Oh My Pi support")
         );
+        assert_eq!(
+            replaces("aoe.x", &declaration("antigravity", true)).as_deref(),
+            Some("  Replaces bundled Antigravity CLI support")
+        );
         for (id, entry) in [
             ("acme.x", declaration("claude", true)),
             ("aoe.x", declaration("claude", false)),
@@ -5406,7 +5494,7 @@ api_version = 36
     /// declaration probe and the fallback listing, for both bundled tools.
     #[test]
     fn only_an_active_reserved_api21_launch_declaration_takes_over_a_fallback() {
-        for tool in ["claude", "omp"] {
+        for tool in ["claude", "omp", "antigravity"] {
             let full = |id: &str| bundled_manifest(id, 28, tool, "launch command");
             const AMBIGUOUS: usize = 7;
             // (plugins, taken over)
@@ -5484,8 +5572,12 @@ api_version = 36
                 bundled_manifest("aoe.y", 28, "omp-next", "launch command"),
                 true,
             ),
+            (
+                bundled_manifest("aoe.z", 28, "antigravity-next", "launch command"),
+                true,
+            ),
         ]);
-        for bundled in ["claude", "omp"] {
+        for bundled in ["claude", "omp", "antigravity"] {
             assert!(!super::super::bundled_agents::taken_over(
                 &registry, bundled
             ));
@@ -5702,7 +5794,7 @@ api_version = 36
     #[serial_test::serial]
     fn a_reserved_takeover_hides_the_fallback_until_it_is_disabled_or_removed() {
         let isolated = isolated_registry();
-        for tool in ["claude", "omp"] {
+        for tool in ["claude", "omp", "antigravity"] {
             let manifest = |id: &str| bundled_manifest(id, 28, tool, "launch command");
             let listed = || crate::agents::listed_agents().any(|agent| agent.name == tool);
             let mut instance = Instance::new("takeover", isolated.home.path().to_str().unwrap());
@@ -5774,7 +5866,7 @@ api_version = 36
     #[serial_test::serial]
     fn custom_agents_and_detect_as_resolve_the_fallback_around_a_takeover() {
         let isolated = isolated_registry();
-        for tool in ["claude", "omp"] {
+        for tool in ["claude", "omp", "antigravity"] {
             let wrapper = format!("work-{tool}");
             let mut session = crate::session::config::SessionConfig::default();
             session.agent_detect_as.insert(wrapper.clone(), tool.into());

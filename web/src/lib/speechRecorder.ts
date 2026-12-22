@@ -24,6 +24,17 @@ const STUCK_MS = [2000, 5000] as const;
 /** The same in a recording, for nothing but zeros or no more blocks. A headset muted by its own switch, or that sends
  *  zeros for a quiet room, can look so too: the second one gets time until somebody speaks. */
 const DEAD_MS = [2000, 6000] as const;
+/** This long for each step of the opening that waits for nobody's answer. */
+const STEP_MS = 5000;
+/** Opening longer than this is worth a word to the user. It is no limit: iOS may be asking for the permission. */
+const SLOW_MS = 8000;
+
+/** Tells iOS that the page records, or no longer does. Told only by the microphone, it changes the kind of sound while
+ *  the page's sound is already starting, and WebKit then answers no later request before that one. Safari only. */
+const recording = (on: boolean) => {
+  const { audioSession } = navigator as { audioSession?: { type: string } };
+  if (audioSession) audioSession.type = on ? "play-and-record" : "auto";
+};
 
 /** Follows the loudness of a recording and says when a piece of it is worth a draft. */
 export class PauseCutter {
@@ -112,7 +123,7 @@ export interface SpeechPolicy {
 export interface RecorderEvents {
   /** Everything recognised so far, and how much of it still holds next time. The final text replaces it. */
   onDraft: (text: string, settled?: number) => void;
-  /** True after a few seconds without any sound, false once there is some. */
+  /** True after a few seconds without any sound, also while it still opens, false once there is some. */
   onSilent?: (silent: boolean) => void;
   /** The recording ended without `stop`: too long, the app went to the background, the microphone is gone. */
   onEnded: () => void;
@@ -142,6 +153,13 @@ export class NoSound extends Error {
   }
 }
 
+/** WebKit can turn the microphone on and never hand it over. */
+const inTime = <T>(step: Promise<T>) => {
+  let limit: ReturnType<typeof setTimeout>;
+  const late = new Promise<never>((_, reject) => (limit = setTimeout(() => reject(new NoSound()), STEP_MS)));
+  return Promise.race([step, late]).finally(() => clearTimeout(limit));
+};
+
 let inUse = false;
 /** Whether something in this dashboard records: one microphone serves one text field at a time. */
 export const microphoneInUse = () => inUse;
@@ -166,6 +184,7 @@ export async function startRecorder(
 ): Promise<Recorder> {
   if (!navigator.mediaDevices) throw new Error("The microphone needs https. Open aoe over its https address.");
   if (inUse) throw new Error("Another recording is still running.");
+  recording(true);
   let context: AudioContext | null = new AudioContext();
   let asked: Promise<SpeechPolicy | null> | null = policy();
   let stream: MediaStream | undefined;
@@ -179,6 +198,8 @@ export async function startRecorder(
     context = null;
   };
   const close = () => {
+    // Before the microphone is let go: until then iOS may keep the sound of other apps down.
+    if (!closed) recording(false);
     release();
     if (closed) return;
     closed = true;
@@ -192,21 +213,25 @@ export async function startRecorder(
   };
   /** What came before the recording began. */
   let early: Float32Array<ArrayBuffer>[] = [];
-  const openSound = async () => {
+  const openSound = async (allowed = false) => {
     early = [];
-    stream = await navigator.mediaDevices.getUserMedia({
+    const handed = navigator.mediaDevices.getUserMedia({
       audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
     });
-    stillWanted();
+    const opened = handed.then((late) => {
+      stream = late;
+      stillWanted();
+    });
+    await (allowed ? inTime(opened) : opened);
     // The first one was made in the tap. A later one comes after the microphone: only a page that records may start
     // sound without a tap.
     const mine = (context ??= new AudioContext());
-    await mine.audioWorklet.addModule(workletUrl);
+    await inTime(mine.audioWorklet.addModule(workletUrl));
     stillWanted();
     node = new AudioWorkletNode(mine, "aoe-speech");
     node.port.onmessage = ({ data }: MessageEvent<Float32Array<ArrayBuffer>>) => void early.push(data);
     // It puts out silence; only a connected node runs in every browser.
-    mine.createMediaStreamSource(stream).connect(node).connect(mine.destination);
+    mine.createMediaStreamSource(stream!).connect(node).connect(mine.destination);
   };
   /** Whether sound comes; null when the page went to the background meanwhile, where iOS cuts the microphone. */
   const sounds = async (ms: number) => {
@@ -228,20 +253,24 @@ export async function startRecorder(
    * runs. Then all of it is built once more, when the page is in sight.
    */
   const openAgain = async () => {
+    if (document.hidden) recording(false);
     release();
     if (document.hidden) {
       await new Promise<void>((shown) => document.addEventListener("visibilitychange", () => shown(), { once: true }));
       stillWanted();
+      recording(true);
       return openAgain();
     }
     try {
-      await openSound();
+      await openSound(true);
     } catch (e) {
       // What the user can do is the same where the browser refused it.
       throw closed ? e : new NoSound();
     }
   };
   signal.addEventListener("abort", close);
+  let slow = false;
+  const slowly = setTimeout(() => !closed && onSilent?.((slow = true)), SLOW_MS);
   try {
     context.resume().catch(() => {});
     await openSound();
@@ -257,8 +286,10 @@ export async function startRecorder(
     if (e instanceof NoSound) throw e;
     throw new Error(REFUSED[(e as Error).name] ?? "The microphone did not open.", { cause: e });
   } finally {
+    clearTimeout(slowly);
     signal.removeEventListener("abort", close);
   }
+  if (slow) onSilent?.(false);
 
   let rate = context.sampleRate;
   let perSecond = rate / BLOCK;
