@@ -57,6 +57,36 @@ describe("SessionRow subagents", () => {
       .join(" ");
     expect(description).toContain("Child 5, needs input");
   });
+
+  it("shows every session's subagents under its label, and leaves them to the sessions' own rows when expanded", () => {
+    const sessions = [
+      makeSession({ id: "a", title: "Alpha", subagents: [{ id: "c", title: "A child", state: "running" }] }),
+      makeSession({ id: "b", title: "Beta", subagents: [{ id: "c", title: "B child", state: "requires_action" }] }),
+    ];
+    const { rerenderRow } = renderRow(makeWorkspace("w", sessions, { branch: "feat" }));
+    const texts = (id: string) => screen.queryAllByTestId(id).map((r) => r.textContent);
+    expect(texts("sidebar-subagent-group")).toEqual(["Alpha", "Beta"]);
+    expect(texts("sidebar-subagent-row")).toEqual(["●A child", "!B child"]);
+    const header = screen.getAllByTestId("sidebar-session-row")[0];
+    const described = header
+      .getAttribute("aria-describedby")!
+      .split(" ")
+      .map((id) => document.getElementById(id));
+    expect(described.map((el) => el?.textContent).join(" ")).toContain(
+      "Alpha: A child, working; Beta: B child, needs input",
+    );
+
+    click("sidebar-group-expand-toggle");
+    expect(texts("sidebar-subagent-group")).toEqual([]);
+    expect(texts("sidebar-subagent-row")).toEqual(["●A child", "!B child"]);
+    expect(header.getAttribute("aria-describedby") ?? "").not.toContain("subagent-summary");
+    const ids = [...document.querySelectorAll("[id^='subagent-summary-']")].map((el) => el.id);
+    expect(ids).toEqual(["subagent-summary-a", "subagent-summary-b"]);
+
+    // Down to one session the toggle is gone, so the row lists its subagents again.
+    rerenderRow(makeWorkspace("w", sessions.slice(0, 1), { branch: "feat" }));
+    expect(texts("sidebar-subagent-row")).toEqual(["●A child"]);
+  });
 });
 
 describe("SessionRow chips", () => {

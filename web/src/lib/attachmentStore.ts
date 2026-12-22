@@ -103,39 +103,45 @@ export async function deleteLegacyDatabase(): Promise<void> {
   });
 }
 
-/** Reads the current record inside one readwrite transaction and lets `apply` mutate or skip. */
-async function mutate(sessionId: string, apply: (store: IDBObjectStore, current: StoredDraft | undefined) => void) {
+/** Reads the current record inside one readwrite transaction and lets `apply` mutate or skip; resolves, on commit,
+ *  whether it wrote. */
+async function mutate(
+  sessionId: string,
+  apply: (store: IDBObjectStore, current: StoredDraft | undefined) => boolean,
+): Promise<boolean> {
   const db = await openDb();
-  await new Promise<void>((resolve, reject) => {
+  return new Promise<boolean>((resolve, reject) => {
     const tx = db.transaction(STORE, "readwrite");
     const store = tx.objectStore(STORE);
     const read = store.get(sessionId) as IDBRequest<StoredDraft | undefined>;
     let failure: unknown;
+    let wrote = false;
     read.onsuccess = () => {
       try {
-        apply(store, read.result);
+        wrote = apply(store, read.result);
       } catch (err) {
         failure = err;
         tx.abort();
       }
     };
     // Resolve on commit, so a quota abort still rejects.
-    tx.oncomplete = () => resolve();
+    tx.oncomplete = () => resolve(wrote);
     tx.onerror = () => reject(tx.error ?? read.error);
     tx.onabort = () => reject(failure ?? tx.error ?? new Error("indexedDB transaction aborted"));
   });
 }
 
-/** Stores the draft unless a newer revision is already there. */
+/** Stores the draft unless a newer revision is already there; resolves whether it did. */
 export async function saveAttachments(
   sessionId: string,
   attachments: readonly PromptAttachmentInput[],
   rev: Revision = nextRevision(),
-): Promise<void> {
+): Promise<boolean> {
   const record: StoredDraft = { rev, attachments };
-  await mutate(sessionId, (store, current) => {
-    if (current && compareRevisions(current.rev, rev) > 0) return;
+  return mutate(sessionId, (store, current) => {
+    if (current && compareRevisions(current.rev, rev) > 0) return false;
     store.put(record, sessionId);
+    return true;
   });
 }
 
@@ -145,8 +151,9 @@ export async function saveAttachments(
 export async function clearAttachments(sessionId: string, rev: Revision): Promise<void> {
   const tombstone: StoredDraft = { rev, attachments: [] };
   await mutate(sessionId, (store, current) => {
-    if (current && compareRevisions(current.rev, rev) > 0) return;
+    if (current && compareRevisions(current.rev, rev) > 0) return false;
     store.put(tombstone, sessionId);
+    return true;
   });
 }
 
@@ -158,8 +165,9 @@ export async function deleteAttachmentsUpTo(
   keep: () => boolean = () => false,
 ): Promise<void> {
   await mutate(sessionId, (store, current) => {
-    if ((current && compareRevisions(current.rev, upTo) > 0) || keep()) return;
+    if ((current && compareRevisions(current.rev, upTo) > 0) || keep()) return false;
     store.delete(sessionId);
+    return true;
   });
 }
 

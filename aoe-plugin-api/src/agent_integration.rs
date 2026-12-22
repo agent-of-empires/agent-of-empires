@@ -330,7 +330,7 @@ pub struct AgentProfileDeclaration {
     pub yolo_mode_id: Option<String>,
     /// Clients may offer Claude's mode taxonomy when the agent advertises no modes.
     pub legacy_mode_fallback: Option<bool>,
-    /// Requires API 76, as do the two fields after it: without a reset time, the usage-limit
+    /// Requires API 74, as do the two fields after it: without a reset time, the usage-limit
     /// banner quotes the agent's own status. Omitted means on.
     pub use_agent_wording: Option<bool>,
     /// How a user signs the agent in, shown when it reports a missing login.

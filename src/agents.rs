@@ -2103,7 +2103,7 @@ fn word_token(text: String) -> Token {
 
 /// `shell_words::split`'s words, with each unquoted `&&`, `||`, `;`, `|` or `&` cut out as an
 /// operator, also when glued to a word. An `&` or `|` beside a redirection (`2>&1`, `&>`,
-/// `>|`) is not an operator, and nothing splits inside `( )`.
+/// `>|`) is not an operator, and nothing splits inside `( )`, `${ }` or backticks.
 fn command_tokens(cmd: &str) -> Option<Vec<Token>> {
     enum State {
         Delimiter,
@@ -2117,11 +2117,12 @@ fn command_tokens(cmd: &str) -> Option<Vec<Token>> {
     }
     use State::*;
     let (mut tokens, mut word, mut state) = (Vec::new(), String::new(), Delimiter);
-    // `redirect`: the last character added was an unquoted `>` or `<`.
-    let (mut depth, mut redirect) = (0usize, false);
+    // `prev`: the last character added, if it was unquoted. Inside `${ }` a `(` or `)` is text,
+    // as in `${X:-(}`; outside, each one opens or closes a group, whatever comes before it.
+    let (mut parens, mut braces, mut prev, mut backtick) = (0usize, 0usize, None, false);
     let mut chars = cmd.chars().peekable();
     loop {
-        let after_redirect = std::mem::take(&mut redirect);
+        let last = prev.take();
         state = match (state, chars.next()) {
             (Delimiter | Comment, None) => break,
             (Unquoted, None) => {
@@ -2138,7 +2139,7 @@ fn command_tokens(cmd: &str) -> Option<Vec<Token>> {
             (Delimiter | Unquoted, Some('"')) => Double,
             (Delimiter, Some('\\')) => Backslash,
             (Unquoted, Some('\\')) => {
-                redirect = after_redirect;
+                prev = last;
                 UnquotedBackslash
             }
             (Delimiter, Some(' ' | '\t' | '\n')) => Delimiter,
@@ -2149,7 +2150,7 @@ fn command_tokens(cmd: &str) -> Option<Vec<Token>> {
             (Delimiter, Some('#')) => Comment,
             (Backslash, Some('\n')) => Delimiter,
             (UnquotedBackslash, Some('\n')) => {
-                redirect = after_redirect;
+                prev = last;
                 Unquoted
             }
             (Backslash | UnquotedBackslash, Some(c)) => {
@@ -2157,8 +2158,10 @@ fn command_tokens(cmd: &str) -> Option<Vec<Token>> {
                 Unquoted
             }
             (current @ (Delimiter | Unquoted), Some(c @ (';' | '&' | '|')))
-                if depth == 0
-                    && !(c != ';' && after_redirect)
+                if parens == 0
+                    && braces == 0
+                    && !backtick
+                    && !(c != ';' && matches!(last, Some('>' | '<')))
                     && !(c == '&' && chars.peek() == Some(&'>')) =>
             {
                 if matches!(current, Unquoted) {
@@ -2180,11 +2183,14 @@ fn command_tokens(cmd: &str) -> Option<Vec<Token>> {
             }
             (Delimiter | Unquoted, Some(c)) => {
                 match c {
-                    '(' => depth += 1,
-                    ')' => depth = depth.saturating_sub(1),
-                    '>' | '<' => redirect = true,
+                    '{' if last == Some('$') => braces += 1,
+                    '}' if braces > 0 => braces -= 1,
+                    '(' if braces == 0 => parens += 1,
+                    ')' if braces == 0 => parens = parens.saturating_sub(1),
+                    '`' => backtick = !backtick,
                     _ => {}
                 }
+                prev = Some(c);
                 word.push(c);
                 Unquoted
             }
@@ -2946,6 +2952,20 @@ mod tests {
             ("claude # note ; opencode", Some("claude")),
             (r"claude a\ #b ; opencode", Some("opencode")),
             ("claude $(x; opencode)", Some("claude")),
+            ("claude `echo; opencode`", Some("claude")),
+            (
+                "opencode --prompt ${PROMPT:-hello(}; claude",
+                Some("claude"),
+            ),
+            ("claude $(echo $((1)); opencode --version)", Some("claude")),
+            ("claude $(a=(x); opencode --version)", Some("claude")),
+            (
+                "claude --append-system-prompt ${PROMPT:-hello(foo|opencode|bar)}",
+                Some("claude"),
+            ),
+            ("claude @(foo|opencode|bar)", Some("claude")),
+            ("claude ${X:-a;b}", Some("claude")),
+            ("claude $(echo ${X:-)}; opencode)", Some("claude")),
             ("claude 2>\\\n&1 opencode", Some("claude")),
             ("claude path\u{00a0}#name ; opencode", Some("opencode")),
             ("claude # note\ntrue && opencode", Some("opencode")),

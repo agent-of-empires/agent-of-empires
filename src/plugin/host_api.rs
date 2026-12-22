@@ -1184,6 +1184,7 @@ fn ui_notify(
         };
         PhonePush {
             toast,
+            session_id: session_id.clone(),
             ..PhonePush::new(&ctx.plugin_id, tag, &title, body.as_deref(), target)
         }
     });

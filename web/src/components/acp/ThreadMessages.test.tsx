@@ -111,8 +111,12 @@ describe("UserMessage send labels", () => {
     expect(dismiss).toHaveBeenCalledWith("p1", 7, 3);
   });
 
-  it("offers Put back on a Not sent message only, and says why when the message box is in use", () => {
-    const putBack = vi.fn(() => "busy" as const);
+  it("offers Put back on a Not sent message only, and says why until the message box is emptied", () => {
+    let onFree = () => {};
+    const putBack = vi.fn((_id: string, _attempt?: number, _label?: number | null, free?: () => void) => {
+      onFree = free!;
+      return "busy" as const;
+    });
     const rows: ActivityRow[] = [
       { id: "p1", kind: "user_prompt", text: "Unsent", at: "2026-10-06T00:00:00Z", promptSeq: 7, notSent: true },
       { id: "p2", kind: "user_prompt", text: "Unconfirmed", at: "2026-10-06T00:00:01Z", unconfirmed: true },
@@ -125,10 +129,11 @@ describe("UserMessage send labels", () => {
     const button = screen.getByRole("button", { name: "Put this unsent message back in the message box" });
     expect(screen.getAllByRole("button", { name: /^Put this/ })).toHaveLength(1);
     fireEvent.click(button);
-    expect(putBack).toHaveBeenCalledWith("p1", 7, undefined);
-    expect(screen.getByTestId("user-message-put-back-status").textContent).toBe(
-      "Empty the message box to put this back",
-    );
+    expect(putBack).toHaveBeenCalledWith("p1", 7, undefined, expect.any(Function));
+    const status = screen.getByTestId("user-message-put-back-status");
+    expect(status.textContent).toBe("Empty the message box to put this back");
+    act(() => onFree());
+    expect(status.textContent).toBe("");
   });
 
   it.each([

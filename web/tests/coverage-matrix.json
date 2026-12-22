@@ -708,6 +708,9 @@
         "web/src/components/live-terminal/ForwardScrollbar.tsx",
         "web/src/lib/forwardScrollbar.ts",
         "web/src/components/TerminalComposeSheet.tsx",
+        "web/src/components/MessageField.tsx",
+        "web/src/components/messageFieldClasses.ts",
+        "web/src/components/SendButton.tsx",
         "web/src/components/live-terminal/useTerminalInput.ts",
         "web/src/lib/terminalComposeDrafts.ts",
         "web/src/hooks/useSwipeToClose.ts",
@@ -1829,6 +1832,8 @@
       "risk": "medium",
       "specs": [
         "src/components/__tests__/SessionRowGroupExpand.test.tsx",
+        "src/components/__tests__/SessionRowTriage.test.tsx",
+        "src/components/__tests__/rowModel.test.ts",
         "src/components/__tests__/WorkspaceSidebarGroupSlices.test.tsx",
         "src/lib/__tests__/sessionWorkspace.test.ts"
       ],
@@ -1837,7 +1842,7 @@
         "web/src/components/sidebar/SessionRow.tsx",
         "web/src/components/WorkspaceSidebar.tsx"
       ],
-      "notes": "A worktree row that collapsed more than one session into itself can expand into a full, indented row per session behind a guide line, instead of leaving every session but the row's picked one unreachable. Each expanded row has its own click-to-navigate (a modified click never selects the group), single-session context menu, optimistic triage and active-session marking; none of them read or write the group's selection or triage state. Expanded rows hide in the compact rail. Under Groups one workspace is split across groups under a single id, so every slice's children reconcile their optimistic overrides, and a later canonical update is not masked by a stale pin. A session keeps reconciling after its siblings leave, so a worktree going 2 -> 1 -> 2 sessions does not resurrect a stale override."
+      "notes": "A worktree row that collapsed more than one session into itself can expand into a full, indented row per session behind a guide line, instead of leaving every session but the row's picked one unreachable. Each expanded row has its own click-to-navigate (a modified click never selects the group), single-session context menu, optimistic triage and active-session marking; none of them read or write the group's selection or triage state. Expanded rows hide in the compact rail. Under Groups one workspace is split across groups under a single id, so every slice's children reconcile their optimistic overrides, and a later canonical update is not masked by a stale pin. A session keeps reconciling after its siblings leave, so a worktree going 2 -> 1 -> 2 sessions does not resurrect a stale override. Collapsed, the row lists every session's working subagents under that session's label, filling its five rows round-robin across sessions in row order with each session in the daemon's order; expanded, each session's own row lists its subagents and the header none."
     },
     {
       "id": "app-shell.mobile-chrome-collapse",
@@ -6880,7 +6885,7 @@
         "web/src/components/sidebar/SessionRowMenu.tsx",
         "web/src/hooks/useSidebarTriage.ts"
       ],
-      "notes": "Hidden rows fold into the Hidden section above the footer, which counts them and their waiting Sessions; a filter opens it and Needs you lists its waiting rows under their hidden Group's header. Selection ranges walk the section in render order. A shared worktree splits into a row per hiding mark, and Archive all takes only the live Sessions its header lists. A snoozed Session lists in the footer while its hidden sibling stays in the section. Hiding the only Group or row moves focus to the section's toggle; unhiding or pinning a row out of it keeps focus on the row. Hide sends PATCH /hidden; a row hidden by its Group sends PATCH /api/groups/hide for that Group. The daemon side is covered by the Rust hide tests in #7368."
+      "notes": "Hidden rows fold into the Hidden section above the footer, which counts them but none that need you; a query opens it and lists matches under their hidden Group's header, while Needs you leaves hidden rows out. Selection ranges walk the section in render order. A shared worktree splits into a row per hiding mark, and Archive all takes only the live Sessions its header lists. A snoozed Session lists in the footer while its hidden sibling stays in the section. Hiding the only Group or row moves focus to the section's toggle; unhiding or pinning a row out of it keeps focus on the row. Hide sends PATCH /hidden; a row hidden by its Group sends PATCH /api/groups/hide for that Group. The daemon side is covered by the Rust hide tests in #7368."
     },
     {
       "id": "triage.api-wire-format",
