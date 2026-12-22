@@ -661,6 +661,8 @@ pub struct GroupSessionFailure {
 pub struct OrphanSessionPlanBody {
     pub profile: Option<String>,
     pub prepare_apply: bool,
+    #[serde(default)]
+    pub offset: usize,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -682,6 +684,8 @@ pub struct OrphanSessionCandidate {
 #[serde(deny_unknown_fields)]
 pub struct OrphanSessionApplyBody {
     pub plan_id: String,
+    #[serde(default)]
+    pub discard: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -701,6 +705,7 @@ pub struct KeptOrphanSession {
 pub enum OrphanSessionKeepReason {
     Busy,
     Changed,
+    WorkerUnretired,
 }
 
 #[derive(Debug, Deserialize, Serialize)]

@@ -381,6 +381,16 @@ pub struct RetirementTarget {
     pub(crate) journalled: bool,
 }
 
+impl RetirementTarget {
+    pub fn is_unowned(&self) -> bool {
+        self.lease.is_none()
+            && self.identity.is_none()
+            && self.scopes.is_empty()
+            && matches!(self.prime, PrimeOwnership::NotPrime)
+            && !self.journalled
+    }
+}
+
 impl<S: BroadcastSink> Supervisor<S> {
     pub fn capture_handoff_retirement(
         &self,

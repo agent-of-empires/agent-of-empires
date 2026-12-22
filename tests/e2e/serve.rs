@@ -111,6 +111,7 @@ async fn orphan_cleanup_apply_refuses_wrong_epoch_and_never_expands_a_plan() {
             &OrphanSessionPlanBody {
                 profile: Some("default".into()),
                 prepare_apply: true,
+                offset: 0,
             },
             &info.epoch,
         )
@@ -119,8 +120,43 @@ async fn orphan_cleanup_apply_refuses_wrong_epoch_and_never_expands_a_plan() {
         .outcome;
     assert_eq!(plan.sessions.len(), 3);
 
+    let abandoned = sdk
+        .plan_orphan_sessions(
+            &OrphanSessionPlanBody {
+                profile: Some("default".into()),
+                prepare_apply: true,
+                offset: 0,
+            },
+            &info.epoch,
+        )
+        .await
+        .unwrap()
+        .outcome
+        .plan_id
+        .unwrap();
+    let mut discard = OrphanSessionApplyBody {
+        plan_id: abandoned,
+        discard: true,
+    };
+    assert!(sdk
+        .apply_orphan_session_plan(&discard, &info.epoch)
+        .await
+        .unwrap()
+        .outcome
+        .removed
+        .is_empty());
+    discard.discard = false;
+    assert!(matches!(
+        sdk.apply_orphan_session_plan(&discard, &info.epoch).await,
+        Err(DaemonClientError::Status {
+            code: Some(ApiErrorCode::StaleTarget),
+            ..
+        })
+    ));
+
     let body = OrphanSessionApplyBody {
         plan_id: plan.plan_id.unwrap(),
+        discard: false,
     };
     assert!(matches!(
         sdk.apply_orphan_session_plan(&body, "wrong-epoch").await,
@@ -187,6 +223,9 @@ fn orphan_cleanup_progresses_in_confirmed_batches() {
     let preview = h.run_cli_ok(&["worktree", "cleanup", "--sessions-only"]);
     assert!(preview.contains("Showing 512 of 513 orphaned Sessions"));
     assert!(!preview.contains("orphan-512"));
+    let later = h.run_cli_ok(&["worktree", "cleanup", "--sessions-only", "--offset", "512"]);
+    assert!(later.contains("orphan-512"));
+    assert!(!later.contains("orphan-000"));
     let result = h.run_cli_with_stdin(
         &["worktree", "cleanup", "--sessions-only", "--force"],
         "yes\n",

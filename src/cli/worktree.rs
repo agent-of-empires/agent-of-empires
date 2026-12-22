@@ -31,6 +31,10 @@ pub enum WorktreeCommands {
         #[arg(long)]
         sessions_only: bool,
 
+        /// Skip this many orphaned Session records before previewing a batch
+        #[arg(long, requires = "sessions_only")]
+        offset: Option<usize>,
+
         /// Ask for confirmation before removing eligible items (default is dry-run)
         #[arg(short = 'f', long = "force")]
         force: bool,
@@ -45,15 +49,17 @@ pub async fn run(profile: &str, command: WorktreeCommands) -> Result<()> {
         WorktreeCommands::Cleanup {
             force,
             sessions_only: false,
+            ..
         } => cleanup_orphaned(profile, force).await,
         WorktreeCommands::Cleanup {
             force,
             sessions_only: true,
-        } => cleanup_session_records(profile, force).await,
+            offset,
+        } => cleanup_session_records(profile, force, offset.unwrap_or_default()).await,
     }
 }
 
-async fn cleanup_session_records(profile: &str, force: bool) -> Result<()> {
+async fn cleanup_session_records(profile: &str, force: bool, offset: usize) -> Result<()> {
     use super::terminal_text;
     use crate::acp::client::HttpClient;
     use crate::daemon::{
@@ -80,6 +86,7 @@ async fn cleanup_session_records(profile: &str, force: bool) -> Result<()> {
             &OrphanSessionPlanBody {
                 profile: (!profile.is_empty()).then(|| profile.to_owned()),
                 prepare_apply: force,
+                offset,
             },
             &info.epoch,
         )
@@ -99,12 +106,15 @@ async fn cleanup_session_records(profile: &str, force: bool) -> Result<()> {
         println!("    Missing checkout: {}", terminal_text(&row.missing_path));
     }
     if plan.sessions.is_empty() {
-        println!("No orphaned Sessions found.");
+        println!(
+            "No orphaned Sessions at this offset ({} total).",
+            plan.total_candidates
+        );
         return Ok(());
     }
     if plan.sessions.len() < plan.total_candidates {
         println!(
-            "Showing {} of {} orphaned Sessions. Run cleanup again after removing this batch.",
+            "Showing {} of {} orphaned Sessions (offset {offset}). Use --offset to skip a busy batch.",
             plan.sessions.len(),
             plan.total_candidates
         );
@@ -122,13 +132,29 @@ async fn cleanup_session_records(profile: &str, force: bool) -> Result<()> {
     );
     io::stdout().flush()?;
     let mut response = String::new();
-    io::stdin().read_line(&mut response)?;
-    if !matches!(response.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+    let input = io::stdin().read_line(&mut response);
+    if input.is_err() || !matches!(response.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+        let _ = client
+            .apply_orphan_session_plan(
+                &OrphanSessionApplyBody {
+                    plan_id,
+                    discard: true,
+                },
+                &info.epoch,
+            )
+            .await;
+        input?;
         println!("Cleanup cancelled.");
         return Ok(());
     }
     let outcome = client
-        .apply_orphan_session_plan(&OrphanSessionApplyBody { plan_id }, &info.epoch)
+        .apply_orphan_session_plan(
+            &OrphanSessionApplyBody {
+                plan_id,
+                discard: false,
+            },
+            &info.epoch,
+        )
         .await
         .map_err(|error| match &error {
             DaemonClientError::Status {
@@ -158,6 +184,7 @@ async fn cleanup_session_records(profile: &str, force: bool) -> Result<()> {
         let reason = match row.reason {
             OrphanSessionKeepReason::Busy => "busy",
             OrphanSessionKeepReason::Changed => "no longer matches the preview",
+            OrphanSessionKeepReason::WorkerUnretired => "Worker retirement is not proven",
         };
         println!("Kept Session {}: {reason}", terminal_text(&row.id));
     }

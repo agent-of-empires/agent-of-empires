@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -111,6 +111,37 @@ impl RowIdentity {
     }
 }
 
+#[derive(Default)]
+struct Candidates {
+    rows: BTreeMap<String, RowIdentity>,
+    display: Vec<OrphanSessionCandidate>,
+    total: usize,
+}
+
+fn select_candidates(inventory: &[Instance], offset: usize) -> anyhow::Result<Candidates> {
+    let mut candidates = Candidates::default();
+    let mut seen = HashSet::with_capacity(inventory.len());
+    let now = Timestamp::now();
+    for row in inventory {
+        anyhow::ensure!(seen.insert(row.id.as_str()), "duplicate Session ID");
+        if !checked_orphaned_session(row, now)? {
+            continue;
+        }
+        candidates.total += 1;
+        if candidates.total <= offset || candidates.rows.len() == MAX_CANDIDATES {
+            continue;
+        }
+        let binding = RowIdentity::of(row).expect("orphaned rows have a checkout");
+        candidates.display.push(OrphanSessionCandidate {
+            id: row.id.clone(),
+            title: row.title.clone(),
+            missing_path: binding.missing_path.clone(),
+        });
+        candidates.rows.insert(row.id.clone(), binding);
+    }
+    Ok(candidates)
+}
+
 fn caller(
     headers: &HeaderMap,
     principal: Option<Extension<Principal>>,
@@ -204,33 +235,20 @@ pub(super) async fn plan_orphan_sessions(
         let _namespace = namespace;
         let storage = Storage::open_unwatched(&worker_profile)?;
         let identity = storage.bound_profile_identity()?;
-        let mut rows = BTreeMap::new();
-        let mut candidates = Vec::new();
-        let mut total_candidates = 0;
-        let now = Timestamp::now();
-        for row in storage.load_instances_complete()? {
-            if checked_orphaned_session(&row, now)? {
-                total_candidates += 1;
-                if rows.len() == MAX_CANDIDATES {
-                    continue;
-                }
-                let binding = RowIdentity::of(&row).expect("orphaned rows have a checkout");
-                candidates.push(OrphanSessionCandidate {
-                    id: row.id.clone(),
-                    title: row.title,
-                    missing_path: binding.missing_path.clone(),
-                });
-                anyhow::ensure!(
-                    rows.insert(row.id, binding).is_none(),
-                    "duplicate Session ID"
-                );
-            }
-        }
+        let candidates = select_candidates(&storage.load_instances_complete()?, body.offset)?;
         storage.verify_bound_profile()?;
-        Ok((identity, candidates, rows, total_candidates))
+        Ok((identity, candidates))
     })
     .await;
-    let Ok(Ok((identity, sessions, rows, total_candidates))) = result else {
+    let Ok(Ok((
+        identity,
+        Candidates {
+            rows,
+            display: sessions,
+            total: total_candidates,
+        },
+    ))) = result
+    else {
         return inventory_unavailable();
     };
     let Ok(snapshot) = state.runtime.publish(&state).await else {
@@ -300,6 +318,18 @@ pub(super) async fn apply_orphan_session_plan(
     else {
         return stale_plan();
     };
+    if body.discard {
+        let Ok(snapshot) = state.runtime.publish(&state).await else {
+            return inventory_unavailable();
+        };
+        return super::runtime::mutation_response(
+            &snapshot.value.cursor,
+            Json(OrphanSessionOutcome {
+                removed: Vec::new(),
+                kept: Vec::new(),
+            }),
+        );
+    }
     let namespace = state.profile_namespace.clone().read_owned().await;
     if *state.canonical_health.read().await != RuntimeHealth::Healthy {
         return inventory_unavailable();
@@ -401,10 +431,16 @@ fn apply(
     if plan.rows.is_empty() {
         return Ok(outcome);
     }
+    let _spawn_fences: Vec<_> = plan
+        .rows
+        .keys()
+        .map(|id| state.acp_supervisor.fence_spawn_admission(id))
+        .collect();
+    let mut unretired = HashSet::new();
     let result = store.commit(&mut |rows, _| {
         check_profile()?;
         let now = Timestamp::now();
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         for row in rows.iter() {
             let Some(expected) = plan.rows.get(&row.id) else {
                 continue;
@@ -418,7 +454,15 @@ fn apply(
                     anyhow::Error::from(error).context(crate::session::NativeStoreUnavailable)
                 })?
             {
-                outcome.removed.push(row.id.clone());
+                if state
+                    .acp_supervisor
+                    .capture_retirement(&row.id)
+                    .is_ok_and(|target| target.is_unowned())
+                {
+                    outcome.removed.push(row.id.clone());
+                } else {
+                    unretired.insert(row.id.clone());
+                }
             }
         }
         if outcome.removed.is_empty() {
@@ -436,8 +480,12 @@ fn apply(
     for id in plan.rows.into_keys() {
         if outcome.removed.binary_search(&id).is_err() {
             outcome.kept.push(KeptOrphanSession {
+                reason: if unretired.contains(&id) {
+                    Keep::WorkerUnretired
+                } else {
+                    Keep::Changed
+                },
                 id,
-                reason: Keep::Changed,
             });
         }
     }
@@ -447,6 +495,73 @@ fn apply(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn orphan(name: &str, path: &std::path::Path) -> Instance {
+        let mut row = Instance::new(name, path.to_str().unwrap());
+        row.worktree_info = Some(crate::session::WorktreeInfo {
+            branch: name.into(),
+            main_repo_path: path.parent().unwrap().to_string_lossy().into_owned(),
+            managed_by_aoe: true,
+            created_at: Timestamp::now(),
+            base_branch: None,
+        });
+        row
+    }
+
+    #[test]
+    fn preview_refuses_duplicate_id_after_the_batch_limit() {
+        let root = tempfile::tempdir().unwrap();
+        let missing = root.path().join("missing");
+        let mut rows: Vec<_> = (0..MAX_CANDIDATES)
+            .map(|i| orphan(&format!("row-{i}"), &missing))
+            .collect();
+        rows.push(rows[0].clone());
+        assert!(select_candidates(&rows, 0).is_err());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn apply_retains_an_orphan_with_a_worker_lease() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let root = tempfile::tempdir().unwrap();
+        let mut row = orphan("working", &root.path().join("missing"));
+        row.view = crate::session::View::Structured;
+        let id = row.id.clone();
+        let state =
+            super::super::test_support::build_native_test_app_state(vec![row.clone()]).await;
+        state.acp_supervisor.test_insert_worker(&id).await;
+        let outcome = tokio::task::spawn_blocking(move || {
+            let storage = Storage::open_unwatched("default").unwrap();
+            let outcome = apply(
+                &state,
+                Plan {
+                    caller: (Principal::LocalPeer { uid: 0 }, None, None),
+                    expires: Instant::now() + PLAN_TTL,
+                    profile: "default".into(),
+                    identity: storage.bound_profile_identity().unwrap(),
+                    rows: BTreeMap::from([(id.clone(), RowIdentity::of(&row).unwrap())]),
+                },
+                Vec::new(),
+            )
+            .unwrap();
+            assert!(storage
+                .load_instances_complete()
+                .unwrap()
+                .iter()
+                .any(|row| row.id == id));
+            outcome
+        })
+        .await
+        .unwrap();
+        assert!(outcome.removed.is_empty());
+        assert!(matches!(
+            outcome.kept.as_slice(),
+            [KeptOrphanSession {
+                reason: Keep::WorkerUnretired,
+                ..
+            }]
+        ));
+    }
 
     #[test]
     fn full_plan_cache_reclaims_callers_abandoned_preview_before_other_profiles() {
