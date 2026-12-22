@@ -158,6 +158,7 @@ mod tests {
             display_name: "P".into(),
             compat: Default::default(),
             adapter: None,
+            bundled: None,
         });
         assert!(in_proc_spec(&registry, "codex").is_none());
     }

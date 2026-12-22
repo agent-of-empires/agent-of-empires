@@ -1244,7 +1244,7 @@ impl<S: BroadcastSink> Drain<S> {
             )
             .await
             {
-                config.proxy = None;
+                super::launch::drop_failed_proxy(&mut config);
                 config.degraded = Some(name.clone());
                 // The adapter runs without the plugin's proxy, so it runs core's fields.
                 let (agent, profile, project) = (
@@ -1346,6 +1346,10 @@ impl<S: BroadcastSink> Drain<S> {
                         if let WorkerKind::Runner { spawn_config } = &mut handle.kind {
                             spawn_config.proxy.clone_from(&config.proxy);
                             spawn_config.degraded.clone_from(&config.degraded);
+                            spawn_config.spec.clone_from(&config.spec);
+                            spawn_config
+                                .adapter_compat
+                                .clone_from(&config.adapter_compat);
                         }
                         if let WorkerKind::Runner { spawn_config } = &mut handle.kind {
                             spawn_config.execution.clone_from(&config.execution);
@@ -5278,6 +5282,7 @@ exit 0
             display_name: "Fake".into(),
             compat: Default::default(),
             adapter: Default::default(),
+            bundled: None,
         });
         save_attested_test_record(id, 4343, 0);
         let lease = sup

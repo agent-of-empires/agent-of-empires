@@ -422,7 +422,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             )
             .await
             {
-                config.proxy = None;
+                drop_failed_proxy(&mut config);
                 config.degraded = Some(name.clone());
                 // The adapter runs without the plugin's proxy, so it runs core's fields.
                 config.execution = Some(crate::acp::agent_profiles::Execution {
@@ -1335,6 +1335,15 @@ pub(super) async fn neutral_boot_fallback(
     }
     lease.release_torn_down_runner();
     Some(proxy.display_name.clone())
+}
+
+/// Drop the failed proxy. A takeover's neutral boot runs the bundled agent's whole spec, without
+/// the plugin's adapter or the compat declared for it.
+pub(super) fn drop_failed_proxy(config: &mut SpawnConfig) {
+    if let Some(spec) = config.proxy.take().and_then(|proxy| proxy.bundled) {
+        config.spec = spec;
+        config.adapter_compat = None;
+    }
 }
 
 /// Keyed, so every re-assertion replaces the same notice.
@@ -5560,6 +5569,14 @@ time.sleep(60)
             display_name: "Fake".into(),
             compat: Default::default(),
             adapter: Default::default(),
+            bundled: Some(crate::acp::agent_registry::AgentSpec {
+                command: "bundled-acp".into(),
+                args: Vec::new(),
+                description: String::new(),
+                env_allowlist: None,
+                plugin_env: None,
+                plugin_adapter: None,
+            }),
         }
     }
 
@@ -5729,6 +5746,9 @@ time.sleep(60)
         assert!(configs[0].proxy.is_some() && configs[0].degraded.is_none());
         assert!(configs[1].proxy.is_none());
         assert_eq!(configs[1].degraded.as_deref(), Some("Fake"));
+        // A takeover boots the bundled agent's own spec, not the plugin's adapter.
+        assert_ne!(configs[0].spec.command, "bundled-acp");
+        assert_eq!(configs[1].spec.command, "bundled-acp");
         assert_eq!(degraded_notices(&events), ["Fake features unavailable"]);
         let at_launch = harness.signals_at_launch.lock().unwrap();
         assert!(at_launch[0].is_empty());

@@ -35,6 +35,10 @@ pub struct ProxySpec {
     /// `ExpectedAgent` policy; `None` keeps that policy.
     #[serde(default)]
     pub adapter: Option<DeclaredCompat>,
+    /// The spec of the bundled agent a takeover replaced, which its neutral boot launches in
+    /// place of the plugin's; `None` boots the plugin's adapter without the proxy.
+    #[serde(skip)]
+    pub bundled: Option<AgentSpec>,
 }
 
 #[derive(Debug, Clone)]
@@ -115,8 +119,8 @@ pub struct SpawnConfig {
     pub mcp_credentials: crate::acp::mcp_rewrite::McpCredentialEnv,
     /// Runner launches only; the in-proc stdio spawn never uses a proxy.
     pub proxy: Option<ProxySpec>,
-    /// The compat the plugin declared for the adapter. It outlives a `NeutralBoot` fallback
-    /// that drops `proxy`, so a raw relaunch is still held to the declared floors.
+    /// The compat the plugin declared for the adapter. A `NeutralBoot` fallback that keeps the
+    /// plugin's adapter keeps it, so a raw relaunch is still held to the declared floors.
     pub adapter_compat: Option<crate::acp::agent_compat::DeclaredCompat>,
     /// Display name of the proxy a `NeutralBoot` fallback dropped: the adapter
     /// runs raw under the neutral profile.

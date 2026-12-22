@@ -268,6 +268,7 @@ mod attach {
             display_name: "Fake".into(),
             compat: ProxyCompat::default(),
             adapter: Default::default(),
+            bundled: None,
         }
     }
 

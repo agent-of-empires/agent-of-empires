@@ -139,7 +139,7 @@ impl ResolvedAcpAgent {
 
     /// Resolve an approved plugin's `acp` part. `plugin_dir` is the install root the proxy
     /// must stay beneath. `bundled` is the built-in adapter the plugin takes over, which a
-    /// declaration without an `adapter` keeps wrapping.
+    /// declaration without an `adapter` keeps wrapping and a neutral boot launches.
     pub(crate) fn from_plugin(
         plugin_id: &str,
         plugin_dir: Option<&Path>,
@@ -219,6 +219,7 @@ impl ResolvedAcpAgent {
                     .map(DeclaredCompat::proxy_compat)
                     .unwrap_or_default(),
                 adapter: adapter_compat,
+                bundled: bundled.cloned(),
             }),
             unavailable: None,
             declared_profile: None,
