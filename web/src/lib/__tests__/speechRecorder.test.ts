@@ -13,16 +13,39 @@ afterEach(() => {
 });
 
 describe("a microphone that is open but dead, as an iPhone's can be after its first permission or a time in the background", () => {
-  type Kind = "sound" | "none" | "one zero block" | "one block" | "zeros" | "muted" | "ended" | "once resumed again";
+  type Kind =
+    | "sound"
+    | "none"
+    | "one zero block"
+    | "one block"
+    | "zeros"
+    | "muted"
+    | "ended"
+    | "once resumed again"
+    | "one block, then zeros"
+    | "ends before a word";
   /** How loud its blocks are; too quiet for a voice, where it is one block only. */
-  const LEVEL: Partial<Record<Kind, number>> = { zeros: 0, muted: 0, "one zero block": 0, "one block": 0.001 };
+  const LEVEL: Partial<Record<Kind, number>> = {
+    zeros: 0,
+    muted: 0,
+    "one zero block": 0,
+    "one block": 0.001,
+    "one block, then zeros": 0.001,
+    "ends before a word": 0.001,
+  };
   /** The microphone opened first, second and so on is of these kinds. */
   function phone(...kinds: Kind[]) {
     vi.useFakeTimers();
     const tracks: { stop: Mock }[] = [];
     const getUserMedia = vi.fn(async () => {
       const kind = kinds[tracks.length];
-      const track = { stop: vi.fn(), muted: kind === "muted", readyState: kind === "ended" ? "ended" : "live" };
+      const track = {
+        stop: vi.fn(),
+        muted: kind === "muted",
+        readyState: kind === "ended" ? "ended" : "live",
+        onended: () => {},
+      };
+      if (kind === "ends before a word") setTimeout(() => track.onended(), 500);
       tracks.push(track);
       return { getTracks: () => [track], getAudioTracks: () => [track] };
     });
@@ -55,10 +78,10 @@ describe("a microphone that is open but dead, as an iPhone's can be after its fi
           let sent = 0;
           setInterval(() => {
             if (kind === "none" || (kind === "once resumed again" && context.resumed < before + 2)) return;
-            if (kind!.startsWith("one") && sent++) return;
-            this.port.onmessage?.({
-              data: new Float32Array(2048).fill(LEVEL[kind!] ?? 0.2),
-            });
+            const first = !sent++;
+            if (!first && kind!.startsWith("one") && kind !== "one block, then zeros") return;
+            const level = !first && kind === "one block, then zeros" ? 0 : (LEVEL[kind!] ?? 0.2);
+            this.port.onmessage?.({ data: new Float32Array(2048).fill(level) });
           }, 43);
         }
       },
@@ -77,6 +100,8 @@ describe("a microphone that is open but dead, as an iPhone's can be after its fi
     ["none", 2],
     ["one zero block", 2],
     ["one block", 2],
+    ["one block, then zeros", 2],
+    ["ends before a word", 2],
     ["zeros", 2],
     ["muted", 2],
     ["ended", 2],

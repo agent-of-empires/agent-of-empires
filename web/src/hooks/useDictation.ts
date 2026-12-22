@@ -59,6 +59,8 @@ export function useDictation(
   const placed = useRef<Placed>({ before: "", draft: "", after: "" });
   // The recording or final text still waited for. Anything that answers for an earlier one is dropped.
   const attempt = useRef<object | null>(null);
+  /** It got no sound, and Try again would record: its words are still to come, for `unfinished`. */
+  const unheard = useRef(false);
   const final = useRef(false);
   /** The hints of the last start, for another one. */
   const wanted = useRef(hints);
@@ -79,13 +81,18 @@ export function useDictation(
     return { provider: connection?.provider ?? "none", live: !!connection?.live_drafts };
   };
 
+  /** Lets go of the recording once nothing can still use it. */
+  const forget = () => {
+    transcribe.current = null;
+    recorder.current = null;
+    unheard.current = false;
+  };
   /** Drops the recording, its final text and Try again: a cancelled recording cannot be finished. */
   const drop = () => {
     attempt.current = null;
     opening.current?.abort();
     recorder.current?.cancel();
-    recorder.current = null;
-    transcribe.current = null;
+    forget();
     setProblem(null);
     enter("idle");
   };
@@ -116,11 +123,6 @@ export function useDictation(
       after: /^[\p{L}\p{N}]/u.test(after) ? ` ${after}` : after,
     };
     show(settled);
-  };
-  /** Lets go of the recording once nothing can still use it. */
-  const forget = () => {
-    transcribe.current = null;
-    recorder.current = null;
   };
   const accepts = (text: string) => {
     const { before, draft, after } = placed.current;
@@ -180,8 +182,8 @@ export function useDictation(
   };
 
   const mute = (why: NoSound) => {
-    attempt.current = null;
     forget();
+    unheard.current = true;
     enter("idle");
     setProblem({ text: why.message, retry: true, anew: true });
   };
@@ -268,10 +270,11 @@ export function useDictation(
     latest: () => attempt.current,
     /** Whether there are words still to come: one is under way, or failed since `latest` and can be tried again. */
     unfinished: (latest: object | null) =>
-      now.current !== "idle" || (!!transcribe.current && attempt.current !== latest),
+      now.current !== "idle" || ((!!transcribe.current || unheard.current) && attempt.current !== latest),
     /** The text was sent: an old problem must not offer to write into the next one. */
     sent: () => {
       transcribe.current = null;
+      unheard.current = false;
       setProblem(null);
     },
     closeSetup: (connected: boolean) => {

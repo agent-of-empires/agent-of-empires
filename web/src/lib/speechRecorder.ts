@@ -265,11 +265,8 @@ export async function startRecorder(
   const blocks: Float32Array<ArrayBuffer>[] = [];
   const levels: number[] = [];
   let cutter = new PauseCutter();
-  /** Whether anything but zeros came. */
-  let alive = false;
-  /** When the microphone was opened, and when its last block came. */
-  let since = 0;
-  let last = 0;
+  /** When the microphone was opened, or last sent anything but zeros. */
+  let alive = 0;
   let open = true;
   let silent = false;
   /** The cut pieces in order; with a cloud provider they make the final text. */
@@ -356,6 +353,7 @@ export async function startRecorder(
   /** Opens the microphone anew once, in the same recording: nothing was heard in it yet, so nothing is lost. */
   let reviving = false;
   const revive = async () => {
+    if (reviving || !open) return;
     reviving = true;
     try {
       if (anew) throw new NoSound();
@@ -367,7 +365,6 @@ export async function startRecorder(
       perSecond = rate / BLOCK;
       blocks.length = 0;
       cutter = new PauseCutter();
-      alive = false;
       attach();
     } catch (e) {
       if (!open) return;
@@ -380,8 +377,7 @@ export async function startRecorder(
   const take = (data: Float32Array<ArrayBuffer>) => {
     if (!open) return;
     blocks.push(data);
-    alive ||= data.some(Boolean);
-    last = Date.now();
+    if (data.some(Boolean)) alive = Date.now();
     levels.push(loudness(data));
     if (cutter.push(levels.at(-1)!, 1 / perSecond)) cut = blocks.length;
     void draft();
@@ -389,16 +385,15 @@ export async function startRecorder(
     if (blocks.length >= LONGEST_S * perSecond) finish();
   };
   const attach = () => {
-    since = last = Date.now();
-    for (const track of stream!.getAudioTracks()) track.onended = finish;
+    alive = Date.now();
+    for (const track of stream!.getAudioTracks()) track.onended = () => (cutter.heard ? finish() : void revive());
     node.port.onmessage = ({ data }: MessageEvent<Float32Array<ArrayBuffer>>) => take(data);
     early.forEach(take);
   };
   attach();
   // By the clock, since a dead microphone may send no block to notice it by.
   const watch = setInterval(() => {
-    const dead = Date.now() - (alive ? last : since) >= DEAD_MS[anew ? 1 : 0];
-    if (dead && !cutter.heard && !reviving) void revive();
+    if (!cutter.heard && Date.now() - alive >= DEAD_MS[anew ? 1 : 0]) void revive();
   }, 250);
 
   return {
