@@ -4,6 +4,7 @@
     python3 .github/scripts/check-pin-pr.py --pr <number> --sha <head> --repo <owner/repo> --recompute <aoe-featured-pins>
     python3 .github/scripts/check-pin-pr.py --pr <number> --sha <head> --repo <owner/repo> --author <login>
     python3 .github/scripts/check-pin-pr.py --ineligible <plugin id>
+    python3 .github/scripts/check-pin-pr.py --same-entry <plugin id> <index> <index>
     python3 .github/scripts/check-pin-pr.py --self-test
 
 Exit 0: it may merge. 2: not yet (checks still running, or a draft). 1: never
@@ -28,7 +29,8 @@ merges itself.
 
 `--ineligible` prints the tags of the unpinned releases the merge would refuse,
 from the index and history checked out here, so the publisher leaves them out
-and they do not hold back the releases around them.
+and they do not hold back the releases around them. `--same-entry` exits 0 when
+two index files hold the same entry for the plugin.
 """
 import argparse
 import json
@@ -160,13 +162,14 @@ def mismatched(added, head, recomputed):
     return [v for v in added if recomputed.get(v) != head[v]]
 
 
-def recompute(tool, base_text, plugin):
-    """The plugin's versions after aoe-featured-pins pins its releases onto main's index."""
+def recompute(tool, base_text, plugin, exclude):
+    """The plugin's versions after aoe-featured-pins pins its releases, bar the tags in `exclude`, onto main's index."""
     with tempfile.TemporaryDirectory() as d:
         index = Path(d) / "featured.toml"
         index.write_text(base_text)
         # A release it fails to hash is left out, so its pin does not match.
-        subprocess.run([tool, "--index", str(index), "--only", plugin], check=False)
+        skip = [arg for tag in exclude for arg in ("--exclude", tag)]
+        subprocess.run([tool, "--index", str(index), "--only", plugin, *skip], check=False)
         return tomllib.loads(index.read_text())["plugins"][plugin].get("versions", {})
 
 
@@ -206,10 +209,13 @@ def stable_tags(source):
 def ineligible(source, branch, tags, past):
     """{tag: why} for the release tags of `source` that only a maintainer may pin."""
     why = {}
+    named = [t.removeprefix("v") for t in tags]
     for tag in tags:
         ref = urllib.parse.quote(tag, safe="")
         if tag.removeprefix("v") in past:
             why[tag] = "was pinned before and removed from main"
+        elif named.count(tag.removeprefix("v")) > 1:
+            why[tag] = "is one of two tags for its version"
         # A same-named branch wins over the tag, in the compare below and in the clone that is hashed.
         elif any(r["ref"] == f"refs/heads/{tag}" for r in api(f"repos/{source}/git/matching-refs/heads/{ref}")):
             why[tag] = "shares its name with a branch"
@@ -274,7 +280,8 @@ def decide(repo, number, sha, author=None, tool=None, past=lambda plugin: set())
     if table(main_text, plugin) != table(base_text, plugin):
         return 1, f"{plugin} changed on main since the branch was cut"
     source = tomllib.loads(main_text)["plugins"][plugin]["source"][len("gh:"):].split("@")[0]
-    tags = [t for t in stable_tags(source) if t.removeprefix("v") in added]
+    published = stable_tags(source)
+    tags = [t for t in published if t.removeprefix("v") in added]
     missing = [v for v in added if v not in {t.removeprefix("v") for t in tags}]
     if missing:
         return 1, f"{', '.join(missing)} is not a published release of {source}"
@@ -305,7 +312,10 @@ def decide(repo, number, sha, author=None, tool=None, past=lambda plugin: set())
             return 1, why
     if tool:
         head = tomllib.loads(raw(repo, sha))["plugins"][plugin]["versions"]
-        wrong = mismatched(added, head, recompute(tool, main_text, plugin))
+        # The releases the publisher left out stay out here too: one that fails to hash stops the ones above it.
+        pinned = tomllib.loads(main_text)["plugins"][plugin].get("versions", {})
+        others = [t for t in unpinned(pinned, published) if t not in tags]
+        wrong = mismatched(added, head, recompute(tool, main_text, plugin, others))
         if wrong:
             return 1, f"{', '.join(wrong)} does not hash to the pinned tree"
     return 0, f"pins {', '.join(added)} of {plugin}"
@@ -385,17 +395,20 @@ def self_test():
         ("a tag off the plugin's main", base, added, tag, "v1.1.0 is not on main"),
         ("a branch named like the tag", base, added, tag, "shares its name with a branch"),
         ("a pin that main withdrew", base, added, tag, "was pinned before and removed"),
+        ("two tags for one version", base, added, tag, "is one of two tags"),
         ("a plugin repository with no rules", base, added, tag, "does not require an approval"),
         ("a rule that asks for no approval", base, added, tag, "does not require an approval"),
     ]
     review = lambda count: [{"type": "deletion"}, {"type": "pull_request", "parameters": {"required_approving_review_count": count}}]
-    real = api, raw
+    real, head_hash = (api, raw, recompute), "sha256:" + "b" * 64
     for name, main_text, head_text, tag, want in prs:
         a, ref = "repos/agent-of-empires/plugin-a", urllib.parse.quote(tag, safe="")
         responses = {
             "repos/o/r/pulls/1": pr, "repos/o/r/pulls/1/files": [{"filename": INDEX}],
             "repos/o/r/compare/main...s1": {"merge_base_commit": {"sha": "b1"}, "base_commit": {"sha": "m1"}},
-            a: {"default_branch": "main"}, f"{a}/releases": [{"tag_name": tag, "draft": False, "prerelease": False}],
+            a: {"default_branch": "main"}, f"{a}/releases": [
+                {"tag_name": t, "draft": False, "prerelease": False}
+                for t in ([tag, "1.1.0"] if name == "two tags for one version" else [tag, "v1.2.0"])],
             f"{a}/rules/branches/main": {"a plugin repository with no rules": [], "a rule that asks for no approval": review(0)}.get(name, review(1)),
             # The endpoint matches by prefix, so a longer branch name is always there.
             f"{a}/git/matching-refs/heads/{ref}": [
@@ -408,11 +421,13 @@ def self_test():
         globals()["api"] = lambda path, paginate=True: (lambda v: v if isinstance(v, list) else [v])(responses[path])
         globals()["raw"] = lambda repo, ref: texts[ref]
         try:
-            code, why = decide("o/r", 1, "s1", past=lambda plugin: {"1.1.0"} if name == "a pin that main withdrew" else {"1.0.0"})
+            globals()["recompute"] = lambda tool, text, plugin, exclude: {"1.1.0": head_hash} if exclude == ["v1.2.0"] else {}
+            code, why = decide("o/r", 1, "s1", tool="tool" if tag == "v1.1.0" else None,
+                               past=lambda plugin: {"1.1.0"} if name == "a pin that main withdrew" else {"1.0.0"})
         except KeyError as e:
             code, why = None, f"asked for {e}"
         finally:
-            globals()["api"], globals()["raw"] = real
+            globals()["api"], globals()["raw"], globals()["recompute"] = real
         if code != (0 if want.startswith("pins") else 1) or want not in why:
             bad.append(f"{name}: {code} {why}")
     with tempfile.TemporaryDirectory() as d:
@@ -470,11 +485,15 @@ def main():
     p.add_argument("--author")
     p.add_argument("--recompute", metavar="AOE_FEATURED_PINS")
     p.add_argument("--ineligible", metavar="PLUGIN_ID")
+    p.add_argument("--same-entry", nargs=3, metavar=("PLUGIN_ID", "INDEX", "INDEX"))
     a = p.parse_args()
     if a.self_test:
         return self_test()
     if a.ineligible:
         return list_ineligible(a.ineligible)
+    if a.same_entry:
+        plugin, one, other = a.same_entry
+        return 0 if carries(Path(one).read_text(), Path(other).read_text(), plugin) else 1
     if bool(a.author) == bool(a.recompute):
         p.error("give one of --author and --recompute")
     # The merge job has no history, and needs none: a pin withdrawn since the first job changed main's

@@ -30,9 +30,9 @@ The hash records which tree an install must match; it is not itself the review. 
 
 To withdraw a pin, remove it from `plugins/featured.toml` on `main`. The history keeps it, so the workflow does not propose that version again, and only a reviewed PR that adds it by hand brings it back. The workflow also leaves out a release whose tag is off the default branch or shares its name with a branch, so it does not hold back the releases around it; the `pin` job warns about each one.
 
-The merge uses the RELEASE_TOKEN user's ruleset bypass, so GitHub's approval, merge queue and required-check gates do not apply to it. The merge job reads the draft state, the reviews and the required checks itself, seconds before it merges, and it runs as soon as the last required check finishes. To hold a PR and read each tree, diffed against that plugin's previously pinned release, mark it draft or request changes before then. A hold, a check rerun, or a change to the required checks or to that plugin's entry on `main` after that read does not stop the merge.
+The merge uses the RELEASE_TOKEN user's ruleset bypass, so GitHub's approval, merge queue and required-check gates do not apply to it. The merge job reads the draft state, the reviews and the required checks itself, seconds before it merges, and it runs as soon as the last required check finishes. To hold a PR and read each tree, diffed against that plugin's previously pinned release, mark it draft or request changes before then; closing it rejects that pin set until a newer release or an edit of the entry. A hold, a check rerun, or a change to the required checks or to that plugin's entry on `main` after that read does not stop the merge.
 
-Run `cargo run -p aoe-featured-pins` locally to see what it would add, or `cargo run -p aoe-featured-pins -- --only <plugin id>` for one plugin.
+Run `cargo run -p aoe-featured-pins` locally to see what it would add, or `cargo run -p aoe-featured-pins -- --only <plugin id>` for one plugin. It does not leave out withdrawn or ineligible releases by itself; `python3 .github/scripts/check-pin-pr.py --ineligible <plugin id>` names them, and `--exclude <tag>` skips one.
 
 ## Rebuilding an existing tag
 

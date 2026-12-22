@@ -23,8 +23,12 @@ on:
 permissions:
   contents: read
 
+# A run for any other branch gets its own group: GitHub keeps one waiting run per
+# group, so it would otherwise replace a pin PR's.
 concurrency:
-  group: featured-pin-merge
+  group: >-
+    ${{ (github.event_name != 'workflow_run' || startsWith(github.event.workflow_run.head_branch, 'featured-pin/'))
+    && 'featured-pin-merge' || github.run_id }}
   cancel-in-progress: false
 
 jobs:
