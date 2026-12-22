@@ -8,7 +8,7 @@ A manifest carries two independent version axes.
 
 | Key | Meaning |
 |---|---|
-| `api_version` | The manifest *schema* version. The current schema is `75`. The host rejects a manifest whose `api_version` is newer than it supports. |
+| `api_version` | The manifest *schema* version. The current schema is `74`. The host rejects a manifest whose `api_version` is newer than it supports. |
 | `aoe_version` | A semver requirement on the *host app* version, e.g. `">=1.11.0, <2.0.0"`. The host refuses to install, and skips loading, a plugin whose requirement excludes the running version. Optional; requires `api_version >= 4`. |
 
 Each key below notes the `api_version` it needs. Target the newest schema your plugin uses, and set `aoe_version` to the host range you have tested.
@@ -23,7 +23,7 @@ Schema 45 adds the page bridge method `openUrl`. The dashboard does not read the
 id = "dev.example.my-plugin"
 name = "My Plugin"
 version = "0.1.0"
-api_version = 75
+api_version = 74
 aoe_version = ">=1.11.0, <2.0.0"
 description = "What the plugin does."
 capabilities = ["runtime.worker"]
@@ -34,7 +34,7 @@ capabilities = ["runtime.worker"]
 | `id` | string | yes | Plugin id (see [Plugin id](#plugin-id)). Namespaces config, events, and action names. |
 | `name` | string | yes | Human-readable display name. |
 | `version` | string | yes | Semantic version of the plugin. |
-| `api_version` | integer | yes | Manifest schema version, `1` to `75`. |
+| `api_version` | integer | yes | Manifest schema version, `1` to `74`. |
 | `description` | string | no | Shown in plugin listings. Defaults to empty. |
 | `aoe_version` | string | no | Host-app semver requirement. Requires `api_version >= 4`. |
 | `capabilities` | array of string | no | Runtime grants the worker needs (see [Capabilities](#capabilities)). A manifest with `[runtime]` must declare `runtime.worker`. Static contributions need none; provider-native agent status and replies require `session.integration`. |
@@ -455,7 +455,7 @@ Capabilities gate plugin resource access and host interactions. They are prompte
 | `session.transcript.read` | Reading agent text from **any** session via `sessions.last_turn.get`: a structured session's own turns, and the turns a pane session's plugin provides. Transcript content is sensitive, so this is a separate grant, never implied by `session.read` or `session.message` (`api_version >= 32`). |
 | `session.transcript.provide` | Recording the turns of a **pane** session's agent through `sessions.transcript.append`, so a Client can read them as cards. A write grant, distinct from `session.transcript.read`, and never implied by it (`api_version >= 47`). See [Providing a pane transcript](#providing-a-pane-transcript). |
 | `acp.agent.provide` | Supplying an agent's ACP adapter and proxy through an `[[agent_integrations]]` `acp` table (`api_version >= 37`). The proxy runs as the user and receives the declared environment variables. See [ACP agent contribution](#acp-agent-contribution-api-37). |
-| `speech.input` | Letting the user dictate into a page, through the user's Speech server (`api_version >= 75`). The page gets the text, never the sound. For ease of use the approval is all it needs: while it is open it can record without asking again or a press, and only the browser's own sign says so for certain. See [Dictation](#dictation). |
+| `speech.input` | Letting the user dictate into a page, through the user's Speech server (`api_version >= 74`). The page gets the text, never the sound. For ease of use the approval is all it needs: while it is open it can record without asking again or a press, and only the browser's own sign says so for certain. See [Dictation](#dictation). |
 
 A capability this host version does not recognize is rejected, not granted.
 
@@ -1286,7 +1286,7 @@ Put `<script src="/plugin-page-bridge.js"></script>` before the page's own scrip
 
 ##### Dictation
 
-A page whose plugin declares `speech.input` (`api_version >= 75`) can let the user dictate. The dashboard records and sends the sound to the user's Speech server; the page gets the text and never the sound. Offer it while `context` has `speech: true`. Call `speech.start` right when the user presses your button: iPhones start a recording only from a tap, and the dashboard asks nothing more. The dashboard shows nothing of the recording: draw it in your text field, with Cancel and Stop. Without a Speech server, `speech.start` opens the dashboard's form for one and the recording ends as `cancelled`; if the dashboard finds out only at the end, the recording ends as `failed` and can be retried.
+A page whose plugin declares `speech.input` (`api_version >= 74`) can let the user dictate. The dashboard records and sends the sound to the user's Speech server; the page gets the text and never the sound. Offer it while `context` has `speech: true`. Call `speech.start` right when the user presses your button: iPhones start a recording only from a tap, and the dashboard asks nothing more. The dashboard shows nothing of the recording: draw it in your text field, with Cancel and Stop. Without a Speech server, `speech.start` opens the dashboard's form for one and the recording ends as `cancelled`; if the dashboard finds out only at the end, the recording ends as `failed` and can be retried.
 
 After `speech.start`, `speech` pushes `{ "id", "state", "text", "settled", "silent"?, "message"?, "retry"? }`:
 

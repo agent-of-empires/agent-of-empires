@@ -3634,8 +3634,8 @@ impl PluginManifest {
             .any(|c| c.as_str() == "speech.input")
         {
             check(
-                self.api_version >= 75,
-                "the speech.input capability requires api_version >= 75".into(),
+                self.api_version >= 74,
+                "the speech.input capability requires api_version >= 74".into(),
             );
         }
         if self.api_version < 29 {
