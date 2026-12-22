@@ -6,8 +6,8 @@ export const fakeAudio = {
   played: [] as { sound: string; gain: number }[],
   /** Sounds decoded so far: a load that finished, whether or not it then played. */
   decoded: 0,
-  /** Contexts closed so far. */
-  closed: 0,
+  /** What the contexts were told so far, in order. */
+  steps: [] as string[],
   state: "running" as AudioContextState,
   /** Whether `resume` starts the context, as after a gesture; otherwise it never settles. */
   resumable: true,
@@ -22,17 +22,23 @@ class FakeAudioContext {
     return fakeAudio.state;
   }
   resume(): Promise<void> {
+    fakeAudio.steps.push("resume");
     if (!fakeAudio.resumable) return new Promise(() => {});
     fakeAudio.state = "running";
     return Promise.resolve();
   }
   close(): Promise<void> {
-    fakeAudio.closed++;
+    fakeAudio.steps.push("close");
+    return Promise.resolve();
+  }
+  suspend(): Promise<void> {
+    fakeAudio.steps.push("suspend");
+    fakeAudio.state = "suspended";
     return Promise.resolve();
   }
   decodeAudioData(bytes: ArrayBuffer) {
     fakeAudio.decoded++;
-    return Promise.resolve({ sound: new TextDecoder().decode(bytes) });
+    return Promise.resolve({ sound: new TextDecoder().decode(bytes), duration: 1 });
   }
   createGain() {
     return { gain: { value: 1 }, connect: () => {} };
@@ -56,7 +62,7 @@ class FakeAudioContext {
 export function installFakeAudioContext(): void {
   fakeAudio.played = [];
   fakeAudio.decoded = 0;
-  fakeAudio.closed = 0;
+  fakeAudio.steps = [];
   fakeAudio.state = "running";
   fakeAudio.resumable = true;
   vi.stubGlobal("AudioContext", FakeAudioContext);
