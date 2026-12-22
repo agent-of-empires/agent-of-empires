@@ -1446,7 +1446,7 @@ fn set_in_slot(inst: &mut crate::session::Instance, plugin_id: &str, key: &str, 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn ctx(caps: &[&str]) -> PluginRpcContext {
@@ -1460,7 +1460,7 @@ mod tests {
         }
     }
 
-    fn state(dir: &std::path::Path) -> HostApiState {
+    pub(crate) fn state(dir: &std::path::Path) -> HostApiState {
         HostApiState::open(&dir.join("plugin_events.db"), "default", 100).unwrap()
     }
 
@@ -2401,7 +2401,7 @@ mod tests {
         install_capture_plugin_at(plugin_id, tool, 22);
     }
 
-    fn install_capture_plugin_at(plugin_id: &str, tool: &str, api_version: u32) {
+    pub(crate) fn install_capture_plugin_at(plugin_id: &str, tool: &str, api_version: u32) {
         let launch = |preassign: bool| {
             if api_version < 62 {
                 return String::new();
@@ -2655,7 +2655,11 @@ method = "{tool}.session_id"
     }
 
     /// A stopped row whose launch `launch-1` minted `minted` and left it reserved.
-    fn seed_reserved(cwd: &std::path::Path, tool: &str, status: crate::session::Status) -> String {
+    pub(crate) fn seed_reserved(
+        cwd: &std::path::Path,
+        tool: &str,
+        status: crate::session::Status,
+    ) -> String {
         seed_row(cwd, tool, &|inst| {
             let binding = crate::session::ExecutionBinding {
                 agent: tool.into(),
@@ -2713,7 +2717,7 @@ method = "{tool}.session_id"
             .unwrap();
     }
 
-    fn report(
+    pub(crate) fn report(
         state: &HostApiState,
         id: &str,
         launch: &str,

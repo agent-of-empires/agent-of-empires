@@ -1603,7 +1603,40 @@ fn attested_default_store(
 
 #[cfg(test)]
 mod tests {
+    use super::super::execution::{ExecutionBinding, NativeAgent, NativeExecution};
     use super::*;
+
+    fn restart_execution(binding: ExecutionBinding, launch_id: &str) -> NativeExecution {
+        let cwd = binding.cwd.clone();
+        NativeExecution {
+            agent: NativeAgent::Builtin(crate::agents::get_agent("claude").unwrap()),
+            binding,
+            routing: Vec::new(),
+            case_insensitive_routing: &[],
+            omp: None,
+            inputs: super::super::execution::NativeLaunchInputs {
+                launch_id: launch_id.into(),
+                environment: Default::default(),
+                raw_environment: Vec::new(),
+                cwd,
+                profile: "default".into(),
+                container: None,
+                docker_env: None,
+                pane_env: Vec::new(),
+                identity_extension: None,
+            },
+            program: "claude".into(),
+            capture: None,
+            pi_transcript_path: None,
+            namespace_arguments: Vec::new(),
+            target_session_id: None,
+            resolved_target_session_id: None,
+            pi_pinnable: false,
+            opencode_preassign: false,
+            opencode_schema: None,
+            store_override: None,
+        }
+    }
 
     /// Each launch replaces the sandbox launch record: a launch with no execution stores its own, and one
     /// that brings none (an execution, or a capture that failed) leaves none behind.
@@ -1650,7 +1683,7 @@ mod tests {
     /// The launch that restarts a reported-absent observed id is the one a second absence report names.
     #[test]
     fn a_reported_absent_observed_id_is_minted_by_its_restarting_launch() {
-        use super::super::execution::{ExecutionBinding, NativeAgent, NativeExecution};
+        use super::super::execution::ExecutionBinding;
         let cwd = std::path::PathBuf::from("/tmp");
         let mut inst = Instance::new("restart", "/tmp");
         inst.tool = "claude".into();
@@ -1659,7 +1692,7 @@ mod tests {
             agent: "claude".into(),
             stores: Vec::new(),
             configuration: Vec::new(),
-            cwd: cwd.clone(),
+            cwd,
             cwd_filesystem: "host".into(),
             filesystem: "host".into(),
             exported_default_store: None,
@@ -1679,34 +1712,7 @@ mod tests {
             launch_id: "launch-1".into(),
             confirmed: true,
         });
-        let execution = NativeExecution {
-            agent: NativeAgent::Builtin(crate::agents::get_agent("claude").unwrap()),
-            binding,
-            routing: Vec::new(),
-            case_insensitive_routing: &[],
-            omp: None,
-            inputs: super::super::execution::NativeLaunchInputs {
-                launch_id: "launch-2".into(),
-                environment: Default::default(),
-                raw_environment: Vec::new(),
-                cwd,
-                profile: "default".into(),
-                container: None,
-                docker_env: None,
-                pane_env: Vec::new(),
-                identity_extension: None,
-            },
-            program: "claude".into(),
-            capture: None,
-            pi_transcript_path: None,
-            namespace_arguments: Vec::new(),
-            target_session_id: None,
-            resolved_target_session_id: None,
-            pi_pinnable: false,
-            opencode_preassign: false,
-            opencode_schema: None,
-            store_override: None,
-        };
+        let execution = restart_execution(binding, "launch-2");
         let mut prepared = PreparedLaunch {
             command: None,
             is_existing: false,
@@ -1729,6 +1735,88 @@ mod tests {
             (minted.launch_id.as_str(), minted.confirmed),
             ("launch-2", false)
         );
+    }
+
+    /// An accepted absence report survives reload, makes the next launch start the same id fresh, and
+    /// is consumed by the commit that publishes that launch, whose own absence is then reportable.
+    #[test]
+    #[serial_test::serial]
+    fn an_accepted_absence_report_is_consumed_by_the_next_launchs_publication() {
+        use crate::plugin::host_api::tests::{
+            install_capture_plugin_at, report, seed_reserved, state,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir_at(tmp.path());
+        install_capture_plugin_at("acme.capture", "capture-helper", 77);
+        let state = state(tmp.path());
+        let id = seed_reserved(
+            tmp.path(),
+            "capture-helper",
+            crate::session::Status::Stopped,
+        );
+        let storage = crate::session::Storage::new_unwatched("default").unwrap();
+        let load = || {
+            storage
+                .load()
+                .unwrap()
+                .into_iter()
+                .find(|inst| inst.id == id)
+                .unwrap()
+        };
+        let applied = serde_json::json!({ "applied": true });
+
+        assert_eq!(report(&state, &id, "launch-1", false).unwrap(), applied);
+        let mut inst = load();
+        let pin = inst.unwritten_pin.clone().unwrap();
+        assert_eq!(
+            (pin.session_id.as_str(), pin.launch_id.as_str()),
+            ("minted", "launch-1")
+        );
+
+        let binding = inst.active_execution.as_ref().unwrap().binding.clone();
+        let execution = restart_execution(binding, "launch-2");
+        let expected = inst.conversation_state();
+        assert_eq!(
+            inst.acquire_session_id_with(Some(&execution), &|_| None),
+            (Some("minted".into()), false),
+            "the reported id starts a new session under the same id"
+        );
+        let mut prepared = PreparedLaunch {
+            command: None,
+            is_existing: false,
+            omp_capture_plan: None,
+            fork_mints_child: false,
+            fork_child_capturable: false,
+            launch_env: Default::default(),
+            expected_conversation: expected.clone(),
+            sandbox_context_reset: None,
+            canonical_conversation: None,
+            expected_prior_omp_generation: None,
+            execution: Some(execution),
+            sandbox_launch: None,
+            launch_declaration: None,
+            require_conversation_publication: false,
+        };
+        inst.apply_prepared_launch_state(&mut prepared, None);
+        assert!(inst.unwritten_pin.is_some(), "memory only until the commit");
+        assert_eq!(
+            inst.persist_session_id_with_storage(&storage, &expected),
+            SidPersistOutcome::Published
+        );
+
+        let published = load();
+        assert!(published.unwritten_pin.is_none());
+        let minted = published.minted_launch.unwrap();
+        assert_eq!(
+            (minted.launch_id.as_str(), minted.confirmed),
+            ("launch-2", false)
+        );
+        assert_eq!(
+            report(&state, &id, "launch-1", false).unwrap(),
+            serde_json::json!({ "applied": false, "reason": "stale" })
+        );
+        assert_eq!(report(&state, &id, "launch-2", false).unwrap(), applied);
     }
 
     /// A launch replaces the process whose hooks wrote `status`, so that value must not be served
