@@ -189,7 +189,7 @@ async fn cleanup_session_records(profile: &str, force: bool, offset: usize) -> R
             OrphanSessionKeepReason::WorkerUnretired => "Worker retirement is not proven",
             OrphanSessionKeepReason::TerminalUnretired => "Terminal retirement is not proven",
             OrphanSessionKeepReason::HistoryRetained => {
-                "Session history exists or could not be checked; use normal purge"
+                "Conversation binding or history exists or could not be checked; use normal purge"
             }
         };
         println!("Kept Session {}: {reason}", terminal_text(&row.id));

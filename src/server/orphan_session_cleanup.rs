@@ -394,7 +394,7 @@ fn retained_resources(
     {
         return Some(Keep::WorkerUnretired);
     }
-    if row.terminal_scopes.as_ref().is_some_and(|scopes| {
+    if row.terminal_scopes.as_ref().is_none_or(|scopes| {
         scopes.iter().any(|scope| {
             !matches!(
                 scope,
@@ -404,10 +404,12 @@ fn retained_resources(
     }) {
         return Some(Keep::TerminalUnretired);
     }
-    if !state
-        .acp_event_store
-        .highest_seq_checked(&row.id)
-        .is_ok_and(|seq| seq == 0)
+    if row.agent_session_id.is_some()
+        || row.agent_session_binding.is_some()
+        || !state
+            .acp_event_store
+            .highest_seq_checked(&row.id)
+            .is_ok_and(|seq| seq == 0)
     {
         return Some(Keep::HistoryRetained);
     }
@@ -600,12 +602,21 @@ mod tests {
         row.view = crate::session::View::Terminal;
         let state =
             super::super::test_support::build_native_test_app_state(vec![row.clone()]).await;
-        let live_name = crate::tmux::Session::generate_name(&row.id, "old title");
-        let live = crate::tmux::LiveSessionSnapshot::from_parts(Some(vec![live_name]), None);
         let empty = crate::tmux::LiveSessionSnapshot::from_parts(Some(Vec::new()), None);
-
+        for name in [
+            crate::tmux::Session::generate_name(&row.id, "old title"),
+            crate::tmux::TerminalSession::generate_name_indexed(&row.id, "old title", 2),
+            crate::tmux::ContainerTerminalSession::generate_name_indexed(&row.id, "old title", 1),
+        ] {
+            let live = crate::tmux::LiveSessionSnapshot::from_parts(Some(vec![name]), None);
+            assert!(matches!(
+                retained_resources(&state, &live, &row),
+                Some(Keep::TerminalUnretired)
+            ));
+        }
+        row.terminal_scopes = None;
         assert!(matches!(
-            retained_resources(&state, &live, &row),
+            retained_resources(&state, &empty, &row),
             Some(Keep::TerminalUnretired)
         ));
         row.terminal_scopes = Some(vec![
@@ -619,6 +630,12 @@ mod tests {
             crate::process::worker_registry::ScopeOwnership::Unscoped,
         ]);
         assert!(retained_resources(&state, &empty, &row).is_none());
+        row.agent_session_id = Some("native-conversation".into());
+        assert!(matches!(
+            retained_resources(&state, &empty, &row),
+            Some(Keep::HistoryRetained)
+        ));
+        row.agent_session_id = None;
         state
             .acp_event_store
             .record(&row.id, 1, &crate::acp::Event::SessionCleared)
