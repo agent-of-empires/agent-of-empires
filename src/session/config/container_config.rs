@@ -859,7 +859,7 @@ fn rewrite_home_paths(
             }
             Ok(Edited::Contended) => {
                 tracing::warn!(target: "session.profile", file = %file,
-                    "File kept changing during the home-path rewrite; it may hold the rewrite of an older version");
+                    "File kept changing during the home-path rewrite; it keeps the latest bytes, rewritten at the next seed");
             }
             Err(e) => {
                 tracing::warn!(target: "session.profile", file = %file, error = %e, "Failed to rewrite file");

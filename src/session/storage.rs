@@ -420,7 +420,7 @@ pub(crate) enum Edited {
     Oversized,
     Unchanged,
     Written,
-    /// The file kept changing; it may hold an edit of an older version.
+    /// The file kept changing; it holds the latest bytes seen, unedited.
     Contended,
 }
 
@@ -492,6 +492,35 @@ fn edit_file_no_follow_with(
         }))
     };
 
+    // Replaces the file `expected` describes, `None` when the path no longer
+    // names it with those bytes.
+    let mut publish = |dir: &std::os::fd::OwnedFd,
+                       name: &std::ffi::OsString,
+                       content: Vec<u8>,
+                       mode: Mode,
+                       expected: &Held|
+     -> Result<Option<Held>> {
+        let (tmp_name, tmp) = create_anchored_temp(dir, name, &content, mode)?;
+        let named = fstatat(dir, name.as_os_str(), AtFlags::AT_SYMLINK_NOFOLLOW)
+            .is_ok_and(|stat| stat.st_dev == expected.device && stat.st_ino == expected.inode);
+        if !named || !unchanged(expected) {
+            let _ = unlinkat(dir, tmp_name.as_str(), UnlinkatFlags::NoRemoveDir);
+            return Ok(None);
+        }
+        before_rename();
+        if let Err(e) = renameat(dir, tmp_name.as_str(), dir, name.as_os_str()) {
+            let _ = unlinkat(dir, tmp_name.as_str(), UnlinkatFlags::NoRemoveDir);
+            return Err(e.into());
+        }
+        let stat = fstat(&tmp)?;
+        Ok(Some(Held {
+            file: tmp,
+            device: stat.st_dev,
+            inode: stat.st_ino,
+            bytes: content,
+        }))
+    };
+
     let Some((mut dir, name, mut source)) = open()? else {
         return Ok(Edited::Missing);
     };
@@ -511,33 +540,23 @@ fn edit_file_no_follow_with(
             Ok(None) if !stale => return Ok(Edited::Unchanged),
             Ok(None) => source.bytes.clone(),
             // A torn write must not replace even a stale publish.
-            Err(_) if stale => return Ok(Edited::Contended),
+            Err(_) if stale => break,
             Err(e) => return Err(e),
         };
         let mode = Mode::from_bits_truncate((source.file.metadata()?.mode() & 0o777) as _);
-        let (tmp_name, tmp) = create_anchored_temp(&dir, &name, &content, mode)?;
-        let expected = occupant.as_ref().unwrap_or(&source);
-        let named = fstatat(&dir, name.as_os_str(), AtFlags::AT_SYMLINK_NOFOLLOW)
-            .is_ok_and(|stat| stat.st_dev == expected.device && stat.st_ino == expected.inode);
-        if !named || !unchanged(expected) {
-            let _ = unlinkat(&dir, tmp_name.as_str(), UnlinkatFlags::NoRemoveDir);
+        let Some(published) = publish(
+            &dir,
+            &name,
+            content,
+            mode,
+            occupant.as_ref().unwrap_or(&source),
+        )?
+        else {
             let Some((reopened_dir, _, reopened)) = open()? else {
                 return Ok(Edited::Missing);
             };
             (dir, source, occupant) = (reopened_dir, reopened, None);
             continue;
-        }
-        before_rename();
-        if let Err(e) = renameat(&dir, tmp_name.as_str(), &dir, name.as_os_str()) {
-            let _ = unlinkat(&dir, tmp_name.as_str(), UnlinkatFlags::NoRemoveDir);
-            return Err(e.into());
-        }
-        let stat = fstat(&tmp)?;
-        let published = Held {
-            file: tmp,
-            device: stat.st_dev,
-            inode: stat.st_ino,
-            bytes: content,
         };
         // The file just replaced first, then the source when that was a stale publish.
         let changed = match occupant.take() {
@@ -550,6 +569,13 @@ fn edit_file_no_follow_with(
         };
         changed.bytes = reread(&changed.file)?;
         (source, occupant) = (changed, Some(published));
+    }
+    // The last publish is stale: the file it replaced held newer bytes. Put
+    // them back unedited, so the update survives and a later seed edits it
+    // again; when even that file changed, the active one is newer still.
+    if let Some(stale) = occupant {
+        let mode = Mode::from_bits_truncate((source.file.metadata()?.mode() & 0o777) as _);
+        publish(&dir, &name, source.bytes.clone(), mode, &stale)?;
     }
     Ok(Edited::Contended)
 }
@@ -5454,6 +5480,38 @@ mod tests {
             fs::read_to_string(&path).unwrap(),
             r#"{"path":"/root/a","sibling":1,"added":3}"#
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn edit_file_no_follow_keeps_the_last_write_when_every_attempt_is_contended() {
+        let tmp = tempdir().unwrap();
+        let path = tmp.path().join("x.json");
+        fs::write(&path, r#"{"path":"/host/a","sibling":1}"#).unwrap();
+        let last = r#"{"path":"/host/a","sibling":1,"added":3}"#;
+        let mut writes = vec![
+            last,
+            r#"{"path":"/host/a","sibling":1,"added":2}"#,
+            r#"{"path":"/host/a","sibling":1,"added":1}"#,
+        ];
+        let edited = edit_file_no_follow_with(
+            tmp.path(),
+            Path::new("x.json"),
+            1024,
+            |bytes| {
+                let text = std::str::from_utf8(bytes)?;
+                Ok(Some(text.replace("/host", "/root").into_bytes()))
+            },
+            // A writer completes in every attempt, the last one included.
+            || {
+                if let Some(update) = writes.pop() {
+                    fs::write(&path, update).unwrap();
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(edited, Edited::Contended);
+        assert_eq!(fs::read_to_string(&path).unwrap(), last);
     }
 
     #[cfg(target_os = "linux")]
