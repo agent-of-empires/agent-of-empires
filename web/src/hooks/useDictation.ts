@@ -16,8 +16,6 @@ const STATUS = {
 } as const;
 
 const NOTHING_HEARD = "Nothing heard. Is the right microphone chosen?";
-/** Words of any Session that Speech servers tend to miss. */
-const COMMON_HINTS = ["aoe", "worktree", "rebase", "tmux"];
 
 /** The box's text, split around the words dictation put there. */
 interface Placed {
@@ -74,9 +72,8 @@ export function useDictation(
     const status = await fetchSpeech();
     learn(status);
     if (!status) return null;
-    const provider = (status !== "refused" && status.connection?.provider) || "none";
-    // The cloud bills every answer, so there it writes only at pauses, not every second.
-    return { provider, live: provider === "own" };
+    const connection = status === "refused" ? null : status.connection;
+    return { provider: connection?.provider ?? "none", live: !!connection?.live_drafts };
   };
 
   /** Drops the recording, its final text and Try again: a cancelled recording cannot be finished. */
@@ -193,7 +190,7 @@ export function useDictation(
     const abort = (opening.current = new AbortController());
     try {
       const opened = await startRecorder(
-        { hints: [...words, ...COMMON_HINTS], policy, signal: abort.signal },
+        { hints: words, policy, signal: abort.signal },
         { onDraft: put, onSilent: setSilent, onEnded: stop },
       );
       if (attempt.current !== mine) return opened.cancel();

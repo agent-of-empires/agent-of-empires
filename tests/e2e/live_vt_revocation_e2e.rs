@@ -1,4 +1,4 @@
-//! A pending preview arm must not restore native output after runtime authority is revoked.
+//! Revoking Daemon authority must stop terminal input, including without a VT channel.
 
 use std::io::Write;
 use std::time::Duration;
@@ -33,6 +33,124 @@ fn tmux_field(h: &TuiTestHarness, target: &str, field: &str) -> Result<String, S
 fn arm_result(gate: &std::path::Path, attempt: u64) -> Result<String, String> {
     std::fs::read_to_string(gate.join(format!("attempt-{attempt}-result")))
         .map_err(|error| error.to_string())
+}
+
+fn wait_for_received(path: &std::path::Path, byte: u8) -> Vec<u8> {
+    wait_until(Duration::from_secs(10), Duration::from_millis(20), || {
+        let bytes = std::fs::read(path).map_err(|error| format!("{path:?}: {error}"))?;
+        if bytes.contains(&byte) {
+            Ok(bytes)
+        } else {
+            Err(format!("{path:?} has not received {byte:#04x}: {bytes:?}"))
+        }
+    })
+}
+
+#[test]
+#[parallel]
+fn offline_live_input_does_not_reach_same_pane_replacement() {
+    require_tmux!();
+
+    let mut h = TuiTestHarness::new_in_tmp("offline_live_input");
+    h.stop_daemon_on_drop();
+    h.append_config("[tmux]\nvt_live = false\nclipboard = \"disabled\"");
+    let bin = h.install_path_command("fake-agent");
+    let receiver = bin.join("fake-agent");
+    std::fs::write(
+        &receiver,
+        r#"#!/bin/sh
+set -eu
+role=${1:-original}
+log="${0%/*}/$role.input"
+stty raw -echo
+: > "$log"
+printf 'Receiver ready: %s\n' "$role"
+exec tee -a "$log"
+"#,
+    )
+    .unwrap();
+
+    h.run_cli_ok(&["serve", "--core-only"]);
+    let id = h.add_session(&[h.project_path().to_str().unwrap(), "-t", "Input Fence"]);
+    let session = agent_of_empires::tmux::Session::generate_name(&id, "Input Fence");
+    let target = format!("={session}:^.0");
+    let timeout = Duration::from_secs(10);
+    h.spawn(&["--no-autostart"]);
+    h.wait_for_runtime_ready();
+    h.wait_for("Input Fence");
+    h.send_keys("Enter");
+    h.wait_for("LIVE");
+    h.wait_for("Receiver ready: original");
+    let pane = tmux_field(&h, &target, "#{pane_id}").unwrap();
+    let original_pid = tmux_field(&h, &pane, "#{pane_pid}").unwrap();
+    assert_eq!(tmux_field(&h, &pane, "#{pane_pipe}").unwrap(), "0");
+    h.send_keys("a");
+    assert_eq!(wait_for_received(&bin.join("original.input"), b'a'), b"a");
+
+    // Entering LIVE stamps the Session's access time through the Daemon.
+    h.wait_for_processed_mutations();
+    h.run_cli_ok(&["serve", "--stop"]);
+    h.wait_for("[ r Reconnect ]");
+    let tmux_ok = |args: &[&str]| {
+        let out = h.tmux().args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let replacement = format!(
+        "exec {} replacement",
+        shell_words::quote(receiver.to_str().unwrap())
+    );
+    tmux_ok(&["respawn-pane", "-k", "-t", &pane, &replacement]);
+    wait_until(timeout, Duration::from_millis(20), || {
+        tmux_ok(&["capture-pane", "-p", "-t", &pane])
+            .contains("Receiver ready: replacement")
+            .then_some(())
+            .ok_or("replacement receiver is not ready".into())
+    });
+    let replacement_pid = tmux_field(&h, &pane, "#{pane_pid}").unwrap();
+    assert_ne!(replacement_pid, original_pid);
+    assert_eq!(tmux_field(&h, &target, "#{pane_id}").unwrap(), pane);
+
+    // send_keys waits for the TUI to acknowledge the following F12.
+    h.send_keys("x");
+    h.assert_screen_contains("[ r Reconnect ]");
+    let log = bin.join("replacement.input");
+    tmux_ok(&["send-keys", "-t", &pane, "-l", "."]);
+    assert_eq!(wait_for_received(&log, b'.'), b".", "offline input leaked");
+
+    h.run_cli_ok(&["serve", "--core-only"]);
+    h.send_keys("r");
+    h.wait_for_runtime_ready();
+    h.wait_for("Input Fence");
+    h.send_keys("Enter");
+    h.wait_for("LIVE");
+    h.send_keys("v");
+    assert_eq!(
+        wait_for_received(&log, b'v'),
+        b".v",
+        "expected only the probe and fresh post-reconnect input"
+    );
+    assert_eq!(tmux_field(&h, &target, "#{pane_id}").unwrap(), pane);
+    assert_eq!(
+        tmux_field(&h, &pane, "#{pane_pid}").unwrap(),
+        replacement_pid
+    );
+
+    // A final direct PTY probe closes the observation window after TUI exit.
+    h.send_keys("C-q");
+    h.wait_for_absent("LIVE", timeout);
+    h.send_keys_unfenced("C-c");
+    h.wait_for_exit(timeout);
+    tmux_ok(&["send-keys", "-t", &pane, "-l", "!"]);
+    assert_eq!(
+        wait_for_received(&log, b'!'),
+        b".v!",
+        "unexpected bytes reached the receiver before the final probe"
+    );
 }
 
 #[test]
