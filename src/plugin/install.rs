@@ -2279,16 +2279,22 @@ fn reject_reserved_or_builtin(
 }
 
 /// What to do about an unpinned release: install the newest pinned one, or upgrade aoe.
+/// An installed plugin cannot be installed over, so it is only told to upgrade aoe.
 fn pinned_hint(id: &str) -> String {
     let newest = FeaturedIndex::load().ok().and_then(|index| {
         let entry = index.get(id)?;
-        let version = entry
+        let (_, version) = entry
             .versions
             .keys()
-            .max_by_key(|v| semver::Version::parse(v).ok())?;
+            .filter_map(|v| Some((semver::Version::parse(v).ok()?, v)))
+            .max()?;
         Some((entry.source.clone(), version.clone()))
     });
+    let installed = super::plugins_dir().is_ok_and(|dir| dir.join(id).exists());
     match newest {
+        Some((_, version)) if installed => {
+            format!("this build pins {version} as the newest; upgrade aoe for a newer release")
+        }
         Some((source, version)) => format!(
             "this build pins {version} as the newest; install it with `aoe plugin install {source}@v{version}`, or upgrade aoe for a newer release"
         ),
@@ -3247,15 +3253,24 @@ mod tests {
         let index = pins.path().join("featured.toml");
         std::fs::write(
             &index,
-            "[plugins.\"acme.board\"]\nsource = \"gh:acme/board\"\nversions = { \"1.9.0\" = \"sha256:a\", \"1.10.0\" = \"sha256:b\" }\n",
+            "[plugins.\"acme.board\"]\nsource = \"gh:acme/board\"\nversions = { \"1.9.0\" = \"sha256:a\", \"1.10.0\" = \"sha256:b\", \"not-a-version\" = \"sha256:c\" }\n",
         )
         .unwrap();
         let _featured =
             crate::session::test_support::EnvGuard::set(&[("AOE_FEATURED_INDEX_PATH", &index)]);
+        let _home = isolate_app_dir();
         assert!(
             pinned_hint("acme.board").contains("`aoe plugin install gh:acme/board@v1.10.0`"),
             "{}",
             pinned_hint("acme.board")
+        );
+        std::fs::create_dir_all(crate::plugin::plugins_dir().unwrap().join("acme.board")).unwrap();
+        let installed = pinned_hint("acme.board");
+        assert!(
+            installed.contains("1.10.0")
+                && installed.contains("upgrade aoe")
+                && !installed.contains("aoe plugin install"),
+            "{installed}"
         );
         assert_eq!(
             pinned_hint("acme.unlisted"),
