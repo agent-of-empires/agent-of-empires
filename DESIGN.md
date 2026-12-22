@@ -168,8 +168,6 @@ https://claude.ai/artifact/3Kep53fo4FFENNU5kS6VER
    the description uses.
 3. Descriptions say what the setting does for you. No environment variables,
    CLI flags or `config.toml` quoting; the docs keep them.
-4. Scope ("Same for every Profile") and platform ("Linux only") are tags, not
-   description prose.
 
 If a visual change requires an exception, update this document with the new
 rule as part of the change.
