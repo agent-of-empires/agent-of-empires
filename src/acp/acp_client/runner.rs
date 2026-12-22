@@ -758,7 +758,10 @@ mod tests {
             .await
             .err()
             .unwrap();
-        assert!(error.to_string().contains("changed on disk"), "{error}");
+        assert!(
+            error.to_string().contains("not approved as it is on disk"),
+            "{error}"
+        );
     }
 
     fn env_bin() -> String {

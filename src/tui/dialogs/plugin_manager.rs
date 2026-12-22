@@ -18,7 +18,7 @@ use super::{centered_rect, DialogResult};
 use crate::plugin::changelog::{ChangelogEntry, UpdateChangelog};
 use crate::plugin::discover::{DiscoveryBadge, DiscoveryResult};
 use crate::plugin::install::{
-    InstallConsent, LiveToggle, ReapproveConsent, UpdateConsent, UpdatePreview,
+    InstallConsent, LiveRestart, LiveToggle, ReapproveConsent, UpdateConsent, UpdatePreview,
 };
 use crate::plugin::update_check::UpdateStatus;
 use crate::tui::components::hint_buttons::ListMouse;
@@ -657,9 +657,8 @@ impl PluginManagerDialog {
                 KeyCode::Char('y') | KeyCode::Enter => {
                     match crate::plugin::install::approve_installed(&consent) {
                         Ok(()) => {
-                            self.info = Some(format!("Approved {}.", consent.id));
-                            self.error = None;
                             self.reload();
+                            self.start_after_approval(consent.id.clone());
                         }
                         Err(e) => self.error = Some(format!("{e:#}")),
                     }
@@ -814,6 +813,23 @@ impl PluginManagerDialog {
                 Err(e) => Err(format!("{e:#}")),
             };
             let _ = tx.send(message);
+        });
+        self.pending = Some(Pending::Toggle(rx));
+        self.loading = Some("Applying…");
+        self.error = None;
+    }
+
+    /// A running Daemon holds the plugin inactive until it reloads.
+    fn start_after_approval(&mut self, id: String) {
+        let (tx, rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let message = match crate::plugin::install::restart_worker_live(&id).await {
+                LiveRestart::Daemon | LiveRestart::NoDaemon => format!("Approved {id}."),
+                LiveRestart::DaemonStale { reason } => {
+                    format!("Approved {id}. Daemon not updated ({reason}); restart it.")
+                }
+            };
+            let _ = tx.send(Ok(message));
         });
         self.pending = Some(Pending::Toggle(rx));
         self.loading = Some("Applying…");
@@ -1508,6 +1524,15 @@ impl PluginManagerDialog {
                 Style::default().fg(theme.waiting),
             )));
         }
+        if !consent.replaced_files.is_empty() {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "Changed on disk, will be replaced from the source: {}",
+                    consent.replaced_files.join(", ")
+                ),
+                Style::default().fg(theme.waiting),
+            )));
+        }
         if consent.trust_downgrade {
             lines.push(Line::from(Span::styled(
                 "No longer a verified featured plugin (community trust).",
@@ -1667,7 +1692,7 @@ impl PluginManagerDialog {
             Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
         ))];
         lines.push(Line::from(Span::styled(
-            "It changed since the last approval; it stays inactive until re-approved.",
+            "Changed since the last approval; inactive until re-approved.",
             Style::default().fg(theme.dimmed),
         )));
         if !consent.changed_files.is_empty() {
@@ -2414,6 +2439,7 @@ mod mouse_tests {
                         agent_integrations: vec![],
                         sandbox_report_dir: crate::hooks::HOOK_STATUS_BASE_IN_CONTAINER.into(),
                         runtime_change: None,
+                        replaced_files: Vec::new(),
                         trust_downgrade: false,
                         fingerprint: "reviewed".into(),
                         stays_active_if_declined: true,

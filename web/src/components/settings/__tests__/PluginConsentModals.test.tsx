@@ -43,6 +43,7 @@ const update: PluginUpdateConsent = {
   sandbox_report_dir: "/tmp/aoe-hooks",
   runtime_change: null,
   trust_downgrade: false,
+  replaced_files: [],
   fingerprint: "abc",
   stays_active_if_declined: true,
   changelog: { entries: [], truncated: false, unavailable_reason: null, more_url: null },

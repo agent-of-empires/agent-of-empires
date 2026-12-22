@@ -1170,6 +1170,8 @@ export interface PluginUpdateConsent {
   sandbox_report_dir: string;
   runtime_change: string | null;
   trust_downgrade: boolean;
+  /** Files the plugin runs that were edited since the last approval; the update discards the edits. */
+  replaced_files: string[];
   fingerprint: string;
   stays_active_if_declined: boolean;
   changelog: PluginUpdateChangelog;

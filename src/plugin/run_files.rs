@@ -39,13 +39,23 @@ pub fn read(dir: &Path, manifest: &PluginManifest) -> Result<RunFiles> {
     Ok(files)
 }
 
+/// The files that differ between two readings, as shown to the user.
+pub fn changed(approved: &RunFiles, now: &RunFiles) -> Vec<String> {
+    let paths: BTreeSet<_> = approved.keys().chain(now.keys()).collect();
+    paths
+        .into_iter()
+        .filter(|path| approved.get(*path) != now.get(*path))
+        .map(|path| super::agent_integration::display_command(path))
+        .collect()
+}
+
 fn digest(dir: &Path, word: &str) -> Result<Option<String>> {
     let path = dir.join(word);
     if Path::new(word).is_absolute() || !path.is_file() {
         return Ok(None);
     }
     let root = dir.canonicalize()?;
-    if path.canonicalize()?.starts_with(&root) {
+    if !path.is_symlink() || path.canonicalize()?.starts_with(&root) {
         return Ok(Some(PluginManifest::hash_bytes(&std::fs::read(&path)?)));
     }
     // A venv links to the system's Python, whose upgrades are not the plugin's: record where the
@@ -79,7 +89,8 @@ pub fn check_approved(id: &str) -> Result<()> {
     if !approved {
         super::reload_registry_if_config_reads()?;
         bail!(
-            "plugin {id} changed on disk since it was approved; review it with `aoe plugin update {id}`"
+            "plugin {id} is not approved as it is on disk; `aoe plugin update {id}` reinstalls it from \
+             its source, and the TUI's plugin manager can approve it as it is"
         );
     }
     Ok(())

@@ -67,8 +67,15 @@ export function PluginUpdateConsentModal({
 
       {needsConsent && (
         <p className="mb-3 text-meta text-text-secondary">
-          This update changes plugin access or agent declarations. Review the changes before approving.
+          {consent.replaced_files.length > 0
+            ? "Files this plugin runs were changed on disk. Updating replaces them from the source."
+            : "This update changes plugin access or agent declarations. Review the changes before approving."}
         </p>
+      )}
+      {consent && consent.replaced_files.length > 0 && (
+        <ModalSection label="Changed files to replace" warn testId="plugin-update-replaced-files">
+          {consent.replaced_files.join(", ")}
+        </ModalSection>
       )}
       {consent && consent.added_capabilities.length > 0 && (
         <ModalSection label="New capabilities" warn testId="plugin-update-added-caps">

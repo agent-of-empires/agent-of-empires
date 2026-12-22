@@ -420,6 +420,12 @@ async fn run_update(id: &str, yes: bool) -> Result<()> {
             if consent.trust_downgrade {
                 println!("  warning: this update is no longer featured");
             }
+            if !consent.replaced_files.is_empty() {
+                println!(
+                    "  changed on disk, will be replaced from the source: {}",
+                    consent.replaced_files.join(", ")
+                );
+            }
             disclose(
                 id,
                 &consent.new_capabilities,

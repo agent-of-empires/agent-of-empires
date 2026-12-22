@@ -1231,6 +1231,7 @@ async fn unchanged_sources_repair_missing_or_stale_approval() {
     enum Damage {
         MissingGrant,
         ModifiedManifest,
+        ModifiedWorker,
         PartialGrant,
     }
     for (index, (capabilities, damage)) in [
@@ -1238,18 +1239,25 @@ async fn unchanged_sources_repair_missing_or_stale_approval() {
         ("[]", Damage::MissingGrant),
         ("[\"net\"]", Damage::ModifiedManifest),
         ("[\"net\"]", Damage::PartialGrant),
+        ("[\"runtime.worker\"]", Damage::ModifiedWorker),
     ]
     .into_iter()
     .enumerate()
     {
         let id = format!("acme.repair{index}");
         let source = tempfile::tempdir().unwrap();
+        let runs_worker = matches!(damage, Damage::ModifiedWorker);
+        let runtime = if runs_worker {
+            "[runtime]\nkind = \"command\"\nsystem = true\ncommand = [\"node\", \"worker.js\"]\n"
+        } else {
+            ""
+        };
         let manifest = format!(
-            "id = \"{id}\"\nname = \"Repair\"\nversion = \"1.0.0\"\napi_version = 2\ncapabilities = {capabilities}\n"
+            "id = \"{id}\"\nname = \"Repair\"\nversion = \"1.0.0\"\napi_version = 2\ncapabilities = {capabilities}\n{runtime}"
         );
         let dir = write_plugin_dir(source.path(), &manifest);
         let worker = dir.join("worker.js");
-        if index == 0 {
+        if index == 0 || runs_worker {
             std::fs::write(&worker, b"original worker bytes").unwrap();
         }
         let dev = index == 0;
@@ -1303,6 +1311,9 @@ async fn unchanged_sources_repair_missing_or_stale_approval() {
             Damage::ModifiedManifest => {
                 std::fs::write(&installed, format!("{manifest}\n# changed locally\n")).unwrap();
             }
+            Damage::ModifiedWorker => {
+                std::fs::write(installed.with_file_name("worker.js"), "edited").unwrap();
+            }
         }
         assert!(load_registry().get(&id).unwrap().needs_reapproval());
         let before_manifest = std::fs::read(&installed).unwrap();
@@ -1311,6 +1322,7 @@ async fn unchanged_sources_repair_missing_or_stale_approval() {
             UpdatePreview::ConsentRequired { consent, .. } => {
                 assert!(!consent.stays_active_if_declined);
                 assert_eq!(consent.added_capabilities, consent.new_capabilities);
+                assert_eq!(consent.replaced_files == ["worker.js"], runs_worker);
                 consent.fingerprint
             }
             other => panic!("repair needs explicit approval: {other:?}"),

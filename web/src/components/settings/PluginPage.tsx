@@ -76,7 +76,8 @@ export function PluginPage({
       {plugin.needs_reapproval && (
         <Notice tone="warning" title="Needs your approval before it runs">
           <p>
-            In a terminal, run <code>aoe plugin update {plugin.id}</code>. It lists what {plugin.name} can do and asks.
+            In a terminal, run <code>aoe plugin update {plugin.id}</code>. It lists what {plugin.name} can do and asks,
+            then reinstalls it from its source.
           </p>
         </Notice>
       )}

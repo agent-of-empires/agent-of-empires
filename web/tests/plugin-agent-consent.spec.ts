@@ -80,6 +80,7 @@ test("install and update show safe agent declarations before approval", async ({
           removed_capabilities: [],
           runtime_change: null,
           trust_downgrade: false,
+          replaced_files: [],
           stays_active_if_declined: true,
           changelog: { entries: [], truncated: false, unavailable_reason: null, more_url: null },
         },

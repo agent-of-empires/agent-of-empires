@@ -849,6 +849,9 @@ pub struct UpdateConsent {
     pub sandbox_report_dir: String,
     pub runtime_change: Option<String>,
     pub trust_downgrade: bool,
+    /// Files the plugin runs that were edited since the last approval; the update discards the edits.
+    #[serde(default)]
+    pub replaced_files: Vec<String>,
     pub fingerprint: String,
     pub stays_active_if_declined: bool,
     pub changelog: UpdateChangelog,
@@ -1301,6 +1304,7 @@ struct Prepared {
     agents_changed: bool,
     runtime_change: Option<String>,
     trust_downgrade: bool,
+    replaced_files: Vec<String>,
     needs_consent: bool,
     installed_matches_source: bool,
     stays_active_if_declined: bool,
@@ -1453,6 +1457,14 @@ async fn prepare_update(
                 super::registry::grant_covers(grant, manifest, hash, &installed_dir)
             })
         });
+        let replaced_files = prior_grant
+            .as_ref()
+            .zip(installed.as_ref())
+            .map(|(grant, (manifest, _))| {
+                let now = super::run_files::read(&installed_dir, manifest).unwrap_or_default();
+                super::run_files::changed(&grant.run_files, &now)
+            })
+            .unwrap_or_default();
         let prior_grant = prior_grant.filter(|_| grant_valid);
         let installed_matches_source = grant_valid
             && installed
@@ -1596,6 +1608,7 @@ async fn prepare_update(
             agents_changed,
             runtime_change,
             trust_downgrade,
+            replaced_files,
             needs_consent,
             installed_matches_source,
             stays_active_if_declined,
@@ -1826,6 +1839,7 @@ fn consent_of(p: &Prepared, changelog: UpdateChangelog) -> UpdateConsent {
         sandbox_report_dir: crate::hooks::HOOK_STATUS_BASE_IN_CONTAINER.to_string(),
         runtime_change: p.runtime_change.clone(),
         trust_downgrade: p.trust_downgrade,
+        replaced_files: p.replaced_files.clone(),
         fingerprint: p.fingerprint.clone(),
         stays_active_if_declined: p.stays_active_if_declined,
         changelog,
@@ -1974,14 +1988,7 @@ pub fn reapprove_consent(id: &str) -> Result<ReapproveConsent> {
         .get(id)
         .and_then(|p| Some(p.grant.as_ref()?.run_files.clone()))
         .unwrap_or_default();
-    let changed_files = approved
-        .keys()
-        .chain(run_files.keys())
-        .filter(|path| approved.get(*path) != run_files.get(*path))
-        .map(|path| super::agent_integration::display_command(path))
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
+    let changed_files = super::run_files::changed(&approved, &run_files);
     Ok(ReapproveConsent {
         id: id.to_string(),
         version: plugin.manifest.version.clone(),
@@ -2104,6 +2111,9 @@ fn skip_reason(prepared: &Prepared) -> String {
     }
     if prepared.trust_downgrade {
         parts.push("trust downgrade");
+    }
+    if !prepared.replaced_files.is_empty() {
+        parts.push("local file change");
     }
     if parts.is_empty() {
         "needs approval".to_string()
