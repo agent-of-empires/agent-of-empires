@@ -1069,12 +1069,6 @@ describe("removeServerQueuedPrompt", () => {
       new Response("not saved", { status: 500, headers: { "AoE-Error-Code": "queue_clear_not_saved" } }),
     );
     expect(await remove()).toBe("failed");
-    fetchSpy.mockResolvedValueOnce(new Response("{}", { status: 403, headers: { "AoE-Error-Code": "read_only" } }));
-    expect(await remove()).toBe("refused");
-    for (const error of ["login_required", "unauthorized"]) {
-      fetchSpy.mockResolvedValueOnce(json({ error }, 401));
-      expect(await remove()).toBe("refused");
-    }
     fetchSpy.mockResolvedValueOnce(new Response("404 page not found", { status: 404 }));
     expect(await remove()).toBe("unanswered");
     fetchSpy.mockResolvedValueOnce(new Response("<!doctype html>", { status: 200 }));
@@ -1089,6 +1083,22 @@ describe("removeServerQueuedPrompt", () => {
       new Response(null, { status: 409, headers: { "AoE-Error-Code": "queue_removal_withdrawn" } }),
     );
     expect(await remove()).toBe("withdrawn");
+  });
+
+  const forbidden = (code: string) => new Response("{}", { status: 403, headers: { "AoE-Error-Code": code } });
+  it.each([
+    ["the read-only Daemon's 403", forbidden("read_only"), "refused"],
+    ["CityHall's 403", forbidden("cityhall_mode"), "refused"],
+    ["the host gate's 403", forbidden("access_policy_denied"), "refused"],
+    ["the sign-in wall's 401", json({ error: "login_required", message: "Sign in" }, 401), "refused"],
+    ["the token gate's 401", json({ error: "unauthorized" }, 401), "refused"],
+    ["a 403 with another code", forbidden("proxy_denied"), "unanswered"],
+    ["a 401 with the word in another field", json({ message: "x", hint: "login_required" }, 401), "unanswered"],
+    ["a 401 with the word inside its error", json({ error: { code: "unauthorized" } }, 401), "unanswered"],
+    ["a 401 that is no JSON", new Response('<p title="login_required">', { status: 401 }), "unanswered"],
+  ])("takes %s as the Daemon's refusal only by its own mark", async (_, response, answer) => {
+    fetchSpy.mockResolvedValueOnce(response);
+    expect(await api.removeServerQueuedPrompt("s1", "q1")).toBe(answer);
   });
 
   it("reads keep's answer, a Daemon without the route, and a failure", async () => {

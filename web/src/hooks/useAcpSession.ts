@@ -600,9 +600,8 @@ async function postQueuedRow(
     const open = answer === "unknown" || !!queueRemovalHolds.get(sessionId)?.has(row.id);
     return posted && !open ? "confirmed" : "unresolved";
   };
-  if (saved === "unconfirmed" && entry.removed.has(row.id) && !posting.retired) return removeLate(false);
   if (saved === "refused" || saved === "unconfirmed") {
-    if (entry.removed.has(row.id)) return "cleared";
+    if (entry.removed.has(row.id)) return posting.retired ? "cleared" : removeLate(false);
     failedPostIds.add(row.id);
     return "post_failed";
   }

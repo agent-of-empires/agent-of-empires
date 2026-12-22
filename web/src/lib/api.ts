@@ -2519,6 +2519,9 @@ export async function editServerQueuedPrompt(
   }
 }
 
+/** Every code of a 403 the Daemon gives before a queue removal runs. */
+const REMOVAL_REFUSALS: ReadonlySet<string | null> = new Set(["read_only", "cityhall_mode", "access_policy_denied"]);
+
 /**
  * Remove one queued prompt (DELETE /queue/{id}); `removal` names it for `keepServerQueuedPrompt`.
  * "refused": this dashboard may not remove rows, now or on a retry.
@@ -2537,9 +2540,12 @@ export async function removeServerQueuedPrompt(
     if (response.status === 404 && (await response.text()) === "queued prompt not found") return "gone";
     const code = response.headers.get("AoE-Error-Code");
     if (response.status === 409 && code === "queue_removal_withdrawn") return "withdrawn";
-    if (response.status === 403 && code !== null) return "refused";
+    if (response.status === 403 && REMOVAL_REFUSALS.has(code)) return "refused";
     // The sign-in wall names its refusal only in the body.
-    if (response.status === 401 && /"(login_required|unauthorized)"/.test(await response.text())) return "refused";
+    if (response.status === 401) {
+      const body = (await response.json()) as { error?: unknown } | null;
+      return body?.error === "login_required" || body?.error === "unauthorized" ? "refused" : "unanswered";
+    }
     return removalNotSaved(response) ? "failed" : "unanswered";
   } catch {
     return "unanswered";

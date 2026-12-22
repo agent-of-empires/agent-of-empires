@@ -1624,7 +1624,8 @@ describe("server queue", () => {
   let deliveredOnPost: Set<string>;
   // Holds a POST before it commits, so a DELETE meanwhile finds nothing.
   let queuePostUncommitted: Promise<void> | null;
-  let dropQueuePostReply: boolean;
+  /** A status: a proxy answers with it in place of the Daemon. */
+  let dropQueuePostReply: boolean | number;
   // Holds a removal before it is applied.
   let queueRemovalHeld: Promise<void> | null;
   // One per request, then "ok". "lost" removes the row and loses the reply, "late" removes it
@@ -1723,7 +1724,9 @@ describe("server queue", () => {
             const saved = queue.get(parsed.id) ?? row(parsed.id, parsed.text);
             queue.set(parsed.id, saved);
             if (dropQueuePostReply) {
+              const status = dropQueuePostReply;
               dropQueuePostReply = false;
+              if (typeof status === "number") return new Response("not from the Daemon", { status });
               throw new TypeError("enqueue reply lost");
             }
             return json(saved);
@@ -4139,13 +4142,16 @@ describe("server queue", () => {
     hook.unmount();
   });
 
-  it("reports an uncertain send when neither its POST nor its removal is known to have run", async () => {
+  it.each([
+    ["loses its reply", true],
+    ["gets a proxy's 403", 403],
+  ])("reports an uncertain send when its POST %s and its removal fails", async (_, reply) => {
     vi.useFakeTimers();
     const post = Promise.withResolvers<void>();
     queuePostUncommitted = post.promise;
-    dropQueuePostReply = true;
+    dropQueuePostReply = reply;
     workerDown = true;
-    const hook = await openSession("sess-post-lost-remove-fails");
+    const hook = await openSession(`sess-post-${reply}-remove-fails`);
     let sending!: Promise<PromptSendOutcome>;
     act(() => void (sending = hook.result.current.sendPrompt("run the tests")));
     await flushAsync();
