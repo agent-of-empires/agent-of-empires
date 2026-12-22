@@ -3541,6 +3541,15 @@ pub(crate) fn planned_workspace_mounts(
     Ok((planned, working_dir))
 }
 
+fn home_seed_mountable(
+    store: &crate::session::anchored_fs::AnchoredDir,
+    filename: &str,
+) -> Result<bool> {
+    Ok(store
+        .entry_stat(Path::new(filename))?
+        .is_some_and(|stat| stat.st_mode & libc::S_IFMT == libc::S_IFREG && stat.st_nlink == 1))
+}
+
 /// Build a sandboxed container config with the selected profile's overrides.
 /// An empty profile uses the configured default.
 pub(crate) fn build_container_config(
@@ -3816,11 +3825,13 @@ pub(crate) fn build_container_config(
             read_only: false,
         });
 
-        // Home-level seed files are mounted as individual files at the container
-        // home directory (already written by prepare_sandbox_dir).
-        for &(filename, _) in &mount.home_seed_files {
-            let file_path = sandbox_dir.join(filename);
-            if file_path.exists() {
+        if !mount.home_seed_files.is_empty() {
+            let store = crate::session::anchored_fs::AnchoredDir::open(&sandbox_dir)?;
+            for &(filename, _) in &mount.home_seed_files {
+                if !home_seed_mountable(&store, filename)? {
+                    continue;
+                }
+                let file_path = sandbox_dir.join(filename);
                 volumes.push(VolumeMount {
                     host_path: file_path.to_string_lossy().to_string(),
                     container_path: format!("{}/{}", CONTAINER_HOME, filename),
@@ -7731,6 +7742,18 @@ sandbox = "pane_scoped"
     }
 
     #[test]
+    fn antigravity_home_seed_mount_requires_a_private_regular_file() {
+        let temp = TempDir::new().unwrap();
+        let store = crate::session::anchored_fs::AnchoredDir::open(temp.path()).unwrap();
+        fs::write(temp.path().join("seed"), b"seed").unwrap();
+        assert!(home_seed_mountable(&store, "seed").unwrap());
+        std::os::unix::fs::symlink("seed", temp.path().join("alias")).unwrap();
+        assert!(!home_seed_mountable(&store, "alias").unwrap());
+        fs::hard_link(temp.path().join("seed"), temp.path().join("hard")).unwrap();
+        assert!(!home_seed_mountable(&store, "seed").unwrap());
+    }
+
+    #[test]
     fn antigravity_takeover_keeps_the_private_credential_seed() {
         let manifest = aoe_plugin_api::PluginManifest::from_toml_str(include_str!(
             "../../../assets/agents/antigravity.toml"
@@ -7738,6 +7761,17 @@ sandbox = "pane_scoped"
         .unwrap();
         let mut entry = manifest.agent_integrations.into_iter().next().unwrap();
         let token = "antigravity-oauth-token".to_owned();
+        let fallback = crate::plugin::bundled_agents::sandbox_mounts()
+            .find_map(|(tool, row)| (tool == "antigravity").then_some(row))
+            .unwrap();
+        assert!(fallback
+            .copy_files
+            .iter()
+            .any(|name| name == "settings.json"));
+        assert!(fallback
+            .native_state
+            .iter()
+            .any(|name| name == "conversation_summaries.db*"));
         entry.sandbox_mounts[0].copy_files = vec!["settings.json".to_owned()];
         assert!(sandbox_mounts_apply(&entry));
         for declaration in [None, Some(&entry)] {

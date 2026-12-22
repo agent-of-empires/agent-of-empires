@@ -1719,16 +1719,22 @@ fn builtin_agents() -> &'static [AgentDef<'static>] {
     AGENTS
 }
 
-/// Every native definition, whether or not a plugin has taken it over. Bundled
-/// Claude leads so pickers and defaults keep their order; the other bundled
-/// fallbacks trail the table.
+/// Every native definition in implicit selection order, including taken-over fallbacks.
 pub fn native_agents() -> impl Iterator<Item = &'static AgentDef<'static>> {
     let mut bundled = crate::plugin::bundled_agents::definitions();
-    bundled
-        .next()
+    let claude = bundled.next();
+    let builtins = builtin_agents();
+    let kimi = builtins
+        .iter()
+        .position(|agent| agent.name == "kimi")
+        .unwrap_or(builtins.len());
+    let (before_kimi, remaining) = builtins.split_at(kimi);
+    claude
         .into_iter()
-        .chain(builtin_agents())
-        .chain(bundled)
+        .chain(before_kimi)
+        .chain(crate::plugin::bundled_agents::definition("antigravity"))
+        .chain(remaining)
+        .chain(bundled.filter(|agent| agent.name != "antigravity"))
 }
 
 /// Whether `agent` is a native definition, not one built from a plugin declaration.
@@ -2318,6 +2324,18 @@ mod tests {
             let got = resolve_default_tool(configured.map(String::from), &available);
             assert_eq!(got.ok().as_deref(), expected);
         }
+    }
+
+    #[test]
+    fn antigravity_precedes_kimi_for_an_implicit_default() {
+        let available: Vec<_> = native_agents()
+            .filter(|agent| matches!(agent.binary, "agy" | "kimi"))
+            .map(|agent| agent.name.to_owned())
+            .collect();
+        assert_eq!(
+            resolve_default_tool(None, &available).unwrap(),
+            "antigravity"
+        );
     }
 
     /// Debug builds contain the Fake Agent, but only the e2e harness may see it.
