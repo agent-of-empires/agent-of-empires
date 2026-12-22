@@ -337,7 +337,7 @@ export function ApprovalCard({ approval, onResolve }: Props) {
         </div>
       )}
 
-      {trioToggles.length > 0 && <div className="flex gap-1.5 px-2 pt-2">{trioToggles}</div>}
+      {trioToggles.length > 0 && <div className="flex flex-wrap gap-1.5 px-2 pt-2">{trioToggles}</div>}
 
       {!isChoice && focusedPreview && (
         <div className="px-2 pt-1">
