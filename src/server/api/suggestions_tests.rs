@@ -30,6 +30,14 @@ fn fixture() -> Fixture {
 }
 
 fn fixture_with(prior: Vec<crate::session::Instance>, cityhall: bool) -> Fixture {
+    fixture_with_flags(prior, cityhall, false)
+}
+
+fn fixture_with_flags(
+    prior: Vec<crate::session::Instance>,
+    cityhall: bool,
+    read_only: bool,
+) -> Fixture {
     let temp = tempfile::tempdir().unwrap();
     let env = crate::session::test_support::EnvGuard::set(&[
         ("XDG_CONFIG_HOME", temp.path().to_path_buf()),
@@ -65,9 +73,13 @@ fn fixture_with(prior: Vec<crate::session::Instance>, cityhall: bool) -> Fixture
             move |state| {
                 state.plugin_host = Some(host);
                 state.cityhall_mode = cityhall;
+                state.read_only = read_only;
             }
         },
     );
+    host.set_suggestions_rpc(Arc::new(crate::server::api::SuggestionRpc::new(
+        Arc::downgrade(&state),
+    )));
     Fixture {
         app: crate::server::test_support::build_router_for_test(state.clone()),
         state,
@@ -1748,4 +1760,264 @@ async fn an_auto_start_refuses_an_item_that_now_needs_the_user() {
         "its preset runs the agent in YOLO mode, which needs your approval"
     );
     assert!(f.state.instances.read().await.is_empty(), "nothing started");
+}
+
+fn worker_ctx(caps: &[&str]) -> crate::plugin::host_api::PluginRpcContext {
+    crate::plugin::host_api::PluginRpcContext {
+        plugin_id: "suggested-sessions".into(),
+        granted_capabilities: caps.iter().map(|cap| cap.to_string()).collect(),
+        ui_contributions: Default::default(),
+        deep_link_pages: Default::default(),
+        ui_generation: 0,
+        suggestions_spec: None,
+    }
+}
+
+async fn call_rpc(
+    state: &Arc<crate::server::state::AppState>,
+    ctx: &crate::plugin::host_api::PluginRpcContext,
+    method: &str,
+    params: Value,
+) -> Result<Value, crate::plugin::host_api::DispatchError> {
+    super::suggestions::dispatch_from_worker(state, ctx, method, &params).await
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn worker_rpc_round_trips_suggestion_data_and_actions() {
+    use crate::plugin::suggestions_rpc::{CAP_SUGGESTIONS_READ, CAP_SUGGESTIONS_WRITE};
+    let f = fixture();
+    f.seed_item("a", Some("acme/web"), "42");
+    let read = worker_ctx(&[CAP_SUGGESTIONS_READ]);
+    let write = worker_ctx(&[CAP_SUGGESTIONS_READ, CAP_SUGGESTIONS_WRITE]);
+
+    let err = call_rpc(&f.state, &worker_ctx(&[]), "suggestions.get", json!({}))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, crate::plugin::protocol::codes::FORBIDDEN);
+    let err = call_rpc(
+        &f.state,
+        &read,
+        "suggestions.dismiss",
+        json!({ "provider_id": PROVIDER, "id": "a" }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, crate::plugin::protocol::codes::FORBIDDEN);
+
+    let snapshot = call_rpc(&f.state, &read, "suggestions.get", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(snapshot["items"][0]["id"], "a");
+    assert!(snapshot["links"].is_array());
+    assert!(snapshot["mappings"].is_array());
+    assert_eq!(snapshot["items"][0]["resolved_project"], Value::Null);
+
+    let repo = f.repo.to_string_lossy().to_string();
+    call_rpc(
+        &f.state,
+        &write,
+        "suggestions.mapping.set",
+        json!({ "provider_id": PROVIDER, "mapping_key": "acme/web", "projects": [repo] }),
+    )
+    .await
+    .unwrap();
+    let snapshot = call_rpc(&f.state, &read, "suggestions.get", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(snapshot["items"][0]["resolved_project"]["name"], "repo");
+    assert_eq!(snapshot["mappings"][0]["mapping_key"], "acme/web");
+    let prefill = call_rpc(
+        &f.state,
+        &read,
+        "suggestions.prepare",
+        json!({ "provider_id": PROVIDER, "id": "a" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(prefill["title"], "Fix #42");
+    assert_eq!(prefill["project"]["name"], "repo");
+    let deleted = call_rpc(
+        &f.state,
+        &write,
+        "suggestions.mapping.delete",
+        json!({ "provider_id": PROVIDER, "mapping_key": "acme/web" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(deleted["deleted"], true);
+
+    let trigger = snapshot["items"][0]["trigger"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let dismissed = call_rpc(
+        &f.state,
+        &write,
+        "suggestions.dismiss",
+        json!({ "provider_id": PROVIDER, "id": "a", "scope": "trigger", "trigger": trigger }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dismissed["ok"], true);
+    let snapshot = call_rpc(&f.state, &read, "suggestions.get", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(snapshot["items"][0]["dismissed"], true);
+    let stale = call_rpc(
+        &f.state,
+        &write,
+        "suggestions.dismiss",
+        json!({ "provider_id": PROVIDER, "id": "a", "scope": "trigger", "trigger": "old" }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(stale.data.unwrap()["kind"], "stale_suggestion");
+    call_rpc(
+        &f.state,
+        &write,
+        "suggestions.restore",
+        json!({ "provider_id": PROVIDER, "id": "a" }),
+    )
+    .await
+    .unwrap();
+
+    call_rpc(
+        &f.state,
+        &write,
+        "suggestions.source.set",
+        json!({ "provider_id": PROVIDER, "criterion": "assigned", "enabled": false }),
+    )
+    .await
+    .unwrap();
+    let snapshot = call_rpc(&f.state, &read, "suggestions.get", json!({}))
+        .await
+        .unwrap();
+    assert!(snapshot["items"].as_array().unwrap().is_empty());
+    call_rpc(
+        &f.state,
+        &write,
+        "suggestions.source.set",
+        json!({ "provider_id": PROVIDER, "criterion": "assigned", "enabled": true }),
+    )
+    .await
+    .unwrap();
+
+    call_rpc(
+        &f.state,
+        &write,
+        "suggestions.prefs.set",
+        json!({ "homepage": false }),
+    )
+    .await
+    .unwrap();
+    let snapshot = call_rpc(&f.state, &read, "suggestions.get", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(snapshot["prefs"]["homepage"], false);
+
+    let preset = json!({ "agent": "claude", "view": "terminal", "worktree": false,
+        "sandbox": false, "yolo": false, "prompt": null });
+    call_rpc(
+        &f.state,
+        &write,
+        "suggestions.preset.set",
+        json!({ "provider_id": PROVIDER, "criterion": "assigned", "preset": preset }),
+    )
+    .await
+    .unwrap();
+    let snapshot = call_rpc(&f.state, &read, "suggestions.get", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(snapshot["providers"][0]["sources"][0]["customized"], true);
+    let reset = call_rpc(
+        &f.state,
+        &write,
+        "suggestions.preset.reset",
+        json!({ "provider_id": PROVIDER, "criterion": "assigned" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reset, json!({}));
+
+    let auto = call_rpc(
+        &f.state,
+        &write,
+        "suggestions.auto_start.set",
+        json!({ "provider_id": PROVIDER, "criterion": "assigned", "enabled": true,
+            "cap": 2, "in_flight": 2 }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(auto["auto_start"]["cap"], 2);
+    let snapshot = call_rpc(&f.state, &read, "suggestions.get", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(
+        snapshot["providers"][0]["sources"][0]["auto_start"]["cap"],
+        2
+    );
+
+    let projects = call_rpc(&f.state, &read, "suggestions.projects", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(projects["projects"][0]["name"], "repo");
+    assert!(projects["projects"][0].get("origin").is_some());
+
+    for method in ["suggestions.refresh", "suggestions.checks.run"] {
+        let out = call_rpc(&f.state, &write, method, json!({})).await.unwrap();
+        assert_eq!(out["ok"], true, "{method}");
+    }
+    let err = call_rpc(
+        &f.state,
+        &write,
+        "suggestions.fix",
+        json!({ "provider_id": PROVIDER }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.data.unwrap()["kind"], "validation_failed");
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn worker_rpc_start_refuses_without_project_or_outside_normal_mode() {
+    use crate::plugin::suggestions_rpc::CAP_SUGGESTIONS_WRITE;
+    let write = worker_ctx(&[CAP_SUGGESTIONS_WRITE]);
+
+    let f = fixture();
+    f.seed_item("a", Some("acme/web"), "42");
+    let err = call_rpc(
+        &f.state,
+        &write,
+        "suggestions.start",
+        json!({ "provider_id": PROVIDER, "id": "a" }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.data.unwrap()["kind"], "no_project");
+
+    for (cityhall, read_only, kind) in [(true, false, "cityhall_mode"), (false, true, "read_only")]
+    {
+        let f = fixture_with_flags(Vec::new(), cityhall, read_only);
+        f.seed_item("a", Some("acme/web"), "42");
+        let err = call_rpc(
+            &f.state,
+            &write,
+            "suggestions.start",
+            json!({ "provider_id": PROVIDER, "id": "a" }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err.code,
+            crate::plugin::protocol::codes::FORBIDDEN,
+            "{kind}"
+        );
+        assert_eq!(err.data.unwrap()["kind"], kind);
+        let err = call_rpc(&f.state, &write, "suggestions.refresh", json!({}))
+            .await
+            .unwrap_err();
+        assert_eq!(err.data.unwrap()["kind"], kind, "refresh in {kind}");
+    }
 }

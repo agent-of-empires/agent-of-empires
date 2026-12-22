@@ -224,6 +224,14 @@ impl PluginHost {
         }))
     }
 
+    /// Installs the server's handler for the suggestions consumer RPCs.
+    pub fn set_suggestions_rpc(
+        &self,
+        rpc: std::sync::Arc<dyn crate::plugin::suggestions_rpc::SuggestionsRpc>,
+    ) {
+        self.api.set_suggestions_rpc(rpc);
+    }
+
     /// Wakes [`Self::wait_suggestions_published`]; for publishes that bypass a worker.
     pub fn notify_suggestions_published(&self) {
         self.api.notify_published();
@@ -1482,16 +1490,19 @@ async fn serve_connection(
         let request_id = request.id;
         let confirm = method == aoe_plugin_api::MCP_CONFIRM_METHOD;
         let held = (requests.pending.clone(), requests.generation);
-        let concurrent = confirm || session_rpc::handles(&method) || {
-            #[cfg(test)]
-            {
-                method == TEST_HOLD_METHOD
-            }
-            #[cfg(not(test))]
-            {
-                false
-            }
-        };
+        let concurrent = confirm
+            || session_rpc::handles(&method)
+            || crate::plugin::suggestions_rpc::handles(&method)
+            || {
+                #[cfg(test)]
+                {
+                    method == TEST_HOLD_METHOD
+                }
+                #[cfg(not(test))]
+                {
+                    false
+                }
+            };
         let queue = if concurrent {
             &mut backlog
         } else {
@@ -1519,7 +1530,22 @@ async fn serve_connection(
                         let held = |id: &str| pending.held_by(id, &plugin, generation);
                         return rpc.ask_user().confirm(&plugin, &held, &params).await;
                     }
-                    if session_rpc::handles(&method) {
+                    if crate::plugin::suggestions_rpc::handles(&method) {
+                        match invocation_api.suggestions_rpc() {
+                            Some(rpc) => rpc.call(&invocation_ctx, &method, &params).await,
+                            None => {
+                                let unavailable = crate::plugin::host_api::DispatchError::with_kind(
+                                    codes::SERVICE_UNAVAILABLE,
+                                    "service_unavailable",
+                                    "suggestions service is not available in this host",
+                                );
+                                match crate::plugin::suggestions_rpc::required_capability(&method) {
+                                    Some(cap) => invocation_ctx.require(cap).and(Err(unavailable)),
+                                    None => Err(unavailable),
+                                }
+                            }
+                        }
+                    } else if session_rpc::handles(&method) {
                         match invocation_rpc {
                             Some(rpc) => rpc.call(&invocation_ctx, &method, &params).await,
                             None => {

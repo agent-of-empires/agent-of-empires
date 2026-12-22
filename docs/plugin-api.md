@@ -467,6 +467,8 @@ Capabilities gate plugin resource access and host interactions. They are prompte
 | `session.transcript.provide` | Recording the turns of a **pane** session's agent through `sessions.transcript.append`, so a Client can read them as cards. A write grant, distinct from `session.transcript.read`, and never implied by it (`api_version >= 47`). See [Providing a pane transcript](#providing-a-pane-transcript). |
 | `acp.agent.provide` | Supplying an agent's ACP adapter and proxy through an `[[agent_integrations]]` `acp` table (`api_version >= 37`). The proxy runs as the user and receives the declared environment variables. See [ACP agent contribution](#acp-agent-contribution-api-37). |
 | `speech.input` | Letting the user dictate into a page, through the user's Speech server (`api_version >= 74`). The page gets the text, never the sound. For ease of use the approval is all it needs: while it is open it can record without asking again or a press, and only the browser's own sign says so for certain. See [Dictation](#dictation). |
+| `suggestions.read` | Reading suggested-session providers, items, prefs, presets, mappings, links and registered project origins for the served profile, through `suggestions.get`, `suggestions.projects` and `suggestions.prepare` (`api_version >= 74`). See [Suggestions host API](#suggestions-host-api-api_version--74). |
+| `suggestions.write` | Acting on suggested sessions for the served profile: dismiss, restore, source switches, prefs, presets, mappings, auto start, refresh, checks run, provider fix, and starting a Session from an item (`api_version >= 74`). A consumer UI plugin needs this capability, not `session.create`. See [Suggestions host API](#suggestions-host-api-api_version--74). |
 
 A capability this host version does not recognize is rejected, not granted.
 
@@ -1121,6 +1123,53 @@ An item may carry an opaque `mapping_key` (a repository, a team). Core stores, p
 `GET /api/suggestions/projects` lists the registered projects of the suggestions profile, the ones a mapping may name. `origin` is the `owner/repo` of the project's git `origin` remote, case as written, or `null` when the project is not a repository, has no `origin`, or the URL is not a hosted `owner/repo`. The host is not checked. Clients use it to propose mappings; it changes nothing.
 
 `PUT` replaces the list. `projects` holds 1 to 16 distinct registered projects, each named by its path, and is stored as the registered paths. Errors: 404 `unknown_provider`, 400 `validation_failed` (empty or oversized key, bad list, a path that is not exactly one registered project), 403 `read_only`. Mutations are refused in CityHall mode.
+
+### Suggestions host API (`api_version >= 74`)
+
+A consumer plugin (for example a replacement Suggested Sessions UI) uses these
+worker RPCs to read and act on suggestions through the host. It needs only
+`runtime.worker` and the two capabilities below; a provider's `[suggestions]`
+block is not required. Every method acts on the profile the Daemon serves, and
+params reject unknown fields. `expected_profile` is not used.
+
+| Method | Capability | Params | Result |
+|---|---|---|---|
+| `suggestions.get` | `suggestions.read` | `{}` | The `GET /api/suggestions` snapshot plus `links: [{ provider_id, item_id, session_id, started_via, started_prompt }]` and `mappings: [{ provider_id, mapping_key, projects }]` |
+| `suggestions.projects` | `suggestions.read` | `{}` | `{ projects: [{ name, path, origin }] }`, the registered projects and their git origin slug for mappings |
+| `suggestions.prepare` | `suggestions.read` | `{ provider_id, id }` | The wizard prefill, as `POST /api/suggestions/prepare` |
+| `suggestions.refresh` | `suggestions.write` | `{ provider_id? }` | `{ ok, notified }`; asks all enabled providers, or one, to refresh |
+| `suggestions.checks.run` | `suggestions.write` | `{}` | `{ ok, notified }` |
+| `suggestions.fix` | `suggestions.write` | `{ provider_id }` | `{ ok, notified }`; runs the provider's stored fix |
+| `suggestions.dismiss` | `suggestions.write` | `{ provider_id, id, scope?, trigger? }` | `{ ok }`; `scope` is `item` (default) or `trigger` |
+| `suggestions.restore` | `suggestions.write` | `{ provider_id, id }` | `{ ok }` |
+| `suggestions.source.set` | `suggestions.write` | `{ provider_id, criterion, enabled }` | `{ provider_id, criterion, enabled }`; notifies the provider to refresh |
+| `suggestions.prefs.set` | `suggestions.write` | Any of `{ homepage, sidebar, refresh_minutes, show_source_ref, provider_order, provider_enabled }` | `{ ok }`; notifies providers when `refresh_minutes` changes |
+| `suggestions.preset.set` | `suggestions.write` | `{ provider_id, criterion, preset }` | `{ provider_id, criterion, customized: true, preset, defaults, project_overrides }` |
+| `suggestions.preset.reset` | `suggestions.write` | `{ provider_id, criterion }` | `{}` |
+| `suggestions.mapping.set` | `suggestions.write` | `{ provider_id, mapping_key, projects }` | `{ provider_id, mapping_key, projects }` |
+| `suggestions.mapping.delete` | `suggestions.write` | `{ provider_id, mapping_key }` | `{ ok, deleted }` |
+| `suggestions.auto_start.set` | `suggestions.write` | `{ provider_id, criterion, enabled, cap?, in_flight? }` | `{ provider_id, criterion, auto_start: { cap, in_flight } \| null }`; switching on wakes the sweep |
+| `suggestions.start` | `suggestions.write` | `{ provider_id, id, project?: { path }, approve_hooks?, review_fingerprint? }` | `{ session_id, title }`; creates the Session as `POST /api/suggestions/start` does |
+
+Values, defaults and validation match the [Suggestions API](#suggestions-api)
+routes. The host owns creation, profile checks and the hooks trust gate: a
+plugin cannot pre-approve repository hooks or confirm trust.
+
+Write methods are refused with JSON-RPC `-32001` and `data.kind` `read_only` in
+read-only mode and `cityhall_mode` in CityHall mode. `suggestions.get`,
+`suggestions.projects` and `suggestions.prepare` stay readable in both.
+
+Errors carry a JSON-RPC code that follows the HTTP error kind, and `data.kind`
+with the same stable name the HTTP route uses, plus its extra fields. For
+example, `hooks_need_trust` is `-32005` with `data.kind = "hooks_need_trust"`,
+`commands`, `needs_mcp_trust`, `mcp_summaries` and `review_fingerprint`; repeat
+`suggestions.start` with `approve_hooks: true` and that fingerprint to approve
+and start. `already_started` is `-32003` with `data.session_id` when the caller
+may see it; `no_project` is `-32602` with `data.hint = "link_project"`;
+`start_failed` is `-32005` with `data.reason`, `data.hint` and
+`data.retryable`; `stale_suggestion` is `-32003`; `validation_failed` and
+`unknown_provider` are `-32602`; a missing `suggestions.read` or
+`suggestions.write` grant is `-32001` with `data.kind = "capability_missing"`.
 
 ## UI slots
 

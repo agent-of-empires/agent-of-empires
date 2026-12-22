@@ -117,6 +117,7 @@ pub use setup::{approve_agent_hooks, get_setup, patch_setup};
 pub use skills::{
     adopt_skill, create_skill, delete_skill, edit_skill, list_skills, read_skill, sync_skills,
 };
+pub(crate) use suggestions::SuggestionRpc;
 pub use suggestions::{
     delete_suggestion_mapping, delete_suggestion_preset, dismiss_suggestion,
     get_suggestion_presets, get_suggestions, list_suggestion_mappings, list_suggestion_projects,

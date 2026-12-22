@@ -9,13 +9,15 @@ use axum::{
     Json,
 };
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
 
 mod auto;
 
 use super::{api_error, AppState};
+use crate::plugin::host_api::{DispatchError, PluginRpcContext};
 use crate::plugin::suggestions::{self, PrepareRefusal, Preset, Provider};
 use axum::http::StatusCode;
+use futures_util::future::BoxFuture;
 
 pub(crate) use auto::spawn as spawn_auto_start;
 
@@ -1573,6 +1575,361 @@ pub async fn put_suggestion_mapping(
         Ok(Ok(Err(message))) => api_error(StatusCode::BAD_REQUEST, "validation_failed", message),
         Ok(Err(error)) => internal(error),
         Err(error) => internal(error),
+    }
+}
+
+/// The server's handler for the suggestions consumer RPCs. The state is weak so
+/// the handler does not keep the daemon alive; startup installs it on the host.
+pub(crate) struct SuggestionRpc {
+    state: std::sync::Weak<AppState>,
+}
+
+impl SuggestionRpc {
+    pub(crate) fn new(state: std::sync::Weak<AppState>) -> Self {
+        Self { state }
+    }
+}
+
+impl crate::plugin::suggestions_rpc::SuggestionsRpc for SuggestionRpc {
+    fn call<'a>(
+        self: Arc<Self>,
+        ctx: &'a PluginRpcContext,
+        method: &'a str,
+        params: &'a Value,
+    ) -> BoxFuture<'a, Result<Value, DispatchError>> {
+        Box::pin(async move {
+            let state = self.state.upgrade().ok_or_else(|| {
+                DispatchError::with_kind(
+                    crate::plugin::protocol::codes::SERVICE_UNAVAILABLE,
+                    "service_unavailable",
+                    "the daemon is shutting down",
+                )
+            })?;
+            dispatch_from_worker(&state, ctx, method, params).await
+        })
+    }
+}
+
+fn parse_params<T: serde::de::DeserializeOwned>(params: &Value) -> Result<T, DispatchError> {
+    serde_json::from_value(params.clone())
+        .map_err(|error| DispatchError::invalid_params(format!("invalid params: {error}")))
+}
+
+fn required_str<'a>(params: &'a Value, key: &str) -> Result<&'a str, DispatchError> {
+    params
+        .get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| DispatchError::invalid_params(format!("missing string param {key:?}")))
+}
+
+fn optional_str<'a>(params: &'a Value, key: &str) -> Result<Option<&'a str>, DispatchError> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value)),
+        Some(_) => Err(DispatchError::invalid_params(format!(
+            "param {key:?} must be a string"
+        ))),
+    }
+}
+
+fn host_unavailable() -> DispatchError {
+    DispatchError::with_kind(
+        crate::plugin::protocol::codes::SERVICE_UNAVAILABLE,
+        "service_unavailable",
+        "Plugin host is unavailable",
+    )
+}
+
+fn write_guard(state: &AppState) -> Result<(), DispatchError> {
+    use crate::plugin::protocol::codes;
+    if state.read_only {
+        return Err(DispatchError::with_kind(
+            codes::FORBIDDEN,
+            "read_only",
+            "The daemon is in read-only mode",
+        ));
+    }
+    if state.cityhall_mode {
+        return Err(DispatchError::with_kind(
+            codes::FORBIDDEN,
+            "cityhall_mode",
+            "This action is disabled in CityHall client mode",
+        ));
+    }
+    Ok(())
+}
+
+fn handler(state: &AppState) -> Result<&Arc<crate::plugin::host::PluginHost>, DispatchError> {
+    state.plugin_host.as_ref().ok_or_else(host_unavailable)
+}
+
+async fn response_value(response: axum::response::Response) -> Result<Value, DispatchError> {
+    let (status, body) = response_json(response).await;
+    if status.is_success() {
+        return Ok(if body.is_null() { json!({}) } else { body });
+    }
+    Err(handler_error(status, body))
+}
+
+/// Maps an HTTP handler's error body to the worker RPC error shape: the JSON-RPC
+/// code follows the error kind, and `data.kind` carries the stable name plus the
+/// body's extra fields.
+fn handler_error(status: StatusCode, body: Value) -> DispatchError {
+    use crate::plugin::protocol::codes;
+    let kind = body["error"].as_str().unwrap_or("internal_error");
+    let code = match kind {
+        "validation_failed" | "unknown_provider" | "no_project" => codes::INVALID_PARAMS,
+        "stale_suggestion"
+        | "already_started"
+        | "project_changed"
+        | "eligibility_changed"
+        | "trust_changed" => codes::CONFLICT,
+        "hooks_need_trust" | "start_failed" => codes::FAILED_PRECONDITION,
+        "read_only" | "cityhall_mode" => codes::FORBIDDEN,
+        _ => codes::INTERNAL_ERROR,
+    };
+    let message = body["message"]
+        .as_str()
+        .map(String::from)
+        .unwrap_or_else(|| format!("suggestions request failed ({status})"));
+    let mut data = body.as_object().cloned().unwrap_or_default();
+    data.remove("error");
+    data.insert("kind".into(), json!(kind));
+    DispatchError {
+        code,
+        message,
+        data: Some(Value::Object(data)),
+    }
+}
+
+fn rpc_internal(error: impl std::fmt::Display) -> DispatchError {
+    DispatchError::internal(error.to_string())
+}
+
+pub(super) async fn dispatch_from_worker(
+    state: &Arc<AppState>,
+    ctx: &PluginRpcContext,
+    method: &str,
+    params: &Value,
+) -> Result<Value, DispatchError> {
+    use crate::plugin::protocol::codes;
+    use crate::plugin::suggestions_rpc::required_capability;
+    let cap = required_capability(method)
+        .ok_or_else(|| DispatchError::internal(format!("unknown suggestions method {method:?}")))?;
+    ctx.require(cap)?;
+    match method {
+        "suggestions.get" => {
+            let mut body =
+                response_value(get_suggestions(State(state.clone())).await.into_response()).await?;
+            let host = handler(state)?;
+            let links = host
+                .with_suggestions_db(suggestions::links)
+                .map_err(rpc_internal)?;
+            let mappings = host
+                .with_suggestions_db(suggestions::list_mappings)
+                .map_err(rpc_internal)?;
+            let links: Vec<Value> = links
+                .into_iter()
+                .map(|link| {
+                    json!({
+                        "provider_id": link.provider_id,
+                        "item_id": link.item_id,
+                        "session_id": link.session_id,
+                        "started_via": link.started_via.as_str(),
+                        "started_prompt": link.started_via.prompt(),
+                    })
+                })
+                .collect();
+            body["links"] = json!(links);
+            body["mappings"] = mappings["mappings"].clone();
+            Ok(body)
+        }
+        "suggestions.projects" => {
+            response_value(
+                list_suggestion_projects(State(state.clone()))
+                    .await
+                    .into_response(),
+            )
+            .await
+        }
+        "suggestions.prepare" => {
+            let item: ItemRef = parse_params(params)?;
+            response_value(
+                prepare_suggestion(
+                    State(state.clone()),
+                    Ok::<_, axum::extract::rejection::JsonRejection>(Json(item)),
+                )
+                .await
+                .into_response(),
+            )
+            .await
+        }
+        "suggestions.refresh" => {
+            write_guard(state)?;
+            let host = handler(state)?;
+            let provider_id = optional_str(params, "provider_id")?;
+            let notified = host.refresh_suggestions(provider_id).await;
+            Ok(json!({ "ok": true, "notified": notified }))
+        }
+        "suggestions.checks.run" => {
+            write_guard(state)?;
+            let notified = handler(state)?.run_suggestion_checks().await;
+            Ok(json!({ "ok": true, "notified": notified }))
+        }
+        "suggestions.fix" => {
+            write_guard(state)?;
+            let provider_id = required_str(params, "provider_id")?;
+            if find_provider(provider_id).is_none() {
+                return Err(handler_error(
+                    StatusCode::NOT_FOUND,
+                    json!({ "error": "unknown_provider", "message": "No active plugin provides suggestions under that id" }),
+                ));
+            }
+            match handler(state)?.run_suggestion_fix(provider_id).await {
+                Ok(Some(notified)) => Ok(json!({ "ok": true, "notified": usize::from(notified) })),
+                Ok(None) => Err(DispatchError::with_kind(
+                    codes::INVALID_PARAMS,
+                    "validation_failed",
+                    "The provider has no fix for its current error",
+                )),
+                Err(error) => Err(rpc_internal(error)),
+            }
+        }
+        "suggestions.dismiss" => {
+            write_guard(state)?;
+            let item: ItemRef = parse_params(params)?;
+            response_value(
+                dismiss_suggestion(
+                    State(state.clone()),
+                    Ok::<_, axum::extract::rejection::JsonRejection>(Json(item)),
+                )
+                .await
+                .into_response(),
+            )
+            .await
+        }
+        "suggestions.restore" => {
+            write_guard(state)?;
+            let item: ItemRef = parse_params(params)?;
+            response_value(
+                undismiss_suggestion(
+                    State(state.clone()),
+                    Ok::<_, axum::extract::rejection::JsonRejection>(Json(item)),
+                )
+                .await
+                .into_response(),
+            )
+            .await
+        }
+        "suggestions.source.set" => {
+            write_guard(state)?;
+            let body: SourceBody = parse_params(params)?;
+            response_value(
+                update_suggestion_source(
+                    State(state.clone()),
+                    Ok::<_, axum::extract::rejection::JsonRejection>(Json(body)),
+                )
+                .await
+                .into_response(),
+            )
+            .await
+        }
+        "suggestions.prefs.set" => {
+            write_guard(state)?;
+            let patch: suggestions::PrefsPatch = parse_params(params)?;
+            response_value(
+                patch_suggestion_prefs(
+                    State(state.clone()),
+                    Ok::<_, axum::extract::rejection::JsonRejection>(Json(patch)),
+                )
+                .await
+                .into_response(),
+            )
+            .await
+        }
+        "suggestions.preset.set" => {
+            write_guard(state)?;
+            let body: PresetBody = parse_params(params)?;
+            response_value(
+                put_suggestion_preset(
+                    State(state.clone()),
+                    Ok::<_, axum::extract::rejection::JsonRejection>(Json(body)),
+                )
+                .await
+                .into_response(),
+            )
+            .await
+        }
+        "suggestions.preset.reset" => {
+            write_guard(state)?;
+            let key: PresetKey = parse_params(params)?;
+            response_value(
+                delete_suggestion_preset(
+                    State(state.clone()),
+                    Ok::<_, axum::extract::rejection::QueryRejection>(Query(key)),
+                )
+                .await
+                .into_response(),
+            )
+            .await
+        }
+        "suggestions.mapping.set" => {
+            write_guard(state)?;
+            let body: MappingBody = parse_params(params)?;
+            response_value(
+                put_suggestion_mapping(
+                    State(state.clone()),
+                    Ok::<_, axum::extract::rejection::JsonRejection>(Json(body)),
+                )
+                .await
+                .into_response(),
+            )
+            .await
+        }
+        "suggestions.mapping.delete" => {
+            write_guard(state)?;
+            let target: MappingRef = parse_params(params)?;
+            response_value(
+                delete_suggestion_mapping(
+                    State(state.clone()),
+                    Ok::<_, axum::extract::rejection::QueryRejection>(Query(target)),
+                )
+                .await
+                .into_response(),
+            )
+            .await
+        }
+        "suggestions.auto_start.set" => {
+            write_guard(state)?;
+            let body: AutoStartBody = parse_params(params)?;
+            response_value(
+                put_suggestion_auto_start(
+                    State(state.clone()),
+                    Ok::<_, axum::extract::rejection::JsonRejection>(Json(body)),
+                )
+                .await
+                .into_response(),
+            )
+            .await
+        }
+        "suggestions.start" => {
+            write_guard(state)?;
+            let body: StartBody = parse_params(params)?;
+            response_value(
+                start_suggestion_with(
+                    state,
+                    Ok::<_, axum::extract::rejection::JsonRejection>(Json(body)),
+                    None,
+                    None,
+                )
+                .await
+                .into_response(),
+            )
+            .await
+        }
+        other => Err(DispatchError::internal(format!(
+            "suggestions RPC routed unknown method {other:?}"
+        ))),
     }
 }
 

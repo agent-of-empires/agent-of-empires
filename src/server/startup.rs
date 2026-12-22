@@ -1281,6 +1281,9 @@ pub(crate) async fn start_server(
         disk_watch_handles: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
     });
     state.session_service.bind_native_state(&state);
+    if let Some(host) = &plugin_host {
+        host.set_suggestions_rpc(Arc::new(api::SuggestionRpc::new(Arc::downgrade(&state))));
+    }
 
     let app = build_router(state.clone());
 

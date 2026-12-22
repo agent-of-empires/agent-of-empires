@@ -37,6 +37,7 @@ pub mod provider_call;
 pub mod sandbox;
 pub mod session_rpc;
 pub mod suggestions;
+pub mod suggestions_rpc;
 pub mod ui_state;
 pub mod worker_call;
 pub mod worker_requests;

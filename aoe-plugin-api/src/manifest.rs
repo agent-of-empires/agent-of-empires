@@ -3729,6 +3729,14 @@ impl PluginManifest {
                 "the speech.input capability requires api_version >= 74".into(),
             );
         }
+        for cap in ["suggestions.read", "suggestions.write"] {
+            if self.capabilities.iter().any(|c| c.as_str() == cap) {
+                check(
+                    self.api_version >= 74,
+                    format!("the {cap} capability requires api_version >= 74").into(),
+                );
+            }
+        }
         if self.api_version < 29 {
             check(
                 self.ui.iter().all(|u| !u.lazy),
@@ -3865,6 +3873,23 @@ mod tests {
     use super::*;
 
     const HEAD: &str = "id = \"a.b\"\nname = \"B\"\nversion = \"1.0.0\"\napi_version = ";
+
+    #[test]
+    fn suggestion_capabilities_need_api_74() {
+        for cap in ["suggestions.read", "suggestions.write"] {
+            let manifest = format!(
+                "{HEAD}73\ncapabilities = [\"{cap}\"]\n[runtime]\nkind = \"command\"\nsystem = true\ncommand = [\"sleep\", \"1\"]\n"
+            );
+            let error = PluginManifest::from_toml_str(&manifest)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("requires api_version >= 74"), "{error}");
+            let manifest = format!(
+                "{HEAD}74\ncapabilities = [\"runtime.worker\", \"{cap}\"]\n[runtime]\nkind = \"command\"\nsystem = true\ncommand = [\"sleep\", \"1\"]\n"
+            );
+            PluginManifest::from_toml_str(&manifest).expect("API 74 accepts the capability");
+        }
+    }
 
     #[test]
     fn declared_pane_rules_need_api_39_and_one_matcher_each() {

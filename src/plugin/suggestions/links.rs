@@ -56,7 +56,7 @@ impl StartedVia {
     }
 
     /// The prompt a Start sent; none for the wizard.
-    pub(crate) fn prompt(&self) -> Option<&str> {
+    pub fn prompt(&self) -> Option<&str> {
         match self {
             Self::Start(prompt) => prompt.as_deref(),
             Self::Wizard => None,
