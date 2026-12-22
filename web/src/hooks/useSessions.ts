@@ -520,9 +520,9 @@ export function useSessions() {
     const logLifecycle = (message: string) => reportError(message, { level: "info", target: "sessions.lifecycle" });
     // A suspended page's timers may not fire on return, so any return always redials and restarts the poll loop.
     // A burst of resume events is deduped by when the last read actually started.
-    const onResume = (event: string, force = false) => {
+    const onResume = (event: string) => {
       logLifecycle(`${event} ${document.visibilityState}`);
-      if (!force && document.visibilityState !== "visible") return;
+      if (document.visibilityState !== "visible") return;
       // A read in flight across a network change may be hanging, so online always redials.
       if (event !== "online" && Date.now() - lastReadStartedAt < RESUME_DIAL_GRACE_MS) {
         logLifecycle("resume skip deduped");
@@ -543,20 +543,17 @@ export function useSessions() {
     const stopVisibility = listen(onVisibility, [document, "visibilitychange"]);
     const stopPageshow = listen(onPageshow, [window, "pageshow"]);
     const stopOnline = listen(onOnline, [window, "online"]);
-    // Recovery must not depend on page events: a skipped interval means the page was suspended, and a visible
-    // page with no read started for POLL_STALL_MS has a dead poll loop.
+    // Recovery must not depend on page events while visible: a skipped interval means the page was suspended, and a
+    // visible page with no read started for POLL_STALL_MS has a dead poll loop. A hidden page redials on its return.
     let lastTick = Date.now();
     const watchdog = setInterval(() => {
       const now = Date.now();
       const gap = now - lastTick;
       lastTick = now;
-      if (gap > SUSPEND_GAP_MS) {
-        onResume("watchdog", true);
-      } else if (
-        document.visibilityState === "visible" &&
-        controller === undefined &&
-        now > nextPollAt &&
-        now - lastReadStartedAt > POLL_STALL_MS
+      if (document.visibilityState !== "visible") return;
+      if (
+        gap > SUSPEND_GAP_MS ||
+        (controller === undefined && now > nextPollAt && now - lastReadStartedAt > POLL_STALL_MS)
       ) {
         onResume("watchdog");
       }
