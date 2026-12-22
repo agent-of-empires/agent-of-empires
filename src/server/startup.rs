@@ -1446,6 +1446,9 @@ pub(crate) async fn start_server(
 
     super::systemd_reconcile::spawn(state.clone());
 
+    // Created before the maintenance loop, whose reconciler publishes statuses the listener applies.
+    let acp_event_listener = acp_event_listener(state.clone());
+
     let maintenance_state = state.clone();
     state
         .runtime
@@ -1497,15 +1500,10 @@ pub(crate) async fn start_server(
     }
 
     // Acp broadcast listener.
-    {
-        let listener_state = state.clone();
-        state
-            .runtime
-            .work
-            .spawn("server.acp_event_listener", async move {
-                acp_event_listener(listener_state).await;
-            });
-    }
+    state
+        .runtime
+        .work
+        .spawn("server.acp_event_listener", acp_event_listener);
 
     push::spawn_consumer(state.clone()).await;
     push::spawn_login_required_consumer(state.clone(), login_notices).await;

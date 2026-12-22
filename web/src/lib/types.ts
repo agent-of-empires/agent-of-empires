@@ -107,7 +107,7 @@ export interface SessionResponse {
   ignored_at?: string | null;
   /** When the Session itself was hidden. */
   hidden_at?: string | null;
-  /** Listed in the Hidden section, by `hidden_at` or by `hidden_group`. Placement only. */
+  /** Listed in the Hidden section, by `hidden_at` or by `hidden_group`; such a Session needs you nowhere and stays quiet. */
   hidden?: boolean;
   /** The topmost hidden Group above the Session, which hides it with the Group. */
   hidden_group?: string | null;

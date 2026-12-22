@@ -167,6 +167,7 @@ import {
 } from "./lib/panelDefaults";
 import { MobileKeyBarContext, parseMobileKeyBar, type MobileKeyBar } from "./lib/mobileKeyBar";
 import { settleSettingsIntrosReadOnly } from "./lib/settingsIntros";
+import { latestSession } from "./lib/sidebarSort";
 import { onSettingsChanged } from "./lib/settingsEvents";
 import { parseSidebarCountsShown, SidebarCountsShownContext } from "./lib/sidebarCounts";
 import { parseSystemHealthEnabled, SystemHealthEnabledContext } from "./lib/systemHealth";
@@ -706,7 +707,7 @@ function AppContent({
 
   // What this window notices: a focus-mode window ignores every other session's attention and sounds.
   const windowSessions = useMemo(() => noticedSessions(sessions, focusSessionId), [sessions, focusSessionId]);
-  const needsYouCount = useNeedsYouCount(windowSessions);
+  const needsYouCount = useNeedsYouCount(windowSessions, focusSessionId !== null);
   const { onSoundDue, cancelCue } = useStatusSounds(windowSessions, activeSessionId);
   const onPushedStatus = useCallback(
     (id: string, status: SessionResponse["status"], cursor: RuntimeCursor, lastIdleAt?: string) => {
@@ -1811,10 +1812,7 @@ function AppContent({
 
   const handleCreateSession = useCallback(
     (repoPath: string) => {
-      const projectSessions = sessions
-        .filter((s) => (s.main_repo_path || s.project_path) === repoPath)
-        .sort((a, b) => (b.last_accessed_at ?? "").localeCompare(a.last_accessed_at ?? ""));
-      const latest = projectSessions[0];
+      const latest = latestSession(sessions.filter((s) => (s.main_repo_path || s.project_path) === repoPath));
       const profile = latest?.profile || requireProjectProfile();
       if (!profile) return;
       const key = normalizeProjectPathKey(repoPath);
@@ -2718,6 +2716,7 @@ function AppContent({
                           acpWorkerState={session.acp_worker_state ?? "absent"}
                           rateLimitAutoResume={session.rate_limit_auto_resume}
                           rateLimitFailoverTo={session.rate_limit_failover_to}
+                          hidden={session.hidden}
                           rateLimitPoolExhausted={session.rate_limit_pool_exhausted}
                           accessRequest={session.access_request}
                           accessPeerTitle={linkPeerTitle(sessions, session.access_request)}

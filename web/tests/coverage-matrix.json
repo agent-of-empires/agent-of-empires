@@ -1829,6 +1829,8 @@
       "risk": "medium",
       "specs": [
         "src/components/__tests__/SessionRowGroupExpand.test.tsx",
+        "src/components/__tests__/SessionRowTriage.test.tsx",
+        "src/components/__tests__/rowModel.test.ts",
         "src/components/__tests__/WorkspaceSidebarGroupSlices.test.tsx",
         "src/lib/__tests__/sessionWorkspace.test.ts"
       ],
@@ -1837,7 +1839,7 @@
         "web/src/components/sidebar/SessionRow.tsx",
         "web/src/components/WorkspaceSidebar.tsx"
       ],
-      "notes": "A worktree row that collapsed more than one session into itself can expand into a full, indented row per session behind a guide line, instead of leaving every session but the row's picked one unreachable. Each expanded row has its own click-to-navigate (a modified click never selects the group), single-session context menu, optimistic triage and active-session marking; none of them read or write the group's selection or triage state. Expanded rows hide in the compact rail. Under Groups one workspace is split across groups under a single id, so every slice's children reconcile their optimistic overrides, and a later canonical update is not masked by a stale pin. A session keeps reconciling after its siblings leave, so a worktree going 2 -> 1 -> 2 sessions does not resurrect a stale override."
+      "notes": "A worktree row that collapsed more than one session into itself can expand into a full, indented row per session behind a guide line, instead of leaving every session but the row's picked one unreachable. Each expanded row has its own click-to-navigate (a modified click never selects the group), single-session context menu, optimistic triage and active-session marking; none of them read or write the group's selection or triage state. Expanded rows hide in the compact rail. Under Groups one workspace is split across groups under a single id, so every slice's children reconcile their optimistic overrides, and a later canonical update is not masked by a stale pin. A session keeps reconciling after its siblings leave, so a worktree going 2 -> 1 -> 2 sessions does not resurrect a stale override. Collapsed, the row lists every session's working subagents under that session's label, filling its five rows round-robin across sessions in row order with each session in the daemon's order; expanded, each session's own row lists its subagents and the header none."
     },
     {
       "id": "app-shell.mobile-chrome-collapse",
@@ -3530,6 +3532,22 @@
         "web/src/lib/tabFit.ts"
       ],
       "notes": "A page's header.tabs request puts its tabs in place of its title, also read-only: after Back for a header page, in the title's pill on a phone. Unselected tabs lose their titles first, then the last ones move behind a +N menu; the selected one always shows, and each tab is in the bar or the menu. Focus stays in the tabs when the +N menu goes and when the bar moves across 768px, on the +N button for a tab that moved behind it. Tab and Shift+Tab leave the +N menu and close it. Vitest covers a refused list, picks (the selected tab's too), the keyboard, a maximized session pane, and the title coming back when the page reloads itself."
+    },
+    {
+      "id": "plugins.page-dictation",
+      "kind": "mocked-playwright",
+      "risk": "high",
+      "specs": [
+        "tests/plugin-page-speech.spec.ts",
+        "src/components/plugin/__tests__/PluginPageView.test.tsx",
+        "src/lib/__tests__/pluginBridge.test.ts"
+      ],
+      "components": [
+        "web/src/components/plugin/usePageSpeech.ts",
+        "web/src/components/plugin/PluginPageView.tsx",
+        "web/src/lib/pluginBridge.ts"
+      ],
+      "notes": "A tap in a page whose plugin holds speech.input records in the dashboard, and the page gets the text as it grows, the sound level to draw, and the final text; the dashboard draws nothing. Vitest covers the refusals, a second recording, a failure with another try, Cancel, and the end of a recording when the page reloads, the maximized session hides it, or the dashboard turns read-only."
     },
     {
       "id": "plugins.page-count",
@@ -5520,7 +5538,7 @@
         "web/src/components/acp/RecoveryActionRow.tsx",
         "web/src/components/acp/signInSteps.ts"
       ],
-      "notes": "Auth-required startup errors name the agent's own sign-in step from signInSteps.ts: Claude gets claude auth login and ANTHROPIC_API_KEY, Codex gets codex login (codex login --device-auth in a Container) and OPENAI_API_KEY, other agents get generic sign-in copy with no Claude or Codex commands. A sandboxed Session with install off runs the command inside the container and points new Sessions at the dashboard's \"Sandbox image update available\" banner, which offers Update now to pull it or shows the command to run, never at the TUI. A Session stopped with aoe acp stop shows a was stopped headline and says its queued message waits for Retry, with no adapter install hint or Install button."
+      "notes": "Auth-required startup errors name the agent's own sign-in step, read from its profile's sign_in by signInSteps.ts, and show its profile's startup_error_hints (first case-insensitive match, with its docs link) for any agent id: Claude gets claude auth login and ANTHROPIC_API_KEY, Codex gets codex login (codex login --device-auth in a Container) and OPENAI_API_KEY, other agents get generic sign-in copy with no Claude or Codex commands. A sandboxed Session with install off runs the command inside the container and points new Sessions at the dashboard's \"Sandbox image update available\" banner, which offers Update now to pull it or shows the command to run, never at the TUI. A Session stopped with aoe acp stop shows a was stopped headline and says its queued message waits for Retry, with no adapter install hint or Install button."
     },
     {
       "id": "acp.container-gone-banner",
@@ -6310,6 +6328,18 @@
       "components": ["web/src/components/MobileTerminalToolbar.tsx"]
     },
     {
+      "id": "acp.story.declared-agent-banners",
+      "kind": "live-playwright",
+      "risk": "high",
+      "specs": ["tests/live/acp-stories/declared-agent.spec.ts"],
+      "components": [
+        "web/src/components/acp/UsageLimitBanner.tsx",
+        "web/src/components/acp/StartupErrorBanner.tsx",
+        "web/src/components/acp/signInSteps.ts"
+      ],
+      "notes": "An Agent core does not know, installed from a plugin whose profile declares use_agent_wording, sign_in and startup_error_hints, runs on the fake ACP agent through agent_acp_cmd. A rate_limit turn_error with no reset shows no Agent wording, an auth_required turn_error shows the declared sign-in command and API key variable, and a startup error matching a declared hint shows that hint."
+    },
+    {
       "id": "acp.story.plan-strip",
       "kind": "live-playwright",
       "risk": "high",
@@ -6856,7 +6886,7 @@
         "web/src/components/sidebar/SessionRowMenu.tsx",
         "web/src/hooks/useSidebarTriage.ts"
       ],
-      "notes": "Hidden rows fold into the Hidden section above the footer, which counts them and their waiting Sessions; a filter opens it and Needs you lists its waiting rows under their hidden Group's header. Selection ranges walk the section in render order. A shared worktree splits into a row per hiding mark, and Archive all takes only the live Sessions its header lists. A snoozed Session lists in the footer while its hidden sibling stays in the section. Hiding the only Group or row moves focus to the section's toggle; unhiding or pinning a row out of it keeps focus on the row. Hide sends PATCH /hidden; a row hidden by its Group sends PATCH /api/groups/hide for that Group. The daemon side is covered by the Rust hide tests in #7368."
+      "notes": "Hidden rows fold into the Hidden section above the footer, which counts them but none that need you; a query opens it and lists matches under their hidden Group's header, while Needs you leaves hidden rows out. Selection ranges walk the section in render order. A shared worktree splits into a row per hiding mark, and Archive all takes only the live Sessions its header lists. A snoozed Session lists in the footer while its hidden sibling stays in the section. Hiding the only Group or row moves focus to the section's toggle; unhiding or pinning a row out of it keeps focus on the row. Hide sends PATCH /hidden; a row hidden by its Group sends PATCH /api/groups/hide for that Group. The daemon side is covered by the Rust hide tests in #7368."
     },
     {
       "id": "triage.api-wire-format",

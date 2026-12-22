@@ -1673,6 +1673,40 @@ fn profile_consent_lines(profile: &AgentProfileDeclaration) -> Vec<String> {
                 .join(", ")
         ));
     }
+    if let Some(sign_in) = &profile.sign_in {
+        let sandbox = sign_in
+            .sandbox_command
+            .as_deref()
+            .map(|command| format!(" (sandboxed: {})", display_command(command)))
+            .unwrap_or_default();
+        lines.push(format!(
+            "    sign-in command shown to the user: {}{sandbox}",
+            display_command(&sign_in.command)
+        ));
+        lines.push(format!(
+            "    sign-in API key variable: {}",
+            quoted(&sign_in.api_key_env)
+        ));
+    }
+    for hint in &profile.startup_error_hints {
+        let docs = hint
+            .docs_url
+            .as_deref()
+            .map(|url| format!(", links to {}", display_command(url)))
+            .unwrap_or_default();
+        lines.push(format!(
+            "    startup error hint on {}: shows {} with body {}{docs}",
+            quoted(&hint.pattern),
+            quoted(&hint.title),
+            quoted(&hint.body)
+        ));
+    }
+    if let Some(wording) = profile.use_agent_wording {
+        lines.push(format!(
+            "    profile use agent wording: {}",
+            if wording { "on" } else { "off" }
+        ));
+    }
     if profile.declares_execution() {
         lines.extend(execution_consent_lines(profile));
     }
@@ -4643,7 +4677,7 @@ api_version = 36
                 proxy: AcpProxy {
                     command: "bin/proxy".into(),
                     protocol_version: 2,
-                    primitive_schema_version: 3,
+                    primitive_schema_version: 4,
                 },
                 adapter: None,
                 adapter_args: Vec::new(),
@@ -4732,7 +4766,7 @@ api_version = 36
                 proxy: AcpProxy {
                     command: "bin/pro\u{1b}xy".into(),
                     protocol_version: 2,
-                    primitive_schema_version: 3,
+                    primitive_schema_version: 4,
                 },
                 adapter: Some(AcpAdapter {
                     upstream_package: "@acme/helper-acp".into(),
@@ -4887,7 +4921,7 @@ api_version = 36
                 proxy: AcpProxy {
                     command: "bin/proxy".into(),
                     protocol_version: 2,
-                    primitive_schema_version: 3,
+                    primitive_schema_version: 4,
                 },
                 adapter: None,
                 adapter_args: Vec::new(),
