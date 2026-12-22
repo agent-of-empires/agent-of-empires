@@ -42,10 +42,13 @@ const RUNNING = { opening: "opening", listening: "recording", finishing: "finish
  */
 export function usePageSpeech({
   enabled,
+  hidden,
   push,
   pushLevel,
 }: {
   enabled: boolean;
+  /** The page, and with it Stop and Cancel, is out of sight: a recording then stops and keeps its words. */
+  hidden: boolean;
   push: (speech: PageSpeech) => void;
   pushLevel: (level: PageSpeechLevel) => void;
 }) {
@@ -65,11 +68,13 @@ export function usePageSpeech({
   const failed = useRef<PageSpeech | null>(null);
   const latest = useRef(dictation);
   const allowed = useRef(enabled);
+  const unseen = useRef(hidden);
   const send = useRef(push);
   const sendLevel = useRef(pushLevel);
   useLayoutEffect(() => {
     latest.current = dictation;
     allowed.current = enabled;
+    unseen.current = hidden;
     send.current = push;
     sendLevel.current = pushLevel;
   });
@@ -94,6 +99,7 @@ export function usePageSpeech({
       start: (words: string[]) => {
         // The bridge checks the installed plugin; this document may be an older one.
         if (!allowed.current) throw new BridgeRefusal("capability_denied", "Reload the page to dictate.");
+        if (unseen.current) throw new BridgeRefusal("failed", "The page is hidden.");
         if (latest.current.setupOpen)
           throw new BridgeRefusal("busy", "The dashboard's form for a Speech server is open.");
         if ((run.current !== null && !failed.current) || latest.current.running() || microphoneInUse())
@@ -126,6 +132,12 @@ export function usePageSpeech({
       },
     };
   });
+
+  useEffect(() => {
+    // Browser Back can bring a maximized session up too, with no handler to do this in.
+    // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler
+    if (hidden && run.current !== null) calls.stop(run.current);
+  }, [hidden, calls]);
 
   const { phase, text, problem, setupOpen, silent, levels, final } = dictation;
   useEffect(() => {

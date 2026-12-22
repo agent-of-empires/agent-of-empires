@@ -264,15 +264,6 @@ export function PluginPageView({
   const mayDictate = page?.capabilities.includes("speech.input") ?? false;
   // Withdrawn for good from this document: a later grant waits for its reload.
   if (ticket?.speech && !mayDictate) setMinted({ ...ticket, speech: false });
-  const {
-    calls: speechCalls,
-    dictation,
-    offered: speech,
-  } = usePageSpeech({
-    enabled: mayDictate && !!ticket?.speech && !readOnly && !cityhall,
-    push: (data) => port.current?.postMessage(bridgePush("speech", data)),
-    pushLevel: (data) => port.current?.postMessage(bridgePush("speechLevel", data)),
-  });
   // A withdrawn permission ends with its document; a new one waits for the page's own reload.
   if ((webLinks && !opensLinks) || (webImages && !loadsImages)) setAttempt(attempt + 1);
   const frameNonce = ticket?.nonce ?? null;
@@ -293,6 +284,16 @@ export function PluginPageView({
   const [wantsMaximized, setMaximized] = useState(false);
   const splitOpen = shown !== null;
   const maximized = splitOpen && wantsMaximized;
+  const {
+    calls: speechCalls,
+    dictation,
+    offered: speech,
+  } = usePageSpeech({
+    enabled: mayDictate && !!ticket?.speech && !readOnly && !cityhall,
+    hidden: maximized,
+    push: (data) => port.current?.postMessage(bridgePush("speech", data)),
+    pushLevel: (data) => port.current?.postMessage(bridgePush("speechLevel", data)),
+  });
   const { keyboardHeight } = useMobileKeyboard();
   // A session below the page is where the keyboard opens, and clears it by itself.
   const coveredHeight = splitOpen && side === "below" ? 0 : keyboardHeight;

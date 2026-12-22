@@ -181,7 +181,6 @@ export function useDictation(
     enter("opening");
     setSilent(false);
     levels.current = [];
-    transcribe.current = null;
     final.current = false;
     anchor();
     original.current = { text: whole(placed.current), caret: placed.current.before.length };
@@ -222,9 +221,10 @@ export function useDictation(
     /** Whether the last recording's final text is in; `finishing` may never have rendered. */
     final,
     start: (words = hints) => {
-      if (configured) return void start(words);
-      // A failed recording must not go to the server connected now.
+      // A failed recording must not go to the server connected now, nor a piece of it still being encoded.
+      recorder.current?.cancel();
       forget();
+      if (configured) return void start(words);
       setProblem(null);
       setSetupOpen(true);
     },

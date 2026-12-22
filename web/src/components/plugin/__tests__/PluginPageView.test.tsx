@@ -805,18 +805,34 @@ describe("PluginPageView", () => {
     );
 
     it("drops a failed recording's sound when the next start finds no Speech server", async () => {
-      const { ask, answers, last, port } = await record();
+      const { ask, answers, cancel, last, port } = await record();
       answers.push({ ok: false, text: "", message: "No server.", code: "speech_not_configured" });
       await ask("stop", { id: 1 });
       await waitFor(() => expect(last()).toMatchObject({ state: "failed", retry: true }));
       fireEvent.keyDown(await screen.findByRole("dialog"), { key: "Escape" });
       await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
       await ask("start");
+      expect(cancel).toHaveBeenCalled();
       await waitFor(() => expect(last()).toEqual({ id: 2, state: "cancelled", text: "", settled: 0 }));
       await ask("retry", { id: 2 });
       expect(port.postMessage).toHaveBeenLastCalledWith(
         expect.objectContaining({ id: "retry", error: expect.anything() }),
       );
+    });
+
+    it("stops when the maximized session hides the page, keeps the words, and starts none until it shows", async () => {
+      const { answers, ask, last, port, request } = await record();
+      await request(openSession("s"));
+      answers.push({ ok: true, text: "Run Clippy." });
+      fireEvent.click(screen.getByRole("button", { name: "Maximize session" }));
+      await waitFor(() => expect(last()).toEqual({ id: 1, state: "done", text: "Run Clippy.", settled: 11 }));
+      await ask("start");
+      expect(port.postMessage).toHaveBeenLastCalledWith(
+        expect.objectContaining({ id: "start", error: expect.objectContaining({ code: "failed" }) }),
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Restore split" }));
+      await ask("start");
+      await waitFor(() => expect(last()).toMatchObject({ id: 2, state: "recording" }));
     });
 
     it("without a Speech server opens the form instead, and takes no further start while it is open", async () => {

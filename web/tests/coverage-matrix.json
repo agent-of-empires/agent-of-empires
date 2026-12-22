@@ -3541,7 +3541,7 @@
         "web/src/components/plugin/PluginPageView.tsx",
         "web/src/lib/pluginBridge.ts"
       ],
-      "notes": "A tap in a page whose plugin holds speech.input records in the dashboard, and the page gets the text as it grows, the sound level to draw, and the final text; the dashboard draws nothing. Vitest covers the refusals, a second recording, a failure with another try, Cancel, and the end of a recording when the page reloads or the dashboard turns read-only."
+      "notes": "A tap in a page whose plugin holds speech.input records in the dashboard, and the page gets the text as it grows, the sound level to draw, and the final text; the dashboard draws nothing. Vitest covers the refusals, a second recording, a failure with another try, Cancel, and the end of a recording when the page reloads, the maximized session hides it, or the dashboard turns read-only."
     },
     {
       "id": "plugins.page-count",
