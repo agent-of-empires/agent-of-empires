@@ -184,6 +184,7 @@ pub struct App {
     mouse_capture_allowed: bool,
     host_title: super::host_title::HostTitleTracker,
     pending_presentation: Option<PendingPresentation>,
+    pending_burst_enter: Option<(u64, KeyEvent)>,
     /// Mosh mangles mouse-tracking escapes, so capture is never enabled under it.
     mosh_active: bool,
     // Actions that need the async loop, picked up after `execute_action`.
@@ -464,6 +465,7 @@ impl App {
             mouse_capture_allowed: crate::tui::mouse_capture_requested(&config.session),
             host_title: super::host_title::HostTitleTracker::default(),
             pending_presentation: None,
+            pending_burst_enter: None,
             mosh_active,
             pending_structured_view_open: None,
             preview_mount_pending: None,
@@ -752,6 +754,7 @@ impl App {
     }
 
     fn admit_terminal_handoff(&mut self) -> Result<Option<super::terminal_output::Suspension>> {
+        self.pending_burst_enter = None;
         self.home.invalidate_presentation();
         self.host_title.invalidate();
         let mut suspension = match super::terminal_output::suspend() {
@@ -957,6 +960,8 @@ impl App {
                 self.draw(terminal)?;
             }
 
+            self.finish_burst_enter(terminal).await?;
+
             let post_key_deadline = last_live_key_at.map(|t| t + POST_KEY_WAKE_DELAY);
             let mut woke_via_post_key = false;
             // The capture worker notifies on changed pane content.
@@ -986,6 +991,11 @@ impl App {
 
             tokio::select! {
                 event = self.event_stream.as_mut().expect("event_stream missing").next() => {
+                    if let Some(Ok(event)) = &event {
+                        self.cancel_burst_enter_on_input(event);
+                    } else {
+                        self.pending_burst_enter = None;
+                    }
                     // Keys reach the view before the next draw, so no dialog is promoted here.
                     if self.home.apply_session_feed_before_input() {
                         self.needs_redraw = true;
@@ -1092,6 +1102,7 @@ impl App {
                                 }
                                 if !self.should_quit {
                                     if let Some(evt) = deferred {
+                                        self.cancel_burst_enter_on_input(&evt);
                                         match evt {
                                             Event::Key(k) => { self.handle_key(k, terminal).await?; }
                                             Event::Paste(text) => { self.route_pasted_text(&text).await; }
@@ -2858,20 +2869,72 @@ impl App {
         trailing_enter: Option<KeyEvent>,
         terminal: &mut Terminal<TuiBackend>,
     ) -> Result<()> {
-        let present_burst = trailing_enter.is_some()
-            && self.home.presentation_ready
+        let embedded = !text.is_empty()
             && self
                 .home
                 .structured_preview
                 .as_ref()
                 .is_some_and(|view| view.is_active());
+        let previously_presented = self.home.presentation_ready;
         if !text.is_empty() {
             self.route_pasted_text(text).await;
-            if present_burst {
-                self.draw(terminal)?;
+        }
+        if embedded {
+            if let Some(enter) = trailing_enter.filter(|_| previously_presented) {
+                if let Some(revision) = self
+                    .home
+                    .structured_preview
+                    .as_mut()
+                    .and_then(|view| view.burst_composer_revision())
+                {
+                    self.pending_burst_enter = Some((revision, enter));
+                    self.draw(terminal)?;
+                    self.finish_burst_enter(terminal).await?;
+                }
             }
+            return Ok(());
         }
         if let Some(enter) = trailing_enter.filter(|_| !self.should_quit) {
+            self.handle_key(enter, terminal).await?;
+        }
+        Ok(())
+    }
+
+    fn cancel_burst_enter_on_input(&mut self, event: &Event) {
+        match event {
+            Event::Key(key) if key.kind == KeyEventKind::Release => {}
+            Event::Mouse(mouse) if mouse.kind == MouseEventKind::Moved => {}
+            _ => self.pending_burst_enter = None,
+        }
+    }
+
+    async fn finish_burst_enter(&mut self, terminal: &mut Terminal<TuiBackend>) -> Result<()> {
+        let Some((revision, enter)) = self.pending_burst_enter else {
+            return Ok(());
+        };
+        let feed_changed = self.home.apply_session_feed_before_input();
+        self.needs_redraw |= feed_changed;
+        let selected = self.home.selected_structured_session();
+        let same_target = self.home.structured_preview.as_mut().is_some_and(|view| {
+            selected.as_deref() == Some(view.session_id())
+                && view.burst_composer_revision() == Some(revision)
+        });
+        if self.should_quit
+            || !same_target
+            || self.home.has_non_live_send_overlay()
+            || self.home.retained_reader_focused()
+            || self.home.suggestions_pane_focused()
+        {
+            self.pending_burst_enter = None;
+        } else if self.home.presentation_ready
+            && !feed_changed
+            && self
+                .home
+                .structured_preview
+                .as_ref()
+                .is_some_and(|view| view.interaction_presented())
+        {
+            self.pending_burst_enter = None;
             self.handle_key(enter, terminal).await?;
         }
         Ok(())
@@ -5792,14 +5855,8 @@ mod tests {
             app.draw(&mut terminal).unwrap();
             assert!(std::time::Instant::now() < deadline);
         }
-        assert!(app
-            .home
-            .structured_preview
-            .as_ref()
-            .unwrap()
-            .submitted_prompts()
-            .is_empty());
-        app.handle_key(enter, &mut terminal).await.unwrap();
+        app.finish_burst_enter(&mut terminal).await.unwrap();
+        app.finish_burst_enter(&mut terminal).await.unwrap();
         assert_eq!(
             app.home
                 .structured_preview
@@ -5808,6 +5865,63 @@ mod tests {
                 .submitted_prompts(),
             ["held"]
         );
+
+        for change in ["selection", "remount", "edit"] {
+            let mut view = EmbeddedView::for_test(&id, None);
+            view.accept_submits_for_test(1);
+            view.activate();
+            app.home.structured_preview = Some(view);
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                drain_terminal(&mut master, &mut emitted);
+                app.draw(&mut terminal).unwrap();
+                if app.home.presentation_ready {
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline);
+            }
+            block_terminal(&mut control);
+            let result = app
+                .route_paste_burst("old", Some(enter), &mut terminal)
+                .await;
+            resume_terminal(&control);
+            result.unwrap();
+            assert!(app.pending_burst_enter.is_some());
+            match change {
+                "remount" => {
+                    let mut replacement = EmbeddedView::for_test(&id, None);
+                    replacement.accept_submits_for_test(1);
+                    replacement.activate();
+                    replacement
+                        .handle_event(Event::Paste("replacement draft".into()))
+                        .await
+                        .unwrap();
+                    app.home.structured_preview = Some(replacement);
+                }
+                "edit" => {
+                    app.home
+                        .structured_preview
+                        .as_mut()
+                        .unwrap()
+                        .handle_event(Event::Paste(" edit".into()))
+                        .await
+                        .unwrap();
+                }
+                _ => app.home.selected_session = None,
+            }
+            drain_terminal(&mut master, &mut emitted);
+            app.draw(&mut terminal).unwrap();
+            app.finish_burst_enter(&mut terminal).await.unwrap();
+            assert!(app.pending_burst_enter.is_none());
+            assert!(
+                app.home
+                    .structured_preview
+                    .as_ref()
+                    .is_none_or(|view| view.submitted_prompts().is_empty()),
+                "{change}"
+            );
+            app.home.selected_session = Some(id.clone());
+        }
     }
 
     /// A paste burst is replayed through the same owner check as a bracketed

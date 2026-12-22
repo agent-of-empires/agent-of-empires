@@ -441,6 +441,20 @@ impl EmbeddedView {
         self.state.interaction_revision
     }
 
+    pub(in crate::tui) fn burst_composer_revision(&mut self) -> Option<u64> {
+        self.state.reconcile_interaction_authority();
+        (self.active
+            && self.state.focus == super::input::Focus::Composer
+            && self.state.choice.is_none()
+            && self.state.transcript.pending_approvals.is_empty()
+            && self.state.transcript.pending_elicitations.is_empty())
+        .then_some(self.state.interaction_revision)
+    }
+
+    pub(in crate::tui) fn interaction_presented(&self) -> bool {
+        self.state.interaction_presented()
+    }
+
     pub(crate) fn confirm_presentation(&mut self, revision: u64) -> bool {
         self.state.confirm_presentation(revision)
     }
