@@ -310,6 +310,15 @@ describe("ToolCard headers", () => {
       ["workflow"],
       ["Step one"],
     ],
+    // The advisor card is a fallback: an explicit role still wins.
+    [
+      "workflow role on a tool named advisor",
+      makeToolCall({ name: "advisor", kind: "other", tool_presentation: { role: "workflow" } }),
+      undefined,
+      {},
+      ["workflow", "Preparing workflow script"],
+      ["Advisor"],
+    ],
   ])("%s", (_label, tool, result, opts, contains, excludes) => {
     const { text } = renderCard(tool, result, opts);
     for (const s of contains) expect(text()).toContain(s);
