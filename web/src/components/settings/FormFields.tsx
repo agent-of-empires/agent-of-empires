@@ -191,7 +191,6 @@ export function TextField({
           draft.props.onChange(e);
           onDraft(e.target.value);
         },
-        onFocus: () => onDraft(draft.props.value),
       }
     : draft.props;
 
@@ -283,7 +282,8 @@ export function NumberField({
 }) {
   const draft = useDraft(String(value), (next) => {
     const n = Number(next);
-    if (!isNaN(n) && n !== value) onChange(n);
+    // A cleared box isn't 0: it reverts to the saved value.
+    if (next.trim() !== "" && !isNaN(n) && n !== value) onChange(n);
   });
 
   return (

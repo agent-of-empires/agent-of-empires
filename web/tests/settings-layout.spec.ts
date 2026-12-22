@@ -149,3 +149,32 @@ test("on a phone a switch takes taps 8px above and below its 26px track", async 
     expect(hit, `tap at y=${y}`).toBe(true);
   }
 });
+
+test("on a phone stacked plugin switches each keep their own taps", async ({ page }) => {
+  await page.setViewportSize({ width: 375, height: 812 });
+  const plugin = (id: string) => ({
+    ...{ id, name: id, version: "1.0.0", description: "", icon: null, icon_asset_url: null, enabled: true },
+    ...{ builtin: false, validation: "community", source: `gh:acme/${id}`, capabilities: ["notifications"] },
+    ...{ ui_contributions: [], granted: true, needs_reapproval: false },
+  });
+  await page.route("**/api/passkeys", (r) => r.fulfill({ json: [] }));
+  await page.route(
+    (url) => url.pathname === "/api/plugins",
+    (r) => r.fulfill({ json: { plugins: [plugin("Desks"), plugin("Build")], load_errors: [] } }),
+  );
+  const field = { ...SCHEMA[0]!, field: "notify_muted_plugins", label: "Notifications from plugins" };
+  await mockSettingsApis(page, { schema: [{ ...field, widget: { kind: "custom", id: "plugin-notifications" } }] });
+  await page.goto("/settings/defaults");
+  const [upper, lower] = [page.getByRole("switch", { name: "Desks" }), page.getByRole("switch", { name: "Build" })];
+  const [a, b] = [await box(upper), await box(lower)];
+  for (const [y, name] of [
+    [a.y + a.height + 8, "Desks"],
+    [b.y - 8, "Build"],
+  ] as const) {
+    const hit = await page.evaluate(
+      ([x, y]) => document.elementFromPoint(x, y)?.closest("[role=switch]")?.getAttribute("aria-label"),
+      [a.x + a.width / 2, y],
+    );
+    expect(hit, `tap at y=${y}`).toBe(name);
+  }
+});
