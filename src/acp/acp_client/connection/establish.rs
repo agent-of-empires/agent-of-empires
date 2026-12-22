@@ -606,6 +606,17 @@ impl Session {
             {
                 Ok(resp) => {
                     let new_id = resp.session_id.clone();
+                    // A new fork id: rows an earlier attempt stored name its old id.
+                    {
+                        let mut logged = self
+                            .shared
+                            .logged_subagents
+                            .lock()
+                            .expect("logged subagents mutex poisoned");
+                        for child in &fork_children {
+                            logged.remove(&child.session_id);
+                        }
+                    }
                     self.shared
                         .publish_fork_children(&parent, &new_id.0, fork_children)
                         .await;

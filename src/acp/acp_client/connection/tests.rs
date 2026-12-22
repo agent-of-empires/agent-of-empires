@@ -770,12 +770,17 @@ async fn spawn_fake_connection_for(
     (ready, fake)
 }
 
-/// A fork's copied children are published before its session is assigned, and
-/// a refused `session/fork` publishes neither.
+/// A fork's copied children are published under the new fork id before its
+/// session is assigned, even when an earlier attempt stored them, and a refused
+/// `session/fork` publishes neither.
 #[tokio::test]
 async fn fork_children_precede_the_assignment_and_a_refused_fork_has_none() {
     use crate::acp::state::SubagentRecord;
-    for (parent, accepted) in [("parent", true), ("refuse", false)] {
+    for (parent, accepted, stored) in [
+        ("parent", true, false),
+        ("parent", true, true),
+        ("refuse", false, false),
+    ] {
         let child: SubagentRecord = serde_json::from_value(
             serde_json::json!({"session_id": "c1", "parent_session_id": parent, "state": "running"}),
         )
@@ -784,7 +789,7 @@ async fn fork_children_precede_the_assignment_and_a_refused_fork_has_none() {
             stored_acp_session_id: None,
             seed_history_replay: false,
             prior_conversation: false,
-            logged_subagents: Default::default(),
+            logged_subagents: stored.then(|| "c1".to_string()).into_iter().collect(),
             fork_children: vec![child],
             fork_from: Some(parent.into()),
         };
@@ -812,7 +817,10 @@ async fn fork_children_precede_the_assignment_and_a_refused_fork_has_none() {
                 .unwrap_or_else(|| panic!("{parent}: event channel closed without an outcome"));
             match event {
                 Event::SubagentUpdated { subagent, .. } => {
-                    kinds.push(format!("child {:?}", subagent.state));
+                    kinds.push(format!(
+                        "child {:?} {}",
+                        subagent.state, subagent.parent_session_id
+                    ));
                 }
                 Event::AcpSessionAssigned { .. } => {
                     kinds.push("assigned".into());
@@ -833,11 +841,11 @@ async fn fork_children_precede_the_assignment_and_a_refused_fork_has_none() {
             methods.contains(&"session/fork".into()) && !methods.contains(&"session/new".into())
         );
         let expected: &[&str] = if accepted {
-            &["child Idle", "assigned"]
+            &["child Idle s-fork-fork", "assigned"]
         } else {
             &[]
         };
-        assert_eq!(kinds, expected, "{parent}");
+        assert_eq!(kinds, expected, "{parent} stored={stored}");
     }
 }
 
