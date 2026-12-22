@@ -531,7 +531,14 @@ export function reducer(state: AcpState, action: Action): AcpState {
         ),
         dismissedLabels: state.dismissedLabels.concat(
           state.activity
-            .filter((r) => r.id === action.id && r.promptSeq === action.attempt && action.attempt !== undefined)
+            .filter(
+              (r) =>
+                r.id === action.id &&
+                // A server row cached before the upgrade has no seq; a later attempt would carry one.
+                (action.attempt !== undefined
+                  ? r.promptSeq === action.attempt
+                  : action.remove === true && r.promptSeq === undefined && action.browserLabel != null),
+            )
             .flatMap((r) => [...(isLabelled(r) ? [handoffKey(r)] : []), ...(action.remove ? [putBackKey(r)] : [])]),
         ),
       };

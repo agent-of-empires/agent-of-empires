@@ -327,6 +327,15 @@ describe("a labelled prompt whose row is gone", () => {
     ]);
     const landed: Action = { kind: "transcript_append", row: row("p1", { text: "lost", promptSeq: 4 }) };
     expect(sent(landed, { ...dismiss, remove: true }).dismissedLabels).toEqual(["p1@4:put-back"]);
+    // A row cached before the upgrade has no seq; its browser copy carries the fallback cursor.
+    const cached: Action = {
+      kind: "dismiss_labelled_prompt",
+      id: "p1",
+      attempt: undefined,
+      browserLabel: 7,
+      remove: true,
+    };
+    expect(sent(land, cached).dismissedLabels).toEqual(["p1@undefined:put-back"]);
   });
 
   it("labels a held prompt from a raw failure, whose row the replayed page lacks, for its own attempt only", () => {
