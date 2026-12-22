@@ -281,15 +281,21 @@ fn retained_media_keeps_text_fallback_without_exposing_binary_payloads() {
 
 #[test]
 fn markdown_groups_and_complete_thoughts_keep_their_content() {
+    use ratatui::{
+        buffer::Buffer,
+        layout::Rect,
+        widgets::{Paragraph, Widget},
+    };
+
     let thought = "detail\n".repeat(100) + "THOUGHT-END";
     let (context, projection, invocations) = project([
         crate::acp::state::test_support::prompt("user\ncontinuation"),
         Event::AgentMessageChunk {
-            text: "**bo".into(),
+            text: "♥️ **bo".into(),
             message_id: Some("one".into()),
         },
         Event::AgentMessageChunk {
-            text: "ld**\n\n| key | value |\n|---|---|\n| x | y |".into(),
+            text: "ld**!\n\n| key | value |\n|---|---|\n| x | y |".into(),
             message_id: Some("one".into()),
         },
         Event::AgentThoughtChunk {
@@ -324,12 +330,37 @@ fn markdown_groups_and_complete_thoughts_keep_their_content() {
         .with_transaction(|_| Index::build(&document, 80, || true))
         .unwrap();
     let first = index.window(&document, 0..10, || true).unwrap();
-    assert!(first
+    let row = first
         .lines
         .iter()
-        .flat_map(|line| &line.spans)
-        .any(|span| span.content.contains("bold")
-            && span.style.add_modifier.contains(Modifier::BOLD)));
+        .position(|line| line.to_string() == "• ♥️ bold!")
+        .unwrap();
+    let area = Rect::new(0, 0, 80, 10);
+    let mut buffer = Buffer::empty(area);
+    Paragraph::new(first).render(area, &mut buffer);
+    let y = row as u16;
+    assert_eq!(buffer[(2, y)].symbol(), "♥️");
+    for (x, letter) in (5..=8).zip(["b", "o", "l", "d"]) {
+        assert_eq!(buffer[(x, y)].symbol(), letter);
+        assert!(buffer[(x, y)].modifier.contains(Modifier::BOLD));
+    }
+    assert_eq!(buffer[(9, y)].symbol(), "!");
+    assert!(!buffer[(9, y)].modifier.contains(Modifier::BOLD));
+
+    let mut selected = Vec::new();
+    let row = row as u64;
+    assert!(index
+        .copy_selection(
+            &document,
+            window::Selection {
+                start: (2, row),
+                end: (8, row)
+            },
+            &mut selected,
+            || true,
+        )
+        .unwrap());
+    assert_eq!(selected, "♥️ bold".as_bytes());
     let mut copied = Vec::new();
     window::copy_all(&document, &mut copied, || true).unwrap();
     let copied = String::from_utf8(copied).unwrap();
