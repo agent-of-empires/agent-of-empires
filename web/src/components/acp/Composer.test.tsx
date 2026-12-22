@@ -192,6 +192,17 @@ describe("toolbar and send", () => {
     await waitFor(() => expect(enqueuePrompt).toHaveBeenCalledExactlyOnceWith("waiting draft", undefined));
   });
 
+  it("offers another recording when nothing was heard at Stop", async () => {
+    vi.mocked(startRecorder).mockResolvedValue({ levels: [], stop: () => null, cancel: () => {} });
+    mount();
+    fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Stop dictating" }));
+    expect(screen.getByRole("alert").textContent).toContain("Nothing heard");
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByRole("button", { name: "Stop dictating" })).toBeTruthy();
+    expect(startRecorder).toHaveBeenCalledTimes(2);
+  });
+
   it("says so when the microphone takes long to open", async () => {
     vi.mocked(startRecorder).mockReturnValue(new Promise(() => {}));
     mount();

@@ -69,10 +69,12 @@ async function loadSettings(): Promise<SoundSettings | null> {
 // where each new <audio> element would need its own gesture on iOS. Every gesture resumes it, since the system can
 // suspend it again later, as iOS does when the page goes to the background.
 let context: AudioContext | null = null;
+/** While a recording runs the page makes no sound of its own. */
+let held = false;
 const UNLOCK_EVENTS = ["pointerdown", "keydown", "touchend"] as const;
 
 function audioContext(): AudioContext | null {
-  if (!context && globalThis.AudioContext) context = new globalThis.AudioContext();
+  if (!held && !context && globalThis.AudioContext) context = new globalThis.AudioContext();
   return context;
 }
 
@@ -80,6 +82,17 @@ function unlock(): void {
   const ctx = audioContext();
   if (!ctx || ctx.state === "running") return;
   void ctx.resume().catch(() => {});
+}
+
+/**
+ * Closes the page's sound for a recording, and unlocks a new one after it. WebKit lets go of a sound session only with
+ * the page's last context, so one that iOS cut in the background could stay dead for the recording too.
+ */
+export function holdSounds(on: boolean): void {
+  held = on;
+  if (!on) return unlock();
+  void context?.close().catch(() => {});
+  context = null;
 }
 
 if (typeof window !== "undefined") {
@@ -170,7 +183,8 @@ export async function playSoundFor(event: SoundEvent, context: SoundContext = {}
   const unlocked = await running(ctx);
   if (generation !== cacheGeneration || !inScope(sound, context)) return false;
   if (!unlocked) {
-    reportBlocked();
+    // A recording may have closed this one meanwhile, which no tap undoes.
+    if (ctx === audioContext()) reportBlocked();
     return false;
   }
   const gain = ctx.createGain();

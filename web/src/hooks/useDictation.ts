@@ -183,14 +183,7 @@ export function useDictation(
     if (transcribe.current) return void finish();
     forget();
     enter("idle");
-    setProblem({ text: NOTHING_HEARD, retry: false });
-  };
-
-  const mute = (why: NoSound) => {
-    forget();
-    unheard.current = true;
-    enter("idle");
-    setProblem({ text: why.message, retry: true, anew: true });
+    setProblem({ text: NOTHING_HEARD, retry: true, anew: true });
   };
 
   const start = async (words: string[]) => {
@@ -208,7 +201,7 @@ export function useDictation(
     try {
       const opened = await startRecorder(
         { hints: words, policy, signal: abort.signal },
-        { onDraft: put, onSilent: setSilent, onEnded: stop, onNoSound: mute },
+        { onDraft: put, onSilent: setSilent, onEnded: stop },
       );
       if (attempt.current !== mine) return opened.cancel();
       recorder.current = opened;
@@ -217,8 +210,9 @@ export function useDictation(
     } catch (e) {
       if (attempt.current !== mine) return;
       enter("idle");
-      if (e instanceof NoSound) return mute(e);
-      setProblem({ text: (e as Error).message, retry: false });
+      const noSound = e instanceof NoSound;
+      unheard.current = noSound;
+      setProblem({ text: (e as Error).message, retry: noSound, anew: noSound });
     }
   };
 
