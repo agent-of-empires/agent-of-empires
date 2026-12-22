@@ -8,7 +8,7 @@ import {
   type ThreadMessageLike,
 } from "@assistant-ui/react";
 
-import { clearScheduleAttempt, getScheduleAttempt } from "../../lib/acpDrafts";
+import { clearScheduleAttempt, getScheduleAttempt, saveScheduleAttempt } from "../../lib/acpDrafts";
 import { requestComposerPrefill } from "../../lib/composerPrefill";
 import type { PluginUiEntry, SpeechText } from "../../lib/api";
 import type { PromptAttachmentInput, QueuedPrompt } from "../../lib/acpTypes";
@@ -1028,17 +1028,45 @@ describe("dictation", () => {
     expect(screen.getByRole("button", { name: "Stop dictating" })).toBeTruthy();
   });
 
-  it("the arrow names a send once the recalled message was delivered meanwhile", async () => {
-    vi.mocked(startRecorder).mockResolvedValue({ levels: [], stop: () => null, cancel: () => {} });
+  it.each([
+    ["before the press, sends its text as a new one", false, "run the tests and the lint", []],
+    ["after a press that said save, keeps the text and says so", true, null, ["Queued message not saved"]],
+  ] as const)("the arrow, when the recalled message was delivered %s", async (_, pressedFirst, sent, said) => {
+    const error = vi.fn();
+    toastBus.handler = { error } as unknown as ToastApi;
+    onTestFinished(() => void (toastBus.handler = null));
+    const final = Promise.withResolvers<SpeechText>();
+    vi.mocked(startRecorder).mockResolvedValue({ levels: [], stop: () => () => final.promise, cancel: () => {} });
+    const [enqueuePrompt, editQueuedPrompt] = [vi.fn(), vi.fn(async () => true)];
     const queuedPrompts = [{ id: "q1", text: "run the tests", queuedAt: "2026-06-23T00:00:00Z" }];
-    const { textarea, rerender } = mount({ isRunning: true, queuedPrompts });
+    const props = { isRunning: true, enqueuePrompt, editQueuedPrompt };
+    const { textarea, rerender } = mount({ ...props, queuedPrompts });
     textarea().focus();
     fireEvent.keyDown(textarea(), { key: "ArrowUp" });
     await waitFor(() => expect(textarea().value).toBe("run the tests"));
+    textarea().setSelectionRange(13, 13);
     fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
-    await screen.findByRole("button", { name: "Stop and save" });
-    rerender(<Harness isRunning queuedPrompts={[]} />);
-    expect(screen.getByRole("button", { name: "Stop and send" })).toBeTruthy();
+    const save = await screen.findByRole("button", { name: "Stop and save" });
+    if (pressedFirst) fireEvent.click(save);
+    rerender(<Harness {...props} queuedPrompts={[]} />);
+    if (!pressedFirst) fireEvent.click(screen.getByRole("button", { name: "Stop and send" }));
+    await act(async () => final.resolve({ ok: true, text: "and the lint" }));
+    expect(enqueuePrompt.mock.calls.map(([text]) => text)).toEqual(sent ? [sent] : []);
+    expect(editQueuedPrompt).not.toHaveBeenCalled();
+    expect(textarea().value).toBe(sent ? "" : "run the tests and the lint");
+    expect(error.mock.calls.map(([text]) => text.split(":")[0])).toEqual(said);
+  });
+
+  it("has no arrow while the text waits for the retry of a Send later", async () => {
+    vi.mocked(startRecorder).mockResolvedValue({ levels: [], stop: () => null, cancel: () => {} });
+    const attempt = { id: "a", text: "run the tests", dueAt: null, sessionId: "sess" };
+    expect(saveScheduleAttempt(attempt)).toBe(true);
+    onTestFinished(() => void clearScheduleAttempt(attempt));
+    const { textarea } = mount();
+    fireEvent.change(textarea(), { target: { value: "run the tests" } });
+    fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+    await screen.findByRole("button", { name: "Stop dictating" });
+    expect(screen.queryByRole("button", { name: "Stop and send" })).toBeNull();
   });
 
   it("says so when the box closes between the arrow and the final text, and not after a plain Stop", async () => {

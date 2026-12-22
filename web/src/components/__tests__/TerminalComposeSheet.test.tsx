@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { TerminalComposeSheet } from "../TerminalComposeSheet";
 import { toastBus, type ToastApi } from "../../lib/toastBus";
 import { startRecorder, type Recorder } from "../../lib/speechRecorder";
@@ -24,8 +24,9 @@ const MINIMIZE = "Minimize. Your draft is kept";
 function renderSheet(draftKey: string, delivered = true, labelled = true) {
   const onSubmit = vi.fn<(text: string) => boolean>(() => delivered);
   const onClose = vi.fn<(refocusTerminal: boolean) => void>();
-  const sheet = (secretPrompt: boolean) => (
+  const sheet = (secretPrompt: boolean, active = true) => (
     <TerminalComposeSheet
+      active={active}
       readOnly={false}
       secretPrompt={secretPrompt}
       draftKey={draftKey}
@@ -43,7 +44,8 @@ function renderSheet(draftKey: string, delivered = true, labelled = true) {
     : screen.getAllByLabelText<HTMLTextAreaElement>("Message")[1]!;
   const type = (value: string) => fireEvent.input(text, { target: { value } });
   const passwordPrompt = () => utils.rerender(sheet(true));
-  return { ...utils, onSubmit, onClose, text, type, passwordPrompt };
+  const hide = () => utils.rerender(sheet(false, false));
+  return { ...utils, onSubmit, onClose, text, type, passwordPrompt, hide };
 }
 
 describe("TerminalComposeSheet", () => {
@@ -239,6 +241,24 @@ describe("TerminalComposeSheet", () => {
       expect(text.value).toBe("fix the worktree");
       unmount();
     }
+  });
+
+  it("says so when another Session hides the sheet between the arrow and the final text", async () => {
+    const error = vi.fn();
+    toastBus.handler = { error } as unknown as ToastApi;
+    const final = Promise.withResolvers<SpeechText>();
+    vi.mocked(startRecorder).mockImplementation(async (_options, { onDraft }) => {
+      onDraft("fix the work tree");
+      return { levels: [], stop: () => () => final.promise, cancel: () => {} };
+    });
+    const { text, onSubmit, hide } = renderSheet("arrow-hidden");
+    fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Stop and send" }));
+    hide();
+    await act(async () => final.resolve({ ok: true, text: "fix the worktree" }));
+    expect(error).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("not sent"));
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(text.value).toBe("fix the work tree");
   });
 
   it("after an edit around the draft Try again replaces only the draft, and an edit of the draft takes it away", async () => {

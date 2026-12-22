@@ -93,15 +93,16 @@ export function DictationControls({
   sendLabel = "Stop and send",
 }: {
   dictation: Dictation;
-  onSend?: () => void;
+  /** `pressed`: the arrow's label when it was pressed, as what it does can change until the final text is in. */
+  onSend?: (pressed: string) => void;
   sendLabel?: string;
 }) {
   const { phase, status, silent, levels, final, start, stop, cancel, offered } = dictation;
-  const sends = useRef(false);
+  const pressed = useRef<string | null>(null);
   const ended = useEffectEvent(() => {
-    const send = sends.current && final.current;
-    sends.current = false;
-    if (send) onSend?.();
+    const label = pressed.current;
+    pressed.current = null;
+    if (label && final.current) onSend?.(label);
   });
   useEffect(() => {
     // The final text arrives long after the press, and a render before the box may be sent.
@@ -110,7 +111,7 @@ export function DictationControls({
   }, [phase]);
   useEffect(
     () => () => {
-      if (sends.current) reportError("Dictated message not sent: its box closed before the last words were in.");
+      if (pressed.current) reportError("Dictated message not sent: its box closed before the last words were in.");
     },
     [],
   );
@@ -177,7 +178,7 @@ export function DictationControls({
                   aria-label={sendLabel}
                   title={sendLabel}
                   onClick={() => {
-                    sends.current = true;
+                    pressed.current = sendLabel;
                     stop();
                   }}
                   className={`${ROUND} bg-brand-600 text-text-on-brand hover:bg-brand-hover`}

@@ -22,6 +22,7 @@ import {
   type ScheduleAttempt,
 } from "../../lib/acpDrafts";
 import { newRandomId } from "../../lib/randomId";
+import { reportError } from "../../lib/toastBus";
 import type { ComposerField } from "./composerField";
 import type { AcpState, PromptAttachmentInput, PromptCapabilities, QueuedPrompt } from "../../lib/acpTypes";
 import { isImeComposing } from "../../lib/ime";
@@ -147,6 +148,7 @@ interface Props {
   scheduled?: ReturnType<typeof useScheduledPrompts>;
 }
 
+const STOP_AND_SAVE = "Stop and save";
 const POPOVER_CLASS = `absolute bottom-full left-0 right-0 mb-2 z-30 overflow-hidden ${MENU} !py-0`;
 
 export function Composer(props: Props) {
@@ -386,6 +388,12 @@ export function Composer(props: Props) {
     retireDictation,
     keepRecalled,
   ]);
+
+  /** A save stays a save: once the message can't be edited, its text must not go out as a new one. */
+  const sendDictated = (pressed: string) => {
+    if (pressed !== STOP_AND_SAVE || recalledQueued) return submitComposer();
+    reportError("Queued message not saved: it can no longer be edited. Your text is still in the box.");
+  };
 
   const completePendingSend = useEffectEvent(() => {
     if (props.active === false || clearUnconfirmed || props.blockedReason) {
@@ -800,8 +808,8 @@ export function Composer(props: Props) {
                 {dictating && (
                   <DictationControls
                     dictation={dictation}
-                    onSend={offForClear || scheduled?.pending ? undefined : submitComposer}
-                    sendLabel={recalledQueued ? "Stop and save" : undefined}
+                    onSend={offForClear || scheduleSendBlocked ? undefined : sendDictated}
+                    sendLabel={recalledQueued ? STOP_AND_SAVE : undefined}
                   />
                 )}
                 {dictation.busy ? null : turnActive ? (
