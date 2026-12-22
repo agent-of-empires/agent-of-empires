@@ -851,6 +851,9 @@ impl PluginManagerDialog {
         tokio::spawn(async move {
             let message = match crate::plugin::install::restart_worker_live(&id).await {
                 LiveRestart::Daemon | LiveRestart::NoDaemon => format!("Approved {id}."),
+                LiveRestart::ReadOnlyDaemon => {
+                    format!("Approved {id}. The read-only daemon still shows it as inactive; restart it.")
+                }
                 LiveRestart::DaemonStale { reason } => {
                     format!("Approved {id}. Daemon not updated ({reason}); restart it.")
                 }
@@ -2567,6 +2570,31 @@ mod daemon_update_tests {
         })
         .await
         .unwrap();
+    }
+
+    /// It refuses the reload, so the approval must not pass for one that needs no restart.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_read_only_daemon_is_not_taken_for_an_absent_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let dir = tempfile::tempdir_in(std::fs::canonicalize("/tmp").unwrap()).unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let state = crate::server::test_support::build_test_app_state_with_policy_configured(
+            Vec::new(),
+            vec!["localhost".into()],
+            Vec::new(),
+            None,
+            |state| state.read_only = true,
+        );
+        let socket = dir.path().join("daemon.sock");
+        let server =
+            crate::server::test_support::serve_local_plugin_fixture(state, &socket, Arc::default())
+                .await;
+        let endpoint = crate::daemon::local_unix_endpoint(socket, None);
+        let answer = crate::plugin::install::restart_worker_at(endpoint, "acme.widget").await;
+        server.abort();
+        assert!(matches!(answer, LiveRestart::ReadOnlyDaemon), "{answer:?}");
     }
 
     #[tokio::test]

@@ -202,6 +202,12 @@ impl ResolvedAcpAgent {
         })
     }
 
+    /// What a spawn without a proxy may run: nothing for a row behind one, whose agent it would
+    /// not be, or for a row that refuses.
+    pub(super) fn in_proc_spec(&self) -> Option<&AgentSpec> {
+        (self.proxy.is_none() && self.unavailable.is_none()).then_some(&self.spec)
+    }
+
     pub fn answers_to(&self, name: &str) -> bool {
         self.id == name || self.aliases.iter().any(|alias| alias == name)
     }

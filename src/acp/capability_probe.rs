@@ -111,11 +111,9 @@ pub async fn probe_agent(agent: &str) -> anyhow::Result<bool> {
     Ok(recorded)
 }
 
-/// The adapter spec to probe, or `None` for an unknown agent or one behind a proxy: the
-/// in-proc probe has no proxy, so it would report the direct adapter's catalog.
+/// The adapter spec to probe, or `None` for an unknown agent or one the probe cannot run.
 fn in_proc_spec(registry: &AgentRegistry, agent: &str) -> Option<crate::acp::AgentSpec> {
-    let row = registry.resolved(agent)?;
-    row.proxy.is_none().then(|| row.spec.clone())
+    registry.resolved(agent)?.in_proc_spec().cloned()
 }
 
 /// Drain events until the first non-empty `ConfigOptionsUpdated`, record it, and
@@ -144,7 +142,7 @@ mod tests {
     use crate::acp::acp_client::{ProxyFailurePolicy, ProxySpec};
 
     #[test]
-    fn proxy_row_is_not_probed_in_proc() {
+    fn a_proxied_or_refusing_row_is_not_probed_in_proc() {
         let mut registry = AgentRegistry::with_snapshot(
             &crate::plugin::PluginRegistry::from_test_plugins(Vec::new()),
         );
@@ -159,6 +157,10 @@ mod tests {
             compat: Default::default(),
             adapter: None,
         });
+        assert!(in_proc_spec(&registry, "codex").is_none());
+        let codex = registry.agents.get_mut("codex").unwrap();
+        codex.proxy = None;
+        codex.unavailable = Some("its takeover refuses".into());
         assert!(in_proc_spec(&registry, "codex").is_none());
     }
 }

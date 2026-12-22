@@ -189,11 +189,13 @@ impl AgentRegistry {
 
     /// Add each active plugin's `acp` declaration that passes the same gate as plugin launch
     /// declarations. Plugin-vs-plugin name collisions drop both sides. A takeover of a bundled
-    /// tool replaces the built-in rows paired to it; any other built-in id or alias wins.
+    /// tool replaces the built-in rows paired to it; any other built-in id or alias wins. An
+    /// edited plugin only refuses what it took over, so it is no rival to an active one.
     fn merge_plugin_agents(&mut self, plugins: &crate::plugin::PluginRegistry) {
         use crate::plugin::agent_integration::acp_declaration_applies;
         let candidates: Vec<_> = plugins
             .active()
+            .chain(plugins.edited())
             .flat_map(|plugin| {
                 plugin
                     .manifest
@@ -243,10 +245,16 @@ impl AgentRegistry {
             })
             .flatten()
             .collect();
-        let claims = |name: &str| {
+        let rivals = |of: &crate::plugin::LoadedPlugin| {
+            let edited = !of.active();
             candidates
                 .iter()
-                .filter(|(_, tool, acp, _)| {
+                .enumerate()
+                .filter(move |(_, (other, ..))| edited || other.active())
+        };
+        let claims = |name: &str, plugin: &crate::plugin::LoadedPlugin| {
+            rivals(plugin)
+                .filter(|(_, (_, tool, acp, _))| {
                     (acp.id == name || acp.aliases.iter().any(|a| a == name))
                         && (!reserved.contains(name)
                             || owners.contains(&(tool.to_string(), name.to_string())))
@@ -262,24 +270,21 @@ impl AgentRegistry {
         for (index, (plugin, tool, acp, profile)) in candidates.iter().enumerate() {
             let ambiguous = std::iter::once(&acp.id)
                 .chain(&acp.aliases)
-                .any(|name| claims(name) > 1)
-                || candidates
-                    .iter()
-                    .filter(|(_, other, _, _)| other == tool)
+                .any(|name| claims(name, plugin) > 1)
+                || rivals(plugin)
+                    .filter(|(_, (_, other, _, _))| other == tool)
                     .count()
                     > 1
-                || candidates
-                    .iter()
-                    .enumerate()
-                    .filter(|(other, _)| *other != index)
-                    .any(|(_, (_, other_tool, other, _))| {
+                || rivals(plugin).filter(|(other, _)| *other != index).any(
+                    |(_, (_, other_tool, other, _))| {
                         (!reserved.contains(*tool)
                             && (other.id == *tool || other.aliases.iter().any(|a| a == tool)))
                             || (!reserved.contains(*other_tool)
                                 && std::iter::once(&acp.id)
                                     .chain(&acp.aliases)
                                     .any(|name| name == other_tool))
-                    });
+                    },
+                );
             if ambiguous {
                 if first_warning(plugin.id(), &acp.id, "ambiguous") {
                     tracing::warn!(target: "plugin.agents", plugin = plugin.id(), %tool, agent = %acp.id,
@@ -292,6 +297,16 @@ impl AgentRegistry {
             } else {
                 Vec::new()
             };
+            if !plugin.active() {
+                if collision(&acp.id, &acp.aliases, &replaced).is_none() {
+                    let error = format!(
+                        "a file it runs changed since it was approved; `aoe plugin update {}` reinstalls it",
+                        plugin.id()
+                    );
+                    self.refuse_takeover(plugin, tool, acp, &error);
+                }
+                continue;
+            }
             let bundled = replaced
                 .iter()
                 .filter_map(|id| self.agents.get(id))
@@ -335,22 +350,6 @@ impl AgentRegistry {
             }
             self.agents.insert(agent.id.clone(), agent);
         }
-        for plugin in plugins.edited() {
-            for entry in &plugin.manifest.agent_integrations {
-                if let Some(acp) = &entry.acp {
-                    let replaced = self.paired_ids(&entry.tool);
-                    if acp_declaration_applies(plugin, entry)
-                        && collision(&acp.id, &acp.aliases, &replaced).is_none()
-                    {
-                        let error = format!(
-                            "a file it runs changed since it was approved; `aoe plugin update {}` reinstalls it",
-                            plugin.id()
-                        );
-                        self.refuse_takeover(plugin, &entry.tool, acp, &error);
-                    }
-                }
-            }
-        }
     }
 
     fn paired_ids(&self, tool: &str) -> Vec<String> {
@@ -380,6 +379,8 @@ impl AgentRegistry {
             return;
         };
         let mut row = ResolvedAcpAgent::refusing(bundled, plugin.id(), error);
+        // A custom agent can inherit the takeover by alias.
+        row.aliases = acp.aliases.clone();
         row.provenance = Provenance::of_plugin(plugin.validation);
         self.agents.retain(|_, agent| {
             agent.source != AcpAgentSource::Builtin || agent.paired_tool.as_deref() != Some(tool)
@@ -880,8 +881,12 @@ mod tests {
         };
         // A featured plugin loses its pin with the edit. One that claims another built-in's name
         // never replaced the adapter, so its edit changes nothing.
-        for (featured, aliases) in [(false, &[][..]), (true, &[]), (false, &["codex"])] {
-            let approved = aliases.is_empty();
+        for (featured, aliases) in [
+            (false, &["claude-alias"][..]),
+            (true, &[]),
+            (false, &["codex"]),
+        ] {
+            let approved = aliases != ["codex"];
             std::fs::write(dir.join("bin/proxy"), "").unwrap();
             // The loader rejects a manifest that forwards a reserved variable.
             let manifest = acp_manifest("aoe.claude", "claude", "claude", aliases)
@@ -909,10 +914,39 @@ mod tests {
 
             std::fs::write(dir.join("bin/proxy"), "edited").unwrap();
             crate::plugin::reload_registry();
-            for name in ["claude", "claude-code"] {
+            for name in ["claude", "claude-code"].iter().chain(aliases) {
                 let refused = resolve(name).is_err_and(|error| error.contains("changed since"));
                 assert_eq!(refused, approved, "{name} {featured} {aliases:?}");
             }
+        }
+    }
+
+    /// Two plugins that claim one tool replaced nothing, so edits to both block nothing.
+    #[test]
+    #[serial_test::serial]
+    fn edited_rivals_leave_the_bundled_adapter_available() {
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let plugins = crate::plugin::plugins_dir().unwrap();
+        let dirs = ["aoe.claude", "aoe.rival"].map(|id| {
+            let dir = plugin_dir(&plugins, id);
+            let manifest =
+                acp_manifest(id, "claude", "claude", &[]).replace(", \"LD_PRELOAD\"", "");
+            crate::session::test_support::install_agent_plugin(id, &manifest);
+            dir
+        });
+        let session = crate::session::config::SessionConfig::default();
+        for edited in 0..=2 {
+            for dir in &dirs[..edited] {
+                std::fs::write(dir.join("bin/proxy"), "edited").unwrap();
+            }
+            crate::plugin::reload_registry();
+            let registry = crate::plugin::registry();
+            assert_eq!(registry.edited().count(), edited);
+            let launch = AgentRegistry::with_snapshot(&registry).resolve_spec("claude", &session);
+            // With one edited, the other is the only claim left.
+            let proxied = launch.unwrap().unwrap().proxy.is_some();
+            assert_eq!(proxied, edited == 1, "{edited}");
         }
     }
 

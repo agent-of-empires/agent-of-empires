@@ -34,16 +34,14 @@ pub async fn list_agent_sessions(
     list_with_spec(agent, spec, &cfg, profile, owned).await
 }
 
-/// The adapter spec to list from. A row behind a proxy is unsupported: the in-proc list spawn
-/// has no proxy, so it would read the direct adapter's store.
+/// The adapter spec to list from.
 fn in_proc_spec(registry: &AgentRegistry, agent: &str) -> Result<AgentSpec, ListSessionsError> {
-    let row = registry
+    registry
         .resolved(agent)
-        .ok_or(ListSessionsError::UnknownAgent)?;
-    if row.proxy.is_some() {
-        return Err(ListSessionsError::Unsupported);
-    }
-    Ok(row.spec.clone())
+        .ok_or(ListSessionsError::UnknownAgent)?
+        .in_proc_spec()
+        .cloned()
+        .ok_or(ListSessionsError::Unsupported)
 }
 
 async fn list_with_spec(
