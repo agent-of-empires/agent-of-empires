@@ -544,6 +544,9 @@ impl TmuxCommandDeadline {
     }
 
     pub fn run(&self, cmd: &mut Command) -> std::io::Result<Output> {
+        if names_server_id(cmd) {
+            return self.run_with_stdin(cmd, Stdio::null());
+        }
         rerun_if_server_exited(|| self.run_with_stdin(cmd, Stdio::null()))
     }
 
@@ -592,9 +595,19 @@ pub(crate) fn run_tmux_command_with_timeout(cmd: &mut Command) -> std::io::Resul
     TmuxCommandDeadline::new().run(cmd)
 }
 
+/// Whether a tmux command names a pane, window or session by id. The next server starts its ids
+/// over, so there the same id can belong to another session.
+fn names_server_id(cmd: &Command) -> bool {
+    cmd.get_args().any(|arg| {
+        matches!(
+            arg.as_encoded_bytes(),
+            [b'%' | b'@' | b'$', b'0'..=b'9', ..]
+        )
+    })
+}
+
 /// Runs a tmux command again when it reached a server that was exiting after its last session
-/// ended. Such a server never ran the command. Input to a bare pane id must not use this: on the
-/// next server that id can be another agent's pane.
+/// ended. Such a server never ran the command.
 fn rerun_if_server_exited(
     mut run: impl FnMut() -> std::io::Result<Output>,
 ) -> std::io::Result<Output> {
@@ -6146,6 +6159,7 @@ pub(crate) mod tests {
             crate::test_require::skip_or_fail("tmux not available");
             return;
         }
+        let _env = crate::session::test_support::EnvGuard::read_lock();
         let root = tempfile::tempdir().unwrap();
         let socket = root.path().join("tmux.sock");
         let tmux = |args: &[&str]| {
