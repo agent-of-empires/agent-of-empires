@@ -513,6 +513,24 @@ test.describe("Plugin pages (#4460)", () => {
     await expect(page).toHaveURL("/");
   });
 
+  test("Back on a page an installed app reopened goes to the dashboard", async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await mockApis(page, [PAGE]);
+    await page.addInitScript(() => {
+      const orig = window.matchMedia.bind(window);
+      window.matchMedia = (query) => (query === "(display-mode: standalone)" ? orig("(min-width: 0px)") : orig(query));
+      // The page's sandboxed frame has no storage.
+      if (window === window.top) localStorage.setItem("aoe-last-session-id", "/plugins/acme.kit/board");
+    });
+    await page.goto("/");
+    await expect(page).toHaveURL("/plugins/acme.kit/board");
+    await expect(page.getByTestId("plugin-page-frame")).toBeVisible();
+    // The restore replaced the only history entry, so there is nothing to pop.
+    await page.getByRole("button", { name: "Back", exact: true }).click();
+    await expect(page).toHaveURL("/");
+    await expect.poll(() => page.evaluate(() => localStorage.getItem("aoe-last-session-id"))).toBeNull();
+  });
+
   test("focus on Back follows it across the breakpoint both ways, and stays put on anything else", async ({ page }) => {
     await mockApis(page, [PAGE]);
     await page.goto("/plugins/acme.kit/board");
@@ -1044,7 +1062,7 @@ test.describe("Plugin pages (#4460)", () => {
     await expect(page).toHaveURL("/plugins/acme.kit/board");
     await expect(page.getByTestId("plugin-page-split-session")).toHaveCount(0);
     expect(writes).toEqual([]);
-    expect(await page.evaluate(() => localStorage.getItem("aoe-last-session-id"))).toBeNull();
+    expect(await page.evaluate(() => localStorage.getItem("aoe-last-session-id"))).toBe("/plugins/acme.kit/board");
   });
 
   test("session.contextMenu opens the sidebar's session menu over the page", async ({ page }) => {

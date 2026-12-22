@@ -1958,7 +1958,7 @@
       "id": "app-shell.last-session-restore",
       "kind": "vitest",
       "risk": "high",
-      "specs": ["src/hooks/useLastSessionRestore.test.tsx"],
+      "specs": ["src/hooks/useLastSessionRestore.test.tsx", "tests/plugin-pages.spec.ts"],
       "components": []
     },
     {
