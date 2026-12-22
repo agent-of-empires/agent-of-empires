@@ -320,6 +320,8 @@ fn edit_disabled(
         Some("Only UTF-8 text files can be edited")
     } else if project_file(roots, &confined.canonical).is_err() {
         Some("Files outside the Session's project are read-only")
+    } else if super::file_tree::in_git_data(&confined.root, &confined.canonical) {
+        Some("Git data is read-only in the dashboard")
     } else if permissions_readonly {
         Some("File permissions are read-only")
     } else {
@@ -781,6 +783,25 @@ mod tests {
         assert!(!roots[0].join("missing").exists());
         fs::create_dir(roots[0].join("folder")).unwrap();
         assert!(save_file(&roots, &instance, request("folder", "v", "overwrite")).is_err());
+        // Git data, named or not: the tree routes refuse it, and so does a save.
+        for dir in [".git", "admin"] {
+            fs::create_dir(roots[0].join(dir)).unwrap();
+        }
+        for path in [
+            ".git/config",
+            "admin/HEAD",
+            "admin/commondir",
+            "admin/gitdir",
+        ] {
+            fs::write(roots[0].join(path), "text").unwrap();
+        }
+        for path in [".git/config", "admin/gitdir"] {
+            let opened = snapshot(&roots, &instance, path);
+            assert!(opened.edit_disabled_reason.is_some(), "{path}");
+            let version = opened.version.unwrap();
+            assert!(save_file(&roots, &instance, request(path, &version, "x")).is_err());
+            assert_eq!(fs::read_to_string(roots[0].join(path)).unwrap(), "text");
+        }
         nix::unistd::mkfifo(&roots[0].join("pipe"), nix::sys::stat::Mode::S_IRWXU).unwrap();
         assert!(save_file(&roots, &instance, request("pipe", "v", "overwrite")).is_err());
     }
