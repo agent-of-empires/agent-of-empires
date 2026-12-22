@@ -5117,6 +5117,22 @@
       "notes": "Destructive holds run by mouse, touch, or Space/Enter held 800ms; release, button blur, window blur, and page hiding cancel. Offline buttons are disabled and dimmed. A rejected submit re-enables every decision. Card and modal order decisions Allow, Always, Deny."
     },
     {
+      "id": "acp.approval-option-preview",
+      "kind": "vitest",
+      "risk": "medium",
+      "specs": ["src/components/acp/ApprovalCard.test.tsx"],
+      "components": ["web/src/components/acp/ApprovalCard.tsx", "web/src/components/acp/OptionPreview.tsx"],
+      "notes": "In jsdom, a Preview toggle pins an option's preview, never submits, and keeps it under competing focus or hover. Touch behavior and layout on a narrow viewport are not exercised in a browser."
+    },
+    {
+      "id": "acp.advisor-card",
+      "kind": "vitest",
+      "risk": "low",
+      "specs": ["src/components/acp/ToolCards.render.test.tsx"],
+      "components": ["web/src/components/acp/NamedToolCards.tsx", "web/src/components/acp/ToolCards.tsx"],
+      "notes": "In jsdom, a tool named advisor renders the Advisor card with its visible reply or the redacted placeholder, and an explicit workflow role outranks it. No browser spec."
+    },
+    {
       "id": "acp.approval-hold-browser",
       "kind": "mocked-playwright",
       "risk": "high",
