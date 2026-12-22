@@ -15,7 +15,8 @@ import {
 import { reportError } from "../../lib/toastBus";
 import { formatDurationSecondsShort } from "../sidebar/format";
 import { BUTTON_INLINE, BUTTON_PRIMARY_SM, BUTTON_SECONDARY_SM } from "../../lib/surfaces";
-import { SwitchAccountModal } from "./SwitchAccountModal";
+import type { PoolExhausted } from "../../lib/types";
+import { NoFreeAccount, SwitchAccountModal } from "./SwitchAccountModal";
 import { SwitchAgentModal } from "./SwitchAgentModal";
 
 /** The agent's rate-limit wording without transport prefixes or the trailing
@@ -43,6 +44,7 @@ export function UsageLimitBanner({
   onSwitchAgent,
   onSwitchAccount,
   failoverTo,
+  poolExhausted,
   switchListFailed = false,
   accountListFailed = false,
   settingsHref,
@@ -61,6 +63,8 @@ export function UsageLimitBanner({
   onSwitchAccount?: () => void;
   /** The account the daemon is already moving this Session to; replaces every manual action, which would race it. */
   failoverTo?: string;
+  /** Set while no other failover account is free, which is why nothing switches. */
+  poolExhausted?: PoolExhausted;
   /** Why the Agents to switch to couldn't be listed. */
   switchListFailed?: boolean;
   /** Why the accounts to switch to couldn't be listed. */
@@ -135,6 +139,11 @@ export function UsageLimitBanner({
               data-testid="usage-limit-failover"
             >
               Switching to {failoverTo}…
+            </p>
+          )}
+          {poolExhausted && !failoverTo && !lifted && (
+            <p className="mt-1 text-xs md:text-meta text-text-secondary" data-testid="usage-limit-none-free">
+              <NoFreeAccount exhausted={poolExhausted} />
             </p>
           )}
           {!resumeNow && !busy && !failoverTo && (
@@ -250,6 +259,7 @@ export function UsageLimitSection({
   rateLimit,
   autoResume,
   failoverTo,
+  poolExhausted,
   retriesExhausted,
   settingsHref,
   onPrefill,
@@ -263,6 +273,7 @@ export function UsageLimitSection({
   rateLimit: AcpState["rateLimit"];
   autoResume: boolean | undefined;
   failoverTo?: string;
+  poolExhausted?: PoolExhausted;
   retriesExhausted: boolean;
   settingsHref: string | null;
   onPrefill: (text: string) => void;
@@ -303,6 +314,7 @@ export function UsageLimitSection({
           rateLimit={rateLimit}
           autoResume={autoResume}
           failoverTo={switching}
+          poolExhausted={poolExhausted}
           retriesExhausted={retriesExhausted}
           resumeState={resume.state}
           resumeError={resume.error}
@@ -330,6 +342,7 @@ export function UsageLimitSection({
         authStatus={authStatus}
         targets={accountOpen ? accountTargets : undefined}
         failoverTo={switching}
+        poolExhausted={poolExhausted}
         onSwitch={switchAccount}
         onClose={closeAccount}
       />

@@ -3,16 +3,13 @@
 use anyhow::{bail, Context, Result};
 use clap::{Args, Subcommand};
 use serde::Serialize;
-use std::collections::HashSet;
 
 use crate::daemon::{
     ApiErrorCode, DaemonClient, DaemonClientError, RestartSessionBody, RestoreOutcome,
     RuntimeContents, RuntimeHealth, RuntimeInfo, SessionMutation, SessionResponse,
     UpdateArchiveBody, UpdateHiddenBody, UpdateSnoozeBody, RUNTIME_PROTOCOL_VERSION,
 };
-use crate::session::{
-    is_terminated, GroupTree, Instance, ResumeIntent, StartOutcome, Status, Storage,
-};
+use crate::session::{is_terminated, GroupTree, Instance, ResumeIntent, Status, Storage};
 
 #[derive(Subcommand)]
 pub enum SessionCommands {
@@ -1316,231 +1313,168 @@ pub(super) async fn restart_through_daemon(
 }
 
 async fn restart_all_sessions(profile: &str, parallel: usize) -> Result<()> {
-    let storage = Storage::open_unwatched(profile)?;
+    use crate::acp::client::HttpClient;
+    use crate::daemon::{RestartAllBody, RestartAllCaller, RestartAllTargetOutcome};
 
-    let (instances, _groups) = storage.load_with_groups()?;
-    let current_tmux_session = current_tmux_session_for_restart_all()?;
-    let current_instance = current_tmux_session.as_ref().and_then(|tmux_session| {
-        instances.iter().find(|instance| {
-            crate::tmux::agent_session_belongs_to_marked(
-                &tmux_session.name,
-                tmux_session.kind,
-                &instance.id,
-            )
-        })
-    });
-    let skipped_current_instance =
-        current_instance.filter(|instance| is_restart_all_target(instance));
-    let target_ids = pick_targets_for_restart_all(&instances, current_tmux_session.as_ref());
-    if let Some(instance) = skipped_current_instance {
+    let invalid_caller = || {
+        anyhow::anyhow!(
+            "Could not determine the current tmux session on the Daemon's tmux server; run `session restart --all` from that server or outside tmux"
+        )
+    };
+    let caller = match (std::env::var("TMUX"), std::env::var("TMUX_PANE")) {
+        (Err(std::env::VarError::NotPresent), Err(std::env::VarError::NotPresent)) => None,
+        (Ok(context), Ok(pane)) if !context.is_empty() && !pane.is_empty() => {
+            Some(RestartAllCaller { context, pane })
+        }
+        _ => return Err(invalid_caller()),
+    };
+    anyhow::ensure!(
+        !matches!(
+            std::env::var("AOE_DAEMON_URL"),
+            Err(std::env::VarError::NotUnicode(_))
+        ),
+        "AOE_DAEMON_URL must be valid UTF-8"
+    );
+    let endpoint = crate::cli::daemon_start::require_config_daemon().await?;
+    anyhow::ensure!(
+        caller.is_none() || endpoint.unix_path().is_some(),
+        "`session restart --all` from tmux requires the local Daemon; run outside tmux for a remote Daemon"
+    );
+    let daemon = HttpClient::new(endpoint)?.daemon_client().await?;
+    let info = daemon.runtime_info().await?;
+    anyhow::ensure!(
+        info.protocol_version == RUNTIME_PROTOCOL_VERSION && info.health == RuntimeHealth::Healthy,
+        "Daemon runtime is not ready"
+    );
+    anyhow::ensure!(
+        info.cli_terminal_restart_all,
+        "Daemon does not support Terminal batch restart; upgrade it and restart it on the Daemon host"
+    );
+    let body = RestartAllBody {
+        profile: (!profile.is_empty()).then(|| profile.to_owned()),
+        parallel,
+        caller,
+        size: crate::terminal::get_size().and_then(|(cols, rows)| {
+            Some(crate::daemon::TerminalSize {
+                cols: std::num::NonZeroU16::new(cols)?,
+                rows: std::num::NonZeroU16::new(rows)?,
+            })
+        }),
+    };
+    const INSPECT: &str = "Inspect the same Daemon and profile before retrying";
+    let outcome = daemon
+        .restart_all(&body, &info.epoch)
+        .await
+        .map_err(|error| {
+            use reqwest::StatusCode;
+            match &error {
+                DaemonClientError::Status {
+                    status: StatusCode::BAD_REQUEST,
+                    ..
+                } if body.caller.is_some() => invalid_caller(),
+                DaemonClientError::Status {
+                    code:
+                        Some(
+                            ApiErrorCode::LifecycleLocked
+                            | ApiErrorCode::RuntimeEpochMismatch
+                            | ApiErrorCode::ProfileNotFound,
+                        ),
+                    ..
+                }
+                | DaemonClientError::Status {
+                    status: StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN,
+                    ..
+                } => refusal(error),
+                _ => {
+                    refusal(error).context(format!("Restart batch outcome unconfirmed. {INSPECT}"))
+                }
+            }
+        })?
+        .outcome;
+
+    if let Some(caller) = &outcome.skipped_caller {
         println!(
             "Skipping current session '{}' so `restart --all` can finish.",
-            instance.title
+            super::terminal_text(caller)
         );
     }
-    if target_ids.is_empty() {
-        if skipped_current_instance.is_some() {
-            println!("No other sessions to restart in profile '{}'.", profile);
+    let profile = super::terminal_text(&outcome.profile);
+    if outcome.targets.is_empty() {
+        if outcome.skipped_caller.is_some() {
+            println!("No other sessions to restart in profile '{profile}'.");
         } else {
-            println!("No sessions to restart in profile '{}'.", profile);
+            println!("No sessions to restart in profile '{profile}'.");
         }
         return Ok(());
     }
 
-    let total = target_ids.len();
-    let size = crate::terminal::get_size();
-    let parallel = parallel.max(1);
-
-    let mut targets: Vec<crate::session::Instance> = Vec::with_capacity(total);
-    for id in &target_ids {
-        if let Some(inst) = instances.iter().find(|i| &i.id == id) {
-            let mut clone = inst.clone();
-            clone.source_profile = profile.to_string();
-            targets.push(clone);
-        }
-    }
-
-    let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(parallel));
-    let mut join_set: tokio::task::JoinSet<(
-        String,
-        Option<crate::session::Instance>,
-        Result<StartOutcome>,
-    )> = tokio::task::JoinSet::new();
-
-    for mut inst in targets {
-        let permit_sem = semaphore.clone();
-        join_set.spawn(async move {
-            let _permit = permit_sem
-                .acquire_owned()
-                .await
-                .expect("semaphore not closed");
-            let title = inst.title.clone();
-            let res = tokio::task::spawn_blocking(move || {
-                let result = inst.restart_with_size(size);
-                if matches!(
-                    result,
-                    Ok(StartOutcome::Fresh
-                        | StartOutcome::Resumed
-                        | StartOutcome::FreshAfterFailedResume { .. })
-                ) {
-                    let file_watch = crate::file_watch::FileWatchService::noop();
-                    crate::session::sync::capture_launched_session_id_blocking(
-                        &mut inst,
-                        &file_watch,
-                        crate::session::sync::CLI_SESSION_ID_CAPTURE_TIMEOUT,
-                        false,
+    use RestartAllTargetOutcome::*;
+    let successes = outcome
+        .targets
+        .iter()
+        .filter(|target| matches!(target.outcome, Restarted { .. }))
+        .count();
+    println!(
+        "✓ Restarted {successes}/{} sessions:",
+        outcome.targets.len()
+    );
+    let mut failures = 0;
+    for target in outcome.targets {
+        let title = super::terminal_text(&target.title);
+        match target.outcome {
+            Restarted {
+                prior_session_id,
+                resume_command,
+                ..
+            } => {
+                println!("  · {title}");
+                if let Some(sid) = prior_session_id {
+                    let sid = super::terminal_text(&sid);
+                    let history = match resume_command {
+                        Some(command) => format!(
+                            "reopen the old conversation in the agent with `{}`",
+                            super::terminal_text(&command)
+                        ),
+                        None => "the old conversation remains in the agent's history".to_owned(),
+                    };
+                    println!("  · {title}: started fresh after a prior resume failed for sid {sid}; {history}");
+                }
+            }
+            Skipped => println!("⏭ {title}: skipped; session changed before restart"),
+            Failed {
+                code,
+                resume_session_id,
+            } => {
+                failures += 1;
+                if code == "resume_failed" {
+                    let session = resume_session_id
+                        .map(|sid| format!(" for sid {}", super::terminal_text(&sid)))
+                        .unwrap_or_default();
+                    println!("✗ {title}: resume failed{session}; preserved for explicit retry");
+                } else if code == "lifecycle_locked" {
+                    println!("✗ {title}: session lifecycle is busy; nothing was restarted");
+                } else {
+                    println!(
+                        "✗ {title}: restart failed ({}); check the Daemon logs",
+                        super::terminal_text(&code)
                     );
                 }
-                (inst, result)
-            })
-            .await;
-            match res {
-                Ok((inst, result)) => (title, Some(inst), result),
-                Err(join_err) => (
-                    title,
-                    None,
-                    Err(anyhow::anyhow!("worker panicked: {}", join_err)),
-                ),
             }
-        });
-    }
-
-    let mut succeeded: Vec<(String, String)> = Vec::new();
-    let mut failed: Vec<(String, String)> = Vec::new();
-    let mut fresh_after_failed_resume: Vec<(String, String, Option<String>)> = Vec::new();
-    let mut restarted: Vec<crate::session::Instance> = Vec::new();
-    let mut skipped: Vec<(String, String)> = Vec::new();
-    while let Some(joined) = join_set.join_next().await {
-        let (title, inst_opt, result) = joined.expect("JoinSet shouldn't panic on join itself");
-        // Archived or trashed after selection: the launch refused before touching anything.
-        if let Err(e) = &result {
-            if let Some(blocked) = e.downcast_ref::<crate::session::StartBlocked>() {
-                skipped.push((title, blocked.to_string()));
-                continue;
+            NotAttempted => {
+                failures += 1;
+                println!("✗ {title}: restart not attempted; Daemon shutting down");
+            }
+            Unconfirmed => {
+                failures += 1;
+                println!("✗ {title}: restart outcome unconfirmed. {INSPECT}");
             }
         }
-        let id = inst_opt.as_ref().map(|i| i.id.clone()).unwrap_or_default();
-        let fresh_command = match &result {
-            Ok(StartOutcome::FreshAfterFailedResume { sid }) => {
-                inst_opt.as_ref().and_then(|inst| inst.resume_command(sid))
-            }
-            _ => None,
-        };
-        if let Some(inst) =
-            inst_opt.filter(|_| !matches!(&result, Ok(StartOutcome::Indeterminate { .. })))
-        {
-            restarted.push(inst);
-        }
-        match result {
-            Ok(StartOutcome::ResumeFailed { sid }) => failed.push((
-                title,
-                format!("resume failed for sid {sid}; preserved for explicit retry"),
-            )),
-            Ok(StartOutcome::Indeterminate { cause }) => {
-                failed.push((title, cause.message().to_owned()))
-            }
-            Ok(StartOutcome::FreshAfterFailedResume { sid }) => {
-                fresh_after_failed_resume.push((title.clone(), sid, fresh_command));
-                succeeded.push((id, title));
-            }
-            Ok(StartOutcome::Resumed | StartOutcome::Fresh) => succeeded.push((id, title)),
-            Err(e) => failed.push((title, e.to_string())),
-        }
     }
-
-    let orphaned: Vec<(String, String)> = storage.update(|instances, _groups| {
-        let mut orphaned = Vec::new();
-        for restarted_inst in restarted {
-            if let Some(stored) = instances.iter_mut().find(|i| i.id == restarted_inst.id) {
-                stored.merge_post_restart(&restarted_inst);
-            } else {
-                tracing::warn!(
-                    target: "session.cli",
-                    session_id = %restarted_inst.id,
-                    "session row removed by peer between phase 1 and phase 3 of restart --all; tmux session is now orphan"
-                );
-                orphaned.push((restarted_inst.id.clone(), restarted_inst.title.clone()));
-            }
-        }
-        Ok(orphaned)
-    })?;
-
-    let orphaned_ids: HashSet<&String> = orphaned.iter().map(|(id, _)| id).collect();
-    succeeded.retain(|(id, _)| !orphaned_ids.contains(id));
-
-    println!("✓ Restarted {}/{} sessions:", succeeded.len(), total);
-    for (_id, title) in &succeeded {
-        println!("  · {}", title);
-    }
-    for (title, sid, command) in &fresh_after_failed_resume {
-        let history = match command {
-            Some(command) => format!("reopen the old conversation in the agent with `{command}`"),
-            None => "the old conversation remains in the agent's history".to_owned(),
-        };
-        println!(
-            "  · {}: started fresh after a prior resume failed for sid {}; {history}",
-            title, sid
-        );
-    }
-    if !orphaned.is_empty() {
-        println!(
-            "⚠ {} orphaned (row removed by peer mid-flight; tmux running but unrooted):",
-            orphaned.len()
-        );
-        for (_, title) in &orphaned {
-            println!("  · {}", title);
-        }
-    }
-    if !skipped.is_empty() {
-        println!("⏭ {} skipped:", skipped.len());
-        for (title, reason) in &skipped {
-            println!("  · {}: {}", title, reason);
-        }
-    }
-    if !failed.is_empty() {
-        println!("✗ {} failed:", failed.len());
-        for (title, err) in &failed {
-            println!("  · {}: {}", title, err);
-        }
-        bail!("{} session(s) failed to restart", failed.len());
-    }
-
+    anyhow::ensure!(
+        failures == 0,
+        "{failures} session restart(s) failed or unconfirmed"
+    );
     Ok(())
-}
-
-fn current_tmux_session_for_restart_all() -> Result<Option<crate::tmux::CurrentTmuxSession>> {
-    crate::tmux::current_session_for_current_pane().map_err(|error| {
-        anyhow::anyhow!(
-            "Could not determine the current tmux session; refusing `session restart --all`: {error}"
-        )
-    })
-}
-
-fn is_restart_all_target(instance: &crate::session::Instance) -> bool {
-    use crate::session::Status;
-    !matches!(instance.status, Status::Deleting | Status::Creating)
-        && !instance.is_structured()
-        && instance.ensure_startable().is_ok()
-}
-
-fn pick_targets_for_restart_all(
-    instances: &[crate::session::Instance],
-    current_tmux_session: Option<&crate::tmux::CurrentTmuxSession>,
-) -> Vec<String> {
-    instances
-        .iter()
-        .filter(|instance| is_restart_all_target(instance))
-        .filter(|instance| {
-            !current_tmux_session.is_some_and(|tmux_session| {
-                crate::tmux::agent_session_belongs_to_marked(
-                    &tmux_session.name,
-                    tmux_session.kind,
-                    &instance.id,
-                )
-            })
-        })
-        .map(|i| i.id.clone())
-        .collect()
 }
 
 async fn restart_terminal_session(profile: &str, identifier: &str) -> Result<()> {
@@ -2710,82 +2644,6 @@ mod restart_args_tests {
             storage.load().unwrap()[0].agent_session_id.as_deref(),
             Some(second),
             "the final /new identity must be durable even when attach returns an error"
-        );
-    }
-}
-
-#[cfg(test)]
-mod target_filter_tests {
-    use super::pick_targets_for_restart_all;
-    use crate::session::{Instance, Status};
-
-    #[test]
-    fn restart_all_skips_transient_archived_and_trashed() {
-        let instance = |id: &str, status: Status| {
-            let mut inst = Instance::new(id, "/tmp");
-            inst.id = id.to_string();
-            inst.status = status;
-            inst
-        };
-        let instances = vec![
-            instance("running", Status::Running),
-            instance("idle", Status::Idle),
-            instance("stopped", Status::Stopped),
-            instance("error", Status::Error),
-            instance("waiting", Status::Waiting),
-            instance("starting", Status::Starting),
-            instance("unknown", Status::Unknown),
-            instance("deleting", Status::Deleting),
-            instance("creating", Status::Creating),
-            {
-                let mut inst = instance("archived", Status::Idle);
-                inst.archive();
-                inst
-            },
-            {
-                let mut inst = instance("trashed", Status::Stopped);
-                inst.trash();
-                inst
-            },
-        ];
-        let mut picked = pick_targets_for_restart_all(&instances, None);
-        picked.sort();
-        assert_eq!(
-            picked,
-            ["error", "idle", "running", "starting", "stopped", "unknown", "waiting"]
-        );
-        assert!(pick_targets_for_restart_all(&[], None).is_empty());
-    }
-
-    #[test]
-    fn restart_all_skips_only_the_current_agent_session() {
-        use crate::tmux::{CurrentTmuxSession, SessionKind};
-
-        let mut caller = Instance::new("caller", "/tmp");
-        caller.id = "caller-session-01".to_string();
-        let mut other = Instance::new("other", "/tmp");
-        other.id = "other-session-02".to_string();
-        let instances = vec![caller.clone(), other.clone()];
-        let caller_tmux_session = CurrentTmuxSession {
-            name: crate::tmux::Session::generate_name(&caller.id, &caller.title),
-            kind: Some(SessionKind::Agent),
-        };
-
-        assert_eq!(
-            pick_targets_for_restart_all(&instances, Some(&caller_tmux_session)),
-            [other.id.clone()]
-        );
-        assert_eq!(
-            pick_targets_for_restart_all(&instances[..1], Some(&caller_tmux_session)),
-            Vec::<String>::new()
-        );
-        let ordinary_context = CurrentTmuxSession {
-            name: "ordinary-tmux-session".to_string(),
-            kind: None,
-        };
-        assert_eq!(
-            pick_targets_for_restart_all(&instances, Some(&ordinary_context)),
-            [caller.id, other.id]
         );
     }
 }
