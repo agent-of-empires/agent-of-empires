@@ -62,7 +62,7 @@ pub struct AgentIntegrationContribution {
     /// only for a reserved-namespace takeover whose store equals the fallback's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store: Option<AgentStoreDeclaration>,
-    /// Requires API 78: the shared rotating credential every sandbox of the
+    /// Requires API 74: the shared rotating credential every sandbox of the
     /// agent mounts. Honoured only as the bundled fallback declares it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential: Option<AgentCredentialDeclaration>,
@@ -1008,7 +1008,7 @@ pub struct AgentSandboxMount {
     /// Files written into the container home from a named host seed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub home_seed_files: Vec<AgentHomeSeedFile>,
-    /// Requires API 78: JSON files in the store whose host-home paths are
+    /// Requires API 74: JSON files in the store whose host-home paths are
     /// rewritten to the container home.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rewrite_home_paths: Option<AgentRewriteHomePaths>,

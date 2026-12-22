@@ -3149,13 +3149,13 @@ impl PluginManifest {
                 format!("agent_integrations[{i}].store requires api_version >= 68"),
             );
             check(
-                self.api_version >= 78
+                self.api_version >= 74
                     || (integration.credential.is_none()
                         && integration
                             .sandbox_mounts
                             .iter()
                             .all(|mount| mount.rewrite_home_paths.is_none())),
-                format!("agent_integrations[{i}].credential and sandbox_mounts rewrite_home_paths require api_version >= 78"),
+                format!("agent_integrations[{i}].credential and sandbox_mounts rewrite_home_paths require api_version >= 74"),
             );
             if let Some(profile) = &integration.profile {
                 check(
