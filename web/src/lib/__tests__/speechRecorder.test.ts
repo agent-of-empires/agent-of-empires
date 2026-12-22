@@ -27,6 +27,7 @@ describe("a microphone that does not open as it should, as an iPhone's can after
     /** Of the microphone that is open. */
     let kind: Kind;
     const getUserMedia = async () => {
+      expect(holdSounds).toHaveBeenLastCalledWith(true);
       const mine = kinds[asked++]!;
       if (mine === "never given") await new Promise<void>((resolve) => (give = resolve));
       kind = mine;
