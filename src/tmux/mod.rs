@@ -780,6 +780,19 @@ pub(crate) fn any_owned_live_pane<'a>(
     })
 }
 
+/// [`any_owned_live_pane`] restricted to the agent's own session, so a paired
+/// terminal or tool pane that outlives a stopped agent does not count.
+pub(crate) fn any_owned_live_agent_pane(
+    live: &HashMap<String, LiveSession>,
+    session_id: &str,
+    pane_dead: impl Fn(&str) -> bool,
+) -> bool {
+    let agents = marked_names(live)
+        .filter(|(name, marker)| SessionKind::of(name, *marker) == Some(SessionKind::Agent))
+        .map(|(name, _)| name);
+    any_owned_live_pane(agents, session_id, pane_dead)
+}
+
 /// Every live session as `(name, kind marker)` pairs, the shape the id
 /// lookups take.
 pub fn marked_names(
@@ -4128,6 +4141,33 @@ pub(crate) mod tests {
                 "{case}"
             );
         }
+    }
+
+    /// A paired terminal or tool pane outliving a stopped agent is not the agent's pane.
+    #[test]
+    fn any_owned_live_agent_pane_ignores_auxiliary_sessions() {
+        let id = "abcdef1234567890";
+        let suffix = id_suffix(id);
+        let agent = format!("{SESSION_PREFIX}title{suffix}");
+        let terminal = format!("{TERMINAL_PREFIX}title{suffix}");
+        let tool = format!("{TOOL_PREFIX}lazygit{suffix}");
+        let live = |names: &[&str]| -> HashMap<String, LiveSession> {
+            names
+                .iter()
+                .map(|name| (name.to_string(), LiveSession::unmarked()))
+                .collect()
+        };
+        assert!(!any_owned_live_agent_pane(
+            &live(&[&terminal, &tool]),
+            id,
+            |_| false
+        ));
+        assert!(any_owned_live_agent_pane(
+            &live(&[&terminal, &agent]),
+            id,
+            |_| false
+        ));
+        assert!(!any_owned_live_agent_pane(&live(&[&agent]), id, |_| true));
     }
 
     /// A failed scan is unknown, never "nothing live"; only the recognized

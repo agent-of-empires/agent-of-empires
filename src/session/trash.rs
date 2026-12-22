@@ -535,6 +535,19 @@ pub(crate) fn has_live_owned_pane(inst: &Instance) -> bool {
     }
 }
 
+/// The agent's own pane still alive. A failed scan reads as alive.
+pub(crate) fn has_live_agent_pane(inst: &Instance) -> bool {
+    match crate::tmux::scan_live_sessions() {
+        crate::tmux::LiveScan::NoServer => false,
+        crate::tmux::LiveScan::Unknown => true,
+        crate::tmux::LiveScan::Sessions(live) => {
+            crate::tmux::any_owned_live_agent_pane(&live, &inst.id, |name| {
+                !crate::tmux::utils::session_has_live_pane(name)
+            })
+        }
+    }
+}
+
 fn plan_trashed_reconcile(inst: &Instance) -> ReconcilePlan {
     plan_trashed_reconcile_cached(inst, &mut ProtectedBranchCache::default())
 }
