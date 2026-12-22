@@ -36,7 +36,13 @@ import type { RowBulkApi, RowContextScope } from "./types";
 import { WorkdirNameModal } from "./WorkdirNameModal";
 import { useSessionActions } from "./usePendingSetting";
 import { useSurfacePreference } from "../../hooks/useSessionSurfaces";
-import { resolveSurface, sessionRuntime, switchOffer, type Surface } from "../../lib/sessionSurface";
+import {
+  resolveSurface,
+  sessionRuntime,
+  surfaceSwitchIsDeviceLocal,
+  switchOffer,
+  type Surface,
+} from "../../lib/sessionSurface";
 
 type Modal = "snooze" | "workdir" | "group" | "mcpAccess" | null;
 
@@ -109,7 +115,7 @@ export function SessionActionsMenu({
         .filter((session) => sessionActionEligible("switchView", session) && sessionRuntime(session) === "terminal")
         .map((session) => session.id)
     : [];
-  const menuSurfaceKey = menu && surfacePreference === "structured" ? menuSwitchIds.join("\u0000") : "";
+  const menuSurfaceKey = menu ? menuSwitchIds.join("\u0000") : "";
   if (menuSurfaceCache.key !== menuSurfaceKey) {
     setMenuSurfaceCache({ key: menuSurfaceKey, documents: new Map() });
   }
@@ -147,9 +153,11 @@ export function SessionActionsMenu({
     const resolved = resolveSurface(menuDocument(session).document, surfacePreference, sessionRuntime(session));
     return switchOffer(resolved);
   };
+  const deviceLocalFor = (session: SessionResponse): boolean =>
+    surfaceSwitchIsDeviceLocal(session, menuDocument(session).document, offerFor(session));
   const switchViewTargets = model.actionTargets.switchView.filter((session) => {
-    if (sessionRuntime(session) !== "terminal" || surfacePreference !== "structured") return true;
-    // A pending read cannot tell a pane that already draws cards from one that serves none, so the
+    if (sessionRuntime(session) !== "terminal") return true;
+    // A pending read cannot tell a pane that serves structured view from one that serves none, so the
     // item waits for it; a failed read keeps the runtime-conversion offer this menu had before.
     return menuDocument(session).known;
   });
@@ -248,6 +256,7 @@ export function SessionActionsMenu({
               unreadEnabled={unreadEnabled}
               actions={actions}
               offerFor={offerFor}
+              deviceLocalFor={deviceLocalFor}
               switchViewTargets={switchViewTargets}
               extraItems={extraItems}
               onClose={closeMenu}

@@ -4898,7 +4898,7 @@
         "web/src/components/SwitchViewDialog.tsx",
         "web/src/App.tsx"
       ],
-      "notes": "The sidebar row menu and session header menu offer Show as cards / Show as terminal. When the Session's runtime serves the requested surface, the action changes only this browser's surface choice and makes no runtime request; when the runtime cannot serve it, the switch dialog confirms the runtime conversion and names the effect on other clients. The switch dialogs say the conversation continues when it has a saved transcript or can be resumed, otherwise the agent starts fresh. SwitchViewDialog.test.tsx covers the conditional confirmation copy, and that Escape does nothing while the switch is pending and closes the dialog as soon as a failed switch shows its error."
+      "notes": "The sidebar row menu and session header menu offer Show structured view on this device / Show terminal on this device when the Session's runtime serves the requested surface, and Switch to structured view… / Switch to terminal… otherwise. When the runtime serves the requested surface, the action changes only this browser's surface choice and makes no runtime request; when the runtime cannot serve it, the switch dialog confirms the runtime conversion and names the effect on other clients. The switch dialogs say the conversation continues when it has a saved transcript or can be resumed, otherwise the agent starts fresh. SwitchViewDialog.test.tsx covers the conditional confirmation copy, and that Escape does nothing while the switch is pending and closes the dialog as soon as a failed switch shows its error."
     },
     {
       "id": "acp.switch-view-api",

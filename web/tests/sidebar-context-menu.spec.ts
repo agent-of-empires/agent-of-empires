@@ -242,7 +242,9 @@ test.describe("Sidebar Switch view (#2252)", () => {
     await expect(page.locator("[data-testid='switch-view-dialog']")).toBeHidden();
 
     await rows(page).filter({ hasText: "Cannot enable" }).first().click({ button: "right" });
-    await expect(page.locator("[data-testid='sidebar-context-menu-switch-view']")).toContainText("Show as cards");
+    await expect(page.locator("[data-testid='sidebar-context-menu-switch-view']")).toContainText(
+      "Switch to structured view…",
+    );
   });
 
   test("converting a worker to terminal resets a cards device default to follow the runtime", async ({ page }) => {
@@ -298,18 +300,20 @@ test.describe("Sidebar Switch view (#2252)", () => {
 
     await open();
     const item = page.locator("[data-testid='sidebar-context-menu-switch-view']");
-    await expect(item).toContainText("Show as cards");
+    await expect(item).toContainText("Show structured view on this device");
     await item.click();
-    await expect(page.getByText("Showing cards on this device")).toBeVisible();
+    await expect(page.getByText("Showing structured view on this device")).toBeVisible();
     await expect(page.getByTestId("structured-view-root")).toBeVisible();
     expect(posted).toEqual([]);
     await expect(page.locator("[data-testid='switch-view-dialog']")).toHaveCount(0);
     expect(await page.evaluate(() => localStorage.getItem("aoe-web-surface-preference"))).toBe("structured");
 
     await open();
-    await expect(page.locator("[data-testid='sidebar-context-menu-switch-view']")).toContainText("Show as terminal");
+    await expect(page.locator("[data-testid='sidebar-context-menu-switch-view']")).toContainText(
+      "Show terminal on this device",
+    );
     await page.locator("[data-testid='sidebar-context-menu-switch-view']").click();
-    await expect(page.getByText("Showing the terminal on this device")).toBeVisible();
+    await expect(page.getByText("Showing terminal on this device")).toBeVisible();
     await expect(page.getByTestId("structured-view-root")).toHaveCount(0);
     await expect(page.locator('textarea[aria-label="Live terminal input"]')).toBeVisible();
     expect(posted).toEqual([]);

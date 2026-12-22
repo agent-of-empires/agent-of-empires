@@ -200,6 +200,7 @@ export function SingleRowMenuItems({
   unreadEnabled,
   actions: a,
   offerFor,
+  deviceLocalFor,
   switchViewTargets,
   extraItems,
   onClose,
@@ -210,6 +211,7 @@ export function SingleRowMenuItems({
   unreadEnabled: boolean;
   actions: SingleRowActions;
   offerFor: (session: SessionResponse) => Surface;
+  deviceLocalFor: (session: SessionResponse) => boolean;
   switchViewTargets: SessionResponse[];
   /** Plugin-contributed items, placed above Move to Trash…. */
   extraItems?: React.ReactNode;
@@ -467,8 +469,14 @@ export function SingleRowMenuItems({
             "switchView",
             {
               label: "Switch view",
-              singleLabel: (s) => (offerFor(s) === "structured" ? "Show as cards" : "Show as terminal"),
-              targetDetail: (s) => `${s.status}, to ${offerFor(s) === "structured" ? "cards" : "terminal"}`,
+              singleLabel: (s) => {
+                const structured = offerFor(s) === "structured";
+                if (deviceLocalFor(s)) {
+                  return structured ? "Show structured view on this device" : "Show terminal on this device";
+                }
+                return structured ? "Switch to structured view…" : "Switch to terminal…";
+              },
+              targetDetail: (s) => `${s.status}, to ${offerFor(s) === "structured" ? "structured view" : "terminal"}`,
               testId: "sidebar-context-menu-switch-view",
               glyph: icon(SquareTerminal),
             },

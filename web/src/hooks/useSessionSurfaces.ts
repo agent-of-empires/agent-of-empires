@@ -207,6 +207,8 @@ export interface DeviceSurface {
   canChoose: boolean;
   /** Whether this Session's surface document has answered. */
   read: SurfaceRead;
+  /** The Session's surface document, when its runtime matches this row. */
+  document: SessionSurfaces | null;
   /** The pane Sessions this device has drawn as cards, for the stack's keep-alive. */
   cardSessions: ReadonlySet<string>;
   /** The remembered panes a tap can predict cards for: those confirmed at the current capability revision. */
@@ -299,6 +301,7 @@ export function useDeviceSurface(session: SessionResponse | null): DeviceSurface
     preference,
     canChoose,
     read,
+    document,
     cardSessions: drawnAsCards,
     predictedCards,
     choose,

@@ -1842,7 +1842,7 @@ function AppContent({
         const runtimeView = surfaces.runtime === "worker" ? "structured" : "terminal";
         setSurfacePreference(preferenceFor(target, runtimeView));
         toastBus.handler?.info(
-          target === "structured" ? "Showing cards on this device" : "Showing the terminal on this device",
+          target === "structured" ? "Showing structured view on this device" : "Showing terminal on this device",
         );
         return;
       }
@@ -2593,9 +2593,16 @@ function AppContent({
     }
     if (sessionActionEligible("switchView", s) || (deviceSurface.canChoose && !s.structured_view_off)) {
       const offer = switchOffer(surface);
+      const deviceLocal = surfaceSwitchIsDeviceLocal(s, deviceSurface.document, offer);
       items.push({
         id: `switch-view:${s.id}`,
-        label: offer === "structured" ? "Show as cards" : "Show as terminal",
+        label: deviceLocal
+          ? offer === "structured"
+            ? "Show structured view on this device"
+            : "Show terminal on this device"
+          : offer === "structured"
+            ? "Switch to structured view…"
+            : "Switch to terminal…",
         icon: offer === "structured" ? Sparkles : SquareTerminal,
         onClick: () => void handleSwitchView(s.id, offer === "structured"),
       });
@@ -2629,6 +2636,7 @@ function AppContent({
     handleSessionStateAction,
     handleStopSession,
     deviceSurface.canChoose,
+    deviceSurface.document,
     surface,
     handleSwitchView,
   ]);

@@ -189,7 +189,7 @@ describe("useCommandActions device surface", () => {
     // The stored preference applies to every Session this browser draws, so neither label may
     // read as a setting for the Session that is open.
     const cards = find(actionsFor({ deviceSurface: { surface: "terminal", choose } }), "action:choose-device-surface")!;
-    expect(cards.title).toBe("Default this device to cards");
+    expect(cards.title).toBe("Default this device to structured view");
     expect(cards.subtitle).toBe("every Session on this browser");
     cards.perform();
     expect(choose).toHaveBeenCalledWith("structured");
@@ -198,7 +198,7 @@ describe("useCommandActions device surface", () => {
       actionsFor({ deviceSurface: { surface: "structured", choose } }),
       "action:choose-device-surface",
     )!;
-    expect(terminal.title).toBe("Default this device to the terminal");
+    expect(terminal.title).toBe("Default this device to terminal");
     terminal.perform();
     expect(choose).toHaveBeenCalledWith("terminal");
   });
