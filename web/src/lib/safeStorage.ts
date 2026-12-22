@@ -71,6 +71,17 @@ export function safeGetItem(key: string): string | null {
   }
 }
 
+/** The stored keys that start with `prefix`; none without storage. */
+export function safeKeys(prefix: string): string[] {
+  const storage = getStorage();
+  if (!storage) return [];
+  try {
+    return Array.from({ length: storage.length }, (_, i) => storage.key(i) ?? "").filter((k) => k.startsWith(prefix));
+  } catch {
+    return [];
+  }
+}
+
 export function isQuotaExceededError(err: unknown): boolean {
   if (!(err instanceof DOMException)) return false;
   return (

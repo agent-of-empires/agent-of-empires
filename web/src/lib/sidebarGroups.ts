@@ -137,7 +137,7 @@ export function repoGroupToSidebarGroup(group: RepoGroup): SidebarGroup {
   };
 }
 
-function normalizeGroupPath(path: string | null | undefined): string {
+export function normalizeGroupPath(path: string | null | undefined): string {
   const trimmed = (path ?? "").trim();
   if (trimmed === "") return "";
   // "feature" and "feature/" are the same group.
