@@ -1673,11 +1673,15 @@ turn when older rows remain.
 
 The Daemon owns native session status. The experimental TUI consumes its
 published snapshots and does not run a second local status poller.
-Status sampling runs every 500 ms while a native stream has subscribers,
-and every two seconds otherwise. Under healthy local filesystem and tmux
-conditions, the steady-state target is an observed status change within
-two seconds in the TUI. This target excludes startup grace and does not
-bound stalled filesystem or tmux operations.
+Status sampling starts at 500 ms while a native stream has subscribers,
+and runs every two seconds otherwise. Consecutive slow sampling ticks (over
+200 ms of sampling work, excluding session-store load and reload-gate waits)
+back the subscribed period up toward a 1,500 ms cap and decay back to 500 ms
+once sampling drops to 120 ms or below. Under healthy local filesystem and
+tmux conditions, the steady-state target is an observed status change within
+two seconds in the TUI. Under sustained slow sampling, the 1,500 ms cap plus
+sampling duration can exceed that target. This target excludes startup grace
+and does not bound stalled filesystem or tmux operations.
 
 For a committed launch, the Daemon retains `Starting` for up to three
 seconds from persisted pane creation time. Active lifecycle reservations
