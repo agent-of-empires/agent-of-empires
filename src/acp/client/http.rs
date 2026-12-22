@@ -1735,19 +1735,29 @@ async fn bounded_text(mut res: reqwest::Response) -> String {
     let _ = tokio::time::timeout(std::time::Duration::from_secs(1), async {
         while body.len() < CAUSE_LIMIT {
             match res.chunk().await {
-                Ok(Some(chunk)) => body.extend_from_slice(&chunk),
+                Ok(Some(chunk)) => {
+                    let room = CAUSE_LIMIT - body.len();
+                    body.extend_from_slice(&chunk[..chunk.len().min(room)]);
+                }
                 _ => break,
             }
         }
     })
     .await;
-    body.truncate(CAUSE_LIMIT);
     String::from_utf8_lossy(&body).into_owned()
 }
 
-/// The cause is printed to a terminal: drop control characters.
+/// The cause is printed to a terminal: drop control and bidi control characters.
 fn sanitize_cause(text: &str) -> String {
-    text.chars().filter(|c| !c.is_control()).collect()
+    text.chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                )
+        })
+        .collect()
 }
 
 fn check_global_status(res: reqwest::Response) -> Result<reqwest::Response, HttpError> {

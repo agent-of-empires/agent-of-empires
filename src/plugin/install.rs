@@ -2290,7 +2290,7 @@ fn pinned_hint(id: &str) -> String {
     });
     match newest {
         Some((source, version)) => format!(
-            "this build pins {version} as the newest; install it with `aoe plugin install gh:{source}@v{version}`, or upgrade aoe for a newer release"
+            "this build pins {version} as the newest; install it with `aoe plugin install {source}@v{version}`, or upgrade aoe for a newer release"
         ),
         None => "upgrade aoe before installing it".to_string(),
     }
@@ -3243,6 +3243,7 @@ mod tests {
 
     #[test]
     fn unpinned_hint_names_the_newest_pinned_release() {
+        let _featured = crate::session::test_support::EnvGuard::unset(&["AOE_FEATURED_INDEX_PATH"]);
         let index = FeaturedIndex::load().unwrap();
         let entry = index.get("agent-of-empires.github").unwrap();
         let newest = entry
@@ -3252,7 +3253,7 @@ mod tests {
             .unwrap();
         let hint = pinned_hint("agent-of-empires.github");
         assert!(
-            hint.contains(&format!("aoe plugin install gh:{}@v{newest}", entry.source)),
+            hint.contains(&format!("aoe plugin install {}@v{newest}", entry.source)),
             "{hint}"
         );
         assert_eq!(
