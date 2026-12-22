@@ -1584,7 +1584,6 @@ async fn prepare_update(
 
         let needs_consent = (!capabilities.is_empty() && caps_changed)
             || env_changed
-            || prior_takeover_policy != takeover_policy
             || build_changed
             || ui_changed
             || agents_changed
@@ -5078,6 +5077,41 @@ primitive_schema_version = 3
                 "{name}"
             );
         }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn removing_a_takeover_is_a_safe_update() {
+        let _reload = super::super::ReloadRegistryOnDrop;
+        let _home = isolate_app_dir();
+        let path = tempfile::tempdir().unwrap();
+        let manifest_path = path.path().join("aoe-plugin.toml");
+        let source = include_str!("../../assets/agents/antigravity.toml");
+        std::fs::write(&manifest_path, source).unwrap();
+        install(path.path().to_str().unwrap(), true, true)
+            .await
+            .unwrap();
+        let (header, _) = source.split_once("[[agent_integrations]]").unwrap();
+        std::fs::write(&manifest_path, header.replace("1.0.0", "1.1.0")).unwrap();
+
+        assert!(matches!(
+            preview_update("aoe.antigravity-fallback", true)
+                .await
+                .unwrap(),
+            UpdatePreview::SafeUpdate { .. }
+        ));
+        apply_update(
+            "aoe.antigravity-fallback",
+            None,
+            true,
+            OperationLog::Inherit,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            crate::agents::get_agent("antigravity").unwrap().binary,
+            "agy"
+        );
     }
 
     #[test]

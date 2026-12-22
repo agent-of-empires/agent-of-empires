@@ -158,7 +158,7 @@ impl LoadedPlugin {
     }
 }
 
-pub(super) fn grant_covers(
+fn grant_covers_manifest(
     grant: &CapabilityGrant,
     manifest: &PluginManifest,
     manifest_hash: &str,
@@ -169,12 +169,23 @@ pub(super) fn grant_covers(
                 manifest.id.as_str(),
                 &manifest.agent_integrations,
             )
-        && super::agent_integration::TakeoverPolicy::for_manifest(manifest)
-            .covered_by(grant.takeover_policy.as_deref())
         && manifest
             .capabilities
             .iter()
             .all(|c| grant.capabilities.iter().any(|g| g == c.as_str()))
+}
+
+fn grant_covers_takeover(grant: &CapabilityGrant, manifest: &PluginManifest) -> bool {
+    super::agent_integration::TakeoverPolicy::for_manifest(manifest)
+        .covered_by(grant.takeover_policy.as_deref())
+}
+
+pub(super) fn grant_covers(
+    grant: &CapabilityGrant,
+    manifest: &PluginManifest,
+    manifest_hash: &str,
+) -> bool {
+    grant_covers_manifest(grant, manifest, manifest_hash) && grant_covers_takeover(grant, manifest)
 }
 
 type FolderListing = std::sync::OnceLock<Option<Arc<PageFolder>>>;
@@ -182,6 +193,8 @@ type FolderListing = std::sync::OnceLock<Option<Arc<PageFolder>>>;
 pub struct PluginRegistry {
     plugins: Vec<LoadedPlugin>,
     load_errors: Vec<String>,
+    // Previously approved sandbox filters paused solely by the takeover policy.
+    paused_sandbox_rewrites: Vec<(String, ValidationState)>,
     /// The hash of each page's file, by page URL.
     page_revisions: HashMap<String, String>,
     /// Listed when first asked for, by plugin and folder; `None` when it could not be.
@@ -208,6 +221,7 @@ impl PluginRegistry {
         Self {
             plugins,
             load_errors: Vec::new(),
+            paused_sandbox_rewrites: Vec::new(),
             page_revisions: HashMap::new(),
             page_folders: Default::default(),
         }
@@ -248,13 +262,21 @@ impl PluginRegistry {
             load_errors.push(format!("reading featured plugin index: {e:#}"));
             FeaturedIndex::default()
         });
-        load_external(config, &featured, &mut plugins, &mut load_errors);
+        let mut paused_sandbox_rewrites = Vec::new();
+        load_external(
+            config,
+            &featured,
+            &mut plugins,
+            &mut load_errors,
+            &mut paused_sandbox_rewrites,
+        );
 
         let mut registry = Self {
             page_revisions: page_revisions(&plugins),
             page_folders: Default::default(),
             plugins,
             load_errors,
+            paused_sandbox_rewrites,
         };
         // With web images, list the scripts now, with the release the pin checked, not when first opened.
         for plugin in registry.active() {
@@ -302,6 +324,14 @@ impl PluginRegistry {
 
     pub fn get(&self, plugin_id: &str) -> Option<&LoadedPlugin> {
         self.plugins.iter().find(|p| p.id() == plugin_id)
+    }
+
+    pub(super) fn paused_sandbox_rewriter(&self) -> Option<&str> {
+        let remote = super::remote_exposure();
+        self.paused_sandbox_rewrites
+            .iter()
+            .find(|(_, validation)| !remote || *validation != ValidationState::Dev)
+            .map(|(id, _)| id.as_str())
     }
 
     pub fn load_errors(&self) -> &[String] {
@@ -373,6 +403,7 @@ fn load_external(
     featured: &FeaturedIndex,
     plugins: &mut Vec<LoadedPlugin>,
     load_errors: &mut Vec<String>,
+    paused_sandbox_rewrites: &mut Vec<(String, ValidationState)>,
 ) {
     let root = match super::plugins_dir() {
         Ok(root) => root,
@@ -455,10 +486,17 @@ fn load_external(
 
         let manifest_hash = PluginManifest::hash_bytes(&bytes);
         let enabled = plugin_config.map(|p| p.enabled).unwrap_or(true);
-        let granted = plugin_config
+        let prior_grant = plugin_config
             .and_then(|p| p.grant.as_ref())
-            .map(|g| grant_covers(g, &manifest, &manifest_hash))
-            .unwrap_or(false);
+            .filter(|g| grant_covers_manifest(g, &manifest, &manifest_hash));
+        let granted = prior_grant.is_some_and(|g| grant_covers_takeover(g, &manifest));
+        if enabled
+            && prior_grant.is_some()
+            && !granted
+            && super::mcp_rewrite::declares_rewrite(&manifest)
+        {
+            paused_sandbox_rewrites.push((id, validation));
+        }
 
         plugins.push(LoadedPlugin {
             manifest,

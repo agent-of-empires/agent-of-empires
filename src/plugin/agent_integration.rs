@@ -1030,6 +1030,11 @@ impl<'a> TakeoverPolicy<'a> {
     }
 }
 
+#[cfg(any(test, debug_assertions))]
+pub(crate) fn fixture_takeover_policy(manifest: &aoe_plugin_api::PluginManifest) -> Option<String> {
+    TakeoverPolicy::for_manifest(manifest).digest()
+}
+
 /// Whether a launch applies `integration`'s `sandbox_mounts`, which is what
 /// consent may list as copied. Mirrors `launch_declaration_applies`: a
 /// reserved-namespace launch declaration (manifest validation gives it API 21),
