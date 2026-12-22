@@ -296,18 +296,12 @@ pub fn tmux_query_command() -> Command {
 }
 
 pub fn native_socket_locator() -> Option<PathBuf> {
-    let ask = || {
-        run_tmux_command_with_timeout(tmux_query_command().args([
-            "display-message",
-            "-p",
-            "#{socket_path}",
-        ]))
-    };
-    let mut output = ask().ok()?;
-    if output.stderr.trim_ascii() == SERVER_EXITED.as_bytes() {
-        // The only answer without a path.
-        output = ask().ok()?;
-    }
+    let output = run_tmux_command_with_timeout(tmux_query_command().args([
+        "display-message",
+        "-p",
+        "#{socket_path}",
+    ]))
+    .ok()?;
     let text = if output.status.success() {
         std::str::from_utf8(&output.stdout).ok()?
     } else {
@@ -521,7 +515,7 @@ impl TmuxCommandDeadline {
         }
     }
 
-    #[cfg(any(test, debug_assertions))]
+    #[cfg(test)]
     fn with_timeout(timeout: Duration) -> Self {
         Self {
             deadline: Instant::now() + timeout,
@@ -598,20 +592,59 @@ pub(crate) fn run_tmux_command_with_timeout(cmd: &mut Command) -> std::io::Resul
     TmuxCommandDeadline::new().run(cmd)
 }
 
-/// Runs a `new-session` command, again on a new server if it reached one that was exiting.
-/// Restarting sessions in bulk does that. Never repeat a command that names a session or pane: on
-/// the new server the name or id can belong to another one. `script` is the pane's launch script:
-/// once used up it cannot launch again, and its absence would pass for a launch.
-fn run_new_session(
-    cmd: &mut Command,
-    script: Option<&session::EphemeralEnvFile>,
-) -> std::io::Result<Output> {
-    let output = cmd.output()?;
-    let used_up = || script.is_some_and(|script| script.wait_until_consumed(Duration::ZERO));
-    if !output.status.success() && tmux_no_server_running(&output.stderr) && !used_up() {
-        return cmd.output();
+/// Held while a kill may end tmux's server and while `new-session` runs, so that a session
+/// started beside a kill does not reach a server that is exiting: tmux can accept that connection
+/// and then drop it. A holder that is stuck delays the others, but does not stop them.
+static SERVER_LIFE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+pub(crate) fn run_new_session(cmd: &mut Command) -> std::io::Result<Output> {
+    let _alone = SERVER_LIFE.try_lock_for(TMUX_COMMAND_TIMEOUT);
+    cmd.output()
+}
+
+/// Runs a command that kills a session. If it was the last, also waits for the server to be gone.
+pub(crate) fn run_kill(cmd: &mut Command) -> std::io::Result<Output> {
+    let _alone = SERVER_LIFE.try_lock_for(TMUX_COMMAND_TIMEOUT);
+    let output = run_tmux_command_with_timeout(cmd)?;
+    if output.status.success() {
+        if let Err(error) = wait_for_settled_server(Duration::from_secs(2)) {
+            tracing::warn!(target: "tmux.command", %error, "tmux did not settle after a kill");
+        }
     }
     Ok(output)
+}
+
+/// Waits until the tmux server holds a session or is gone, and so is not exiting.
+fn wait_for_settled_server(timeout: Duration) -> Result<(), String> {
+    // One budget for the probes and the retries, so a server that never answers fails here too.
+    let deadline = TmuxCommandDeadline::until(Instant::now() + timeout);
+    loop {
+        let out = deadline
+            .run(tmux_query_command().args([
+                "show-options",
+                "-gv",
+                "exit-empty",
+                ";",
+                "list-sessions",
+                "-F",
+                "x",
+            ]))
+            .map_err(|error| error.to_string())?;
+        if out.status.success() {
+            // An empty server exits once this client leaves, unless exit-empty is off.
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let mut lines = stdout.lines();
+            if lines.next() == Some("off") || lines.next().is_some() {
+                return Ok(());
+            }
+        } else if tmux_no_server_running(&out.stderr) {
+            return Ok(());
+        }
+        if deadline.remaining().is_zero() {
+            return Err(format!("{out:?}"));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// Result of the authoritative `list-sessions` scan performed by
@@ -635,17 +668,13 @@ const FIELD_SEP: char = '|';
 const TAIL_SEP: char = '\x1f';
 const ESCAPED_TAIL_SEP: &str = r"\037";
 
-const SERVER_EXITED: &str = "server exited unexpectedly";
-
 /// tmux exits non-zero with `no server running on <socket>` on stderr when
 /// there is no server on the resolved socket (zero sessions, or the socket's
 /// server has died): the normal state for a structured-view user who never
 /// opens a terminal. It also exits non-zero with
 /// `error connecting to <socket> (No such file or directory)` when the socket
 /// file itself is absent (issue #3337), which is likewise the empty case, not
-/// an error. [`SERVER_EXITED`] means the server was exiting, which tmux does only after
-/// its sessions ended and every client it served left: it had no session and never ran the command.
-/// All three are treated as empty: callers log at trace and return an
+/// an error. Both are treated as empty: callers log at trace and return an
 /// empty result, reserving warn for a genuinely unexpected non-zero exit.
 ///
 /// A transient glitch on an existing socket stays on the error path: tmux
@@ -658,14 +687,13 @@ const SERVER_EXITED: &str = "server exited unexpectedly";
 /// the `strerror` text is stable English (see #3327/#3328).
 pub(crate) fn tmux_no_server_running(stderr: &[u8]) -> bool {
     let s = String::from_utf8_lossy(stderr);
-    // tmux (`client.c`) prints these markers at the start of their own line
+    // tmux (`client.c`) prints both markers at the start of their own line
     // (`no server running on <socket>` / `error connecting to <socket>
     // (<strerror>)`), so anchor to the line rather than scanning the whole
     // buffer, where an arbitrary socket path could otherwise spoof a match.
     s.lines().any(|line| {
         let line = line.trim();
         line.starts_with("no server running")
-            || line == SERVER_EXITED
             || (line.starts_with("error connecting to ")
                 && line.ends_with("(No such file or directory)"))
     })
@@ -863,8 +891,16 @@ fn parse_session_scan(stdout: &str) -> HashMap<String, LiveSession> {
 pub fn refresh_session_cache() -> SessionCacheRefresh {
     let refresh_id = next_refresh_id(&SESSION_REFRESH_ID);
     let start = Instant::now();
-    let mut command = session_scan_command();
-    let output = run_tmux_command_with_timeout(&mut command);
+    let scan = || run_tmux_command_with_timeout(&mut session_scan_command());
+    let mut output = scan();
+    if output
+        .as_ref()
+        .is_ok_and(|out| out.stderr.trim_ascii() == b"server exited unexpectedly")
+    {
+        // The connection was lost, which does not prove that the server is gone. Ask once more.
+        let _ = wait_for_settled_server(Duration::from_secs(2));
+        output = scan();
+    }
     let (new_data, outcome) = match output {
         Ok(out) if out.status.success() => {
             let stdout = String::from_utf8_lossy(&out.stdout);
@@ -6144,46 +6180,49 @@ pub(crate) mod tests {
         );
     }
 
+    /// tmux can accept a client while it exits and then drop it, so a session started right after
+    /// the last one was killed failed (#7773).
     #[test]
-    fn a_new_session_that_reached_an_exiting_server_starts_the_next() {
-        if !tmux_available() {
-            crate::test_require::skip_or_fail("tmux not available");
-            return;
-        }
-        let _env = crate::session::test_support::EnvGuard::read_lock();
-        let root = tempfile::tempdir().unwrap();
-        let socket = root.path().join("tmux.sock");
-        let tmux = |args: &[&str]| {
-            let mut command = tmux_query_command_for_socket(socket.to_str().unwrap());
-            command.args(["-f", "/dev/null"]).args(args);
-            command
-        };
-        for used_up in [true, false] {
-            let mut script = session::EphemeralEnvFile::create(&[], &[]).unwrap();
-            if used_up {
-                script.disarm();
-            }
-            // Accepts one client and drops it, as a server does that exits.
-            let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-            let path = socket.clone();
-            let server = std::thread::spawn(move || {
-                let client = listener.accept().unwrap();
-                drop(listener);
-                std::fs::remove_file(path).unwrap();
-                drop(client);
-            });
-            let mut create = tmux(&["new-session", "-d", "-s", "again", "sleep 60"]);
-            let created = run_new_session(&mut create, Some(&script)).unwrap();
-            server.join().unwrap();
-            let _ = tmux(&["kill-server"]).output();
-            assert_eq!(created.status.success(), !used_up, "{created:?}");
-        }
+    #[serial_test::serial]
+    fn a_kill_and_a_listing_wait_for_an_exiting_server() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = crate::session::test_support::isolate_app_dir();
+        let drops = home.path().join("drops");
+        let drop_clients = || std::fs::write(&drops, "3").unwrap();
+        // After a kill, the server drops three clients and is gone.
+        let tmux = home.path().join("tmux");
+        let script = r#"#!/bin/sh
+drops=$(cat "${0%/*}/drops")
+case "$*" in
+*kill-session*) echo 3 >"${0%/*}/drops"; exit ;;
+esac
+if [ "$drops" -gt 0 ]; then
+    echo $((drops - 1)) >"${0%/*}/drops"
+    echo "server exited unexpectedly" >&2
+    exit 1
+fi
+case "$*" in
+*new-session*) exit ;;
+esac
+echo "no server running on /s" >&2
+exit 1
+"#;
+        std::fs::write(&tmux, script).unwrap();
+        std::fs::set_permissions(&tmux, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _path = crate::session::test_support::path_prepended(home.path());
+
+        drop_clients();
+        utils::kill_session_if_present("last").unwrap();
+        let started = run_new_session(tmux_command().arg("new-session")).unwrap();
+        assert!(started.status.success(), "{started:?}");
+
+        drop_clients();
+        assert_eq!(refresh_session_cache(), SessionCacheRefresh::NoServer);
     }
 
     #[test]
     fn tmux_no_server_running_matches_only_a_missing_server() {
-        let cases: [(&[u8], bool); 12] = [
-            (b"server exited unexpectedly\n", true),
+        let cases: [(&[u8], bool); 11] = [
             (b"no server running on /tmp/tmux-501/default\n", true),
             (b"no server running on /path.sock", true),
             (b"error connecting to /path.sock (No such file or directory)", true),
