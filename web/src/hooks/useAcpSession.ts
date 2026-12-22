@@ -1448,6 +1448,11 @@ export function useAcpSession(
       dismissLabelledPrompt: (id: string, attempt: number | undefined, browserLabel?: number | null) => {
         if (sessionId) dispatchQueueAction(sessionId, { kind: "dismiss_labelled_prompt", id, attempt, browserLabel });
       },
+      /** Dismiss for a put back attempt: its server row leaves the transcript too. */
+      removeLabelledPrompt: (id: string, attempt: number | undefined, browserLabel?: number | null) => {
+        if (sessionId)
+          dispatchQueueAction(sessionId, { kind: "dismiss_labelled_prompt", id, attempt, browserLabel, remove: true });
+      },
     }),
     [sessionId],
   );
