@@ -1223,8 +1223,8 @@ fn approve_bundle_candidate(
                 )
             {
                 bail!(
-                    "plugin {} needs approval; preview it and include the approved fingerprint in the bundle",
-                    prepared.id
+                    "plugin {} needs approval; run `aoe plugin install {}` to review and approve it, then apply the bundle again to report it as preserved",
+                    prepared.id, prepared.persisted_source
                 );
             }
             Ok(())

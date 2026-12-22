@@ -114,8 +114,10 @@ impl std::fmt::Debug for BundleMcpServer {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct BundlePlugin {
     pub source: String,
-    /// Fingerprint from `aoe plugin install` preview, bound to this exact candidate. Interactive
-    /// import needs it when the candidate requires approval; the publisher path ignores it.
+    /// Fingerprint from `POST /api/plugins/install/preview`, bound to this exact candidate.
+    /// Interactive import needs it when the candidate requires approval; the publisher path
+    /// ignores it. To approve without a fingerprint, run `aoe plugin install <source>` first:
+    /// it asks for consent, and the bundle then reports the plugin as preserved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fingerprint: Option<String>,
 }
@@ -127,7 +129,8 @@ pub enum PluginApproval {
     /// approves unattended only a featured-verified or full-commit-pinned candidate.
     Publisher,
     /// Interactive import: no automatic approval. A candidate that needs approval must carry
-    /// the fingerprint from a preview in its bundle entry.
+    /// the fingerprint from a preview in its bundle entry, or be installed first with
+    /// `aoe plugin install <source>`.
     Interactive,
 }
 
