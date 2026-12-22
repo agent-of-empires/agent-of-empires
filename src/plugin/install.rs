@@ -1480,7 +1480,7 @@ async fn prepare_update(
             .as_ref()
             .zip(installed.as_ref())
             .map(|(grant, (manifest, _))| {
-                let now = super::run_files::read(&installed_dir, manifest).unwrap_or_default();
+                let now = super::run_files::read_replaced(&installed_dir, manifest);
                 (super::run_files::changed(&grant.run_files, &now), now)
             })
             .unwrap_or_default();

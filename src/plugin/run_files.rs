@@ -10,9 +10,32 @@ use aoe_plugin_api::{PluginManifest, RuntimeSpec};
 /// Digest by the path the manifest gives.
 pub type RunFiles = BTreeMap<String, String>;
 
+pub fn read(dir: &Path, manifest: &PluginManifest) -> Result<RunFiles> {
+    let mut files = RunFiles::new();
+    for (word, digest) in digests(dir, manifest) {
+        let digest = digest.with_context(|| format!("reading {word:?}"))?;
+        files.extend(digest.map(|digest| (word, digest)));
+    }
+    Ok(files)
+}
+
+/// What an update replaces. An unreadable file differs from any approved one, but fails nothing:
+/// the update repairs it.
+pub fn read_replaced(dir: &Path, manifest: &PluginManifest) -> RunFiles {
+    digests(dir, manifest)
+        .filter_map(|(word, digest)| {
+            let digest = digest.unwrap_or_else(|_| Some("unreadable".into()))?;
+            Some((word, digest))
+        })
+        .collect()
+}
+
 /// Every word of a command counts when it names a file, since `node dist/worker.js` runs the
 /// script. What those programs load themselves is not covered.
-pub fn read(dir: &Path, manifest: &PluginManifest) -> Result<RunFiles> {
+fn digests<'a>(
+    dir: &'a Path,
+    manifest: &PluginManifest,
+) -> impl Iterator<Item = (String, Result<Option<String>>)> + 'a {
     let mut words = BTreeSet::new();
     match &manifest.runtime {
         Some(RuntimeSpec::Command { command, .. }) => words.extend(command.iter().cloned()),
@@ -31,12 +54,10 @@ pub fn read(dir: &Path, manifest: &PluginManifest) -> Result<RunFiles> {
             .iter()
             .filter_map(|agent| Some(agent.acp.as_ref()?.proxy.command.clone())),
     );
-    let mut files = RunFiles::new();
-    for word in words {
-        let digest = digest(dir, &word).with_context(|| format!("reading {word:?}"))?;
-        files.extend(digest.map(|digest| (word, digest)));
-    }
-    Ok(files)
+    words.into_iter().map(move |word| {
+        let digest = digest(dir, &word);
+        (word, digest)
+    })
 }
 
 /// The files that differ between two readings, as shown to the user.
