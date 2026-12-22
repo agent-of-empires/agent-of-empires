@@ -14,7 +14,8 @@ use super::launch::{
     admit_stored_row, apply_claude_store_pin, apply_declared_config_dir,
     await_resume_to_completion, before_session_env, discovery_key, neutral_boot_fallback,
     overlay_env, proxy_degraded_notice, publish_rejection, refresh_spawn_model_effort,
-    resolve_mcp_servers, McpAgent, McpHostEnv, McpPaths, McpSandboxScope,
+    resolve_mcp_servers, set_up_adapter, AdapterSetup, McpAgent, McpHostEnv, McpPaths,
+    McpSandboxScope,
 };
 use super::sink::DrainWriteError;
 use super::teardown::{
@@ -55,6 +56,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             orphan_stops: Arc::clone(&self.orphan_stops),
             process_control: Arc::clone(&self.process_control),
             launcher: Arc::clone(&self.launcher),
+            adapter_installer: self.adapter_installer.clone(),
             notify: Arc::clone(&self.worker_notify),
             startup_failures: Arc::clone(&self.startup_failures),
             rate_limit_wake: Arc::clone(&self.rate_limit_wake),
@@ -87,6 +89,7 @@ struct Drain<S> {
     orphan_stops: Arc<OrphanStops>,
     process_control: Arc<dyn ProcessControl>,
     launcher: Launcher,
+    adapter_installer: Option<super::AdapterInstaller>,
     notify: Arc<tokio::sync::Notify>,
     startup_failures: SharedSet,
     rate_limit_wake: Arc<tokio::sync::Notify>,
@@ -1265,7 +1268,20 @@ impl<S: BroadcastSink> Drain<S> {
                     config.execution = Some(core);
                 }
                 degraded = Some(name);
-                launched = (self.launcher)(config.clone(), AcpSessionId(session_id.clone())).await;
+                launched = match set_up_adapter(
+                    self.adapter_installer.as_ref(),
+                    &mut config,
+                    reservation.cancellation(),
+                    |event| self.publish(event.clone()),
+                )
+                .await
+                {
+                    AdapterSetup::Ready => {
+                        (self.launcher)(config.clone(), AcpSessionId(session_id.clone())).await
+                    }
+                    AdapterSetup::Failed(error) => Err(error),
+                    AdapterSetup::Cancelled => Err(AdapterSetup::cancelled()),
+                };
             }
         }
         let mut client = match launched {
@@ -4568,6 +4584,7 @@ exit 0
             orphan_stops: Arc::clone(&supervisor.orphan_stops),
             process_control: Arc::clone(&supervisor.process_control),
             launcher: Arc::clone(&supervisor.launcher),
+            adapter_installer: supervisor.adapter_installer.clone(),
             notify: Arc::clone(&supervisor.worker_notify),
             startup_failures: Arc::clone(&supervisor.startup_failures),
             rate_limit_wake: Arc::clone(&supervisor.rate_limit_wake),

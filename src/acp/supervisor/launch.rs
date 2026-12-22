@@ -253,16 +253,6 @@ impl<S: BroadcastSink> Supervisor<S> {
         }))
     }
 
-    async fn adapter_to_install(
-        &self,
-        config: &SpawnConfig,
-    ) -> Option<crate::acp::adapters::AdapterRef> {
-        if !self.installs_adapters {
-            return None;
-        }
-        crate::acp::acp_client::adapter_needing_setup(config).await
-    }
-
     /// Spawn body, run under the reservation from `begin_resume`.
     pub async fn spawn_inner(
         &self,
@@ -325,53 +315,26 @@ impl<S: BroadcastSink> Supervisor<S> {
                 return Err(self.cancelled_spawn(&lease).await);
             }
         };
-        if let Some(adapter) = self.adapter_to_install(&config).await {
-            if reservation.cancellation().is_cancelled() {
-                drop(warmup_guard);
-                return Err(self.cancelled_spawn(&lease).await);
-            }
-            // A missing agent CLI fails the start anyway, so check it before downloading.
-            if let Err(error) = crate::acp::acp_client::inject_agent_cli_env(&mut config) {
+        let setup = set_up_adapter(
+            self.adapter_installer.as_ref(),
+            &mut config,
+            reservation.cancellation(),
+            |event| {
+                self.publish_next(session_id, event);
+            },
+        )
+        .await;
+        match setup {
+            AdapterSetup::Ready => {}
+            AdapterSetup::Failed(error) => {
                 publish_rejection(&error, |event| {
                     self.publish_next(session_id, &event);
                 });
                 return Err(SupervisorError::Acp(error));
             }
-            let connector = crate::acp::adapters::connector_label(adapter.binary());
-            let notice = |severity: &str, title: String| Event::SessionNotice {
-                severity: severity.into(),
-                title,
-                description: None,
-                key: Some(crate::acp::state::ADAPTER_SETUP_NOTICE_KEY.into()),
-            };
-            self.publish_next(
-                session_id,
-                &notice("info", format!("Installing {connector}…")),
-            );
-            // Dropping the install on Stop is safe: the blocking npm run finishes on its own
-            // timeout, and the install lock serializes whatever starts next.
-            let install = crate::acp::acp_client::install_pinned_adapter(&adapter);
-            match await_resume(reservation.cancellation(), install).await {
-                Ok(Ok(())) => {
-                    self.publish_next(
-                        session_id,
-                        &notice("info", format!("Installed {connector}.")),
-                    );
-                }
-                Ok(Err(error)) => {
-                    let failed = notice("error", format!("Couldn't install {connector}."));
-                    self.publish_next(session_id, &failed);
-                    publish_rejection(&error, |event| {
-                        self.publish_next(session_id, &event);
-                    });
-                    return Err(SupervisorError::Acp(error));
-                }
-                Err(()) => {
-                    let stopped = notice("info", format!("Stopped installing {connector}."));
-                    self.publish_next(session_id, &stopped);
-                    drop(warmup_guard);
-                    return Err(self.cancelled_spawn(&lease).await);
-                }
+            AdapterSetup::Cancelled => {
+                drop(warmup_guard);
+                return Err(self.cancelled_spawn(&lease).await);
             }
         }
         if !config.uses_native_prime() {
@@ -430,8 +393,22 @@ impl<S: BroadcastSink> Supervisor<S> {
                     ..resolved.profile.execution.clone()
                 });
                 degraded = Some(name);
-                launched =
-                    (self.launcher)(config.clone(), AcpSessionId(session_id.to_string())).await;
+                launched = match set_up_adapter(
+                    self.adapter_installer.as_ref(),
+                    &mut config,
+                    reservation.cancellation(),
+                    |event| {
+                        self.publish_next(session_id, event);
+                    },
+                )
+                .await
+                {
+                    AdapterSetup::Ready => {
+                        (self.launcher)(config.clone(), AcpSessionId(session_id.to_string())).await
+                    }
+                    AdapterSetup::Failed(error) => Err(error),
+                    AdapterSetup::Cancelled => Err(AdapterSetup::cancelled()),
+                };
             }
         }
         let mut client = match launched {
@@ -1335,6 +1312,65 @@ pub(super) async fn neutral_boot_fallback(
     }
     lease.release_torn_down_runner();
     Some(proxy.display_name.clone())
+}
+
+pub(super) enum AdapterSetup {
+    Ready,
+    Failed(AcpError),
+    Cancelled,
+}
+
+impl AdapterSetup {
+    pub(super) fn cancelled() -> AcpError {
+        AcpError::Spawn("launch cancelled during adapter setup".into())
+    }
+}
+
+/// Install the adapter `config` runs when it is missing or behind its pin and
+/// `acp.auto_install_adapters` is on, posting progress under one notice key.
+pub(super) async fn set_up_adapter(
+    installer: Option<&super::AdapterInstaller>,
+    config: &mut SpawnConfig,
+    cancellation: &CancellationToken,
+    mut publish: impl FnMut(&Event),
+) -> AdapterSetup {
+    let Some(installer) = installer else {
+        return AdapterSetup::Ready;
+    };
+    let Some(adapter) = crate::acp::acp_client::adapter_needing_setup(config).await else {
+        return AdapterSetup::Ready;
+    };
+    if cancellation.is_cancelled() {
+        return AdapterSetup::Cancelled;
+    }
+    // A missing agent CLI fails the start anyway, so check it before downloading.
+    if let Err(error) = crate::acp::acp_client::inject_agent_cli_env(config) {
+        return AdapterSetup::Failed(error);
+    }
+    let connector = crate::acp::adapters::connector_label(adapter.binary());
+    let notice = |severity: &str, title: String| Event::SessionNotice {
+        severity: severity.into(),
+        title,
+        description: None,
+        key: Some(crate::acp::state::ADAPTER_SETUP_NOTICE_KEY.into()),
+    };
+    publish(&notice("info", format!("Installing {connector}…")));
+    // Dropping the install on Stop is safe: the blocking npm run finishes on its own
+    // timeout, and the install lock serializes whatever starts next.
+    match await_resume(cancellation, installer(adapter)).await {
+        Ok(Ok(())) => {
+            publish(&notice("info", format!("Installed {connector}.")));
+            AdapterSetup::Ready
+        }
+        Ok(Err(error)) => {
+            publish(&notice("error", format!("Couldn't install {connector}.")));
+            AdapterSetup::Failed(error)
+        }
+        Err(()) => {
+            publish(&notice("info", format!("Stopped installing {connector}.")));
+            AdapterSetup::Cancelled
+        }
+    }
 }
 
 /// Drop the failed proxy. A takeover's neutral boot runs the bundled agent's whole spec, without
@@ -5570,7 +5606,7 @@ time.sleep(60)
             compat: Default::default(),
             adapter: Default::default(),
             bundled: Some(crate::acp::agent_registry::AgentSpec {
-                command: "bundled-acp".into(),
+                command: "pi-acp".into(),
                 args: Vec::new(),
                 description: String::new(),
                 env_allowlist: None,
@@ -5596,6 +5632,8 @@ time.sleep(60)
     struct ProxyHarness {
         control: Arc<FakeProcessControl>,
         signals_at_launch: Arc<std::sync::Mutex<Vec<Vec<(u32, &'static str)>>>>,
+        /// `Some` turns adapter setup on and records each install with the launches before it.
+        installs: Option<Arc<std::sync::Mutex<Vec<(String, usize)>>>>,
     }
 
     impl ProxyHarness {
@@ -5648,11 +5686,27 @@ time.sleep(60)
                 })
             };
             self.control.alive(4345);
-            let sup = Supervisor::new(sink)
+            let mut sup = Supervisor::new(sink)
                 .with_process_control(self.control.clone())
                 .with_launcher(launcher);
             let mut request = spawn_request(session);
             request.proxy = Some(proxy_spec(policy));
+            if let Some(installs) = self.installs.clone() {
+                let launches = self.signals_at_launch.clone();
+                sup = sup.with_adapter_installer(Arc::new(
+                    move |adapter: crate::acp::adapters::AdapterRef| {
+                        let before = launches.lock().unwrap().len();
+                        installs
+                            .lock()
+                            .unwrap()
+                            .push((adapter.binary().to_string(), before));
+                        Box::pin(async { Ok(()) })
+                    },
+                ));
+                // Gemini runs from PATH, so only the bundled spec has an adapter to set up.
+                request.agent = "gemini".into();
+                request.tool = "gemini".into();
+            }
             let result = sup
                 .spawn(
                     request,
@@ -5733,7 +5787,11 @@ time.sleep(60)
     #[tokio::test]
     #[serial_test::serial]
     async fn neutral_boot_relaunches_once_raw_and_posts_a_notice() {
-        let harness = ProxyHarness::default();
+        let _unset = crate::session::test_support::EnvGuard::unset(&["AOE_ACP_ADAPTERS_DIR"]);
+        let harness = ProxyHarness {
+            installs: Some(Arc::default()),
+            ..Default::default()
+        };
         let (result, configs, events) = harness
             .spawn(
                 "s-neutral",
@@ -5746,9 +5804,12 @@ time.sleep(60)
         assert!(configs[0].proxy.is_some() && configs[0].degraded.is_none());
         assert!(configs[1].proxy.is_none());
         assert_eq!(configs[1].degraded.as_deref(), Some("Fake"));
-        // A takeover boots the bundled agent's own spec, not the plugin's adapter.
-        assert_ne!(configs[0].spec.command, "bundled-acp");
-        assert_eq!(configs[1].spec.command, "bundled-acp");
+        // A takeover boots the bundled agent's own spec, not the plugin's adapter, and
+        // installs core's copy of it first.
+        assert_ne!(configs[0].spec.command, "pi-acp");
+        assert_eq!(configs[1].spec.command, "pi-acp");
+        let installs = harness.installs.as_ref().unwrap().lock().unwrap().clone();
+        assert_eq!(installs, [("pi-acp".to_string(), 1)]);
         assert_eq!(degraded_notices(&events), ["Fake features unavailable"]);
         let at_launch = harness.signals_at_launch.lock().unwrap();
         assert!(at_launch[0].is_empty());
