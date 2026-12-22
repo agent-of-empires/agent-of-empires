@@ -106,6 +106,19 @@ function ProjectTree({
     return edits;
   };
 
+  /**
+   * After the Daemon made the change: drops the drafts at or below `path`, unless some were typed while the
+   * request ran, which nobody confirmed. Declining keeps them, and the editor stays on them to copy from.
+   */
+  const settleEdits = (path: string, confirmed: boolean) => {
+    const late = fileEditsWithin(sessionId, path);
+    if (late !== false && !confirmed && !window.confirm(`Discard unsaved file changes made in ${path} meanwhile?`)) {
+      return false;
+    }
+    discardFileEditsWithin(sessionId, path);
+    return true;
+  };
+
   const move = async (from: string, to: string) => {
     if (!writable(from) || from === to) return;
     const edits = unsavedEdits(from);
@@ -117,12 +130,12 @@ function ProjectTree({
       index.reload();
       return fail(`move ${from}`, result.error);
     }
-    discardFileEditsWithin(sessionId, from);
+    const discarded = settleEdits(from, edits);
     index.reload();
     relocate(from, to);
     load(parentOf(from));
     load(parentOf(to));
-    onEntryMoved?.(from, to);
+    if (discarded) onEntryMoved?.(from, to);
   };
 
   const commit = async (value: string) => {
@@ -146,7 +159,7 @@ function ProjectTree({
     if (edits !== "saving") setDeleting({ row, unsaved: edits });
   };
 
-  const remove = async (row: TreeRow) => {
+  const remove = async (row: TreeRow, confirmed: boolean) => {
     setDeleting(null);
     if (!writable(row.path)) return;
     const result = await deleteSessionEntry(sessionId, row.path);
@@ -156,11 +169,11 @@ function ProjectTree({
       index.reload();
       return fail(`delete ${row.path}`, result.error);
     }
-    discardFileEditsWithin(sessionId, row.path);
+    const discarded = settleEdits(row.path, confirmed);
     index.reload();
     relocate(row.path, null);
     load(parentOf(row.path));
-    onEntryDeleted?.(row.path);
+    if (discarded) onEntryDeleted?.(row.path);
   };
 
   const activate = (row: TreeRow) => {
@@ -390,7 +403,7 @@ function ProjectTree({
           path={deleting.row.path}
           folder={deleting.row.kind === "dir"}
           unsaved={deleting.unsaved}
-          onConfirm={() => void remove(deleting.row)}
+          onConfirm={() => void remove(deleting.row, deleting.unsaved)}
           onCancel={() => setDeleting(null)}
         />
       )}

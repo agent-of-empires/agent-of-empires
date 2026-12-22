@@ -82,6 +82,20 @@ describe("FilesPane", () => {
 
     await waitFor(() => expect(onEntryMoved).toHaveBeenCalledWith(".env", ".env.local"));
     expect(move).toHaveBeenCalledWith("s2", ".env", ".env.local");
+
+    // Text typed while a move is in flight was never confirmed: declining keeps it, and the editor stays on it.
+    let settle!: (result: { ok: boolean }) => void;
+    move.mockReturnValueOnce(new Promise((r) => (settle = r)));
+    vi.spyOn(window, "confirm").mockReturnValue(false);
+    fireEvent.keyDown(screen.getByRole("button", { name: ".env" }), { key: "F2" });
+    fireEvent.change(screen.getByRole("textbox", { name: "New name" }), { target: { value: "moved" } });
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "New name" }), { key: "Enter" });
+    const key = draft("s2", ".env");
+    settle({ ok: true });
+    await waitFor(() => expect(window.confirm).toHaveBeenCalledOnce());
+    expect(getFileDraft(key)).toBeDefined();
+    expect(onEntryMoved).toHaveBeenCalledTimes(1);
+    setFileDraft(key, null);
   });
 
   it("creates in the folder a typed path names, and asks before a change loses unsaved edits", async () => {
