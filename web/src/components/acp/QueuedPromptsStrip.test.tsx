@@ -106,6 +106,8 @@ describe("QueuedPromptsStrip", () => {
     const cancel = screen.getByRole("button", { name: "Cancel" });
     // A tap must not blur the editor first, since a blur saves.
     expect(fireEvent.mouseDown(cancel)).toBe(false);
+    // Tab reaches it by blurring the text.
+    fireEvent.blur(screen.getByRole("textbox"), { relatedTarget: cancel });
     fireEvent.click(cancel);
     expect(screen.queryByRole("textbox")).toBeNull();
     expect(screen.getByRole("button", { name: "original" })).toBeTruthy();

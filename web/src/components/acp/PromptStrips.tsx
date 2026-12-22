@@ -746,14 +746,19 @@ function QueuedPromptEditor({
     });
   };
   return (
-    <>
+    // Leaving the editor saves; moving between its own controls does not.
+    <div
+      className="contents"
+      onBlur={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget)) save();
+      }}
+    >
       <textarea
         ref={textarea}
         autoFocus
         value={draft}
         readOnly={held}
         onChange={(e) => setDraft(e.target.value)}
-        onBlur={save}
         onKeyDown={(e) => {
           if (e.key === "Enter" && !isImeComposing(e) && !e.shiftKey) {
             e.preventDefault();
@@ -768,7 +773,7 @@ function QueuedPromptEditor({
       />
       <button
         type="button"
-        // Keeps the focus: a blur would save the draft.
+        // Keeps the focus: Safari gives a tapped button none, which would read as leaving.
         onMouseDown={(e) => e.preventDefault()}
         onClick={onCancel}
         title="Cancel (Esc)"
@@ -787,6 +792,6 @@ function QueuedPromptEditor({
       >
         <Check className="h-3.5 w-3.5" />
       </button>
-    </>
+    </div>
   );
 }
