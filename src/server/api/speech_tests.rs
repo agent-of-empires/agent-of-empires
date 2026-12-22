@@ -1,4 +1,5 @@
 use super::*;
+use crate::server::speech::Provider;
 use crate::server::test_support::{build_router_for_test, build_test_app_state_with_policy};
 use axum::body::Body;
 use axum::http::{Method, Request};
@@ -123,7 +124,9 @@ async fn a_recording_becomes_text_once_the_server_has_its_key() {
     assert!(body.contains("qwen3-asr") && !body.contains(KEY), "{body}");
     let (_, body) = fixture.call(Method::GET, "/api/speech", "", "").await;
     assert!(
-        body.contains("\"signed_in\":true") && !body.contains(KEY),
+        body.contains("\"signed_in\":true")
+            && body.contains("\"live_drafts\":true")
+            && !body.contains(KEY),
         "{body}"
     );
 
@@ -136,7 +139,8 @@ async fn a_recording_becomes_text_once_the_server_has_its_key() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    for sent in ["qwen3-asr", "Ratatui, worktree", "WAVEsound"] {
+    // The Daemon's common words follow the Client's, without the one it already sent.
+    for sent in ["qwen3-asr", "Ratatui, worktree, aoe, rebase", "WAVEsound"] {
         assert!(body.contains(sent), "{sent} is missing in {body}");
     }
 }
@@ -238,6 +242,32 @@ async fn slow_server() -> (Connection, &'static Semaphore, &'static Semaphore) {
         sign_in: SignIn::None,
     };
     (connection, arrived, release)
+}
+
+#[tokio::test]
+async fn a_recording_begun_with_another_provider_is_not_sent() {
+    let server = speech_server().await;
+    let fixture = fixture();
+    let (status, body) = fixture
+        .connect(json!({
+            "provider": "own",
+            "address": format!("http://{server}/v1/"),
+            "sign_in": { "kind": "key", "key": KEY },
+        }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let wav = Bytes::from_static(b"RIFF\0\0\0\0WAVEsound");
+    for (began, status) in [
+        ("own", StatusCode::OK),
+        ("elevenlabs", StatusCode::CONFLICT),
+    ] {
+        let headers = HeaderMap::from_iter([(
+            axum::http::HeaderName::from_static(PROVIDER_HEADER),
+            began.parse().unwrap(),
+        )]);
+        let response = transcribe_speech(headers, wav.clone()).await;
+        assert_eq!(response.status(), status, "{began}");
+    }
 }
 
 #[tokio::test]
@@ -351,4 +381,57 @@ async fn each_cloud_provider_gets_the_request_it_documents() {
         let refused = speech::transcribe(&connection(provider, "wrong"), vec![], &[]).await;
         assert!(refused.is_err_and(|e| e.code == code));
     }
+}
+
+#[test]
+fn every_provider_is_listed() {
+    // serde names every variant when it refuses one.
+    let refused = serde_json::from_str::<Provider>("\"?\"").err().unwrap();
+    let named = refused.to_string().matches('`').count() / 2 - 1;
+    assert_eq!(Provider::ALL.len(), named, "{refused}");
+}
+
+#[tokio::test]
+async fn a_provider_switch_applies_to_the_next_recording() {
+    let fixture = fixture();
+    let ours = speech_server().await;
+    let (status, body) = fixture
+        .connect(json!({
+            "provider": "own",
+            "address": format!("http://{ours}"),
+            "sign_in": { "kind": "key", "key": KEY },
+        }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let fixture = &fixture;
+    let sent = || async move {
+        let (status, body) = fixture
+            .call(
+                Method::POST,
+                "/api/speech/transcriptions",
+                "Ratatui",
+                "RIFF\0\0\0\0WAVEsound",
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let answer: serde_json::Value = serde_json::from_str(&body).unwrap();
+        answer["text"].as_str().unwrap().to_string()
+    };
+    assert!(sent().await.contains("name=\"prompt\""));
+
+    // A test cannot serve a cloud address, so the switch is saved as `PUT /api/speech` saves it.
+    let xai = Connection {
+        provider: Provider::Xai,
+        address: cloud_server().await,
+        model: "the-model".into(),
+        sign_in: SignIn::Key { key: KEY.into() },
+    };
+    assert!(speech::save(&xai, speech::changes()).unwrap());
+    let text = sent().await;
+    assert!(
+        text.starts_with("/v1/stt ")
+            && text.contains("name=\"keyterm\"")
+            && !text.contains("prompt"),
+        "{text}"
+    );
 }

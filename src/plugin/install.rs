@@ -823,6 +823,14 @@ fn ui_views(ui: &[UiContribution]) -> Vec<UiView> {
         .collect()
 }
 
+/// What approving a capability allows, where its name does not say so. `CapabilityList` in the web dashboard says the
+/// same.
+pub fn capability_note(id: &str) -> Option<&'static str> {
+    (id == "speech.input").then_some(
+        "While one of its pages is open, it can start your microphone without a press. The sound goes to your Speech server; the plugin gets the text.",
+    )
+}
+
 /// The command a page's terminal view runs, quoted so that its arguments can be told apart.
 pub fn terminal_command(ui: &UiContribution) -> Option<String> {
     let shown: Vec<_> = ui
@@ -1652,6 +1660,18 @@ fn apply_prepared(
         // Rolled back: the old build and what it published still stand.
         if cleanup == Cleanup::Persisted {
             let _ = std::fs::remove_file(cleanup_marker(id)?);
+        }
+        // Page files listed while the rejected tree was in place must not outlive it. Without a confirmed
+        // rollback both trees may be on disk, so the registry keeps its view until recovery.
+        if error
+            .downcast_ref::<super::execution::RecoveryRequired>()
+            .is_none()
+        {
+            // Defaults would turn off other plugins, so an unreadable config keeps the live registry.
+            if let Err(config_error) = super::reload_registry_if_config_reads() {
+                tracing::warn!(target: "plugin.install", plugin = %id, "registry kept after the rollback: {config_error:#}");
+                super::registry().forget_page_folders(id);
+            }
         }
         return Err(error);
     }
@@ -2840,6 +2860,13 @@ fn build_in_place(
             &super::launch::OsLaunchResolver::new(node_env.clone()),
         )
         .context("release-binary worker is not runnable after install")?;
+    }
+    // Pages may share a folder.
+    let folders: std::collections::BTreeSet<_> = manifest.page_folders().collect();
+    for folder in folders {
+        super::page_folder::PageFolder::list(plugin_id, dir, folder).with_context(|| {
+            format!("plugin {plugin_id}: page files in {folder} cannot be served")
+        })?;
     }
     Ok(())
 }
@@ -4364,6 +4391,7 @@ mod tests {
             icon: None,
             entry: None,
             files: None,
+            web_images: false,
             deep_link: false,
             placement: None,
             split_view: false,
@@ -4386,6 +4414,80 @@ mod tests {
             shown(&["bin/view", "hello  world", ""]).unwrap(),
             "bin/view 'hello  world' ''"
         );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn an_install_whose_page_files_cannot_be_served_fails_and_leaves_nothing() {
+        let _reload = super::super::ReloadRegistryOnDrop;
+        let _home = isolate_app_dir();
+        let source = tempfile::tempdir().unwrap();
+        std::fs::write(
+            source.path().join("aoe-plugin.toml"),
+            format!(
+                "id = \"acme.board\"\nname = \"Board\"\nversion = \"1.0.0\"\napi_version = {}\n\n\
+                 [[ui]]\nslot = \"page\"\nid = \"board\"\ntitle = \"Board\"\n\
+                 entry = \"board.html\"\nfiles = \"dist\"\n",
+                aoe_plugin_api::API_VERSION
+            ),
+        )
+        .unwrap();
+        std::fs::write(source.path().join("board.html"), "<p>board</p>").unwrap();
+        let input = source.path().to_str().unwrap().to_owned();
+        let error = install(&input, true, false).await.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("page files in dist cannot be served"),
+            "{error:#}"
+        );
+        assert!(!super::super::plugins_dir()
+            .unwrap()
+            .join("acme.board")
+            .exists());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_rejected_update_serves_the_restored_page_files() {
+        let _reload = super::super::ReloadRegistryOnDrop;
+        let _home = isolate_app_dir();
+        let (id, source) = ("acme.board", tempfile::tempdir().unwrap());
+        let write_manifest = |version: &str| {
+            let page = "[[ui]]\nslot = \"page\"\nid = \"board\"\ntitle = \"Board\"\nentry = \"board.html\"\nfiles = \"dist\"\n";
+            let head = format!(
+                "id = \"{id}\"\nname = \"Board\"\nversion = \"{version}\"\napi_version = {}\n\n",
+                aoe_plugin_api::API_VERSION
+            );
+            std::fs::write(source.path().join("aoe-plugin.toml"), head + page).unwrap();
+        };
+        write_manifest("1.0.0");
+        std::fs::write(source.path().join("board.html"), "<p>board</p>").unwrap();
+        std::fs::create_dir(source.path().join("dist")).unwrap();
+        std::fs::write(source.path().join("dist/a.js"), "a").unwrap();
+        install(source.path().to_str().unwrap(), true, false)
+            .await
+            .unwrap();
+        let listed = || {
+            let registry = super::super::registry();
+            registry
+                .page_folder(registry.get(id).unwrap(), "dist")
+                .is_some()
+        };
+        // A page request while the candidate, which has no folder, is in place.
+        let dist = super::super::plugins_dir().unwrap().join(id).join("dist");
+        std::fs::rename(&dist, dist.with_extension("away")).unwrap();
+        assert!(!listed());
+        std::fs::rename(dist.with_extension("away"), &dist).unwrap();
+
+        std::fs::remove_dir_all(source.path().join("dist")).unwrap();
+        write_manifest("2.0.0");
+        let fingerprint = match preview_update(id, true).await.unwrap() {
+            UpdatePreview::SafeUpdate { fingerprint, .. } => fingerprint,
+            UpdatePreview::ConsentRequired { consent, .. } => consent.fingerprint,
+            other => panic!("expected an update: {other:?}"),
+        };
+        let result = apply_update(id, Some(fingerprint), true, OperationLog::Inherit).await;
+        assert!(format!("{:#}", result.unwrap_err()).contains("cannot be served"));
+        assert!(listed(), "the restored folder is served again");
     }
 
     /// While an update builds, the new files are in place and the old approval doesn't cover them.
@@ -4643,8 +4745,8 @@ mod tests {
                 display_name: "Helper".into(),
                 proxy: AcpProxy {
                     command: "bin/proxy".into(),
-                    protocol_version: 1,
-                    primitive_schema_version: 3,
+                    protocol_version: 2,
+                    primitive_schema_version: 4,
                 },
                 adapter: Some(AcpAdapter {
                     upstream_package: "@acme/helper-acp".into(),

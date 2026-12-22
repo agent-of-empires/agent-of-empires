@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { parseRequest, resolveRequest, type BridgeGrants } from "../pluginBridge";
 
 const RW = ["session.read", "session.write"];
+const SPEECH = ["speech.input"];
 const MENU = { id: "s", x: 10, y: 20 };
 const DASHBOARD = "https://aoe.example";
 const open: BridgeGrants = { capabilities: ["session.read"], readOnly: false, cityhall: false, origin: DASHBOARD };
@@ -217,6 +218,12 @@ describe("resolveRequest", () => {
     },
     { method: "input.focus", params: { keyboard: false }, grants: { readOnly: true, cityhall: true }, error: null },
     { method: "input.focus", params: { keyboard: "yes" }, grants: {}, error: "invalid_params" },
+    { method: "speech.start", params: { hints: ["tmux"] }, grants: { capabilities: SPEECH }, error: null },
+    { method: "speech.start", params: {}, grants: { capabilities: RW }, error: "capability_denied" },
+    { method: "speech.start", params: {}, grants: { capabilities: SPEECH, readOnly: true }, error: "read_only" },
+    { method: "speech.start", params: {}, grants: { capabilities: SPEECH, cityhall: true }, error: "cityhall_mode" },
+    { method: "speech.start", params: { hints: [1] }, grants: { capabilities: SPEECH }, error: "invalid_params" },
+    { method: "speech.stop", params: {}, grants: { capabilities: SPEECH }, error: "invalid_params" },
     { method: "input.tab", params: { shift: true }, grants: { capabilities: [] }, error: "unknown_method" },
     { method: "sessions.archive", params: {}, grants: {}, error: "unknown_method" },
     { method: "toString", params: {}, grants: {}, error: "unknown_method" },

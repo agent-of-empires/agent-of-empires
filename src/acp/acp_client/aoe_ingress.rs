@@ -4,10 +4,10 @@
 use super::session_identity::Admitted;
 use crate::acp::aoe_meta::lease::{derived_op, LeaseNamespace, LeaseTable, LeaseTableFull};
 use crate::acp::aoe_meta::ordering::{Arrival, ArrivalOrder};
-use crate::acp::aoe_meta::{self, Envelope};
+use crate::acp::aoe_meta::{self, Envelope, Handled, Primitive};
 use crate::acp::state::{Event, IntegrationLostReason};
 use agent_client_protocol::v1::schema::SessionUpdate;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// A frame waiting in, or released by, the ordering gate.
@@ -38,6 +38,8 @@ pub(super) struct Delivered {
     /// Set when its lifecycle primitives may be applied: live, not replayed
     /// history, and the lease they derive was taken.
     pub(super) lifecycle: Option<Lifecycle>,
+    /// `ephemeral: true`: only its signals are read, the update never reaches the reducer.
+    pub(super) ephemeral: bool,
 }
 
 pub(super) enum Ingested {
@@ -57,6 +59,7 @@ pub(super) enum Ingested {
 pub(super) struct AoeIngress {
     pub(super) leases: Arc<LeaseTable>,
     proxied: AtomicBool,
+    handled: AtomicU16,
     lost: AtomicBool,
     /// A `session/load` is replaying stored history, which holds no lease.
     loading_history: AtomicBool,
@@ -69,8 +72,9 @@ pub(super) struct AoeIngress {
 impl AoeIngress {
     /// Adapter frames are numbered per connection, so each starts clean.
     /// Returns the events finishing the tasks and runs the last one left open.
-    pub(super) fn begin_connection(&self, proxied: bool) -> Vec<Event> {
+    pub(super) fn begin_connection(&self, proxied: bool, handled: Handled) -> Vec<Event> {
         self.proxied.store(proxied, Ordering::Relaxed);
+        self.handled.store(handled.to_bits(), Ordering::Relaxed);
         self.lost.store(false, Ordering::Relaxed);
         let finished = finish_events(self.leases.clear());
         *self.order.lock().expect("aoe ordering mutex poisoned") = ArrivalOrder::default();
@@ -80,6 +84,17 @@ impl AoeIngress {
     /// Whether this connection's agent sent a valid hello.
     pub(super) fn is_proxied(&self) -> bool {
         self.proxied.load(Ordering::Relaxed)
+    }
+
+    /// The primitives this connection's proxy owns; empty when unproxied.
+    pub(super) fn handled(&self) -> Handled {
+        Handled::from_bits(self.handled.load(Ordering::Relaxed))
+    }
+
+    /// Whether the hello claims `primitive`, so core skips its own agent-specific reading.
+    /// A lost integration claims nothing, so core's prompt-error and text reading returns.
+    pub(super) fn handles(&self, primitive: Primitive) -> bool {
+        !self.lost.load(Ordering::Relaxed) && self.handled().contains(primitive)
     }
 
     pub(super) fn set_loading_history(&self, loading: bool) {
@@ -146,10 +161,27 @@ impl AoeIngress {
                     local_prompt_signals,
                     epoch,
                     lifecycle: None,
+                    ephemeral: false,
                 }]);
             }
             Err(_) => None,
         };
+        let handled = self.handled();
+        if let Some(unclaimed) = envelope
+            .as_ref()
+            .filter(|_| proxied)
+            .and_then(|e| e.primitives().into_iter().find(|p| !handled.contains(*p)))
+        {
+            if is_adapter_frame {
+                self.count_adapter_frame();
+            }
+            return self.lose(IntegrationLostReason::ContractViolation {
+                detail: format!(
+                    "_meta.aoe carries {}, which the hello does not handle",
+                    unclaimed.as_str()
+                ),
+            });
+        }
         let arrival = Arrival {
             key: envelope.as_ref().map(|e| e.key.as_str()),
             after_adapter_sequence: envelope.as_ref().and_then(|e| e.after_adapter_sequence),
@@ -171,6 +203,7 @@ impl AoeIngress {
                 local_prompt_signals,
                 epoch,
                 lifecycle: None,
+                ephemeral: false,
             }]);
         }
         let released = order.arrive(arrival, frame);
@@ -213,14 +246,12 @@ impl AoeIngress {
                     Err(LeaseTableFull) => {}
                 }
             }
-            if frame.envelope.as_ref().and_then(|e| e.ephemeral) == Some(true) {
-                continue;
-            }
             deliver.push(Delivered {
                 admitted: frame.admitted,
                 local_prompt_signals: frame.local_prompt_signals,
                 epoch: frame.epoch,
                 lifecycle,
+                ephemeral: frame.envelope.as_ref().and_then(|e| e.ephemeral) == Some(true),
             });
         }
         Ingested::Deliver(deliver)
@@ -336,8 +367,37 @@ mod tests {
 
     fn ingress(proxied: bool) -> AoeIngress {
         let i = AoeIngress::default();
-        i.begin_connection(proxied);
+        let all = [
+            Primitive::ParentToolCall,
+            Primitive::MemoryRecall,
+            Primitive::Ephemeral,
+            Primitive::Wakeup,
+            Primitive::Monitor,
+            Primitive::BackgroundTask,
+            Primitive::RateLimit,
+            Primitive::TurnError,
+            Primitive::WorkflowRun,
+        ];
+        i.begin_connection(proxied, all.into_iter().collect());
         i
+    }
+
+    #[test]
+    fn a_primitive_the_hello_does_not_claim_breaks_the_contract() {
+        let i = AoeIngress::default();
+        i.begin_connection(true, [Primitive::Wakeup].into_iter().collect());
+        let monitor = json!({"v":4,"key":"k1","monitor":{}});
+        let Ingested::Lost(IntegrationLostReason::ContractViolation { detail }, _) =
+            i.ingest(frame("a", monitor), true, 0, 0)
+        else {
+            panic!("an unclaimed monitor must be a contract violation");
+        };
+        assert!(detail.contains("monitor"), "{detail}");
+
+        let i = AoeIngress::default();
+        i.begin_connection(true, [Primitive::Monitor].into_iter().collect());
+        let claimed = json!({"v":4,"key":"k1","monitor":{}});
+        assert_eq!(ids(i.ingest(frame("a", claimed), true, 0, 0)), ["a"]);
     }
 
     #[test]
@@ -348,7 +408,7 @@ mod tests {
             if let Some(ttl) = ttl {
                 t["ttl_ms"] = json!(ttl);
             }
-            json!({"v":3,"key":key,"background_task":t})
+            json!({"v":4,"key":key,"background_task":t})
         };
         ids(i.ingest(frame("a", task("k1", "started", Some(1000))), true, 0, 0));
         assert!(i.leases.working(999));
@@ -380,9 +440,9 @@ mod tests {
             }
             store.awaits_background_wake("s", 0)
         };
-        let armed = |key: &str| json!({"v":3,"key":key,"monitor":{"description":"ci"}});
+        let armed = |key: &str| json!({"v":4,"key":key,"monitor":{"description":"ci"}});
         let stopped = |key: &str, call: &str| {
-            json!({"v":3,"key":key,
+            json!({"v":4,"key":key,
                    "background_task":{"id":call,"state":"ended","status":"stopped"}})
         };
         let mut on_update = frame("unused", serde_json::Value::Null);
@@ -400,7 +460,7 @@ mod tests {
 
     #[test]
     fn contract_breaks_end_a_proxied_integration_only() {
-        let broken = || frame("t", json!({"v": 3}));
+        let broken = || frame("t", json!({"v": 4}));
         // (name, proxied)
         for (name, proxied) in [("proxied", true), ("plain agent", false)] {
             let i = ingress(proxied);
@@ -419,7 +479,7 @@ mod tests {
     #[test]
     fn a_held_frame_keeps_the_epoch_it_arrived_in() {
         let i = ingress(true);
-        let held = json!({"v":3,"key":"k","after_adapter_sequence":1});
+        let held = json!({"v":4,"key":"k","after_adapter_sequence":1});
         assert!(ids(i.ingest(frame("t", held), true, 7, 0)).is_empty());
         let Ingested::Deliver(out) = i.ingest(frame("a", json!(null)), true, 9, 0) else {
             panic!("expected delivery");
@@ -432,18 +492,27 @@ mod tests {
         use crate::acp::aoe_meta::ordering::MAX_HELD;
         let i = ingress(false);
         for n in 0..MAX_HELD {
-            let aoe = json!({"v":3,"key":format!("k{n}"),"after_adapter_sequence":u64::MAX});
+            let aoe = json!({"v":4,"key":format!("k{n}"),"after_adapter_sequence":u64::MAX});
             assert!(ids(i.ingest(frame("h", aoe), true, 0, 0)).is_empty());
         }
-        let aoe = json!({"v":3,"key":"over","after_adapter_sequence":u64::MAX});
+        let aoe = json!({"v":4,"key":"over","after_adapter_sequence":u64::MAX});
         assert_eq!(ids(i.ingest(frame("over", aoe), true, 0, 0)), ["over"]);
+    }
+
+    #[test]
+    fn a_lost_integration_handles_nothing() {
+        let i = ingress(true);
+        i.begin_connection(true, Handled::from_iter([Primitive::RateLimit]));
+        assert!(i.handles(Primitive::RateLimit));
+        i.ingest(frame("bad", json!({"v": 4})), true, 0, 0);
+        assert!(!i.handles(Primitive::RateLimit));
     }
 
     #[test]
     fn a_session_reset_restores_a_lost_integration() {
         let i = ingress(true);
         assert!(matches!(
-            i.ingest(frame("bad", json!({"v": 3})), true, 0, 0),
+            i.ingest(frame("bad", json!({"v": 4})), true, 0, 0),
             Ingested::Lost(..)
         ));
         assert!(ids(i.ingest(frame("a", json!(null)), true, 0, 0)).is_empty());
@@ -454,13 +523,13 @@ mod tests {
     #[test]
     fn a_session_reset_releases_leases_taken_before_the_commit() {
         let i = ingress(true);
-        let lease = json!({"v":3,"key":"l1","lease":{"id":"bg","kind":"busy","ttl_ms":60000}});
+        let lease = json!({"v":4,"key":"l1","lease":{"id":"bg","kind":"busy","ttl_ms":60000}});
         assert_eq!(ids(i.ingest(frame("t1", lease), true, 0, 0)), ["t1"]);
         assert!(i.leases.working(1) && i.leases.any_live(1));
         i.session_reset();
         assert!(!i.leases.working(1) && !i.leases.any_live(1));
         // The new session can still take its own.
-        let again = json!({"v":3,"key":"l2","lease":{"id":"bg2","kind":"task","ttl_ms":60000}});
+        let again = json!({"v":4,"key":"l2","lease":{"id":"bg2","kind":"task","ttl_ms":60000}});
         ids(i.ingest(frame("t2", again), true, 0, 2));
         assert!(i.leases.working(3));
     }
@@ -469,7 +538,7 @@ mod tests {
     fn history_replayed_by_a_load_takes_no_lease() {
         let i = ingress(true);
         let lease = |key: &str, anchor: Option<u64>| {
-            let mut aoe = json!({"v":3,"key":key,"lease":{"id":key,"kind":"busy","ttl_ms":60000}});
+            let mut aoe = json!({"v":4,"key":key,"lease":{"id":key,"kind":"busy","ttl_ms":60000}});
             if let Some(n) = anchor {
                 aoe["after_adapter_sequence"] = json!(n);
             }
@@ -494,7 +563,7 @@ mod tests {
         use crate::acp::aoe_meta::lease::MAX_LEASES;
         let i = ingress(true);
         let lease = |key: String, anchor: Option<u64>| {
-            let mut aoe = json!({"v":3,"key":key,"lease":{"id":key,"kind":"task","ttl_ms":60000}});
+            let mut aoe = json!({"v":4,"key":key,"lease":{"id":key,"kind":"task","ttl_ms":60000}});
             if let Some(n) = anchor {
                 aoe["after_adapter_sequence"] = json!(n);
             }
@@ -504,7 +573,7 @@ mod tests {
             ids(i.ingest(frame("l", lease(format!("l{n}"), None)), true, 0, 0));
         }
         let next = MAX_LEASES as u64 + 1;
-        let plain_tailer = json!({"v":3,"key":"plain","after_adapter_sequence":next});
+        let plain_tailer = json!({"v":4,"key":"plain","after_adapter_sequence":next});
         assert!(ids(i.ingest(frame("tail", plain_tailer), true, 0, 0)).is_empty());
         let over = lease("over".into(), Some(next));
         assert!(ids(i.ingest(frame("over", over), true, 0, 0)).is_empty());
@@ -524,7 +593,7 @@ mod tests {
     }
 
     fn open_task(i: &AoeIngress) {
-        let aoe = json!({"v":3,"key":"k0","background_task":{"id":"b","state":"started","ttl_ms":60000},
+        let aoe = json!({"v":4,"key":"k0","background_task":{"id":"b","state":"started","ttl_ms":60000},
             "workflow_run":{"id":"w","state":"started","ttl_ms":60000}});
         ids(i.ingest(frame("a", aoe), true, 0, 0));
     }
@@ -566,7 +635,7 @@ mod tests {
             .apply_all(&[(LeaseNamespace::Explicit, explicit)], 100_000_000)
             .unwrap();
         assert_eq!(
-            finished_ids(&i.begin_connection(true)),
+            finished_ids(&i.begin_connection(true, Handled::default())),
             ["run:w", "task:b", "task:stale"],
             "explicit leases are not reported"
         );

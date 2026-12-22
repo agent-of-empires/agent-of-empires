@@ -2,9 +2,9 @@
 //! NDJSON stream, one JSON-RPC frame per line.
 
 use super::ordering::{Arrival, ArrivalOrder};
-use super::{Envelope, EnvelopeError, LeaseVerb, ProxyHello, RunState};
+use super::{Envelope, EnvelopeError, LeaseVerb, Primitive, ProxyHello, RunState};
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::BufRead;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -41,6 +41,7 @@ pub fn lint(reader: impl BufRead, opts: LintOptions) -> Vec<Finding> {
         })
     };
     let mut hello_line: Option<usize> = None;
+    let mut handles: Option<BTreeSet<Primitive>> = None;
     // The whole update, so a reused key on a different tool call is caught.
     let mut keys: HashMap<String, serde_json::Value> = HashMap::new();
     let mut leases: HashSet<String> = HashSet::new();
@@ -100,7 +101,10 @@ pub fn lint(reader: impl BufRead, opts: LintOptions) -> Vec<Finding> {
                 Ok(_) if hello_line.is_some() => {
                     add(n, "duplicate_hello", "second proxy hello".into())
                 }
-                Ok(_) => hello_line = Some(n),
+                Ok(hello) => {
+                    hello_line = Some(n);
+                    handles = hello.map(|h| h.handles);
+                }
                 Err(e) => add(n, "invalid_hello", e.to_string()),
             }
             continue;
@@ -145,7 +149,10 @@ pub fn lint(reader: impl BufRead, opts: LintOptions) -> Vec<Finding> {
                     EnvelopeError::OutcomeOnStart(_) => "outcome_on_start",
                     EnvelopeError::BadProgress => "bad_progress",
                     EnvelopeError::BadWakeupAt(_) => "bad_wakeup_at",
+                    EnvelopeError::BadResetsAt(_) => "bad_resets_at",
+                    EnvelopeError::WindowTooLong => "window_too_long",
                     EnvelopeError::EphemeralLifecycle => "ephemeral_lifecycle",
+                    EnvelopeError::ToolPresentationTooLong(_) => "tool_presentation_too_long",
                     EnvelopeError::Malformed(_) => "bad_envelope",
                 };
                 add(n, code, e.to_string());
@@ -157,6 +164,19 @@ pub fn lint(reader: impl BufRead, opts: LintOptions) -> Vec<Finding> {
             }
         };
         if let Some(env) = &envelope {
+            if let Some(unclaimed) = handles
+                .as_ref()
+                .and_then(|h| env.primitives().into_iter().find(|p| !h.contains(p)))
+            {
+                add(
+                    n,
+                    "unclaimed_primitive",
+                    format!(
+                        "_meta.aoe carries {}, which the hello does not handle",
+                        unclaimed.as_str()
+                    ),
+                );
+            }
             match keys.get(&env.key) {
                 Some(first) if first != update => add(
                     n,
@@ -197,12 +217,13 @@ pub fn lint(reader: impl BufRead, opts: LintOptions) -> Vec<Finding> {
             if seen.update_kind != "tool_call"
                 && (env.parent_tool_call.is_some()
                     || env.memory_recall.is_some()
-                    || env.plan_proposal.is_some())
+                    || env.plan_proposal.is_some()
+                    || env.tool_presentation.is_some())
             {
                 add(
                     seen.line,
                     "primitive_on_wrong_update",
-                    "parent_tool_call, memory_recall and plan_proposal are read on tool_call updates only"
+                    "parent_tool_call, memory_recall, plan_proposal and tool_presentation are read on tool_call updates only"
                         .into(),
                 );
             }
@@ -286,15 +307,15 @@ mod tests {
             }}})
             .to_string()
         };
-        let ended = |key: &str, id: &str| json!({"v": 3, "key": key, "background_task": {"id": id, "state": "ended"}});
+        let ended = |key: &str, id: &str| json!({"v": 4, "key": key, "background_task": {"id": id, "state": "ended"}});
         let stream = [
-            update("call-a", json!({"v": 3, "key": "k1", "monitor": {}})),
+            update("call-a", json!({"v": 4, "key": "k1", "monitor": {}})),
             update("stop-1", ended("k2", "call-a")),
             update("stop-2", ended("k3", "call-b")),
             // Armed and ended at once, in that order: the second end has nothing left to name.
             update(
                 "call-c",
-                json!({"v": 3, "key": "k4", "monitor": {},
+                json!({"v": 4, "key": "k4", "monitor": {},
                        "background_task": {"id": "call-c", "state": "ended"}}),
             ),
             update("stop-3", ended("k5", "call-c")),

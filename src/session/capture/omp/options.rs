@@ -12,8 +12,9 @@ pub struct OmpCliCaptureOptions {
 
 impl OmpCliCaptureOptions {
     /// Parses shell words, refusing constructs that could obscure store-affecting
-    /// argv. Store flags are last-wins like OMP.
-    pub(crate) fn parse(extra_args: &str) -> Result<Self> {
+    /// argv. Store flags are last-wins like OMP. A declared value option consumes its next word,
+    /// so a flag-shaped value is not read as a store or capture flag.
+    pub(crate) fn parse(extra_args: &str, declared: &DeclaredOptions) -> Result<Self> {
         const STORE_FLAGS: [(&str, &str); 3] = [
             ("--cwd", "a directory"),
             ("--profile", "a profile name"),
@@ -72,7 +73,7 @@ impl OmpCliCaptureOptions {
                 continue;
             }
             let consumes_next =
-                omp_flag_consumes_next(arg, argv.get(index + 1).map(String::as_str));
+                omp_flag_takes_value(arg, argv.get(index + 1).map(String::as_str), declared);
             if consumes_next
                 && shell_words
                     .get(index + 1)
@@ -108,6 +109,7 @@ pub fn strip_startup_messages(
     command: &[String],
     extra_args: &str,
     delivered: Option<&[String]>,
+    declared: &DeclaredOptions,
 ) -> Option<String> {
     let words = inspect_shell_syntax(extra_args).ok()?;
     let argv = shell_words::split(extra_args).ok()?;
@@ -123,7 +125,7 @@ pub fn strip_startup_messages(
         let (word, raw) = boundary_word(command, extra_args, &argv, &words, index);
         if let Some(flag) = pending {
             pending = None;
-            if omp_flag_takes_value(flag, Some(word)) {
+            if omp_flag_takes_value(flag, Some(word), declared) {
                 if index >= boundary {
                     kept.push(raw);
                 }
@@ -183,6 +185,7 @@ pub fn strip_startup_prompt(
     command: &str,
     program: &str,
     delivered: Option<&[String]>,
+    declared: &DeclaredOptions,
 ) -> Option<String> {
     let words = inspect_shell_syntax(command).ok()?;
     let argv = shell_words::split(command).ok()?;
@@ -209,7 +212,7 @@ pub fn strip_startup_prompt(
         let word = argv[index].as_str();
         if let Some(flag) = pending {
             pending = None;
-            if omp_flag_takes_value(flag, Some(word)) {
+            if omp_flag_takes_value(flag, Some(word), declared) {
                 kept.push(raw(index));
                 index += 1;
                 continue;
@@ -235,19 +238,71 @@ pub fn strip_startup_prompt(
     Some(kept.join(" "))
 }
 
+/// The options a plugin declares for this agent, which the legacy flag tables do not know.
+#[derive(Clone, Default)]
+pub struct DeclaredOptions {
+    pub switches: Vec<String>,
+    pub value_options: Vec<String>,
+}
+
+impl DeclaredOptions {
+    fn lists(list: &[String], flag: &str) -> bool {
+        list.iter().any(|declared| declared == flag)
+    }
+}
+
 /// The two halves that make up a launch's argv: the stored command and the arguments appended
 /// to it.
 pub(crate) type LaunchText<'a> = (&'a str, &'a str);
 
 type LaunchTurns = (Vec<String>, Vec<String>);
 
+/// The startup turns a launch sent, recorded when it ran so a later declaration change cannot
+/// reinterpret them.
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct LaunchedTurns {
+    pub command: Vec<String>,
+    pub extra_args: Vec<String>,
+}
+
+/// How restart reads the outgoing launch: from what it recorded, else by classifying its text
+/// under the options of the agent that ran it.
+#[derive(Clone, Copy)]
+pub enum PreviousLaunch<'a> {
+    Recorded(&'a LaunchedTurns),
+    Declared(&'a DeclaredOptions),
+}
+
+/// The startup turns of a launch, as `launched_startup_turns` records them. `None` means the
+/// argv could not be read.
+pub fn launched_startup_turns(
+    command: &str,
+    extra_args: &str,
+    declared: &DeclaredOptions,
+) -> Option<LaunchedTurns> {
+    let (command, extra_args) = launch_startup_turns(command, extra_args, declared)?;
+    Some(LaunchedTurns {
+        command,
+        extra_args,
+    })
+}
+
+/// `previous` is read as `reading` says, and `candidate` against `declared`, the table of the
+/// agent that will launch it, so neither a tool swap nor a later declaration update changes
+/// what the outgoing launch counted as delivered.
 fn joined_turns(
     previous: LaunchText<'_>,
+    reading: PreviousLaunch<'_>,
     candidate: LaunchText<'_>,
+    declared: &DeclaredOptions,
 ) -> Option<(LaunchTurns, LaunchTurns)> {
+    let before = match reading {
+        PreviousLaunch::Recorded(turns) => (turns.command.clone(), turns.extra_args.clone()),
+        PreviousLaunch::Declared(options) => launch_startup_turns(previous.0, previous.1, options)?,
+    };
     Some((
-        launch_startup_turns(previous.0, previous.1)?,
-        launch_startup_turns(candidate.0, candidate.1)?,
+        before,
+        launch_startup_turns(candidate.0, candidate.1, declared)?,
     ))
 }
 
@@ -259,8 +314,13 @@ fn joined_turns(
 /// (`--model haiku 'fix it'` to `--model sonnet 'fix it'`) keeps the same turn, so the
 /// relaunch still drops the one the conversation already received. An unreadable launch falls
 /// back to comparing the text, which keeps the turn.
-pub fn replaces_startup_turn(previous: LaunchText<'_>, candidate: LaunchText<'_>) -> bool {
-    match joined_turns(previous, candidate) {
+pub fn replaces_startup_turn(
+    previous: LaunchText<'_>,
+    previous_declared: PreviousLaunch<'_>,
+    candidate: LaunchText<'_>,
+    declared: &DeclaredOptions,
+) -> bool {
+    match joined_turns(previous, previous_declared, candidate, declared) {
         Some(((before_command, before_extra), (after_command, after_extra))) => !before_command
             .iter()
             .chain(&before_extra)
@@ -279,10 +339,12 @@ pub fn replaces_startup_turn(previous: LaunchText<'_>, candidate: LaunchText<'_>
 /// none, which is also what a half whose text changed gets when either launch can't be read.
 pub fn delivered_startup_turns(
     previous: LaunchText<'_>,
+    previous_declared: PreviousLaunch<'_>,
     candidate: LaunchText<'_>,
+    declared: &DeclaredOptions,
 ) -> (Option<Vec<String>>, Option<Vec<String>>) {
     let Some(((before_command, before_extra), (after_command, after_extra))) =
-        joined_turns(previous, candidate)
+        joined_turns(previous, previous_declared, candidate, declared)
     else {
         return (
             (previous.1 != candidate.1).then(Vec::new),
@@ -320,7 +382,11 @@ fn is_delivered(delivered: Option<&[String]>, position: usize, word: &str) -> bo
 /// first appended word, but each turn is reported against the half it was written in.
 ///
 /// `None` means the argv could not be read.
-fn launch_startup_turns(command: &str, extra_args: &str) -> Option<(Vec<String>, Vec<String>)> {
+fn launch_startup_turns(
+    command: &str,
+    extra_args: &str,
+    declared: &DeclaredOptions,
+) -> Option<(Vec<String>, Vec<String>)> {
     let mut argv = split_argv(command)?;
     let mut program = 0;
     while argv.get(program).is_some_and(|word| is_assignment(word)) {
@@ -329,7 +395,7 @@ fn launch_startup_turns(command: &str, extra_args: &str) -> Option<(Vec<String>,
     argv.get(program)?;
     let boundary = argv.len();
     argv.extend(split_argv(extra_args)?);
-    Some(positional_turns(&argv, program + 1, boundary))
+    Some(positional_turns(&argv, program + 1, boundary, declared))
 }
 
 fn split_argv(text: &str) -> Option<Vec<String>> {
@@ -341,7 +407,12 @@ fn split_argv(text: &str) -> Option<Vec<String>> {
 /// The positional words of `argv` from `first`, read with the same grammar as
 /// `strip_startup_messages`, split into the words written before `boundary` (the command) and
 /// the appended arguments. Everything after `--` is a message.
-fn positional_turns(argv: &[String], first: usize, boundary: usize) -> (Vec<String>, Vec<String>) {
+fn positional_turns(
+    argv: &[String],
+    first: usize,
+    boundary: usize,
+    declared: &DeclaredOptions,
+) -> (Vec<String>, Vec<String>) {
     let mut indices = Vec::new();
     let mut pending: Option<&str> = None;
     let mut index = first;
@@ -349,7 +420,7 @@ fn positional_turns(argv: &[String], first: usize, boundary: usize) -> (Vec<Stri
         let word = argv[index].as_str();
         if let Some(flag) = pending {
             pending = None;
-            if omp_flag_takes_value(flag, Some(word)) {
+            if omp_flag_takes_value(flag, Some(word), declared) {
                 index += 1;
                 continue;
             }
@@ -417,8 +488,14 @@ fn boundary_word<'a>(
 /// Whether `flag` takes the next word as its value, including the store flags
 /// `OmpCliCaptureOptions::parse` consumes unconditionally: reading a flag-shaped
 /// value as an option would leave the message behind it in the relaunch.
-pub(super) fn omp_flag_takes_value(flag: &str, next: Option<&str>) -> bool {
+pub(super) fn omp_flag_takes_value(
+    flag: &str,
+    next: Option<&str>,
+    declared: &DeclaredOptions,
+) -> bool {
     match flag {
+        _ if DeclaredOptions::lists(&declared.switches, flag) => false,
+        _ if DeclaredOptions::lists(&declared.value_options, flag) => next.is_some(),
         "--cwd" | "--session-dir" => next.is_some(),
         "--profile" => next.is_some_and(|value| !value.starts_with('-')),
         _ => omp_flag_consumes_next(flag, next),
@@ -463,12 +540,13 @@ pub(super) fn omp_flag_consumes_next(flag: &str, next: Option<&str>) -> bool {
         && !next.starts_with('-')
 }
 
-/// Flags whose value `--resume`-style is optional: OMP falls back to a picker.
+/// The `--resume`-style flags: OMP reopens a conversation, or falls back to a picker when the
+/// value is omitted.
+pub const OMP_RESUME_STYLE_FLAGS: [&str; 4] = ["--resume", "-r", "--session", "--restore"];
+
+/// Flags whose value is optional.
 fn omp_flag_has_optional_value(flag: &str) -> bool {
-    matches!(
-        flag,
-        "--plan" | "--resume" | "-r" | "--session" | "--restore"
-    )
+    flag == "--plan" || OMP_RESUME_STYLE_FLAGS.contains(&flag)
 }
 
 const STRING_FLAGS: &[&str] = &[
@@ -629,6 +707,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_declared_switch_does_not_swallow_the_turn_after_it() {
+        let command = "omp --custom 'hi'";
+        assert_eq!(
+            strip_startup_prompt(command, "omp", None, &DeclaredOptions::default()).as_deref(),
+            Some("omp --custom 'hi'")
+        );
+        assert_eq!(
+            strip_startup_prompt(
+                command,
+                "omp",
+                None,
+                &DeclaredOptions {
+                    switches: vec!["--custom".into()],
+                    value_options: vec![]
+                }
+            )
+            .as_deref(),
+            Some("omp --custom")
+        );
+        // A declared value option keeps its value, even a short one the legacy table lacks.
+        let declared = DeclaredOptions {
+            value_options: vec!["-t".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            strip_startup_prompt("omp -t config 'hi'", "omp", None, &declared).as_deref(),
+            Some("omp -t config")
+        );
+    }
+
+    #[test]
     fn a_stored_command_drops_its_turns_and_keeps_its_program_options_and_assignments() {
         for (command, expected) in [
             ("omp", "omp"),
@@ -649,7 +758,7 @@ mod tests {
             ("omp -- 'hi'", "omp"),
         ] {
             assert_eq!(
-                strip_startup_prompt(command, "omp", None).as_deref(),
+                strip_startup_prompt(command, "omp", None, &DeclaredOptions::default()).as_deref(),
                 Some(expected),
                 "{command}"
             );
@@ -657,7 +766,13 @@ mod tests {
         // A path-valued declaration command is the same program as its bare name.
         for program in ["/opt/bin/omp", "omp"] {
             assert_eq!(
-                strip_startup_prompt("/opt/bin/omp --yolo 'review this'", program, None).as_deref(),
+                strip_startup_prompt(
+                    "/opt/bin/omp --yolo 'review this'",
+                    program,
+                    None,
+                    &DeclaredOptions::default()
+                )
+                .as_deref(),
                 Some("/opt/bin/omp --yolo"),
                 "{program}"
             );
@@ -674,7 +789,7 @@ mod tests {
             "wrapper --yolo 'hi'",
         ] {
             assert_eq!(
-                strip_startup_prompt(unchanged, "omp", None),
+                strip_startup_prompt(unchanged, "omp", None, &DeclaredOptions::default()),
                 None,
                 "{unchanged}"
             );
@@ -723,7 +838,12 @@ mod tests {
             ("omp", "--model $MODEL 'hi'", "--model $MODEL 'there'", true),
         ] {
             assert_eq!(
-                replaces_startup_turn((command, previous), (command, candidate)),
+                replaces_startup_turn(
+                    (command, previous),
+                    PreviousLaunch::Declared(&DeclaredOptions::default()),
+                    (command, candidate),
+                    &DeclaredOptions::default()
+                ),
                 replaced,
                 "{command} + {previous} -> {candidate}"
             );
@@ -744,7 +864,12 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                replaces_startup_turn((previous, extra_args), (candidate, extra_args)),
+                replaces_startup_turn(
+                    (previous, extra_args),
+                    PreviousLaunch::Declared(&DeclaredOptions::default()),
+                    (candidate, extra_args),
+                    &DeclaredOptions::default()
+                ),
                 replaced,
                 "{previous} -> {candidate} + {extra_args}"
             );
@@ -852,18 +977,95 @@ mod tests {
             ),
         ];
         for (label, outgoing, candidate, (command, extra_args)) in rows {
-            let (extra_delivered, command_delivered) = delivered_startup_turns(outgoing, candidate);
+            let (extra_delivered, command_delivered) = delivered_startup_turns(
+                outgoing,
+                PreviousLaunch::Declared(&DeclaredOptions::default()),
+                candidate,
+                &DeclaredOptions::default(),
+            );
             let words = shell_words::split(candidate.0).unwrap();
             assert_eq!(
-                strip_startup_prompt(candidate.0, "omp", command_delivered.as_deref()).as_deref(),
+                strip_startup_prompt(
+                    candidate.0,
+                    "omp",
+                    command_delivered.as_deref(),
+                    &DeclaredOptions::default()
+                )
+                .as_deref(),
                 Some(command),
                 "{label}: command"
             );
             assert_eq!(
-                strip_startup_messages(&words, candidate.1, extra_delivered.as_deref()).as_deref(),
+                strip_startup_messages(
+                    &words,
+                    candidate.1,
+                    extra_delivered.as_deref(),
+                    &DeclaredOptions::default()
+                )
+                .as_deref(),
                 Some(extra_args),
                 "{label}: extra args"
             );
         }
+    }
+
+    /// A restart that swaps the tool reads the outgoing launch by the outgoing agent's own
+    /// options, so a value its table owns is not credited as a delivered turn.
+    #[test]
+    fn a_tool_swap_reads_the_outgoing_launch_by_its_own_declaration() {
+        let swapped = DeclaredOptions {
+            switches: vec!["--model".into()],
+            value_options: Vec::new(),
+        };
+        let (extra, _) = delivered_startup_turns(
+            ("omp", "--model haiku 'fix it'"),
+            PreviousLaunch::Declared(&DeclaredOptions::default()),
+            ("myagent", "--model haiku 'fix it' 'more'"),
+            &swapped,
+        );
+        assert_eq!(extra, Some(Vec::new()));
+    }
+
+    /// A declared value option owns its next word, so a capture flag shape there is a value,
+    /// while the same words with no declaration still refuse.
+    #[test]
+    fn a_declared_value_option_keeps_a_flag_shaped_value_out_of_capture_flags() {
+        let declared = DeclaredOptions {
+            switches: Vec::new(),
+            value_options: vec!["-t".into()],
+        };
+        assert!(OmpCliCaptureOptions::parse("-t --no-session hi", &declared).is_ok());
+        assert!(
+            OmpCliCaptureOptions::parse("-t --no-session hi", &DeclaredOptions::default()).is_err()
+        );
+        assert!(OmpCliCaptureOptions::parse("-t x --no-session", &declared).is_err());
+    }
+
+    /// What a launch delivered is read from its record, so a declaration update between the
+    /// launch and the restart does not change it.
+    #[test]
+    fn a_declaration_update_does_not_reinterpret_the_recorded_launch() {
+        let launch = ("omp", "--model haiku 'fix it'");
+        let recorded =
+            launched_startup_turns(launch.0, launch.1, &DeclaredOptions::default()).unwrap();
+        let updated = DeclaredOptions {
+            switches: vec!["--model".into()],
+            value_options: Vec::new(),
+        };
+        let candidate = ("omp", "--model haiku 'fix it' 'more'");
+        let (from_record, _) = delivered_startup_turns(
+            launch,
+            PreviousLaunch::Recorded(&recorded),
+            candidate,
+            &updated,
+        );
+        let (from_text, _) = delivered_startup_turns(
+            launch,
+            PreviousLaunch::Declared(&updated),
+            candidate,
+            &updated,
+        );
+        assert_eq!(from_record, Some(Vec::new()));
+        assert_eq!(from_text, Some(vec!["haiku".into(), "fix it".into()]));
     }
 }

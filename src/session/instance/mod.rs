@@ -51,7 +51,7 @@ pub use execution::{
 mod flags;
 mod hooks;
 pub use hooks::HostHookApprovalRequired;
-pub use status_update::{ModeEvidence, CAPTURE_FAILED_RULE};
+pub use status_update::{ModeEvidence, CAPTURE_FAILED_RULE, PANE_UNREADABLE_RULE};
 mod identity_sidecar;
 mod kill;
 mod last_error;
@@ -66,6 +66,8 @@ mod prime_capture;
 pub(crate) const SESSION_IDENTITY_EXTENSION: &str =
     include_str!("../../../assets/session/aoe-session-id.js");
 mod lifecycle;
+#[cfg(test)]
+mod managed_argv_parity;
 mod merge;
 mod omp;
 mod pane_status;
@@ -481,6 +483,8 @@ pub struct TerminalHandoffLaunch {
     /// Negative evidence only; never substitutes for the launch's birth receipt.
     #[serde(default)]
     pub birth_inventory: Option<crate::tmux::utils::PaneBirthInventory>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) launch_declaration: Option<LaunchDeclaration>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -492,6 +496,8 @@ pub struct NativeBirthCheckpoint {
     launched: ConversationState,
     capture_started_at: Option<SystemTime>,
     launch_executable: Option<std::path::PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    launch_declaration: Option<LaunchDeclaration>,
     omp_capture_metadata: Option<OmpCaptureMetadata>,
 }
 
@@ -669,6 +675,14 @@ pub struct ScheduledPrompt {
     pub delivery_attempt: Option<uuid::Uuid>,
 }
 
+/// The reserved-namespace plugin and declared command that launched a Session, so its declared
+/// pane rules can read it (ADR 0008).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaunchDeclaration {
+    pub plugin: String,
+    pub command: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Instance {
     pub id: String,
@@ -758,6 +772,15 @@ pub struct Instance {
     /// a path only; hook output is never recorded here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_executable: Option<std::path::PathBuf>,
+    /// The startup turns the last OMP-argv launch sent, classified under the declaration it ran
+    /// with. A restart reads the outgoing launch from this, not from its text under the live
+    /// declaration. Absent on rows that predate it, which fall back to classifying the text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launched_startup_turns: Option<crate::session::capture::LaunchedTurns>,
+    /// The plugin declaration that took over a bundled fallback's tool for the last launch.
+    /// `None` for a native, fallback or legacy launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_declaration: Option<LaunchDeclaration>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_at: Option<Timestamp>,
 
@@ -771,9 +794,9 @@ pub struct Instance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ignored_at: Option<Timestamp>,
 
-    /// Hide marker: the session is listed in the folded Hidden section and
-    /// otherwise behaves as before, so it runs, notifies and takes every
-    /// send. Only `hide`, `unhide` and pin change it, not use. Additive: no
+    /// Hide marker: the session is listed in the folded Hidden section, keeps
+    /// running and takes every send, but goes quiet (CONTEXT.md **Hidden**).
+    /// Only `hide`, `unhide` and pin change it, not use. Additive: no
     /// migration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hidden_at: Option<Timestamp>,

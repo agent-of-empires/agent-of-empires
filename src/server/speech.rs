@@ -15,6 +15,9 @@ use tokio::sync::Semaphore;
 use crate::daemon::ApiErrorCode;
 use crate::util::secure_store::{check_path_security, write_private};
 
+mod providers;
+pub use providers::{Cloud, Strategy};
+
 /// Five minutes of 16 kHz mono WAV, rounded up.
 pub(crate) const MAX_WAV_BYTES: usize = 10 * 1024 * 1024;
 /// The port of the server the setup instructions start.
@@ -25,8 +28,25 @@ const MAX_ANSWER_BYTES: usize = 1024 * 1024;
 const MAX_HINTS: usize = 100;
 const MAX_HINT_CHARS: usize = 50;
 const MAX_HINTS_CHARS: usize = 1000;
-/// ElevenLabs refuses a longer one.
-const ELEVENLABS_HINT_WORDS: usize = 5;
+/// Words developers say that speech models often get wrong, sent after the Client's own. A few
+/// more do no harm; hundreds do.
+const COMMON_WORDS: &[&str] = &[
+    "aoe",
+    "worktree",
+    "rebase",
+    "tmux",
+    "pull request",
+    "PR",
+    "commit",
+    "merge",
+    "branch",
+    "Clippy",
+    "cargo",
+    "npm",
+    "GitHub",
+    "CI",
+    "README",
+];
 
 /// A draft and a final text at a time; more would only queue up in the Speech server.
 static SLOTS: Semaphore = Semaphore::const_new(2);
@@ -44,42 +64,23 @@ pub enum Provider {
     Xai,
 }
 
-/// What a Client needs to offer a provider, and what the Daemon needs to reach it.
+/// A cloud provider as a Client offers it.
 #[derive(Serialize)]
 pub struct CloudProvider {
     id: Provider,
-    name: &'static str,
-    /// Where the user gets a key.
-    keys_at: &'static str,
-    #[serde(skip)]
-    address: &'static str,
-    #[serde(skip)]
-    model: &'static str,
+    #[serde(flatten)]
+    cloud: &'static Cloud,
 }
 
-pub const CLOUD_PROVIDERS: &[CloudProvider] = &[
-    CloudProvider {
-        id: Provider::Openai,
-        name: "OpenAI",
-        keys_at: "platform.openai.com",
-        address: "https://api.openai.com",
-        model: "gpt-transcribe",
-    },
-    CloudProvider {
-        id: Provider::Elevenlabs,
-        name: "ElevenLabs",
-        keys_at: "elevenlabs.io",
-        address: "https://api.elevenlabs.io",
-        model: "scribe_v3",
-    },
-    CloudProvider {
-        id: Provider::Xai,
-        name: "xAI",
-        keys_at: "console.x.ai",
-        address: "https://api.grok.com",
-        model: "grok-voice-transcribe-2.0",
-    },
-];
+pub fn cloud_providers() -> Vec<CloudProvider> {
+    Provider::ALL
+        .into_iter()
+        .filter_map(|id| {
+            let cloud = id.strategy().cloud()?;
+            Some(CloudProvider { id, cloud })
+        })
+        .collect()
+}
 
 /// No `Debug`, so a key cannot reach a log by accident.
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -107,6 +108,12 @@ pub struct Connection {
     pub address: String,
     pub model: String,
     pub sign_in: SignIn,
+}
+
+impl Connection {
+    pub fn strategy(&self) -> &'static dyn Strategy {
+        self.provider.strategy()
+    }
 }
 
 #[derive(Deserialize)]
@@ -219,12 +226,9 @@ pub async fn connect(
             .map(|saved| saved.sign_in.clone())
             .unwrap_or_default(),
     };
-    let cloud = CLOUD_PROVIDERS
-        .iter()
-        .find(|cloud| cloud.id == request.provider);
-    let connection = match cloud {
+    let connection = match request.provider.strategy().cloud() {
         Some(cloud) => Connection {
-            provider: cloud.id,
+            provider: request.provider,
             sign_in: sign_in_for(cloud.address),
             model: request.model.unwrap_or_else(|| cloud.model.into()),
             address: cloud.address.into(),
@@ -385,13 +389,10 @@ fn signed(request: RequestBuilder, connection: &Connection) -> Result<RequestBui
     };
     Ok(match sign_in {
         SignIn::None => request,
-        SignIn::Key { key } if connection.provider == Provider::Elevenlabs => {
-            request.header("xi-api-key", secret(key.trim().to_string())?)
+        SignIn::Key { key } => {
+            let (name, value) = connection.strategy().key_header(key.trim());
+            request.header(name, secret(value)?)
         }
-        SignIn::Key { key } => request.header(
-            header::AUTHORIZATION,
-            secret(format!("Bearer {}", key.trim()))?,
-        ),
         SignIn::Basic { user, password } => {
             let pair =
                 base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"));
@@ -414,17 +415,16 @@ async fn answer<T: serde::de::DeserializeOwned>(
         .await
         .map_err(|_| SpeechError::unreachable())?;
     let status = response.status();
-    let refused = match status {
-        _ if status.is_success() => {
-            return serde_json::from_slice(&body_of(response).await?)
-                .map_err(|_| SpeechError::not_a_speech_server());
-        }
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => true,
-        // xAI answers a wrong key with "Incorrect API key provided".
-        StatusCode::BAD_REQUEST if connection.provider == Provider::Xai => body_of(response)
+    if status.is_success() {
+        return serde_json::from_slice(&body_of(response).await?)
+            .map_err(|_| SpeechError::not_a_speech_server());
+    }
+    let refused = match (status, connection.strategy().key_refusal(status)) {
+        (StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN, _) => true,
+        (_, Some(words)) => body_of(response)
             .await
-            .is_ok_and(|body| String::from_utf8_lossy(&body).contains("API key")),
-        _ => false,
+            .is_ok_and(|body| String::from_utf8_lossy(&body).contains(words)),
+        (_, None) => false,
     };
     Err(if refused {
         SpeechError::sign_in(&connection.sign_in)
@@ -499,39 +499,9 @@ pub async fn transcribe(
         .acquire()
         .await
         .map_err(|_| SpeechError::unreachable())?;
-    let model = connection.model.clone();
-    let form = multipart::Form::new();
-    let each = |form: multipart::Form, field: &'static str| {
-        hints
-            .iter()
-            .fold(form, |form, hint| form.text(field, hint.clone()))
-    };
-    let (path, form) = match connection.provider {
-        Provider::Own => {
-            let form = form.text("model", model).text("response_format", "json");
-            let form = match hints {
-                [] => form,
-                _ => form.text("prompt", hints.join(", ")),
-            };
-            ("/v1/audio/transcriptions", form)
-        }
-        Provider::Openai => {
-            let form = form.text("model", model).text("response_format", "json");
-            ("/v1/audio/transcriptions", each(form, "keywords[]"))
-        }
-        Provider::Elevenlabs => {
-            // Without `tag_audio_events=false` the text gains words like "(coughs)".
-            let mut form = form
-                .text("model_id", model)
-                .text("tag_audio_events", "false");
-            for hint in hints {
-                let words: Vec<_> = hint.split(' ').take(ELEVENLABS_HINT_WORDS).collect();
-                form = form.text("keyterms", words.join(" "));
-            }
-            ("/v1/speech-to-text", form)
-        }
-        Provider::Xai => ("/v1/stt", each(form.text("model", model), "keyterm")),
-    };
+    let (path, form) = connection
+        .strategy()
+        .transcription(connection.model.clone(), hints);
     let file = multipart::Part::bytes(wav)
         .file_name("speech.wav")
         .mime_str("audio/wav")
@@ -545,14 +515,18 @@ pub async fn transcribe(
     Ok(transcript.text.trim().to_string())
 }
 
-/// Hints come from what is on screen, such as the title of somebody's pull request.
+/// Hints come from what is on screen, such as the title of somebody's pull request, followed by
+/// the common words. The first spelling of a word wins.
 pub fn clean_hints(text: &str) -> Vec<String> {
     let mut total = 0;
+    let mut seen = std::collections::HashSet::new();
     text.lines()
+        .chain(COMMON_WORDS.iter().copied())
         .map(|line| {
             let kept: String = line
                 .chars()
                 .map(|c| {
+                    // ElevenLabs refuses `<>[]{}\`; `|` is part of Whisper's control tokens.
                     if c.is_control() || "<>[]{}|\\".contains(c) {
                         ' '
                     } else {
@@ -563,7 +537,7 @@ pub fn clean_hints(text: &str) -> Vec<String> {
             let words = kept.split_whitespace().collect::<Vec<_>>().join(" ");
             words.chars().take(MAX_HINT_CHARS).collect::<String>()
         })
-        .filter(|hint| !hint.is_empty())
+        .filter(|hint| !hint.is_empty() && seen.insert(hint.to_lowercase()))
         .take(MAX_HINTS)
         .take_while(|hint| {
             total += hint.chars().count();

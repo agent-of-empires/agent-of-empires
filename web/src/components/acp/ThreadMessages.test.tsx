@@ -20,7 +20,7 @@ import { messageTimeFull } from "../../lib/messageTime";
 import * as openInNewTabModule from "../../lib/openInNewTab";
 import type { ActivityRow, ToolCall } from "../../lib/acpTypes";
 import { activityToThreadMessages, SUBAGENT_TASK_NAME, TODO_GROUP_NAME, TOOL_GROUP_NAME } from "./activityMessages";
-import { DismissLabelledPromptContext } from "./dismissLabelledPrompt";
+import { DismissLabelledPromptContext, PutBackLabelledPromptContext } from "./dismissLabelledPrompt";
 import { AssistantMessage, SendResultStatus, UserMessage } from "./ThreadMessages";
 
 vi.mock("../../lib/clipboard", () => ({ writeClipboard: vi.fn().mockResolvedValue(true) }));
@@ -86,11 +86,20 @@ describe("UserMessage send labels", () => {
   it.each([
     ["notSent", "Dismiss this unsent message"],
     ["unconfirmed", "Dismiss this unconfirmed message"],
+    ["outcomeUnknown", "Dismiss this unknown outcome"],
   ] as const)("offers Dismiss on a %s message, for that message", (label, name) => {
     const dismiss = vi.fn();
     const rows: ActivityRow[] = [
       { id: "p0", kind: "user_prompt", text: "Sent fine", at: "2026-10-06T00:00:00Z" },
-      { id: "p1", kind: "user_prompt", text: "Bump the changelog", at: "2026-10-06T00:00:01Z", [label]: true },
+      {
+        id: "p1",
+        kind: "user_prompt",
+        text: "Bump the changelog",
+        at: "2026-10-06T00:00:01Z",
+        promptSeq: 7,
+        browserLabel: 3,
+        [label]: true,
+      },
     ];
     render(
       <DismissLabelledPromptContext.Provider value={dismiss}>
@@ -99,12 +108,38 @@ describe("UserMessage send labels", () => {
     );
     expect(screen.getAllByRole("button", { name: /^Dismiss this/ })).toHaveLength(1);
     fireEvent.click(screen.getByRole("button", { name }));
-    expect(dismiss).toHaveBeenCalledWith("p1");
+    expect(dismiss).toHaveBeenCalledWith("p1", 7, 3);
+  });
+
+  it("offers Put back on a Not sent message only, and says why until the message box is emptied", () => {
+    let onFree = () => {};
+    const putBack = vi.fn((_id: string, _attempt?: number, _label?: number | null, free?: () => void) => {
+      onFree = free!;
+      return "busy" as const;
+    });
+    const rows: ActivityRow[] = [
+      { id: "p1", kind: "user_prompt", text: "Unsent", at: "2026-10-06T00:00:00Z", promptSeq: 7, notSent: true },
+      { id: "p2", kind: "user_prompt", text: "Unconfirmed", at: "2026-10-06T00:00:01Z", unconfirmed: true },
+    ];
+    render(
+      <PutBackLabelledPromptContext.Provider value={putBack}>
+        <Harness messages={activityToThreadMessages(rows, false)} />
+      </PutBackLabelledPromptContext.Provider>,
+    );
+    const button = screen.getByRole("button", { name: "Put this unsent message back in the message box" });
+    expect(screen.getAllByRole("button", { name: /^Put this/ })).toHaveLength(1);
+    fireEvent.click(button);
+    expect(putBack).toHaveBeenCalledWith("p1", 7, undefined, expect.any(Function));
+    const status = screen.getByTestId("user-message-put-back-status");
+    expect(status.textContent).toBe("Empty the message box to put this back");
+    act(() => onFree());
+    expect(status.textContent).toBe("");
   });
 
   it.each([
     ["notSent", "Refused (400): <b>prompt too long</b>"],
     ["unconfirmed", "Error 500: boom"],
+    ["outcomeUnknown", "conversation reset outcome is unknown: reply lost"],
   ] as const)("says why under a %s label, as plain text", (label, why) => {
     const rows: ActivityRow[] = [
       { id: "p1", kind: "user_prompt", text: "Bump", at: "2026-10-06T00:00:00Z", [label]: true, sendFailure: why },
@@ -112,18 +147,25 @@ describe("UserMessage send labels", () => {
     render(<Harness messages={activityToThreadMessages(rows, false)} />);
     const reason = screen.getByTestId("user-message-send-failure");
     expect([reason.textContent, reason.children.length, reason.title]).toEqual([why, 0, why]);
-    const labelLine = screen.getByTestId(label === "notSent" ? "user-message-not-sent" : "user-message-unconfirmed");
+    const labelLine = screen.getByTestId(
+      {
+        notSent: "user-message-not-sent",
+        unconfirmed: "user-message-unconfirmed",
+        outcomeUnknown: "user-message-outcome-unknown",
+      }[label],
+    );
     expect(labelLine.compareDocumentPosition(reason) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 });
 
 describe("SendResultStatus", () => {
-  const sent = (id: string, label?: "notSent" | "unconfirmed"): ActivityRow => ({
+  const sent = (id: string, label?: "notSent" | "unconfirmed", promptSeq?: number): ActivityRow => ({
     id,
     kind: "user_prompt",
     text: id,
     at: "2026-10-06T00:00:00Z",
     ...(label && { [label]: true }),
+    ...(promptSeq !== undefined && { promptSeq }),
   });
 
   it("says nothing about rows marked before it mounted, then says when a message is marked", () => {
@@ -145,6 +187,78 @@ describe("SendResultStatus", () => {
     const view = render(<SendResultStatus rows={[sent("a")]} />);
     view.rerender(<SendResultStatus rows={[{ ...sent("a", "notSent"), sendFailure: "Refused (400): too long" }]} />);
     expect(screen.getByRole("status").textContent).toBe("Your message was not sent. Refused (400): too long");
+  });
+
+  it("announces a label the Daemon puts on a message already shown, not one in history that loads", () => {
+    const unknown: ActivityRow = { ...sent("a"), outcomeUnknown: true, sendFailure: "reply lost" };
+    const view = render(<SendResultStatus rows={[sent("a")]} serverRows={[]} />);
+    view.rerender(<SendResultStatus rows={[]} serverRows={[sent("old", "notSent"), sent("a")]} />);
+    expect(screen.getByRole("status").textContent).toBe("");
+    view.rerender(<SendResultStatus rows={[]} serverRows={[sent("old", "notSent"), unknown]} />);
+    expect(screen.getByRole("status").textContent).toBe("The outcome of your message is unknown. reply lost");
+  });
+
+  it("announces a refusal once when its text goes back to the composer, however late its server row comes", () => {
+    const refused: ActivityRow = { ...sent("a", "notSent"), sendFailure: "too long" };
+    const error = { message: "Could not send prompt (400). too long", promptId: "a" };
+    const view = render(<SendResultStatus rows={[sent("a")]} serverRows={[]} />);
+    const status = screen.getByRole("status");
+    view.rerender(<SendResultStatus rows={[]} serverRows={[]} error={error} />);
+    expect(status.textContent).toBe(error.message);
+    const said = status.firstChild;
+    // The reconnect replays older history and the message, first without its label.
+    for (const row of [sent("a"), refused]) {
+      view.rerender(<SendResultStatus rows={[]} serverRows={[sent("old", "notSent"), row]} error={error} />);
+      expect(status.firstChild).toBe(said);
+    }
+    // The same message sent again is a new send.
+    view.rerender(<SendResultStatus rows={[sent("a")]} serverRows={[sent("old", "notSent")]} />);
+    view.rerender(<SendResultStatus rows={[]} serverRows={[sent("old", "notSent"), refused]} />);
+    expect(status.firstChild).not.toBe(said);
+    expect(status.textContent).toBe("Your message was not sent. too long");
+  });
+
+  it("announces a refusal once when its server row came first, and a later failed attempt again", () => {
+    const error = { message: "Could not send prompt (400). too long", promptId: "a" };
+    const view = render(<SendResultStatus rows={[sent("a")]} serverRows={[]} />);
+    const status = screen.getByRole("status");
+    // The Daemon stores the message before it tries to hand it over, and its row takes this one's place.
+    const rows: ActivityRow[] = [];
+    const stored = [sent("a", undefined, 4)];
+    view.rerender(<SendResultStatus rows={rows} serverRows={stored} />);
+    expect(status.textContent).toBe("");
+    view.rerender(<SendResultStatus rows={rows} serverRows={stored} error={error} />);
+    expect(status.textContent).toBe(error.message);
+    const said = status.firstChild;
+    view.rerender(<SendResultStatus rows={rows} serverRows={[sent("old", "notSent", 1), sent("a", "notSent", 4)]} />);
+    expect(status.firstChild).toBe(said);
+    // The queue sends it again under its id, and that attempt fails too.
+    view.rerender(<SendResultStatus rows={rows} serverRows={[sent("old", "notSent", 1), sent("a", "notSent", 9)]} />);
+    expect(status.firstChild).not.toBe(said);
+    expect(status.textContent).toBe("Your message was not sent.");
+  });
+
+  it("announces the label of a message sent here that a reconnect brings back", () => {
+    const view = render(<SendResultStatus rows={[sent("a")]} serverRows={[]} />);
+    view.rerender(<SendResultStatus rows={[]} serverRows={[sent("a")]} />);
+    view.rerender(<SendResultStatus rows={[]} serverRows={[]} />);
+    expect(screen.getByRole("status").textContent).toBe("");
+    view.rerender(<SendResultStatus rows={[]} serverRows={[sent("old", "unconfirmed"), sent("a", "notSent")]} />);
+    expect(screen.getByRole("status").textContent).toBe("Your message was not sent.");
+    const said = screen.getByRole("status").firstChild;
+    view.rerender(<SendResultStatus rows={[]} serverRows={[]} />);
+    view.rerender(<SendResultStatus rows={[]} serverRows={[sent("a", "notSent")]} />);
+    expect(screen.getByRole("status").firstChild).toBe(said);
+  });
+
+  it("keeps answering for the 100 messages sent here most recently", () => {
+    const view = render(<SendResultStatus rows={[]} serverRows={[]} />);
+    for (let i = 0; i <= 100; i++) view.rerender(<SendResultStatus rows={[sent(`m${i}`)]} serverRows={[]} />);
+    const status = screen.getByRole("status");
+    view.rerender(<SendResultStatus rows={[]} serverRows={[sent("m0", "notSent")]} />);
+    expect(status.textContent).toBe("");
+    view.rerender(<SendResultStatus rows={[]} serverRows={[sent("m0", "notSent"), sent("m100", "notSent")]} />);
+    expect(status.textContent).toBe("Your message was not sent.");
   });
 
   it("announces a second failure with the same label as a new message", () => {

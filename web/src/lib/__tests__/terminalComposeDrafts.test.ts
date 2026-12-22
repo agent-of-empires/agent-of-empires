@@ -4,8 +4,10 @@ import { act, renderHook } from "@testing-library/react";
 import {
   clearComposeDraftIfHeld,
   composeDraftKey,
+  discardComposeDraft,
   getComposeDraft,
   setComposeDraft,
+  setComposeDraftIfHeld,
   sweepOrphanComposeDrafts,
   useComposeDraftSaved,
 } from "../terminalComposeDrafts";
@@ -92,6 +94,18 @@ describe("terminalComposeDrafts", () => {
     expect(getComposeDraft(key), "this tab reads the other tab's draft").toBe("shorter");
     expect(clearComposeDraftIfHeld(key, "a draft too long to store"), "not cleared").toBe(false);
     expect(window.localStorage.getItem(key)).toBe("shorter");
+  });
+
+  it("Undo brings back a dictated copy kept over another tab's draft, which stays stored", () => {
+    const key = composeDraftKey("u", "agent", 0);
+    setComposeDraft(key, "mine");
+    deliver(otherTabWrites(key, "theirs"));
+    expect(setComposeDraftIfHeld(key, "mine words", "mine")).toBe(false);
+    let undo!: () => void;
+    discardComposeDraft(key, "mine words", (u) => ((undo = u), () => {}));
+    expect(getComposeDraft(key)).toBe("theirs");
+    undo();
+    expect([getComposeDraft(key), storedText(key)]).toEqual(["mine words", "theirs"]);
   });
 
   it("keeps a draft storage refused here when two of the other tab's earlier writes are announced after it", () => {

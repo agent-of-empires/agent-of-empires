@@ -34,6 +34,7 @@ export async function installDefaultMocks(page: Page) {
   await inert("/api/plugins/ui-state", { entries: [], notifications: [] });
   await inert("/api/plugins/commands", { commands: [] });
   await inert("/api/plugins", { plugins: [], load_errors: [] });
+  await inert("/api/speech", { connection: null, local_server: null, cloud_providers: [] });
   await inert("/api/plugins/agent-extensions/offer", { offer: null });
   await inert("/api/push/status", { enabled: false });
   // The Daemon answers 404 for a create it has not registered; specs that show progress route it themselves.

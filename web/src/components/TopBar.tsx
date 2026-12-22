@@ -2,7 +2,8 @@ import { useMemo } from "react";
 import { setHeaderPageSlot } from "../lib/headerSlot";
 import { ChevronLeft, Folder, LayoutGrid, Menu, type LucideIcon } from "lucide-react";
 import { pageBackRef } from "../lib/pageBackFocus";
-import { getStatusDotClass } from "../lib/session";
+import { getStatusTextClass } from "../lib/session";
+import { headerStatusLine } from "../lib/headerStatusLine";
 import { useIdleDecayWindowMs } from "../lib/idleDecay";
 import type { RightPanelView } from "../lib/rightPanelView";
 import type { SessionResponse, Workspace } from "../lib/types";
@@ -16,6 +17,7 @@ import { PanelControl, TerminalToggle, type PanelControlProps } from "./PanelCon
 import { useWebSettings } from "../hooks/useWebSettings";
 import { useSidebarCountsShown } from "../lib/sidebarCounts";
 import { StrokeIcon } from "./icons";
+import { StatusGlyph } from "./StatusGlyph";
 import { Tooltip } from "./Tooltip";
 import { LiveSlowNotice } from "./LiveSlowNotice";
 import { LiveUpdatesStatus, type LiveUpdatesStatusProps } from "./LiveUpdatesStatus";
@@ -35,9 +37,9 @@ interface Props {
   terminal?: { open: boolean; onToggle: () => void };
   /** The open Session's actions for the overflow menu (a phone's only way to them); omitted on desktop. */
   sessionItems?: OverflowItem[];
-  /** Opens the Session's actions, as a long press on its row does; a phone's title pill calls it when tapped. */
+  /** Opens the Session's actions, as a long press on its row does; a phone's title calls it when tapped. */
   onOpenSessionMenu?: (x: number, y: number) => void;
-  /** A phone page with the session drawer: the header floats over the page with ☰ for the drawer. */
+  /** A phone page with the session drawer: the header heads the page in its flow, with ☰ for the drawer. */
   phoneFloating?: boolean;
   /** A wide screen's full page such as Settings: Back and its title replace the sidebar toggle, and the page fills
    *  the header's middle through `useHeaderPageSlot`. */
@@ -63,7 +65,7 @@ interface Props {
   /** Sessions that need you, counted as the sidebar headers count them; the sidebar toggle shows it while the
    *  sidebar is hidden. */
   needsYouCount: number;
-  /** When true, render a "DEV" badge (in the `status-waiting` amber) in the right-hand status zone so debug builds
+  /** When true, render a "DEV" badge (in the `status-warning` amber) in the right-hand status zone so debug builds
    *  (port 8081 / `aoe_dev_` tmux / `~/.agent-of-empires-dev/`) are visually distinct from release builds at a
    *  glance, including in PWA installs where the port is not visible in the window chrome. */
   isDevBuild: boolean;
@@ -150,12 +152,12 @@ export function TopBar({
 
   return (
     <header
-      // On a phone the bar dissolves: over a Session its controls float on the content scrolling beneath, as in
-      // Muse; elsewhere it stays a sticky, solid box so iOS 26 tints the status bar from it rather than blurring.
+      // On a phone over the session drawer the bar sits in the card's flow above the Session, on the card's own
+      // colour, so nothing scrolls under it; elsewhere it stays a sticky, solid box so iOS 26 tints the status bar from
+      // it rather than blurring.
       className={`group/header h-12 md:bg-transparent flex items-stretch shrink-0 ${
-        // Over a Session it sits lower, clear of the faint band iOS still shades just under the status bar.
         phoneFloat
-          ? "max-md:h-[68px] max-md:pt-3 max-md:bg-transparent"
+          ? `max-md:h-14 max-md:bg-transparent ${activeSession ? "max-md:border-b max-md:border-surface-700" : ""}`
           : "max-md:h-14 bg-surface-900 max-md:sticky max-md:top-0 max-md:z-30"
       }`}
     >
@@ -168,13 +170,13 @@ export function TopBar({
             onClick={onToggleSidebar}
             aria-label={menuBadge > 0 ? `Show sessions, ${needsYouText}` : "Show sessions"}
             data-testid="topbar-menu"
-            className="md:hidden relative w-10 h-10 flex items-center justify-center shrink-0 rounded-full float-control text-text-secondary cursor-pointer active:scale-95 transition-transform"
+            className="md:hidden relative w-11 h-11 flex items-center justify-center shrink-0 rounded-full float-control text-text-secondary cursor-pointer active:scale-95 transition-transform"
           >
             <Menu className="size-5" strokeWidth={1.75} aria-hidden />
             {menuBadge > 0 && (
               <span
                 aria-hidden="true"
-                className="absolute -top-0.5 -right-0.5 min-w-[1.1rem] rounded-full bg-status-error px-1 text-[10px] md:text-meta font-semibold leading-[1.1rem] tabular-nums text-center text-text-on-status-error shadow"
+                className="absolute -top-0.5 -right-0.5 min-w-[1.1rem] rounded-full bg-surface-900 px-1 text-[10px] md:text-meta font-semibold leading-[1.1rem] tabular-nums text-center text-status-unread-text ring-1 ring-status-unread/60"
               >
                 {menuBadge}
               </span>
@@ -314,8 +316,8 @@ export function TopBar({
             </>
           )}
           {activeSession && (
-            // A phone heads the Session with a floating pill, its title over its project, as Claude's app does;
-            // it gives the slower-updates notice the room when that shows.
+            // A phone heads the Session with its title over what it is doing and where; it gives the slower-updates
+            // notice the room when that shows.
             <button
               type="button"
               data-testid="session-title-pill"
@@ -327,7 +329,7 @@ export function TopBar({
                 const r = e.currentTarget.getBoundingClientRect();
                 onOpenSessionMenu?.(r.left + r.width / 2, r.bottom);
               }}
-              className="md:hidden min-w-0 max-w-full h-10 px-4 flex flex-col items-center justify-center rounded-full float-control leading-tight cursor-pointer active:scale-[0.97] transition-transform disabled:cursor-default group-has-[[data-live-slow-notice]]/center:hidden focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500"
+              className="md:hidden min-w-0 max-w-full h-11 px-2 flex flex-col items-center justify-center rounded-lg leading-tight cursor-pointer active:scale-[0.97] transition-transform disabled:cursor-default group-has-[[data-live-slow-notice]]/center:hidden focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500"
             >
               <span className="max-w-full truncate text-[13px] md:text-body font-semibold text-text-primary">
                 {activeSession.title}
@@ -341,15 +343,26 @@ export function TopBar({
                 {!phoneViews?.label && (
                   <span
                     aria-hidden
-                    className={`h-1.5 w-1.5 shrink-0 rounded-full ${getStatusDotClass(activeSession, idleDecayWindowMs)} ${
-                      activeSession.status === "Running" ? "motion-safe:animate-pulse" : ""
-                    }`}
-                  />
+                    className={`shrink-0 font-mono leading-none ${getStatusTextClass(activeSession, idleDecayWindowMs)}`}
+                  >
+                    <StatusGlyph
+                      status={activeSession.status}
+                      createdAt={activeSession.created_at}
+                      idleEnteredAt={activeSession.idle_entered_at}
+                      dormant={activeSession.dormant}
+                    />
+                  </span>
                 )}
-                <span className="truncate">
-                  {project === activeSession.title
-                    ? (phoneViews?.label ?? activeSession.status)
-                    : `${phoneViews?.label ?? activeSession.status} · ${project}`}
+                <span
+                  className={`truncate ${activeSession.status === "Waiting" && !phoneViews?.label ? "text-status-waiting" : ""}`}
+                >
+                  {headerStatusLine({
+                    status: activeSession.status,
+                    viewLabel: phoneViews?.label,
+                    branch: activeSession.branch,
+                    project,
+                    title: activeSession.title,
+                  })}
                 </span>
               </span>
             </button>
@@ -377,7 +390,7 @@ export function TopBar({
         <SandboxPullChip />
         {isDevBuild && (
           <span
-            className={`font-mono text-[11px] md:text-meta px-1.5 py-0.5 rounded-full bg-status-waiting/15 text-status-waiting ring-1 ring-status-waiting/30 ${
+            className={`font-mono text-[11px] md:text-meta px-1.5 py-0.5 rounded-full bg-status-warning/15 text-status-warning ring-1 ring-status-warning/30 ${
               phoneFloat ? "max-md:hidden" : ""
             }`}
             title="Debug build (cfg!(debug_assertions)); distinguishes the dev instance from a concurrent release build. See issue #1055."

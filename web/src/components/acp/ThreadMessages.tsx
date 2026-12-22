@@ -2,17 +2,25 @@ import { createContext, Fragment, useContext, useMemo, useState } from "react";
 
 import { MessagePrimitive, useAui, useAuiState } from "@assistant-ui/react";
 
-import { isElicitationAnswersPayload, type ActivityRow, type ToolCall, type ToolOutputBlock } from "../../lib/acpTypes";
+import {
+  isElicitationAnswersPayload,
+  type AcpState,
+  type ActivityRow,
+  type ToolCall,
+  type ToolOutputBlock,
+} from "../../lib/acpTypes";
 import { parseJsonObject } from "../../lib/acpArgs";
 import { pickDiffs } from "../../lib/diffPreview";
 import { pickMemoryRecall } from "../../lib/memoryRecall";
+import { pickToolPresentation } from "../../lib/toolPresentation";
 import { openInNewTab } from "../../lib/openInNewTab";
 import { ArtifactImage } from "./artifactMedia";
-import { DismissLabelledPromptContext } from "./dismissLabelledPrompt";
+import { DismissLabelledPromptContext, PutBackLabelledPromptContext } from "./dismissLabelledPrompt";
 import { DiffCommentsUserCard } from "../diff/comments/DiffCommentsUserCard";
 import { isDiffCommentsCardPayload, parseDiffCommentsSentinel } from "../diff/comments/buildPrompt";
 import {
   type GroupReasoning,
+  OUTCOME_UNKNOWN,
   SUBAGENT_TASK_NAME,
   TODO_GROUP_NAME,
   TOOL_GROUP_NAME,
@@ -31,21 +39,67 @@ import { ToolCard } from "./ToolCards";
 // True while the parts render inside one shared bubble, so text drops its own.
 const SharedBubbleContext = createContext(false);
 
-/** Says politely when a message is marked Not sent or Not confirmed; rows already marked when it mounts (after a reload)
- *  are not news. The transcript stays outside it. */
-export function SendResultStatus({ rows }: { rows: readonly ActivityRow[] }) {
-  const [seen, setSeen] = useState(() => ({ rows, labels: labelsOf(rows) }));
+const NO_ROWS: readonly ActivityRow[] = [];
+
+const LABEL_NEWS = {
+  notSent: "Your message was not sent.",
+  unconfirmed: "Your message may not have been sent.",
+  outcomeUnknown: "The outcome of your message is unknown.",
+};
+
+/** Says politely when a message is marked; rows already marked when it mounts (after a reload) or when older history
+ *  loads are not news. The transcript stays outside it. */
+export function SendResultStatus({
+  rows,
+  serverRows = NO_ROWS,
+  error = null,
+}: {
+  rows: readonly ActivityRow[];
+  serverRows?: readonly ActivityRow[];
+  /** The error strip, which says why a refused message went back to the composer. */
+  error?: AcpState["interactionError"];
+}) {
+  const [seen, setSeen] = useState(() => {
+    const labels = labelsOf(rows, serverRows);
+    // What was said about each message sent here, label null for nothing yet. It outlives the row, whose server row may
+    // come back late, after a refusal or a reconnect.
+    const said = new Map(rows.map((r): [string, Said] => [r.id, labels.get(r.id) ?? { label: null }]));
+    return { rows, serverRows, error, labels, said };
+  });
   const [notice, setNotice] = useState({ text: "", count: 0 });
-  if (seen.rows !== rows) {
-    const labels = labelsOf(rows);
+  // A refusal can change only the error, when the server row already took the place of this one.
+  if (seen.rows !== rows || seen.serverRows !== serverRows || seen.error !== error) {
+    const labels = labelsOf(rows, serverRows);
+    const said = new Map(seen.said);
     let next: string | null = null;
-    for (const [id, label] of labels) {
-      if (seen.labels.get(id) === label) continue;
-      const reason = rows.find((r) => r.id === id)?.sendFailure;
-      next = label === "notSent" ? "Your message was not sent." : "Your message may not have been sent.";
+    const refused = error?.promptId;
+    if (refused && said.get(refused)?.label === null && !labels.get(refused)?.label) {
+      said.set(refused, { label: "notSent", seq: labels.get(refused)?.seq ?? said.get(refused)?.seq });
+      next = error.message;
+    }
+    for (const [id, { label, seq }] of labels) {
+      const row = rows.find((r) => r.id === id);
+      const known = said.get(id) ?? seen.labels.get(id);
+      // A later attempt under the same id is another send, as is the message put in again here.
+      const again = (known?.seq !== undefined && seq !== undefined && seq > known.seq) || (row && label === null);
+      const before = again ? null : known?.label;
+      const mine = row !== undefined || said.has(id);
+      const news = label !== null && before !== label && (mine || before !== undefined);
+      if (mine) {
+        // A send here makes the message the newest one kept.
+        if (row) said.delete(id);
+        said.set(id, { label: news || again ? label : (before ?? null), seq: seq ?? known?.seq });
+      }
+      if (!news) continue;
+      const reason = (row ?? serverRows.find((r) => r.id === id))?.sendFailure;
+      next = LABEL_NEWS[label];
       if (reason) next = `${next} ${reason}`;
     }
-    setSeen({ rows, labels });
+    for (const id of said.keys()) {
+      if (said.size <= SAID_KEPT) break;
+      said.delete(id);
+    }
+    setSeen({ rows, serverRows, error, labels, said });
     if (next !== null) setNotice({ text: next, count: notice.count + 1 });
   }
   // A new node per notice, so a repeated one is announced again; the region itself stays mounted.
@@ -56,11 +110,21 @@ export function SendResultStatus({ rows }: { rows: readonly ActivityRow[] }) {
   );
 }
 
-function labelsOf(rows: readonly ActivityRow[]): Map<string, string> {
+/** A message's label, and the attempt it is about where a server row says. */
+type Said = { label: keyof typeof LABEL_NEWS | null; seq?: number };
+/** How many of the messages sent here the status still answers for, oldest dropped first. */
+const SAID_KEPT = 100;
+
+function labelsOf(...lists: (readonly ActivityRow[])[]): Map<string, Said> {
+  const prompts = lists.flat().filter((r) => r.kind === "user_prompt");
   return new Map(
-    rows.flatMap((r): [string, string][] =>
-      r.restored ? [] : r.notSent ? [[r.id, "notSent"]] : r.unconfirmed ? [[r.id, "unconfirmed"]] : [],
-    ),
+    prompts.map((r) => [
+      r.id,
+      {
+        label: r.notSent ? "notSent" : r.unconfirmed ? "unconfirmed" : r.outcomeUnknown ? "outcomeUnknown" : null,
+        seq: r.promptSeq,
+      },
+    ]),
   );
 }
 
@@ -78,6 +142,10 @@ export function UserMessage() {
   const unconfirmed = useAuiState(
     (s) => (s.message.metadata?.custom as { unconfirmed?: unknown } | undefined)?.unconfirmed,
   );
+  const outcomeUnknown = useAuiState(
+    (s) => (s.message.metadata?.custom as { outcomeUnknown?: unknown } | undefined)?.outcomeUnknown,
+  );
+  const labelled = notSent === true || unconfirmed === true || outcomeUnknown === true;
   const attachmentsNotKept = useAuiState(
     (s) => (s.message.metadata?.custom as { attachmentsNotKept?: unknown } | undefined)?.attachmentsNotKept,
   );
@@ -85,7 +153,17 @@ export function UserMessage() {
     (s) => (s.message.metadata?.custom as { sendFailure?: unknown } | undefined)?.sendFailure,
   );
   const messageId = useAuiState((s) => s.message.id);
+  const attempt = useAuiState((s) => {
+    const seq = (s.message.metadata?.custom as { promptSeq?: unknown } | undefined)?.promptSeq;
+    return typeof seq === "number" ? seq : undefined;
+  });
+  const browserLabel = useAuiState((s) => {
+    const label = (s.message.metadata?.custom as { browserLabel?: unknown } | undefined)?.browserLabel;
+    return typeof label === "number" || label === null ? label : undefined;
+  });
   const dismissLabelled = useContext(DismissLabelledPromptContext);
+  const putBack = useContext(PutBackLabelledPromptContext);
+  const [putBackBusy, setPutBackBusy] = useState(false);
   // Cards (diff comments, elicitation answers) bring their own chrome.
   const shareBubble = useAuiState((s) => {
     const custom = s.message.metadata?.custom as { diffComments?: unknown; elicitationAnswers?: unknown } | undefined;
@@ -103,7 +181,7 @@ export function UserMessage() {
   return (
     <MessagePrimitive.Root className="group mt-4 flex flex-col items-end gap-1">
       <MessageTime />
-      {(notSent === true || unconfirmed === true) && (
+      {labelled && (
         // Reversed so the label stays flush right with Dismiss before it, and is read first. A label too wide to share
         // its line wraps Dismiss under it, still at the right.
         <div className="flex max-w-full flex-row-reverse flex-wrap items-baseline gap-x-2 gap-y-1 text-meta">
@@ -112,15 +190,36 @@ export function UserMessage() {
               Not sent
             </div>
           ) : (
-            <div data-testid="user-message-unconfirmed" className="min-w-0 text-status-warning-text text-right">
-              {UNCONFIRMED_SEND}
+            <div
+              data-testid={unconfirmed === true ? "user-message-unconfirmed" : "user-message-outcome-unknown"}
+              className="min-w-0 text-status-warning-text text-right"
+            >
+              {unconfirmed === true ? UNCONFIRMED_SEND : OUTCOME_UNKNOWN}
             </div>
+          )}
+          {notSent === true && putBack && (
+            <button
+              type="button"
+              onClick={() =>
+                setPutBackBusy(putBack(messageId, attempt, browserLabel, () => setPutBackBusy(false)) === "busy")
+              }
+              aria-label="Put this unsent message back in the message box"
+              className={LABEL_DISMISS}
+            >
+              Put back
+            </button>
           )}
           {dismissLabelled && (
             <button
               type="button"
-              onClick={() => dismissLabelled(messageId)}
-              aria-label={notSent === true ? "Dismiss this unsent message" : "Dismiss this unconfirmed message"}
+              onClick={() => dismissLabelled(messageId, attempt, browserLabel)}
+              aria-label={
+                notSent === true
+                  ? "Dismiss this unsent message"
+                  : unconfirmed === true
+                    ? "Dismiss this unconfirmed message"
+                    : "Dismiss this unknown outcome"
+              }
               className={LABEL_DISMISS}
             >
               Dismiss
@@ -128,7 +227,17 @@ export function UserMessage() {
           )}
         </div>
       )}
-      {(notSent === true || unconfirmed === true) && typeof sendFailure === "string" && (
+      {labelled && notSent === true && putBack && (
+        // Mounted with the row, so the reason is announced when a press finds the message box in use.
+        <div
+          data-testid="user-message-put-back-status"
+          role="status"
+          className="text-meta text-text-secondary text-right"
+        >
+          {putBackBusy && "Empty the message box to put this back"}
+        </div>
+      )}
+      {labelled && typeof sendFailure === "string" && (
         <div
           data-testid="user-message-send-failure"
           title={sendFailure}
@@ -367,6 +476,7 @@ function toToolItem(part: ToolPart): { tool: ToolCall; result?: ActivityRow; kin
     args_preview: part.argsText ?? safeStringify(part.args ?? null),
     started_at: pickStartedAt(part.args, part.argsText) ?? fallbackAt,
     memory_recall: pickMemoryRecall(part.args, part.argsText),
+    tool_presentation: pickToolPresentation(part.args, part.argsText),
     diffs: pickDiffs(part.args, part.argsText),
     prompt: pickPrompt(part.args, part.argsText),
   };

@@ -69,8 +69,9 @@ if (dir) publish("adapter_pid", String(child.pid));
 
 const hello = {
   plugin_id: mode === "bad-hello" ? "wrong-plugin" : "fake-proxy",
-  protocol_version: 1,
-  primitive_schema_version: 3,
+  protocol_version: 2,
+  handles: [],
+  primitive_schema_version: 4,
 };
 
 process.stdin.pipe(child.stdin);

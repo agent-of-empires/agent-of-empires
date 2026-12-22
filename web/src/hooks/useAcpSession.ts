@@ -81,9 +81,9 @@ export type PromptSendOutcome =
   | { kind: "accepted"; promptId: string; queued: boolean }
   /** Nothing ran and the caller has nothing to restore: a queue retry row holds the text, or it was removed. */
   | { kind: "refused"; message: string | null }
-  /** Refused, and nowhere but `rowId`'s transcript row, which looks sent until the caller restores the text (the
-   *  row stays as a hidden Not sent carrier, labelled once a server row exists) or marks it Not sent. The caller shows
-   *  `message` as an error when no label says why, or `reason` on the row it marks. */
+  /** Refused, and nowhere but `rowId`'s transcript row, which looks sent until the caller restores the text, which
+   *  removes the row, or marks it Not sent. The caller shows `message` as an error when no label says why, or `reason`
+   *  on the row it marks. */
   | {
       kind: "unsent";
       text: string;
@@ -223,6 +223,7 @@ const queuePosts = new Map<string, QueuePosts>();
 const QUEUE_POST_FAILED = "Couldn't queue your message on the server; it may not send. Remove it and try again.";
 const QUEUE_EDIT_FAILED = "The Daemon could not save the queued prompt edit.";
 const QUEUE_REMOVE_FAILED = "Could not remove the queued message. It may still be sent.";
+let queueRemovals = 0;
 
 type QueueClearState = "pending" | "unconfirmed" | "resumable";
 interface QueueAdmissionOrder {
@@ -579,7 +580,9 @@ async function postQueuedRow(
   }
   // A removal can reach the server before the POST.
   if (entry.removed.has(row.id)) {
-    if ((await removeServerQueuedPrompt(sessionId, row.id)) !== "removed") return "confirmed";
+    const removal = removeServerQueuedPrompt(sessionId, row.id);
+    holdEditsDuring(sessionId, row.id, removal);
+    if ((await removal) !== "removed") return "confirmed";
     // The removal that came first may have failed and put the row back.
     bumpQueueMutations();
     dispatchQueueAction(sessionId, { kind: "dequeue_prompt", id: row.id });
@@ -678,6 +681,7 @@ function enqueueServer(
   });
 }
 
+// The ids stay marked when a removal fails: a POST that lands later must not queue the row again.
 function markQueuedRemoved(sessionId: string, ids: Iterable<string>): void {
   const clearing = queueAdmissionOrder.get(sessionId)?.clear;
   const entry = queuePosts.get(sessionId);
@@ -690,6 +694,8 @@ function markQueuedRemoved(sessionId: string, ids: Iterable<string>): void {
 async function markQueuedEdited(sessionId: string, id: string, text: string): Promise<boolean> {
   const entry = queuePosts.get(sessionId);
   if (!entry) return false;
+  // An edit of a row that came back after its removal failed means it is wanted again.
+  entry.removed.delete(id);
   return new Promise<boolean>((resolve) => {
     entry.edited.set(id, { text, confirm: () => resolve(true) });
     // A failed or skipped POST can finish without confirming the edit.
@@ -719,6 +725,26 @@ function trackQueueWrite(sessionId: string, write: Promise<unknown>, editId?: st
   let writes = queueWrites.get(sessionId);
   if (!writes) queueWrites.set(sessionId, (writes = new Map()));
   writes.set(tracked, editId);
+}
+
+// Rows whose DELETE is unanswered: an edit saved now could be removed with the row. Unlike
+// queueWrites, list hydration does not wait for these, since a DELETE may never answer.
+const queueRemovalHolds = new Map<string, Map<string, number>>();
+
+function holdEditsDuring(sessionId: string, id: string, removal: Promise<unknown>): void {
+  let holds = queueRemovalHolds.get(sessionId);
+  if (!holds) queueRemovalHolds.set(sessionId, (holds = new Map()));
+  const rows = holds;
+  rows.set(id, (rows.get(id) ?? 0) + 1);
+  dispatchQueueAction(sessionId, { kind: "removal_unresolved", id, unresolved: true });
+  const release = () => {
+    const left = (rows.get(id) ?? 1) - 1;
+    if (left > 0) return void rows.set(id, left);
+    rows.delete(id);
+    if (!rows.size) queueRemovalHolds.delete(sessionId);
+    dispatchQueueAction(sessionId, { kind: "removal_unresolved", id, unresolved: false });
+  };
+  void removal.then(release, release);
 }
 
 /** Waits before re-listing after a failed queue list; then the next poll change or turn retries. */
@@ -1071,18 +1097,10 @@ export function useAcpSession(
         return;
       }
       const outcome = await sendPrompt(prompt.text, attachments.length > 0 ? attachments : undefined);
-      // The Rejected entry stays to retry or copy from, so the row stays as a hidden Not sent carrier and the strip says why.
+      // The Rejected entry stays to retry or copy from, so the row goes and the strip says why.
       if (outcome.kind !== "unsent" || !sessionId) return;
       const message = outcome.message ?? outcome.reason;
-      if (outcome.rowId)
-        dispatchQueueAction(sessionId, {
-          kind: "unsent_prompt_restored",
-          id: outcome.rowId,
-          text: outcome.text,
-          attachments: attachmentPreviews(outcome.attachments),
-          reason: outcome.reason,
-          message,
-        });
+      if (outcome.rowId) dispatchQueueAction(sessionId, { kind: "unsent_prompt_restored", id: outcome.rowId, message });
       else dispatchQueueAction(sessionId, { kind: "error", message });
     },
     [sendPrompt, sessionId],
@@ -1201,21 +1219,35 @@ export function useAcpSession(
       }
       markQueuedRemoved(sessionId, [id]);
       bumpQueueMutations();
+      const settle = (result: "removed" | "gone") => {
+        if (result === "removed") notifyQueueDrop(sessionId, [id]);
+        dispatchQueueAction(sessionId, { kind: "dequeue_prompt", id });
+      };
       const remove = async () => {
-        const first = await removeServerQueuedPrompt(sessionId, id);
+        let request = removeServerQueuedPrompt(sessionId, id);
+        let result = await beforeDeadline(request, WRITE_RECEIPT_DEADLINE_MS);
         // The queue list omits a row during its handoff; a second DELETE waits for the outcome, and
         // answers "gone" when only the first response was lost.
-        const result =
-          first === "failed"
-            ? await beforeDeadline(removeServerQueuedPrompt(sessionId, id), WRITE_RECEIPT_DEADLINE_MS)
-            : first;
-        if (result === "removed") notifyQueueDrop(sessionId, [id]);
-        if (result === "removed" || result === "gone") {
-          if (held) dispatchQueueAction(sessionId, { kind: "dequeue_prompt", id });
-          return;
+        const retried = result === "failed";
+        if (retried) {
+          request = removeServerQueuedPrompt(sessionId, id);
+          result = await beforeDeadline(request, WRITE_RECEIPT_DEADLINE_MS);
+        }
+        if (result === "removed" || result === "gone") return settle(result);
+        const owner = `remove:${id}:${++queueRemovals}`;
+        if (result !== "failed") {
+          const late = request.then(async (first) => {
+            // A first DELETE that fails after the deadline still gets its second one.
+            const answer = first === "failed" && !retried ? await removeServerQueuedPrompt(sessionId, id) : first;
+            if (answer === "failed") return;
+            bumpQueueMutations();
+            settle(answer);
+            dispatchQueueAction(sessionId, { kind: "clear_error", owner });
+          });
+          holdEditsDuring(sessionId, id, late);
         }
         if (row && !held) showServerQueued(sessionId, id, row.text, row.attachments);
-        dispatchQueueAction(sessionId, { kind: "error", message: QUEUE_REMOVE_FAILED });
+        dispatchQueueAction(sessionId, { kind: "error", message: QUEUE_REMOVE_FAILED, owner });
         refreshQueue();
       };
       trackQueueWrite(sessionId, remove());
@@ -1225,7 +1257,12 @@ export function useAcpSession(
 
   const editQueuedPrompt = useCallback(
     async (id: string, text: string): Promise<boolean> => {
-      if (!sessionId || Array.from(queueWrites.get(sessionId)?.values() ?? []).includes(id)) return false;
+      if (
+        !sessionId ||
+        queueRemovalHolds.get(sessionId)?.has(id) ||
+        Array.from(queueWrites.get(sessionId)?.values() ?? []).includes(id)
+      )
+        return false;
       const pending = queuedPromptsRef.current.some((q) => q.id === id && q.pending);
       dispatch({ kind: "edit_queued_prompt", id, text });
       const waiting = queueAdmissionOrder.get(sessionId)?.waiting;
@@ -1326,6 +1363,7 @@ export function useAcpSession(
           // Back in the queue, so no row is labelled: the strip says why.
           if (result.kind !== "worker_not_ready" && result.message)
             dispatchQueueAction(sid, { kind: "error", message: result.message });
+          dispatchQueueAction(sid, { kind: "rollback_optimistic_prompt", id: prompt.id });
           showServerQueued(sid, prompt.id, prompt.text, prompt.attachments);
         }
       });
@@ -1376,8 +1414,7 @@ export function useAcpSession(
     [],
   );
 
-  // What a caller does with an unsent prompt's row: keep it as a hidden Not sent carrier once the text is back in
-  // the field (labelled when a server row exists), or label it. A send refused before it had a row gets one, labelled,
+  // What a caller does with an unsent prompt's row: drop it once the text is back in the field, or label it. A send refused before it had a row gets one, labelled,
   // when the field can't take it back.
   const unsentRows = useMemo(
     () => ({
@@ -1392,22 +1429,8 @@ export function useAcpSession(
           reason,
         });
       },
-      restoreUnsentPrompt: (
-        id: string,
-        text: string,
-        attachments?: PromptAttachmentInput[],
-        reason?: string,
-        message?: string,
-      ) => {
-        if (sessionId)
-          dispatchQueueAction(sessionId, {
-            kind: "unsent_prompt_restored",
-            id,
-            text,
-            attachments: attachmentPreviews(attachments),
-            reason,
-            message,
-          });
+      restoreUnsentPrompt: (id: string, message?: string) => {
+        if (sessionId) dispatchQueueAction(sessionId, { kind: "unsent_prompt_restored", id, message });
       },
       markPromptNotSent: (id: string, text: string, attachments?: PromptAttachmentInput[], reason?: string) => {
         if (sessionId)
@@ -1423,8 +1446,13 @@ export function useAcpSession(
       showSendFailure: (message: string) => {
         if (sessionId) dispatchQueueAction(sessionId, { kind: "error", message });
       },
-      dismissLabelledPrompt: (id: string) => {
-        if (sessionId) dispatchQueueAction(sessionId, { kind: "dismiss_labelled_prompt", id });
+      dismissLabelledPrompt: (id: string, attempt: number | undefined, browserLabel?: number | null) => {
+        if (sessionId) dispatchQueueAction(sessionId, { kind: "dismiss_labelled_prompt", id, attempt, browserLabel });
+      },
+      /** Dismiss for a put back attempt: its server row leaves the transcript too. */
+      removeLabelledPrompt: (id: string, attempt: number | undefined, browserLabel?: number | null) => {
+        if (sessionId)
+          dispatchQueueAction(sessionId, { kind: "dismiss_labelled_prompt", id, attempt, browserLabel, remove: true });
       },
     }),
     [sessionId],

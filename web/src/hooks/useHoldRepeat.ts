@@ -18,7 +18,7 @@ export function useHoldRepeat(fire: () => void, disabled = false) {
   const delayRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   // Set once a hold has fired or `disabled` ended the press, so the click that ends its gesture does
-  // not fire. Any click clears it, and the next pointerdown starts a new gesture.
+  // not fire. Only that click clears it, and the next pointerdown starts a new gesture.
   const heldRef = useRef(false);
 
   const stop = useCallback(() => {
@@ -57,9 +57,8 @@ export function useHoldRepeat(fire: () => void, disabled = false) {
     e.preventDefault();
     // A pointer gesture's click has detail >= 1. A click-only activation (keyboard, assistive
     // tech) has 0 and is never that gesture's trailing click, so it always fires.
-    const trailing = heldRef.current && e.detail > 0;
-    heldRef.current = false;
-    if (!trailing) fireRef.current();
+    if (e.detail > 0 && heldRef.current) heldRef.current = false;
+    else fireRef.current();
   }, []);
 
   return {

@@ -4,14 +4,16 @@
 use super::subagents::BackgroundReport;
 use crate::acp::agent_profiles::AgentProfile;
 use crate::acp::background_agent::{spawn_tailer, TailerStart, TranscriptSource};
-use crate::acp::state::{BackgroundTaskLaunch, Event, SubagentRecord, TurnIdentity};
+use crate::acp::state::{BackgroundTaskLaunch, Event, RateLimitInfo, SubagentRecord, TurnIdentity};
 use crate::acp::task_transcript::{spawn_task_tailer, ActiveTasks};
-use agent_client_protocol::v1::schema::{ContentBlock, SessionId, SessionUpdate};
+use agent_client_protocol::v1::schema::{
+    ContentBlock, PromptResponse, SessionId, SessionUpdate, StopReason,
+};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::{mpsc, watch};
-use tracing::debug;
+use tracing::{debug, info};
 
 use crate::acp::acp_client::aoe_ingress::{AoeIngress, Ingested};
 use crate::acp::acp_client::between_prompt::BetweenPromptTracker;
@@ -19,12 +21,16 @@ use crate::acp::acp_client::lifecycle::{
     forward_lifecycle_signals, LifecycleEnvelope, LifecycleSignal, TerminalClaim,
 };
 use crate::acp::acp_client::pre_assignment::PreAssignment;
-use crate::acp::acp_client::rate_limit::{record_rate_limit_report, AgentTurnText};
+use crate::acp::acp_client::rate_limit::{
+    captured_rate_limit_reset, classify_rate_limit_error, clear_captured_rejections,
+    is_unsupported_session_error, record_primitive_rate_limit, record_rate_limit_report,
+    take_rate_limit_from_captured_rejection, turn_error_limit, AgentTurnText,
+};
 use crate::acp::acp_client::session_identity::{Admitted, SessionIngress};
 use crate::acp::acp_client::session_sandbox::SessionSandbox;
 use crate::acp::acp_client::tool_context::{
-    restore_wake_tool_title, shell_command, update_tool_context_cache, ToolCallContextCache,
-    ToolContextCache,
+    apply_restored_presentation, restore_presentation, restore_wake_tool_title, shell_command,
+    update_tool_context_cache, ToolCallContextCache, ToolContextCache,
 };
 use crate::acp::acp_client::transcript_filter::{is_transcript_event, transcript_event_kind};
 use crate::acp::acp_client::turns::TurnTracker;
@@ -34,6 +40,7 @@ use crate::acp::acp_client::update_events::{
 };
 use crate::acp::acp_client::watchdog::classify_watchdog_notification_signals;
 use crate::acp::acp_client::SessionState;
+use crate::acp::aoe_meta::{Primitive, TurnError, TurnErrorKind};
 use crate::acp::control_protocol::PromptOutcome;
 
 /// Keyed, so repeated refusals replace the same notice.
@@ -82,6 +89,9 @@ pub(super) struct Shared {
     /// A turn adopted mid-flight on resume, which no local prompt owns
     /// (#2899).
     pub(super) adopted_turn_active: AtomicBool,
+    /// The adopted turn's runner predates kept turn signals, so a `turn_error`
+    /// the previous daemon consumed is gone; cleared by the next prompt.
+    pub(super) adopted_turn_signals_lost: AtomicBool,
     /// While set, the per-prompt watchdog owns idle detection.
     pub(super) prompt_in_flight: Arc<AtomicBool>,
     pub(super) local_prompt_settled: tokio::sync::Notify,
@@ -96,6 +106,8 @@ pub(super) struct Shared {
     /// non-rejected status is removed (#3028, #3152).
     pub(super) rate_limit_rejections: Arc<std::sync::Mutex<std::collections::HashMap<String, i64>>>,
     pub(super) cancel_deadline: Arc<std::sync::Mutex<Option<tokio::time::Instant>>>,
+    /// The `_meta.aoe.turn_error` sent for the current prompt; cleared at each prompt.
+    pub(super) turn_error: std::sync::Mutex<Option<TurnError>>,
     #[cfg(test)]
     pub(super) cancel_send_gate: Arc<tokio::sync::RwLock<()>>,
     #[cfg(test)]
@@ -110,6 +122,8 @@ pub(super) struct Shared {
     pub(super) agent_turn_text: std::sync::Mutex<AgentTurnText>,
     compaction: std::sync::Mutex<CompactionTracker>,
     pub(super) tool_context_cache: ToolContextCache,
+    /// Card headers for calls whose envelope carries none.
+    pub(super) tool_presentations: Arc<crate::acp::agent_profiles::ToolPresentations>,
     /// Merged snapshot per subagent session; see `subagents.rs`.
     pub(super) subagents: std::sync::Mutex<HashMap<String, SubagentRecord>>,
     /// Children the load replayed, in order, merged into `subagents` and
@@ -169,6 +183,7 @@ impl Shared {
             prompt_sent_since_attach: AtomicBool::new(false),
             terminal_claim: state.terminal_claim.clone(),
             adopted_turn_active: AtomicBool::new(false),
+            adopted_turn_signals_lost: AtomicBool::new(false),
             prompt_in_flight,
             local_prompt_settled: tokio::sync::Notify::new(),
             runner_completion_pending: AtomicBool::new(false),
@@ -178,6 +193,7 @@ impl Shared {
             turns: state.turns.clone(),
             rate_limit_rejections: state.rate_limit_rejections.clone(),
             cancel_deadline: state.cancel_deadline.clone(),
+            turn_error: Default::default(),
             #[cfg(test)]
             cancel_send_gate: state.cancel_send_gate.clone(),
             #[cfg(test)]
@@ -190,6 +206,11 @@ impl Shared {
             agent_turn_text: Default::default(),
             compaction: Default::default(),
             tool_context_cache: Arc::new(std::sync::Mutex::new(ToolCallContextCache::default())),
+            tool_presentations: state
+                .tool_presentations
+                .get()
+                .cloned()
+                .unwrap_or_else(|| Arc::new(profile.execution.tool_presentations.clone())),
             subagents: Default::default(),
             replayed_children: Default::default(),
             logged_subagents: Default::default(),
@@ -423,6 +444,20 @@ impl Shared {
             }
         };
         for frame in frames {
+            if !frame.admitted.from_child
+                && frame.epoch == self.prompt_epoch.load(Ordering::Relaxed)
+            {
+                if let Some(lifecycle) = &frame.lifecycle {
+                    self.capture_limits(&lifecycle.envelope);
+                } else if let Some(envelope) =
+                    self.adopted_backlog_envelope(&frame.admitted, frame.local_prompt_signals)
+                {
+                    self.capture_limits(&envelope);
+                }
+            }
+            if frame.ephemeral {
+                continue;
+            }
             // Straight to the log: the `BackgroundTask*` interception in
             // `handle_adapter_notification` is for Claude's tool results. An end goes last, or
             // a wait that its own frame arms would outlive it.
@@ -572,15 +607,23 @@ impl Shared {
         }
         let restored_title =
             restore_wake_tool_title(&self.tool_context_cache, &notification.update);
-        let restored_wake_event = restored_title
-            .as_deref()
-            .and_then(|title| restored_wake_tool_event(self.profile, &notification.update, title));
+        let handled = self.aoe.handled();
+        // An untitled update may bring the input a declared card header reads.
+        let restored_presentation = restore_presentation(
+            &self.tool_context_cache,
+            &self.tool_presentations,
+            &notification.update,
+        );
+        let restored_wake_event = restored_title.as_deref().and_then(|title| {
+            restored_wake_tool_event(self.profile, handled, &notification.update, title)
+        });
         // `epoch` is the prompt current when the frame arrived, so its signals
         // belong to that prompt even if the frame was held.
         let (lifecycle, wakeup) = classify_watchdog_notification_signals(
             &notification.update,
             restored_title.as_deref(),
             self.profile,
+            handled,
             suppressing,
         );
         if lifecycle.is_some() || wakeup.is_some() {
@@ -621,8 +664,14 @@ impl Shared {
             || !user_echo
             || self.seed_user_replay.load(Ordering::Relaxed)
         {
-            events.extend(map_update_to_events(notification.update, self.profile));
+            events.extend(map_update_to_events(
+                notification.update,
+                self.profile,
+                handled,
+                &self.tool_presentations,
+            ));
         }
+        apply_restored_presentation(&mut events, restored_presentation);
         // The event log is seeded from a conversation that predates it. The replay may
         // outlast the reply, so this holds until the first local prompt.
         if self.seed_user_replay.load(Ordering::Relaxed) {
@@ -645,10 +694,6 @@ impl Shared {
         .await;
         for mut event in events {
             if failed_main_turn && matches!(event, Event::ThinkingStarted) {
-                continue;
-            }
-            // A proxy ends a monitor by its call id, which Claude's own task id must not replace.
-            if self.aoe.is_proxied() && matches!(event, Event::MonitorTaskStarted { .. }) {
                 continue;
             }
             if let Event::BackgroundAgentLaunched {
@@ -786,12 +831,149 @@ impl Shared {
         }
     }
 
+    /// A frame the runner held for this connection while it adopted the turn stays
+    /// history, except for the limits that turn ends on.
+    fn adopted_backlog_envelope(
+        &self,
+        admitted: &Admitted,
+        local_prompt_signals: bool,
+    ) -> Option<crate::acp::aoe_meta::Envelope> {
+        if local_prompt_signals
+            || !self.adopted_turn_active.load(Ordering::Relaxed)
+            || self.aoe.is_loading_history()
+        {
+            return None;
+        }
+        let update = serde_json::to_value(&admitted.notification.update).ok()?;
+        crate::acp::aoe_meta::from_update_value(&update).ok()?
+    }
+
+    fn capture_limits(&self, envelope: &crate::acp::aoe_meta::Envelope) {
+        if let Some(report) = &envelope.rate_limit {
+            let retained = record_primitive_rate_limit(&self.rate_limit_rejections, report);
+            debug!(
+                target: "acp.protocol",
+                session = %self.session_label,
+                ?report,
+                retained,
+                "observed _meta.aoe rate_limit"
+            );
+        }
+        if let Some(turn_error) = &envelope.turn_error {
+            *self.turn_error.lock().expect("turn error mutex poisoned") = Some(turn_error.clone());
+        }
+    }
+
+    /// The limit a failed prompt hit: from the turn's `turn_error` when one came, else from
+    /// the error itself unless the proxy handles turn errors.
+    pub(super) fn prompt_error_limit(
+        &self,
+        error: &agent_client_protocol::Error,
+        now: crate::time::Timestamp,
+    ) -> Option<RateLimitInfo> {
+        let captured = captured_rate_limit_reset(&self.rate_limit_rejections, now);
+        match self
+            .turn_error
+            .lock()
+            .expect("turn error mutex poisoned")
+            .as_ref()
+        {
+            Some(turn_error) => turn_error_limit(turn_error, &error.message, captured.as_ref()),
+            None if self.turn_errors_claimed() => None,
+            None => classify_rate_limit_error(error, captured.as_ref(), now),
+        }
+    }
+
+    /// The adapter can end a limited turn normally, so a still-future rejected
+    /// window captured during it is the only evidence; park like the error path.
+    /// A cancelled turn never parks. A turn ending in error parks on a kept window
+    /// only when the proxy handles `rate_limit`.
+    pub(super) fn completion_rate_limit(
+        &self,
+        result: &Result<PromptResponse, agent_client_protocol::Error>,
+        cancelled: bool,
+    ) -> Option<RateLimitInfo> {
+        match result {
+            Err(error) => {
+                if cancelled {
+                    clear_captured_rejections(&self.rate_limit_rejections);
+                    return None;
+                }
+                let limit = self.prompt_error_limit(error, crate::time::Timestamp::now());
+                let sent = self
+                    .turn_error
+                    .lock()
+                    .expect("turn error mutex poisoned")
+                    .is_some();
+                if limit.is_some()
+                    || sent
+                    || !self.aoe.handles(Primitive::RateLimit)
+                    || self.prompt_needs_auth(error)
+                    || is_unsupported_session_error(error)
+                {
+                    return limit;
+                }
+            }
+            Ok(response) if cancelled || matches!(response.stop_reason, StopReason::Cancelled) => {
+                clear_captured_rejections(&self.rate_limit_rejections);
+                return None;
+            }
+            Ok(_) => {}
+        }
+        let info = take_rate_limit_from_captured_rejection(
+            &self.rate_limit_rejections,
+            crate::time::Timestamp::now(),
+        )?;
+        info!(
+            target: "acp.protocol",
+            session = %self.session_label,
+            resets_at = ?info.resets_at,
+            "prompted turn ended on a rejected rate-limit window; parking session"
+        );
+        Some(info)
+    }
+
+    /// Whether no `turn_error` means none was sent, so core's own parsing stays off.
+    fn turn_errors_claimed(&self) -> bool {
+        self.aoe.handles(Primitive::TurnError)
+            && !self.adopted_turn_signals_lost.load(Ordering::Relaxed)
+    }
+
+    /// Whether a failed prompt reports a missing login, by the same precedence.
+    pub(super) fn prompt_needs_auth(&self, error: &agent_client_protocol::Error) -> bool {
+        match self
+            .turn_error
+            .lock()
+            .expect("turn error mutex poisoned")
+            .as_ref()
+        {
+            Some(turn_error) => turn_error.kind == TurnErrorKind::AuthRequired,
+            None if self.turn_errors_claimed() => false,
+            None => {
+                error.code == agent_client_protocol::ErrorCode::AUTH_REQUIRED
+                    && crate::acp::acp_client::is_authentication_failure(&error.message)
+            }
+        }
+    }
+
+    /// Whether a failed prompt reports a missing login, naming it as one for text consumers.
+    pub(super) fn mark_sign_in_failure(&self, error: &mut agent_client_protocol::Error) -> bool {
+        let auth_required = self.prompt_needs_auth(error);
+        if auth_required && !crate::acp::acp_client::is_authentication_failure(&error.message) {
+            error.message = format!("Authentication required: {}", error.message);
+        }
+        auth_required
+    }
+
     /// Only rejections are retained (#3152); every observation is logged as
     /// the breadcrumb for a wrong reset time.
     fn capture_rate_limit(&self, update: &SessionUpdate) {
         let SessionUpdate::UsageUpdate(u) = update else {
             return;
         };
+        if self.aoe.handles(Primitive::RateLimit) {
+            return;
+        }
         let Some(raw) = u.meta.as_ref().and_then(|m| m.get("_claude/rateLimit")) else {
             return;
         };
@@ -809,6 +991,7 @@ impl Shared {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::acp::aoe_meta::Handled;
     use agent_client_protocol::v1::schema::{ContentChunk, SessionNotification, TextContent};
 
     fn echo_shared(prompt_in_flight: bool) -> (Shared, mpsc::Receiver<Event>) {
@@ -893,6 +1076,233 @@ mod tests {
         store.awaits_background_wake("s", 0)
     }
 
+    /// A proxy that claims `rate_limit` replaces core's Claude meta reading; either way the
+    /// turn parks once.
+    #[tokio::test]
+    async fn a_handled_rate_limit_skips_the_claude_meta_and_parks_once() {
+        use serde_json::json;
+        let claude = json!({"status": "rejected", "rateLimitType": "five_hour", "resetsAt": 4_070_905_200_i64});
+        let primitive = json!({"v": 4, "key": "k", "rate_limit":
+            {"status": "rejected", "resets_at": "2099-01-01T00:00:00Z", "window": "seven_day"}});
+        for (claimed, meta, want) in [
+            (
+                true,
+                json!({"_claude/rateLimit": claude.clone(), "aoe": primitive}),
+                "seven_day",
+            ),
+            (false, json!({"_claude/rateLimit": claude}), "five_hour"),
+        ] {
+            let (shared, _event_rx) = echo_shared(false);
+            let handled = claimed
+                .then_some(Primitive::RateLimit)
+                .into_iter()
+                .collect();
+            shared.aoe.begin_connection(true, handled);
+            let update: SessionUpdate = serde_json::from_value(json!({
+                "sessionUpdate": "usage_update", "used": 1, "size": 2, "_meta": meta,
+            }))
+            .unwrap();
+            let admitted = Admitted {
+                notification: SessionNotification::new("native", update),
+                from_child: false,
+                announced: false,
+                delegation: None,
+            };
+            shared.handle_notification(admitted, true).await;
+            let got: Vec<_> = shared
+                .rate_limit_rejections
+                .lock()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect();
+            assert_eq!(got, [want]);
+            let now = crate::time::Timestamp::now();
+            let take =
+                || take_rate_limit_from_captured_rejection(&shared.rate_limit_rejections, now);
+            assert_eq!(take().map(|info| info.kind).as_deref(), Some(want));
+            assert!(take().is_none(), "{claimed}: parks once");
+        }
+    }
+
+    /// A turn ending in error parks on a kept rejected window only when the proxy handles
+    /// `rate_limit` and sent no `turn_error`; otherwise the error text or the sent kind decides.
+    #[tokio::test]
+    async fn an_errored_turn_parks_on_a_kept_window_only_when_rate_limit_is_handled() {
+        let plain = agent_client_protocol::Error::internal_error().data("boom");
+        let auth = || {
+            Some(TurnError {
+                kind: TurnErrorKind::AuthRequired,
+                message: None,
+            })
+        };
+        let mut auth_err = agent_client_protocol::Error::internal_error();
+        auth_err.message = "Authentication required".into();
+        auth_err.code = agent_client_protocol::ErrorCode::AUTH_REQUIRED;
+        let rl = Handled::from_iter([Primitive::RateLimit]);
+        let limited = || {
+            Some(TurnError {
+                kind: TurnErrorKind::RateLimit,
+                message: None,
+            })
+        };
+        for (handles, sent, cancelled, error, parks) in [
+            (rl, None, false, &plain, true),
+            (Handled::default(), None, false, &plain, false),
+            (rl, auth(), false, &plain, false),
+            (rl, None, true, &plain, false),
+            (rl, limited(), true, &plain, false),
+            (rl, None, false, &auth_err, false),
+        ] {
+            let (shared, _event_rx) = echo_shared(false);
+            shared.aoe.begin_connection(true, handles);
+            *shared.turn_error.lock().unwrap() = sent;
+            shared
+                .rate_limit_rejections
+                .lock()
+                .unwrap()
+                .insert("seven_day".into(), 4_070_905_200);
+            let got = shared.completion_rate_limit(&Err(error.clone()), cancelled);
+            assert_eq!(got.is_some(), parks, "{handles:?}");
+        }
+    }
+
+    /// A cancelled turn that ends normally does not consume a kept rejected window.
+    #[tokio::test]
+    async fn a_cancelled_turn_ending_normally_does_not_park_on_a_kept_window() {
+        for (cancelled, parks) in [(false, true), (true, false)] {
+            let (shared, _event_rx) = echo_shared(false);
+            shared
+                .rate_limit_rejections
+                .lock()
+                .unwrap()
+                .insert("seven_day".into(), 4_070_905_200);
+            let ok = Ok(PromptResponse::new(StopReason::EndTurn));
+            assert_eq!(
+                shared.completion_rate_limit(&ok, cancelled).is_some(),
+                parks
+            );
+            if cancelled {
+                assert!(shared.rate_limit_rejections.lock().unwrap().is_empty());
+            }
+        }
+    }
+
+    /// A `turn_error` the runner held while this connection adopted the turn decides
+    /// how the adopted completion ends (#7744).
+    #[tokio::test]
+    async fn an_adopted_turn_reads_the_held_turn_error() {
+        let (shared, _event_rx) = echo_shared(true);
+        shared.aoe.begin_connection(
+            true,
+            Handled::from_iter([
+                Primitive::Ephemeral,
+                Primitive::TurnError,
+                Primitive::RateLimit,
+            ]),
+        );
+        shared.adopted_turn_active.store(true, Ordering::Relaxed);
+        let update: SessionUpdate = serde_json::from_value(serde_json::json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": ""},
+            "_meta": {"aoe": {"v": 4, "key": "k", "ephemeral": true,
+                "turn_error": {"kind": "rate_limit"}}},
+        }))
+        .unwrap();
+        shared
+            .apply_replay(vec![Admitted {
+                notification: SessionNotification::new("native", update),
+                from_child: false,
+                announced: false,
+                delegation: None,
+            }])
+            .await;
+        let error = agent_client_protocol::Error::internal_error();
+        assert!(shared.completion_rate_limit(&Err(error), false).is_some());
+    }
+
+    /// A missing login that also carries a limit's `errorKind` ends as the sign-in startup error.
+    #[tokio::test]
+    async fn a_sign_in_failure_is_not_reported_as_a_limit() {
+        let (shared, mut event_rx) = echo_shared(false);
+        shared
+            .aoe
+            .begin_connection(true, Handled::from_iter([Primitive::TurnError]));
+        *shared.turn_error.lock().unwrap() = Some(TurnError {
+            kind: TurnErrorKind::AuthRequired,
+            message: None,
+        });
+        let mut error = agent_client_protocol::Error::internal_error();
+        error.data = Some(serde_json::json!({ "errorKind": "rate_limit" }));
+        assert!(shared.mark_sign_in_failure(&mut error));
+        super::super::report_connection_error(&error, &shared, &Default::default(), false).await;
+        assert!(matches!(
+            event_rx.try_recv().unwrap(),
+            Event::AgentStartupError { .. }
+        ));
+    }
+
+    /// A `turn_error` decides a missing login and a limit; without one, only a proxy that does
+    /// not claim turn errors has core read the error itself.
+    #[tokio::test]
+    async fn a_turn_error_decides_auth_and_limits() {
+        let mut claude_auth = agent_client_protocol::Error::internal_error();
+        claude_auth.message = "Authentication required".into();
+        claude_auth.code = agent_client_protocol::ErrorCode::AUTH_REQUIRED;
+        let mut claude_limit = agent_client_protocol::Error::internal_error();
+        claude_limit.data = Some(serde_json::json!({ "errorKind": "rate_limit" }));
+        let plain = agent_client_protocol::Error::internal_error();
+        let sent = |kind| {
+            Some(TurnError {
+                kind,
+                message: None,
+            })
+        };
+        // (handles turn_error, sent turn error, error, needs auth, parks)
+        let cases = [
+            (false, None, &claude_auth, true, false),
+            (true, None, &claude_auth, false, false),
+            (true, sent(TurnErrorKind::AuthRequired), &plain, true, false),
+            (
+                true,
+                sent(TurnErrorKind::Overloaded),
+                &claude_auth,
+                false,
+                false,
+            ),
+            (false, None, &claude_limit, false, true),
+            (true, None, &claude_limit, false, false),
+            (true, sent(TurnErrorKind::RateLimit), &plain, false, true),
+            (
+                true,
+                sent(TurnErrorKind::Overloaded),
+                &claude_limit,
+                false,
+                false,
+            ),
+        ];
+        for (handled, turn_error, error, auth, parks) in cases {
+            let (shared, _event_rx) = echo_shared(false);
+            let claims = handled
+                .then_some(Primitive::TurnError)
+                .into_iter()
+                .collect();
+            shared.aoe.begin_connection(true, claims);
+            *shared.turn_error.lock().unwrap() = turn_error.clone();
+            let now = crate::time::Timestamp::now();
+            let got = (
+                shared.prompt_needs_auth(error),
+                shared.prompt_error_limit(error, now).is_some(),
+            );
+            assert_eq!(
+                got,
+                (auth, parks),
+                "{handled} {turn_error:?} {}",
+                error.message
+            );
+        }
+    }
+
     /// One envelope may arm a monitor and end it, on a frame that also has the raw arguments.
     #[tokio::test]
     async fn a_monitor_ended_in_its_own_frame_leaves_no_wait() {
@@ -903,7 +1313,12 @@ mod tests {
             json!({"command": "tail -f log", "persistent": true}),
         ] {
             let (shared, mut event_rx) = echo_shared(false);
-            shared.aoe.begin_connection(true);
+            shared.aoe.begin_connection(
+                true,
+                [Primitive::Monitor, Primitive::BackgroundTask]
+                    .into_iter()
+                    .collect(),
+            );
             let tmp = tempfile::tempdir().unwrap();
             let store = crate::acp::event_store::EventStore::open(&tmp.path().join("acp.db"), 1000)
                 .unwrap();
@@ -916,14 +1331,14 @@ mod tests {
             let end = |id: &str| json!({"id": id, "state": "ended"});
             let mut waits = Vec::new();
             for update in [
-                call("other", json!({"v": 3, "key": "k1", "monitor": {}})),
+                call("other", json!({"v": 4, "key": "k1", "monitor": {}})),
                 call(
                     "short",
-                    json!({"v": 3, "key": "k2", "monitor": {}, "background_task": end("short")}),
+                    json!({"v": 4, "key": "k2", "monitor": {}, "background_task": end("short")}),
                 ),
                 json!({
                     "sessionUpdate": "tool_call_update", "toolCallId": "other",
-                    "_meta": {"aoe": {"v": 3, "key": "k3", "background_task": end("other")}},
+                    "_meta": {"aoe": {"v": 4, "key": "k3", "background_task": end("other")}},
                 }),
             ] {
                 waits.push(waits_after(&shared, &mut event_rx, &store, [update]).await);
@@ -945,7 +1360,14 @@ mod tests {
         use serde_json::json;
         for proxied in [true, false] {
             let (shared, mut event_rx) = echo_shared(false);
-            shared.aoe.begin_connection(proxied);
+            shared.aoe.begin_connection(
+                proxied,
+                proxied
+                    .then_some([Primitive::Monitor, Primitive::BackgroundTask])
+                    .into_iter()
+                    .flatten()
+                    .collect(),
+            );
             let tmp = tempfile::tempdir().unwrap();
             let store = crate::acp::event_store::EventStore::open(&tmp.path().join("acp.db"), 1000)
                 .unwrap();
@@ -956,7 +1378,7 @@ mod tests {
                 });
                 if proxied {
                     update["_meta"] = json!({"aoe": {
-                        "v": 3, "key": format!("arm-{call}"), "monitor": {"description": "log"},
+                        "v": 4, "key": format!("arm-{call}"), "monitor": {"description": "log"},
                     }});
                 }
                 update
@@ -976,7 +1398,7 @@ mod tests {
                     return json!({
                         "sessionUpdate": "tool_call_update", "toolCallId": call,
                         "_meta": {"aoe": {
-                            "v": 3, "key": format!("end-{call}"),
+                            "v": 4, "key": format!("end-{call}"),
                             "background_task": {"id": call, "state": "ended"},
                         }},
                     });
