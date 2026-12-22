@@ -17,6 +17,8 @@ const expandedBySession = new Map<string, Set<string>>();
 export const joinPath = (dir: string, name: string) => (dir ? `${dir}/${name}` : name);
 /** `path` is `entry` or lies inside it. */
 export const isWithin = (entry: string, path: string) => path === entry || path.startsWith(`${entry}/`);
+/** Git data: the Daemon refuses changes to it, and the dashboard offers none. */
+export const isGitPath = (path: string) => path.split("/").some((part) => part.toLowerCase() === ".git");
 export const parentOf = (path: string) => path.slice(0, Math.max(path.lastIndexOf("/"), 0));
 /** Drops empty and `.` segments, so `src//a.rs` names the same entry as the tree's `src/a.rs`. */
 export const normalizePath = (path: string) =>

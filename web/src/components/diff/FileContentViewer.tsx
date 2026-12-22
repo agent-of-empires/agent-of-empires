@@ -19,8 +19,8 @@ interface Props {
   filePath: string;
   onBack?: () => void;
   structured?: boolean;
-  /** The Session refuses saves: read-only dashboard, trashed or archived. */
-  readOnly?: boolean;
+  /** Why this file cannot be edited here, when the Daemon would not say: an archived Session or git data. */
+  readOnly?: string;
 }
 
 /** A session file: Markdown with a Rendered/Raw toggle, otherwise highlighted source. */
@@ -68,8 +68,7 @@ function SessionFileViewer({ sessionId, filePath, onBack, structured, readOnly }
   const error = current.error;
   const loading = data === null && error === null;
 
-  const disabledReason =
-    data?.edit_disabled_reason ?? (readOnly && data ? "Archived and trashed Sessions are read-only" : null);
+  const disabledReason = data?.edit_disabled_reason ?? (readOnly && data ? readOnly : null);
   const isMarkdown = extensionToLanguage(filePath) === "markdown";
   const showRendered = isMarkdown && !data?.is_binary && settings.markdownPreview === "rendered";
 

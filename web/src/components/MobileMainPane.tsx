@@ -80,8 +80,8 @@ interface Props {
   selectedFileExternal?: boolean;
   /** The open file came from the Files tree, so it shows over Files rather than Diff. */
   selectedFileFromTree: boolean;
-  /** The Session refuses file changes: read-only dashboard, trashed or archived. */
-  filesReadOnly: boolean;
+  /** Why the open file cannot be edited, when the Daemon would not say (see FileContentViewer). */
+  viewerReadOnly?: string;
   selectedRepoName: string | undefined;
   selectedFileLine: number | undefined;
   revision: FileRevision;
@@ -144,7 +144,7 @@ export function MobileMainPane({
   selectedFilePath,
   selectedFileExternal,
   selectedFileFromTree,
-  filesReadOnly,
+  viewerReadOnly,
   selectedRepoName,
   selectedFileLine,
   revision,
@@ -295,7 +295,7 @@ export function MobileMainPane({
                   sessionId={activeSessionId}
                   filePath={selectedFilePath}
                   structured={activeSession?.view === "structured"}
-                  readOnly={filesReadOnly}
+                  readOnly={viewerReadOnly}
                   onBack={onCloseFile}
                 />
               ) : (
@@ -370,7 +370,7 @@ export function MobileMainPane({
                   sessionId={activeSessionId}
                   filePath={selectedFilePath}
                   structured={activeSession?.view === "structured"}
-                  readOnly={filesReadOnly}
+                  readOnly={viewerReadOnly}
                   onBack={onCloseFile}
                 />
               </div>

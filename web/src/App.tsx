@@ -311,7 +311,7 @@ import type { AgentFocus } from "./components/acp/BackgroundAgentsPanel";
 import { hasStartedBefore } from "./components/acp/startupWait";
 import { DiffPane } from "./components/DiffPane";
 import { FilesPane, type FileTreeProps } from "./components/FilesPane";
-import { isWithin } from "./components/files/useFileTree";
+import { isGitPath, isWithin } from "./components/files/useFileTree";
 import { FileContentViewer } from "./components/diff/FileContentViewer";
 import { MainViewTabs } from "./components/MainViewTabs";
 import { OPEN_HEADER_MENU_EVENT, type OverflowItem } from "./components/OverflowMenu";
@@ -2077,6 +2077,13 @@ function AppContent({
   );
 
   const filesReadOnly = caps.readOnly || !!activeSession?.trashed_at || !!activeSession?.archived_at;
+  // The save route has no git check, so the viewer keeps git data read-only as the tree does.
+  const viewerReadOnly =
+    rootRelativeFile && isGitPath(rootRelativeFile.path)
+      ? "Git data is read-only in the dashboard"
+      : filesReadOnly
+        ? "Archived and trashed Sessions are read-only"
+        : undefined;
   const fileTreeProps: FileTreeProps = {
     readOnly: filesReadOnly,
     selectedPath: rootRelativeFile?.path,
@@ -2847,7 +2854,7 @@ function AppContent({
                         structured={activeSession?.view === "structured"}
                         sessionId={activeSessionId}
                         filePath={selectedFilePath}
-                        readOnly={filesReadOnly}
+                        readOnly={viewerReadOnly}
                         onBack={handleCloseFile}
                       />
                     ) : (
@@ -3159,7 +3166,7 @@ function AppContent({
           selectedFilePath={selectedFilePath}
           selectedFileExternal={selectedFileExternal}
           selectedFileFromTree={selectedFile?.fromTree ?? false}
-          filesReadOnly={filesReadOnly}
+          viewerReadOnly={viewerReadOnly}
           selectedRepoName={selectedRepoName}
           selectedFileLine={selectedFileLine}
           revision={openFileRevision}

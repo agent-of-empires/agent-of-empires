@@ -3,6 +3,7 @@ import { File, FilePlus, FileSymlink, Folder, FolderPlus, RefreshCw } from "luci
 import { createSessionEntry, deleteSessionEntry, moveSessionEntry, sessionRawFileUrl } from "../lib/api";
 import { useWebSettings } from "../hooks/useWebSettings";
 import { discardFileEditsWithin, fileEditsWithin } from "../lib/fileEditGuard";
+import { isImeComposing } from "../lib/ime";
 import { toastBus } from "../lib/toastBus";
 import { BUTTON_GHOST_SM, BUTTON_SECONDARY_SM, INPUT } from "../lib/surfaces";
 import { useFilesIndex } from "./acp/useFilesIndex";
@@ -10,7 +11,7 @@ import { Chevron } from "./diff/DiffFileRows";
 import { FileContextMenu, type PathMenuState } from "./diff/FileContextMenu";
 import { Centered } from "./diff/viewerChrome";
 import { DeleteEntryConfirm } from "./files/DeleteEntryConfirm";
-import { isWithin, joinPath, normalizePath, parentOf, useFileTree, type TreeRow } from "./files/useFileTree";
+import { isGitPath, isWithin, joinPath, normalizePath, parentOf, useFileTree, type TreeRow } from "./files/useFileTree";
 import { useLongPress } from "./sidebar/useLongPress";
 
 interface Props {
@@ -31,8 +32,6 @@ type Editing = { kind: "file" | "dir"; parent: string } | { kind: "rename"; path
 
 // Carries the dragged entry's Session and path; a separate type keeps drops of outside files and text out.
 const DRAG_TYPE = "application/x-aoe-project-path";
-// The Daemon refuses changes to git data; the tree does not offer them.
-const isGitPath = (path: string) => path.split("/").some((part) => part.toLowerCase() === ".git");
 const ROW =
   "w-full flex items-center gap-1.5 pr-3 py-1 max-md:py-2.5 text-left font-mono md:text-meta max-md:text-[13px]";
 const indent = (depth: number) => ({ paddingLeft: `${depth * 16 + 12}px` });
@@ -115,6 +114,7 @@ function ProjectTree({
     if (!result.ok) {
       // A lost response may hide a move that happened.
       refresh();
+      index.reload();
       return fail(`move ${from}`, result.error);
     }
     discardFileEditsWithin(sessionId, from);
@@ -153,6 +153,7 @@ function ProjectTree({
     if (!result.ok) {
       // A folder may be partly removed before the failure.
       refresh();
+      index.reload();
       return fail(`delete ${row.path}`, result.error);
     }
     discardFileEditsWithin(sessionId, row.path);
@@ -206,8 +207,9 @@ function ProjectTree({
   const longPress = useLongPress(true, (x, y) => pressed.current && openMenu(x, y, pressed.current));
 
   // Desktop drag and drop: onto a folder, a file (its folder), or the background (the project root).
-  const dropProps = (folder: string) =>
-    writable(folder)
+  /** `row` is the entry dropped on, when it is a file standing for its folder. */
+  const dropProps = (folder: string, row = folder) =>
+    writable(folder) && writable(row)
       ? {
           onDragOver: (e: DragEvent) => {
             if (!e.dataTransfer.types.includes(DRAG_TYPE)) return;
@@ -247,7 +249,7 @@ function ProjectTree({
         aria-label={editing?.kind === "rename" ? "New name" : editing?.kind === "dir" ? "Folder name" : "File name"}
         className={`${INPUT} !py-0.5 font-mono flex-1 min-w-0`}
         onKeyDown={(e) => {
-          if (e.key === "Enter") void commit(e.currentTarget.value);
+          if (e.key === "Enter" && !isImeComposing(e)) void commit(e.currentTarget.value);
           else if (e.key === "Escape") setEditing(null);
           else return;
           e.preventDefault();
@@ -283,7 +285,7 @@ function ProjectTree({
           e.dataTransfer.setData(DRAG_TYPE, JSON.stringify({ sessionId, path: row.path }));
           e.dataTransfer.effectAllowed = "move";
         }}
-        {...dropProps(row.kind === "dir" ? row.path : parentOf(row.path))}
+        {...dropProps(row.kind === "dir" ? row.path : parentOf(row.path), row.path)}
         onClick={() => {
           if (!longPress.fired.current) activate(row);
         }}
@@ -339,8 +341,10 @@ function ProjectTree({
   };
 
   const body = () => {
-    if (root === "loading") return <Centered className="h-full text-text-secondary">Loading files...</Centered>;
-    if (root === "error") {
+    // With a query the index answers even while the root listing is unavailable.
+    if (root === "loading" && !query)
+      return <Centered className="h-full text-text-secondary">Loading files...</Centered>;
+    if (root === "error" && !query) {
       // A failed fetch must not read as "this session has no files".
       return (
         <Centered className="h-full flex-col gap-2 text-status-error-text">

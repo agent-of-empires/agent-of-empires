@@ -75,6 +75,9 @@ describe("FilesPane", () => {
     fireEvent.click(screen.getByRole("menuitem", { name: "Rename" }));
     const input = screen.getByRole("textbox", { name: "New name" });
     fireEvent.change(input, { target: { value: ".env.local" } });
+    // Enter that confirms an IME candidate is not the user submitting the name.
+    fireEvent.keyDown(input, { key: "Enter", isComposing: true });
+    expect(move).not.toHaveBeenCalled();
     fireEvent.keyDown(input, { key: "Enter" });
 
     await waitFor(() => expect(onEntryMoved).toHaveBeenCalledWith(".env", ".env.local"));

@@ -6,7 +6,7 @@ import { openPanelsByDefault } from "./helpers/apiMocks";
 import { pickPhoneView } from "./helpers/phoneViews";
 import { iPhone13 } from "./helpers/viewports";
 
-test("dragging a file onto a folder moves it into that folder, and a .git row refuses the drop", async ({ page }) => {
+test("dragging a file onto a folder moves it into that folder, and .git rows refuse the drop", async ({ page }) => {
   await mockTerminalApis(page);
   await openPanelsByDefault(page);
   await page.setViewportSize({ width: 1280, height: 720 });
@@ -18,8 +18,11 @@ test("dragging a file onto a folder moves it into that folder, and a .git row re
       { name: ".git", kind: "dir" },
       { name: "docs", kind: "dir" },
       { name: "src", kind: "dir" },
+      { name: "wt", kind: "dir" },
     ],
     src: [{ name: "a.rs", kind: "file" }],
+    // A linked worktree's `.git` is a file; dropping on it must not mean its folder.
+    wt: [{ name: ".git", kind: "file" }],
   };
   await page.route("**/api/sessions/*/files?*", (r) => {
     const path = new URL(r.request().url()).searchParams.get("path") ?? "";
@@ -36,9 +39,11 @@ test("dragging a file onto a folder moves it into that folder, and a .git row re
   await page.getByTestId("pane-menu-toggle").click();
   await page.getByTestId("pane-toggle-files").click();
   await page.getByRole("button", { name: "src", exact: true }).click();
+  await page.getByRole("button", { name: "wt", exact: true }).click();
   const file = page.getByRole("button", { name: "a.rs", exact: true });
-  // Not through to the project root behind the row: the first move must be the one onto docs.
-  await file.dragTo(page.getByRole("button", { name: ".git", exact: true }));
+  // Not through to the folder behind the row: the first move must be the one onto docs.
+  await file.dragTo(page.locator('[data-path=".git"]'));
+  await file.dragTo(page.locator('[data-path="wt/.git"]'));
   await file.dragTo(page.getByRole("button", { name: "docs", exact: true }));
 
   expect(await moved).toEqual({ from: "src/a.rs", to: "docs/a.rs" });
