@@ -110,11 +110,25 @@ function draftsWithin(sessionId: string, entry: string): [string, FileDraft][] {
   });
 }
 
-/** What moving or deleting `entry` would lose: "saving" while a save there is still in flight. */
-export function fileEditsWithin(sessionId: string, entry: string): "saving" | boolean {
+/** The draft texts at or below an entry that the user agreed to discard. */
+export type FileEditsConsent = ReadonlyMap<string, string>;
+
+export function fileEditsConsent(sessionId: string, entry: string): FileEditsConsent {
+  return new Map(draftsWithin(sessionId, entry).map(([key, draft]) => [key, draft.text]));
+}
+
+/**
+ * What moving or deleting `entry` would lose beyond `consent`: "saving" while a save there is in flight,
+ * true for a draft typed or changed since.
+ */
+export function fileEditsWithin(
+  sessionId: string,
+  entry: string,
+  consent: FileEditsConsent = new Map(),
+): "saving" | boolean {
   const affected = draftsWithin(sessionId, entry);
   if (affected.some(([key]) => isFileSaving(key))) return "saving";
-  return affected.length > 0;
+  return affected.some(([key, draft]) => consent.get(key) !== draft.text);
 }
 
 /** Once `entry` moved or was deleted, its drafts name a path that is gone. */

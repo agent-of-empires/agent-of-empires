@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { FilesPane } from "../FilesPane";
 import * as api from "../../lib/api";
 import { toastBus, type ToastApi } from "../../lib/toastBus";
@@ -83,17 +83,18 @@ describe("FilesPane", () => {
     await waitFor(() => expect(onEntryMoved).toHaveBeenCalledWith(".env", ".env.local"));
     expect(move).toHaveBeenCalledWith("s2", ".env", ".env.local");
 
-    // Text typed while a move is in flight was never confirmed: declining keeps it, and the editor stays on it.
+    // Consent covers the text confirmed, not what is typed while the move is in flight: declining keeps that.
     let settle!: (result: { ok: boolean }) => void;
     move.mockReturnValueOnce(new Promise((r) => (settle = r)));
-    vi.spyOn(window, "confirm").mockReturnValue(false);
+    vi.spyOn(window, "confirm").mockReturnValueOnce(true).mockReturnValueOnce(false);
+    const key = draft("s2", ".env");
     fireEvent.keyDown(screen.getByRole("button", { name: ".env" }), { key: "F2" });
     fireEvent.change(screen.getByRole("textbox", { name: "New name" }), { target: { value: "moved" } });
     fireEvent.keyDown(screen.getByRole("textbox", { name: "New name" }), { key: "Enter" });
-    const key = draft("s2", ".env");
+    setFileDraft(key, { ...getFileDraft(key)!, text: "typed meanwhile" });
     settle({ ok: true });
-    await waitFor(() => expect(window.confirm).toHaveBeenCalledOnce());
-    expect(getFileDraft(key)).toBeDefined();
+    await waitFor(() => expect(window.confirm).toHaveBeenCalledTimes(2));
+    expect(getFileDraft(key)?.text).toBe("typed meanwhile");
     expect(onEntryMoved).toHaveBeenCalledTimes(1);
     setFileDraft(key, null);
   });
@@ -135,13 +136,44 @@ describe("FilesPane", () => {
     expect(del).toHaveBeenCalledWith("s4", ".env");
     expect(getFileDraft(key)).toBeUndefined();
 
-    // A file found through the index goes once deleted, though the index itself is not refetched.
+    // The index may carry a lossy name, so a file found only through it is never changed.
     fireEvent.change(screen.getByRole("textbox", { name: "Filter files" }), { target: { value: "guide" } });
-    fireEvent.keyDown(await screen.findByRole("button", { name: "docs/guide.md" }), { key: "Delete" });
-    indexed = [];
-    fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Delete" }));
-    await waitFor(() => expect(del).toHaveBeenCalledWith("s4", "docs/guide.md"));
-    await waitFor(() => expect(screen.queryByRole("button", { name: "docs/guide.md" })).toBeNull());
+    const found = await screen.findByRole("button", { name: "docs/guide.md" });
+    fireEvent.keyDown(found, { key: "Delete" });
+    fireEvent.contextMenu(found);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.queryByRole("menuitem", { name: "Delete" })).toBeNull();
+  });
+
+  it("drops a listing that arrives after its folder was deleted", async () => {
+    editingOn();
+    vi.spyOn(api, "deleteSessionEntry").mockResolvedValue({ ok: true });
+    const onEntryDeleted = vi.fn();
+    render(<FilesPane sessionId="s8" onOpenFile={vi.fn()} onEntryDeleted={onEntryDeleted} />);
+    fireEvent.click(await screen.findByRole("button", { name: "src" }));
+    await screen.findByRole("button", { name: "main.rs" });
+
+    const base = vi.mocked(api.listSessionDir).getMockImplementation()!;
+    let late!: (listing: api.DirListing) => void;
+    vi.mocked(api.listSessionDir).mockImplementation((id, path) =>
+      path === "src" ? new Promise((r) => (late = r)) : base(id, path),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    fireEvent.contextMenu(screen.getByRole("button", { name: "src" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Delete" }));
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Delete" }));
+    await waitFor(() => expect(onEntryDeleted).toHaveBeenCalledWith("src"));
+
+    await act(async () => late(listing([{ name: "ghost.rs", kind: "file" }])));
+    fireEvent.change(screen.getByRole("textbox", { name: "Filter files" }), { target: { value: "ghost" } });
+    expect(screen.getByText("No matching files")).toBeTruthy();
+  });
+
+  it("returns focus to the row of the file it closed", async () => {
+    const { rerender } = render(<FilesPane sessionId="s9" onOpenFile={vi.fn()} selectedPath=".env" />);
+    const row = await screen.findByRole("button", { name: ".env" });
+    rerender(<FilesPane sessionId="s9" onOpenFile={vi.fn()} selectedPath={null} />);
+    expect(document.activeElement).toBe(row);
   });
 
   it("shows the Daemon's refusal and keeps the unsaved edits", async () => {

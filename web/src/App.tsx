@@ -312,6 +312,7 @@ import { hasStartedBefore } from "./components/acp/startupWait";
 import { DiffPane } from "./components/DiffPane";
 import { FilesPane, type FileTreeProps } from "./components/FilesPane";
 import { isGitPath, isWithin } from "./components/files/useFileTree";
+import { movedSelection, repoFolder, treePathOf } from "./components/files/treeSelection";
 import { FileContentViewer } from "./components/diff/FileContentViewer";
 import { MainViewTabs } from "./components/MainViewTabs";
 import { OPEN_HEADER_MENU_EVENT, type OverflowItem } from "./components/OverflowMenu";
@@ -2036,6 +2037,9 @@ function AppContent({
     [activeSessionIdRef, treeSessionId],
   );
 
+  const treeFolderOf = useCallback((repoName: string) => repoFolder(activeSession, repoName), [activeSession]);
+  const selectedTreePath = selectedFile && treePathOf(selectedFile, treeFolderOf);
+
   // The `/file` viewer resolves tree paths against the session root.
   const handleOpenProjectFile = useCallback(
     (path: string) => {
@@ -2057,23 +2061,25 @@ function AppContent({
       // One moved copy per file keeps the Agent tab's identity check with the selection.
       const moved = new Map<object, NonNullable<typeof selectedFile>>();
       const follow = (file: typeof selectedFile) => {
-        if (!file || file.repoName || !isWithin(from, file.path)) return file;
-        // Cited, so a Diff pick is not closed for missing from a diff list that has not caught up.
-        if (!moved.has(file)) moved.set(file, { ...file, path: to + file.path.slice(from.length), cited: true });
+        if (!file) return file;
+        if (!moved.has(file)) moved.set(file, movedSelection(file, from, to, treeFolderOf));
         return moved.get(file)!;
       };
       setSelectedFile(follow);
       setAgentTabFor(follow);
     },
-    [treeSessionActive],
+    [treeSessionActive, treeFolderOf],
   );
 
   const handleTreeEntryDeleted = useCallback(
     (path: string) => {
       if (treeSessionActive())
-        setSelectedFile((file) => (file && !file.repoName && isWithin(path, file.path) ? null : file));
+        setSelectedFile((file) => {
+          const treePath = file && treePathOf(file, treeFolderOf);
+          return treePath !== null && isWithin(path, treePath) ? null : file;
+        });
     },
-    [treeSessionActive],
+    [treeSessionActive, treeFolderOf],
   );
 
   const filesReadOnly = caps.readOnly || !!activeSession?.trashed_at || !!activeSession?.archived_at;
@@ -2086,7 +2092,7 @@ function AppContent({
         : undefined;
   const fileTreeProps: FileTreeProps = {
     readOnly: filesReadOnly,
-    selectedPath: rootRelativeFile?.path,
+    selectedPath: selectedTreePath,
     onOpenFile: handleOpenProjectFile,
     onEntryMoved: handleTreeEntryMoved,
     onEntryDeleted: handleTreeEntryDeleted,

@@ -202,6 +202,8 @@ export interface PlanSummary {
 export interface WorkspaceRepoSummary {
   name: string;
   source_path: string;
+  /** The repo's checkout for this session; the Files tree lists it under the session root. */
+  worktree_path: string;
   branch: string;
   base_branch_override?: string | null;
   diff_base_generation?: number;

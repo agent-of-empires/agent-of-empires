@@ -1,0 +1,47 @@
+import type { SessionResponse } from "../../lib/types";
+import { isWithin } from "./useFileTree";
+
+/** The open file as App holds it: a Diff pick in a Workspace names its repo, and its path is relative to it. */
+interface Selection {
+  path: string;
+  repoName?: string;
+  cited?: boolean;
+  external?: boolean;
+}
+
+/** Where a Workspace repo sits in the Files tree, which lists the session root; null outside it. */
+export function repoFolder(
+  session: Pick<SessionResponse, "project_path" | "workspace_repos"> | undefined,
+  repoName: string,
+): string | null {
+  const root = session?.project_path.replace(/\/+$/, "");
+  const checkout = session?.workspace_repos.find((repo) => repo.name === repoName)?.worktree_path.replace(/\/+$/, "");
+  return root && checkout?.startsWith(`${root}/`) ? checkout.slice(root.length + 1) : null;
+}
+
+/** The selection's path in the Files tree, or null for a repo the tree does not hold. */
+export function treePathOf(file: Selection, folderOf: (repoName: string) => string | null): string | null {
+  if (!file.repoName) return file.path;
+  const folder = folderOf(file.repoName);
+  return folder === null ? null : `${folder}/${file.path}`;
+}
+
+/**
+ * The selection once the tree moved `from` to `to`. Cited, so a Diff pick is not closed for missing from a
+ * diff list that has not caught up; a file moved out of its repo opens from the session root.
+ */
+export function movedSelection<T extends Selection>(
+  file: T,
+  from: string,
+  to: string,
+  folderOf: (repoName: string) => string | null,
+): T {
+  const path = treePathOf(file, folderOf);
+  if (path === null || !isWithin(from, path)) return file;
+  const next = to + path.slice(from.length);
+  if (!file.repoName) return { ...file, path: next, cited: true };
+  const folder = folderOf(file.repoName);
+  if (folder !== null && next.startsWith(`${folder}/`))
+    return { ...file, path: next.slice(folder.length + 1), cited: true };
+  return { ...file, path: next, repoName: undefined, external: true, cited: true };
+}

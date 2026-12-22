@@ -9,6 +9,8 @@ export interface TreeRow {
   kind: DirEntry["kind"];
   depth: number;
   expanded: boolean;
+  /** Found only through the project index, whose names may be lossy: opened and copied, never changed. */
+  unlisted?: boolean;
 }
 
 /** Expanded folders per session for this page load, so remounting the pane keeps the tree open. */
@@ -34,12 +36,14 @@ export function useFileTree(sessionId: string) {
   // Read at call time: an action that settles after an await must not restore folders opened or closed meanwhile.
   const openNow = useCallback(() => new Set(expandedBySession.get(sessionId)), [sessionId]);
   // The latest request per folder; an older response must not restore entries a newer one removed.
+  // Numbers are never reused, so a folder recreated after a move or delete ignores its old requests.
   const requests = useRef(new Map<string, number>());
+  const lastRequest = useRef(0);
 
   // Sets state only once the listing arrives; a folder with no entry yet reads as loading.
   const fetchFolder = useCallback(
     (path: string) => {
-      const seq = (requests.current.get(path) ?? 0) + 1;
+      const seq = ++lastRequest.current;
       requests.current.set(path, seq);
       void listSessionDir(sessionId, path).then((listing) => {
         if (requests.current.get(path) !== seq) return;
@@ -108,6 +112,8 @@ export function useFileTree(sessionId: string) {
   const relocate = useCallback(
     (from: string, to: string | null) => {
       setFolders((prev) => new Map([...prev].filter(([path]) => !isWithin(from, path))));
+      // A listing still in flight there would bring the old entries back.
+      for (const path of [...requests.current.keys()]) if (isWithin(from, path)) requests.current.delete(path);
       const next = new Set<string>();
       for (const path of openNow()) {
         if (!isWithin(from, path)) next.add(path);

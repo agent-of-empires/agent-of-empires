@@ -1,8 +1,17 @@
-import { useCallback, useMemo, useRef, useState, type DragEvent, type KeyboardEvent, type ReactNode } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type DragEvent,
+  type KeyboardEvent,
+  type ReactNode,
+} from "react";
 import { File, FilePlus, FileSymlink, Folder, FolderPlus, RefreshCw } from "lucide-react";
 import { createSessionEntry, deleteSessionEntry, moveSessionEntry, sessionRawFileUrl } from "../lib/api";
 import { useWebSettings } from "../hooks/useWebSettings";
-import { discardFileEditsWithin, fileEditsWithin } from "../lib/fileEditGuard";
+import { discardFileEditsWithin, fileEditsConsent, fileEditsWithin, type FileEditsConsent } from "../lib/fileEditGuard";
 import { isImeComposing } from "../lib/ime";
 import { toastBus } from "../lib/toastBus";
 import { BUTTON_GHOST_SM, BUTTON_SECONDARY_SM, INPUT } from "../lib/surfaces";
@@ -68,12 +77,29 @@ function ProjectTree({
   const [menu, setMenu] = useState<PathMenuState | null>(null);
   const closeMenu = useCallback(() => setMenu(null), []);
   const [editingState, setEditing] = useState<Editing | null>(null);
-  const [deletingState, setDeleting] = useState<{ row: TreeRow; unsaved: boolean } | null>(null);
+  const [deletingState, setDeleting] = useState<{ row: TreeRow; unsaved: boolean; consent: FileEditsConsent } | null>(
+    null,
+  );
   // A pending name entry or delete confirmation ends when editing stops being allowed.
   const editing = canEdit ? editingState : null;
   const deleting = canEdit ? deletingState : null;
   const [dropTarget, setDropTarget] = useState<string | null>(null);
   const rowRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const filterRef = useRef<HTMLInputElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+
+  // Closing the open file leaves focus nowhere; it returns to that file's row, or the filter once the row is gone.
+  // An effect, since the row takes focus only once the viewer is gone and a phone's tree is no longer inert.
+  const lastSelected = useRef(selectedPath);
+  useEffect(() => {
+    const closed = lastSelected.current;
+    lastSelected.current = selectedPath;
+    /* eslint-disable react-you-might-not-need-an-effect/no-event-handler */
+    if (!closed || selectedPath || document.activeElement !== document.body) return;
+    const row = listRef.current?.querySelector<HTMLElement>(`[data-path="${CSS.escape(closed)}"]`);
+    (row ?? filterRef.current)?.focus();
+    /* eslint-enable react-you-might-not-need-an-effect/no-event-handler */
+  }, [selectedPath]);
 
   const query = filter.trim().toLowerCase();
   const matches: TreeRow[] = useMemo(() => {
@@ -81,7 +107,9 @@ function ProjectTree({
     const known = new Set(loaded.map((entry) => entry.path));
     return [
       ...loaded,
-      ...index.files.filter((path) => !known.has(path)).map((path) => ({ path, kind: "file" as const })),
+      ...index.files
+        .filter((path) => !known.has(path))
+        .map((path) => ({ path, kind: "file" as const, unlisted: true })),
     ]
       .filter((entry) => entry.path.toLowerCase().includes(query))
       .map((entry) => ({ ...entry, name: entry.path, depth: 0, expanded: false }));
@@ -92,6 +120,7 @@ function ProjectTree({
     toastBus.handler?.error(`Couldn't ${action}${error ? `: ${error}` : ""}`);
 
   const writable = (path: string) => canEdit && !isGitPath(path);
+  const writableRow = (row: TreeRow) => writable(row.path) && !row.unlisted;
 
   const startCreate = (kind: "file" | "dir", parent: string) => {
     if (parent) reveal(parent);
@@ -100,8 +129,8 @@ function ProjectTree({
   };
 
   /** A draft's version names its path, so moving or deleting the file leaves it unsavable. */
-  const unsavedEdits = (path: string) => {
-    const edits = fileEditsWithin(sessionId, path);
+  const unsavedEdits = (path: string, consent?: FileEditsConsent) => {
+    const edits = fileEditsWithin(sessionId, path, consent);
     if (edits === "saving") toastBus.handler?.error("Wait for the file save to finish.");
     return edits;
   };
@@ -110,9 +139,11 @@ function ProjectTree({
    * After the Daemon made the change: drops the drafts at or below `path`, unless some were typed while the
    * request ran, which nobody confirmed. Declining keeps them, and the editor stays on them to copy from.
    */
-  const settleEdits = (path: string, confirmed: boolean) => {
-    const late = fileEditsWithin(sessionId, path);
-    if (late !== false && !confirmed && !window.confirm(`Discard unsaved file changes made in ${path} meanwhile?`)) {
+  const settleEdits = (path: string, consent: FileEditsConsent) => {
+    if (
+      fileEditsWithin(sessionId, path, consent) !== false &&
+      !window.confirm(`Discard unsaved file changes made in ${path} meanwhile?`)
+    ) {
       return false;
     }
     discardFileEditsWithin(sessionId, path);
@@ -123,6 +154,7 @@ function ProjectTree({
     if (!writable(from) || from === to) return;
     const edits = unsavedEdits(from);
     if (edits === "saving" || (edits && !window.confirm(`Discard unsaved file changes in ${from}?`))) return;
+    const consent = fileEditsConsent(sessionId, from);
     const result = await moveSessionEntry(sessionId, from, to);
     if (!result.ok) {
       // A lost response may hide a move that happened.
@@ -130,7 +162,7 @@ function ProjectTree({
       index.reload();
       return fail(`move ${from}`, result.error);
     }
-    const discarded = settleEdits(from, edits);
+    const discarded = settleEdits(from, consent);
     index.reload();
     relocate(from, to);
     load(parentOf(from));
@@ -156,12 +188,16 @@ function ProjectTree({
 
   const askDelete = (row: TreeRow) => {
     const edits = unsavedEdits(row.path);
-    if (edits !== "saving") setDeleting({ row, unsaved: edits });
+    if (edits !== "saving") setDeleting({ row, unsaved: edits, consent: fileEditsConsent(sessionId, row.path) });
   };
 
-  const remove = async (row: TreeRow, confirmed: boolean) => {
+  const remove = async (row: TreeRow, asked: FileEditsConsent) => {
     setDeleting(null);
     if (!writable(row.path)) return;
+    // A save may have started, or a draft changed, while the dialog was open.
+    const late = unsavedEdits(row.path, asked);
+    if (late === "saving" || (late && !window.confirm(`Discard unsaved file changes in ${row.path}?`))) return;
+    const consent = fileEditsConsent(sessionId, row.path);
     const result = await deleteSessionEntry(sessionId, row.path);
     if (!result.ok) {
       // A folder may be partly removed before the failure.
@@ -169,7 +205,7 @@ function ProjectTree({
       index.reload();
       return fail(`delete ${row.path}`, result.error);
     }
-    const discarded = settleEdits(row.path, confirmed);
+    const discarded = settleEdits(row.path, consent);
     index.reload();
     relocate(row.path, null);
     load(parentOf(row.path));
@@ -191,9 +227,9 @@ function ProjectTree({
     else if (e.key === "ArrowUp") focus(i - 1);
     else if (row.kind === "dir" && (e.key === "ArrowRight" || e.key === "ArrowLeft")) {
       setOpen(row.path, e.key === "ArrowRight");
-    } else if (writable(row.path) && e.key === "F2") setEditing({ kind: "rename", path: row.path });
+    } else if (writableRow(row) && e.key === "F2") setEditing({ kind: "rename", path: row.path });
     // A Mac laptop's delete key sends Backspace; Cmd+Backspace deletes, as in Finder.
-    else if (writable(row.path) && (e.key === "Delete" || (e.key === "Backspace" && e.metaKey))) askDelete(row);
+    else if (writableRow(row) && (e.key === "Delete" || (e.key === "Backspace" && e.metaKey))) askDelete(row);
     else return;
     e.preventDefault();
   };
@@ -205,7 +241,7 @@ function ProjectTree({
       y,
       path: row.path,
       open: row.kind === "dir" ? undefined : { url: sessionRawFileUrl(sessionId, row.path) },
-      actions: writable(row.path)
+      actions: writableRow(row)
         ? [
             { label: "New file", run: () => startCreate("file", folder) },
             { label: "New folder", run: () => startCreate("dir", folder) },
@@ -221,8 +257,8 @@ function ProjectTree({
 
   // Desktop drag and drop: onto a folder, a file (its folder), or the background (the project root).
   /** `row` is the entry dropped on, when it is a file standing for its folder. */
-  const dropProps = (folder: string, row = folder) =>
-    writable(folder) && writable(row)
+  const dropProps = (folder: string, row?: TreeRow) =>
+    writable(folder) && (!row || writableRow(row))
       ? {
           onDragOver: (e: DragEvent) => {
             if (!e.dataTransfer.types.includes(DRAG_TYPE)) return;
@@ -293,12 +329,12 @@ function ProjectTree({
         ref={(el) => {
           rowRefs.current[i] = el;
         }}
-        draggable={writable(row.path)}
+        draggable={writableRow(row)}
         onDragStart={(e) => {
           e.dataTransfer.setData(DRAG_TYPE, JSON.stringify({ sessionId, path: row.path }));
           e.dataTransfer.effectAllowed = "move";
         }}
-        {...dropProps(row.kind === "dir" ? row.path : parentOf(row.path), row.path)}
+        {...dropProps(row.kind === "dir" ? row.path : parentOf(row.path), row)}
         onClick={() => {
           if (!longPress.fired.current) activate(row);
         }}
@@ -403,12 +439,13 @@ function ProjectTree({
           path={deleting.row.path}
           folder={deleting.row.kind === "dir"}
           unsaved={deleting.unsaved}
-          onConfirm={() => void remove(deleting.row, deleting.unsaved)}
+          onConfirm={() => void remove(deleting.row, deleting.consent)}
           onCancel={() => setDeleting(null)}
         />
       )}
       <div className="px-3 py-2 border-b border-surface-700/50 shrink-0 flex items-center gap-1">
         <input
+          ref={filterRef}
           type="text"
           value={filter}
           onChange={(e) => setFilter(e.target.value)}
@@ -451,7 +488,11 @@ function ProjectTree({
           <RefreshCw className="size-3.5" aria-hidden />
         </button>
       </div>
-      <div className={`flex-1 min-h-0 overflow-auto ${dropTarget === "" ? "bg-brand-600/10" : ""}`} {...dropProps("")}>
+      <div
+        ref={listRef}
+        className={`flex-1 min-h-0 overflow-auto ${dropTarget === "" ? "bg-brand-600/10" : ""}`}
+        {...dropProps("")}
+      >
         {body()}
       </div>
     </div>

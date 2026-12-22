@@ -3993,10 +3993,15 @@
       "id": "files.project-tree",
       "kind": "vitest",
       "risk": "high",
-      "specs": ["src/components/__tests__/FilesPane.test.tsx", "tests/files-tree.spec.ts"],
+      "specs": [
+        "src/components/__tests__/FilesPane.test.tsx",
+        "src/components/files/treeSelection.test.ts",
+        "tests/files-tree.spec.ts"
+      ],
       "components": [
         "web/src/components/FilesPane.tsx",
         "web/src/components/files/DeleteEntryConfirm.tsx",
+        "web/src/components/files/treeSelection.ts",
         "web/src/components/files/useFileTree.ts",
         "web/src/components/diff/FileContextMenu.tsx",
         "web/src/lib/api.ts",
