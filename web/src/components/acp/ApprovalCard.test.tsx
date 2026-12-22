@@ -255,6 +255,27 @@ describe("ApprovalCard option lists", () => {
     expect(screen.queryByTestId("option-preview")).toBeNull();
   });
 
+  it("labels the trio's preview toggles and shares one toggle when Allow and Always are the same option", () => {
+    const opt = (option_id: string, kind: ApprovalOption["kind"]) => ({
+      option_id,
+      name: option_id,
+      kind,
+      preview: `${option_id} detail`,
+    });
+    mount(makeApproval({ options: [opt("ok", "allow_once"), opt("all", "allow_always"), opt("no", "reject_once")] }));
+    expect(screen.getAllByRole("button", { name: /^Preview / }).map((b) => b.textContent)).toEqual([
+      "Preview Allow",
+      "Preview Always",
+      "Preview Deny",
+    ]);
+    cleanup();
+    mount(makeApproval({ nonce: "n-same", options: [opt("ok", "allow_once"), opt("no", "reject_once")] }));
+    expect(screen.getAllByRole("button", { name: /^Preview / }).map((b) => b.textContent)).toEqual([
+      "Preview Allow",
+      "Preview Deny",
+    ]);
+  });
+
   it("pins an option's preview with a toggle that never submits", () => {
     const onResolve = mount(
       question({

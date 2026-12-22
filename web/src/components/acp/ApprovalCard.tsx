@@ -70,25 +70,28 @@ export function ApprovalCard({ approval, onResolve }: Props) {
     const focus = () => setFocusedOption(id ?? null);
     return { onFocus: focus, onMouseEnter: focus };
   };
-  const previewToggle = (id: string | undefined, label: string) =>
+  const previewToggle = (id: string | undefined, label: string, inRow = false) =>
     options.find((o) => o.option_id === id)?.preview ? (
       <button
         key={label}
         type="button"
         className={`${PROMPT_SECONDARY} shrink-0 gap-1`}
         aria-expanded={pinnedOption === id}
-        aria-label={`Preview ${label}`}
+        aria-label={inRow ? `Preview ${label}` : undefined}
         onClick={() => setPinnedOption((p) => (p === id ? null : (id ?? null)))}
       >
         <Eye className="h-3.5 w-3.5" />
-        Preview
+        {inRow ? "Preview" : `Preview ${label}`}
       </button>
     ) : null;
+  const allowId = idOf("allow_once", "allow_always");
+  const alwaysId = idOf("allow_always", "allow_once");
+  // One option behind both Allow and Always needs one toggle.
   const trioToggles = isChoice
     ? []
     : [
-        previewToggle(idOf("allow_once", "allow_always"), "Allow"),
-        approval.destructive ? null : previewToggle(idOf("allow_always", "allow_once"), "Always"),
+        previewToggle(allowId, "Allow"),
+        approval.destructive || alwaysId === allowId ? null : previewToggle(alwaysId, "Always"),
         previewToggle(idOf("reject_once", "reject_always"), "Deny"),
       ].filter(Boolean);
   // A destructive tool can still ask its question through an option
@@ -329,7 +332,7 @@ export function ApprovalCard({ approval, onResolve }: Props) {
                     />
                   )}
                 </button>
-                {previewToggle(option.option_id, option.name)}
+                {previewToggle(option.option_id, option.name, true)}
               </div>
             );
           })}
