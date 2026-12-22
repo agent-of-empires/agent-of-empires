@@ -382,6 +382,41 @@ pub(super) async fn apply_orphan_session_plan(
     super::runtime::mutation_response(&snapshot.value.cursor, Json(outcome))
 }
 
+fn retained_resources(
+    state: &AppState,
+    panes: &crate::tmux::LiveSessionSnapshot,
+    row: &Instance,
+) -> Option<Keep> {
+    if !state
+        .acp_supervisor
+        .capture_retirement(&row.id)
+        .is_ok_and(|target| target.is_unowned())
+    {
+        return Some(Keep::WorkerUnretired);
+    }
+    if row.terminal_scopes.as_ref().is_some_and(|scopes| {
+        scopes.iter().any(|scope| {
+            !matches!(
+                scope,
+                crate::process::worker_registry::ScopeOwnership::Unscoped
+            )
+        })
+    }) {
+        return Some(Keep::TerminalUnretired);
+    }
+    if !state
+        .acp_event_store
+        .highest_seq_checked(&row.id)
+        .is_ok_and(|seq| seq == 0)
+    {
+        return Some(Keep::HistoryRetained);
+    }
+    if !panes.session_resources_absent(&row.id) {
+        return Some(Keep::TerminalUnretired);
+    }
+    None
+}
+
 fn apply(
     state: &Arc<AppState>,
     mut plan: Plan,
@@ -436,7 +471,8 @@ fn apply(
         .keys()
         .map(|id| state.acp_supervisor.fence_spawn_admission(id))
         .collect();
-    let mut unretired = HashSet::new();
+    let panes = crate::tmux::LiveSessionSnapshot::new();
+    let mut retained = HashMap::new();
     let result = store.commit(&mut |rows, _| {
         check_profile()?;
         let now = Timestamp::now();
@@ -454,14 +490,10 @@ fn apply(
                     anyhow::Error::from(error).context(crate::session::NativeStoreUnavailable)
                 })?
             {
-                if state
-                    .acp_supervisor
-                    .capture_retirement(&row.id)
-                    .is_ok_and(|target| target.is_unowned())
-                {
-                    outcome.removed.push(row.id.clone());
+                if let Some(reason) = retained_resources(state, &panes, row) {
+                    retained.insert(row.id.clone(), reason);
                 } else {
-                    unretired.insert(row.id.clone());
+                    outcome.removed.push(row.id.clone());
                 }
             }
         }
@@ -480,11 +512,7 @@ fn apply(
     for id in plan.rows.into_keys() {
         if outcome.removed.binary_search(&id).is_err() {
             outcome.kept.push(KeptOrphanSession {
-                reason: if unretired.contains(&id) {
-                    Keep::WorkerUnretired
-                } else {
-                    Keep::Changed
-                },
+                reason: retained.remove(&id).unwrap_or(Keep::Changed),
                 id,
             });
         }
@@ -561,6 +589,48 @@ mod tests {
                 ..
             }]
         ));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn terminal_resources_and_history_keep_the_session_record() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let root = tempfile::tempdir().unwrap();
+        let mut row = orphan("current title", &root.path().join("missing"));
+        row.view = crate::session::View::Terminal;
+        let state =
+            super::super::test_support::build_native_test_app_state(vec![row.clone()]).await;
+        let live_name = crate::tmux::Session::generate_name(&row.id, "old title");
+        let live = crate::tmux::LiveSessionSnapshot::from_parts(Some(vec![live_name]), None);
+        let empty = crate::tmux::LiveSessionSnapshot::from_parts(Some(Vec::new()), None);
+
+        assert!(matches!(
+            retained_resources(&state, &live, &row),
+            Some(Keep::TerminalUnretired)
+        ));
+        row.terminal_scopes = Some(vec![
+            crate::process::worker_registry::ScopeOwnership::Unresolved,
+        ]);
+        assert!(matches!(
+            retained_resources(&state, &empty, &row),
+            Some(Keep::TerminalUnretired)
+        ));
+        row.terminal_scopes = Some(vec![
+            crate::process::worker_registry::ScopeOwnership::Unscoped,
+        ]);
+        assert!(retained_resources(&state, &empty, &row).is_none());
+        state
+            .acp_event_store
+            .record(&row.id, 1, &crate::acp::Event::SessionCleared)
+            .unwrap();
+        assert!(matches!(
+            retained_resources(&state, &empty, &row),
+            Some(Keep::HistoryRetained)
+        ));
+        assert_eq!(
+            state.acp_event_store.highest_seq_checked(&row.id).unwrap(),
+            1
+        );
     }
 
     #[test]

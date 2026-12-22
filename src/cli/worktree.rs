@@ -28,6 +28,8 @@ pub enum WorktreeCommands {
     /// Cleanup orphaned worktrees
     Cleanup {
         /// Clean up only orphaned Session records through the Daemon; never remove checkouts
+        ///
+        /// Keeps records with runtime ownership or stored history.
         #[arg(long)]
         sessions_only: bool,
 
@@ -185,6 +187,10 @@ async fn cleanup_session_records(profile: &str, force: bool, offset: usize) -> R
             OrphanSessionKeepReason::Busy => "busy",
             OrphanSessionKeepReason::Changed => "no longer matches the preview",
             OrphanSessionKeepReason::WorkerUnretired => "Worker retirement is not proven",
+            OrphanSessionKeepReason::TerminalUnretired => "Terminal retirement is not proven",
+            OrphanSessionKeepReason::HistoryRetained => {
+                "Session history exists or could not be checked; use normal purge"
+            }
         };
         println!("Kept Session {}: {reason}", terminal_text(&row.id));
     }

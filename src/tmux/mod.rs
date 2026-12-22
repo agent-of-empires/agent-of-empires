@@ -1125,6 +1125,27 @@ impl LiveSessionSnapshot {
         Self::default()
     }
 
+    /// Keep a Session record when an owned tmux session exists or the inventory is uncertain.
+    pub fn session_resources_absent(&self, id: &str) -> bool {
+        let suffix = id_suffix(id);
+        let shapes = [
+            NameShape::agent(&suffix),
+            NameShape::terminal(&suffix),
+            NameShape::container(&suffix),
+        ];
+        self.sessions().is_some_and(|sessions| {
+            !sessions.iter().any(|(name, kind)| {
+                let marker = kind.map(SessionKind::as_marker);
+                shapes
+                    .iter()
+                    .any(|shape| shape.matches_marked(name, marker))
+                    || (name.starts_with(TOOL_PREFIX)
+                        && name.ends_with(&suffix)
+                        && SessionKind::of(name, marker) == Some(SessionKind::Tool))
+            })
+        })
+    }
+
     /// Build a snapshot from already-known parts, for tests that must not
     /// depend on a live tmux server.
     #[cfg(any(test, debug_assertions))]

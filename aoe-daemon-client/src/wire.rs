@@ -706,6 +706,8 @@ pub enum OrphanSessionKeepReason {
     Busy,
     Changed,
     WorkerUnretired,
+    TerminalUnretired,
+    HistoryRetained,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
