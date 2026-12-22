@@ -31,6 +31,7 @@ use crate::{
 
 const PLAN_TTL: Duration = Duration::from_secs(300);
 const MAX_PLANS: usize = 32;
+const MAX_PLANS_PER_CALLER: usize = 4;
 const MAX_CANDIDATES: usize = 512;
 
 type Caller = (Principal, Option<String>, Option<[u8; 32]>);
@@ -47,24 +48,25 @@ struct Plan {
 }
 
 impl Plans {
-    fn insert(&self, plan: Plan) -> String {
+    fn insert(&self, plan: Plan) -> Option<String> {
         let mut plans = self
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         plans.retain(|_, entry| entry.expires > Instant::now());
-        if plans.len() >= MAX_PLANS {
-            // Reclaim this caller's oldest plan first so its abandoned prompts cannot block others.
-            let (oldest, _) = plans
-                .iter()
-                .min_by_key(|(_, entry)| (entry.caller != plan.caller, entry.expires))
-                .expect("full plan cache is nonempty");
-            let oldest = *oldest;
+        let mut own_count = 0;
+        let oldest = plans
+            .iter()
+            .filter(|(_, entry)| entry.caller == plan.caller)
+            .inspect(|_| own_count += 1)
+            .min_by_key(|(_, entry)| entry.expires);
+        if own_count >= MAX_PLANS_PER_CALLER || plans.len() >= MAX_PLANS {
+            let oldest = *oldest?.0;
             plans.remove(&oldest);
         }
         let id = Uuid::new_v4();
         plans.insert(id, plan);
-        id.to_string()
+        Some(id.to_string())
     }
 
     fn take(&self, id: &str, caller: &Caller) -> Option<Plan> {
@@ -204,9 +206,14 @@ pub(super) async fn plan_orphan_sessions(
         let identity = storage.bound_profile_identity()?;
         let mut rows = BTreeMap::new();
         let mut candidates = Vec::new();
+        let mut total_candidates = 0;
         let now = Timestamp::now();
         for row in storage.load_instances_complete()? {
             if checked_orphaned_session(&row, now)? {
+                total_candidates += 1;
+                if rows.len() == MAX_CANDIDATES {
+                    continue;
+                }
                 let binding = RowIdentity::of(&row).expect("orphaned rows have a checkout");
                 candidates.push(OrphanSessionCandidate {
                     id: row.id.clone(),
@@ -217,27 +224,32 @@ pub(super) async fn plan_orphan_sessions(
                     rows.insert(row.id, binding).is_none(),
                     "duplicate Session ID"
                 );
-                anyhow::ensure!(rows.len() <= MAX_CANDIDATES, "too many orphaned Sessions");
             }
         }
         storage.verify_bound_profile()?;
-        Ok((identity, candidates, rows))
+        Ok((identity, candidates, rows, total_candidates))
     })
     .await;
-    let Ok(Ok((identity, sessions, rows))) = result else {
+    let Ok(Ok((identity, sessions, rows, total_candidates))) = result else {
         return inventory_unavailable();
     };
     let Ok(snapshot) = state.runtime.publish(&state).await else {
         return inventory_unavailable();
     };
     let plan_id = if body.prepare_apply && !rows.is_empty() {
-        Some(state.runtime.orphan_session_plans.insert(Plan {
+        let Some(id) = state.runtime.orphan_session_plans.insert(Plan {
             caller,
             expires: Instant::now() + PLAN_TTL,
             profile: profile.clone(),
             identity,
             rows,
-        }))
+        }) else {
+            return refuse(
+                ApiErrorCode::CleanupPlanCapacity,
+                "Cleanup plan capacity reached; try a fresh preview shortly",
+            );
+        };
+        Some(id)
     } else {
         None
     };
@@ -247,6 +259,7 @@ pub(super) async fn plan_orphan_sessions(
             profile,
             sessions,
             plan_id,
+            total_candidates,
         }),
     )
 }
@@ -448,16 +461,36 @@ mod tests {
             rows: BTreeMap::new(),
         };
 
-        let preserved = plans.insert(plan(2, "other", 0));
-        let oldest = plans.insert(plan(1, "default", 1));
-        for offset in 2..MAX_PLANS as u64 {
-            plans.insert(plan(1, "default", offset));
+        let preserved = plans.insert(plan(2, "other", 0)).unwrap();
+        let oldest = plans.insert(plan(1, "default", 1)).unwrap();
+        for offset in 2..=MAX_PLANS_PER_CALLER as u64 {
+            plans.insert(plan(1, "default", offset)).unwrap();
         }
 
-        let fresh = plans.insert(plan(1, "default", MAX_PLANS as u64));
+        let fresh = plans.insert(plan(1, "default", 100)).unwrap();
         assert!(plans.take(&oldest, &caller(1)).is_none());
         assert_eq!(plans.take(&preserved, &caller(2)).unwrap().profile, "other");
         assert!(plans.take(&fresh, &caller(2)).is_none());
         assert_eq!(plans.take(&fresh, &caller(1)).unwrap().profile, "default");
+    }
+
+    #[test]
+    fn full_plan_cache_refuses_new_caller_without_invalidating_live_plans() {
+        let plans = Plans::default();
+        let plan = |uid| Plan {
+            caller: (Principal::LocalPeer { uid }, None, None),
+            expires: Instant::now() + PLAN_TTL,
+            profile: "default".into(),
+            identity: (1, 1),
+            rows: BTreeMap::new(),
+        };
+        let issued: Vec<_> = (0..MAX_PLANS as u32)
+            .map(|uid| (uid, plans.insert(plan(uid)).unwrap()))
+            .collect();
+
+        assert!(plans.insert(plan(MAX_PLANS as u32)).is_none());
+        for (uid, id) in issued {
+            assert!(plans.take(&id, &plan(uid).caller).is_some());
+        }
     }
 }

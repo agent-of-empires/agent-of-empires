@@ -668,6 +668,7 @@ pub struct OrphanSessionPlan {
     pub profile: String,
     pub sessions: Vec<OrphanSessionCandidate>,
     pub plan_id: Option<String>,
+    pub total_candidates: usize,
 }
 
 #[derive(Debug, Deserialize, Serialize)]

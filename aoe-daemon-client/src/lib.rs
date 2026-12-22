@@ -182,6 +182,8 @@ fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &
         Some(ApiErrorCode::ReadOnly) => "Daemon is read-only; request refused".into(),
         Some(ApiErrorCode::CleanupInventoryUnavailable) =>
             "The Daemon could not check the Session inventory; inspect Daemon health and try a fresh preview.".into(),
+        Some(ApiErrorCode::CleanupPlanCapacity) =>
+            "The Daemon has too many pending cleanup plans; try a fresh preview shortly.".into(),
         Some(ApiErrorCode::SessionRunning) =>
             "Stop the session before renaming its worktree directory or branch".into(),
         Some(ApiErrorCode::DuplicateSession) =>

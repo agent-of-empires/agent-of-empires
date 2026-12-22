@@ -67,6 +67,7 @@ pub enum ApiErrorCode {
     PinNamespaceBusy,
     OutcomeUnconfirmed,
     CleanupInventoryUnavailable,
+    CleanupPlanCapacity,
     RenameNotApplied,
     QueueClearNotSaved,
     /// The project path is not a directory on the Daemon host.
@@ -229,6 +230,7 @@ impl ApiErrorCode {
             Self::PinNamespaceBusy => "pin_namespace_busy",
             Self::OutcomeUnconfirmed => "outcome_unconfirmed",
             Self::CleanupInventoryUnavailable => "cleanup_inventory_unavailable",
+            Self::CleanupPlanCapacity => "cleanup_plan_capacity",
             Self::RenameNotApplied => "rename_not_applied",
             Self::QueueClearNotSaved => "queue_clear_not_saved",
             Self::WorkingDirMissing => "working_dir_missing",
@@ -425,7 +427,9 @@ impl ApiErrorCode {
             | Self::McpLoginNotFound
             | Self::PluginTerminalNotFound => StatusCode::NOT_FOUND,
             Self::McpLoginExpired => StatusCode::GONE,
-            Self::McpLoginRateLimited | Self::SpeechBusy => StatusCode::TOO_MANY_REQUESTS,
+            Self::McpLoginRateLimited | Self::SpeechBusy | Self::CleanupPlanCapacity => {
+                StatusCode::TOO_MANY_REQUESTS
+            }
             Self::SmartRenameSkipped | Self::McpServerNoLoginNeeded => StatusCode::CONFLICT,
             Self::SmartRenameFailed
             | Self::PluginPreviewFailed
@@ -515,6 +519,7 @@ impl ApiErrorCode {
             b"pin_namespace_busy" => Self::PinNamespaceBusy,
             b"outcome_unconfirmed" => Self::OutcomeUnconfirmed,
             b"cleanup_inventory_unavailable" => Self::CleanupInventoryUnavailable,
+            b"cleanup_plan_capacity" => Self::CleanupPlanCapacity,
             b"rename_not_applied" => Self::RenameNotApplied,
             b"queue_clear_not_saved" => Self::QueueClearNotSaved,
             b"agent_hooks_not_approved" => Self::AgentHooksNotApproved,
@@ -968,6 +973,7 @@ mod tests {
             PinNamespaceBusy,
             OutcomeUnconfirmed,
             CleanupInventoryUnavailable,
+            CleanupPlanCapacity,
             RenameNotApplied,
             QueueClearNotSaved,
             WorkingDirMissing,

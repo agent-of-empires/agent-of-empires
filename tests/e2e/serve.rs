@@ -171,6 +171,37 @@ async fn orphan_cleanup_apply_refuses_wrong_epoch_and_never_expands_a_plan() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+#[parallel]
+fn orphan_cleanup_progresses_in_confirmed_batches() {
+    require_tmux!();
+    let mut h = TuiTestHarness::new_in_tmp("orphan-cleanup-batches");
+    h.remove_env("AOE_CITYHALL_MODE");
+    h.stop_daemon_on_drop();
+    let names: Vec<_> = (0..513).map(|index| format!("orphan-{index:03}")).collect();
+    let names: Vec<_> = names.iter().map(String::as_str).collect();
+    seed_orphan_cleanup(&h, &names);
+    h.run_cli_ok(&["serve", "--core-only"]);
+
+    let preview = h.run_cli_ok(&["worktree", "cleanup", "--sessions-only"]);
+    assert!(preview.contains("Showing 512 of 513 orphaned Sessions"));
+    assert!(!preview.contains("orphan-512"));
+    let result = h.run_cli_with_stdin(
+        &["worktree", "cleanup", "--sessions-only", "--force"],
+        "yes\n",
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+
+    let remaining = h.run_cli_ok(&["worktree", "cleanup", "--sessions-only"]);
+    assert!(remaining.contains("orphan-512"));
+    assert!(!remaining.contains("orphan-000"));
+}
+
 /// Resolve the daemon's PID file inside the harness's isolated home.
 /// Mirrors `crate::session::get_app_dir`'s platform split.
 fn daemon_pid_path(h: &TuiTestHarness) -> PathBuf {

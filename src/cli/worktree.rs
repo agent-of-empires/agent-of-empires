@@ -102,6 +102,13 @@ async fn cleanup_session_records(profile: &str, force: bool) -> Result<()> {
         println!("No orphaned Sessions found.");
         return Ok(());
     }
+    if plan.sessions.len() < plan.total_candidates {
+        println!(
+            "Showing {} of {} orphaned Sessions. Run cleanup again after removing this batch.",
+            plan.sessions.len(),
+            plan.total_candidates
+        );
+    }
     if !force {
         println!("Dry-run: use --force to confirm removal of Session records.");
         return Ok(());
