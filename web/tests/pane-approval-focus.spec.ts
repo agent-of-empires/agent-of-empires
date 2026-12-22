@@ -1,10 +1,10 @@
-// Browser focus recovery for a pane Session's approval card: removing the answered card
-// hands focus to the next card, falls back to this Session's transcript after the last
-// one, and leaves focus where the user moved it when the answer lands late.
+// Browser focus recovery for a pane Session's approval card: the accepted answer turns
+// the card into Retry, removing it hands focus to the next card or this Session's
+// transcript after the row clears the nonce, and focus the user moved elsewhere stays.
 
 import type { Page } from "@playwright/test";
 import { test, expect } from "./helpers/mockedTest";
-import { agentMessageChunk, mockAcpSession, openStructuredSession } from "./helpers/acpMock";
+import { agentMessageChunk, mockAcpSession, openStructuredSession, type AcpSessionMock } from "./helpers/acpMock";
 
 const SURFACES = {
   runtime: "pane",
@@ -18,11 +18,18 @@ const SURFACES = {
   },
 };
 
+const ROW_POLL_TIMEOUT = 10_000;
+
 function paneApproval(nonce: string, tool_name: string) {
   return { nonce, tool_name, target: "", destructive: false, choice: false };
 }
 
-async function openPaneCards(page: Page, approvals: unknown[], hold?: Promise<void>, onRequest?: () => void) {
+async function openPaneCards(
+  page: Page,
+  approvals: unknown[],
+  hold?: Promise<void>,
+  onRequest?: () => void,
+): Promise<AcpSessionMock> {
   await page.addInitScript(() => localStorage.setItem("aoe-web-surface-preference", "structured"));
   const mock = await mockAcpSession(page, {
     title: "pane-approval-focus",
@@ -37,26 +44,41 @@ async function openPaneCards(page: Page, approvals: unknown[], hold?: Promise<vo
   });
   await openStructuredSession(page, mock);
   await expect(page.getByTestId("pane-approval")).toHaveCount(approvals.length);
+  return mock;
 }
 
-test("answering the first card moves focus to the next card", async ({ page }) => {
-  await openPaneCards(page, [paneApproval("pane-a", "Allow edit?"), paneApproval("pane-b", "Run command?")]);
+test("answering the first card moves focus to the next card when the row clears it", async ({ page }) => {
+  const mock = await openPaneCards(page, [
+    paneApproval("pane-a", "Allow edit?"),
+    paneApproval("pane-b", "Run command?"),
+  ]);
   const cards = page.getByTestId("pane-approval");
   const allow = cards.nth(0).getByRole("button", { name: "Allow", exact: true });
   await allow.focus();
   await allow.click();
 
-  await expect(cards).toHaveCount(1);
+  // A 204 keeps the card retryable until the row stops publishing the nonce.
+  const retry = cards.nth(0).getByRole("button", { name: /Retry Allow/ });
+  await expect(retry).toBeVisible();
+  await expect(retry).toBeFocused();
+  await expect(cards).toHaveCount(2);
+
+  mock.setSessionFields({ pending_approvals: [paneApproval("pane-b", "Run command?")] });
+  await expect(cards).toHaveCount(1, { timeout: ROW_POLL_TIMEOUT });
   await expect(cards.nth(0).getByRole("button", { name: "Allow", exact: true })).toBeFocused();
 });
 
-test("answering the last card falls back to this Session's transcript", async ({ page }) => {
-  await openPaneCards(page, [paneApproval("pane-last", "Allow edit?")]);
+test("answering the last card falls back to this Session's transcript once the row clears it", async ({ page }) => {
+  const mock = await openPaneCards(page, [paneApproval("pane-last", "Allow edit?")]);
   const allow = page.getByTestId("pane-approval").getByRole("button", { name: "Allow", exact: true });
   await allow.focus();
   await allow.click();
 
-  await expect(page.getByTestId("pane-approval")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: /Retry Allow/ })).toBeFocused();
+  await expect(page.getByTestId("pane-approval")).toHaveCount(1);
+
+  mock.setSessionFields({ pending_approvals: [] });
+  await expect(page.getByTestId("pane-approval")).toHaveCount(0, { timeout: ROW_POLL_TIMEOUT });
   await expect(page.getByTestId("acp-viewport")).toBeFocused();
 });
 
@@ -65,7 +87,7 @@ test("focus moved elsewhere while the answer is in flight stays there", async ({
   const hold = new Promise<void>((resolve) => (release = resolve));
   let requestStarted!: () => void;
   const started = new Promise<void>((resolve) => (requestStarted = resolve));
-  await openPaneCards(page, [paneApproval("pane-held", "Allow edit?")], hold, requestStarted);
+  const mock = await openPaneCards(page, [paneApproval("pane-held", "Allow edit?")], hold, requestStarted);
   const card = page.getByTestId("pane-approval");
   const allow = card.getByRole("button", { name: "Allow", exact: true });
   await allow.focus();
@@ -83,6 +105,12 @@ test("focus moved elsewhere while the answer is in flight stays there", async ({
 
   release();
 
-  await expect(card).toHaveCount(0);
+  // The accepted card stays retryable, and the focused control elsewhere is kept.
+  await expect(card.getByRole("button", { name: /Retry Allow/ })).toBeVisible();
+  await expect(card).toHaveCount(1);
+  await expect(page.locator("#elsewhere")).toBeFocused();
+
+  mock.setSessionFields({ pending_approvals: [] });
+  await expect(card).toHaveCount(0, { timeout: ROW_POLL_TIMEOUT });
   await expect(page.locator("#elsewhere")).toBeFocused();
 });

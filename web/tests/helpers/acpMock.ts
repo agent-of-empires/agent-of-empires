@@ -57,6 +57,8 @@ export interface AcpSessionMock {
   pushEvents: (events: unknown[]) => void;
   /** Send a fresh folded snapshot over the open WS, `reducedState` with `patch` over it. */
   sendReducedState: (patch: Record<string, unknown>) => void;
+  /** Replace fields on the listed Session row that the next poll returns. */
+  setSessionFields: (patch: Record<string, unknown>) => void;
   /** Close the open ACP socket and, while `refuse` holds, close every redial at once. */
   dropSocket: (refuse: boolean) => void;
   /** Redials connect again; counts the connections made since. */
@@ -151,6 +153,7 @@ export async function mockAcpSession(page: Page, opts: AcpSessionMockOptions = {
   const sessionId = opts.sessionId ?? "sess-1";
   const title = opts.title ?? "acp-mock";
   const agent = opts.agent ?? "fake-agent";
+  const sessionFields: Record<string, unknown> = { ...opts.sessionFields };
 
   let seq = 0;
   let ws: WebSocketRoute | null = null;
@@ -192,6 +195,9 @@ export async function mockAcpSession(page: Page, opts: AcpSessionMockOptions = {
     telemetryPings: [],
     pushEvents,
     sendReducedState: (patch) => ws?.send(JSON.stringify({ kind: "reduced_state", state: snapshot(patch) })),
+    setSessionFields: (patch) => {
+      Object.assign(sessionFields, patch);
+    },
     dropSocket: (refuse) => {
       refuseSockets = refuse;
       void ws?.close();
@@ -282,7 +288,7 @@ export async function mockAcpSession(page: Page, opts: AcpSessionMockOptions = {
         : {}),
       ...(opts.rateLimitAutoResume === undefined ? {} : { rate_limit_auto_resume: opts.rateLimitAutoResume }),
       agent_profile: profileFor(agent),
-      ...opts.sessionFields,
+      ...sessionFields,
     };
     return r.fulfill({
       headers: { "aoe-runtime-epoch": "mock-runtime", "aoe-runtime-revision": "1" },
