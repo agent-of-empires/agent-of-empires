@@ -29,6 +29,8 @@ export const normalizePath = (path: string) =>
 export function useFileTree(sessionId: string) {
   const [folders, setFolders] = useState<Map<string, Folder>>(() => new Map());
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set(expandedBySession.get(sessionId)));
+  // Read at call time: an action that settles after an await must not restore folders opened or closed meanwhile.
+  const openNow = useCallback(() => new Set(expandedBySession.get(sessionId)), [sessionId]);
   // The latest request per folder; an older response must not restore entries a newer one removed.
   const requests = useRef(new Map<string, number>());
 
@@ -58,10 +60,10 @@ export function useFileTree(sessionId: string) {
 
   // Collapsed folders drop their listings, so neither they nor the filter show what changed since; expanding reloads them.
   const refresh = useCallback(() => {
-    const open = new Set(["", ...expanded]);
+    const open = openNow().add("");
     setFolders((prev) => new Map([...prev].filter(([path]) => open.has(path))));
     for (const path of open) load(path);
-  }, [expanded, load]);
+  }, [openNow, load]);
 
   useEffect(() => {
     for (const path of ["", ...(expandedBySession.get(sessionId) ?? [])]) fetchFolder(path);
@@ -78,26 +80,26 @@ export function useFileTree(sessionId: string) {
   // Opening reloads, so a folder the agent changed while it was closed is current; old rows stay until then.
   const setOpen = useCallback(
     (path: string, open: boolean) => {
-      const next = new Set(expanded);
+      const next = openNow();
       if (open) next.add(path);
       else next.delete(path);
       saveExpanded(next);
       if (open) load(path);
     },
-    [expanded, load, saveExpanded],
+    [openNow, load, saveExpanded],
   );
 
   /** Opens `path` and every folder above it. */
   const reveal = useCallback(
     (path: string) => {
-      const next = new Set(expanded);
+      const next = openNow();
       for (let dir = path; dir; dir = parentOf(dir)) {
         if (!next.has(dir)) load(dir);
         next.add(dir);
       }
       saveExpanded(next);
     },
-    [expanded, load, saveExpanded],
+    [openNow, load, saveExpanded],
   );
 
   /** After `from` moved to `to`, or was deleted (`to` null): drop its cached subtree and carry open folders along. */
@@ -105,14 +107,14 @@ export function useFileTree(sessionId: string) {
     (from: string, to: string | null) => {
       setFolders((prev) => new Map([...prev].filter(([path]) => !isWithin(from, path))));
       const next = new Set<string>();
-      for (const path of expanded) {
+      for (const path of openNow()) {
         if (!isWithin(from, path)) next.add(path);
         else if (to !== null) next.add(to + path.slice(from.length));
       }
       saveExpanded(next);
       if (to !== null) for (const path of next) if (isWithin(to, path)) load(path);
     },
-    [expanded, load, saveExpanded],
+    [openNow, load, saveExpanded],
   );
 
   const rows = useMemo(() => {
