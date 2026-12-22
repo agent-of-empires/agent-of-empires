@@ -160,7 +160,7 @@ impl AcpError {
         let unavailable = |reason: Why, message: String| AcpError::AdapterUnavailable {
             adapter: command.to_string(),
             reason,
-            repair: Some(repair.clone()),
+            repair: matches!(reason, Why::AutoInstallOff | Why::NodeTooOld).then(|| repair.clone()),
             message,
         };
         match reason {
