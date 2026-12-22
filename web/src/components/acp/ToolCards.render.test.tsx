@@ -966,8 +966,11 @@ describe("AdvisorToolCard", () => {
     expect(text()).toContain("kept");
     expect(text()).not.toContain("_aoe_");
     cleanup();
+    // The header is a button only when the card can expand.
+    expect(renderCard(tool).container.querySelector("button")).not.toBeNull();
+    cleanup();
     const bare = renderCard({ ...tool, args_preview: args({ _aoe_title: "Frobnicate" }) });
-    expect(bare.container.querySelector('[data-testid="tool-input"]')).toBeNull();
+    expect(bare.container.querySelector("button")).toBeNull();
   });
 });
 
