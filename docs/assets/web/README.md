@@ -5,5 +5,5 @@ The PNGs in `docs/assets/web/` and `docs/assets/structured-view/` are generated 
 - **Generated, never hand-edited.** To change an image, change the UI or the capture spec and re-run the script.
 - **Deterministic inputs**: fixed viewports (1440x900 desktop, 390x844 mobile), reduced motion, seeded data, no live accounts.
 - **Hero shots only.** The spec can produce more on demand; only a small representative set is committed.
-- **Refresh when the surface changes.** A screenshot that no longer matches the UI is a docs bug, so re-run the script in the same PR or open a follow-up.
+- **Refresh when the surface changes.** A screenshot that no longer matches the UI is a docs bug, so re-run the script in the same PR.
 - **Not wired into CI**, because pixel-diffing a fast-moving UI is noisy across runners.

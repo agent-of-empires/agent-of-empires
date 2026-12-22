@@ -2,11 +2,12 @@
 //! from the approval policy or by asking the user.
 
 use crate::acp::agent_profiles;
+use crate::acp::aoe_meta::{Handled, Primitive};
 use crate::acp::approvals::{
     is_choice_list, ApprovalDecision, ApprovalOption, ApprovalOptionKind, Nonce,
 };
 use crate::acp::elicitations::{parse_elicitation, ElicitationOutcome};
-use crate::acp::permissions::build_approval;
+use crate::acp::permissions::build_approval_for_input;
 use crate::acp::state::{Event, ToolCall};
 use agent_client_protocol::v1::schema::{
     CreateElicitationRequest, CreateElicitationResponse, ElicitationAction, PermissionOptionKind,
@@ -27,10 +28,15 @@ use super::tool_context::{permission_raw_input_with_context, ToolContextCache};
 use super::tool_output::{full_prompt, preview_optional_args, tool_kind_str};
 
 /// A kind we cannot map back is dropped rather than guessed at, so no client
-/// offers a button whose meaning is unknown.
+/// offers a button whose meaning is unknown. Previews come from the envelopes on
+/// the request and on each option.
 pub(super) fn approval_options(
     options: &[agent_client_protocol::v1::schema::PermissionOption],
+    request_meta: &Option<agent_client_protocol::v1::schema::Meta>,
 ) -> Vec<ApprovalOption> {
+    let previews = crate::acp::aoe_meta::option_previews(
+        std::iter::once(request_meta).chain(options.iter().map(|o| &o.meta)),
+    );
     options
         .iter()
         .filter_map(|o| {
@@ -45,6 +51,7 @@ pub(super) fn approval_options(
                 option_id: o.option_id.0.to_string(),
                 name: o.name.clone(),
                 kind,
+                preview: crate::acp::aoe_meta::preview_for(&previews, &o.option_id.0),
             })
         })
         .collect()
@@ -110,12 +117,18 @@ fn decision_for_option(
 }
 
 /// Pairs the start frame `handle_permission_request` emits; without it a
-/// denied tool hangs on "running" until the turn ends (#1713).
+/// denied tool hangs on "running" until the turn ends (#1713). This bypasses
+/// the context cache, so the call is forgotten here.
 pub(super) async fn emit_permission_denied(
     event_tx: &mpsc::Sender<Event>,
+    tool_context_cache: &ToolContextCache,
     tool_call_id: &str,
     content: &str,
 ) {
+    tool_context_cache
+        .lock()
+        .expect("tool context cache mutex poisoned")
+        .remove(tool_call_id);
     let _ = event_tx
         .send(Event::ToolCallCompleted {
             tool_call_id: tool_call_id.to_string(),
@@ -131,21 +144,36 @@ pub(super) async fn emit_permission_denied(
 /// Clear the approval card and close the start frame `handle_permission_request`
 /// emitted. Neither a cancel nor an unmatched option produces an agent
 /// completion, so nothing else would terminate the tool card (#1713).
-async fn cancel_approval(event_tx: &mpsc::Sender<Event>, nonce: &Nonce, tool_call_id: &str) {
+async fn cancel_approval(
+    event_tx: &mpsc::Sender<Event>,
+    tool_context_cache: &ToolContextCache,
+    nonce: &Nonce,
+    tool_call_id: &str,
+) {
     let _ = event_tx
         .send(Event::ApprovalResolved {
             nonce: nonce.clone(),
             decision: ApprovalDecision::Cancelled,
         })
         .await;
-    emit_permission_denied(event_tx, tool_call_id, "permission cancelled").await;
+    emit_permission_denied(
+        event_tx,
+        tool_context_cache,
+        tool_call_id,
+        "permission cancelled",
+    )
+    .await;
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_permission_request(
     request: RequestPermissionRequest,
     event_tx: mpsc::Sender<Event>,
     pending: PendingResponders,
     profile: &'static agent_profiles::AgentProfile,
+    handled: Handled,
+    proxied: bool,
+    presentations: &agent_profiles::ToolPresentations,
     tool_context_cache: ToolContextCache,
     admission: Option<RwLockReadGuard<'_, ()>>,
 ) -> Result<RequestPermissionResponse, agent_client_protocol::Error> {
@@ -176,6 +204,8 @@ pub(super) async fn handle_permission_request(
         cached_raw_input.as_ref(),
     );
     let args_preview = preview_optional_args(enriched_raw_input.as_ref());
+    let tool_presentation =
+        agent_profiles::tool_presentation(presentations, &title, enriched_raw_input.as_ref());
     let tool_call = ToolCall {
         prompt: enriched_raw_input.as_ref().and_then(full_prompt),
         id: request.tool_call.tool_call_id.0.to_string(),
@@ -189,24 +219,56 @@ pub(super) async fn handle_permission_request(
             .unwrap_or_else(|| "other".into()),
         args_preview,
         started_at: crate::time::Timestamp::now(),
-        parent_tool_call_id: profile.parent_tool_use_id_from_meta(&request.tool_call.meta),
+        // A claimed parent belongs to the proxy's start frame; the reducer keeps it.
+        parent_tool_call_id: (!handled.contains(Primitive::ParentToolCall))
+            .then(|| profile.parent_tool_use_id_from_meta(&request.tool_call.meta))
+            .flatten(),
         memory_recall: None,
+        tool_presentation,
         diffs: Vec::new(),
     };
     // Gemini sends no standalone `tool_call` start frame, so without this the
-    // approved tool would have no transcript card. The reducer dedupes
-    // tool_start by id, so a later real start frame merges in place (#1713).
-    let _ = event_tx
-        .send(Event::ToolCallStarted {
+    // approved tool would have no transcript card (#1713). On a proxied stream a
+    // call the adapter already started keeps its own start and takes only what
+    // this request adds; elsewhere the reducer merges a repeated start.
+    let already_started = proxied
+        && tool_context_cache
+            .lock()
+            .expect("tool context cache mutex poisoned")
+            .is_started(&tool_call_id);
+    let start_event = if already_started {
+        let title = request.tool_call.fields.title.clone();
+        let args_preview = Some(tool_call.args_preview.clone()).filter(|a| !a.trim().is_empty());
+        let parent_tool_call_id = tool_call.parent_tool_call_id.clone();
+        let tool_presentation = tool_call.tool_presentation.clone();
+        (title.is_some()
+            || args_preview.is_some()
+            || parent_tool_call_id.is_some()
+            || tool_presentation.is_some())
+        .then(|| Event::ToolCallUpdated {
+            tool_call_id: tool_call_id.clone(),
+            title,
+            args_preview,
+            prompt: tool_call.prompt.clone(),
+            started_at: None,
+            diffs: None,
+            parent_tool_call_id,
+            tool_presentation,
+        })
+    } else {
+        Some(Event::ToolCallStarted {
             tool_call: tool_call.clone(),
         })
-        .await;
-    let offered = approval_options(&request.options);
+    };
+    if let Some(event) = start_event {
+        let _ = event_tx.send(event).await;
+    }
+    let offered = approval_options(&request.options, &request.meta);
     // A choice list (N same-kind options) must never be answered by kind: a
     // generic client rendered no labels and sent no option id, so by-kind
     // selection would answer the agent's first option for the user (#3741).
     let choice_list = is_choice_list(&offered);
-    let mut approval = build_approval(tool_call, offered);
+    let mut approval = build_approval_for_input(tool_call, offered, enriched_raw_input.as_ref());
     // A destructive approval keeps the card's hold-to-allow, which the plan
     // modal's Allow would bypass.
     if !approval.destructive {
@@ -288,7 +350,13 @@ pub(super) async fn handle_permission_request(
                     .await;
                 // A denied tool never runs, so close its start frame (#1713).
                 if matches!(decision, ApprovalDecision::Deny) {
-                    emit_permission_denied(&event_tx, &tool_call_id, "permission denied").await;
+                    emit_permission_denied(
+                        &event_tx,
+                        &tool_context_cache,
+                        &tool_call_id,
+                        "permission denied",
+                    )
+                    .await;
                 }
                 (
                     RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(option_id)),
@@ -300,13 +368,13 @@ pub(super) async fn handle_permission_request(
                     choice_list = choice_list_unanswered,
                     "no option matched (decision {decision:?}, requested {requested:?}); cancelling"
                 );
-                cancel_approval(&event_tx, &nonce, &tool_call_id).await;
+                cancel_approval(&event_tx, &tool_context_cache, &nonce, &tool_call_id).await;
                 (RequestPermissionOutcome::Cancelled, "cancelled")
             }
         }
         // An explicit cancel_permission, or the resolver dropped on teardown.
         Ok(ApprovalResolutionMessage::Cancelled) | Err(_) => {
-            cancel_approval(&event_tx, &nonce, &tool_call_id).await;
+            cancel_approval(&event_tx, &tool_context_cache, &nonce, &tool_call_id).await;
             (RequestPermissionOutcome::Cancelled, "cancelled")
         }
     };
@@ -410,6 +478,23 @@ mod tests {
         PermissionOption::new(PermissionOptionId::new(id), name, kind)
     }
 
+    #[test]
+    fn an_envelope_previews_the_option_it_names() {
+        let meta = serde_json::json!({"aoe": {"v": 4, "key": "k",
+            "option_preview": {"option_id": "no", "markdown": "**why**"}}})
+        .as_object()
+        .cloned();
+        let options = [
+            option("yes", "Yes", PermissionOptionKind::AllowOnce),
+            option("no", "No", PermissionOptionKind::RejectOnce),
+        ];
+        let previews: Vec<_> = approval_options(&options, &meta)
+            .into_iter()
+            .map(|o| o.preview)
+            .collect();
+        assert_eq!(previews, [None, Some("**why**".to_string())]);
+    }
+
     /// In a question list every option is `allow_once`, so answering by kind
     /// would always send the first. The client's picked id wins, and an id
     /// belonging to no option resolves to nothing rather than a guess (#3741).
@@ -475,7 +560,7 @@ mod tests {
             assert_eq!(decision_for_option(&options, &missing), None);
 
             assert_eq!(
-                approval_options(&options)
+                approval_options(&options, &None)
                     .into_iter()
                     .map(|o| (o.option_id, o.name, o.kind))
                     .collect::<Vec<_>>(),
@@ -531,6 +616,11 @@ mod tests {
             event_tx,
             pending.clone(),
             &crate::acp::agent_profiles::GEMINI,
+            Handled::default(),
+            false,
+            &crate::acp::agent_profiles::GEMINI
+                .execution
+                .tool_presentations,
             cache,
             None,
         ));
@@ -566,7 +656,8 @@ mod tests {
         }
     }
     /// The plan modal's Allow is a single click, so a destructive approval must
-    /// not carry a plan even when its input has a `plan` field.
+    /// not carry a plan even when its input has a `plan` field. A file too long for
+    /// the preview is judged by its path, not by its text (#7255).
     #[tokio::test]
     async fn plan_is_only_attached_to_non_destructive_approvals() {
         use agent_client_protocol::v1::schema::{
@@ -576,6 +667,10 @@ mod tests {
         use std::sync::Arc;
         use tokio::sync::Mutex;
 
+        let long_write = |path: &str| {
+            let content = format!("#!/usr/bin/env bash\n{}", "x".repeat(20 * 1024));
+            serde_json::json!({ "content": content, "file_path": path, "plan": "# Plan" })
+        };
         for (title, raw_input, want_plan) in [
             (
                 "Ready to code?",
@@ -587,6 +682,9 @@ mod tests {
                 serde_json::json!({ "command": "rm -rf /tmp/x", "plan": "# Plan" }),
                 false,
             ),
+            ("Write", long_write("/home/me/app/scripts/x.sh"), true),
+            ("Write", long_write("/etc/x"), false),
+            ("Write", long_write("/home/me/.ssh/config"), false),
         ] {
             let (event_tx, mut event_rx) = mpsc::channel(16);
             let pending: PendingResponders = Arc::new(Mutex::new(HashMap::new()));
@@ -612,6 +710,11 @@ mod tests {
                 event_tx,
                 pending,
                 &crate::acp::agent_profiles::CLAUDE,
+                Handled::default(),
+                false,
+                &crate::acp::agent_profiles::CLAUDE
+                    .execution
+                    .tool_presentations,
                 cache,
                 None,
             ));

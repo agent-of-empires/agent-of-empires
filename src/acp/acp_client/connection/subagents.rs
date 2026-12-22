@@ -12,7 +12,9 @@ use super::notifications::{now_ms, Shared};
 use crate::acp::acp_client::config_options::map_acp_config_option;
 use crate::acp::acp_client::lifecycle::ASYNC_AGENT_LAUNCHED;
 use crate::acp::acp_client::session_identity::Delegation;
-use crate::acp::acp_client::tool_context::update_tool_context_cache;
+use crate::acp::acp_client::tool_context::{
+    apply_restored_presentation, restore_presentation, update_tool_context_cache,
+};
 use crate::acp::acp_client::tool_output::preview_args;
 use crate::acp::acp_client::update_events::map_update_to_events;
 use crate::acp::acp_client::watchdog::OFF_PROTOCOL_WORK_GRACE_FLOOR;
@@ -206,14 +208,14 @@ impl Shared {
 
     /// Until the first prompt a subagent update only adds a child the log
     /// lacks: no watchdog, turn or background report. While the load replays,
-    /// each child's updates merge silently, and a frame without a state is
-    /// ignored. After the load replies the adapter's own state is published,
-    /// except an idle, unknown or missing state for a logged child, which
-    /// would overwrite the restored one.
+    /// each child's updates merge silently, and a frame without a state only
+    /// adds its title and description to a child already seen. After the load
+    /// replies the adapter's own state is published, except an idle, unknown or
+    /// missing state for a logged child, which would overwrite the restored one.
     pub(super) async fn handle_suppressed_subagent_update(
         &self,
         parent: SessionId,
-        update: SubagentUpdate,
+        mut update: SubagentUpdate,
     ) {
         let child = update.session_id.clone();
         let working = matches!(
@@ -246,7 +248,15 @@ impl Shared {
                 StateUpdate::Running(_) | StateUpdate::RequiresAction(_) | StateUpdate::Idle(_)
             )
         ) {
-            return;
+            let replayed = self
+                .replayed_children
+                .lock()
+                .expect("replayed children mutex poisoned")
+                .contains(&child.0.to_string());
+            if !replayed {
+                return;
+            }
+            update.state = MaybeUndefined::Undefined;
         }
         self.merge_subagent(&parent, &child, |record| {
             merge_update(record, &parent, update);
@@ -426,6 +436,7 @@ impl Shared {
                 started_at: crate::time::Timestamp::now(),
                 parent_tool_call_id: outer,
                 memory_recall: None,
+                tool_presentation: None,
                 diffs: Vec::new(),
             },
         })
@@ -536,7 +547,19 @@ impl Shared {
                     .get(child.0.as_ref())
                     .and_then(|record| record.parent_tool_call_id.clone());
                 let source = tool.clone();
-                for mut event in map_update_to_events(tool, self.profile) {
+                let restored = restore_presentation(
+                    &self.tool_context_cache,
+                    &self.tool_presentations,
+                    &source,
+                );
+                let mut events = map_update_to_events(
+                    tool,
+                    self.profile,
+                    self.aoe.handled(),
+                    &self.tool_presentations,
+                );
+                apply_restored_presentation(&mut events, restored);
+                for mut event in events {
                     match &mut event {
                         Event::ToolCallStarted { tool_call } => {
                             if tool_call.parent_tool_call_id.is_none() {
@@ -731,8 +754,23 @@ mod tests {
             .suppress_history_replay
             .store(true, Ordering::Relaxed);
         shared.aoe.set_loading_history(true);
-        for (child, state) in [("c2", "running"), ("c2", "idle"), ("c3", "running")] {
-            feed(&ingress, &shared, subagent_state(child, state)).await;
+        let titled = |child: &str| {
+            serde_json::json!({
+                "sessionId": "root",
+                "update": {
+                    "sessionUpdate": "subagent_update", "sessionId": child, "title": "Explore",
+                },
+            })
+        };
+        for frame in [
+            subagent_state("c2", "running"),
+            titled("c2"),
+            subagent_state("c2", "idle"),
+            subagent_state("c3", "running"),
+            // Never reported a state, so it is no child to show.
+            titled("c4"),
+        ] {
+            feed(&ingress, &shared, frame).await;
         }
         shared.publish_replayed_subagents().await;
         shared.aoe.set_loading_history(false);
@@ -741,8 +779,8 @@ mod tests {
             .await
             .into_iter()
             .filter_map(|event| match event {
-                Event::SubagentUpdated { subagent, .. } => {
-                    Some((subagent.session_id, subagent.state, subagent.stop_reason))
+                Event::SubagentUpdated { subagent: s, .. } => {
+                    Some((s.session_id, s.title, s.state, s.stop_reason))
                 }
                 _ => None,
             })
@@ -750,8 +788,18 @@ mod tests {
         assert_eq!(
             rows,
             [
-                ("c2".into(), SubagentState::Idle, None),
-                ("c3".into(), SubagentState::Idle, Some("cancelled".into())),
+                (
+                    "c2".into(),
+                    Some("Explore".into()),
+                    SubagentState::Idle,
+                    None
+                ),
+                (
+                    "c3".into(),
+                    None,
+                    SubagentState::Idle,
+                    Some("cancelled".into())
+                ),
             ]
         );
     }

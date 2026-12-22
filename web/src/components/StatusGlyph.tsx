@@ -3,6 +3,7 @@ import type { SessionStatus } from "../lib/types";
 import { isFreshIdle } from "../lib/session";
 import { useIdleDecayWindowMs } from "../lib/idleDecay";
 import { RATTLES } from "../lib/rattles";
+import { usePrefersReducedMotion } from "../hooks/usePrefersReducedMotion";
 
 /** Which statuses get animated spinners vs static glyphs */
 const STATUS_RATTLE: Partial<Record<SessionStatus, keyof typeof RATTLES>> = {
@@ -38,7 +39,7 @@ export function StatusGlyph({
   idleEnteredAt,
   dormant = false,
   fresh = false,
-  animate = true,
+  animate: animateProp = true,
 }: {
   status: SessionStatus;
   createdAt: string | null;
@@ -46,10 +47,12 @@ export function StatusGlyph({
   dormant?: boolean;
   /** Draws the just-finished Idle variant whatever the decay window says, for the legend's sample. */
   fresh?: boolean;
-  /** Off for reduced motion: an animated glyph holds one frame. */
+  /** Off: an animated glyph holds one frame, as it always does under reduced motion. */
   animate?: boolean;
 }) {
   const idleDecayWindowMs = useIdleDecayWindowMs();
+  const reducedMotion = usePrefersReducedMotion();
+  const animate = animateProp && !reducedMotion;
   const isFresh =
     !dormant &&
     status === "Idle" &&

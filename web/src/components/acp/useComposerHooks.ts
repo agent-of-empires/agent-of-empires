@@ -76,8 +76,13 @@ export function useDraftPersistence(
   readDraftText: () => string,
   taRef: TextareaRef,
   onLeave: () => void,
+  /** Whether the text came from dictation since the last edit, so a newer draft another tab stored wins. */
+  dictatedRef: { current: boolean },
 ) {
-  const save = useCallback(() => saveOwnDraft(sessionId, readDraftText()), [sessionId, readDraftText]);
+  const save = useCallback(
+    () => saveOwnDraft(sessionId, readDraftText(), dictatedRef.current),
+    [sessionId, readDraftText, dictatedRef],
+  );
 
   useEffect(() => {
     const saved = loadDraft(sessionId);
@@ -194,6 +199,7 @@ export function useQueueRecall(
   client: ComposerClient,
   loadText: ReturnType<typeof useLoadText>,
   clearing: boolean,
+  keepRecalled: () => void,
 ) {
   const recallRef = useRef<RecallCursor | null>(null);
   const [recallInfo, setRecallInfo] = useState<{ pos: number; total: number } | null>(null);
@@ -215,10 +221,11 @@ export function useQueueRecall(
         loadText(nav.text);
         applyRecall(null);
       } else if (nav.kind === "exit") {
+        keepRecalled();
         applyRecall(null);
       }
     },
-    [applyRecall, loadText],
+    [applyRecall, loadText, keepRecalled],
   );
   const recall = useCallback(
     (direction: "older" | "newer") =>

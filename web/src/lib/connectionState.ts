@@ -1,6 +1,6 @@
 // Whether the backend is reachable, driven by the `/api/sessions` poller; lets the fetch interceptor suppress toast floods.
 
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useSyncExternalStore } from "react";
 
 let serverDown = false;
 const listeners = new Set<(down: boolean) => void>();
@@ -90,11 +90,11 @@ export function onServerDownChange(fn: (down: boolean) => void): () => void {
   return () => listeners.delete(fn);
 }
 
+const subscribeServerDown = (onChange: () => void) => onServerDownChange(onChange);
+
 /** Lets controls that need the API disable themselves without prop drilling. */
 export function useServerDown(): boolean {
-  const [down, setDown] = useState<boolean>(serverDown);
-  useEffect(() => onServerDownChange(setDown), []);
-  return down;
+  return useSyncExternalStore(subscribeServerDown, isServerDown, isServerDown);
 }
 
 export const OFFLINE_TITLE = "Disconnected — reconnect to use";

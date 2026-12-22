@@ -10,6 +10,21 @@ export interface FreeTextOptions {
   labels: string[];
 }
 
+/** How the agent signs in; `sandbox_command` replaces `command` inside a Container. */
+export interface SignIn {
+  command: string;
+  api_key_env: string;
+  sandbox_command: string | null;
+}
+
+/** A hint for a startup error whose message contains `match`, ignoring case. */
+export interface StartupErrorHint {
+  match: string;
+  title: string;
+  body: string;
+  docs_url: string | null;
+}
+
 /** Wire shape of `SessionResponse.agent_profile`; mirrors `AgentProfileWire` in src/acp/agent_profiles.rs. */
 export interface AgentProfile {
   v: number;
@@ -37,8 +52,6 @@ export interface AgentProfile {
   card_aliases: Partial<Record<CardKind, string[]>>;
   special_titles: {
     skill_names: string[];
-    schedule_names: string[];
-    harness_names: string[];
     workflow_names: string[];
   };
   /** JS RegExp source matched against a tool's file path; null means the agent has no memory files. */
@@ -49,11 +62,17 @@ export interface AgentProfile {
   /** Enter on one of these choices opens a phone's keyboard. */
   free_text_options: FreeTextOptions | null;
   fullscreen: boolean;
+  /** Quote the agent's own rate-limit wording when no reset time is known. Absent from an older daemon: true. */
+  use_agent_wording?: boolean;
+  /** Null when aoe doesn't know the agent's sign-in. Absent from an older daemon. */
+  sign_in?: SignIn | null;
+  /** First match wins. Absent from an older daemon. */
+  startup_error_hints?: StartupErrorHint[];
 }
 
 /** Kind-only dispatch, for a missing profile (an older daemon) or outside a session. */
 export const DEFAULT_AGENT_PROFILE: AgentProfile = {
-  v: 1,
+  v: 2,
   key: "default",
   parent_meta_namespaces: [],
   clear_aliases: [],
@@ -71,7 +90,7 @@ export const DEFAULT_AGENT_PROFILE: AgentProfile = {
   mcp_prefixes: ["mcp__"],
   mcp_title_separator: null,
   card_aliases: {},
-  special_titles: { skill_names: [], schedule_names: [], harness_names: [], workflow_names: [] },
+  special_titles: { skill_names: [], workflow_names: [] },
   memory_path_regex: null,
   mobile_monitor_only: false,
   free_text_options: null,
@@ -80,7 +99,7 @@ export const DEFAULT_AGENT_PROFILE: AgentProfile = {
 
 /** The profile when its `v` is known, else the default. */
 export function usableAgentProfile(profile: AgentProfile | null | undefined): AgentProfile {
-  return profile?.v === 1 ? profile : DEFAULT_AGENT_PROFILE;
+  return profile?.v === 2 ? profile : DEFAULT_AGENT_PROFILE;
 }
 
 /** Mirror of `AgentProfile::is_clear_command` in src/acp/agent_profiles.rs. */

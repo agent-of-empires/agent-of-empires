@@ -2663,8 +2663,8 @@ fn the_hidden_section_does_not_fold_under_needs_you() {
         (false, Some(false))
     );
     assert!(
-        view.session_row(&row.id).is_some(),
-        "the section stays open"
+        view.session_row(&row.id).is_none(),
+        "Needs you lists no hidden row"
     );
 }
 

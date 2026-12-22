@@ -53,6 +53,47 @@ describe("useApprovalSound", () => {
     return view;
   }
 
+  it("is silent while muted, and chimes on the next edge once unmuted", async () => {
+    const view = renderHook(({ count, muted }) => useApprovalSound(count, "s", muted), {
+      initialProps: { count: 0, muted: true },
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(REPLAY_QUIET_MS);
+    });
+    for (const props of [
+      { count: 1, muted: true },
+      { count: 0, muted: false },
+      { count: 1, muted: false },
+    ]) {
+      view.rerender(props);
+      await flushPlayback();
+    }
+    expect(playedSounds()).toEqual(["approval"]);
+  });
+
+  it.each(["hidden", "deselected"])("drops a chime still loading when the session is %s", async (how) => {
+    let release = () => {};
+    fetchSound.mockImplementation(async (event: string) => {
+      await new Promise<void>((resolve) => (release = resolve));
+      return soundBytes(event);
+    });
+    const view = renderHook(({ count, muted }) => useApprovalSound(count, "s", muted), {
+      initialProps: { count: 0, muted: false },
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(REPLAY_QUIET_MS);
+    });
+    view.rerender({ count: 1, muted: false });
+    await flushPlayback();
+    await flushPlayback();
+    expect(fetchSound).toHaveBeenCalledWith("approval");
+    if (how === "hidden") view.rerender({ count: 1, muted: true });
+    else view.unmount();
+    release();
+    await flushPlayback();
+    expect(playedSounds()).toEqual([]);
+  });
+
   it("plays the approval sound once per 0 -> >=1 edge after the grace window", async () => {
     await walk(1, 3);
     expect(playedSounds()).toEqual(["approval"]);

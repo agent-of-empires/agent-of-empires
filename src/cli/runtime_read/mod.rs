@@ -1,14 +1,13 @@
 //! Validate and render a daemon snapshot after a two-frame WebSocket exchange.
 //! Production reads acquire a local Daemon only after its socket is proven absent.
 
-/// Shared with the producer's contract checks against the real client decoder.
-pub(crate) mod dto;
 mod endpoint;
 #[cfg(test)]
 pub(crate) mod pack;
 #[cfg(test)]
 mod pack_tests;
 mod render;
+pub(crate) mod validation;
 
 use std::time::Duration;
 use tokio::time::Instant;
@@ -21,15 +20,17 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Message, WebSocketConfig};
 use tokio_tungstenite::tungstenite::Utf8Bytes;
 
-use self::dto::{
-    parse_hello, parse_snapshot, validate_cross_message, validate_hello, validate_snapshot,
-    HelloParseError,
+use aoe_daemon_client::runtime_read::{
+    parse_hello, parse_snapshot, validate_cross_message, FrameParseError, CONNECTION_BUDGET,
+    MESSAGE_LIMIT,
 };
+
 pub(crate) use self::endpoint::env_url_is_unset;
 /// Re-exported so an out-of-process harness can aim a read at a chosen
 /// endpoint; production callers use [`read_request_source`].
 pub use self::endpoint::ReadRequestSource;
 use self::endpoint::SelectedEndpoint;
+use self::validation::{validate_hello, validate_snapshot};
 use super::group::GroupListArgs;
 use super::list::ListArgs;
 use super::project::ProjectListArgs;
@@ -37,10 +38,7 @@ use super::session::ShowArgs;
 use super::status::StatusArgs;
 use super::{Cli, Commands};
 
-// Client establishment and exchange share one deadline; the server uses the same duration.
-use crate::server::runtime_ws::CONNECTION_BUDGET;
 const CLOSE_BUDGET: Duration = Duration::from_millis(200);
-pub(crate) const APPLICATION_LIMIT: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
 pub enum ScopedCommand<'a> {
@@ -604,8 +602,8 @@ fn loopback_home(
 
 fn websocket_config() -> WebSocketConfig {
     WebSocketConfig::default()
-        .max_message_size(Some(APPLICATION_LIMIT))
-        .max_frame_size(Some(APPLICATION_LIMIT))
+        .max_message_size(Some(MESSAGE_LIMIT))
+        .max_frame_size(Some(MESSAGE_LIMIT))
 }
 
 #[derive(Debug)]
@@ -658,10 +656,10 @@ where
     };
     let hello = match parse_hello(hello_text.as_bytes()) {
         Ok(hello) => hello,
-        Err(HelloParseError::ProtocolVersion) => {
+        Err(FrameParseError::ProtocolVersion) => {
             return Err(ReadFailure::post_no_close("protocol_mismatch"))
         }
-        Err(HelloParseError::Schema) => return Err(ReadFailure::post_no_close("schema_invalid")),
+        Err(FrameParseError::Schema) => return Err(ReadFailure::post_no_close("schema_invalid")),
     };
     if let Err(code) = validate_hello(&hello) {
         return Err(ReadFailure::post_no_close(code));
@@ -672,7 +670,7 @@ where
     };
     let snapshot = match parse_snapshot(snapshot_text.as_bytes()) {
         Ok(snapshot) => snapshot,
-        Err(()) => {
+        Err(_) => {
             return finish_with_close(
                 &mut stream,
                 deadline,

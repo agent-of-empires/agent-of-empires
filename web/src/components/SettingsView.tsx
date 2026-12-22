@@ -3,7 +3,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { NavigationType } from "react-router-dom";
 import { ChevronRight, Users } from "lucide-react";
 import { CARD, PHONE_BANNER_CARD } from "../lib/surfaces";
-import { restartForAll, visibleFields } from "../lib/settingRow";
+import { ProfilePageContext, restartForAll, sharedForAll, visibleFields } from "../lib/settingRow";
 
 import { useServerDown } from "../lib/connectionState";
 import { useIsWideViewport } from "../hooks/useIsWideViewport";
@@ -84,6 +84,8 @@ import {
   describePluginField,
   pluginIdOf,
 } from "./settings/settingsRoutes";
+import { RuntimeHintText, RuntimeStatusBadge } from "./settings/RuntimeStatus";
+import { runtimeStatusView, useRuntimeStatus } from "./settings/sandboxRuntimeStatus";
 import { usePluginList } from "./settings/pluginFlows";
 
 function page(id: TabId, icon?: ReactNode): SidebarTab {
@@ -552,6 +554,8 @@ export function SettingsView({
   }, [reloadSettings]);
 
   const [credentialSaves, setCredentialSaves] = useState(0);
+  const [runtimeSaves, setRuntimeSaves] = useState(0);
+  const runtime = runtimeStatusView(useRuntimeStatus(activeTab === "sandbox", runtimeSaves));
   const sendSave = useCallback(
     (section: string, field: string, value: unknown): Promise<boolean> => {
       if (!selectedProfile) return Promise.resolve(false);
@@ -668,12 +672,18 @@ export function SettingsView({
       /** The schema's loading or error notice, shown in place of the rows. */
       guard?: ReactNode;
     }) => {
-      const restartId =
-        !guard && restartForAll(visibleFields(schema, section, onlyFields, hideFields))
-          ? `settings-restart-${section}-${title.replace(/\W+/g, "-")}`
-          : undefined;
+      const fields = visibleFields(schema, section, onlyFields, hideFields);
+      const slug = `${section}-${title.replace(/\W+/g, "-")}`;
+      const restartId = !guard && restartForAll(fields) ? `settings-restart-${slug}` : undefined;
+      const sharedId = !guard && showProfilePicker && sharedForAll(fields) ? `settings-shared-${slug}` : undefined;
       return (
-        <SettingsGroup title={title} description={description} restartId={restartId} testId={testId}>
+        <SettingsGroup
+          title={title}
+          description={description}
+          restartId={restartId}
+          sharedId={sharedId}
+          testId={testId}
+        >
           {guard ??
             (loaded && (
               <SchemaSection
@@ -686,6 +696,7 @@ export function SettingsView({
                 hideFields={hideFields}
                 advancedSubtitle={advancedSubtitle}
                 restartAbove={restartId}
+                sharedAbove={sharedId}
               />
             ))}
         </SettingsGroup>
@@ -814,6 +825,15 @@ export function SettingsView({
               values={sandbox}
               onSaveField={sendSave}
               advancedSubtitle="Resource limits, custom instructions, environment, volumes, and ports."
+              onAfterSave={(d) => {
+                if (d.field === "container_runtime") setRuntimeSaves((n) => n + 1);
+              }}
+              beside={
+                runtime
+                  ? { container_runtime: <RuntimeStatusBadge state={runtime.state} label={runtime.label} /> }
+                  : undefined
+              }
+              notes={runtime?.hint ? { container_runtime: () => <RuntimeHintText hint={runtime.hint!} /> } : undefined}
             />
           </>
         );
@@ -1299,7 +1319,7 @@ export function SettingsView({
               disabled={offline}
               className="space-y-5 disabled:opacity-50 border-0 m-0 p-0 min-w-0"
             >
-              {renderTabContent()}
+              <ProfilePageContext.Provider value={showProfilePicker}>{renderTabContent()}</ProfilePageContext.Provider>
             </fieldset>
             {/* Saved on this device, so it works offline too. */}
             {activeTab === "logs" && (

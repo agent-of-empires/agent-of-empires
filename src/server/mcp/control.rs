@@ -18,7 +18,7 @@ use crate::server::api::sessions::{
 };
 use crate::server::api::{submit_prompt, PromptSubmission, PromptSubmitError, PromptSubmitted};
 use crate::server::session_service::{SendTurnError, SessionCaller, TerminalPromptBlocker};
-use crate::session::{Instance, Status, View, CAPTURE_FAILED_RULE};
+use crate::session::{Instance, Status, View, CAPTURE_FAILED_RULE, PANE_UNREADABLE_RULE};
 
 /// Transcript events read per `read_output` call; the caller pages on with `next_since`.
 const READ_PAGE: usize = 2000;
@@ -77,6 +77,7 @@ pub(super) struct CreateSessionParams {
     /// Run the agent in a sandbox container. Omit to follow the project's own setting, then the
     /// configured default.
     sandbox: Option<bool>,
+    /// Container image for the sandbox. Implies `sandbox`, so it is refused with `sandbox: false`.
     sandbox_image: Option<String>,
     /// Let the agent act without asking for approval.
     #[serde(default)]
@@ -317,7 +318,7 @@ impl McpServer {
                 initial_turn,
                 level_elevated,
                 level_check,
-                sandbox_omitted: params.sandbox.is_none(),
+                sandbox_omitted: params.requested_sandbox().is_none(),
                 ..CreateOrigin::wizard(crate::daemon::PromptOrigin::Mcp)
             },
         )
@@ -1012,7 +1013,23 @@ impl McpServer {
     }
 }
 
+impl CreateSessionParams {
+    /// The caller's choice, which naming an image makes too; `None` leaves it to the default.
+    fn requested_sandbox(&self) -> Option<bool> {
+        self.sandbox.or(self.names_sandbox_image().then_some(true))
+    }
+
+    fn names_sandbox_image(&self) -> bool {
+        self.sandbox_image
+            .as_deref()
+            .is_some_and(|image| !image.trim().is_empty())
+    }
+}
+
 fn create_body(params: &CreateSessionParams) -> Result<CreateSessionBody, String> {
+    if params.sandbox == Some(false) && params.names_sandbox_image() {
+        return Err("`sandbox_image` needs a sandbox, but `sandbox` is false".into());
+    }
     serde_json::from_value(json!({
         "path": params.path,
         "tool": params.tool,
@@ -1026,7 +1043,7 @@ fn create_body(params: &CreateSessionParams) -> Result<CreateSessionBody, String
         "worktree_branch": params.worktree_branch,
         "create_new_branch": params.create_new_branch,
         "base_branch": params.base_branch,
-        "sandbox": params.sandbox.unwrap_or_default(),
+        "sandbox": params.requested_sandbox().unwrap_or_default(),
         "sandbox_image": params.sandbox_image,
         "yolo_mode": params.yolo_mode,
         "profile": params.profile,
@@ -1180,7 +1197,7 @@ fn readiness_of(
     }
     match detected {
         None => PaneReadiness::NoPromptRule,
-        Some((_, CAPTURE_FAILED_RULE)) => PaneReadiness::Unreadable,
+        Some((_, CAPTURE_FAILED_RULE | PANE_UNREADABLE_RULE)) => PaneReadiness::Unreadable,
         Some((Some(Status::Waiting), _)) => PaneReadiness::Waiting,
         _ if input_line == crate::tmux::InputLine::Draft => PaneReadiness::Drafted,
         Some((Some(Status::Idle), "ready_prompt" | "live_prompt_box")) => PaneReadiness::AtPrompt,

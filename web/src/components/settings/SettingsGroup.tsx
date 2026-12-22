@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 
-import { RESTART_TAG } from "../../lib/settingRow";
+import { EVERY_PROFILE_TAG, RESTART_TAG } from "../../lib/settingRow";
 import { SECTION_DESCRIPTION, SECTION_HEADING, SETTING_TAG } from "../../lib/surfaces";
 
 /** At 1440px and wider a titled section is two columns, its heading and notes beside its rows, and runs 920px wide,
@@ -8,11 +8,12 @@ import { SECTION_DESCRIPTION, SECTION_HEADING, SETTING_TAG } from "../../lib/sur
 const WIDE_SECTION =
   "min-[1440px]:grid min-[1440px]:w-[920px] min-[1440px]:grid-cols-[240px_minmax(0,640px)] min-[1440px]:gap-x-10 min-[1440px]:space-y-0";
 
-/** One Settings section: a heading, an optional line under it and a "Needs restart" tag, then its rows. */
+/** One Settings section: a heading with its shared tags, an optional line under it, then its rows. */
 export function SettingsGroup({
   title,
   description,
   restartId,
+  sharedId,
   testId,
   anchor,
   label,
@@ -23,6 +24,9 @@ export function SettingsGroup({
   /** Set when most open rows of the section need a restart: the id of the heading's tag, which those rows leave off
    *  and are described by; the rest say "Applies now". */
   restartId?: string;
+  /** Set when no open row can differ by Profile: the id of the heading's "Same for every Profile", which those rows
+   *  leave off and are described by. */
+  sharedId?: string;
   testId?: string;
   /** A settings search row's id: a hit scrolls to and highlights this heading. */
   anchor?: string;
@@ -38,6 +42,11 @@ export function SettingsGroup({
           {restartId && (
             <span id={restartId} className={SETTING_TAG}>
               {RESTART_TAG}
+            </span>
+          )}
+          {sharedId && (
+            <span id={sharedId} className={SETTING_TAG}>
+              {EVERY_PROFILE_TAG}
             </span>
           )}
         </h3>

@@ -47,12 +47,7 @@ pub(crate) fn iter_hook_targets() -> Vec<HookTarget> {
             for profile in profiles {
                 let config =
                     crate::session::config::profile_config::resolve_config_or_warn(&profile);
-                let home = crate::session::environment::resolve_host_environment_value(
-                    &config.environment,
-                    "HOME",
-                )
-                .map(PathBuf::from)
-                .unwrap_or_else(|| home.clone());
+                let home = agent_home(&home, &config.environment);
                 for tool in config.session.agent_config_dir.keys() {
                     let detect_as = config
                         .session
@@ -145,7 +140,10 @@ pub(crate) fn iter_hook_targets() -> Vec<HookTarget> {
                                     .and_then(|binding| binding.execution.as_ref())
                             });
                     for binding in bindings.into_iter().flatten().chain(prior_bindings) {
-                        if binding.agent != "claude" || binding.filesystem != "host" {
+                        if binding.filesystem != "host"
+                            || crate::session::capture::store::declared_store(&binding.agent)
+                                .is_none()
+                        {
                             continue;
                         }
                         for root in &binding.stores {
@@ -240,6 +238,13 @@ pub(crate) fn is_other_builtin_hook_path(
     .any(|builtin| same_destination(&builtin, path))
 }
 
+/// The HOME an agent launched with `env` sees: the list's own, else AoE's.
+fn agent_home(home: &Path, env: &[String]) -> PathBuf {
+    crate::session::environment::resolve_host_environment_value(env, "HOME")
+        .filter(|own| !own.is_empty())
+        .map_or_else(|| home.to_path_buf(), PathBuf::from)
+}
+
 fn builtin_hook_targets_in(
     home: &Path,
     env_lists: &[Vec<String>],
@@ -249,13 +254,17 @@ fn builtin_hook_targets_in(
     for agent in crate::agents::native_agents() {
         push_hook_config_targets(&mut out, agent, home, env_lists, defaults);
         if let Some(sidecar) = agent.sidecar_hooks.as_ref() {
-            out.push(HookTarget {
-                agent_name: agent.name.to_string(),
-                kind: HookTargetKind::Sidecar(sidecar),
-                path: home.join(sidecar.host_config_subpath),
-                events: crate::agents::resolved_sidecar_hook_events(agent, defaults)
-                    .unwrap_or_default(),
-            });
+            for path in paths_per_env(env_lists, |env| {
+                agent_home(home, env).join(sidecar.host_config_subpath)
+            }) {
+                out.push(HookTarget {
+                    agent_name: agent.name.to_string(),
+                    kind: HookTargetKind::Sidecar(sidecar),
+                    path,
+                    events: crate::agents::resolved_sidecar_hook_events(agent, defaults)
+                        .unwrap_or_default(),
+                });
+            }
         }
     }
     out
@@ -303,6 +312,21 @@ fn is_listed(targets: &[HookTarget], kind: HookTargetKind, path: &Path) -> bool 
     })
 }
 
+/// What `resolve` gives without an environment list and with each one, once per path.
+fn paths_per_env(
+    env_lists: &[Vec<String>],
+    resolve: impl Fn(&[String]) -> PathBuf,
+) -> Vec<PathBuf> {
+    let mut paths = vec![resolve(&[])];
+    for env in env_lists {
+        let path = resolve(env);
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    paths
+}
+
 fn push_hook_config_targets(
     out: &mut Vec<HookTarget>,
     agent: &crate::agents::AgentDef,
@@ -313,20 +337,17 @@ fn push_hook_config_targets(
     let Some(hook_cfg) = agent.hook_config.as_ref() else {
         return;
     };
-    let resolve = |env: &[String]| match hook_cfg.format {
-        HookFormat::JsonSettings | HookFormat::JsonNamedGroups => {
-            agent_settings_path_in(home, hook_cfg, env)
+    let resolve = |env: &[String]| {
+        let home = agent_home(home, env);
+        match hook_cfg.format {
+            HookFormat::JsonSettings | HookFormat::JsonNamedGroups => {
+                agent_settings_path_in(&home, hook_cfg, env)
+            }
+            HookFormat::CodexJson => codex_hooks_json_path_in(&home, env),
         }
-        HookFormat::CodexJson => codex_hooks_json_path_in(home, env),
     };
     let kind = hook_file_kind(hook_cfg.format);
-    let mut paths: Vec<PathBuf> = Vec::new();
-    for path in std::iter::once(resolve(&[])).chain(env_lists.iter().map(|env| resolve(env))) {
-        if !paths.contains(&path) {
-            paths.push(path);
-        }
-    }
-    for path in paths {
+    for path in paths_per_env(env_lists, resolve) {
         if is_listed(out, kind, &path) {
             continue;
         }
@@ -500,6 +521,37 @@ mod tests {
             &[],
             &Default::default(),
         ));
+    }
+
+    /// Launch writes hooks under the HOME a profile's `environment` sets, so uninstall looks there.
+    #[test]
+    #[serial_test::serial(shell_env)]
+    fn a_profiles_own_home_is_searched_for_every_hook_layout() {
+        let app = TempDir::new().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(app.path());
+        let _env = EnvGuard::unset(&["CLAUDE_CONFIG_DIR", "CODEX_HOME"]);
+        let own = app.path().join("profile-home");
+        std::fs::write(
+            crate::session::get_profile_dir("own-home")
+                .unwrap()
+                .join("config.toml"),
+            format!("environment = [\"HOME={}\"]\n", own.display()),
+        )
+        .unwrap();
+
+        let targets = iter_hook_targets();
+        let sidecar = crate::agents::native_agents()
+            .find_map(|agent| agent.sidecar_hooks.as_ref())
+            .expect("a built-in agent with a sidecar file");
+        for file in [
+            ".claude/settings.json",
+            ".codex/hooks.json",
+            sidecar.host_config_subpath,
+        ] {
+            let found = |home: &Path| targets.iter().any(|t| t.path == home.join(file));
+            assert!(found(&own), "{file} under the profile's HOME");
+            assert!(found(&dirs::home_dir().unwrap()), "{file} under AoE's HOME");
+        }
     }
 
     #[test]

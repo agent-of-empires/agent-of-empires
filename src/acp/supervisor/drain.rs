@@ -4433,6 +4433,7 @@ exit 0
                         acp_session_id: native.into(),
                         result: serde_json::json!({}),
                         adapter_frames: 0,
+                        turn_signals_kept: true,
                     },
                     ControlBody::Prompt { .. } => ControlBody::PromptStarted { prompt_req_id: 77 },
                     _ => continue,
@@ -4479,6 +4480,7 @@ exit 0
             None,
             None,
             false,
+            None,
             None,
         )
         .await
@@ -4812,6 +4814,7 @@ exit 0
                     acp_session_id: native.into(),
                     result: serde_json::json!({}),
                     adapter_frames: 0,
+                    turn_signals_kept: true,
                 };
                 loop {
                     let (mut stream, _) = listener.accept().await.unwrap();
@@ -4963,6 +4966,7 @@ exit 0
             None,
             None,
             false,
+            None,
             None,
         )
         .await

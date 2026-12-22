@@ -41,6 +41,7 @@
         "web/src/components/acp/SessionBanners.tsx",
         "web/src/components/acp/ApprovalCard.tsx",
         "web/src/components/acp/AskUserQuestionCard.tsx",
+        "web/src/components/acp/OptionPreview.tsx",
         "web/src/lib/types.ts",
         "web/src/components/acp/SystemNotices.tsx"
       ],
@@ -478,13 +479,15 @@
       "id": "mobile.session-stack",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": ["tests/dashboard.spec.ts", "tests/mobile-panes.spec.ts"],
+      "specs": ["tests/dashboard.spec.ts", "tests/mobile-panes.spec.ts", "tests/phone-session-header.spec.ts"],
       "components": [
         "web/src/components/TopBar.tsx",
         "web/src/components/OverflowMenu.tsx",
         "web/src/components/WorkspaceSidebar.tsx",
-        "web/src/App.tsx"
-      ]
+        "web/src/App.tsx",
+        "web/src/lib/headerStatusLine.ts"
+      ],
+      "notes": "The phone Session header heads the card in its flow, so the first transcript line and the first terminal row start under it. Its second line's wording is a Vitest table in src/lib/__tests__/headerStatusLine.test.ts."
     },
     {
       "id": "app-shell.dashboard-update-banner",
@@ -492,12 +495,13 @@
       "risk": "medium",
       "specs": [
         "src/components/__tests__/DashboardUpdateBanner.test.tsx",
+        "src/hooks/__tests__/useAboutWatch.test.tsx",
         "src/lib/webBuildId.test.ts",
         "src/components/__tests__/BannerStack.test.tsx"
       ],
       "components": [
         "web/src/components/DashboardUpdateBanner.tsx",
-        "web/src/hooks/useDashboardUpdate.ts",
+        "web/src/hooks/useAboutWatch.ts",
         "web/src/components/BannerStack.tsx"
       ],
       "notes": "Names the version the Daemon now serves (\"Dashboard updated to v1.22.1.\"), from the same /api/about answer that showed the bundle changed (#5514)."
@@ -660,6 +664,25 @@
         "web/src/components/MobileLiveTerminal.tsx",
         "web/src/components/MobileTerminalToolbar.tsx"
       ]
+    },
+    {
+      "id": "terminal.dictation",
+      "kind": "mocked-playwright",
+      "risk": "high",
+      "specs": [
+        "tests/live-terminal-dictation.spec.ts",
+        "src/components/__tests__/TerminalComposeSheet.test.tsx",
+        "src/lib/__tests__/terminalComposeDrafts.test.ts",
+        "src/lib/__tests__/speechRecorder.test.ts"
+      ],
+      "components": [
+        "web/src/components/Dictation.tsx",
+        "web/src/hooks/useDictation.ts",
+        "web/src/lib/speechRecorder.ts",
+        "web/src/lib/speechWorklet.js",
+        "web/src/components/TerminalComposeSheet.tsx"
+      ],
+      "notes": "The compose sheet's microphone writes a draft at the caret after each pause, also about every second where the Daemon's live_drafts allows it (an own Speech server), and the final text replaces it. No sound leaves before the provider is known; if it stays unknown, only Try again asks again. A switch to another provider ends the recording: the new one gets only the sound without text, at Try again. A new address for an own server applies at once. A cloud provider hears each second once: at Stop it gets only the rest, and the final text waits for a piece still out and sends a failed one again. Cancel brings the old text back. Send waits for the final text, which dictation never sends by itself. A failed final text keeps the draft and offers Try again, which replaces only that draft and goes away once it is edited. A sound input that never starts ends with a message, and a tap cancels the opening. After Cancel, also while the final text comes, no request starts, and a password prompt ends dictation and hides the microphone. Cancel during Try again keeps edits made after the failure, also after a failure that wrote nothing. A Session switch that hides a kept terminal ends its dictation. A late dictation write leaves a newer draft another tab stored and keeps its own text until a reload, through later saves from that tab, and Undo of its discard brings that text back over theirs. An edit dictation took back never makes the draft look like another tab's. At Stop failed pieces go again one at a time."
     },
     {
       "id": "terminal.compose-and-keys",
@@ -1806,6 +1829,8 @@
       "risk": "medium",
       "specs": [
         "src/components/__tests__/SessionRowGroupExpand.test.tsx",
+        "src/components/__tests__/SessionRowTriage.test.tsx",
+        "src/components/__tests__/rowModel.test.ts",
         "src/components/__tests__/WorkspaceSidebarGroupSlices.test.tsx",
         "src/lib/__tests__/sessionWorkspace.test.ts"
       ],
@@ -1814,7 +1839,7 @@
         "web/src/components/sidebar/SessionRow.tsx",
         "web/src/components/WorkspaceSidebar.tsx"
       ],
-      "notes": "A worktree row that collapsed more than one session into itself can expand into a full, indented row per session behind a guide line, instead of leaving every session but the row's picked one unreachable. Each expanded row has its own click-to-navigate (a modified click never selects the group), single-session context menu, optimistic triage and active-session marking; none of them read or write the group's selection or triage state. Expanded rows hide in the compact rail. Under Groups one workspace is split across groups under a single id, so every slice's children reconcile their optimistic overrides, and a later canonical update is not masked by a stale pin. A session keeps reconciling after its siblings leave, so a worktree going 2 -> 1 -> 2 sessions does not resurrect a stale override."
+      "notes": "A worktree row that collapsed more than one session into itself can expand into a full, indented row per session behind a guide line, instead of leaving every session but the row's picked one unreachable. Each expanded row has its own click-to-navigate (a modified click never selects the group), single-session context menu, optimistic triage and active-session marking; none of them read or write the group's selection or triage state. Expanded rows hide in the compact rail. Under Groups one workspace is split across groups under a single id, so every slice's children reconcile their optimistic overrides, and a later canonical update is not masked by a stale pin. A session keeps reconciling after its siblings leave, so a worktree going 2 -> 1 -> 2 sessions does not resurrect a stale override. Collapsed, the row lists every session's working subagents under that session's label, filling its five rows round-robin across sessions in row order with each session in the daemon's order; expanded, each session's own row lists its subagents and the header none."
     },
     {
       "id": "app-shell.mobile-chrome-collapse",
@@ -2402,6 +2427,17 @@
         "web/src/lib/api.ts"
       ],
       "notes": "With Sandbox on and available, the row leads with /api/sandbox/image-status for the image the wizard will use (sandboxImage, seeded from the Profile's sandbox.default_image; empty asks for the default): Update available, Up to date, Couldn't check for updates (check_failed), Downloads on launch (unknown with reason not_pulled), and Update status unknown for any other unknown reason, a refusal such as unknown_image for an edited image that isn't configured, or no answer; then ' · <image>'. The first answered check of an opening sends fresh=true; an edit waits 500 ms after the last keystroke and asks from the cache, and a late answer for a previous image is dropped. While the image downloads it re-checks every 2 s, and every 10 s otherwise, so a pull that starts while the dialog is open shows, until the dialog closes. Off, blocked or before the Profile's defaults settle, the row asks nothing. At 375px the status stays whole and only the image truncates."
+    },
+    {
+      "id": "settings.sandbox-runtime-status",
+      "kind": "vitest",
+      "risk": "low",
+      "specs": ["src/components/settings/__tests__/sandboxRuntimeStatus.test.ts"],
+      "components": [
+        "web/src/components/settings/RuntimeStatus.tsx",
+        "web/src/components/settings/sandboxRuntimeStatus.ts"
+      ],
+      "notes": "Settings > Sandbox reads /api/docker/status on opening the page and again after the Container runtime picker saves, and shows Running, Not running or Not installed before the picker, with what to do under the row when it isn't running. A Daemon whose answer has no installed field shows nothing."
     },
     {
       "id": "wizard.pull-latest-image",
@@ -3494,6 +3530,22 @@
       "notes": "A page's header.tabs request puts its tabs in place of its title, also read-only: after Back for a header page, in the title's pill on a phone. Unselected tabs lose their titles first, then the last ones move behind a +N menu; the selected one always shows, and each tab is in the bar or the menu. Focus stays in the tabs when the +N menu goes and when the bar moves across 768px, on the +N button for a tab that moved behind it. Tab and Shift+Tab leave the +N menu and close it. Vitest covers a refused list, picks (the selected tab's too), the keyboard, a maximized session pane, and the title coming back when the page reloads itself."
     },
     {
+      "id": "plugins.page-dictation",
+      "kind": "mocked-playwright",
+      "risk": "high",
+      "specs": [
+        "tests/plugin-page-speech.spec.ts",
+        "src/components/plugin/__tests__/PluginPageView.test.tsx",
+        "src/lib/__tests__/pluginBridge.test.ts"
+      ],
+      "components": [
+        "web/src/components/plugin/usePageSpeech.ts",
+        "web/src/components/plugin/PluginPageView.tsx",
+        "web/src/lib/pluginBridge.ts"
+      ],
+      "notes": "A tap in a page whose plugin holds speech.input records in the dashboard, and the page gets the text as it grows, the sound level to draw, and the final text; the dashboard draws nothing. Vitest covers the refusals, a second recording, a failure with another try, Cancel, and the end of a recording when the page reloads, the maximized session hides it, or the dashboard turns read-only."
+    },
+    {
       "id": "plugins.page-count",
       "kind": "vitest",
       "risk": "low",
@@ -3551,7 +3603,7 @@
         "web/src/components/TopBar.tsx",
         "web/src/App.tsx"
       ],
-      "notes": "Plugin page buttons and status-bar badges share one TopBar strip after the session title; a phone's floating header leaves the pages to the session drawer, so one page there never hides a badge. On a portrait (390x844) and a landscape (844x390) phone, the items that do not fit move from the end into a +N popover, the menu, title and More options stay fully on screen beside the strip, and every item sits whole in the row or is listed in the popover, with +N counting them; at 800px every page is reached from the row or the popover. Beside a 480px sidebar at 800 and 768px, in a Session and on a sidebar page with its split Session, +N and the terminal button sit apart, each takes its own click, and Tab moves from one to the other. A link in the popover navigates in the app without a reload."
+      "notes": "Plugin page buttons and status-bar badges share one TopBar strip after the session title; a phone's header leaves the pages to the session drawer, so one page there never hides a badge. On a portrait (390x844) and a landscape (844x390) phone, the items that do not fit move from the end into a +N popover, the menu, title and More options stay fully on screen beside the strip, and every item sits whole in the row or is listed in the popover, with +N counting them; at 800px every page is reached from the row or the popover. Beside a 480px sidebar at 800 and 768px, in a Session and on a sidebar page with its split Session, +N and the terminal button sit apart, each takes its own click, and Tab moves from one to the other. A link in the popover navigates in the app without a reload."
     },
     {
       "id": "sidebar.plugin-row-slots",
@@ -4299,10 +4351,12 @@
         "src/components/__tests__/DisconnectBanner.test.tsx",
         "src/components/__tests__/UpdateBanner.test.tsx",
         "src/components/__tests__/DashboardUpdateBanner.test.tsx",
+        "src/components/__tests__/ReplacedBinaryBanner.test.tsx",
         "src/hooks/__tests__/useSessionsPolling.test.tsx"
       ],
       "components": [
         "web/src/components/BannerStack.tsx",
+        "web/src/components/ReplacedBinaryBanner.tsx",
         "web/src/components/DisconnectBanner.tsx",
         "web/src/components/UpdateBanner.tsx",
         "web/src/components/DashboardUpdateBanner.tsx",
@@ -4722,7 +4776,7 @@
         "web/src/components/plugin/PluginSlots.tsx",
         "web/src/lib/acpConfigOptions.ts"
       ],
-      "notes": "#6990: on a touch-only phone width (under 768px) the footer collapses Mode and the config controls into a mode chip and an Options chip that open bottom sheets, and a + button opens an Add to your message sheet: Attach (enabled while the agent takes attachments, with the accepted kinds), Mention a file and Run a command (both insert @ or / at the caret), then a From plugins group of the plugin composer actions. The desktop footer keeps @, / and the paperclip, and the mic stays beside + on a phone. Sheets render in a portal on body, so the composer collapse tab neither stacks over them nor makes them inert. Mode and Options sheets reuse the mode channel and config option setters, keep the confirmed value while a pick is pending, lock the provider mid-turn, show the plan line with usage and sign-in, and link to Settings > New Sessions. Each Session seeds a baseline from the first reported values seen in this page load; rows that differ read Changed since you opened this and the Options chip carries a dot until they return; permanent deletion clears the baseline. Chips, the + and mic buttons, and the defaults link meet the 44px phone tap target; at 390px the footer stays on one row with a long mode name and a mid-turn Stop and Send, and the mode chip truncates to fit. A logged-out Agent keeps its sign-in button in the footer, and the sign-in panel stays inside the viewport over a short sheet. The Send/Stop slot swap and 320px mid-turn layout are deferred to the rest of the + menu part of #6990. Sheets close on swipe down, backdrop tap and Escape, and return focus to their chip. Desktop, fine-pointer and wide touch layouts keep the existing footer; the pure row and baseline model is unit tested."
+      "notes": "#6990: on a touch-only phone width (under 768px) the footer collapses Mode and the config controls into a mode chip and an Options chip that open bottom sheets, and a + button opens an Add to your message sheet: Attach (enabled while the agent takes attachments, with the accepted kinds), Mention a file and Run a command (both insert @ or / at the caret), Voice mode, then a From plugins group of the plugin composer actions. The desktop footer keeps @, / and the paperclip, and Voice mode sits in the + sheet on a phone, so that dictation fits the row beside Stop. Sheets render in a portal on body, so the composer collapse tab neither stacks over them nor makes them inert. Mode and Options sheets reuse the mode channel and config option setters, keep the confirmed value while a pick is pending, lock the provider mid-turn, show the plan line with usage and sign-in, and link to Settings > New Sessions. Each Session seeds a baseline from the first reported values seen in this page load; rows that differ read Changed since you opened this and the Options chip carries a dot until they return; permanent deletion clears the baseline. Chips, the + and mic buttons, and the defaults link meet the 44px phone tap target; at 390px and 360px the footer stays on one row with a long mode name and a mid-turn Stop, microphone and Send, with the Send later arrow left out mid-turn, and the mode chip truncates to fit. A logged-out Agent keeps its sign-in button in the footer, and the sign-in panel stays inside the viewport over a short sheet. The Send/Stop slot swap and 320px mid-turn layout are deferred to the rest of the + menu part of #6990. Sheets close on swipe down, backdrop tap and Escape, and return focus to their chip. Desktop, fine-pointer and wide touch layouts keep the existing footer; the pure row and baseline model is unit tested."
     },
     {
       "id": "acp.model-default",
@@ -5229,7 +5283,7 @@
         "web/src/hooks/acpSession/stateCache.ts",
         "web/src/hooks/useOrphanSweep.ts"
       ],
-      "notes": "A send nothing kept (a POST the Daemon refused with a 4xx, an archived Session, a failed snooze wake) no longer stays in the transcript looking sent until a reload. It goes back into the Session's composer on screen when the send settles (one reopened meanwhile included) if that holds nothing, with its attachments, and its transcript row goes. Otherwise it stays in the transcript labelled Not sent: over newer text (here, or saved by another tab), a recalled queued message (even with its text cleared) or staged files, and with no composer mounted, where nothing writes the stored draft, even once its view's cached state was dropped meanwhile. A send refused before it had a row gets a Not sent row with its attachments. A send that may have reached the Daemon (a 5xx, no answer after the same-id retry, or a 4xx on that retry) stays in the transcript labelled Not confirmed, and nothing goes back, since a resend would be a new prompt; its server row replaces it if it ran. While a reopened Session's stored files are still loading, the composer counts as holding something. A labelled row stays right after the row it was sent after, so later messages and replies land below it, and is hidden while that row is above the loaded history. It has a Dismiss, which removes it (a Not confirmed prompt's server row still shows if it ran), and a polite status says each time a message is marked, a repeated label included. Each labelled row is kept in this browser's storage until dismissed, for up to 7 days like a queued prompt, or until its Session is found deleted, so a reload shows it again in place, with how many attachments weren't kept (their bytes are not stored). Past 20 in a Session the oldest go, Not sent or Not confirmed alike, and deleting the Session, here or from elsewhere (found when the dashboard loads), drops them; a failed removal is retried on the next save. A Not confirmed row also goes once its server row is in the transcript; one whose server row lands above the loaded history stays until dismissed. A labelled message says why under its label (the Daemon's status and trimmed detail, as plain text) and raises no strip error; a send that goes back into the composer, or a queued message the drain couldn't send, says why in the strip as before. A history reset keeps labelled rows; one whose row isn't loaded is hidden while older history can load, and one sent before any history loaded goes last. A dispatched, queued or Daemon-rejected send is untouched. Dismiss is a 44 px target on a touch screen. The Not confirmed label and the warning strip use the theme's warning text colour, which the projection lifts to 4.5:1 where the warning hue is too pale to read. A composer whose text is unchanged since it last loaded or saved the draft leaves another tab's saved draft when the page is hidden or the composer unmounts; an edit, emptying included, still saves."
+      "notes": "A send nothing kept (a POST the Daemon refused with a 4xx, an archived Session, a failed snooze wake) no longer stays in the transcript looking sent until a reload. It goes back into the Session's composer on screen when the send settles (one reopened meanwhile included) if that holds nothing, with its attachments, and its transcript row goes. Otherwise it stays in the transcript labelled Not sent: over newer text (here, or saved by another tab), a recalled queued message (even with its text cleared) or staged files, and with no composer mounted, where nothing writes the stored draft, even once its view's cached state was dropped meanwhile. A send refused before it had a row gets a Not sent row with its attachments. A send that may have reached the Daemon (a 5xx, no answer after the same-id retry, or a 4xx on that retry) stays in the transcript labelled Not confirmed, and nothing goes back, since a resend would be a new prompt; its server row replaces it if it ran. While a reopened Session's stored files are still loading, the composer counts as holding something. A labelled row stays right after the row it was sent after, so later messages and replies land below it, and is hidden while that row is above the loaded history. It has a Dismiss, which removes it (a Not confirmed prompt's server row still shows if it ran), and a polite status says each time a message is marked, a repeated label included. Each labelled row is kept in this browser's storage until dismissed, for up to 7 days like a queued prompt, or until its Session is found deleted, so a reload shows it again in place, with how many attachments weren't kept (their bytes are not stored). Past 20 in a Session the oldest go, Not sent or Not confirmed alike, and deleting the Session, here or from elsewhere (found when the dashboard loads), drops them; a failed removal is retried on the next save. A labelled row also goes once its server row is in the transcript; one whose server row lands above the loaded history stays until dismissed. A stored prompt whose handoff to the agent failed is labelled by the Daemon on its server row, Not sent or Outcome unknown, for every client and after a reload; Dismiss hides that attempt's label in this browser only, and a retry clears it. A failure missed while disconnected labels the prompt already on screen at the next catch-up. A labelled message says why under its label (the Daemon's status and trimmed detail, as plain text) and raises no strip error; a send that goes back into the composer, or a queued message the drain couldn't send, says why in the strip as before. A history reset keeps labelled rows; one whose row isn't loaded is hidden while older history can load, and one sent before any history loaded goes last. A dispatched, queued or Daemon-rejected send is untouched. Dismiss is a 44 px target on a touch screen. The Not confirmed label and the warning strip use the theme's warning text colour, which the projection lifts to 4.5:1 where the warning hue is too pale to read. A composer whose text is unchanged since it last loaded or saved the draft leaves another tab's saved draft when the page is hidden or the composer unmounts; an edit, emptying included, still saves."
     },
     {
       "id": "acp.lost-queued-response",
@@ -5480,7 +5534,7 @@
         "web/src/components/acp/RecoveryActionRow.tsx",
         "web/src/components/acp/signInSteps.ts"
       ],
-      "notes": "Auth-required startup errors name the agent's own sign-in step from signInSteps.ts: Claude gets claude auth login and ANTHROPIC_API_KEY, Codex gets codex login (codex login --device-auth in a Container) and OPENAI_API_KEY, other agents get generic sign-in copy with no Claude or Codex commands. A sandboxed Session with install off runs the command inside the container and points new Sessions at the dashboard's \"Sandbox image update available\" banner, which offers Update now to pull it or shows the command to run, never at the TUI. A Session stopped with aoe acp stop shows a was stopped headline and says its queued message waits for Retry, with no adapter install hint or Install button."
+      "notes": "Auth-required startup errors name the agent's own sign-in step, read from its profile's sign_in by signInSteps.ts, and show its profile's startup_error_hints (first case-insensitive match, with its docs link) for any agent id: Claude gets claude auth login and ANTHROPIC_API_KEY, Codex gets codex login (codex login --device-auth in a Container) and OPENAI_API_KEY, other agents get generic sign-in copy with no Claude or Codex commands. A sandboxed Session with install off runs the command inside the container and points new Sessions at the dashboard's \"Sandbox image update available\" banner, which offers Update now to pull it or shows the command to run, never at the TUI. A Session stopped with aoe acp stop shows a was stopped headline and says its queued message waits for Retry, with no adapter install hint or Install button."
     },
     {
       "id": "acp.container-gone-banner",
@@ -5538,7 +5592,7 @@
         "web/src/components/acp/AdapterCard.tsx",
         "web/src/components/acp/StructuredView.tsx"
       ],
-      "notes": "On the iPhone 13 profile the stopped and out-of-date adapter cards each show as the transcript's last item, below the floating header and above the composer, with no sideways scroll, and Start spawns the Worker there. The adapter card, installable or not, shows its title and both actions in one row between header and composer on arrival without scrolling, and its steps open under Details and scroll into view. A refused Start still says so when the card comes back (#6872)."
+      "notes": "On the iPhone 13 profile the stopped and out-of-date adapter cards each show as the transcript's last item, below the header and above the composer, with no sideways scroll, and Start spawns the Worker there. The adapter card, installable or not, shows its title and both actions in one row between header and composer on arrival without scrolling, and its steps open under Details and scroll into view. A refused Start still says so when the card comes back (#6872)."
     },
     {
       "id": "acp.state-card-offline",
@@ -6270,6 +6324,18 @@
       "components": ["web/src/components/MobileTerminalToolbar.tsx"]
     },
     {
+      "id": "acp.story.declared-agent-banners",
+      "kind": "live-playwright",
+      "risk": "high",
+      "specs": ["tests/live/acp-stories/declared-agent.spec.ts"],
+      "components": [
+        "web/src/components/acp/UsageLimitBanner.tsx",
+        "web/src/components/acp/StartupErrorBanner.tsx",
+        "web/src/components/acp/signInSteps.ts"
+      ],
+      "notes": "An Agent core does not know, installed from a plugin whose profile declares use_agent_wording, sign_in and startup_error_hints, runs on the fake ACP agent through agent_acp_cmd. A rate_limit turn_error with no reset shows no Agent wording, an auth_required turn_error shows the declared sign-in command and API key variable, and a startup error matching a declared hint shows that hint."
+    },
+    {
       "id": "acp.story.plan-strip",
       "kind": "live-playwright",
       "risk": "high",
@@ -6816,7 +6882,7 @@
         "web/src/components/sidebar/SessionRowMenu.tsx",
         "web/src/hooks/useSidebarTriage.ts"
       ],
-      "notes": "Hidden rows fold into the Hidden section above the footer, which counts them and their waiting Sessions; a filter opens it and Needs you lists its waiting rows under their hidden Group's header. Selection ranges walk the section in render order. A shared worktree splits into a row per hiding mark, and Archive all takes only the live Sessions its header lists. A snoozed Session lists in the footer while its hidden sibling stays in the section. Hiding the only Group or row moves focus to the section's toggle; unhiding or pinning a row out of it keeps focus on the row. Hide sends PATCH /hidden; a row hidden by its Group sends PATCH /api/groups/hide for that Group. The daemon side is covered by the Rust hide tests in #7368."
+      "notes": "Hidden rows fold into the Hidden section above the footer, which counts them but none that need you; a query opens it and lists matches under their hidden Group's header, while Needs you leaves hidden rows out. Selection ranges walk the section in render order. A shared worktree splits into a row per hiding mark, and Archive all takes only the live Sessions its header lists. A snoozed Session lists in the footer while its hidden sibling stays in the section. Hiding the only Group or row moves focus to the section's toggle; unhiding or pinning a row out of it keeps focus on the row. Hide sends PATCH /hidden; a row hidden by its Group sends PATCH /api/groups/hide for that Group. The daemon side is covered by the Rust hide tests in #7368."
     },
     {
       "id": "triage.api-wire-format",
@@ -7589,7 +7655,15 @@
         "src/lib/__tests__/wakeLock.test.ts"
       ],
       "components": ["web/src/components/acp/VoiceMode.tsx", "web/src/lib/wakeLock.ts"],
-      "notes": "The composer microphone opens a foreground hands-free loop over the Web Speech API: recognized speech is sent once the speaker has been quiet briefly, with an optional remember-in-browser Send when I pause toggle that restores the review-and-tap confirm step, the finished turn's reply is filtered (code, tables, links and paths become short cues) and chunked before speaking, and speaking returns the loop to listening. Auto-send stays suspended while the words on screen still end in a provisional suffix, and a phrase the engine never finalized is offered for review instead of being sent as its prefix. A blocked microphone, an offline session, a refused send, a cleared receipt, a removed or cleared queued command, or a turn with nothing speakable ends or re-arms the loop with the right state; a refusal after the send cleared the banner it replaced is reported as this turn's failure. The loop goes quiet while the page is hidden or the session view is covered, holding the reply until the panel is back in front, and a command queued behind a running turn waits for its own prompt to land and finish instead of reading the earlier turn, reading only the turn its own prompt starts even when a later prompt's reply lands first or replay renumbers the transcript. The panel holds a screen wake lock while the loop runs and its session is on screen, taken again after the page hides and returns, and a browser without the API or one that rejects the request still runs the loop. See docs/structured-view/interface.md#voice-mode."
+      "notes": "The composer's waveform button, on a phone Voice mode in the + sheet, opens a foreground hands-free loop over the Web Speech API: recognized speech is sent once the speaker has been quiet briefly, with an optional remember-in-browser Send when I pause toggle that restores the review-and-tap confirm step, the finished turn's reply is filtered (code, tables, links and paths become short cues) and chunked before speaking, and speaking returns the loop to listening. Auto-send stays suspended while the words on screen still end in a provisional suffix, and a phrase the engine never finalized is offered for review instead of being sent as its prefix. A blocked microphone, an offline session, a refused send, a cleared receipt, a removed or cleared queued command, or a turn with nothing speakable ends or re-arms the loop with the right state; a refusal after the send cleared the banner it replaced is reported as this turn's failure. The loop goes quiet while the page is hidden or the session view is covered, holding the reply until the panel is back in front, and a command queued behind a running turn waits for its own prompt to land and finish instead of reading the earlier turn, reading only the turn its own prompt starts even when a later prompt's reply lands first or replay renumbers the transcript. The panel holds a screen wake lock while the loop runs and its session is on screen, taken again after the page hides and returns, and a browser without the API or one that rejects the request still runs the loop. See docs/structured-view/interface.md#voice-mode."
+    },
+    {
+      "id": "acp.dictation",
+      "kind": "vitest",
+      "risk": "medium",
+      "specs": ["src/components/acp/Composer.test.tsx", "src/lib/acpDrafts.test.ts"],
+      "components": ["web/src/components/acp/Composer.tsx", "web/src/hooks/useDictation.ts"],
+      "notes": "While the composer's microphone listens and until the final text is in the field, neither Enter nor Send sends, also mid-turn. Sending takes a failed dictation's Try again away. The agent's Stop stays, Escape ends dictation before it leaves a recalled message, leaving it or a Clear drops a pending final text and Try again, submitting the Speech server's setup saves no recalled message, and dictated text leaves a newer draft another tab stored, kept on the page and counted as a draft until Send. A Send later saved during a recording leaves the box and Try again to it, and a Send waiting on Clear goes once a dictation that changed nothing ends. terminal.dictation covers the recording itself."
     },
     {
       "id": "acp.voice-mode-read-only",
@@ -7597,7 +7671,7 @@
       "risk": "medium",
       "specs": ["tests/voice-read-only.spec.ts"],
       "components": ["web/src/components/acp/StructuredView.tsx", "web/src/components/acp/VoiceMode.tsx"],
-      "notes": "A read-only server still draws the composer microphone, and opening the panel says the dashboard cannot send a command instead of listening: recognition is never started and no prompt is sent. acp.voice-mode covers the loop itself."
+      "notes": "A read-only server still draws the composer's voice mode button, and opening the panel says the dashboard cannot send a command instead of listening: recognition is never started and no prompt is sent. acp.voice-mode covers the loop itself."
     },
     {
       "id": "acp.voice-mode-refused-send",

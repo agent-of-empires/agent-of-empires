@@ -300,7 +300,7 @@ async fn adopted_turn_with_carried_prompt(scenario: Scenario) {
                             "protocolVersion": 1,
                             "agentCapabilities": {},
                             "_meta": {"aoe": {"proxy": {
-                                "plugin_id": "p", "protocol_version": 1, "primitive_schema_version": 3
+                                "plugin_id": "p", "protocol_version": 2, "primitive_schema_version": 4, "handles": []
                             }}},
                         }),
                     },
@@ -308,6 +308,7 @@ async fn adopted_turn_with_carried_prompt(scenario: Scenario) {
                         acp_session_id: "native".into(),
                         result: serde_json::json!({}),
                         adapter_frames: 0,
+                        turn_signals_kept: true,
                     },
                     ControlBody::Prompt { request } => {
                         let text = request["prompt"][0]["text"].as_str().unwrap().to_owned();
@@ -584,6 +585,36 @@ async fn spawn_fake_connection_raw(
     proxy: Option<ProxySpec>,
     on_prompt: impl Fn(&serde_json::Value) -> Vec<String> + Send + 'static,
 ) -> (Result<(), AcpError>, FakeConnection) {
+    spawn_fake_connection_for(
+        &crate::acp::agent_profiles::GEMINI,
+        ExpectedAgent::Gemini,
+        session_id,
+        mode,
+        close_after_prompt,
+        init_extra,
+        default_mode,
+        config_options,
+        session_modes,
+        proxy,
+        on_prompt,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn spawn_fake_connection_for(
+    profile: &'static crate::acp::agent_profiles::AgentProfile,
+    expected_agent: ExpectedAgent,
+    session_id: &'static str,
+    mode: Option<ConnectMode>,
+    close_after_prompt: bool,
+    init_extra: &'static str,
+    default_mode: Option<&'static str>,
+    config_options: Option<&'static str>,
+    session_modes: Option<&'static str>,
+    proxy: Option<ProxySpec>,
+    on_prompt: impl Fn(&serde_json::Value) -> Vec<String> + Send + 'static,
+) -> (Result<(), AcpError>, FakeConnection) {
     let (daemon_write, agent_read) = tokio::io::duplex(64 * 1024);
     let (agent_write, daemon_read) = tokio::io::duplex(64 * 1024);
     let agent_write: SharedWrite = Arc::new(Mutex::new(agent_write));
@@ -618,8 +649,8 @@ async fn spawn_fake_connection_raw(
             fork_from: None,
         }),
         ready_tx,
-        profile: &crate::acp::agent_profiles::GEMINI,
-        expected_agent: ExpectedAgent::Gemini,
+        profile,
+        expected_agent,
         adapter_compat: proxy.as_ref().and_then(|proxy| proxy.adapter.clone()),
         proxy,
         source_profile: None,
@@ -2147,10 +2178,10 @@ async fn child_approval_wait_does_not_stall_other_sessions() {
     let _ = tokio::join!(agent, connection);
 }
 
-const GOOD_HELLO: &str = r#","_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":1,"primitive_schema_version":3}}}"#;
-const BAD_HELLO: &str = r#","_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":9,"primitive_schema_version":3}}}"#;
+const GOOD_HELLO: &str = r#","_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":2,"primitive_schema_version":4,"handles":[]}}}"#;
+const BAD_HELLO: &str = r#","_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":9,"primitive_schema_version":4,"handles":[]}}}"#;
 
-const HELLO_WITH_INFO: &str = r#","agentInfo":{"name":"claude-x","version":"1.2.0"},"_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":1,"primitive_schema_version":3}}}"#;
+const HELLO_WITH_INFO: &str = r#","agentInfo":{"name":"claude-x","version":"1.2.0"},"_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":2,"primitive_schema_version":4,"handles":[]}}}"#;
 
 fn proxy_spec(compat: ProxyCompat) -> ProxySpec {
     ProxySpec {
@@ -2169,7 +2200,7 @@ fn proxy_spec(compat: ProxyCompat) -> ProxySpec {
 /// proxy a hello is accepted as announced.
 #[tokio::test]
 async fn launched_proxy_hello_is_held_to_its_spec() {
-    let other_plugin = r#","_meta":{"aoe":{"proxy":{"plugin_id":"q","protocol_version":1,"primitive_schema_version":3}}}"#;
+    let other_plugin = r#","_meta":{"aoe":{"proxy":{"plugin_id":"q","protocol_version":2,"primitive_schema_version":4,"handles":[]}}}"#;
     let compat = |names: &[&str], req: Option<&str>| ProxyCompat {
         agent_names: names.iter().map(|n| n.to_string()).collect(),
         min_version: req.map(|r| r.parse().unwrap()),
@@ -2285,7 +2316,7 @@ async fn proxy_hello_and_primitives_shape_the_event_stream() {
         "s-h",
         None,
         false,
-        GOOD_HELLO,
+        r#","_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":2,"primitive_schema_version":4,"handles":["ephemeral"]}}}"#,
         None,
         None,
         None,
@@ -2297,12 +2328,12 @@ async fn proxy_hello_and_primitives_shape_the_event_stream() {
     let frames = [
         tool_call_frame("t1", ""),
         // Tailer-emitted: waits for adapter frame 3.
-        tool_call_frame("t2", r#"{"v":3,"key":"k2","after_adapter_sequence":3}"#),
-        tool_call_frame("t3", r#"{"v":3,"key":"k3","ephemeral":true}"#),
-        tool_call_frame("t4", r#"{"v":3,"key":"k4"}"#),
-        tool_call_frame("t4-again", r#"{"v":3,"key":"k4"}"#),
+        tool_call_frame("t2", r#"{"v":4,"key":"k2","after_adapter_sequence":3}"#),
+        tool_call_frame("t3", r#"{"v":4,"key":"k3","ephemeral":true}"#),
+        tool_call_frame("t4", r#"{"v":4,"key":"k4"}"#),
+        tool_call_frame("t4-again", r#"{"v":4,"key":"k4"}"#),
         tool_call_frame("t5", ""),
-        tool_call_frame("t6", r#"{"v":3}"#),
+        tool_call_frame("t6", r#"{"v":4}"#),
     ];
     for frame in &frames {
         write_line(&fake.agent_write, frame).await;
@@ -2324,6 +2355,190 @@ async fn proxy_hello_and_primitives_shape_the_event_stream() {
         lost,
         Some(IntegrationLostReason::ContractViolation { .. })
     ));
+    fake.agent.abort();
+    fake.connection.abort();
+}
+
+/// A proxy that claims a primitive owns it: Claude's own parsing of the same
+/// frame adds no second event, and a primitive it left unclaimed keeps core's.
+#[tokio::test]
+async fn claimed_primitives_are_not_parsed_twice() {
+    const HELLO: &str = r#","agentInfo":{"name":"@agentclientprotocol/claude-agent-acp","version":"0.103.0"},"_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":2,"primitive_schema_version":4,"handles":["parent_tool_call","wakeup"]}}}"#;
+    let (ready, mut fake) = spawn_fake_connection_for(
+        &crate::acp::agent_profiles::CLAUDE,
+        ExpectedAgent::ClaudeAgentAcp,
+        "s-h",
+        None,
+        false,
+        HELLO,
+        None,
+        None,
+        None,
+        None,
+        |_| vec![],
+    )
+    .await;
+    ready.expect("claimed hello accepted");
+    let update = |u: &str| {
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s-h","update":{u}}}}}"#
+        )
+    };
+    let wake = r#"{"sessionUpdate":"tool_call","toolCallId":"w1","title":"ScheduleWakeup","rawInput":{"delaySeconds":60},"_meta":{"aoe":{"v":4,"key":"k1","wakeup":{"at":"2099-01-01T00:00:00Z"}}}}"#;
+    let child = r#"{"sessionUpdate":"tool_call","toolCallId":"c1","title":"Read","_meta":{"aoe":{"v":4,"key":"k2"},"claudeCode":{"parentToolUseId":"w1"}}}"#;
+    let last = r#"{"sessionUpdate":"tool_call","toolCallId":"last","title":"Read"}"#;
+    for frame in [wake, child, last] {
+        write_line(&fake.agent_write, &update(frame)).await;
+    }
+    let (mut started, mut wakes) = (Vec::new(), 0);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while started.last().is_none_or(|(id, _)| id != "last") {
+            match fake.event_rx.recv().await.expect("connection remains open") {
+                Event::ToolCallStarted { tool_call } => {
+                    started.push((tool_call.id, tool_call.parent_tool_call_id))
+                }
+                Event::WakeupScheduled { .. } => wakes += 1,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("frames are delivered");
+    let ids: Vec<_> = started
+        .iter()
+        .map(|(id, parent)| (id.as_str(), parent.as_deref()))
+        .collect();
+    assert_eq!(ids, [("w1", None), ("c1", None), ("last", None)]);
+    assert_eq!(wakes, 1, "only the proxy's wakeup arms");
+    fake.agent.abort();
+    fake.connection.abort();
+}
+
+/// On a proxied stream an approval request for a tool the proxy already started adds no second
+/// start, so the proxy's parent survives, and its arguments arrive as an update.
+#[tokio::test]
+async fn approval_keeps_the_parent_a_proxy_claimed() {
+    const HELLO: &str = r#","agentInfo":{"name":"@agentclientprotocol/claude-agent-acp","version":"0.103.0"},"_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":2,"primitive_schema_version":4,"handles":["parent_tool_call"]}}}"#;
+    let (ready, mut fake) = spawn_fake_connection_for(
+        &crate::acp::agent_profiles::CLAUDE,
+        ExpectedAgent::ClaudeAgentAcp,
+        "s-a",
+        None,
+        false,
+        HELLO,
+        None,
+        None,
+        None,
+        None,
+        |_| vec![],
+    )
+    .await;
+    ready.expect("claimed hello accepted");
+    let start = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-a","update":{"sessionUpdate":"tool_call","toolCallId":"c1","title":"Read","_meta":{"aoe":{"v":4,"key":"k1","parent_tool_call":"proxy-parent"}}}}}"#;
+    let ask = r#"{"jsonrpc":"2.0","id":900,"method":"session/request_permission","params":{"sessionId":"s-a","toolCall":{"toolCallId":"c1","rawInput":{"command":"ls"},"_meta":{"claudeCode":{"parentToolUseId":"claude-parent"}}},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}]}}"#;
+    write_line(&fake.agent_write, start).await;
+    write_line(&fake.agent_write, ask).await;
+    let mut state = crate::acp::state::AcpState::new(
+        crate::acp::state::AcpSessionId("s-a".into()),
+        crate::acp::state::AgentName("claude".into()),
+        None,
+    );
+    let (mut starts, mut updates) = (0, 0);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let event = fake.event_rx.recv().await.expect("connection remains open");
+            let done = matches!(event, Event::ApprovalRequested { .. });
+            starts += usize::from(matches!(event, Event::ToolCallStarted { .. }));
+            updates += usize::from(matches!(event, Event::ToolCallUpdated { .. }));
+            state.apply_event(state.last_seq + 1, event).unwrap();
+            if done {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("approval requested");
+    let tool = state.in_flight_tool.expect("tool in flight");
+    assert_eq!(tool.parent_tool_call_id.as_deref(), Some("proxy-parent"));
+    assert!(tool.args_preview.contains("ls"));
+    assert_eq!((starts, updates), (1, 1));
+    fake.agent.abort();
+    fake.connection.abort();
+}
+
+/// A parent the proxy does not claim and only the request carries still reaches the tool.
+#[tokio::test]
+async fn approval_applies_an_unclaimed_parent_on_a_proxied_stream() {
+    const HELLO: &str = r#","agentInfo":{"name":"@agentclientprotocol/claude-agent-acp","version":"0.103.0"},"_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":2,"primitive_schema_version":4,"handles":["wakeup"]}}}"#;
+    let (ready, mut fake) = spawn_fake_connection_for(
+        &crate::acp::agent_profiles::CLAUDE,
+        ExpectedAgent::ClaudeAgentAcp,
+        "s-p",
+        None,
+        false,
+        HELLO,
+        None,
+        None,
+        None,
+        None,
+        |_| vec![],
+    )
+    .await;
+    ready.expect("hello accepted");
+    let start = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-p","update":{"sessionUpdate":"tool_call","toolCallId":"c1","title":"Read","_meta":{"aoe":{"v":4,"key":"k1"}}}}}"#;
+    let ask = r#"{"jsonrpc":"2.0","id":900,"method":"session/request_permission","params":{"sessionId":"s-p","toolCall":{"toolCallId":"c1","rawInput":{"command":"ls"},"_meta":{"claudeCode":{"parentToolUseId":"req-parent"}}},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}]}}"#;
+    write_line(&fake.agent_write, start).await;
+    write_line(&fake.agent_write, ask).await;
+    let mut state = crate::acp::state::AcpState::new(
+        crate::acp::state::AcpSessionId("s-p".into()),
+        crate::acp::state::AgentName("claude".into()),
+        None,
+    );
+    let (mut starts, mut updates) = (0, 0);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let event = fake.event_rx.recv().await.expect("connection remains open");
+            let done = matches!(event, Event::ApprovalRequested { .. });
+            starts += usize::from(matches!(event, Event::ToolCallStarted { .. }));
+            updates += usize::from(matches!(event, Event::ToolCallUpdated { .. }));
+            state.apply_event(state.last_seq + 1, event).unwrap();
+            if done {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("approval requested");
+    let tool = state.in_flight_tool.expect("tool in flight");
+    assert_eq!(tool.parent_tool_call_id.as_deref(), Some("req-parent"));
+    assert_eq!((starts, updates), (1, 1));
+    fake.agent.abort();
+    fake.connection.abort();
+}
+
+/// Without a proxy the approval still sends its own start, which carries the
+/// request's kind for the reducer to merge.
+#[tokio::test]
+async fn approval_restarts_the_tool_on_an_unproxied_stream() {
+    let mut fake = spawn_fake_connection("s-u", None, false, |_| vec![]).await;
+    let start = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-u","update":{"sessionUpdate":"tool_call","toolCallId":"c1","title":"Run"}}}"#;
+    let ask = r#"{"jsonrpc":"2.0","id":900,"method":"session/request_permission","params":{"sessionId":"s-u","toolCall":{"toolCallId":"c1","kind":"execute","rawInput":{"command":"ls"}},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}]}}"#;
+    write_line(&fake.agent_write, start).await;
+    write_line(&fake.agent_write, ask).await;
+    let mut kinds = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match fake.event_rx.recv().await.expect("connection remains open") {
+                Event::ToolCallStarted { tool_call } => kinds.push(tool_call.kind),
+                Event::ApprovalRequested { .. } => break,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("approval requested");
+    assert_eq!(kinds.len(), 2);
+    assert_eq!(kinds[1], "execute");
     fake.agent.abort();
     fake.connection.abort();
 }
@@ -2832,7 +3047,7 @@ async fn a_lost_control_channel_leaves_carried_prompts_to_the_supervisor() {
                         "protocolVersion": 1,
                         "agentCapabilities": {},
                         "_meta": {"aoe": {"proxy": {
-                            "plugin_id": "p", "protocol_version": 1, "primitive_schema_version": 3
+                            "plugin_id": "p", "protocol_version": 2, "primitive_schema_version": 4, "handles": []
                         }}},
                     });
                     control_protocol::write_frame(&mut peer, &ControlBody::Initialized { result })
