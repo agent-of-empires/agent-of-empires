@@ -5529,16 +5529,37 @@ impl HomeView {
     /// capture-window scroll, which reaches real scrollback there. In live-send the key
     /// rides the ordered `LiveSendWorker` to stay in sequence with typed keystrokes; in
     /// passive preview it goes out as a one-shot fork. True when forwarded.
-    fn forward_wheel_to_preview(&self, up: bool, col: u16, row: u16) -> bool {
+    fn forward_wheel_to_preview(&self, up: bool, col: u16, row: u16, count: usize) -> bool {
         if self.selected_is_trashed() {
             return false;
         }
         let cursor = self.active_preview_cursor();
         let Some(cursor) = cursor else { return false };
-        let Some(key) = wheel_forward_key(&cursor, up, self.preview_text_view, col, row) else {
+        let Some(single) = wheel_forward_key(&cursor, up, self.preview_text_view, col, row) else {
             return false;
         };
-        self.send_to_preview_pane(key)
+        let batched = if count == 1 {
+            single
+        } else {
+            match single {
+                live_send::TmuxKey::HexBytes(bytes) => {
+                    let mut out = Vec::with_capacity(bytes.len() * count);
+                    for _ in 0..count {
+                        out.extend_from_slice(&bytes);
+                    }
+                    live_send::TmuxKey::HexBytes(out)
+                }
+                live_send::TmuxKey::NamedRepeat { name, count: per } => {
+                    live_send::TmuxKey::NamedRepeat {
+                        name,
+                        count: per.saturating_mul(count),
+                    }
+                }
+                live_send::TmuxKey::Named(name) => live_send::TmuxKey::NamedRepeat { name, count },
+                other => other,
+            }
+        };
+        self.send_to_preview_pane(batched)
     }
 
     /// During an edge-held selection over a full-screen agent the capture-window scroll
@@ -5718,20 +5739,36 @@ impl HomeView {
         true
     }
 
+    pub(in crate::tui) fn can_coalesce_preview_wheel(&self, col: u16, row: u16) -> bool {
+        self.hit_preview(col, row) && !self.suggestions_pane_shown()
+    }
+
     pub fn handle_scroll_up(&mut self, col: u16, row: u16) -> bool {
-        const STEP: u16 = 3;
+        self.handle_scroll_up_n(col, row, 1)
+    }
+
+    pub fn handle_scroll_up_n(&mut self, col: u16, row: u16, count: usize) -> bool {
+        if count == 0 {
+            return false;
+        }
+        let count = count.clamp(1, super::PREVIEW_WHEEL_MAX_BATCH);
+        let step: u16 = 3u16.saturating_mul(count as u16);
         // Settings is a full-screen takeover with its own scrollable fields panel, so the
         // wheel drives it wherever the now-hidden list/preview rects were. Checked before
         // the routing below, which would swallow the wheel via `has_dialog()`.
         if let Some(view) = &mut self.settings_view {
-            return view.handle_wheel_scroll(true);
+            let mut changed = false;
+            for _ in 0..count {
+                changed |= view.handle_wheel_scroll(true);
+            }
+            return changed;
         }
         if self.show_help {
-            self.help_scroll = self.help_scroll.saturating_sub(STEP);
+            self.help_scroll = self.help_scroll.saturating_sub(step);
             return true;
         }
         if self.system_health_open && self.hit_preview(col, row) {
-            self.system_health_scroll = self.system_health_scroll.saturating_sub(3);
+            self.system_health_scroll = self.system_health_scroll.saturating_sub(usize::from(step));
             return true;
         }
         // A preview selection is anchored to absolute scrollback lines, not screen cells,
@@ -5740,7 +5777,7 @@ impl HomeView {
             if diff.has_modal() {
                 return false;
             }
-            diff.scroll_up(STEP);
+            diff.scroll_up(step);
             return true;
         }
         // Live-send lets the user scroll the preview to read agent history without
@@ -5756,7 +5793,7 @@ impl HomeView {
                 return false;
             }
             if self.hit_list(col, row) {
-                self.move_cursor(-1);
+                self.move_cursor(-(count as i32));
                 return true;
             }
             if !self.hit_preview(col, row) {
@@ -5773,11 +5810,11 @@ impl HomeView {
             return false;
         }
         if self.selected_is_trashed() {
-            return self.scroll_preview_offset(i32::from(STEP));
+            return self.scroll_preview_offset(i32::from(step));
         }
         // Full-screen app: send the wheel to it rather than scrolling the irrelevant
         // normal-buffer capture. Fires in live-send and passive preview.
-        if self.forward_wheel_to_preview(true, col, row) {
+        if self.forward_wheel_to_preview(true, col, row, count) {
             self.preview_scroll_offset = 0;
             return true;
         }
@@ -5788,7 +5825,7 @@ impl HomeView {
         self.seed_preview_scroll_from_view();
         self.preview_click_seed = None;
 
-        let new_offset = self.preview_scroll_offset.saturating_add(STEP);
+        let new_offset = self.preview_scroll_offset.saturating_add(step);
         let clamped = new_offset.min(real_max);
         if clamped == self.preview_scroll_offset {
             return false;
@@ -7196,14 +7233,26 @@ impl HomeView {
 
     /// Route a mouse-wheel-down at (col, row); see handle_scroll_up.
     pub fn handle_scroll_down(&mut self, col: u16, row: u16) -> bool {
-        const STEP: u16 = 3;
+        self.handle_scroll_down_n(col, row, 1)
+    }
+
+    pub fn handle_scroll_down_n(&mut self, col: u16, row: u16, count: usize) -> bool {
+        if count == 0 {
+            return false;
+        }
+        let count = count.clamp(1, super::PREVIEW_WHEEL_MAX_BATCH);
+        let step: u16 = 3u16.saturating_mul(count as u16);
         // Settings takeover owns the wheel; see handle_scroll_up.
         if let Some(view) = &mut self.settings_view {
-            return view.handle_wheel_scroll(false);
+            let mut changed = false;
+            for _ in 0..count {
+                changed |= view.handle_wheel_scroll(false);
+            }
+            return changed;
         }
         if self.show_help {
             // HelpOverlay::render clamps this to the real max scroll.
-            self.help_scroll = self.help_scroll.saturating_add(STEP);
+            self.help_scroll = self.help_scroll.saturating_add(step);
             return true;
         }
         if self.system_health_open && self.hit_preview(col, row) {
@@ -7211,7 +7260,10 @@ impl HomeView {
                 self.preview_area.height,
             );
             let max = self.metrics.agents.len().saturating_sub(visible_rows);
-            self.system_health_scroll = self.system_health_scroll.saturating_add(3).min(max);
+            self.system_health_scroll = self
+                .system_health_scroll
+                .saturating_add(usize::from(step))
+                .min(max);
             return true;
         }
         // Mirror handle_scroll_up: the selection is anchored to scrollback
@@ -7220,7 +7272,7 @@ impl HomeView {
             if diff.has_modal() {
                 return false;
             }
-            diff.scroll_down(STEP);
+            diff.scroll_down(step);
             return true;
         }
         // See handle_scroll_up for the live-send / has_dialog reasoning.
@@ -7233,7 +7285,7 @@ impl HomeView {
                 return false;
             }
             if self.hit_list(col, row) {
-                self.move_cursor(1);
+                self.move_cursor(count as i32);
                 return true;
             }
             if !self.hit_preview(col, row) {
@@ -7250,11 +7302,11 @@ impl HomeView {
             return false;
         }
         if self.selected_is_trashed() {
-            return self.scroll_preview_offset(-i32::from(STEP));
+            return self.scroll_preview_offset(-i32::from(step));
         }
         // Mirror handle_scroll_up: a full-screen app gets the wheel
         // forwarded rather than moving the preview's capture window.
-        if self.forward_wheel_to_preview(false, col, row) {
+        if self.forward_wheel_to_preview(false, col, row, count) {
             self.preview_scroll_offset = 0;
             return true;
         }
@@ -7268,7 +7320,7 @@ impl HomeView {
             }
             return false;
         }
-        self.preview_scroll_offset = self.preview_scroll_offset.saturating_sub(STEP);
+        self.preview_scroll_offset = self.preview_scroll_offset.saturating_sub(step);
         self.preview_explicit_tail = self.preview_scroll_offset == 0;
         true
     }

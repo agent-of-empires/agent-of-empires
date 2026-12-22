@@ -498,7 +498,7 @@ impl DiffView {
 
     pub fn scroll_down(&mut self, amount: u16) {
         let max_scroll = self.total_lines.saturating_sub(self.visible_lines);
-        self.scroll_offset = (self.scroll_offset + amount).min(max_scroll);
+        self.scroll_offset = self.scroll_offset.saturating_add(amount).min(max_scroll);
     }
 
     pub fn scroll_up(&mut self, amount: u16) {
@@ -656,5 +656,15 @@ mod tests {
         assert!(view.get_current_file_contents().is_none());
         assert!(view.file_contents_cache.is_empty());
         assert!(view.error_message.is_none());
+    }
+
+    #[test]
+    fn scroll_down_saturates_near_u16_max() {
+        let mut view = DiffView::test_default();
+        view.total_lines = u16::MAX;
+        view.visible_lines = 16;
+        view.scroll_offset = u16::MAX - 16;
+        view.scroll_down(24);
+        assert_eq!(view.scroll_offset, u16::MAX - 16);
     }
 }

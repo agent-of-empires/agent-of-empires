@@ -26,6 +26,47 @@ use crate::tmux::AvailableTools;
 use crate::update::{check_for_update, UpdateInfo};
 use crate::util::open_url::open_url;
 
+const PREVIEW_WHEEL_DRAIN_WINDOW: Duration = Duration::from_millis(2);
+
+/// Coalesce consecutive wheel events matching `(kind, col, row, modifiers)` up
+/// to `max_batch` within one fixed `drain_window` deadline. Returns
+/// `(batched_count, deferred_result)` so non-matching events and I/O errors are
+/// never lost or reordered.
+async fn coalesce_preview_wheel<S>(
+    stream: &mut S,
+    kind: MouseEventKind,
+    col: u16,
+    row: u16,
+    modifiers: KeyModifiers,
+    max_batch: usize,
+    drain_window: Duration,
+) -> (usize, Option<std::io::Result<Event>>)
+where
+    S: futures_util::Stream<Item = std::io::Result<Event>> + Unpin,
+{
+    let deadline = tokio::time::Instant::now() + drain_window;
+    let mut count = 1usize;
+    let mut deferred = None;
+    while count < max_batch {
+        match tokio::time::timeout_at(deadline, stream.next()).await {
+            Ok(Some(Ok(Event::Mouse(m))))
+                if m.kind == kind
+                    && m.column == col
+                    && m.row == row
+                    && m.modifiers == modifiers =>
+            {
+                count += 1;
+            }
+            Ok(Some(res)) => {
+                deferred = Some(res);
+                break;
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
+    (count, deferred)
+}
+
 /// Gap between periodic update re-check evaluations, keeping the config read off the ~20Hz loop.
 const UPDATE_CHECK_THROTTLE_GAP: Duration = Duration::from_secs(60);
 
@@ -293,6 +334,32 @@ fn skip_predraw_cursor_hide(live_send_active: bool, has_overlay: bool) -> bool {
 }
 
 impl App {
+    async fn coalesce_if_preview(
+        &mut self,
+        mouse: crossterm::event::MouseEvent,
+        deferred_event: &mut Option<std::io::Result<Event>>,
+    ) -> usize {
+        if !self
+            .home
+            .can_coalesce_preview_wheel(mouse.column, mouse.row)
+        {
+            return 1;
+        }
+        let stream = self.event_stream.as_mut().expect("event_stream missing");
+        let (n, deferred) = coalesce_preview_wheel(
+            stream,
+            mouse.kind,
+            mouse.column,
+            mouse.row,
+            mouse.modifiers,
+            crate::tui::home::PREVIEW_WHEEL_MAX_BATCH,
+            PREVIEW_WHEEL_DRAIN_WINDOW,
+        )
+        .await;
+        *deferred_event = deferred;
+        n
+    }
+
     fn set_status(&mut self, text: impl Into<String>) {
         self.update_status = Some(UpdateStatus::transient(text.into()));
     }
@@ -853,6 +920,8 @@ impl App {
         let mut last_telemetry_seen = std::time::Instant::now();
         // Previous iteration's deadline; a `continue` path can skip its repaint.
         let mut unpainted_deadline: Option<std::time::Instant> = None;
+        // Preserves a non-matching event (or I/O error) read while coalescing a wheel burst.
+        let mut deferred_event: Option<std::io::Result<Event>> = None;
 
         loop {
             // Paint the redraw now: clearing alone leaves a blank screen until the
@@ -891,7 +960,12 @@ impl App {
             unpainted_deadline = embedded_deadline;
 
             tokio::select! {
-                event = self.event_stream.as_mut().expect("event_stream missing").next() => {
+                event = async {
+                    match deferred_event.take() {
+                        Some(res) => Some(res),
+                        None => self.event_stream.as_mut().expect("event_stream missing").next().await,
+                    }
+                } => {
                     // Keys reach the view before the next draw, so no dialog is promoted here.
                     self.home.apply_session_feed_before_input();
                     self.home.enforce_trash_read_only();
@@ -1268,10 +1342,18 @@ impl App {
                             };
                             let handled = match mouse.kind {
                                 MouseEventKind::ScrollUp if hit_scroll_target => {
-                                    self.home.handle_scroll_up(mouse.column, mouse.row)
+                                    let count = self
+                                        .coalesce_if_preview(mouse, &mut deferred_event)
+                                        .await;
+                                    self.home
+                                        .handle_scroll_up_n(mouse.column, mouse.row, count)
                                 }
                                 MouseEventKind::ScrollDown if hit_scroll_target => {
-                                    self.home.handle_scroll_down(mouse.column, mouse.row)
+                                    let count = self
+                                        .coalesce_if_preview(mouse, &mut deferred_event)
+                                        .await;
+                                    self.home
+                                        .handle_scroll_down_n(mouse.column, mouse.row, count)
                                 }
                                 MouseEventKind::Drag(MouseButton::Left) => {
                                     self.home.handle_drag_move(mouse.column, mouse.row)
@@ -7315,5 +7397,124 @@ mod tests {
             assert!(app.home.pending_dashboard_launch.is_none());
             drop(transaction);
         }
+    }
+
+    #[tokio::test]
+    async fn coalesce_preview_wheel_batches_and_preserves_non_matching_and_errors() {
+        let m = |kind, column, modifiers| {
+            Ok(Event::Mouse(crossterm::event::MouseEvent {
+                kind,
+                column,
+                row: 10,
+                modifiers,
+            }))
+        };
+        let win = Duration::from_millis(20);
+        let none = KeyModifiers::NONE;
+
+        let mut capped =
+            futures_util::stream::iter((0..11).map(|_| m(MouseEventKind::ScrollUp, 50, none)));
+        assert_eq!(
+            coalesce_preview_wheel(&mut capped, MouseEventKind::ScrollUp, 50, 10, none, 8, win)
+                .await
+                .0,
+            8
+        );
+        assert_eq!(capped.collect::<Vec<_>>().await.len(), 4);
+
+        let moved_ev = m(MouseEventKind::ScrollUp, 51, none).unwrap();
+        let mut with_moved = futures_util::stream::iter(vec![
+            m(MouseEventKind::ScrollUp, 50, none),
+            Ok(moved_ev.clone()),
+        ]);
+        let (n, def) = coalesce_preview_wheel(
+            &mut with_moved,
+            MouseEventKind::ScrollUp,
+            50,
+            10,
+            none,
+            8,
+            win,
+        )
+        .await;
+        assert_eq!((n, def.unwrap().unwrap()), (2, moved_ev));
+
+        let shifted = m(MouseEventKind::ScrollUp, 50, KeyModifiers::SHIFT).unwrap();
+        let mut with_mod = futures_util::stream::iter(vec![
+            m(MouseEventKind::ScrollUp, 50, none),
+            Ok(shifted.clone()),
+        ]);
+        let (n, def) = coalesce_preview_wheel(
+            &mut with_mod,
+            MouseEventKind::ScrollUp,
+            50,
+            10,
+            none,
+            8,
+            win,
+        )
+        .await;
+        assert_eq!((n, def.unwrap().unwrap()), (2, shifted));
+
+        let mut with_err = futures_util::stream::iter(vec![
+            m(MouseEventKind::ScrollUp, 50, none),
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "tty gone",
+            )),
+        ]);
+        let (n, def) = coalesce_preview_wheel(
+            &mut with_err,
+            MouseEventKind::ScrollUp,
+            50,
+            10,
+            none,
+            8,
+            win,
+        )
+        .await;
+        assert_eq!(
+            (n, def.unwrap().unwrap_err().kind()),
+            (2, std::io::ErrorKind::BrokenPipe)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn coalesce_preview_wheel_uses_single_fixed_deadline() {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let wheel = || {
+            Ok(Event::Mouse(crossterm::event::MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                column: 50,
+                row: 10,
+                modifiers: KeyModifiers::NONE,
+            }))
+        };
+        let mut stream = Box::pin(futures_util::stream::unfold(rx, |mut rx| async {
+            rx.recv().await.map(|item| (item, rx))
+        }));
+        let producer = tokio::spawn(async move {
+            for _ in 0..5 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                let _ = tx.send(wheel());
+            }
+        });
+        let (n, def) = coalesce_preview_wheel(
+            &mut stream,
+            MouseEventKind::ScrollUp,
+            50,
+            10,
+            KeyModifiers::NONE,
+            8,
+            Duration::from_millis(2),
+        )
+        .await;
+        assert!(
+            (2..5).contains(&n),
+            "single 2ms deadline should batch >=1 extra notch and close before 5ms burst: {n}"
+        );
+        assert!(def.is_none());
+        producer.abort();
+        let _ = producer.await;
     }
 }
