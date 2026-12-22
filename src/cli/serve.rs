@@ -1123,9 +1123,7 @@ const SERVE_STATE_FILES: [&str; 5] = [
 /// Client would otherwise read as this Daemon's until it publishes its own.
 fn publish_serve_pid(path: &std::path::Path) -> Result<()> {
     let _lock = lock_serve_state()?;
-    for name in ["serve.url", "serve.funnel"] {
-        let _ = std::fs::remove_file(path.with_file_name(name));
-    }
+    let _ = std::fs::remove_file(path.with_file_name("serve.url"));
     let _ = std::fs::write(path, std::process::id().to_string());
     Ok(())
 }
@@ -4483,11 +4481,12 @@ mod tests {
                 std::process::id().to_string()
             );
             assert!(read_serve_urls().is_empty());
-            assert!(!dir.join("serve.funnel").exists());
-            assert!(
-                dir.join("serve.launch").exists(),
-                "the launcher wrote this one for the new daemon"
-            );
+            for (file, why) in [
+                ("serve.launch", "the launcher wrote it for the new daemon"),
+                ("serve.funnel", "Tailscale may still route here"),
+            ] {
+                assert!(dir.join(file).exists(), "{file}: {why}");
+            }
         }
 
         #[test]
