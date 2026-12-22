@@ -2223,33 +2223,17 @@ impl ProcessHandle {
 pub(super) fn runner_group_identities(
     group: u32,
 ) -> anyhow::Result<Vec<super::PrimeProcessIdentity>> {
-    let mut command = Command::new("ps");
-    command.args(["-A", "-o", "pid=,pgid=,stat="]);
-    let output = crate::session::capture::run_with_timeout_limit(
-        command,
-        std::time::Duration::from_secs(2),
-        "runner group identities",
-        1024 * 1024,
-    )?;
     let mut identities = Vec::new();
-    for line in std::str::from_utf8(&output)?.lines() {
-        let mut fields = line.split_whitespace();
-        let pid = fields.next().context("missing process PID")?.parse()?;
-        let pgrp = fields
-            .next()
-            .context("missing process group")?
-            .parse::<u32>()?;
-        let zombie = fields
-            .next()
-            .context("missing process state")?
-            .starts_with('Z');
-        if pgrp == group && !zombie {
-            if let Some(start_id) = process_start_id(pid)? {
-                if process_group_id(pid)? == Some(group)
-                    && process_start_id(pid)?.as_ref() == Some(&start_id)
-                {
-                    identities.push(super::PrimeProcessIdentity { pid, start_id });
-                }
+    for ListedProcess { pid, .. } in list_processes()?
+        .into_iter()
+        .filter(|process| process.group == group && !process.zombie)
+    {
+        // The list has no birth, and a pid can be reused before it is read.
+        if let Some(start_id) = process_start_id(pid)? {
+            if process_group_id(pid)? == Some(group)
+                && process_start_id(pid)?.as_ref() == Some(&start_id)
+            {
+                identities.push(super::PrimeProcessIdentity { pid, start_id });
             }
         }
     }
