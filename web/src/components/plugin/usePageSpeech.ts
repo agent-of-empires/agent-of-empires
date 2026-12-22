@@ -61,27 +61,34 @@ export function usePageSpeech({
   );
   /** The page's recording, until its text is final or it is cancelled. */
   const run = useRef<number | null>(null);
+  /** The failure the page was last told of. */
   const failed = useRef<PageSpeech | null>(null);
-  /** Set until the start has rendered, so a second one right behind it is refused too. */
-  const starting = useRef(false);
   const latest = useRef(dictation);
   const allowed = useRef(enabled);
+  const send = useRef(push);
+  const sendLevel = useRef(pushLevel);
   useLayoutEffect(() => {
     latest.current = dictation;
     allowed.current = enabled;
-    starting.current = false;
+    send.current = push;
+    sendLevel.current = pushLevel;
   });
 
+  // A call can come before the last one has rendered, so these go by `run`, `failed` and the phase as of now.
   const [calls] = useState(() => {
     let lastId = 0;
-    const end = () => {
+    const drop = () => {
+      run.current = null;
       latest.current.cancel();
       // After Try again the draft is back; a cancelled recording leaves the page nothing.
       heard.current = "";
     };
-    const drop = () => {
-      run.current = null;
-      end();
+    const cancel = (id: number) => {
+      // A failed one ended for the page already; this lets go of its sound.
+      const ended = !!failed.current && !latest.current.running();
+      drop();
+      // Said here, since a start taken back at once leaves nothing to render.
+      if (!ended) send.current({ id, state: "cancelled", text: "", settled: 0 });
     };
     return {
       start: (words: string[]) => {
@@ -89,32 +96,30 @@ export function usePageSpeech({
         if (!allowed.current) throw new BridgeRefusal("capability_denied", "Reload the page to dictate.");
         if (latest.current.setupOpen)
           throw new BridgeRefusal("busy", "The dashboard's form for a Speech server is open.");
-        if (latest.current.busy || starting.current || microphoneInUse())
+        if ((run.current !== null && !failed.current) || latest.current.running() || microphoneInUse())
           throw new BridgeRefusal("busy", "A recording is already running.");
         // Rendered now, since the dictation takes its words from the last render.
         flushSync(() => setHints(words));
         heard.current = "";
         run.current = lastId += 1;
         failed.current = null;
-        starting.current = true;
         latest.current.start();
         return lastId;
       },
       stop: (id: number) => {
         if (id !== run.current) return;
-        if (latest.current.phase === "listening") latest.current.stop();
-        else if (latest.current.phase === "opening") end();
+        const phase = latest.current.current();
+        if (phase === "listening") latest.current.stop();
+        else if (phase === "opening") cancel(id);
       },
       cancel: (id: number) => {
-        if (id !== run.current) return;
-        // A failed one ended for the page already; this lets go of its sound.
-        if (latest.current.busy) end();
-        else drop();
+        if (id === run.current) cancel(id);
       },
       retry: (id: number) => {
-        if (id !== run.current || !latest.current.problem?.retry) {
+        if (id !== run.current || latest.current.running() || !latest.current.problem?.retry) {
           throw new BridgeRefusal("failed", "There is no recording to try again.");
         }
+        failed.current = null;
         latest.current.retry();
       },
       /** The page is gone: its recording ends unheard. */
@@ -125,12 +130,6 @@ export function usePageSpeech({
   });
 
   const { phase, text, problem, setupOpen, silent, levels, final } = dictation;
-  const send = useRef(push);
-  const sendLevel = useRef(pushLevel);
-  useLayoutEffect(() => {
-    send.current = push;
-    sendLevel.current = pushLevel;
-  });
   useEffect(() => {
     const id = run.current;
     if (id === null) return;

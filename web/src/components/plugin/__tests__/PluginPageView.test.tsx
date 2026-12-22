@@ -689,16 +689,18 @@ describe("PluginPageView", () => {
   );
 
   describe("dictation", () => {
+    const granted = { ...board, capabilities: ["speech.input"] };
     async function record() {
-      h.pages = [{ ...board, capabilities: ["speech.input"] }];
+      h.pages = [granted];
       const cancel = vi.fn();
       const answers: { ok: boolean; text: string; message?: string; code?: string }[] = [];
+      const heard = vi.fn(() => (answers.length ? Promise.resolve(answers.shift()) : new Promise(() => {})));
       let draft!: (text: string, settled?: number) => void;
       vi.mocked(startRecorder).mockImplementation(async (_options, { onDraft }) => {
         draft = onDraft;
         return {
           levels: [1, 1],
-          stop: () => () => (answers.length ? Promise.resolve(answers.shift()) : new Promise(() => {})),
+          stop: () => heard,
           cancel,
         } as never;
       });
@@ -710,7 +712,7 @@ describe("PluginPageView", () => {
       const last = () => pushes(opened.port, "speech").at(-1);
       await waitFor(() => expect(last()).toMatchObject({ state: "recording" }));
       act(() => draft("run clipy", 4));
-      return { ...opened, ask, answers, cancel, last };
+      return { ...opened, ask, answers, heard, cancel, last };
     }
 
     it("gives the page the text as it grows and the final one, with the sound level to draw", async () => {
@@ -741,6 +743,32 @@ describe("PluginPageView", () => {
       expect(last()).toEqual({ id: 1, state: "cancelled", text: "", settled: 0 });
     });
 
+    it.each(["stop", "cancel"])("a %s right behind the start ends it, and the page hears so", async (method) => {
+      h.pages = [granted];
+      vi.mocked(startRecorder).mockReturnValue(new Promise(() => {}));
+      const { port, request } = await readyFrame();
+      const ask = (method: string, params = {}) =>
+        request({ aoeBridge: 1, id: method, method: `speech.${method}`, params });
+      await act(async () => void (await Promise.all([ask("start"), ask(method, { id: 1 })])));
+      expect(vi.mocked(startRecorder).mock.lastCall![0].signal.aborted).toBe(true);
+      expect(pushes(port, "speech")).toEqual([{ id: 1, state: "cancelled", text: "", settled: 0 }]);
+      await ask("start");
+      expect(pushes(port, "speech").at(-1)).toMatchObject({ id: 2, state: "opening" });
+    });
+
+    it("takes a repeated stop or retry once", async () => {
+      const { ask, answers, heard, last } = await record();
+      answers.push({ ok: false, text: "", message: "Busy." });
+      const twice = (method: string) =>
+        act(async () => void (await Promise.all([ask(method, { id: 1 }), ask(method, { id: 1 })])));
+      await twice("stop");
+      await waitFor(() => expect(last()).toMatchObject({ state: "failed", retry: true }));
+      expect(heard).toHaveBeenCalledTimes(1);
+      await twice("retry");
+      expect(last()).toMatchObject({ state: "finishing" });
+      expect(heard).toHaveBeenCalledTimes(2);
+    });
+
     it.each([
       ["finishing", [], { state: "cancelled", text: "" }],
       ["failed", [{ ok: false, text: "", message: "Busy." }], { state: "failed", text: "run clipy", retry: false }],
@@ -756,7 +784,6 @@ describe("PluginPageView", () => {
       },
     );
 
-    const granted = { ...board, capabilities: ["speech.input"] };
     it("drops a failed recording's sound when the next start finds no Speech server", async () => {
       const { ask, answers, last, port } = await record();
       answers.push({ ok: false, text: "", message: "No server.", code: "speech_not_configured" });

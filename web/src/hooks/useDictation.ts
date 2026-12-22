@@ -248,7 +248,9 @@ export function useDictation(
      * the draft itself is edited.
      */
     accepts,
-    /** `busy` as of now. This and the next two also work in a callback an older render made. */
+    /** The phase as of now. This and the next three also work in a callback an older render made. */
+    current: () => now.current,
+    /** `busy` as of now. */
     running: () => now.current !== "idle",
     /** The latest recording or try, for `unfinished`. */
     latest: () => attempt.current,

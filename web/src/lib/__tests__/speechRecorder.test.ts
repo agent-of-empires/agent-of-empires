@@ -147,6 +147,15 @@ it("refuses a second recording until the first ends, and starts no request after
   expect(transcribeSpeech).toHaveBeenCalledTimes(2);
 });
 
+it("lets go of the microphone when the sound can't be read, so the next recording starts", async () => {
+  const mic = fakeMicrophone();
+  const Node = globalThis.AudioWorkletNode;
+  vi.stubGlobal("AudioWorkletNode", vi.fn().mockThrow(new Error("no node")));
+  await expect(mic.open()).rejects.toThrow("The microphone did not open.");
+  vi.stubGlobal("AudioWorkletNode", Node);
+  (await mic.open()).cancel();
+});
+
 it("at Stop a cloud provider gets the rest at once and failed pieces again one at a time, joined in order", async () => {
   const mic = fakeMicrophone();
   const recorder = await mic.open();

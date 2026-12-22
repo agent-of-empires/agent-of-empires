@@ -156,6 +156,7 @@ export async function startRecorder(
   const context = new AudioContext();
   let asked: Promise<SpeechPolicy | null> | null = policy();
   let stream: MediaStream | undefined;
+  let node: AudioWorkletNode;
   let limit: ReturnType<typeof setTimeout> | undefined;
   let closed = false;
   inUse = true;
@@ -183,6 +184,9 @@ export async function startRecorder(
         limit = setTimeout(() => reject(new DOMException("", "TimeoutError")), RESUME_MS);
       }),
     ]);
+    node = new AudioWorkletNode(context, "aoe-speech");
+    // It puts out silence; only a connected node runs in every browser.
+    context.createMediaStreamSource(stream).connect(node).connect(context.destination);
   } catch (e) {
     close();
     throw new Error(REFUSED[(e as Error).name] ?? "The microphone did not open.", { cause: e });
@@ -272,7 +276,6 @@ export async function startRecorder(
   document.addEventListener("visibilitychange", onHidden);
   for (const track of stream.getAudioTracks()) track.onended = finish;
 
-  const node = new AudioWorkletNode(context, "aoe-speech");
   node.port.onmessage = ({ data }: MessageEvent<Float32Array<ArrayBuffer>>) => {
     if (!open) return;
     blocks.push(data);
@@ -282,8 +285,6 @@ export async function startRecorder(
     if (silent !== (!cutter.heard && blocks.length >= SILENT_S * perSecond)) onSilent?.((silent = !silent));
     if (blocks.length >= LONGEST_S * perSecond) finish();
   };
-  // It puts out silence; only a connected node runs in every browser.
-  context.createMediaStreamSource(stream).connect(node).connect(context.destination);
 
   return {
     levels,
