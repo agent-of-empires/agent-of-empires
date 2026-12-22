@@ -57,10 +57,12 @@ function foldersAbove(path: string, others: string[]): string {
  *  label also name the folders above them that differ. */
 export function projectLabeller(paths: string[], projects: ProjectInfo[]) {
   const registered = new Map(projects.map((p) => [normalizeProjectPathKey(p.path), p.name] as const));
-  const name = (path: string) => registered.get(normalizeProjectPathKey(path)) ?? segments(path).pop() ?? path;
+  const names = new Map(
+    paths.map((p) => [p, registered.get(normalizeProjectPathKey(p)) ?? segments(p).pop() ?? p] as const),
+  );
   return (path: string) => {
-    const label = name(path);
-    const others = paths.filter((p) => p !== path && name(p) === label);
+    const label = names.get(path) ?? path;
+    const others = paths.filter((p) => p !== path && names.get(p) === label);
     const folders = others.length > 0 ? foldersAbove(path, others) : undefined;
     const detail = [
       folders,
