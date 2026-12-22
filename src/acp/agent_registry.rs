@@ -409,6 +409,17 @@ impl AgentRegistry {
         self.get(base).map(|_| base.clone())
     }
 
+    /// The approval `adapter` launches under now: its row's grant, `None` once that agent is
+    /// gone, disabled or unapproved. A captured spec may predate an update or a withdrawal.
+    pub fn current_grant(&self, adapter: &crate::acp::adapters::PluginAdapter) -> Option<String> {
+        self.agents
+            .values()
+            .filter_map(|agent| agent.spec.plugin_adapter.as_ref())
+            .find(|row| row.plugin_id == adapter.plugin_id && row.agent_id == adapter.agent_id)?
+            .granted_digest
+            .clone()
+    }
+
     /// The registry row whose adapter a spawn of `name` runs, by the precedence of
     /// [`Self::resolve_spec`]; `None` when the user's own command or no row serves it.
     pub fn launched_row(
@@ -667,7 +678,8 @@ mod tests {
     }
 
     /// The row carries the digest the user approved, never one re-read from disk, so a
-    /// lock changed after approval no longer matches what the install checks.
+    /// lock changed after approval no longer matches what the install checks. A spec captured
+    /// earlier launches under the approval in force now.
     #[test]
     fn plugin_adapter_carries_the_approved_digest_not_the_disk_one() {
         use crate::acp::adapter_lock::{inputs_digest, read_inputs};
@@ -679,7 +691,7 @@ mod tests {
         std::fs::write(dir.join("adapter/package-lock.json"), "{}").unwrap();
         let approved = inputs_digest(&read_inputs(&dir, "adapter").unwrap());
         std::fs::write(dir.join("adapter/package-lock.json"), "{\"changed\":1}").unwrap();
-        let digest = |grant: Option<&str>| {
+        let registry = |grant: Option<&str>| {
             let mut loaded = acp_plugin("acme.zeta", "zzzeta", "zeta-acp", &[], &dir);
             loaded.manifest.agent_integrations[0]
                 .acp
@@ -697,14 +709,20 @@ mod tests {
                 let digests = [("zeta-acp".to_string(), grant.to_string())].into();
                 plugins = plugins.with_adapter_grant("acme.zeta", digests);
             }
-            let registry = AgentRegistry::with_snapshot(&plugins);
-            let agent = registry.resolved("zeta-acp").unwrap();
-            agent.spec.plugin_adapter.clone().unwrap().granted_digest
+            AgentRegistry::with_snapshot(&plugins)
+        };
+        let adapter = |grant: Option<&str>| {
+            let agent = registry(grant).resolved("zeta-acp").cloned().unwrap();
+            agent.spec.plugin_adapter.unwrap()
         };
         let on_disk = inputs_digest(&read_inputs(&dir, "adapter").unwrap());
         assert_ne!(approved, on_disk);
-        assert_eq!(digest(Some(&approved)), Some(approved));
-        assert_eq!(digest(None), None);
+        assert_eq!(adapter(None).granted_digest, None);
+        let captured = adapter(Some(&approved));
+        assert_eq!(captured.granted_digest, Some(approved));
+        let update = registry(Some("update")).current_grant(&captured);
+        assert_eq!(update.as_deref(), Some("update"));
+        assert_eq!(registry(None).current_grant(&captured), None);
     }
 
     #[test]

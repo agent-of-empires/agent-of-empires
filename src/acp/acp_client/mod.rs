@@ -706,6 +706,11 @@ impl AcpClient {
         if let Some(path) = config.additional_dirs.iter().find(|dir| !dir.exists()) {
             return Err(AcpError::ProjectPathMissing { path: path.clone() });
         }
+        // Every new process runs under the approval in force now; a running one keeps its lease.
+        if let Some(adapter) = config.spec.plugin_adapter.as_mut() {
+            adapter.granted_digest =
+                crate::acp::agent_registry::AgentRegistry::with_defaults().current_grant(adapter);
+        }
         inject_agent_cli_env(&mut config)?;
         let state = Arc::<SessionState>::default();
         state.pin_presentations(config.execution.as_ref());
