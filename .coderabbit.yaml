@@ -91,8 +91,12 @@ reviews:
       - "update dependency"
       - "wip"
       - "dependabot"
+      # The release PR is a draft that every push to main refreshes. No "v": a
+      # keyword has to end at a word boundary, and "v1" is one word.
+      - "chore: release"
     labels: []
-    drafts: false
+    # So bot findings are settled before code owners are asked. Covers every draft.
+    drafts: true
     base_branches: ["main"]
     ignore_usernames: []
 
