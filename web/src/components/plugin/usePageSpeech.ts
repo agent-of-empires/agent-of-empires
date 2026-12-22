@@ -11,7 +11,7 @@ export interface PageSpeech {
   text: string;
   /** So many characters of `text` will hardly change any more. */
   settled: number;
-  /** Nothing at all was heard for the first seconds. */
+  /** Nothing at all was heard for the first seconds, or the opening takes long. */
   silent?: boolean;
   /** Why it failed, and whether `speech.retry` can still help. */
   message?: string;
@@ -150,7 +150,7 @@ export function usePageSpeech({
     const said = { id, text: heard.current, settled: Math.min(text?.settled ?? 0, heard.current.length) };
     if (phase !== "idle") {
       failed.current = null;
-      return send.current({ ...said, state: RUNNING[phase], ...(silent && phase === "listening" && { silent }) });
+      return send.current({ ...said, state: RUNNING[phase], ...(silent && phase !== "finishing" && { silent }) });
     }
     if (problem) {
       failed.current = { ...said, state: "failed", message: problem.text, retry: problem.retry };
