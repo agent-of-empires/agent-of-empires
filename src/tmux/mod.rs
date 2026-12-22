@@ -595,14 +595,14 @@ pub(crate) fn run_tmux_command_with_timeout(cmd: &mut Command) -> std::io::Resul
     TmuxCommandDeadline::new().run(cmd)
 }
 
-/// Whether a tmux command names a pane, window or session by id. The next server starts its ids
-/// over, so there the same id can belong to another session.
+/// Whether a tmux command names a pane, window or session by id, alone or inside a target such as
+/// `=name:@1.%2`. The next server starts its ids over, so there the same id can belong to another
+/// session.
 fn names_server_id(cmd: &Command) -> bool {
     cmd.get_args().any(|arg| {
-        matches!(
-            arg.as_encoded_bytes(),
-            [b'%' | b'@' | b'$', b'0'..=b'9', ..]
-        )
+        arg.as_encoded_bytes()
+            .split(|byte| matches!(byte, b':' | b'.'))
+            .any(|part| matches!(part, [b'%' | b'@' | b'$', b'0'..=b'9', ..]))
     })
 }
 
@@ -6190,6 +6190,23 @@ pub(crate) mod tests {
         server.join().unwrap();
         let _ = tmux(&["kill-server"]).output();
         assert!(created.status.success(), "{created:?}");
+    }
+
+    #[test]
+    fn a_target_names_a_server_id_alone_or_in_scope() {
+        for (target, expected) in [
+            ("%0", true),
+            ("=name:@1", true),
+            ("=name:@1.%2", true),
+            ("$0:.%0", true),
+            ("=name:", false),
+            ("=name:^.0", false),
+            ("@aoe_vt_owner", false),
+        ] {
+            let mut command = Command::new("tmux");
+            command.args(["display-message", "-p", "-t", target, "#{pane_id}"]);
+            assert_eq!(names_server_id(&command), expected, "{target}");
+        }
     }
 
     #[test]
