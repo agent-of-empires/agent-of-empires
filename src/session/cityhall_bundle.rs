@@ -337,9 +337,18 @@ fn apply_plugins(wanted: &[BundlePlugin], report: &mut ApplyReport) {
             ));
             continue;
         }
-        if is_installed(source) {
-            report.preserved.push(source.to_string());
-            continue;
+        match installed_plugin(source) {
+            InstalledPlugin::Same(source) => {
+                report.preserved.push(source);
+                continue;
+            }
+            InstalledPlugin::DifferentPin { id, installed } => {
+                report.failures.push(format!(
+                    "plugins: {source}: plugin {id} is installed from {installed} with a different ref; run `aoe plugin update {id}` to change it"
+                ));
+                continue;
+            }
+            InstalledPlugin::None => {}
         }
         if let Some(refusal) = plugin_source_refusal(source) {
             report.failures.push(refusal);
@@ -378,25 +387,45 @@ fn apply_plugins(wanted: &[BundlePlugin], report: &mut ApplyReport) {
     }
 }
 
-/// Whether an installed plugin already carries this source and a manifest the loader accepts,
-/// so a later boot can skip the fetch instead of re-downloading and refusing the plugin again.
-fn is_installed(source: &str) -> bool {
+enum InstalledPlugin {
+    None,
+    /// The same source is installed with a manifest the loader accepts, so a later boot can
+    /// skip the fetch instead of re-downloading and refusing the plugin again.
+    Same(String),
+    /// The same repository is installed at a different `@ref` pin.
+    DifferentPin {
+        id: String,
+        installed: String,
+    },
+}
+
+fn installed_plugin(source: &str) -> InstalledPlugin {
+    let Ok(wanted) = crate::plugin::source::PluginSource::parse(source) else {
+        return InstalledPlugin::None;
+    };
     let Ok(config) = Config::load() else {
-        return false;
+        return InstalledPlugin::None;
     };
-    let Some(id) = config
-        .plugins
-        .iter()
-        .find(|(_, entry)| entry.source.as_deref().map(str::trim) == Some(source))
-        .map(|(id, _)| id)
-    else {
-        return false;
+    let Some((id, installed)) = config.plugins.iter().find_map(|(id, entry)| {
+        let installed = entry.source.as_deref()?.trim();
+        let parsed = crate::plugin::source::PluginSource::parse(installed).ok()?;
+        (parsed.slug() == wanted.slug()).then(|| (id.clone(), installed.to_string()))
+    }) else {
+        return InstalledPlugin::None;
     };
+    if installed != source {
+        return InstalledPlugin::DifferentPin { id, installed };
+    }
     let Ok(dir) = crate::plugin::plugins_dir() else {
-        return false;
+        return InstalledPlugin::None;
     };
-    std::fs::read_to_string(dir.join(id).join("aoe-plugin.toml"))
-        .is_ok_and(|text| aoe_plugin_api::PluginManifest::from_toml_str(&text).is_ok())
+    let manifest_ok = std::fs::read_to_string(dir.join(&id).join("aoe-plugin.toml"))
+        .is_ok_and(|text| aoe_plugin_api::PluginManifest::from_toml_str(&text).is_ok());
+    if manifest_ok {
+        InstalledPlugin::Same(source.to_string())
+    } else {
+        InstalledPlugin::None
+    }
 }
 
 /// Why a bundle plugin source cannot be installed without prompts, if it cannot.
@@ -429,6 +458,7 @@ fn export_plugins() -> Result<Vec<BundlePlugin>> {
     Ok(crate::session::Config::load()?
         .plugins
         .values()
+        .filter(|entry| entry.enabled)
         .filter_map(|entry| {
             let source = entry.source.as_deref()?.trim();
             if plugin_source_refusal(source).is_some() {
@@ -1156,6 +1186,10 @@ source = "gh:acme/loose"
 
 [plugins."acme.local"]
 source = "/opt/acme/local"
+
+[plugins."acme.off"]
+source = "gh:acme/off@0123456789abcdef0123456789abcdef01234567"
+enabled = false
 "#
             ),
         )
@@ -1189,7 +1223,7 @@ source = "/opt/acme/local"
         let dir = crate::plugin::plugins_dir().unwrap().join("acme.widget");
         std::fs::create_dir_all(&dir).unwrap();
         assert!(
-            !is_installed(source),
+            matches!(installed_plugin(source), InstalledPlugin::None),
             "a directory without a manifest is not installed"
         );
         std::fs::write(
@@ -1205,6 +1239,46 @@ source = "/opt/acme/local"
         assert!(report.plugins_installed.is_empty());
         // No fetch: a re-download would either fail or refuse the existing install.
         assert!(report.failures.is_empty(), "{:?}", report.failures);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_changed_pin_reports_an_update_failure_without_fetching() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let installed = "gh:acme/widget@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let wanted = "gh:acme/widget@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let path = super::super::config::config_path().unwrap();
+        let config = format!("[plugins.\"acme.widget\"]\nsource = \"{installed}\"\n");
+        std::fs::write(&path, &config).unwrap();
+        let dir = crate::plugin::plugins_dir().unwrap().join("acme.widget");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("aoe-plugin.toml"),
+            "id = \"acme.widget\"\nname = \"Widget\"\nversion = \"1.0.0\"\napi_version = 2\n",
+        )
+        .unwrap();
+
+        let bundle = CityHallBundle {
+            schema_version: PLUGINS_SCHEMA_VERSION,
+            plugins: vec![BundlePlugin {
+                source: wanted.into(),
+            }],
+            ..Default::default()
+        };
+        let report = apply(&bundle).unwrap();
+        assert!(report.preserved.is_empty(), "{:?}", report.preserved);
+        assert!(report.plugins_installed.is_empty());
+        assert_eq!(report.failures.len(), 1, "{:?}", report.failures);
+        assert!(
+            report.failures[0].contains("aoe plugin update"),
+            "{:?}",
+            report.failures
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            config,
+            "the installed plugin stays unchanged"
+        );
     }
 
     #[test]
