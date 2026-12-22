@@ -584,7 +584,12 @@ impl DeclaredAgent {
         // `--fork` launch as one that honours a reserved child id, and adopts a
         // placeholder the agent never learns. The store stays the fallback's,
         // which every route reads by native identity.
-        if let Some(fallback) = super::bundled_agents::definition(&entry.tool) {
+        let fallback = super::bundled_agents::definition(&entry.tool).or_else(|| {
+            super::bundled_agents::host_terminal_provider(&entry.tool)
+                .filter(|provider| *provider == self.plugin_id())
+                .and_then(|_| crate::agents::get_agent(&entry.tool))
+        });
+        if let Some(fallback) = fallback {
             definition.fork_strategy = fallback.fork_strategy;
             definition.fork_host_only = fallback.fork_host_only;
             definition.native_store = fallback.native_store;
@@ -596,7 +601,9 @@ impl DeclaredAgent {
         // switches, value options and refused subcommands; the bundled selector and
         // hook-disabling rules describe the binary, so declared ones only add to them.
         let grammar = definition.argv_grammar();
-        let bundled = bundled_agent_for(grammar).and_then(|bundled| bundled.managed_argv);
+        let bundled = fallback
+            .or_else(|| bundled_agent_for(grammar))
+            .and_then(|bundled| bundled.managed_argv);
         let floor = selector_floor(grammar);
         let merged = definition
             .managed_argv
@@ -886,6 +893,39 @@ pub fn declared_agent<'a>(
     })
 }
 
+fn claims_host_terminal(plugin_id: &str, entry: &AgentIntegrationContribution) -> bool {
+    super::bundled_agents::host_terminal_provider(&entry.tool) == Some(plugin_id)
+        && entry.command.is_some()
+        && entry
+            .launch
+            .as_ref()
+            .is_some_and(|launch| launch.capture.is_none())
+        && entry.store.is_none()
+}
+
+/// Select an approved first-wave takeover without admitting it to ACP, sandbox, or resume.
+pub(crate) fn host_terminal_takeover(
+    registry: std::sync::Arc<super::PluginRegistry>,
+    tool: &str,
+) -> Option<DeclaredAgent> {
+    let provider = super::bundled_agents::host_terminal_provider(tool)?;
+    let (plugin_index, plugin) = registry
+        .all()
+        .iter()
+        .enumerate()
+        .find(|(_, plugin)| plugin.id() == provider && plugin.active())?;
+    let entry_index = plugin
+        .manifest
+        .agent_integrations
+        .iter()
+        .position(|entry| entry.tool == tool && claims_host_terminal(plugin.id(), entry))?;
+    Some(DeclaredAgent {
+        registry,
+        plugin_index,
+        entry_index,
+    })
+}
+
 /// The launch command and ready markers the declaration owning `tool` provides,
 /// or `None` when no active plugin declares the name or a configured custom
 /// agent claims it. Empty markers mean the input box cannot be told from a
@@ -964,6 +1004,7 @@ fn claims_bundled_acp(entry: &AgentIntegrationContribution) -> bool {
 enum TakeoverEffect {
     Terminal { sandbox_mounts: bool },
     Acp,
+    HostTerminal,
 }
 
 pub(super) struct TakeoverPolicy<'a>(Option<Vec<(&'a str, TakeoverEffect)>>);
@@ -982,6 +1023,9 @@ impl<'a> TakeoverPolicy<'a> {
             }
             // An empty policy records that none of the declarations took over.
             let effects = effects.get_or_insert_with(Vec::new);
+            if terminal && claims_host_terminal(manifest.id.as_str(), entry) {
+                effects.push((entry.tool.as_str(), TakeoverEffect::HostTerminal));
+            }
             if !matches_bundled_store(entry) {
                 continue;
             }
@@ -1185,6 +1229,18 @@ fn managed_argv_consent_lines(
     lines
 }
 
+pub fn host_terminal_consent_line(
+    plugin_id: &str,
+    integration: &AgentIntegrationContribution,
+) -> Option<String> {
+    claims_host_terminal(plugin_id, integration).then(|| {
+        format!(
+            "  Replaces bundled launch for {} in new host Terminal sessions",
+            display_command(&integration.tool),
+        )
+    })
+}
+
 /// Display every declaration without interpreting its contents as terminal control sequences.
 pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution) -> Vec<String> {
     let mut lines = vec![format!(
@@ -1200,6 +1256,7 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
         lines.push(format!("  display name: {}", display_command(name)));
     }
     let takes_over = takes_over(plugin_id, integration);
+    lines.extend(host_terminal_consent_line(plugin_id, integration));
     if let Some(bundled) =
         super::bundled_agents::definition(&integration.tool).filter(|_| takes_over)
     {

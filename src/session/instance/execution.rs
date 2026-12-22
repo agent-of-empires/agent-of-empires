@@ -2155,6 +2155,60 @@ impl Instance {
         self.resolve_native_execution_for(target, &config, agent, NativeAgent::Builtin(agent), None)
     }
 
+    pub(super) fn resolve_host_terminal_takeover(&self) -> Result<Option<NativeExecution>> {
+        if crate::plugin::bundled_agents::host_terminal_provider(&self.tool).is_none()
+            || self.is_sandboxed()
+            || self.is_structured()
+            || self.capture_started_at.is_some()
+            || !self.command.is_empty()
+            || !self.detect_as.is_empty()
+            || self.conversation_target().is_some()
+            || self.terminal_handoff.is_some()
+        {
+            return Ok(None);
+        }
+        let Some(declared) = crate::plugin::agent_integration::host_terminal_takeover(
+            crate::plugin::registry(),
+            &self.tool,
+        ) else {
+            return Ok(None);
+        };
+        let config = crate::session::config::repo_config::resolve_config_with_repo(
+            &self.effective_profile(),
+            self.repo_config_path(),
+        )?;
+        if [
+            &config.session.agent_command_override,
+            &config.session.custom_agents,
+        ]
+        .into_iter()
+        .any(|commands| {
+            commands
+                .get(&self.tool)
+                .is_some_and(|command| !command.trim().is_empty())
+        }) {
+            return Ok(None);
+        }
+        let selected = declared.contribution().command.as_deref();
+        let execution = declared
+            .with_definition(|agent| {
+                anyhow::ensure!(
+                    self.launch_invokes_agent_directly_from(agent, selected),
+                    "a host Terminal takeover requires its declared direct executable"
+                );
+                self.resolve_native_execution_for(
+                    None,
+                    &config,
+                    agent,
+                    NativeAgent::Declared(declared.clone()),
+                    selected,
+                )
+            })
+            .context("invalid host Terminal takeover declaration")?
+            .context("could not prepare the host Terminal takeover")?;
+        Ok(Some(execution))
+    }
+
     fn resolve_native_execution_for(
         &self,
         target: Option<(&str, Option<&ConversationBinding>, bool)>,
@@ -2479,7 +2533,7 @@ impl Instance {
                     .unwrap_or_else(|| home.join(".prime/agent")));
                 let root = inputs.canonical_path(&root)?;
                 routing.push(("PRIME_AGENT_CODING_AGENT_DIR".into(), Some(root.to_str().context("Prime store is not UTF-8")?.into())));
-                let plan = self.prime_agent_launch_plan_from_inputs(&inputs, &root, &home)?;
+                let plan = self.prime_agent_launch_plan_from_inputs(&inputs, &root, &home, selected_command)?;
                 configuration.push(root.clone());
                 namespace_arguments.extend([
                     "--cwd".into(), plan.container_cwd.clone(),

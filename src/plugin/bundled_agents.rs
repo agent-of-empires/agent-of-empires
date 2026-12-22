@@ -80,9 +80,15 @@ static ANTIGRAVITY: LazyLock<AgentDef<'static>> = LazyLock::new(|| {
     definition.detect_status = crate::tmux::status_detection::detect_antigravity_status;
     definition
 });
-
 fn manifests() -> [&'static aoe_plugin_api::PluginManifest; 3] {
     [&CLAUDE_MANIFEST, &OMP_MANIFEST, &ANTIGRAVITY_MANIFEST]
+}
+/// First-wave takeovers do not remove the built-in or change non-Terminal routing.
+pub(crate) fn host_terminal_provider(tool: &str) -> Option<&'static str> {
+    match tool {
+        "prime-agent" => Some("agent-of-empires.prime-agent"),
+        _ => None,
+    }
 }
 
 pub fn contains(tool: &str) -> bool {

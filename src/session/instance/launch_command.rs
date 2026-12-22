@@ -1231,7 +1231,10 @@ impl Instance {
                         ResumeIntent::Use(_) | ResumeIntent::Fork { .. }
                     ));
             let mut handoff_prior = None;
-            let (execution, unpinned) = self.resolve_launch_routing()?;
+            let (execution, unpinned) = match self.resolve_host_terminal_takeover()? {
+                Some(execution) => (Some(execution), None),
+                None => self.resolve_launch_routing()?,
+            };
             if let Some(execution) = execution.as_ref() {
                 handoff_prior = self.hand_off_prime_fork_parent(execution)?;
                 if validate_target {
@@ -3662,6 +3665,118 @@ mod tests {
         assert!(launch(&[bind(&mounted_dir, true)]).is_err());
         let env = launch(&[bind(&mounted_dir, false)]).unwrap().env;
         assert!(env.contains(&("DIR".to_owned(), mounted_dir)), "{env:?}");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn prime_host_terminal_takeover_dispatches_once_and_keeps_native_fallback() {
+        use crate::session::test_support::{
+            install_agent_plugin, install_login_shell_path_command, isolate_app_dir_at,
+        };
+        const ID: &str = "agent-of-empires.prime-agent";
+        let temp = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = isolate_app_dir_at(temp.path());
+        let native_marker = temp.path().join("native-started");
+        let plugin_marker = temp.path().join("plugin-started");
+        let script = |marker: &Path| {
+            format!(
+                "#!/bin/sh\nprintf started > '{}'\nexit 41\n",
+                marker.display()
+            )
+        };
+        let _native =
+            install_login_shell_path_command(temp.path(), "prime-agent", &script(&native_marker));
+        let _plugin =
+            install_login_shell_path_command(temp.path(), "prime-fixture", &script(&plugin_marker));
+        crate::plugin::reload_registry();
+
+        let prepare = || {
+            let mut row = Instance::new("prime-fixture", temp.path().to_str().unwrap());
+            row.tool = "prime-agent".into();
+            row.prepare_launch_command(row.conversation_state())
+        };
+        let absent = prepare().unwrap();
+        assert!(absent.launch_declaration.is_none());
+        assert_eq!(
+            absent.execution.unwrap().program.file_name().unwrap(),
+            "prime-agent"
+        );
+
+        let manifest = r#"
+id = "agent-of-empires.prime-agent"
+name = "Prime fixture"
+version = "1.0.0"
+api_version = 21
+[[agent_integrations]]
+tool = "prime-agent"
+command = "prime-fixture --offline"
+[agent_integrations.launch]
+"#;
+        install_agent_plugin(ID, manifest);
+        crate::session::update_config(|config| {
+            let grant = config.plugins.get_mut(ID).unwrap().grant.as_mut().unwrap();
+            grant.takeover_policy = Some(aoe_plugin_api::PluginManifest::hash_bytes(b"[]"));
+        })
+        .unwrap();
+        crate::plugin::reload_registry();
+        let stale_consent = prepare().unwrap();
+        assert!(stale_consent.launch_declaration.is_none());
+        assert_eq!(
+            stale_consent
+                .execution
+                .unwrap()
+                .program
+                .file_name()
+                .unwrap(),
+            "prime-agent"
+        );
+
+        install_agent_plugin(ID, manifest);
+        let selected = prepare().unwrap();
+        let owner = selected.launch_declaration.unwrap();
+        assert_eq!(owner.plugin, ID);
+        assert_eq!(owner.command, "prime-fixture --offline");
+        assert!(selected.command.unwrap().contains(" --offline"));
+        let execution = selected.execution.unwrap();
+        assert_eq!(execution.binding.agent, "prime-agent");
+        let runtime = prime_runtime_for_capture(execution.capture.as_ref()).unwrap();
+        let failure = crate::process::prime::run(crate::process::prime::PrimeRunnerArgs {
+            runtime: serde_json::to_string(runtime).unwrap(),
+            daemon_command: None,
+            rewind_container_env: false,
+            command: vec!["sh".into(), "-c".into(), "exit 42".into()],
+        })
+        .await
+        .unwrap_err();
+        assert!(format!("{failure:#}").contains("Prime daemon exited during startup"));
+        assert!(plugin_marker.is_file());
+        assert!(!native_marker.exists());
+
+        crate::session::update_config(|config| config.plugins.get_mut(ID).unwrap().enabled = false)
+            .unwrap();
+        crate::plugin::reload_registry();
+        let disabled = prepare().unwrap();
+        assert!(disabled.launch_declaration.is_none());
+        assert_eq!(
+            disabled.execution.unwrap().program.file_name().unwrap(),
+            "prime-agent"
+        );
+
+        crate::session::update_config(|config| {
+            let plugin = config.plugins.get_mut(ID).unwrap();
+            plugin.enabled = true;
+            plugin.grant = None;
+        })
+        .unwrap();
+        crate::plugin::reload_registry();
+        assert!(prepare().unwrap().launch_declaration.is_none());
+
+        install_agent_plugin(ID, &manifest.replace("--offline", "--mode acp"));
+        let error = prepare()
+            .err()
+            .expect("invalid selected command must not launch native");
+        assert!(format!("{error:#}").contains("host Terminal takeover"));
     }
 
     fn prepared_launch(row: &Instance) -> PreparedLaunch {

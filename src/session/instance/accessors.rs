@@ -445,12 +445,15 @@ impl Instance {
         )
     }
 
-    /// The owner a launch through `declared` records: only a bundled tool's takeover has one.
+    /// The owner recorded by a bundled or host Terminal takeover.
     pub(crate) fn launch_owner(
         &self,
         declared: &crate::plugin::agent_integration::DeclaredAgent,
     ) -> Option<LaunchDeclaration> {
-        if !crate::plugin::bundled_agents::contains(&self.tool) {
+        if !crate::plugin::bundled_agents::contains(&self.tool)
+            && crate::plugin::bundled_agents::host_terminal_provider(&self.tool)
+                != Some(declared.plugin_id())
+        {
             return None;
         }
         Some(LaunchDeclaration {

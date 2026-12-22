@@ -226,7 +226,14 @@ impl Instance {
     }
 
     pub(super) fn prime_agent_launch_options(&self) -> Option<PrimeAgentLaunchOptions> {
-        let parsed = parse_launch_command(&self.get_tool_command())?;
+        self.prime_agent_launch_options_from(None)
+    }
+
+    fn prime_agent_launch_options_from(
+        &self,
+        selected_command: Option<&str>,
+    ) -> Option<PrimeAgentLaunchOptions> {
+        let parsed = parse_launch_command(&self.tool_command_from(selected_command))?;
         let mut words = parsed.words;
         words.extend(shell_words::split(&self.extra_args).ok()?);
         let options = parse_prime_agent_launch_options(&words)?;
@@ -290,6 +297,7 @@ impl Instance {
         inputs: &super::execution::NativeLaunchInputs,
         agent_dir: &Path,
         home: &Path,
+        selected_command: Option<&str>,
     ) -> anyhow::Result<PrimeAgentCapturePlan> {
         let root = inputs.canonical_path(agent_dir)?;
         let store = if let Some(container) = &inputs.container {
@@ -304,7 +312,7 @@ impl Instance {
             root.clone()
         };
         let mut options = self
-            .prime_agent_launch_options()
+            .prime_agent_launch_options_from(selected_command)
             .context("Prime launch options do not support a managed conversation")?;
         if let Some(cwd) = options.cwd.as_deref() {
             let cwd = resolve_prime_agent_path(cwd, &inputs.cwd, home);
