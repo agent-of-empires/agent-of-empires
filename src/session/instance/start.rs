@@ -1748,7 +1748,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let _reload = crate::plugin::ReloadRegistryOnDrop;
         let _home = crate::session::test_support::isolate_app_dir_at(tmp.path());
-        install_capture_plugin_at("acme.capture", "capture-helper", 77);
+        install_capture_plugin_at("acme.capture", "capture-helper", 74);
         let state = state(tmp.path());
         let id = seed_reserved(
             tmp.path(),
