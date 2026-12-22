@@ -115,7 +115,7 @@ pub(crate) const OPERATION_LOCK: &str = ".plugin-operation.lock";
 pub(crate) const STAGING_MARKER: &str = ".plugin-staging-active";
 pub(crate) const RECOVERY_MARKER: &str = ".plugin-recovery-required";
 /// How to lift the fence that [`RECOVERY_MARKER`] keeps.
-pub(crate) const RECOVERY_STEPS: &str = "stop the Daemon, check that no plugin command or worker still runs, restore the installed plugins if a change was cut short, detach any mounted staging image, delete .plugin-recovery-required and any other recovery file its log names from its app folder, then start it again";
+pub(crate) const RECOVERY_STEPS: &str = "stop the Daemon, check that no plugin command or worker still runs, restore the installed plugins if a change was cut short, detach any mounted staging image, delete .plugin-recovery-required from its app folder, then start it again; before deleting any other recovery file it names, follow https://www.agent-of-empires.com/docs/plugins/";
 static LIVE_STAGING: parking_lot::Mutex<BTreeSet<PathBuf>> =
     parking_lot::Mutex::new(BTreeSet::new());
 
@@ -643,9 +643,13 @@ pub fn begin_operation() -> Result<Arc<StorageFlock>> {
         .map(Arc::new);
     // An operation that ended in recovery keeps the lock, so it must not read as a running one.
     check_not_fenced_by_this_process(&root)?;
-    let lock = lock.ok_or_else(|| {
-        anyhow!("another plugin operation is running; inspect its outcome before retrying")
-    })?;
+    let Some(lock) = lock else {
+        // Another process can hold the lock for the same reason.
+        if std::fs::symlink_metadata(root.join(RECOVERY_MARKER)).is_ok() {
+            return Err(RecoveryPending("plugin recovery is required".into()).into());
+        }
+        bail!("another plugin operation is running; inspect its outcome before retrying");
+    };
     let pending = |marker| RecoveryPending(format!("cannot recover from {marker}"));
     publication::recover(&root).map_err(|error| error.context(pending(publication::MARKER)))?;
     if !LIVE_STAGING.lock().contains(&root.join(STAGING_MARKER))
@@ -5212,6 +5216,12 @@ mod tests {
                 .to_string()
                 .contains("another plugin operation is running"));
         }
+        // The holder can be another process whose operation ended in recovery.
+        let marker = crate::session::get_app_dir().unwrap().join(RECOVERY_MARKER);
+        std::fs::write(marker, "unproven").unwrap();
+        assert!(is_fenced(
+            &preview_install("/missing", false).await.unwrap_err()
+        ));
     }
 
     #[tokio::test]

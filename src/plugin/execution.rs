@@ -327,13 +327,24 @@ mod tests {
         )
         .unwrap();
         let _hanging = crate::session::test_support::EnvGuard::set(&[("PATH", path)]);
+        struct KillGroup(std::path::PathBuf);
+        impl Drop for KillGroup {
+            fn drop(&mut self) {
+                let group = std::fs::read_to_string(&self.0).unwrap_or_default();
+                if let Ok(group @ 2..) = group.trim().parse::<i32>() {
+                    // SAFETY: plain signal; a settled group is gone and ignores it.
+                    unsafe { libc::killpg(group, libc::SIGKILL) };
+                }
+            }
+        }
+        let _group = KillGroup(root.join("group"));
         // Reached after the first census, so the leader is still there to attest its child.
         let mut observe = super::super::fetch::test_gate::install(&root, "leader-exit-observe");
         let mut command = Command::new("sh");
         command
             .args([
                 "-c",
-                "sleep 300 & echo $!; while [ ! -f release ]; do sleep 0.01; done",
+                "echo $$ > group; sleep 300 & echo $!; while [ ! -f release ]; do sleep 0.01; done",
             ])
             .current_dir(&root)
             .stdin(std::process::Stdio::null())
