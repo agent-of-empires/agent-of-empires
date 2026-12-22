@@ -69,6 +69,10 @@ raised it for the next release: keep `main`'s number and gate your new keys at
 it. A test fails when the two are more than one apart. Do not edit
 `RELEASED_API_VERSION` to make room; the release PR updates it.
 
+A new key's gate has to be above `RELEASED_API_VERSION` when it merges. If a
+release ships while your PR is open, the number you gated at has shipped without
+your key: take the next one. No test catches this.
+
 ## Pull requests
 
 Open the PR against `main` and complete the template. Include:
