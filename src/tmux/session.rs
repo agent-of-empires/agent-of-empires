@@ -2319,26 +2319,25 @@ impl Session {
             "if-shell", "-t", &target, "-F", &condition, &effect, refused,
         ]);
         let output = deadline.run(&mut command)?;
-        if foreground.is_some() {
-            anyhow::ensure!(
-                output.status.success()
-                    && String::from_utf8_lossy(&output.stdout)
-                        .lines()
-                        .any(|line| line.trim() == "aoe-input-accepted"),
-                "The confirmed agent process changed before input could be delivered"
-            );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        // The user's tmux hooks can print to the same output.
+        let answered = |answer: &str| {
+            output.status.success() && stdout.lines().any(|line| line.trim() == answer)
+        };
+        if answered("aoe-input-accepted") {
             return Ok(());
         }
-        if output.status.success() && output.stdout == b"aoe-input-refused\n" {
+        anyhow::ensure!(
+            foreground.is_none(),
+            "The confirmed agent process changed before input could be delivered"
+        );
+        if answered("aoe-input-refused") {
             return Err(InputTargetChanged.into());
         }
-        anyhow::ensure!(
-            output.status.success() && output.stdout == b"aoe-input-accepted\n",
-            "terminal input was not acknowledged: {}{}",
-            String::from_utf8_lossy(&output.stdout),
+        bail!(
+            "terminal input was not acknowledged: {stdout}{}",
             String::from_utf8_lossy(&output.stderr)
-        );
-        Ok(())
+        )
     }
 
     /// Send exactly these tokens, with no implicit Enter, to answer an agent's own
@@ -5475,6 +5474,13 @@ mod tests {
                 &name,
                 "pane-base-index",
                 "0",
+                ";",
+                // What a hook prints comes back with the acknowledgement of each key.
+                "set-hook",
+                "-t",
+                &name,
+                "after-send-keys",
+                "display-message -p hooked",
             ])
             .status()
             .expect("tmux new-session");
@@ -5486,7 +5492,7 @@ mod tests {
 
         let session = Session::from_name(&name);
         session
-            .send_key_tokens(&[crate::agents::KeyToken::Literal("hi")])
+            .send_key_tokens(&["h", "i"].map(crate::agents::KeyToken::Literal))
             .expect("send_key_tokens");
 
         let pane = only_pane_id(&name);
@@ -5535,15 +5541,24 @@ mod tests {
         let socket =
             std::path::PathBuf::from(std::env::var_os(crate::tmux::TMUX_SOCKET_ENV).unwrap());
         let first_server = socket.with_extension("first");
+        struct KillServer(std::path::PathBuf);
+        impl Drop for KillServer {
+            fn drop(&mut self) {
+                let socket = self.0.to_str().unwrap();
+                let _ = crate::tmux::tmux_query_command_for_socket(socket)
+                    .arg("kill-server")
+                    .output();
+            }
+        }
+        let _servers = [&socket, &first_server].map(|path| KillServer(path.clone()));
         let start = |name: &str| {
             let command = r#"sh -c 'read -r line; printf "got:<%s>" "$line"; sleep 60'"#;
             start_composite_session(name, 80, 24, command)
         };
         let asked = start("asked");
         assert_eq!(only_pane_id("asked"), "%0");
-        let moved = first_server.clone();
         super::super::test_helpers::on_input_checked("%0", move || {
-            std::fs::rename(&socket, moved).unwrap();
+            std::fs::rename(&socket, first_server).unwrap();
             start("other");
             assert_eq!(only_pane_id("other"), "%0");
         });
@@ -5556,14 +5571,6 @@ mod tests {
             session.capture_pane(20)
         });
         let seen = other.capture_pane(20).unwrap();
-        crate::tmux::tmux_command()
-            .arg("kill-server")
-            .output()
-            .unwrap();
-        crate::tmux::tmux_query_command_for_socket(first_server.to_str().unwrap())
-            .arg("kill-server")
-            .output()
-            .unwrap();
         assert!(seen.contains("got:<fence>"), "{seen}");
         assert!(sent.unwrap_err().is::<InputTargetChanged>());
     }
