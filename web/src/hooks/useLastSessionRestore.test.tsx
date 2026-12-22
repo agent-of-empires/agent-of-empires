@@ -128,6 +128,21 @@ describe("useLastSessionRestore", () => {
     expect(result.current.location.pathname).toBe("/");
   });
 
+  // Such a page's URL still routes, to "Page not found" or to the page itself.
+  it.each([
+    ["removed", []],
+    ["off", [deskPage({ hidden: true })]],
+  ])("keeps the remembered session when the URL of a plugin page that is %s is opened", async (_, pluginPages) => {
+    localStorage.setItem(LAST_SESSION_KEY, "s1");
+    const { rerender } = setup(DESK, params({ activePluginPagePath: DESK }));
+    expect(localStorage.getItem(LAST_SESSION_KEY)).toBe("s1");
+    rerender(params({ activePluginPagePath: DESK, pluginPages }));
+    expect(localStorage.getItem(LAST_SESSION_KEY)).toBe("s1");
+    // The same URL is remembered once the page is listed.
+    rerender(params({ activePluginPagePath: DESK, pluginPages: [deskPage()] }));
+    expect(localStorage.getItem(LAST_SESSION_KEY)).toBe(DESK);
+  });
+
   it("does not override a deep link to a session", async () => {
     localStorage.setItem(LAST_SESSION_KEY, "s1");
     const { result } = setup(

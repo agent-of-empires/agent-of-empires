@@ -10,10 +10,13 @@ export const LAST_SESSION_KEY = "aoe-last-session-id";
 
 const PLUGIN_PAGE_PREFIX = "/plugins/";
 
+const isListedPage = (pages: PluginPage[] | null, path: string | null) =>
+  listedPluginPages(pages).some((page) => pluginPagePath(page) === path);
+
 /** Restore only in a standalone PWA, and only until the first navigation. */
 export function useLastSessionRestore(params: {
   activeSessionId: string | null;
-  /** The open plugin page, remembered instead of the session in its split pane. */
+  /** The routed plugin page. Once it is known to be listed, it is remembered instead of the session in its split pane. */
   activePluginPagePath: string | null;
   sessions: readonly { id: string }[];
   sessionsLoaded: boolean;
@@ -21,7 +24,7 @@ export function useLastSessionRestore(params: {
   trashedCount: number;
   trashLoaded: boolean;
   loadTrash: () => void;
-  /** `null` until the first plugin UI snapshot, also while its poll fails. */
+  /** `null` only before the first plugin UI snapshot; a failed poll keeps the last one. */
   pluginPages: PluginPage[] | null;
 }): void {
   const {
@@ -36,7 +39,7 @@ export function useLastSessionRestore(params: {
   } = params;
   const navigate = useNavigate();
   const location = useLocation();
-  const open = activePluginPagePath ?? activeSessionId;
+  const open = isListedPage(pluginPages, activePluginPagePath) ? activePluginPagePath : activeSessionId;
 
   // Still on the entry the app started with. The key alone does not tell: Back to that entry has "default" again.
   const launching = useRef(true);
@@ -57,7 +60,7 @@ export function useLastSessionRestore(params: {
     if (!saved) return;
     if (saved.startsWith(PLUGIN_PAGE_PREFIX)) {
       if (pluginPages === null) return;
-      if (listedPluginPages(pluginPages).some((page) => pluginPagePath(page) === saved)) {
+      if (isListedPage(pluginPages, saved)) {
         navigate(saved, { replace: true });
       } else {
         safeRemoveItem(LAST_SESSION_KEY);
