@@ -657,7 +657,7 @@ impl PluginManagerDialog {
                 KeyCode::Char('y') | KeyCode::Enter => {
                     match crate::plugin::install::approve_installed(
                         &consent.id,
-                        &consent.manifest_hash,
+                        &consent.fingerprint,
                     ) {
                         Ok(()) => {
                             self.info = Some(format!("Approved {}.", consent.id));
@@ -2492,7 +2492,7 @@ mod mouse_tests {
                     ..Default::default()
                 },
             ],
-            manifest_hash: "sha256:hash".into(),
+            fingerprint: "sha256:hash".into(),
         }));
         let buffer = draw(100, 30, |f, theme| dialog.render(f, f.area(), theme));
         // The command renders with visible escapes and its plain text intact,

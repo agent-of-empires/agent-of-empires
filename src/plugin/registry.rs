@@ -169,6 +169,8 @@ pub(super) fn grant_covers(
                 manifest.id.as_str(),
                 &manifest.agent_integrations,
             )
+        && super::agent_integration::TerminalTakeoverPolicy::for_manifest(manifest)
+            .covered_by(grant.terminal_policy.as_deref())
         && manifest
             .capabilities
             .iter()
@@ -576,6 +578,7 @@ capabilities = ["net", "fs.read"]
             manifest_hash: hash.to_string(),
             capabilities: vec!["net".into(), "fs.read".into()],
             env_policy: None,
+            terminal_policy: None,
             granted_at: crate::time::Timestamp::now(),
         };
         assert!(grant_covers(&full, &manifest, hash));
@@ -591,6 +594,7 @@ capabilities = ["net", "fs.read"]
             manifest_hash: hash.to_string(),
             capabilities: vec!["net".into()],
             env_policy: None,
+            terminal_policy: None,
             granted_at: crate::time::Timestamp::now(),
         };
         assert!(!grant_covers(&partial, &manifest, hash));

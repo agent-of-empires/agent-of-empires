@@ -173,17 +173,19 @@ fn claims_bundled(entry: &AgentIntegrationContribution) -> bool {
         && entry.command.is_some()
 }
 
+fn matches_bundled_store(entry: &AgentIntegrationContribution) -> bool {
+    entry.store.is_none()
+        || super::bundled_agents::definition(&entry.tool).and_then(|fallback| fallback.native_store)
+            == entry.store.as_ref()
+}
+
 /// Whether `entry`'s `store` is refused: only a reserved-namespace takeover of a
 /// bundled tool may declare one, and it must equal the fallback's.
 fn store_refused(plugin: &super::LoadedPlugin, entry: &AgentIntegrationContribution) -> bool {
     if entry.store.is_none() {
         return false;
     }
-    let allowed = super::bundled_agents::contains(&entry.tool)
-        && plugin.manifest.id.is_reserved_namespace()
-        && super::bundled_agents::definition(&entry.tool)
-            .and_then(|fallback| fallback.native_store)
-            == entry.store.as_ref();
+    let allowed = plugin.manifest.id.is_reserved_namespace() && matches_bundled_store(entry);
     if !allowed {
         warn_reserved(
             plugin.id(),
@@ -956,6 +958,50 @@ pub(crate) fn takes_over(plugin_id: &str, integration: &AgentIntegrationContribu
         && aoe_plugin_api::PluginId::new(plugin_id).is_ok_and(|id| id.is_reserved_namespace())
 }
 
+pub(super) struct TerminalTakeoverPolicy<'a>(Option<Vec<(&'a str, bool)>>);
+
+impl<'a> TerminalTakeoverPolicy<'a> {
+    pub(super) fn for_manifest(manifest: &'a aoe_plugin_api::PluginManifest) -> Self {
+        if manifest.api_version < 21 || !manifest.id.is_reserved_namespace() {
+            return Self(None);
+        }
+        let mut effects = None;
+        for entry in &manifest.agent_integrations {
+            if entry.command.is_none() || entry.launch.is_none() {
+                continue;
+            }
+            // An empty policy records a decision too: none of these launches took over.
+            let effects = effects.get_or_insert_with(Vec::new);
+            if claims_bundled(entry) && matches_bundled_store(entry) {
+                effects.push((
+                    entry.tool.as_str(),
+                    crate::session::config::container_config::sandbox_mounts_apply(entry),
+                ));
+            }
+        }
+        Self(effects)
+    }
+
+    pub(super) fn digest(self) -> Option<String> {
+        let mut effects = self.0?;
+        effects.sort_unstable();
+        let bytes = serde_json::to_vec(&effects).expect("takeover policy serializes");
+        Some(aoe_plugin_api::PluginManifest::hash_bytes(&bytes))
+    }
+
+    pub(super) fn covered_by(self, approved: Option<&str>) -> bool {
+        if let Some(approved) = approved {
+            return self.digest().as_deref() == Some(approved);
+        }
+        // Before grants recorded this policy, Claude could replace mounts and OMP
+        // could replace launch only. Do not extend this baseline to later takeovers.
+        self.0
+            .into_iter()
+            .flatten()
+            .all(|effect| matches!(effect, ("claude", _) | ("omp", false)))
+    }
+}
+
 /// Whether a launch applies `integration`'s `sandbox_mounts`, which is what
 /// consent may list as copied. Mirrors `launch_declaration_applies`: a
 /// reserved-namespace launch declaration (manifest validation gives it API 21),
@@ -966,6 +1012,7 @@ pub(crate) fn applies_sandbox_mounts(
 ) -> bool {
     claims_bundled(integration)
         && takes_over(plugin_id, integration)
+        && matches_bundled_store(integration)
         && crate::session::config::container_config::sandbox_mounts_apply(integration)
 }
 
@@ -3368,6 +3415,7 @@ send_keys_enter_delay_ms = {delay_ms}
                         ),
                         capabilities: capabilities.iter().map(|c| (*c).to_owned()).collect(),
                         env_policy: None,
+                        terminal_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..PluginConfig::default()
@@ -3415,6 +3463,7 @@ oneshot_flag = "-p"
                         ),
                         capabilities: Vec::new(),
                         env_policy: None,
+                        terminal_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..Default::default()
@@ -3501,6 +3550,7 @@ oneshot_flag = "-p"
                             ),
                             capabilities: Vec::new(),
                             env_policy: None,
+                            terminal_policy: None,
                             granted_at: crate::time::Timestamp::now(),
                         }),
                         ..Default::default()
@@ -3673,6 +3723,7 @@ mode = "native_only"
                         ),
                         capabilities: vec!["session.integration".into()],
                         env_policy: None,
+                        terminal_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..Default::default()

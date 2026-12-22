@@ -7617,6 +7617,7 @@ sandbox = "pane_scoped"
                         ),
                         capabilities: vec!["session.integration".into()],
                         env_policy: None,
+                        terminal_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..crate::session::PluginConfig::default()
@@ -7742,7 +7743,7 @@ sandbox = "pane_scoped"
     }
 
     #[test]
-    fn antigravity_home_seed_mount_requires_a_private_regular_file() {
+    fn home_seed_mount_requires_a_private_regular_file() {
         let temp = TempDir::new().unwrap();
         let store = crate::session::anchored_fs::AnchoredDir::open(temp.path()).unwrap();
         fs::write(temp.path().join("seed"), b"seed").unwrap();

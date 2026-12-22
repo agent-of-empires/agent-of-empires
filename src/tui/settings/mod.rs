@@ -1491,6 +1491,7 @@ mod dirty_tracking_tests {
                 manifest_hash: "sha256:abc".into(),
                 capabilities: vec!["net".into()],
                 env_policy: None,
+                terminal_policy: None,
                 granted_at: crate::time::Timestamp::now(),
             });
         })
