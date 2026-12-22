@@ -201,7 +201,7 @@ function DrawerPageRow({ page }: { page: PluginPage }) {
       type="button"
       // Navigating closes the drawer (App's navigate listener).
       onClick={() => requestNavigate(path)}
-      className={`w-full h-11 px-2 flex items-center gap-3 rounded-xl text-[15px] cursor-pointer active:bg-surface-800 transition-colors ${
+      className={`w-full h-11 shrink-0 px-2 flex items-center gap-3 rounded-xl text-[15px] cursor-pointer active:bg-surface-800 transition-colors ${
         current ? sessionRowChromeClass(true, false) : "text-text-secondary"
       }`}
       aria-label={name !== page.title ? name : undefined}

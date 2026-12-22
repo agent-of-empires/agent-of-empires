@@ -278,6 +278,7 @@ test.describe("Plugin pages (#4460)", () => {
     const last = page.getByRole("navigation", { name: "Plugin pages" }).getByRole("button", { name: "Page 7" });
     const session = page.getByRole("link", { name: /Ethiopians/ });
     await expect(settings).toBeInViewport({ ratio: 1 });
+    expect((await last.boundingBox())!.height).toBeGreaterThanOrEqual(44);
     for (const target of [last, session]) {
       await target.scrollIntoViewIfNeeded();
       await expect(target).toBeInViewport({ ratio: 1 });
