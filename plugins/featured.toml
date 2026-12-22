@@ -8,10 +8,12 @@
 # The attestation is about the source; a `tree_hash` only records which tree an
 # install must match. The plugin repository's review of the released tree is
 # the human step that vets it: the `Featured pins` workflow opens one PR per
-# plugin, listing `https://github.com/<plugin repo>/tree/<tag>` for every pin,
-# and that PR merges itself once its required checks pass and each tag hashes to
-# its pin again (docs/development/releases.md). Any other change to this file, a
-# pin added by hand included, needs a code-owner approval.
+# plugin, listing `https://github.com/<plugin repo>/tree/<tag>` for every pin.
+# Where the plugin repository requires an approval on its default branch, that PR
+# merges itself once its required checks pass and each tag hashes to its pin
+# again (docs/development/releases.md). Every other change to this file, a pin
+# added by hand included, needs a code-owner approval. A pin removed here is not
+# proposed again.
 #
 # Each entry lists one or more vetted releases as `version -> tree_hash`. An
 # install whose fetched manifest version is listed and whose source tree hashes

@@ -22,10 +22,12 @@ to a path the PR changes. The `main: review` ruleset enforces this by requiring
 code-owner review. The author or the approver squash-merges it. No PR needs
 @njbrake by default.
 
-A pin PR from the `Featured pins` workflow needs no approval: it merges itself
-once its required checks pass and each pinned tag hashes to its pin again. The
-plugin repository's review of the released tree is the human step. To hold it,
-mark it draft or request changes before its checks finish;
+A pin PR from the `Featured pins` workflow needs no approval when the plugin's
+repository requires one on its default branch: it merges itself once its
+required checks pass and each pinned tag hashes to its pin again. The plugin
+repository's review of the released tree is the human step; without that rule,
+the pin PR gets a normal review here. To hold one that would merge itself, mark
+it draft or request changes before its checks finish;
 [releases](docs/development/releases.md#featured-plugin-pins) says what the
 merge checks and when.
 

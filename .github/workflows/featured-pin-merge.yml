@@ -1,9 +1,9 @@
 name: Featured pin merge
 
 # Merges an open Featured pins PR (featured-pins.yml) once its required checks
-# pass, when it only adds released versions to its plugin's entry, each hash
-# matches its tag, and the bot pushed its head (.github/scripts/check-pin-pr.py).
-# Any other PR is left to review.
+# pass, when it only adds released versions to its plugin's entry, that plugin's
+# repository requires an approval, each hash matches its tag, and the bot pushed
+# its head (.github/scripts/check-pin-pr.py). Any other PR is left to review.
 #
 # The PR author is the RELEASE_TOKEN user, who cannot approve their own PR, so
 # the merge uses that user's ruleset bypass, which also skips the merge queue
@@ -66,6 +66,8 @@ jobs:
         if: steps.list.outputs.any == 'true'
         with:
           ref: main
+          # A pin main once withdrew is only in the history.
+          fetch-depth: 0
           persist-credentials: false
       - uses: $/.github/actions/rust-toolchain
         if: steps.list.outputs.any == 'true'

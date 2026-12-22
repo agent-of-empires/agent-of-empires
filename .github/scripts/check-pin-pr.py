@@ -3,6 +3,7 @@
 
     python3 .github/scripts/check-pin-pr.py --pr <number> --sha <head> --repo <owner/repo> --recompute <aoe-featured-pins>
     python3 .github/scripts/check-pin-pr.py --pr <number> --sha <head> --repo <owner/repo> --author <login>
+    python3 .github/scripts/check-pin-pr.py --ineligible <plugin id>
     python3 .github/scripts/check-pin-pr.py --self-test
 
 Exit 0: it may merge. 2: not yet (checks still running, or a draft). 1: never
@@ -13,19 +14,25 @@ A PR qualifies when it comes from this repository's `featured-pin/<id>` branch,
 was opened by `--author` (the token the Featured pins workflow pushes with),
 changes only `plugins/featured.toml`, and there only adds versions to the
 `<id>` entry, each a published stable release of that entry's
-`gh:agent-of-empires/...` source, tagged on a commit that source's main
-already holds, with no branch there of the tag's name. Every other byte of the
-file must stay as it was.
+`gh:agent-of-empires/...` source. That repository must require an approval on
+its default branch, and `ineligible` must have nothing against the release.
+Every other byte of the file must stay as it was.
 The `<id>` entry must also be unchanged on main since the branch was cut, so the
 squash merge writes the checked entry, while other plugins' pins merged since
 do not hold the PR. `--recompute` also hashes each added release's tag with
 aoe-featured-pins, from main's index, and needs every hash to match; it
-runs in a job without the merge token. `--author` also needs the branch's newest
+runs in a job without the merge token and with main's full history checked out.
+`--author` also needs the branch's newest
 push to be the head, pushed by that user, so a commit anyone else pushed never
 merges itself.
+
+`--ineligible` prints the tags of the unpinned releases the merge would refuse,
+from the index and history checked out here, so the publisher leaves them out
+and they do not hold back the releases around them.
 """
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -76,6 +83,18 @@ def carries(branch, local, plugin):
     since the branch was cut refreshes the branch, or it could never merge.
     """
     return bool(table(branch, plugin)) and table(branch, plugin) == table(local, plugin)
+
+
+def lost_pins(branch, base, local, branch_later, snapshot_later):
+    """The versions the pin branch gained on its base that publishing `local` would drop or revert.
+
+    `branch_later`: the branch's releases were read after this run's.
+    `snapshot_later`: this run read every release, starting after the branch's
+    read ended, so a pin it lacks is no longer eligible rather than not yet seen.
+    """
+    return sorted(v for v in branch.keys() - base.keys()
+                  if (v not in local and not snapshot_later)
+                  or (v in local and branch_later and branch[v] != local[v]))
 
 
 def index_changes(base, head, plugin):
@@ -163,7 +182,75 @@ def raw(repo, sha):
                           check=True, capture_output=True, text=True).stdout
 
 
-def decide(repo, number, sha, author=None, tool=None):
+def pinned_on_main(plugin):
+    """Every version of `plugin` that main's index has ever pinned, from the full history checked out here."""
+    git = lambda *args: subprocess.run(["git", *args], check=True, capture_output=True, text=True).stdout
+    if git("rev-parse", "--is-shallow-repository").strip() != "false":
+        raise SystemExit("the checkout is shallow, so a withdrawn pin would go unseen")
+    versions = set()
+    for commit in git("log", "--format=%H", "--diff-filter=AM", "--", INDEX).split():
+        try:
+            entry = tomllib.loads(git("show", f"{commit}:{INDEX}")).get("plugins", {}).get(plugin, {})
+        except tomllib.TOMLDecodeError:
+            continue
+        versions |= set(entry.get("versions", {}))
+    return versions
+
+
+def stable_tags(source):
+    """The tags of a plugin repository's published stable releases."""
+    return [r["tag_name"] for r in api(f"repos/{source}/releases")
+            if not r["draft"] and not r["prerelease"] and VERSION.match(r["tag_name"].removeprefix("v"))]
+
+
+def ineligible(source, branch, tags, past):
+    """{tag: why} for the release tags of `source` that only a maintainer may pin."""
+    why = {}
+    for tag in tags:
+        ref = urllib.parse.quote(tag, safe="")
+        if tag.removeprefix("v") in past:
+            why[tag] = "was pinned before and removed from main"
+        # A same-named branch wins over the tag, in the compare below and in the clone that is hashed.
+        elif any(r["ref"] == f"refs/heads/{tag}" for r in api(f"repos/{source}/git/matching-refs/heads/{ref}")):
+            why[tag] = "shares its name with a branch"
+        # The plugin repository reviews what reaches its default branch, so a tag elsewhere skipped that.
+        elif api(f"repos/{source}/compare/{ref}...{branch}", paginate=False)[0]["behind_by"] != 0:
+            why[tag] = f"is not on {branch}"
+    return why
+
+
+def default_branch(source):
+    return api(f"repos/{source}", paginate=False)[0]["default_branch"]
+
+
+def requires_approval(source, branch):
+    """Whether a ruleset of `source` asks for an approving review on `branch`."""
+    return any(r["type"] == "pull_request" and r["parameters"]["required_approving_review_count"] > 0
+               for r in api(f"repos/{source}/rules/branches/{branch}"))
+
+
+def unpinned(versions, tags):
+    """The release tags above the newest pinned version, which are the ones aoe-featured-pins would add."""
+    core = lambda v: tuple(map(int, v.split("+")[0].split(".")))
+    newest = max((core(v) for v in versions if VERSION.match(v)), default=(0, 0, 0))
+    return [t for t in tags if t.removeprefix("v") not in versions and core(t.removeprefix("v")) >= newest]
+
+
+def list_ineligible(plugin):
+    """Prints the tags to leave out of `plugin`'s pin PR, with the reasons on stderr."""
+    entry = tomllib.loads(Path(INDEX).read_text())["plugins"][plugin]
+    # No other source merges itself, so a maintainer reads all of its pins.
+    if not entry["source"].startswith(SOURCE):
+        return
+    source = entry["source"][len("gh:"):].split("@")[0]
+    tags = unpinned(entry.get("versions", {}), stable_tags(source))
+    if tags:
+        for tag, why in ineligible(source, default_branch(source), tags, pinned_on_main(plugin)).items():
+            print(f"::warning title=Featured pins::{plugin} {tag} {why}, so it is left out; pin it by hand if it should be featured.", file=sys.stderr)
+            print(tag)
+
+
+def decide(repo, number, sha, author=None, tool=None, past=lambda plugin: set()):
     """(exit code, reason) for one PR at head `sha`."""
     pr = api(f"repos/{repo}/pulls/{number}")[0]
     plugin = pr["head"]["ref"][len(BRANCH):]
@@ -187,19 +274,16 @@ def decide(repo, number, sha, author=None, tool=None):
     if table(main_text, plugin) != table(base_text, plugin):
         return 1, f"{plugin} changed on main since the branch was cut"
     source = tomllib.loads(main_text)["plugins"][plugin]["source"][len("gh:"):].split("@")[0]
-    tags = [r["tag_name"] for r in api(f"repos/{source}/releases") if not r["draft"] and not r["prerelease"]]
+    tags = [t for t in stable_tags(source) if t.removeprefix("v") in added]
     missing = [v for v in added if v not in {t.removeprefix("v") for t in tags}]
     if missing:
         return 1, f"{', '.join(missing)} is not a published release of {source}"
-    # The plugin repository reviews what reaches its main, so a tag elsewhere skipped that review.
-    branch = api(f"repos/{source}", paginate=False)[0]["default_branch"]
-    for tag in [t for t in tags if t.removeprefix("v") in added]:
-        ref = urllib.parse.quote(tag, safe="")
-        # A same-named branch wins over the tag, in the compare below and in the clone that is hashed.
-        if any(r["ref"] == f"refs/heads/{tag}" for r in api(f"repos/{source}/git/matching-refs/heads/{ref}")):
-            return 1, f"{source} has a branch named like its tag {tag}"
-        if api(f"repos/{source}/compare/{ref}...{branch}", paginate=False)[0]["behind_by"] != 0:
-            return 1, f"{tag} of {source} is not on its {branch}"
+    branch = default_branch(source)
+    if not requires_approval(source, branch):
+        return 1, f"{source} does not require an approval on {branch}, so its pins need a review here"
+    refused = ineligible(source, branch, tags, past(plugin))
+    if refused:
+        return 1, "; ".join(f"{tag} {why}" for tag, why in refused.items())
     reviews = {}
     for r in api(f"repos/{repo}/pulls/{number}/reviews"):
         if r["state"] in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
@@ -288,35 +372,35 @@ def self_test():
     pr = {"state": "open", "draft": False, "user": {"login": "bot"}, "base": {"ref": "main"},
           "head": {"ref": "featured-pin/acme.a", "sha": "s1", "repo": {"full_name": "o/r"}}}
     checks = [{"type": "required_status_checks", "parameters": {"required_status_checks": [ok]}}]
-    # Each branch was cut from `base`; main is where it is now.
+    # Each branch was cut from `base`; main is where it is now. `want` is the reason given.
     metadata = added.replace("1.1.0", "1.1.0+build.1")
+    tag, changed = "v1.1.0", "acme.a changed on main since"
     prs = [
-        ("main is where the branch started", base, added, "v1.1.0", 0),
-        ("a generated pin with build metadata", base, metadata, "v1.1.0+build.1", 0),
-        ("build metadata the release lacks", base, metadata, "v1.1.0", 1),
-        ("main pinned another plugin since the branch", base.replace("versions = {}", "versions = {" + pin + "}"), added, "v1.1.0", 0),
-        ("main changed the source since the branch", base.replace("plugin-a", "plugin-new"), added, "v1.1.0", 1),
-        ("main pinned this plugin since the branch", base.replace('"}\n\n', '", ' + pin.replace("1.1.0", "1.0.1") + '}\n\n', 1), added, "v1.1.0", 1),
+        ("main is where the branch started", base, added, tag, "pins 1.1.0"),
+        ("a generated pin with build metadata", base, metadata, "v1.1.0+build.1", "pins 1.1.0+build.1"),
+        ("build metadata the release lacks", base, metadata, tag, "is not a published release"),
+        ("main pinned another plugin since the branch", base.replace("versions = {}", "versions = {" + pin + "}"), added, tag, "pins 1.1.0"),
+        ("main changed the source since the branch", base.replace("plugin-a", "plugin-new"), added, tag, changed),
+        ("main pinned this plugin since the branch", base.replace('"}\n\n', '", ' + pin.replace("1.1.0", "1.0.1") + '}\n\n', 1), added, tag, changed),
+        ("a tag off the plugin's main", base, added, tag, "v1.1.0 is not on main"),
+        ("a branch named like the tag", base, added, tag, "shares its name with a branch"),
+        ("a pin that main withdrew", base, added, tag, "was pinned before and removed"),
+        ("a plugin repository with no rules", base, added, tag, "does not require an approval"),
+        ("a rule that asks for no approval", base, added, tag, "does not require an approval"),
     ]
+    review = lambda count: [{"type": "deletion"}, {"type": "pull_request", "parameters": {"required_approving_review_count": count}}]
     real = api, raw
-    prs += [
-        ("a tag off the plugin's main", base, added, "v1.1.0", 1),
-        ("a branch named like the tag", base, added, "v1.1.0", 1),
-    ]
-    off_main = {"a tag off the plugin's main"}
     for name, main_text, head_text, tag, want in prs:
+        a, ref = "repos/agent-of-empires/plugin-a", urllib.parse.quote(tag, safe="")
         responses = {
             "repos/o/r/pulls/1": pr, "repos/o/r/pulls/1/files": [{"filename": INDEX}],
             "repos/o/r/compare/main...s1": {"merge_base_commit": {"sha": "b1"}, "base_commit": {"sha": "m1"}},
-            "repos/agent-of-empires/plugin-a/releases": [{"tag_name": tag, "draft": False, "prerelease": False}],
-            "repos/agent-of-empires/plugin-new/releases": [{"tag_name": tag, "draft": False, "prerelease": False}],
+            a: {"default_branch": "main"}, f"{a}/releases": [{"tag_name": tag, "draft": False, "prerelease": False}],
+            f"{a}/rules/branches/main": {"a plugin repository with no rules": [], "a rule that asks for no approval": review(0)}.get(name, review(1)),
             # The endpoint matches by prefix, so a longer branch name is always there.
-            f"repos/agent-of-empires/plugin-a/git/matching-refs/heads/{urllib.parse.quote(tag, safe='')}": [
+            f"{a}/git/matching-refs/heads/{ref}": [
                 {"ref": f"refs/heads/{tag}-fix"}, *([{"ref": f"refs/heads/{tag}"}] if name == "a branch named like the tag" else [])],
-            "repos/agent-of-empires/plugin-a": {"default_branch": "main"},
-            "repos/agent-of-empires/plugin-new": {"default_branch": "main"},
-            f"repos/agent-of-empires/plugin-a/compare/{urllib.parse.quote(tag, safe='')}...main": {"behind_by": 2 if name in off_main else 0},
-            f"repos/agent-of-empires/plugin-new/compare/{urllib.parse.quote(tag, safe='')}...main": {"behind_by": 0},
+            f"{a}/compare/{ref}...main": {"behind_by": 2 if name == "a tag off the plugin's main" else 0},
             "repos/o/r/pulls/1/reviews": [], "repos/o/r/rules/branches/main": checks,
             "repos/o/r/commits/s1/check-runs?per_page=100": {"check_runs": [run("Clippy")]},
         }
@@ -324,11 +408,41 @@ def self_test():
         globals()["api"] = lambda path, paginate=True: (lambda v: v if isinstance(v, list) else [v])(responses[path])
         globals()["raw"] = lambda repo, ref: texts[ref]
         try:
-            got = decide("o/r", 1, "s1")
+            code, why = decide("o/r", 1, "s1", past=lambda plugin: {"1.1.0"} if name == "a pin that main withdrew" else {"1.0.0"})
+        except KeyError as e:
+            code, why = None, f"asked for {e}"
         finally:
             globals()["api"], globals()["raw"] = real
-        if got[0] != want:
-            bad.append(f"{name}: {got}")
+        if code != (0 if want.startswith("pins") else 1) or want not in why:
+            bad.append(f"{name}: {code} {why}")
+    with tempfile.TemporaryDirectory() as d:
+        env = {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "PATH": os.environ["PATH"],
+               **{f"GIT_{who}_{what}": "t" for who in ("AUTHOR", "COMMITTER") for what in ("NAME", "EMAIL")}}
+        git = lambda *args: subprocess.run(["git", "-C", d, *args], check=True, capture_output=True, env=env)
+        git("init", "-q")
+        Path(d, "plugins").mkdir()
+        for text in (base, added, base):
+            Path(d, INDEX).write_text(text)
+            git("add", INDEX)
+            git("commit", "-qm", "index")
+        here = os.getcwd()
+        os.chdir(d)
+        try:
+            past = [pinned_on_main("acme.a"), pinned_on_main("acme.b")]
+        finally:
+            os.chdir(here)
+    lists = [
+        ("a withdrawn pin stays in the history", past, [{"1.0.0", "1.1.0"}, set()]),
+        ("only releases from the newest pin up", unpinned({"1.2.0": "", "1.10.0": ""}, ["v1.2.0", "v1.3.0", "1.10.1", "v1.10.0", "v1.10.0+b.1"]), ["1.10.1", "v1.10.0+b.1"]),
+        ("nothing pinned yet", unpinned({}, ["v0.1.0"]), ["v0.1.0"]),
+        # branch, base, local, branch_later, snapshot_later
+        ("a newer branch pin is kept", lost_pins({"1": "a", "2": "b"}, {"1": "a"}, {"1": "a"}, True, False), ["2"]),
+        ("overlapping reads keep it too", lost_pins({"1": "a", "2": "b"}, {"1": "a"}, {"1": "a"}, False, False), ["2"]),
+        ("a later full read drops it", lost_pins({"1": "a", "2": "b"}, {"1": "a"}, {"1": "a", "3": "c"}, False, True), []),
+        ("a moved tag, the branch read it later", lost_pins({"2": "b"}, {}, {"2": "c"}, True, False), ["2"]),
+        ("a moved tag, this run read it later", lost_pins({"2": "b"}, {}, {"2": "c"}, False, True), []),
+    ]
+    bad += [f"{name}: {got}" for name, got, want in lists if got != want]
     # The branch was cut from `base` with `added`; `local` is a later run's pin set on main.
     edited = added.replace('source = "gh:agent-of-empires/plugin-a"\n', 'source = "gh:agent-of-empires/plugin-a"\nsuggestions = ["x"]\n')
     carry = [
@@ -342,7 +456,7 @@ def self_test():
             if carries(branch, local, "acme.a") != want]
     for line in bad:
         print(f"FAIL {line}")
-    total = len(cases) + len(states) + len(pushes) + len(hashes) + len(prs) + len(carry)
+    total = len(cases) + len(states) + len(pushes) + len(hashes) + len(prs) + len(lists) + len(carry)
     print(f"{total - len(bad)} of {total} cases pass")
     return 1 if bad else 0
 
@@ -355,12 +469,17 @@ def main():
     p.add_argument("--repo")
     p.add_argument("--author")
     p.add_argument("--recompute", metavar="AOE_FEATURED_PINS")
+    p.add_argument("--ineligible", metavar="PLUGIN_ID")
     a = p.parse_args()
     if a.self_test:
         return self_test()
+    if a.ineligible:
+        return list_ineligible(a.ineligible)
     if bool(a.author) == bool(a.recompute):
         p.error("give one of --author and --recompute")
-    code, why = decide(a.repo, a.pr, a.sha, a.author, a.recompute)
+    # The merge job has no history, and needs none: a pin withdrawn since the first job changed main's
+    # entry after the branch was cut, which `decide` refuses.
+    code, why = decide(a.repo, a.pr, a.sha, a.author, a.recompute, *([pinned_on_main] if a.recompute else []))
     print(f"#{a.pr}: {why}")
     return code
 
