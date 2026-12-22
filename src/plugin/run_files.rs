@@ -2,7 +2,7 @@
 //! digests, so one that changes on disk needs a new approval (#7593).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use aoe_plugin_api::{PluginManifest, RuntimeSpec};
@@ -96,31 +96,28 @@ fn digest(dir: &Path, word: &str) -> Result<Option<String>> {
         return Ok(None);
     }
     let root = dir.canonicalize()?;
-    let climbs = Path::new(word)
-        .components()
-        .any(|part| part == Component::ParentDir);
-    let folder = path.parent().unwrap_or(dir);
-    if climbs && !folder.canonicalize()?.starts_with(&root) {
-        return Ok(None);
-    }
-    if !path.is_symlink() || path.canonicalize()?.starts_with(&root) {
+    if path.canonicalize()?.starts_with(&root) {
         return Ok(Some(PluginManifest::hash_bytes(&std::fs::read(&path)?)));
     }
     // A venv links to the system's Python, whose upgrades are not the plugin's: record where the
-    // link leaves the folder, not the bytes there.
-    let mut at = path;
-    while let Ok(target) = std::fs::read_link(&at) {
-        let parent = at.parent().unwrap_or(dir).to_path_buf();
-        at = parent.join(target);
-        let inside = at
-            .parent()
-            .and_then(|parent| parent.canonicalize().ok())
-            .is_some_and(|parent| parent.starts_with(&root));
-        if !inside {
-            break;
+    // plugin's last link on the way leads, not the bytes there.
+    let (mut at, mut rest, mut left) = (root.clone(), PathBuf::from(word), None);
+    while let Some(part) = rest.components().next() {
+        let mut tail: PathBuf = rest.components().skip(1).collect();
+        let next = at.join(part);
+        if part == Component::ParentDir {
+            at.pop();
+        } else if let Ok(target) = std::fs::read_link(&next) {
+            tail = target.components().chain(tail.components()).collect();
+            if at.starts_with(&root) {
+                left = Some(format!("link:{}", at.join(&tail).display()));
+            }
+        } else {
+            at = next;
         }
+        rest = tail;
     }
-    Ok(Some(format!("link:{}", at.display())))
+    Ok(left)
 }
 
 /// Refuses to launch from plugin `id` once its files on disk are not the approved ones. The loaded
@@ -198,6 +195,7 @@ mod tests {
             std::fs::write(dir.join(name), name).unwrap();
         }
         std::os::unix::fs::symlink("/bin/sh", dir.join("bin/python")).unwrap();
+        std::os::unix::fs::symlink("/bin", dir.join("linked")).unwrap();
         let runtime = |body: &str| {
             manifest(
                 API_VERSION,
@@ -224,6 +222,10 @@ mod tests {
             (
                 runtime("kind = \"command\"\ncommand = [\"bin/python\"]"),
                 vec![("bin/python", "link:/bin/sh".to_string())],
+            ),
+            (
+                runtime("kind = \"command\"\ncommand = [\"linked/sh\"]"),
+                vec![("linked/sh", "link:/bin/sh".to_string())],
             ),
             (
                 runtime("kind = \"release-binary\"\nasset = \"tool.tar.gz\"\nbin = \"bin/worker\""),
