@@ -636,6 +636,8 @@ pub struct HomeView {
     /// The half of a split that isn't focused; empty while it has no pane on screen.
     pub(super) split_passive_view: PreviewTextView,
     pub(in crate::tui) preview_outer_area: Rect,
+    /// What the last frame drew into those areas; `None` while it shows a hovered row.
+    drawn_preview: Option<pane_focus::PreviewView>,
     pub(super) diff_area: Rect,
     pub(super) list_area: Rect,
     pub(super) list_inner_area: Rect,

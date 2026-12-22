@@ -26,6 +26,13 @@ pub(in crate::tui) enum PaneIntent {
     },
 }
 
+impl PaneIntent {
+    /// Whether the pane must run already: a click starts nothing.
+    fn only_if_running(&self) -> bool {
+        matches!(self, Self::Focus(_))
+    }
+}
+
 impl NativePane {
     /// The auxiliary target a live-send target prepares, if it is one.
     fn for_live_send(target: &crate::tui::home::live_send::LiveSendTarget) -> anyhow::Result<Self> {
@@ -67,6 +74,9 @@ pub(super) struct PendingNativeAttachment {
     view_mode: ViewMode,
     terminal_mode: TerminalMode,
     pub(super) intent: PaneIntent,
+    size: Option<(u16, u16)>,
+    /// What `preparation` asked for. An intent that differs waits for it to settle and asks again.
+    only_if_running: bool,
     preparation: crate::tui::session_feed::NativePreparation,
     checking_recovery: bool,
 }
@@ -99,6 +109,7 @@ impl HomeView {
                 // Enter or the second click of a double-click continues the same daemon
                 // preparation; the row fence would refuse a second command.
                 pending.intent = intent;
+                pending.size = size;
                 return Ok(());
             }
         }
@@ -213,7 +224,7 @@ impl HomeView {
                     .map(|inst| inst.source_profile.clone())
             })
             .ok_or_else(|| anyhow::anyhow!("Session is unknown to this view"))?;
-        let only_if_running = matches!(intent, PaneIntent::Focus(_));
+        let only_if_running = intent.only_if_running();
         let preparation = match &pane {
             NativePane::Agent => {
                 self.session_feed
@@ -235,6 +246,8 @@ impl HomeView {
             view_mode: self.view_mode.clone(),
             terminal_mode: self.get_terminal_mode(id),
             intent,
+            size,
+            only_if_running,
             preparation,
             checking_recovery: false,
         });
@@ -362,6 +375,15 @@ impl HomeView {
             return None;
         }
         let mut pending = self.pending_native_attachment.take()?;
+        // A failed start is shown, also to a click that waited behind it.
+        let settled = pending.only_if_running || matches!(result, Ok(Ok(_)));
+        if settled
+            && pending.only_if_running != pending.intent.only_if_running()
+            && pending.preparation.lease.is_valid()
+        {
+            self.prepare_waiting_intent(pending);
+            return None;
+        }
         let error = match result {
             Ok(Ok(ready)) if pending.preparation.lease.is_valid() => {
                 if let Some(recovery) = ready.recovery.as_ref() {
@@ -442,6 +464,25 @@ impl HomeView {
         self.refuse_native_attachment(pending, &error)
     }
 
+    /// Ask for the pane again, now that the preparation the intent waited behind has settled.
+    fn prepare_waiting_intent(&mut self, pending: PendingNativeAttachment) {
+        let held = self.held_input.take();
+        match self.prepare_native_attachment(
+            &pending.id,
+            pending.pane,
+            pending.size,
+            pending.intent,
+        ) {
+            Ok(()) => self.held_input = held,
+            Err(error) => {
+                self.info_dialog = Some(InfoDialog::sized_to_fit(
+                    "Live send failed",
+                    &error.to_string(),
+                ));
+            }
+        }
+    }
+
     fn refuse_native_attachment(
         &mut self,
         pending: PendingNativeAttachment,
@@ -518,6 +559,8 @@ impl HomeView {
                     terminal_mode: self.get_terminal_mode(id),
                     pane: NativePane::Agent,
                     intent: PaneIntent::Attach,
+                    size,
+                    only_if_running: false,
                     preparation,
                     checking_recovery: false,
                 });

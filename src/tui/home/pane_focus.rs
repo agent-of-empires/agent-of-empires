@@ -7,7 +7,7 @@ use super::input::mouse_target;
 use super::live_send::{self, LiveSendTarget};
 use super::panes::PaneIntent;
 use super::plugin_pages::{PageIntent, PageKey};
-use super::{HomeView, ViewMode};
+use super::{HomeView, TerminalMode, ViewMode};
 use crate::plugin::ui_state::TerminalPageState;
 use crate::session::{PanePresence, Status};
 use crate::tui::dialogs::InfoDialog;
@@ -27,7 +27,28 @@ pub(in crate::tui) enum HeldInput {
     Paste(String),
 }
 
+/// Whose panes the preview shows.
+#[derive(PartialEq, Eq)]
+pub(super) struct PreviewView {
+    owner: Option<String>,
+    mode: ViewMode,
+    terminal: Option<TerminalMode>,
+}
+
 impl HomeView {
+    /// The view the next frame draws. A snapshot or a key can change it before that frame, while
+    /// the hit areas are still those of `drawn_preview`.
+    pub(super) fn preview_view(&self) -> PreviewView {
+        PreviewView {
+            owner: self.preview_owner(),
+            mode: self.view_mode.clone(),
+            terminal: self
+                .selected_session
+                .as_deref()
+                .map(|id| self.effective_terminal_mode(id)),
+        }
+    }
+
     /// The running pane at a cell, if live mode doesn't type into it yet and may.
     fn unfocused_pane_at(&self, col: u16, row: u16) -> Option<LiveSendTarget> {
         let cell = Position::from((col, row));
@@ -35,6 +56,7 @@ impl HomeView {
             || self.system_health_open
             || self.suggestions_pane_shown()
             || !self.preview_outer_area.contains(cell)
+            || self.drawn_preview.as_ref() != Some(&self.preview_view())
             || !self.session_feed.native_interaction_available()
             || self.sending_or_attaching()
         {

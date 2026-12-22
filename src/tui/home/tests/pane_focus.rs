@@ -6,7 +6,8 @@ use super::*;
 use crate::session::{AuxiliaryTarget, PanePresence, Status};
 use crate::tui::home::live_send::LiveSendTarget;
 use crate::tui::home::pane_focus::HeldInput;
-use crate::tui::session_feed::SessionRequest;
+use crate::tui::home::panes::{NativePane, PaneIntent};
+use crate::tui::session_feed::{SessionFeedResult, SessionRequest};
 use crossterm::event::{MouseButton, MouseEventKind};
 
 /// A drawn split whose agent and terminal both run, in `mode`.
@@ -139,10 +140,124 @@ fn a_shift_press_a_drag_and_a_moved_selection_do_not_focus() {
     view.selected_session = Some(other.id.clone());
     view.add_instance(other);
     assert!(!view.focus_pressed_pane(col, row), "another session");
-    assert!(
-        press(view, KeyModifiers::NONE, (col, row)),
-        "which a click of its own would focus"
-    );
+}
+
+/// A snapshot moves the selection when the selected session is gone.
+#[test]
+#[serial]
+fn a_press_before_the_new_selection_is_drawn_does_not_focus_it() {
+    let rows = ["first", "second"].map(|title| Instance::new(title, "/tmp/click"));
+    let [drawn, next] = [rows[0].id.clone(), rows[1].id.clone()];
+    let mut env = seeded_env(test_home(), &rows, true);
+    let view = &mut env.view;
+    let running = |view: &mut HomeView, id: &str| {
+        view.mutate_instance(id, |inst| {
+            inst.status = Status::Idle;
+            inst.agent_pane.state = PanePresence::Alive;
+        });
+    };
+    let mut sent = view.session_feed.capture_request_driver_for_test();
+    running(view, &drawn);
+    running(view, &next);
+    view.select_session_by_id(&drawn);
+    render_home_to_string(view, 120, 40);
+    let cell = cell_in(view, false);
+
+    let SessionFeedResult::Snapshot(mut snapshot) = daemon_snapshot(view, &next, "Idle") else {
+        unreachable!()
+    };
+    let sessions = &mut Arc::make_mut(&mut snapshot).contents.sessions;
+    sessions.retain(|row| row.id == next);
+    view.session_feed
+        .publish_for_test(SessionFeedResult::Snapshot(snapshot));
+    view.apply_session_feed();
+    running(view, &next);
+    assert_eq!(view.selected_session.as_ref(), Some(&next));
+    assert!(!press(view, KeyModifiers::NONE, cell));
+    assert!(!view.focus_pressed_pane(cell.0, cell.1));
+    assert!(sent().is_none());
+
+    render_home_to_string(view, 120, 40);
+    assert!(press(view, KeyModifiers::NONE, cell));
+    assert!(view.focus_pressed_pane(cell.0, cell.1));
+    assert_eq!(sent().unwrap().id, next);
+}
+
+/// A click may not start the pane, opening it may, so neither uses the other's request. A click
+/// behind an opening that failed gets its error.
+#[test]
+#[serial]
+fn a_click_and_an_opening_of_the_same_pane_ask_one_after_the_other() {
+    let target = AuxiliaryTarget::Host { index: 0 };
+    for (click_first, refused) in [(true, true), (true, false), (false, true), (false, false)] {
+        let name = format!("click first: {click_first}, refused: {refused}");
+        let (mut env, _cache) = running_split(ViewMode::Terminal);
+        let view = &mut env.view;
+        let mut sent = view.session_feed.capture_request_driver_for_test();
+        let mut asked = || {
+            let sent = sent()?;
+            let SessionRequest::EnsureAuxiliary {
+                only_if_running, ..
+            } = &sent.request
+            else {
+                panic!("{name}");
+            };
+            Some((*only_if_running, sent))
+        };
+        let id = view.selected_session.clone().unwrap();
+        let cell = cell_in(view, true);
+        let click = |view: &mut HomeView| {
+            assert!(press(view, KeyModifiers::NONE, cell));
+            assert!(view.focus_pressed_pane(cell.0, cell.1));
+            assert!(view.hold_key(key(KeyCode::Char('q'))));
+        };
+        if click_first {
+            click(view);
+            view.prepare_live_send_target(&id, LiveSendTarget::Terminal, None)
+                .unwrap();
+        } else {
+            let pane = NativePane::Auxiliary(target.clone());
+            view.prepare_native_attachment(&id, pane, None, PaneIntent::Preview)
+                .unwrap();
+            click(view);
+        }
+        let (only_if_running, first) = asked().expect(&name);
+        assert_eq!(only_if_running, click_first, "{name}");
+        assert!(asked().is_none(), "{name}: one at a time");
+
+        let revision = view.session_feed.next_revision_for_test();
+        let snapshot = daemon_snapshot(view, &id, "Idle");
+        if refused {
+            first.finish(Err("refused".into()));
+        } else {
+            let pane = &view.get_instance(&id).unwrap().auxiliary[0].pane;
+            let outcome = crate::daemon::TerminalTarget {
+                tmux_session: pane.tmux_session.clone().unwrap(),
+                status: crate::daemon::TerminalTargetStatus::Alive,
+                agent_process_confirmed: false,
+                agent_pane_id: None,
+                agent_pane_identity: None,
+                input_pane: None,
+                lifecycle_generation: 0,
+                profile: "test".into(),
+            };
+            let epoch = "test".into();
+            first.prepared(crate::daemon::RuntimeCursor { epoch, revision }, outcome);
+        }
+        view.session_feed.publish_for_test(snapshot);
+        view.apply_session_feed();
+        assert!(view.take_native_attachment().is_none(), "{name}");
+
+        let shows_error = refused && !click_first;
+        assert_eq!(view.info_dialog.is_some(), shows_error, "{name}");
+        let second = asked().map(|(only_if_running, _)| only_if_running);
+        assert_eq!(second, (!shows_error).then_some(!click_first), "{name}");
+        assert_eq!(
+            view.hold_key(key(KeyCode::Char('q'))),
+            !shows_error,
+            "{name}"
+        );
+    }
 }
 
 #[test]

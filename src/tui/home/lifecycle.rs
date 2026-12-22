@@ -329,6 +329,7 @@ impl HomeView {
             preview_pane_area: Rect::default(),
             preview_visible_rows: 0,
             preview_outer_area: Rect::default(),
+            drawn_preview: None,
             diff_area: Rect::default(),
             list_area: Rect::default(),
             list_inner_area: Rect::default(),

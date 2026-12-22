@@ -3710,9 +3710,11 @@ impl HomeView {
     /// Paint the preview and refresh geometry used by selection and live-send.
     fn render_preview(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
         self.split_passive_view = Default::default();
+        self.drawn_preview = None;
         if self.render_hover_preview(frame, area, theme) {
             return;
         }
+        self.drawn_preview = Some(self.preview_view());
         self.structured_transcript_painted = false;
         if self.system_health_open {
             self.preview_outer_area = area;

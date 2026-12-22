@@ -97,6 +97,7 @@ fn open_desks(env: &mut TestEnv, pane: &TmuxTestSession) {
         key: PageKey::of(env.view.plugin_page_at_cursor().unwrap()),
         title: "Desks".into(),
         intent: PageIntent::Live,
+        only_if_running: false,
         preparation: NativePreparation {
             lease: NativeLease::valid_for_test(),
             result,
@@ -181,6 +182,19 @@ async fn restart_and_a_click_ask_for_no_more_than_they_may() {
     assert!(env.view.activate_plugin_page(PageIntent::Focus));
     let click = tokio::time::timeout(wait, requests.recv()).await;
     assert_eq!(click.unwrap(), Some((false, true)));
+
+    // Opening the row while the click's answer is out waits for it, then may start the program.
+    assert!(env.view.activate_plugin_page(PageIntent::Live));
+    let opened = tokio::time::timeout(wait, async {
+        loop {
+            env.view.take_plugin_page();
+            if let Ok(request) = requests.try_recv() {
+                break request;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    });
+    assert_eq!(opened.await.unwrap(), (false, false));
     server.abort();
 }
 

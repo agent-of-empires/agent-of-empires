@@ -490,6 +490,12 @@ impl CapturedRequest {
         assert!(self.reply.send(reply).is_ok());
     }
 
+    /// Answer with the pane the Daemon confirmed.
+    pub fn prepared(self, cursor: RuntimeCursor, outcome: TerminalTarget) {
+        let reply = CommandReply::Terminal(MutationReceipt { cursor, outcome });
+        assert!(self.reply.send(Ok(reply)).is_ok());
+    }
+
     /// Answer with a committed change, and with `refused` that what followed it was refused.
     pub fn commit(self, cursor: RuntimeCursor, refused: bool) {
         let reply = if refused {
