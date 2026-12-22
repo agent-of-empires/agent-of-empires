@@ -123,6 +123,30 @@ test("dismissed items move to the dismissed list and can be restored", async ({ 
   await expect(page.getByText(item.title, { exact: true })).toBeVisible();
 });
 
+test("a refused permanent dismissal gives the keyboard back to its button", async ({ page }) => {
+  await mockTerminalApis(page);
+  await page.route("**/api/sessions", (route) =>
+    route.fulfill({ headers: CURSOR, json: { sessions: [], workspace_ordering: [] } }),
+  );
+  const dismissed = { providers: [provider], items: [{ ...item, dismissed: true }], prefs };
+  await page.route("**/api/suggestions", (route) => route.fulfill({ json: dismissed }));
+  const refusal = Promise.withResolvers<void>();
+  await page.route("**/api/suggestions/dismiss", async (route) => {
+    await refusal.promise;
+    await route.fulfill({ status: 500, json: { message: "nope" } });
+  });
+  await page.goto("/suggestions");
+
+  await page.getByRole("button", { name: "Dismissed 1" }).click();
+  const forever = page.getByRole("button", { name: "Dismiss forever" });
+  await forever.press("Enter");
+  // The browser drops the focus of a button that is disabled.
+  await expect(forever).toBeDisabled();
+  await expect(page.locator("body")).toBeFocused();
+  refusal.resolve();
+  await expect(forever).toBeFocused();
+});
+
 test("a provider error stays visible next to the last items", async ({ page }) => {
   await mockTerminalApis(page);
   await page.route("**/api/sessions", (route) =>

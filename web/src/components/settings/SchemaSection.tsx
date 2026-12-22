@@ -35,6 +35,10 @@ interface Props {
   /** The id of the "Needs restart" tag on the section heading above, so open rows that need a restart leave it off
    *  and are described by it; one that applies at once says "Applies now". */
   restartAbove?: string;
+  /** The id of the "Same for every Profile" tag on the section heading above, which open rows leave off. */
+  sharedAbove?: string;
+  /** Shown before a field's control, such as the state of what it picks. */
+  beside?: Partial<Record<string, ReactNode>>;
 }
 
 /** Client-side list-entry check mirroring the server rule. */
@@ -227,6 +231,8 @@ export function SchemaSection({
   hideFields,
   notes,
   restartAbove,
+  sharedAbove,
+  beside,
 }: Props) {
   const [typed, setTyped] = useState<Record<string, string | null>>({});
   const fields = visibleFields(schema, section, onlyFields, hideFields);
@@ -275,8 +281,18 @@ export function SchemaSection({
           group={isGroup(d)}
           note={noteFor(d)}
           restartAbove={open ? restartAbove : undefined}
+          sharedAbove={open ? sharedAbove : undefined}
         >
-          {(row) => node(row)}
+          {(row) =>
+            beside?.[d.field] ? (
+              <div className="flex items-center gap-2.5">
+                {beside[d.field]}
+                <div className="min-w-0 flex-1">{node(row)}</div>
+              </div>
+            ) : (
+              node(row)
+            )
+          }
         </SettingRow>
       </div>
     );

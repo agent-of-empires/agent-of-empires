@@ -85,6 +85,7 @@ describe("soundDueFor", () => {
       tracked(false),
       false,
     ],
+    ["is silent for a hidden session", at("a", "Waiting", { hidden: true }), "waiting", tracked(false), false],
     ["is silent for an unknown session", undefined, "waiting", tracked(false), false],
   ] as const)("%s", (_label, session, event, prev, play) => {
     const result = soundDueFor(prev, session, event);

@@ -25,7 +25,9 @@ mod quickstart;
 mod view;
 mod worker;
 
-pub(crate) use attachments::{sniff_image_mime, validate_attachments};
+pub(crate) use attachments::{
+    sniff_image_mime, validate_attachments, MAX_ATTACHMENTS, MAX_TOTAL_ATTACHMENT_BYTES,
+};
 pub use config::{acp_set_config_option, acp_set_mode};
 pub use history::{
     acp_context_primer, acp_files, acp_replay, acp_retained_source, acp_task_output,
@@ -545,7 +547,9 @@ mod tests {
         );
         let group = group.into_response();
         let status = group.status();
-        let body = axum::body::to_bytes(group.into_body(), 4096).await.unwrap();
+        let body = axum::body::to_bytes(group.into_body(), 1 << 20)
+            .await
+            .unwrap();
         assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
         assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(state.instances.read().await[0].group_path, "moved");

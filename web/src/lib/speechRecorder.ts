@@ -130,6 +130,10 @@ const REFUSED: Record<string, string> = {
   TimeoutError: "The sound did not start. Reload the page and try again.",
 };
 
+let inUse = false;
+/** Whether something in this dashboard records: one microphone serves one text field at a time. */
+export const microphoneInUse = () => inUse;
+
 /**
  * Opens the microphone. Call it inside the tap: iOS starts sound only from one. Rejects with a message for the user.
  */
@@ -148,15 +152,21 @@ export async function startRecorder(
   { onDraft, onSilent, onEnded }: RecorderEvents,
 ): Promise<Recorder> {
   if (!navigator.mediaDevices) throw new Error("The microphone needs https. Open aoe over its https address.");
+  if (inUse) throw new Error("Another recording is still running.");
   const context = new AudioContext();
   let asked: Promise<SpeechPolicy | null> | null = policy();
   let stream: MediaStream | undefined;
+  let node: AudioWorkletNode;
   let limit: ReturnType<typeof setTimeout> | undefined;
   let closed = false;
+  inUse = true;
   const close = () => {
+    // Also when closed already: the stream can arrive after an abort.
     stream?.getTracks().forEach((track) => track.stop());
-    if (!closed) void context.close();
+    if (closed) return;
     closed = true;
+    inUse = false;
+    void context.close();
   };
   signal.addEventListener("abort", close);
   try {
@@ -174,6 +184,9 @@ export async function startRecorder(
         limit = setTimeout(() => reject(new DOMException("", "TimeoutError")), RESUME_MS);
       }),
     ]);
+    node = new AudioWorkletNode(context, "aoe-speech");
+    // It puts out silence; only a connected node runs in every browser.
+    context.createMediaStreamSource(stream).connect(node).connect(context.destination);
   } catch (e) {
     close();
     throw new Error(REFUSED[(e as Error).name] ?? "The microphone did not open.", { cause: e });
@@ -192,11 +205,18 @@ export async function startRecorder(
   /** The cut pieces in order; with a cloud provider they make the final text. */
   const pieces: { sound: Float32Array<ArrayBuffer>[]; answer?: Promise<SpeechText> }[] = [];
   let cancelled = false;
-  const hear = (sound: Float32Array<ArrayBuffer>[], { provider }: SpeechPolicy): Promise<SpeechText> =>
-    wav(sound, rate).then(
-      (it) => (cancelled ? { ok: false, code: null, message: null } : transcribeSpeech(it, hints, provider)),
-      () => ({ ok: false, code: null, message: "The browser could not read the recording." }),
-    );
+  /** Never rejects: a recording must not wait for its text for ever. */
+  const hear = async (sound: Float32Array<ArrayBuffer>[], { provider }: SpeechPolicy): Promise<SpeechText> => {
+    let message: string | null = "The browser could not read the recording.";
+    try {
+      const file = await wav(sound, rate);
+      message = null;
+      if (!cancelled) return await transcribeSpeech(file, hints, provider);
+    } catch {
+      // Told as any other failure, with Try again.
+    }
+    return { ok: false, code: null, message };
+  };
   const hearPiece = (piece: (typeof pieces)[number], bound: SpeechPolicy) => (piece.answer = hear(piece.sound, bound));
   /** The text of the pieces that ended, and of the running one. */
   let ended = "";
@@ -263,7 +283,6 @@ export async function startRecorder(
   document.addEventListener("visibilitychange", onHidden);
   for (const track of stream.getAudioTracks()) track.onended = finish;
 
-  const node = new AudioWorkletNode(context, "aoe-speech");
   node.port.onmessage = ({ data }: MessageEvent<Float32Array<ArrayBuffer>>) => {
     if (!open) return;
     blocks.push(data);
@@ -273,8 +292,6 @@ export async function startRecorder(
     if (silent !== (!cutter.heard && blocks.length >= SILENT_S * perSecond)) onSilent?.((silent = !silent));
     if (blocks.length >= LONGEST_S * perSecond) finish();
   };
-  // It puts out silence; only a connected node runs in every browser.
-  context.createMediaStreamSource(stream).connect(node).connect(context.destination);
 
   return {
     levels,

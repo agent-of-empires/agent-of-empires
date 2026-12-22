@@ -118,9 +118,8 @@ export function getDraft(sessionId: string): string {
 // The text this tab last loaded or stored for each Session. Storage is shared by every tab, so `saveOwnDraft` uses it
 // to tell another tab's newer draft from one this tab wrote.
 const synced = new Map<string, string>();
-// Dictated text that yielded to another tab's newer draft, kept for this page's life with the stored value it yielded
-// to. A later write to storage drops it.
-const yielded = new Map<string, { text: string; over: string }>();
+// Dictated text that yielded to another tab's newer draft, kept for this page's life until this tab sends or edits it.
+const yielded = new Map<string, string>();
 
 /** Whether storage took the write. */
 export function setDraft(sessionId: string, text: string): boolean {
@@ -142,12 +141,9 @@ export function setDraft(sessionId: string, text: string): boolean {
 }
 
 /** The draft to open with, as this tab's starting point for `saveOwnDraft`: dictated text that yielded to another
- *  tab's draft while storage still holds that draft, else the stored one. */
+ *  tab's draft, else the stored one. */
 export function loadDraft(sessionId: string): string {
-  const stored = getDraft(sessionId);
-  const kept = yielded.get(sessionId);
-  if (kept?.over !== stored) yielded.delete(sessionId);
-  const text = kept?.over === stored ? kept.text : stored;
+  const text = yielded.get(sessionId) ?? getDraft(sessionId);
   synced.set(sessionId, text);
   return text;
 }
@@ -159,7 +155,7 @@ export function saveOwnDraft(sessionId: string, text: string, late = false): voi
   const stored = getDraft(sessionId);
   if (stored !== (own ?? "") && (late || own === text)) {
     if (!late) return;
-    if (text) yielded.set(sessionId, { text, over: stored });
+    if (text) yielded.set(sessionId, text);
     else yielded.delete(sessionId);
     return notify(sessionId);
   }
@@ -175,6 +171,12 @@ export function clearSentDraft(sessionId: string): void {
   // Not this tab's to clear: the empty box then saves nothing over it.
   synced.set(sessionId, "");
   notify(sessionId);
+}
+
+/** The stored draft is another tab's: not what this tab last loaded or stored, which an edit here is about to
+ *  replace. */
+export function draftFromAnotherTab(sessionId: string): boolean {
+  return getDraft(sessionId) !== (synced.get(sessionId) ?? "");
 }
 
 export function clearDraft(sessionId: string): void {
@@ -302,9 +304,12 @@ const attachmentWrites = new Map<string, Promise<void>>();
 // Latest write per session, so a failed older write can tell it was superseded.
 const attachmentGenerations = new Map<string, number>();
 
-function chainAttachmentWrite(sessionId: string, write: () => Promise<void>): Promise<void> {
+function chainAttachmentWrite<T>(sessionId: string, write: () => Promise<T>): Promise<T> {
   const next = (attachmentWrites.get(sessionId) ?? Promise.resolve()).then(write);
-  const tail = next.catch(() => {});
+  const tail = next.then(
+    () => {},
+    () => {},
+  );
   attachmentWrites.set(sessionId, tail);
   void tail.then(() => {
     if (attachmentWrites.get(sessionId) === tail) attachmentWrites.delete(sessionId);
@@ -334,7 +339,12 @@ export async function getDraftAttachments(sessionId: string): Promise<PromptAtta
 // a tombstone record); localStorage keeps only the marker, so `hasDraft` stays synchronous
 // and a write in another tab still fires a `storage` event. A marker that cannot be written
 // makes the record undiscoverable, so it counts as a failed save.
-export function setDraftAttachments(sessionId: string, attachments: readonly PromptAttachmentInput[]): Promise<void> {
+/** Resolves true once this write is stored, whatever later writes do; false when it was refused or a newer write was
+ *  already stored. */
+export function setDraftAttachments(
+  sessionId: string,
+  attachments: readonly PromptAttachmentInput[],
+): Promise<boolean> {
   const generation = (attachmentGenerations.get(sessionId) ?? 0) + 1;
   attachmentGenerations.set(sessionId, generation);
   const rev = nextRevision();
@@ -346,19 +356,23 @@ export function setDraftAttachments(sessionId: string, attachments: readonly Pro
     return chainAttachmentWrite(sessionId, async () => {
       await recordClear(sessionId, rev);
       await reconcileMarker(sessionId);
-    }).catch(() => {});
+    }).then(
+      () => true,
+      () => false,
+    );
   }
   const marked = writeMarker(sessionId, true, rev);
   notify(sessionId);
   return chainAttachmentWrite(sessionId, async () => {
     try {
       if (!marked) throw new Error("draft marker not written");
-      await saveAttachments(sessionId, attachments, rev);
+      const stored = await saveAttachments(sessionId, attachments, rev);
       clearDraftPersistFailure(sessionId);
       await reconcileMarker(sessionId);
+      return stored;
     } catch {
       // A newer write or a clear in this tab owns the state now, and must not be warned about.
-      if (attachmentGenerations.get(sessionId) !== generation) return;
+      if (attachmentGenerations.get(sessionId) !== generation) return false;
       // Exact-or-none: replace this write's record with a clear at its revision, which leaves any
       // newer state (another tab's draft) alone.
       await recordClear(sessionId, rev).catch(() => {});
@@ -366,6 +380,7 @@ export function setDraftAttachments(sessionId: string, attachments: readonly Pro
       notifyDraftPersistFailure(sessionId);
       notify(sessionId);
       await reconcileMarker(sessionId);
+      return false;
     }
   });
 }
@@ -448,7 +463,7 @@ export function hasDraft(sessionId: string): boolean {
   const v = safeGetItem(draftKey(sessionId));
   if (v !== null && v.length > 0) return true;
   // Dictated text this tab kept over another tab's draft, which that tab may have sent since.
-  if (yielded.get(sessionId)?.over === (v ?? "")) return true;
+  if (yielded.has(sessionId)) return true;
   // Attachment-only drafts are unsent work too.
   return hasDraftAttachments(sessionId);
 }

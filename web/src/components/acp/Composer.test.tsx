@@ -8,6 +8,7 @@ import {
   type ThreadMessageLike,
 } from "@assistant-ui/react";
 
+import { clearScheduleAttempt, getScheduleAttempt } from "../../lib/acpDrafts";
 import { requestComposerPrefill } from "../../lib/composerPrefill";
 import type { PluginUiEntry, SpeechText } from "../../lib/api";
 import type { PromptAttachmentInput, QueuedPrompt } from "../../lib/acpTypes";
@@ -104,7 +105,8 @@ beforeEach(() => {
     "fetch",
     vi.fn(async (url: string) => ({
       ok: true,
-      json: async () => (String(url).startsWith("/api/agents") ? [] : { files: [], connection: { provider: "own" } }),
+      json: async () =>
+        String(url).startsWith("/api/agents") ? [] : { files: [], connection: { provider: "own", live_drafts: true } },
     })),
   );
 });
@@ -650,7 +652,8 @@ describe("queue recall", () => {
   });
 });
 
-it.each(["before", "after"])("keeps Try again when a Send later answers %s a dictation fails", async (at) => {
+// "settled": another tab cleared the attempt meanwhile.
+it.each(["before", "after", "settled before"])("keeps Try again: Send later answers %s a failure", async (at) => {
   let answer!: (result: "saved") => void;
   const update = vi.fn(() => new Promise<"saved">((resolve) => (answer = resolve)));
   let fail!: () => void;
@@ -672,7 +675,14 @@ it.each(["before", "after"])("keeps Try again when a Send later answers %s a dic
   fireEvent.click(await screen.findByRole("button", { name: "Stop dictating" }));
   window.localStorage.setItem("acp:draft:later-dictated", "another tab's draft");
   const steps = [() => answer("saved"), () => fail()];
-  for (const step of at === "before" ? steps : steps.reverse()) await act(async () => step());
+  const [first, second] = at === "after" ? steps.reverse() : steps;
+  await act(async () => first!());
+  // Until both are in, a reload would still find the text as one that was scheduled.
+  const attempt = getScheduleAttempt("later-dictated")!;
+  expect(attempt.text).toBe("Pick up here later");
+  if (at === "settled before") clearScheduleAttempt(attempt);
+  await act(async () => second!());
+  expect(getScheduleAttempt("later-dictated")).toBeUndefined();
   // The saved text goes, so Send cannot send it a second time.
   expect([textarea().value, window.localStorage.getItem("acp:draft:later-dictated")]).toEqual([
     "",
@@ -704,6 +714,33 @@ it.each([
   await flush();
   expect(enqueuePrompt).toHaveBeenCalledTimes(sent);
   expect(screen.queryAllByRole("button", { name: "Try again" })).toHaveLength(1 - sent);
+});
+
+it.each(["in the box", "beneath a recalled message"])("clears a Send later settled by another tab, %s", async (at) => {
+  const text = "Pick up here later";
+  let answer!: (result: "saved") => void;
+  const update = vi.fn(() => new Promise<"saved">((resolve) => (answer = resolve)));
+  const { textarea, unmount } = mount({
+    sessionId: "later-settled",
+    enqueuePrompt: vi.fn(),
+    queuedPrompts: [{ id: "q", text, queuedAt: "2026-01-01T00:00:00Z" }],
+    scheduled: { prompts: [], readAt: 0, pending: false, error: "", update },
+  });
+  fireEvent.change(textarea(), { target: { value: text } });
+  fireEvent.click(screen.getByRole("button", { name: "Send options" }));
+  fireEvent.click(screen.getByRole("button", { name: /In 15 min/ }));
+  await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
+  if (at !== "in the box") {
+    textarea().setSelectionRange(0, 0);
+    fireEvent.keyDown(textarea(), { key: "ArrowUp" });
+    await screen.findByText(/Editing queued message/);
+  }
+  clearScheduleAttempt(getScheduleAttempt("later-settled")!);
+  await act(async () => answer("saved"));
+  expect(textarea().value).toBe(at === "in the box" ? "" : text);
+  // What a reload would find.
+  unmount();
+  expect(window.localStorage.getItem("acp:draft:later-settled")).toBeNull();
 });
 
 it("retries an unconfirmed scheduled draft with its original ID and time after remount", async () => {
@@ -928,6 +965,21 @@ describe("dictation", () => {
     act(() => requestComposerPrefill("sess", "I edited notes.txt."));
     unmount();
     expect(window.localStorage.getItem("acp:draft:sess")).toBe("I edited notes.txt.");
+  });
+
+  it("stores a primer loaded over dictated text, over another tab's draft", async () => {
+    vi.mocked(startRecorder).mockImplementation(async (_options, { onDraft }) => {
+      onDraft("fix the work tree");
+      return { levels: [], stop: () => null, cancel: () => {} };
+    });
+    const { textarea, rerender, unmount } = mount();
+    window.localStorage.setItem("acp:draft:sess", "theirs");
+    fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Stop dictating" }));
+    rerender(<Harness primerPrefill={{ id: "p", text: "Go on from here." }} />);
+    await waitFor(() => expect(textarea().value).toBe("Go on from here."));
+    unmount();
+    expect(window.localStorage.getItem("acp:draft:sess")).toBe("Go on from here.");
   });
 
   it("Escape on its buttons brings the old text back, and a blocked box ends the recording with the draft kept", async () => {

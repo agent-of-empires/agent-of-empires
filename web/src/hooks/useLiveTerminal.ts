@@ -620,7 +620,22 @@ export function useLiveTerminal(
   );
 
   const forwardWheel = useCallback(
-    (up: boolean, sgr: boolean, col: number, row: number) => sendMutationIfOpen(wheelMouseBytes(up, sgr, col, row)),
+    (up: boolean, sgr: boolean, col: number, row: number, count = 1) => {
+      const safe = Number.isFinite(count) ? Math.floor(count) : 1;
+      let remaining = Math.max(1, Math.min(256, safe));
+      const single = wheelMouseBytes(up, sgr, col, row);
+      while (remaining > 0) {
+        const n = Math.min(32, remaining);
+        remaining -= n;
+        if (n === 1) {
+          sendMutationIfOpen(single);
+        } else {
+          const batch = new Uint8Array(single.length * n);
+          for (let i = 0; i < n; i++) batch.set(single, i * single.length);
+          sendMutationIfOpen(batch);
+        }
+      }
+    },
     [sendMutationIfOpen],
   );
 

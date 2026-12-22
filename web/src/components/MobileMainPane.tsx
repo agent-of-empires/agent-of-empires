@@ -203,6 +203,8 @@ export function MobileMainPane({
                   acpWorkerState={session.acp_worker_state ?? "absent"}
                   rateLimitAutoResume={session.rate_limit_auto_resume}
                   rateLimitFailoverTo={session.rate_limit_failover_to}
+                  hidden={session.hidden}
+                  rateLimitPoolExhausted={session.rate_limit_pool_exhausted}
                   accessRequest={session.access_request}
                   accessPeerTitle={linkPeerTitle(sessions, session.access_request)}
                   accessPeerLevel={linkPeerAccess(sessions, session.access_request)}

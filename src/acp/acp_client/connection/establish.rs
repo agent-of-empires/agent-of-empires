@@ -499,15 +499,20 @@ impl Session {
         stored: String,
         resume_by: Option<tokio::time::Instant>,
     ) -> Result<SessionId, agent_client_protocol::Error> {
-        let runner = match self.control.as_ref() {
+        let (runner, turn_signals_kept) = match self.control.as_ref() {
             Some(control) => match resume_by {
                 Some(deadline) => tokio::time::timeout_at(deadline, control.resume_session())
                     .await
                     .map_err(|_| acp_internal_error("runner control resume timed out".into()))??,
                 None => control.resume_session().await?,
             },
-            None => stored.clone(),
+            None => (stored.clone(), true),
         };
+        if !turn_signals_kept && self.shared.adopted_turn_active.load(Ordering::Relaxed) {
+            self.shared
+                .adopted_turn_signals_lost
+                .store(true, Ordering::Relaxed);
+        }
         info!(
             target: "acp.protocol",
             session = %self.shared.session_label,
@@ -931,7 +936,7 @@ mod tests {
     #[test]
     fn a_proxied_adapter_is_held_to_its_declared_compat_not_its_command_policy() {
         let init: InitializeResponse = serde_json::from_str(
-            r#"{"protocolVersion":1,"agentCapabilities":{},"agentInfo":{"name":"acme","version":"0.0.1"},"_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":2,"primitive_schema_version":3,"handles":[]}}}}"#,
+            r#"{"protocolVersion":1,"agentCapabilities":{},"agentInfo":{"name":"acme","version":"0.0.1"},"_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":2,"primitive_schema_version":4,"handles":[]}}}}"#,
         )
         .unwrap();
         let spec = |min: Option<&str>| ProxySpec {
