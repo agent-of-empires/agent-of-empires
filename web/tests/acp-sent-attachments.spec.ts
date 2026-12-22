@@ -12,7 +12,9 @@ const PNG = Buffer.from(
 
 test.use(iPhone13);
 
-test("a sent image shows its name and sizes, and opens full screen on a tap", async ({ page }) => {
+const NAME = "Screenshot 2026-12-22 at 13.45.02.png";
+
+test("a sent image shows its name and sizes, and opens full screen with its full name on a tap", async ({ page }) => {
   const mock = await mockAcpSession(page, {
     title: "sent-attachments",
     initialEvents: [
@@ -20,7 +22,7 @@ test("a sent image shows its name and sizes, and opens full screen on a tap", as
         UserPromptSent: {
           text: "what is wrong here?",
           attachments: [
-            { id: "att-img", kind: "image", mime_type: "image/png", name: "screenshot.png", size: 217_088 },
+            { id: "att-img", kind: "image", mime_type: "image/png", name: NAME, size: 217_088 },
             { id: "att-doc", kind: "resource", mime_type: "text/plain", name: "notes.txt", size: 5 },
           ],
         },
@@ -35,10 +37,13 @@ test("a sent image shows its name and sizes, and opens full screen on a tap", as
   await openStructuredSession(page, mock);
 
   const card = page.getByTestId("user-image");
-  await expect(card.locator("figcaption")).toHaveText("screenshot.png240 × 120 · 212 KB");
+  await expect(card.locator("figcaption")).toHaveText(`${NAME}240 × 120 · 212 KB`);
+  // The card's 150px truncates a name this long, so the lightbox is where it reads in full.
+  expect(await card.getByText(NAME).evaluate((el) => el.scrollWidth > el.clientWidth)).toBe(true);
   await expect(page.getByRole("button", { name: /notes\.txt/ })).toBeVisible();
   if (SHOTS) await page.getByTestId("user-message-bubble").screenshot({ path: `${SHOTS}/phone-sent-attachments.png` });
 
-  await card.getByRole("img", { name: "screenshot.png" }).tap();
-  await expect(page.getByRole("dialog", { name: "screenshot.png" })).toBeVisible();
+  await card.getByRole("img", { name: NAME }).tap();
+  const lightbox = page.getByRole("dialog", { name: NAME });
+  await expect(lightbox.getByText(NAME, { exact: true })).toBeVisible();
 });

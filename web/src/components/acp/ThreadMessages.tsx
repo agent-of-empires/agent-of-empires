@@ -296,6 +296,7 @@ function UserImage({ image }: { image: string }) {
         url={image}
         alt={info?.name ?? "attachment"}
         expandable
+        caption={info?.name}
         onLoad={(img) => setPixels({ width: img.naturalWidth, height: img.naturalHeight })}
       />
       {(info?.name || caption) && (
