@@ -401,7 +401,6 @@ fn setting_type_label(t: aoe_plugin_api::SettingType) -> &'static str {
     }
 }
 
-/// What a consent popup says about a plugin's UI: its slots, and the commands its pages run in the terminal.
 fn capability_lines(capabilities: &[String], theme: &Theme) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     for cap in capabilities {
@@ -427,6 +426,7 @@ fn capability_notes(capabilities: &[String], theme: &Theme) -> Vec<Line<'static>
         .collect()
 }
 
+/// What a consent popup says about a plugin's UI: its slots, and the commands its pages run in the terminal.
 fn ui_lines(ui: &[crate::plugin::install::UiView], theme: &Theme) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     let mut slots: Vec<&str> = ui.iter().map(|u| u.slot.as_str()).collect();

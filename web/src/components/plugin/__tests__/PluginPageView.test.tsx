@@ -756,6 +756,26 @@ describe("PluginPageView", () => {
       expect(pushes(port, "speech").at(-1)).toMatchObject({ id: 2, state: "opening" });
     });
 
+    it("ends a recording whose permission goes while its start arrives", async () => {
+      h.pages = [granted];
+      vi.mocked(startRecorder)
+        .mockClear()
+        .mockReturnValue(new Promise(() => {}));
+      let turn!: (readOnly: boolean) => void;
+      const Turning = () => {
+        const [readOnly, set] = useState(false);
+        turn = set;
+        return <Host readOnly={readOnly} />;
+      };
+      const { port } = await readyFrame(<Turning />);
+      await act(async () => {
+        turn(true);
+        port.onmessage?.({ data: { aoeBridge: 1, id: "s", method: "speech.start", params: {} } } as MessageEvent);
+      });
+      expect(vi.mocked(startRecorder).mock.lastCall![0].signal.aborted).toBe(true);
+      expect(pushes(port, "speech").at(-1)).toMatchObject({ id: 1, state: "cancelled" });
+    });
+
     it("takes a repeated stop or retry once", async () => {
       const { ask, answers, heard, last } = await record();
       answers.push({ ok: false, text: "", message: "Busy." });

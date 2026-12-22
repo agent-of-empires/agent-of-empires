@@ -179,7 +179,7 @@ export function useDictation(
     setProblem({ text: NOTHING_HEARD, retry: false });
   };
 
-  const start = async () => {
+  const start = async (words: string[]) => {
     setProblem(null);
     enter("opening");
     setSilent(false);
@@ -193,7 +193,7 @@ export function useDictation(
     const abort = (opening.current = new AbortController());
     try {
       const opened = await startRecorder(
-        { hints: [...hints, ...COMMON_HINTS], policy, signal: abort.signal },
+        { hints: [...words, ...COMMON_HINTS], policy, signal: abort.signal },
         { onDraft: put, onSilent: setSilent, onEnded: stop },
       );
       if (attempt.current !== mine) return opened.cancel();
@@ -224,8 +224,8 @@ export function useDictation(
     silent,
     /** Whether the last recording's final text is in; `finishing` may never have rendered. */
     final,
-    start: () => {
-      if (configured) return void start();
+    start: (words = hints) => {
+      if (configured) return void start(words);
       // A failed recording must not go to the server connected now.
       forget();
       setProblem(null);

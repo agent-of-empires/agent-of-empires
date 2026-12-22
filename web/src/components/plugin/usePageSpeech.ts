@@ -1,5 +1,4 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { flushSync } from "react-dom";
 import { useDictation } from "../../hooks/useDictation";
 import { BridgeRefusal } from "../../lib/pluginBridge";
 import { microphoneInUse } from "../../lib/speechRecorder";
@@ -33,6 +32,8 @@ export interface PageSpeechCalls {
   retry: (id: number) => void;
 }
 
+/** Each start brings its own. */
+const NO_HINTS: string[] = [];
 const RUNNING = { opening: "opening", listening: "recording", finishing: "finishing" } as const;
 
 /**
@@ -49,7 +50,6 @@ export function usePageSpeech({
   pushLevel: (level: PageSpeechLevel) => void;
 }) {
   const heard = useRef("");
-  const [hints, setHints] = useState<string[]>([]);
   const dictation = useDictation(
     {
       read: () => ({ text: heard.current, start: heard.current.length, end: heard.current.length }),
@@ -57,7 +57,7 @@ export function usePageSpeech({
         heard.current = text;
       },
     },
-    { hints, enabled },
+    { hints: NO_HINTS, enabled },
   );
   /** The page's recording, until its text is final or it is cancelled. */
   const run = useRef<number | null>(null);
@@ -98,12 +98,10 @@ export function usePageSpeech({
           throw new BridgeRefusal("busy", "The dashboard's form for a Speech server is open.");
         if ((run.current !== null && !failed.current) || latest.current.running() || microphoneInUse())
           throw new BridgeRefusal("busy", "A recording is already running.");
-        // Rendered now, since the dictation takes its words from the last render.
-        flushSync(() => setHints(words));
         heard.current = "";
         run.current = lastId += 1;
         failed.current = null;
-        latest.current.start();
+        latest.current.start(words);
         return lastId;
       },
       stop: (id: number) => {

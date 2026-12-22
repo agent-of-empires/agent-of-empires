@@ -114,7 +114,7 @@ export function DictationControls({ dictation }: { dictation: Dictation }) {
         {status}
       </span>
       {phase === "idle" ? (
-        <button type="button" data-main aria-label="Dictate" title="Dictate" onClick={start} className={QUIET}>
+        <button type="button" data-main aria-label="Dictate" title="Dictate" onClick={() => start()} className={QUIET}>
           <Mic className="h-[18px] w-[18px] max-md:h-[22px] max-md:w-[22px]" strokeWidth={1.75} aria-hidden />
         </button>
       ) : (

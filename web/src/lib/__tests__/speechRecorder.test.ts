@@ -173,6 +173,10 @@ it("sends a hint cut inside an emoji without its half, and tells any error as a 
   );
   expect(await final()).toEqual({ ok: true, text: "yes" });
   expect(fetched.mock.lastCall![1].headers).toMatchObject({ "AoE-Speech-Hints": "tmux%0AShip%20" });
+  // A proxy in front of the Daemon may refuse a header of 8 KB.
+  await real(new Blob(), ["tmux", ...Array<string>(100).fill("ж".repeat(200))], "own");
+  const { "AoE-Speech-Hints": long } = fetched.mock.lastCall![1].headers as Record<string, string>;
+  expect([long!.startsWith("tmux%0A%D0%B6"), long!.length <= 4000]).toEqual([true, true]);
 });
 
 it("at Stop a cloud provider gets the rest at once and failed pieces again one at a time, joined in order", async () => {
