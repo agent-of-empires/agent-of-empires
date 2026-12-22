@@ -33,12 +33,12 @@ pub use mcp::{
 };
 
 /// Rises at most once per release: see "Plugin API version" in CONTRIBUTING.md.
-pub const API_VERSION: u32 = 76;
+pub const API_VERSION: u32 = 74;
 
 /// The last release's `API_VERSION`. `release-plz.yml` rewrites this line in the release PR.
 ///
-/// Until v1.31.0 it is a baseline, not a shipped number: v1.30.0 shipped 53 and `main` was at 74
-/// when the rule began.
+/// Until v1.31.0 it is a baseline, not a shipped number: v1.30.0 shipped 53, and the unreleased
+/// keys since then are gated at up to 74.
 #[cfg(test)]
 const RELEASED_API_VERSION: u32 = 73;
 
