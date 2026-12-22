@@ -8794,10 +8794,10 @@ blocked_markers = ["reached the concurrent session limit"]
     #[tokio::test]
     async fn an_edit_after_keep_survives_the_turnover_of_removal_tokens() {
         let _app_dir = crate::session::test_support::isolate_app_dir();
-        let mut inst = crate::session::Instance::new("keep-turnover", "/tmp/test");
+        let mut inst = Instance::new("keep-turnover", "/tmp/aoe-queue-project");
         inst.id = "sess-turnover".to_string();
-        let state = crate::server::test_support::build_test_app_state(vec![inst]);
-        let service = &state.session_service;
+        inst.view = crate::session::View::Structured;
+        let service = persisted_queue_service(inst);
         let enqueue = |id: &'static str| {
             service.enqueue_prompt(
                 "sess-turnover",
