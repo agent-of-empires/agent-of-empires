@@ -75,6 +75,10 @@ pub struct RetainedView {
 }
 
 impl RetainedView {
+    pub(in crate::tui) fn has_in_flight_load(&self) -> bool {
+        self.load.is_some()
+    }
+
     pub fn new(endpoint: Option<DaemonEndpoint>, inst: &crate::session::Instance) -> Self {
         let (_, result) = tokio::sync::oneshot::channel();
         let now = Instant::now();

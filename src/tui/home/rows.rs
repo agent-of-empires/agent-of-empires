@@ -256,6 +256,39 @@ impl HomeView {
         })
     }
 
+    /// Whether any interactive background action or reload kick is awaiting poll
+    /// on the main TUI event loop (excluding periodic/dwell timers that must not
+    /// pin the idle tier at 33ms).
+    pub(in crate::tui) fn has_pending_async_work(&self) -> bool {
+        self.pending_native_attachment.is_some()
+            || self.pending_plugin_page.is_some()
+            || self.pending_extension_offer.is_some()
+            || self.pending_extension_decision.is_some()
+            || self.pending_creation.is_some()
+            || self.pending_created_attach.is_some()
+            || !self.restart_in_flight.is_empty()
+            || self.pending_dashboard_launch.is_some()
+            || self.pending_dashboard_stop.is_some()
+            || self.pending_legacy_tool_preparation.is_some()
+            || self.structured_preview_pending
+            || self.sandbox_login_poller.is_some()
+            || !self.sandbox_login_retiring.is_empty()
+            || self.structured_approval_poller.has_pending()
+            || self.suggestions_feed.has_pending()
+            || self.session_feed.any_pending()
+            || self.retained_preview.as_ref().is_some_and(
+                crate::tui::structured_view::embedded::RetainedView::has_in_flight_load,
+            )
+            || self
+                .config_watch
+                .dirty
+                .load(std::sync::atomic::Ordering::Relaxed)
+            || self
+                .config_watch
+                .link_policy_dirty
+                .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Index of the first `flat_items` row that belongs to the pinned bottom
     /// shelf (the Suggested row and the synthetic Archived / Trash sections), or
     /// `None` when none is present. The shelf is always a contiguous suffix:

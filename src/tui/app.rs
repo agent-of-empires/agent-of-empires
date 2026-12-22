@@ -293,6 +293,25 @@ fn skip_predraw_cursor_hide(live_send_active: bool, has_overlay: bool) -> bool {
 }
 
 impl App {
+    fn needs_fast_tick(&self, embedded_mounted: bool) -> bool {
+        embedded_mounted
+            || self.home.live_send.is_some()
+            || self.home.preview_drag_pos.is_some()
+            || self.home.has_pending_async_work()
+            || self.tool_detection.is_some()
+            || self.update_rx.is_some()
+            || self.update_status_rx.is_some()
+            || self.dashboard_launch.is_some()
+            || self.dashboard_stop.is_some()
+            || self.daemon_restart.is_some()
+            || self.structured_mount.is_some()
+            || self.preview_mount_pending.is_some()
+            || self.structured_paste_drain.is_some()
+            || self.pull_rx.is_some()
+            || self.dismiss_rx.is_some()
+            || self.available_tools_rx.is_some()
+    }
+
     fn set_status(&mut self, text: impl Into<String>) {
         self.update_status = Some(UpdateStatus::transient(text.into()));
     }
@@ -814,9 +833,13 @@ impl App {
             (hup.ok(), term.ok(), int.ok())
         };
 
-        // 33ms (~30fps): 16ms tore on terminals without synchronized update.
-        let mut refresh_interval = tokio::time::interval(Duration::from_millis(33));
-        refresh_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Adaptive idle tick avoids waking at 30fps when the TUI has no live activity.
+        const LIVE_REFRESH_INTERVAL: Duration = Duration::from_millis(33);
+        // 90ms evenly divides the 180ms breathe spinner period.
+        const ANIMATED_REFRESH_INTERVAL: Duration = Duration::from_millis(90);
+        const IDLE_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
+        let mut tick_period = IDLE_REFRESH_INTERVAL;
+        let mut next_tick_at = tokio::time::Instant::now() + tick_period;
         // One extra refresh ~15ms after a live-send key catches the agent's echo.
         let mut last_live_key_at: Option<std::time::Instant> = None;
         const POST_KEY_WAKE_DELAY: Duration = Duration::from_millis(15);
@@ -890,6 +913,20 @@ impl App {
             }
             unpainted_deadline = embedded_deadline;
 
+            let desired_tick = tui_idle_tick_interval(
+                self.needs_fast_tick(embedded_mounted),
+                self.home.has_animated_sessions() || self.pull.running(),
+                LIVE_REFRESH_INTERVAL,
+                ANIMATED_REFRESH_INTERVAL,
+                IDLE_REFRESH_INTERVAL,
+            );
+            next_tick_at = reconcile_tick_deadline(
+                tokio::time::Instant::now(),
+                next_tick_at,
+                tick_period,
+                desired_tick,
+            );
+            tick_period = desired_tick;
             tokio::select! {
                 event = self.event_stream.as_mut().expect("event_stream missing").next() => {
                     // Keys reach the view before the next draw, so no dialog is promoted here.
@@ -1370,7 +1407,9 @@ impl App {
                         }
                         self.draw(terminal)?;
                 }
-                _ = refresh_interval.tick() => {}
+                _ = tokio::time::sleep_until(next_tick_at) => {
+                    next_tick_at = tokio::time::Instant::now() + tick_period;
+                }
                 _ = async {
                     match embedded_deadline {
                         Some(at) => tokio::time::sleep_until(at.into()).await,
@@ -2224,6 +2263,39 @@ fn persist_dismissed_update_version(version: Option<String>) {
             error = %e,
             "failed to persist dismissed_update_version"
         );
+    }
+}
+
+/// Keep a persistent tick deadline across input iterations so continuous mouse
+/// or key events never starve housekeeping. Tightening clamps the deadline
+/// sooner immediately; relaxing leaves the current deadline in place.
+fn reconcile_tick_deadline(
+    now: tokio::time::Instant,
+    current_deadline: tokio::time::Instant,
+    current_period: Duration,
+    desired_period: Duration,
+) -> tokio::time::Instant {
+    if desired_period < current_period {
+        current_deadline.min(now + desired_period)
+    } else {
+        current_deadline
+    }
+}
+
+/// Pick the TUI event-loop wake interval across live, animated, and idle states.
+fn tui_idle_tick_interval(
+    live_active: bool,
+    has_animated_rows: bool,
+    live_interval: Duration,
+    animated_interval: Duration,
+    idle_interval: Duration,
+) -> Duration {
+    if live_active {
+        live_interval
+    } else if has_animated_rows {
+        animated_interval
+    } else {
+        idle_interval
     }
 }
 
@@ -7315,5 +7387,38 @@ mod tests {
             assert!(app.home.pending_dashboard_launch.is_none());
             drop(transaction);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reconcile_tick_deadline_prevents_starvation_and_tightens_promptly() {
+        let idle = Duration::from_millis(250);
+        let live = Duration::from_millis(33);
+        let start = tokio::time::Instant::now();
+        let mut deadline = start + idle;
+        let mut period = idle;
+        let mut input = tokio::time::interval(Duration::from_millis(10));
+        let mut tick_fired_at = None;
+
+        for _ in 0..40 {
+            deadline = reconcile_tick_deadline(tokio::time::Instant::now(), deadline, period, idle);
+            period = idle;
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(deadline) => {
+                    tick_fired_at = Some(tokio::time::Instant::now());
+                    break;
+                }
+                _ = input.tick() => continue,
+            }
+        }
+        assert_eq!(tick_fired_at, Some(start + idle));
+
+        let now = tokio::time::Instant::now();
+        deadline = reconcile_tick_deadline(now, deadline + idle, idle, live);
+        assert_eq!(deadline, now + live);
+
+        let tightened = deadline;
+        deadline = reconcile_tick_deadline(now, deadline, live, idle);
+        assert_eq!(deadline, tightened);
     }
 }
