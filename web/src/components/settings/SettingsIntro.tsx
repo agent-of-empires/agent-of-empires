@@ -10,14 +10,10 @@ const INTROS: Record<SettingsIntroId, { summary: ReactNode; details: string }> =
       "One git worktree per session. The path template expands {repo-name}, {branch} and {session-id}. The bare-repo template is under Advanced.",
   },
   plugins: {
-    summary: (
-      <>
-        Plugins add features to AoE. Browse them under Marketplace: <strong>Featured</strong> ones are on a list that
-        ships with AoE, pinned to a release; unvetted ones aren't.
-      </>
-    ),
+    summary:
+      "Plugins add features to AoE. Featured ones are on a list that ships with AoE, pinned to a release; unvetted ones aren't. Install shows what a plugin asks for before anything runs.",
     details:
-      "Marketplace lists GitHub repositories tagged aoe-plugin. Install shows the capabilities a plugin asks for before anything runs. Featured means the release is pinned in this version of AoE.",
+      "Marketplace lists GitHub repositories tagged aoe-plugin. Featured means the release is pinned in this version of AoE.",
   },
   "structured-view": {
     summary: "Choose the model, mode and thinking level each agent starts with, so you don't set them every time.",

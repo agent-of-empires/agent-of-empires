@@ -1,8 +1,9 @@
-import { Suspense, lazy, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Suspense, lazy, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Mic, Square, X } from "lucide-react";
+import { ArrowUp, Mic, Square, X } from "lucide-react";
 import type { Dictation } from "../hooks/useDictation";
 import { useFocusTrap } from "../hooks/useFocusTrap";
+import { reportError } from "../lib/toastBus";
 import { BAR_MS, barCount, barHeight } from "../lib/waveform";
 import { CloseButton, Dialog, Spinner } from "./Dialog";
 
@@ -82,9 +83,38 @@ function Waveform({ levels, still }: { levels: Dictation["levels"]; still: boole
 const ROUND = `inline-flex h-8 w-8 max-md:h-11 max-md:w-11 shrink-0 cursor-pointer items-center justify-center rounded-full ${FOCUS}`;
 const QUIET = `${ROUND} text-text-secondary hover:bg-surface-700/50 hover:text-text-primary`;
 
-/** The microphone beside Send. While it listens it takes the whole row: cancel, the waveform, the time, stop. */
-export function DictationControls({ dictation }: { dictation: Dictation }) {
-  const { phase, status, silent, levels, start, stop, cancel, offered } = dictation;
+/**
+ * The microphone beside Send. While it listens it takes the whole row: cancel, the waveform, the time, stop, and with
+ * `onSend` an arrow in Send's place, which stops and sends once the final text is in the box.
+ */
+export function DictationControls({
+  dictation,
+  onSend,
+  sendLabel = "Stop and send",
+}: {
+  dictation: Dictation;
+  /** `pressed`: the arrow's label when it was pressed, as what it does can change until the final text is in. */
+  onSend?: (pressed: string) => void;
+  sendLabel?: string;
+}) {
+  const { phase, status, silent, levels, final, start, stop, cancel, offered } = dictation;
+  const pressed = useRef<string | null>(null);
+  const ended = useEffectEvent(() => {
+    const label = pressed.current;
+    pressed.current = null;
+    if (label && final.current) onSend?.(label);
+  });
+  useEffect(() => {
+    // The final text arrives long after the press, and a render before the box may be sent.
+    // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler
+    if (phase === "idle") ended();
+  }, [phase]);
+  useEffect(
+    () => () => {
+      if (pressed.current) reportError("Dictated message not sent: its box closed before the last words were in.");
+    },
+    [],
+  );
   const root = useRef<HTMLDivElement>(null);
   const inside = useRef(false);
   // Its buttons change places; a keyboard user stays on the main one.
@@ -122,7 +152,7 @@ export function DictationControls({ dictation }: { dictation: Dictation }) {
           <button type="button" aria-label="Cancel dictation" title="Cancel" onClick={cancel} className={QUIET}>
             <X className="h-4 w-4 max-md:h-5 max-md:w-5" aria-hidden />
           </button>
-          {silent && phase === "listening" ? (
+          {silent && phase !== "finishing" ? (
             <span role="alert" className="min-w-0 flex-1 text-[13px] md:text-body text-status-warning-text">
               No sound yet. Is the right microphone on?
             </span>
@@ -142,6 +172,20 @@ export function DictationControls({ dictation }: { dictation: Dictation }) {
               >
                 <Square className="h-3 w-3 max-md:h-3.5 max-md:w-3.5 fill-current" aria-hidden />
               </button>
+              {onSend && (
+                <button
+                  type="button"
+                  aria-label={sendLabel}
+                  title={sendLabel}
+                  onClick={() => {
+                    pressed.current = sendLabel;
+                    stop();
+                  }}
+                  className={`${ROUND} bg-brand-600 text-text-on-brand hover:bg-brand-hover`}
+                >
+                  <ArrowUp className="h-4 w-4 max-md:h-5 max-md:w-5" aria-hidden />
+                </button>
+              )}
             </>
           ) : (
             <span data-main tabIndex={-1} className={ROUND}>

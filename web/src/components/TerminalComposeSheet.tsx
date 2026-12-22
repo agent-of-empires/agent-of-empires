@@ -3,7 +3,7 @@ import { useDictation } from "../hooks/useDictation";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import { useSwipeToClose } from "../hooks/useSwipeToClose";
 import type { KeyboardEvent as ReactKeyboardEvent } from "react";
-import { BUTTON_PRIMARY, INPUT, PANE_BACKDROP, SHEET, SHEET_HANDLE } from "../lib/surfaces";
+import { PANE_BACKDROP, SHEET, SHEET_HANDLE } from "../lib/surfaces";
 import {
   clearComposeDraftIfHeld,
   discardComposeDraft,
@@ -13,7 +13,10 @@ import {
   setComposeDraftIfHeld,
 } from "../lib/terminalComposeDrafts";
 import { toastBus } from "../lib/toastBus";
-import { DictationControls, DictationNotices, DictationText } from "./Dictation";
+import { SendButton } from "./SendButton";
+import { DictationControls, DictationNotices } from "./Dictation";
+import { MessageField } from "./MessageField";
+import { MESSAGE_FRAME, messageFieldClass } from "./messageFieldClasses";
 import { StrokeIcon } from "./icons";
 
 const HEADER_BUTTON =
@@ -89,6 +92,7 @@ export function TerminalComposeSheet({
     setRefused(null);
     grow();
   };
+  const dictating = !readOnly && !secretPrompt && active;
   const dictation = useDictation(
     {
       read: () => {
@@ -105,7 +109,7 @@ export function TerminalComposeSheet({
         ta.scrollTop = ta.scrollHeight;
       },
     },
-    { hints: [title], enabled: !readOnly && !secretPrompt && active },
+    { hints: [title], enabled: dictating },
   );
 
   // The terminal controls behind the sheet stay mounted, so Tab wraps instead of leaving.
@@ -201,45 +205,50 @@ export function TerminalComposeSheet({
             </button>
           </div>
         </div>
-        <div className="relative flex">
-          <textarea
-            ref={textRef}
-            aria-label="Message"
-            defaultValue={opened.text}
-            placeholder={dictation.busy ? "Listening…" : "Type, dictate, or long-press to paste"}
-            rows={2}
-            aria-readonly={dictation.busy}
-            onInput={(e) => {
-              if (dictation.accepts(e.currentTarget.value)) changed(e.currentTarget.value);
-            }}
-            // 16px stops iOS from zooming the page on focus.
-            style={{ fontSize: "16px" }}
-            className={`${INPUT} max-h-[40vh] resize-none overflow-y-auto ${dictation.busy ? "text-transparent!" : ""}`}
-          />
-          <DictationText dictation={dictation} className="px-3.25 py-2.25 text-base text-text-primary" />
-        </div>
-        {refused !== null && (
-          <p role="alert" className="text-sm text-status-error">
-            {refused}
-          </p>
-        )}
-        <DictationNotices dictation={dictation} />
-        {/* preventDefault keeps the keyboard up until the terminal input takes focus. */}
-        <div className="flex items-center gap-2" onMouseDown={(e) => e.preventDefault()}>
-          {!dictation.busy && (
-            <span role="status" className="flex-1 min-w-0 text-meta text-text-secondary">
-              {stored ? "Draft saved" : "Draft kept until you reload"}
-            </span>
+        <div className={MESSAGE_FRAME}>
+          <MessageField dictation={dictation} size="text-base">
+            <textarea
+              ref={textRef}
+              aria-label="Message"
+              defaultValue={opened.text}
+              placeholder={dictation.busy ? "Listening…" : "Type, dictate, or long-press to paste"}
+              rows={2}
+              aria-readonly={dictation.busy}
+              onInput={(e) => {
+                if (dictation.accepts(e.currentTarget.value)) changed(e.currentTarget.value);
+              }}
+              // text-base, 16px, stops iOS from zooming the page on focus.
+              className={messageFieldClass(dictation.busy, "text-base", "max-h-[40vh] overflow-y-auto")}
+            />
+          </MessageField>
+          {refused !== null && (
+            <p role="alert" className="px-4 text-sm text-status-error">
+              {refused}
+            </p>
           )}
-          {!readOnly && !secretPrompt && <DictationControls dictation={dictation} />}
-          <button
-            type="button"
-            disabled={readOnly || dictation.busy || empty}
-            className={BUTTON_PRIMARY}
-            onClick={() => deliver(false)}
+          <div className="px-4 empty:hidden">
+            <DictationNotices dictation={dictation} />
+          </div>
+          {/* preventDefault keeps the keyboard up until the terminal input takes focus. */}
+          <div
+            className="flex items-center gap-2 border-t border-surface-800/60 px-2 pb-2 pt-1.5"
+            onMouseDown={(e) => e.preventDefault()}
           >
-            Send
-          </button>
+            {!dictation.busy && (
+              <span role="status" className="flex-1 min-w-0 px-2 text-meta text-text-secondary">
+                {stored ? "Draft saved" : "Draft kept until you reload"}
+              </span>
+            )}
+            {dictating && <DictationControls dictation={dictation} onSend={() => deliver(false)} />}
+            {!dictation.busy && (
+              <SendButton
+                disabled={readOnly || empty}
+                label="Send"
+                title="Send, Ctrl or Cmd+Enter"
+                onSend={() => deliver(false)}
+              />
+            )}
+          </div>
         </div>
       </div>
     </div>

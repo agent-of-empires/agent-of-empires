@@ -193,7 +193,7 @@ export const SETTINGS_GROUPS = [
         "id": "sandbox",
         "label": "Sandbox",
         "blurb": "Run Agents inside a container, away from your files.",
-        "intro": "Run each Agent in its own container, so it can only change your Project's files, not the rest of your computer. Settings with a lock ask for your passphrase.",
+        "intro": "Run each Agent in its own container, so it can change only your Project's files and any Extra folders you add, not the rest of your computer. Settings with a lock ask for your passphrase.",
         "keywords": [
           "container",
           "docker",
