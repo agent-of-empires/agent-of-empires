@@ -1771,6 +1771,9 @@ mod tests {
         crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
         let store = crate::session::Storage::open_unwatched("default")?;
         let (tool, _guard, original) = prepare_tool_retirement(&row)?;
+        let click = row.start_tool_with_size_in("probe", None, &store, None, None, true);
+        assert!(click.unwrap_err().is::<crate::session::PaneNotRunning>());
+        assert!(!original.all_exited()?, "a click does not finish the stop");
         let foreign = serde_json::to_string(&("foreign", "probe"))?;
         assert!(crate::tmux::tmux_command()
             .args([

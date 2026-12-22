@@ -594,6 +594,7 @@ struct PendingCommand {
     terminal: Option<PendingTerminal>,
     marks_unread: bool,
     is_engagement: bool,
+    changes_nothing: bool,
     deferred_native: Option<Box<DeferredNativePreparation>>,
     diff_save: Option<tokio::sync::oneshot::Sender<Result<RuntimeCursor, CommandFailure>>>,
 }
@@ -604,6 +605,15 @@ impl PendingCommand {
         self.terminal
             .as_ref()
             .is_some_and(|terminal| terminal.cancelled.load(Ordering::SeqCst))
+    }
+
+    /// The failure of a command whose answer was lost.
+    fn interrupted(&self, message: &str) -> CommandFailure {
+        if self.changes_nothing {
+            CommandFailure::Rejected(message.into())
+        } else {
+            CommandFailure::Unknown(format!("{message}; outcome unknown"))
+        }
     }
 
     /// The pane request waiting behind a superseded one, if `failure` is a known refusal: that is
@@ -2295,6 +2305,7 @@ impl SessionFeed {
         }
         let (result, receiver) = tokio::sync::oneshot::channel();
         let marks_unread = matches!(&request, SessionRequest::Mutation(SessionMutation::Unread(body)) if body.unread);
+        let changes_nothing = request.changes_nothing();
         let is_engagement = matches!(&request, SessionRequest::Mutation(SessionMutation::Access))
             || matches!(&request, SessionRequest::Mutation(SessionMutation::Unread(body)) if !body.unread);
         commands
@@ -2320,6 +2331,7 @@ impl SessionFeed {
                 terminal,
                 marks_unread,
                 is_engagement,
+                changes_nothing,
                 deferred_native: None,
                 diff_save: None,
             },
@@ -2410,24 +2422,22 @@ impl SessionFeed {
                         return false;
                     }
                     Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
-                        unknown_ids.push(id.clone());
-                        pending.fail(
-                            id,
-                            CommandFailure::Unknown("runtime request interrupted; outcome unknown".into()),
-                            &mut errors,
-                        );
+                        let failure = pending.interrupted("runtime request interrupted");
+                        if matches!(&failure, CommandFailure::Unknown(_)) {
+                            unknown_ids.push(id.clone());
+                        }
+                        pending.fail(id, failure, &mut errors);
                         return false;
                     }
                     Err(tokio::sync::oneshot::error::TryRecvError::Empty) => return true,
                 }
             }
             if pending.grant.load(Ordering::SeqCst) != pending.lease {
-                unknown_ids.push(id.clone());
-                pending.fail(
-                    id,
-                    CommandFailure::Unknown("runtime permission changed before confirmation; outcome unknown".into()),
-                    &mut errors,
-                );
+                let failure = pending.interrupted("runtime permission changed before confirmation");
+                if matches!(&failure, CommandFailure::Unknown(_)) {
+                    unknown_ids.push(id.clone());
+                }
+                pending.fail(id, failure, &mut errors);
                 return false;
             }
             if let (Some(reply), Some(snapshot)) = (&pending.reply, snapshot) {
@@ -3338,6 +3348,25 @@ mod tests {
                 .expect("the failure arrives");
                 assert_eq!(feed.can_submit("session"), click, "agent: {agent}");
                 writer.abort();
+            }
+            for disconnected in [true, false] {
+                let (mut feed, mut requests) = feed_with_native_lane();
+                let initial = native_identity_snapshot(1);
+                let cursor = initial.cursor.clone();
+                feed.publish_for_test(SessionFeedResult::Snapshot(initial.clone()));
+                feed.mark_snapshot_applied(initial);
+                let _prepared = feed.ensure_agent("session".into(), None, click).unwrap();
+                let command = requests.try_recv().unwrap();
+                if disconnected {
+                    set_grant(&feed.native_grant, false);
+                    let reply = Ok(CommandReply::Mutation(cursor));
+                    command.result.send(reply).unwrap();
+                } else {
+                    drop(command);
+                }
+                feed.drain_command_errors();
+                let blocked = feed.quarantined.contains("session");
+                assert_eq!(blocked, !click, "disconnected: {disconnected}");
             }
         }
         server.abort();

@@ -206,6 +206,13 @@ impl Instance {
                 LifecycleReservationError::Superseded
             );
         }
+        // Settling a stop left unfinished would end the pane.
+        anyhow::ensure!(
+            !only_if_running
+                || adoption.is_some()
+                || !tmux::ToolSession::has_pending_retirement(&self.id, tool_name)?,
+            PaneNotRunning
+        );
         let retired = tmux::ToolSession::settle_pending_retirement(&self.id, tool_name, adoption)?;
         let panes = crate::tmux::batch_pane_metadata()?;
         let session = if let Some(adoption) = adoption.filter(|_| !retired) {
