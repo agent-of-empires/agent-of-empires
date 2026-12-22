@@ -960,10 +960,8 @@ impl Instance {
         if !container.exists()? {
             return Ok(false);
         }
-        let command = self.get_tool_command();
-        let session = self.provider_session(&config);
         let binding = container_config::container_provider_binding(
-            &self.provider_selection(&command, &session),
+            &self.provider_selection(&self.get_tool_command()),
             sandbox,
             &config.profile.session,
         )?;
@@ -1718,33 +1716,13 @@ impl Instance {
     }
 
     /// The tool, run with `command`, and the agent whose providers a container of this
-    /// session applies, declared in `session`.
+    /// session applies.
     fn provider_selection<'a>(
         &'a self,
         command: &'a str,
-        session: &'a crate::session::config::SessionConfig,
     ) -> container_config::ContainerAgentSelection<'a> {
         container_config::ContainerAgentSelection::new(&self.tool, Some(command))
             .with_provider_agent(self.provider_agent())
-            .with_provider_session(session)
-    }
-
-    /// The settings whose providers a container grants: a structured launch routes by the
-    /// repository's settings over the profile's, a terminal launch by the profile's.
-    fn provider_session<'c>(
-        &self,
-        config: &'c crate::session::LaunchConfig,
-    ) -> std::borrow::Cow<'c, crate::session::config::SessionConfig> {
-        if self.view != View::Structured {
-            return std::borrow::Cow::Borrowed(&config.profile.session);
-        }
-        std::borrow::Cow::Owned(
-            crate::session::config::repo_config::resolve_config_with_repo_or_warn(
-                &self.effective_profile(),
-                self.repo_config_path(),
-            )
-            .session,
-        )
     }
 
     /// [`Self::build_container_config`] with `fold` deciding what the build
@@ -1771,12 +1749,10 @@ impl Instance {
             None
         };
 
-        let command = self.get_tool_command();
-        let session = self.provider_session(config);
         container_config::build_container_config(
             &self.project_path,
             sandbox,
-            self.provider_selection(&command, &session)
+            self.provider_selection(&self.get_tool_command())
                 .with_selected_agent(selected_agent.as_deref())
                 .with_credential_fold(fold),
             container_config::SandboxYolo {
@@ -2238,7 +2214,8 @@ mod tests {
                 "{stored} -> {target}"
             );
         }
-        // An agent only the repository's settings route through Claude gets its providers too.
+        // A custom agent inherits Claude's mount through the profile's `agent_detect_as`,
+        // never through a repository's.
         std::fs::create_dir_all(project.join(".agent-of-empires")).unwrap();
         std::fs::write(
             project.join(".agent-of-empires/config.toml"),
@@ -2250,9 +2227,18 @@ mod tests {
         inst.view = View::Structured;
         inst.agent_name = Some("work-claude".to_string());
         inst.sandbox_info.as_mut().unwrap().provider = Some("vertex".to_string());
-        let config = inst.build_container_config_for_test().unwrap();
         let adc = format!("{}/{ADC}", container_config::CONTAINER_HOME);
-        assert!(config.volumes.iter().any(|v| v.container_path == adc));
+        let mounted = || {
+            let config = inst.build_container_config_for_test().unwrap();
+            config.volumes.iter().any(|v| v.container_path == adc)
+        };
+        assert!(!mounted(), "repository");
+        crate::session::config::update_config(|c| {
+            let detect_as = &mut c.session.agent_detect_as;
+            detect_as.insert("work-claude".to_string(), "claude".to_string())
+        })
+        .unwrap();
+        assert!(mounted(), "profile");
     }
 
     fn sandboxed_instance(tool: &str) -> Instance {
