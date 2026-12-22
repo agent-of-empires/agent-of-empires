@@ -516,13 +516,12 @@ impl Drop for StagingVolume {
         if self.closed {
             return;
         }
-        // Another image may have the device number once this one is detached.
-        if self.verify_inventory(false).is_err() {
-            let _ = Command::new("/usr/bin/hdiutil")
-                .args(["detach", "-force", &self.device])
-                .output();
+        // By mount point: another image may have the device number by now.
+        let mut detach = Command::new("/usr/bin/hdiutil");
+        detach.args(["detach", "-force"]).arg(&self.root);
+        if staging_tool(&mut detach).is_ok() {
+            let _ = std::fs::remove_file(&self.image);
         }
-        let _ = std::fs::remove_file(&self.image);
     }
 }
 
