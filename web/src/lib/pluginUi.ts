@@ -41,13 +41,13 @@ export function useAssetFailed(url: string | null | undefined): [boolean, () => 
 export function toneClasses(tone: PluginUiTone | undefined): string {
   switch (tone) {
     case "info":
-      return "bg-status-unread/15 text-status-unread";
+      return "bg-status-unread/15 text-status-unread-text";
     case "success":
       return "bg-status-running/15 text-status-running";
     case "warn":
-      return "bg-status-waiting/15 text-status-waiting";
+      return "bg-status-waiting/15 text-status-waiting-text";
     case "danger":
-      return "bg-status-error/15 text-status-error";
+      return "bg-status-error/15 text-status-error-text";
     default:
       // Text takes the secondary role: the raw idle hue is not contrast-lifted.
       return "bg-status-idle/15 text-text-secondary";

@@ -166,7 +166,7 @@ export function Dashboard({
       {stats.total > 0 && (
         <div className="flex items-center gap-2 text-meta text-text-secondary mb-6">
           {stats.active > 0 && <span className="text-status-running">{stats.active} running</span>}
-          {stats.waiting > 0 && <span className="text-status-waiting">{stats.waiting} waiting</span>}
+          {stats.waiting > 0 && <span className="text-status-waiting-text">{stats.waiting} waiting</span>}
           {stats.errors > 0 && (
             <span className="text-status-error">
               {stats.errors} error{stats.errors !== 1 ? "s" : ""}

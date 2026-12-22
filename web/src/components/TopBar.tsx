@@ -354,7 +354,7 @@ export function TopBar({
                   </span>
                 )}
                 <span
-                  className={`truncate ${activeSession.status === "Waiting" && !phoneViews?.label ? "text-status-waiting" : ""}`}
+                  className={`truncate ${activeSession.status === "Waiting" && !phoneViews?.label ? "text-status-waiting-text" : ""}`}
                 >
                   {headerStatusLine({
                     status: activeSession.status,

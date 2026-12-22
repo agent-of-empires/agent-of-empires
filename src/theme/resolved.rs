@@ -302,7 +302,8 @@ fn web_projection(theme: &Theme, appearance: ThemeAppearance) -> CssVarProjectio
     // starting + stopped don't have TUI equivalents; derive from
     // waiting + dimmed so they still pulse against the picked theme.
     css.insert("--color-status-running".into(), hex(theme.running));
-    css.insert("--color-status-waiting".into(), hex(theme.waiting));
+    let waiting = separate_from(theme.waiting, theme.accent, bg, WAITING_ACCENT_GAP);
+    css.insert("--color-status-waiting".into(), hex(waiting));
     css.insert("--color-status-warning".into(), hex(theme.waiting));
     css.insert("--color-status-fresh-idle".into(), hex(theme.fresh_idle));
     css.insert("--color-status-idle".into(), hex(theme.idle));
@@ -312,20 +313,16 @@ fn web_projection(theme: &Theme, appearance: ThemeAppearance) -> CssVarProjectio
         "--color-text-on-status-error".into(),
         hex(readable_on(theme.error)),
     );
-    // Error, warning and unread hues lifted to read as text on these surfaces and their own `/10` tint.
     for (key, hue) in [
         ("--color-status-error-text", theme.error),
         ("--color-status-warning-text", theme.waiting),
         ("--color-status-unread-text", theme.unread),
+        ("--color-status-waiting-text", waiting),
     ] {
+        let surfaces = status_text_surfaces(hue, bg, elevated_1, deeper);
         css.insert(
             key.into(),
-            hex(lift_until(
-                hue,
-                bg,
-                &[bg, elevated_1, composite(hue, bg, 0.1)],
-                TEXT_CONTRAST_RATIO,
-            )),
+            hex(lift_until(hue, bg, &surfaces, TEXT_CONTRAST_RATIO)),
         );
     }
     css.insert(
@@ -492,6 +489,64 @@ const SELECTION_TINT_ALPHA: f32 = 0.15;
 fn active_frame(accent: Color, bg: Color, fill: Color) -> Color {
     let surfaces = [bg, fill, composite(accent, fill, SELECTION_TINT_ALPHA)];
     lift_until(accent, bg, &surfaces, NON_TEXT_CONTRAST_RATIO)
+}
+
+/// Alphas of a status hue's tint under its own text: `/10` notices and `/15` count pills.
+const STATUS_TINT_ALPHAS: [f32; 2] = [0.1, 0.15];
+
+/// Where status text is drawn: the page, cards, the sidebar, and its own hue's tints over the page and the sidebar.
+fn status_text_surfaces(hue: Color, bg: Color, elevated_1: Color, deeper: Color) -> [Color; 7] {
+    let [a, b] = STATUS_TINT_ALPHAS;
+    [
+        bg,
+        elevated_1,
+        deeper,
+        composite(hue, bg, a),
+        composite(hue, bg, b),
+        composite(hue, deeper, a),
+        composite(hue, deeper, b),
+    ]
+}
+
+/// How far waiting is moved off an accent it sits on in OKLab, with a margin over the four roles' floor (`ROLE_GAP`
+/// in the tests).
+const WAITING_ACCENT_GAP: f32 = 0.07;
+
+/// `color` mixed toward `bg`'s readable pole in 2% steps until it is `gap` from `other` in OKLab; a colour already
+/// that far stays as it is.
+fn separate_from(color: Color, other: Color, bg: Color, gap: f32) -> Color {
+    let pole = readable_on(bg);
+    (0..=50)
+        .map(|step| mix(color, pole, step as f32 / 50.0))
+        .find(|c| oklab_distance(*c, other) >= gap)
+        .unwrap_or(pole)
+}
+
+/// Euclidean distance in OKLab, where equal distances look about equally different.
+fn oklab_distance(a: Color, b: Color) -> f32 {
+    let (a, b) = (oklab(a), oklab(b));
+    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+}
+
+fn oklab(c: Color) -> [f32; 3] {
+    let (r, g, b) = rgb_components(c);
+    let lin = |v: u8| {
+        let v = v as f32 / 255.0;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let (r, g, b) = (lin(r), lin(g), lin(b));
+    let l = (0.412_221_5 * r + 0.536_332_5 * g + 0.051_446 * b).cbrt();
+    let m = (0.211_903_5 * r + 0.680_699_5 * g + 0.107_397 * b).cbrt();
+    let s = (0.088_302_5 * r + 0.281_718_8 * g + 0.629_978_7 * b).cbrt();
+    [
+        0.210_454_3 * l + 0.793_617_8 * m - 0.004_072_05 * s,
+        1.977_998_5 * l - 2.428_592_2 * m + 0.450_593_7 * s,
+        0.025_904 * l + 0.782_771_8 * m - 0.808_675_8 * s,
+    ]
 }
 
 /// `color` mixed toward `bg`'s readable pole in 2% steps until it clears
@@ -682,7 +737,7 @@ mod tests {
         // A warning or unread hue too pale to read is lifted; one that reads stays, as in index.css's zinc.
         for (name, lifted) in [("catppuccin-latte", true), ("zinc", false)] {
             let vars = resolve_theme(name).web.css_vars;
-            for role in ["warning", "unread"] {
+            for role in ["warning", "unread", "waiting"] {
                 assert_eq!(
                     vars[&format!("--color-status-{role}-text")]
                         != vars[&format!("--color-status-{role}")],
@@ -728,14 +783,32 @@ mod tests {
                 segment >= TEXT_CONTRAST_RATIO,
                 "{name}: --color-text-primary on --color-surface-950 is {segment:.2}, below body-text AA"
             );
-            // Status error, warning and unread text, and the notices strip's body text, sit on these surfaces.
-            for fg in [
-                "--color-status-error-text",
-                "--color-status-warning-text",
-                "--color-status-unread-text",
-                "--color-text-primary",
-                "--color-text-subtle",
-            ] {
+            // Status text on the page, cards and sidebar, and on its own hue's /10 and /15 tints over the page
+            // and the sidebar (notices and the sidebar's count pills).
+            let (page, sidebar) = (var("--color-surface-900"), var("--color-surface-950"));
+            for role in ["error", "warning", "unread", "waiting"] {
+                let (hue, text) = (
+                    var(&format!("--color-status-{role}")),
+                    var(&format!("--color-status-{role}-text")),
+                );
+                for (surface, label) in [
+                    (page, "surface-900"),
+                    (var("--color-surface-850"), "surface-850"),
+                    (sidebar, "surface-950"),
+                    (composite(hue, page, 0.1), "/10 over surface-900"),
+                    (composite(hue, page, 0.15), "/15 over surface-900"),
+                    (composite(hue, sidebar, 0.1), "/10 over surface-950"),
+                    (composite(hue, sidebar, 0.15), "/15 over surface-950"),
+                ] {
+                    let ratio = contrast_ratio(text, surface);
+                    assert!(
+                        ratio >= TEXT_CONTRAST_RATIO,
+                        "{name}: status-{role}-text on {label} is {ratio:.2}, below body-text AA"
+                    );
+                }
+            }
+            // The notices strip's body text.
+            for fg in ["--color-text-primary", "--color-text-subtle"] {
                 for surface in ["--color-surface-900", "--color-surface-850"] {
                     let ratio = contrast_ratio(var(fg), var(surface));
                     assert!(
@@ -749,16 +822,6 @@ mod tests {
             for (fg, surface, label) in [
                 ("--color-text-primary", tint, "bg-status-error/10"),
                 ("--color-text-subtle", tint, "bg-status-error/10"),
-                ("--color-status-error-text", tint, "bg-status-error/10"),
-                (
-                    "--color-status-warning-text",
-                    composite(
-                        var("--color-status-warning"),
-                        var("--color-surface-900"),
-                        0.1,
-                    ),
-                    "bg-status-warning/10",
-                ),
                 (
                     "--color-text-primary",
                     var("--color-surface-950"),
@@ -852,6 +915,45 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// OKLab distance kept between the four role colours: the accent, waiting, unread and running.
+    const ROLE_GAP: f32 = 0.05;
+
+    #[test]
+    fn role_colors_stay_apart() {
+        let roles = [
+            "--color-brand-500",
+            "--color-status-waiting",
+            "--color-status-unread",
+            "--color-status-running",
+        ];
+        for name in builtin_theme_names() {
+            let vars = resolve_theme(name).web.css_vars;
+            for (i, a) in roles.iter().enumerate() {
+                for b in &roles[i + 1..] {
+                    let gap = oklab_distance(color_from_hex(&vars[*a]), color_from_hex(&vars[*b]));
+                    assert!(
+                        gap >= ROLE_GAP,
+                        "{name}: {a} and {b} are {gap:.3} apart, under {ROLE_GAP}"
+                    );
+                }
+            }
+        }
+        // A user theme whose waiting is its accent gets a waiting of its own; warnings keep the theme's colour.
+        let orange = Color::Rgb(0xfe, 0x64, 0x0b);
+        let theme = Theme {
+            waiting: orange,
+            accent: orange,
+            ..Theme::default()
+        };
+        let vars = web_projection(&theme, ThemeAppearance::Dark).css_vars;
+        let gap = oklab_distance(color_from_hex(&vars["--color-status-waiting"]), orange);
+        assert!(
+            gap >= ROLE_GAP,
+            "user theme: waiting is {gap:.3} from its accent"
+        );
+        assert_eq!(vars["--color-status-warning"], hex(orange));
     }
 
     #[test]

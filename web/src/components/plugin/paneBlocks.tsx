@@ -415,7 +415,7 @@ function BlockComment({ block }: { block: Obj }) {
           {where && (
             <span className="font-mono text-[11px] md:text-meta text-text-secondary truncate max-w-40">{where}</span>
           )}
-          <span className={`text-[10px] md:text-meta ${resolved ? "text-status-running" : "text-status-waiting"}`}>
+          <span className={`text-[10px] md:text-meta ${resolved ? "text-status-running" : "text-status-waiting-text"}`}>
             {resolved ? "resolved" : "unresolved"}
           </span>
         </span>

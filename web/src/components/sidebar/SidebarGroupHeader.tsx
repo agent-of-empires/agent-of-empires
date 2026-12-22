@@ -230,7 +230,7 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
               {waitingCount > 0 && (
                 <Tooltip text={`${waitingCount} waiting for you`}>
                   <span
-                    className={`shrink-0 rounded-full bg-status-waiting/15 px-1.5 text-[11px] md:text-meta tabular-nums text-status-waiting ${
+                    className={`shrink-0 rounded-full bg-status-waiting/15 px-1.5 text-[11px] md:text-meta tabular-nums text-status-waiting-text ${
                       compact
                         ? "min-w-[1.25rem] font-semibold leading-[1.25rem] text-center"
                         : "inline-flex items-center gap-1 h-[18px] font-medium"

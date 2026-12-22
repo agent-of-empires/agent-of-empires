@@ -111,6 +111,9 @@ content. It is denser and quieter than the marketing site.
   against every surface its indicator can sit on. A surface-ramp step alone
   does not reach it, so the row uses the `session-active` token, which the
   projection lifts from the theme accent until it clears that floor.
+- Status hues used as text (counts, status words, plugin pills) use the
+  `-text` tokens, which the projection lifts to 4.5:1 on every surface and
+  tint they sit on; the raw hues are for fills, glyphs and borders.
 - Prefer instant state changes or `transition-colors`. Named motion is limited
   to existing fade, slide, and terminal-cursor behavior, and to the dictation
   waveform, which shows the microphone's level.
