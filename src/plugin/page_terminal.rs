@@ -334,6 +334,7 @@ mod tests {
             },
             capabilities: vec!["process.spawn".into()],
             env_policy: None,
+            takeover_policy: None,
             granted_at: crate::time::Timestamp::now(),
         };
         let entry = PluginConfig {
