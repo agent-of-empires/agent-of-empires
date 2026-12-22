@@ -205,11 +205,18 @@ export async function startRecorder(
   /** The cut pieces in order; with a cloud provider they make the final text. */
   const pieces: { sound: Float32Array<ArrayBuffer>[]; answer?: Promise<SpeechText> }[] = [];
   let cancelled = false;
-  const hear = (sound: Float32Array<ArrayBuffer>[], { provider }: SpeechPolicy): Promise<SpeechText> =>
-    wav(sound, rate).then(
-      (it) => (cancelled ? { ok: false, code: null, message: null } : transcribeSpeech(it, hints, provider)),
-      () => ({ ok: false, code: null, message: "The browser could not read the recording." }),
-    );
+  /** Never rejects: a recording must not wait for its text for ever. */
+  const hear = async (sound: Float32Array<ArrayBuffer>[], { provider }: SpeechPolicy): Promise<SpeechText> => {
+    let message: string | null = "The browser could not read the recording.";
+    try {
+      const file = await wav(sound, rate);
+      message = null;
+      if (!cancelled) return await transcribeSpeech(file, hints, provider);
+    } catch {
+      // Told as any other failure, with Try again.
+    }
+    return { ok: false, code: null, message };
+  };
   const hearPiece = (piece: (typeof pieces)[number], bound: SpeechPolicy) => (piece.answer = hear(piece.sound, bound));
   /** The text of the pieces that ended, and of the running one. */
   let ended = "";

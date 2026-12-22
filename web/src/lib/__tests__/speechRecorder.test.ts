@@ -156,6 +156,25 @@ it("lets go of the microphone when the sound can't be read, so the next recordin
   (await mic.open()).cancel();
 });
 
+it("sends a hint cut inside an emoji without its half, and tells any error as a failure to try again", async () => {
+  const mic = fakeMicrophone();
+  const { transcribeSpeech: real } = await vi.importActual<typeof import("../api")>("../api");
+  const fetched = vi.fn(async (_url: string, _init: RequestInit) => new Response(JSON.stringify({ text: "yes" })));
+  vi.stubGlobal("fetch", fetched);
+  const recording = await mic.open();
+  mic.speak(false);
+  const final = recording.stop()!;
+  vi.mocked(transcribeSpeech).mockImplementation(() => {
+    throw new URIError("malformed");
+  });
+  expect(await final()).toMatchObject({ ok: false });
+  vi.mocked(transcribeSpeech).mockImplementation((file, _hints, provider) =>
+    real(file, ["tmux", "Ship \ud83d"], provider),
+  );
+  expect(await final()).toEqual({ ok: true, text: "yes" });
+  expect(fetched.mock.lastCall![1].headers).toMatchObject({ "AoE-Speech-Hints": "tmux%0AShip%20" });
+});
+
 it("at Stop a cloud provider gets the rest at once and failed pieces again one at a time, joined in order", async () => {
   const mic = fakeMicrophone();
   const recorder = await mic.open();

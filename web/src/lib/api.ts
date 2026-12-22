@@ -4884,7 +4884,8 @@ export function transcribeSpeech(wav: Blob, hints: string[], provider: string): 
     method: "POST",
     headers: {
       "Content-Type": "audio/wav",
-      "AoE-Speech-Hints": encodeURIComponent(hints.join("\n")),
+      // Without half characters, as a cut label can end in: encoding throws on one.
+      "AoE-Speech-Hints": encodeURIComponent(hints.join("\n").replace(/\p{Surrogate}/gu, "")),
       "AoE-Speech-Provider": provider,
     },
     body: wav,
