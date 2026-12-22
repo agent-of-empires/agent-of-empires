@@ -2520,7 +2520,7 @@ export async function editServerQueuedPrompt(
 
 /**
  * Remove one queued prompt (DELETE /queue/{id}); `removal` names it for `keepServerQueuedPrompt`.
- * "unanswered": the request ended without an answer, so the Daemon may still run it.
+ * "unanswered": the request ended without the Daemon's word, so it may still run.
  * "refused": this dashboard may not remove rows, now or on a retry.
  */
 export async function removeServerQueuedPrompt(
@@ -2537,6 +2537,8 @@ export async function removeServerQueuedPrompt(
       return "withdrawn";
     }
     if (response.status === 401 || response.status === 403) return "refused";
+    // A proxy that gave up on the Daemon, or a write the Daemon could not confirm.
+    if (response.status === 408 || response.status > 500) return "unanswered";
     return response.status === 404 ? "gone" : "failed";
   } catch {
     return "unanswered";
@@ -2545,7 +2547,7 @@ export async function removeServerQueuedPrompt(
 
 /**
  * Withdraw unanswered removals of one row (POST /queue/{id}/keep). Once it answers, none of
- * them can change anything; `cleared` says a removal took the row out of the queue.
+ * them can take the row while it is queued; `cleared` says a removal took the row out of the queue.
  * "unsupported": the Daemon has no such route, or refuses it for good.
  */
 export async function keepServerQueuedPrompt(

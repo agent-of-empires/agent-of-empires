@@ -1067,6 +1067,10 @@ describe("removeServerQueuedPrompt", () => {
     expect(await remove()).toBe("refused");
     fetchSpy.mockRejectedValueOnce(new TypeError("offline"));
     expect(await remove()).toBe("unanswered");
+    for (const status of [408, 502, 503, 504]) {
+      fetchSpy.mockResolvedValueOnce(new Response("gave up", { status }));
+      expect(await remove()).toBe("unanswered");
+    }
     fetchSpy.mockResolvedValueOnce(
       new Response(null, { status: 409, headers: { "AoE-Error-Code": "queue_removal_withdrawn" } }),
     );

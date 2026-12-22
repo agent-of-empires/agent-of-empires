@@ -58,7 +58,7 @@ const SELF_REPORTED = new Set([
 /** Actions whose every caller says itself what failed, so the general message would be a second one. A restart
  *  that stops the Daemon fails its own request, and the banner shows a refusal. */
 const SELF_REPORTED_ACTIONS =
-  /^\/api\/(sessions\/[^/]+\/(pin|snooze|stop|ignored|hidden|reclaim-ownership|acp\/prompt|queue\/[^/]+)|groups\/hide|daemon\/restart|speech(\/transcriptions)?)$/;
+  /^\/api\/(sessions\/[^/]+\/(pin|snooze|stop|ignored|hidden|reclaim-ownership|acp\/prompt|queue\/[^/]+(\/keep)?)|groups\/hide|daemon\/restart|speech(\/transcriptions)?)$/;
 
 /** Install a global fetch wrapper (idempotent) that attaches same-origin auth headers (iOS PWA relaunch drops `?token=`), adopts rotated `X-Aoe-Token`, routes 401/403 auth failures, and toasts 5xx and network failures. 4xx stays silent since many endpoints use it for validation. */
 export function installFetchErrorToasts(): void {

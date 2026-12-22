@@ -3942,10 +3942,11 @@ describe("server queue", () => {
 
   it.each([
     ["sends it again after a lost connection", "network", 4, false],
+    ["sends it again after a proxy gave up", 504, 4, false],
     ["leaves the row when a retry is refused", 403, 4, true],
   ] as const)("after a late POST, %s", async (_, second, deletesLeft, queued) => {
     const { hook, id, deletes, keeps } = await removedDuringPost(`sess-after-post-again-${second}`, () => {
-      queueRemovalReplies = second === "network" ? ["network"] : ["network", second];
+      queueRemovalReplies = second === 403 ? ["network", second] : [second];
     });
     await act(() => vi.advanceTimersByTimeAsync(10 * WRITE_RECEIPT_DEADLINE_MS));
     await flushAsync();
@@ -3968,6 +3969,30 @@ describe("server queue", () => {
     await waitFor(() => expect(hook.result.current.state.unresolvedRemovals).toEqual([]));
     expect(hook.result.current.state.queuedPrompts.map((q) => q.id)).toEqual(["q1"]);
     expect(withdrawnRemovals.size).toBe(2);
+    hook.unmount();
+  });
+
+  it("removes a prompt whose POST and removals all lost their answers in one outage", async () => {
+    vi.useFakeTimers();
+    const post = Promise.withResolvers<void>();
+    queuePostUncommitted = post.promise;
+    dropQueuePostReply = true;
+    workerDown = true;
+    const hook = await openSession("sess-outage");
+    let sending!: Promise<PromptSendOutcome>;
+    act(() => void (sending = hook.result.current.sendPrompt("run the tests")));
+    await flushAsync();
+    const id = hook.result.current.state.queuedPrompts[0]!.id;
+    queueRemovalReplies = ["network", "network"];
+    queueKeepHeld = post.promise;
+    await act(async () => hook.result.current.removeQueuedPrompt(id));
+    await act(async () => post.resolve());
+    await flushAsync();
+    await act(() => vi.advanceTimersByTimeAsync(WRITE_RECEIPT_DEADLINE_MS));
+    await flushAsync();
+    expect(await sending).toEqual(REMOVED);
+    expect(serverQueue.has(id)).toBe(false);
+    expect(hook.result.current.state.queuedPrompts).toEqual([]);
     hook.unmount();
   });
 

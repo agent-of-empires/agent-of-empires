@@ -215,7 +215,7 @@ async function postReportingErrors(
 // to the POST, or after it when the POST was already in flight.
 interface QueuePosts {
   tail: Promise<unknown>;
-  posting?: { id: string; controller: AbortController };
+  posting?: { id: string; controller: AbortController; retired?: boolean };
   posted: Set<string>;
   removed: Set<string>;
   edited: Map<string, { text: string; confirm: () => void }>;
@@ -451,7 +451,10 @@ function startQueueClear(sessionId: string, visibleIds: readonly string[], refre
         // The Daemon has retired these IDs even if an enqueue is still in transit.
         markQueuedRemoved(sessionId, ids);
         const posting = queuePosts.get(sessionId)?.posting;
-        if (posting && ids.has(posting.id)) posting.controller.abort();
+        if (posting && ids.has(posting.id)) {
+          posting.retired = true;
+          posting.controller.abort();
+        }
         flushSync(() => dispatchQueueAction(sessionId, { kind: "clear_queue", ids }));
         finish();
         notifyQueueDrop(sessionId, ids);
@@ -552,7 +555,8 @@ async function postQueuedRow(
   if (!fresh && isQueuedReplayBlocked(sessionId, row.id)) return "deferred";
   const sent = entry.edited.get(row.id)?.text ?? row.text;
   const controller = new AbortController();
-  entry.posting = { id: row.id, controller };
+  const posting: NonNullable<QueuePosts["posting"]> = { id: row.id, controller };
+  entry.posting = posting;
   const bytes = row.attachments?.reduce((n, a) => n + a.dataB64.length, 0) ?? 0;
   const timer = fresh
     ? undefined
@@ -560,6 +564,31 @@ async function postQueuedRow(
   const saved = await enqueueServerPrompt(sessionId, { ...row, text: sent }, controller.signal);
   clearTimeout(timer);
   entry.posting = undefined;
+  // A removal can reach the server before the POST.
+  const removeLate = async (posted: boolean): Promise<QueuePostResult> => {
+    const settled = removeAfterPost(sessionId, row.id);
+    holdEditsDuring(sessionId, row.id, settled);
+    const drop = () => {
+      // The removal that came first may have failed and put the row back.
+      bumpQueueMutations();
+      dispatchQueueAction(sessionId, { kind: "dequeue_prompt", id: row.id });
+    };
+    const answer = await beforeDeadline(settled, REMOVAL_AFTER_POST_WAIT_MS);
+    if (answer === undefined) {
+      // Not known yet: the removal goes on, and the sends behind this one no longer wait for it.
+      void settled.then((late) => {
+        if (late !== "removed") return;
+        drop();
+        notifyQueueDrop(sessionId, [row.id]);
+      });
+      return "confirmed";
+    }
+    // With no row, a POST without an answer never landed or was removed; one that landed was delivered.
+    if (answer !== "removed" && (posted || answer !== "gone")) return "confirmed";
+    drop();
+    return "cleared";
+  };
+  if (saved === "unconfirmed" && entry.removed.has(row.id) && !posting.retired) return removeLate(false);
   if (saved === "refused" || saved === "unconfirmed") {
     if (entry.removed.has(row.id)) return "cleared";
     failedPostIds.add(row.id);
@@ -579,29 +608,7 @@ async function postQueuedRow(
     // A cleared receipt is a removal, not a delivery: no turn follows it.
     return "cleared" in saved ? "cleared" : "confirmed";
   }
-  // A removal can reach the server before the POST.
-  if (entry.removed.has(row.id)) {
-    const settled = removeAfterPost(sessionId, row.id);
-    holdEditsDuring(sessionId, row.id, settled);
-    const drop = () => {
-      // The removal that came first may have failed and put the row back.
-      bumpQueueMutations();
-      dispatchQueueAction(sessionId, { kind: "dequeue_prompt", id: row.id });
-    };
-    const answer = await beforeDeadline(settled, REMOVAL_AFTER_POST_WAIT_MS);
-    if (answer === undefined) {
-      // Not known yet: the removal goes on, and the sends behind this one no longer wait for it.
-      void settled.then((late) => {
-        if (late !== "removed") return;
-        drop();
-        notifyQueueDrop(sessionId, [row.id]);
-      });
-      return "confirmed";
-    }
-    if (answer !== "removed") return "confirmed";
-    drop();
-    return "cleared";
-  }
+  if (entry.removed.has(row.id)) return removeLate(true);
   // A replay can return a row committed before the local edit.
   let storedText = "text" in saved ? saved.text : sent;
   let latest = entry.edited.get(row.id)?.text ?? (row.pendingEdit ? row.text : undefined);
@@ -819,11 +826,12 @@ async function removeAfterPost(sessionId: string, id: string): Promise<RemovalAn
   let last: AbortController | undefined;
   for (let attempt = 0; ; attempt++) {
     const next = attempt > 0 ? new AbortController() : undefined;
-    void send(next?.signal);
+    const sent = send(next?.signal);
     last?.abort();
     last = next;
     const wait = QUEUE_LIST_RETRY_MS[Math.min(attempt, QUEUE_LIST_RETRY_MS.length - 1)]!;
-    const answer = await beforeDeadline(settled, WRITE_RECEIPT_DEADLINE_MS + wait);
+    await beforeDeadline(Promise.race([settled, sent]), WRITE_RECEIPT_DEADLINE_MS);
+    const answer = await beforeDeadline(settled, wait);
     if (answer === undefined) continue;
     last?.abort();
     if (answer === "gone" && attempt > 0) {
@@ -836,7 +844,7 @@ async function removeAfterPost(sessionId: string, id: string): Promise<RemovalAn
 
 /**
  * Settles unanswered DELETEs by their own late answer or by keep, whichever is definite first.
- * "failed": the Daemon has no keep, and all of them answered without taking the row.
+ * "failed": the Daemon has no keep, and all of them ended without taking the row.
  */
 async function settleUnanswered(
   sessionId: string,
