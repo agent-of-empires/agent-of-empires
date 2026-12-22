@@ -196,6 +196,11 @@ pub(crate) fn resolve_release_binary(
     })
 }
 
+/// Whether a worker's program is looked up on PATH, not in the plugin's folder.
+pub(super) fn on_path(program: &str) -> bool {
+    !program.contains(['/', '\\'])
+}
+
 pub(crate) fn resolve_command(
     plugin_id: &str,
     dir: &Path,
@@ -213,7 +218,7 @@ pub(crate) fn resolve_command(
             plugin_id: plugin_id.to_string(),
             arg: head.clone(),
         });
-    } else if head.contains('/') || head.contains('\\') {
+    } else if !on_path(head) {
         resolve_in_tree(plugin_id, dir, head, resolver, |path| {
             LaunchError::InTreeMissing {
                 plugin_id: plugin_id.to_string(),

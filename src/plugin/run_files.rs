@@ -2,7 +2,7 @@
 //! digests, so one that changes on disk needs a new approval (#7593).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Component, Path};
 
 use anyhow::{bail, Context, Result};
 use aoe_plugin_api::{PluginManifest, RuntimeSpec};
@@ -37,12 +37,15 @@ pub fn read_replaced(
         .collect()
 }
 
-/// Every word of a command counts when it names a file, since `node dist/worker.js` runs the
-/// script. What those programs load themselves is not covered.
+/// The words that a launch resolves in the plugin's folder. A worker starts there, so its arguments
+/// count: `node dist/worker.js` runs the script. What those programs load is not covered.
 fn words(manifest: &PluginManifest) -> BTreeSet<String> {
     let mut words = BTreeSet::new();
     match &manifest.runtime {
-        Some(RuntimeSpec::Command { command, .. }) => words.extend(command.iter().cloned()),
+        Some(RuntimeSpec::Command { command, .. }) => {
+            let from_path = command.first().is_some_and(|c| super::launch::on_path(c));
+            words.extend(command.iter().skip(usize::from(from_path)).cloned());
+        }
         Some(RuntimeSpec::ReleaseBinary { asset, bin }) => {
             words.insert(
                 super::launch::release_binary_path(asset, &manifest.version, bin.as_deref())
@@ -51,7 +54,13 @@ fn words(manifest: &PluginManifest) -> BTreeSet<String> {
         }
         None => {}
     }
-    words.extend(manifest.ui.iter().flat_map(|ui| ui.terminal.clone()));
+    // A terminal view starts in the home folder, so only its program is the plugin's.
+    words.extend(
+        manifest
+            .ui
+            .iter()
+            .filter_map(|ui| ui.terminal.first().cloned()),
+    );
     words.extend(
         manifest
             .agent_integrations
@@ -87,6 +96,13 @@ fn digest(dir: &Path, word: &str) -> Result<Option<String>> {
         return Ok(None);
     }
     let root = dir.canonicalize()?;
+    let climbs = Path::new(word)
+        .components()
+        .any(|part| part == Component::ParentDir);
+    let folder = path.parent().unwrap_or(dir);
+    if climbs && !folder.canonicalize()?.starts_with(&root) {
+        return Ok(None);
+    }
     if !path.is_symlink() || path.canonicalize()?.starts_with(&root) {
         return Ok(Some(PluginManifest::hash_bytes(&std::fs::read(&path)?)));
     }
@@ -163,14 +179,22 @@ mod tests {
         )
     }
 
-    /// The files each kind of declaration runs, script arguments included, and no other.
+    /// The files of the plugin that each kind of declaration runs, worker arguments included.
     #[test]
     fn every_file_the_manifest_runs_counts_and_no_other() {
         use aoe_plugin_api::API_VERSION;
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().join("plugin");
         std::fs::create_dir_all(dir.join("bin")).unwrap();
-        for name in ["bin/worker", "worker.py", "bin/view", "bin/proxy", "other"] {
+        // Launches take `python3` from PATH and a view's arguments from the home folder.
+        for name in [
+            "bin/worker",
+            "worker.py",
+            "bin/view",
+            "bin/proxy",
+            "python3",
+            "../outside.py",
+        ] {
             std::fs::write(dir.join(name), name).unwrap();
         }
         std::os::unix::fs::symlink("/bin/sh", dir.join("bin/python")).unwrap();
@@ -191,6 +215,13 @@ mod tests {
                 vec![("worker.py", hash("worker.py"))],
             ),
             (
+                runtime(
+                    "kind = \"command\"\nsystem = true\n\
+                     command = [\"python3\", \"../outside.py\", \"bin/../worker.py\"]",
+                ),
+                vec![("bin/../worker.py", hash("worker.py"))],
+            ),
+            (
                 runtime("kind = \"command\"\ncommand = [\"bin/python\"]"),
                 vec![("bin/python", "link:/bin/sh".to_string())],
             ),
@@ -202,7 +233,7 @@ mod tests {
                 manifest(
                     API_VERSION,
                     "capabilities = [\"process.spawn\"]\n\n[[ui]]\nslot = \"page\"\nid = \"board\"\n\
-                     title = \"Board\"\nentry = \"board.html\"\nterminal = [\"bin/view\"]\n",
+                     title = \"Board\"\nentry = \"board.html\"\nterminal = [\"bin/view\", \"worker.py\"]\n",
                 ),
                 vec![("bin/view", hash("bin/view"))],
             ),
