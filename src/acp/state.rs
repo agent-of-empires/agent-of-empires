@@ -406,14 +406,21 @@ pub enum StartupCause {
     },
     /// The container runtime cannot run the sandbox login; the setting or the runtime has to change.
     SandboxLoginUnsupported,
-    /// aoe could not install its pinned copy of the adapter.
-    AdapterSetupFailed { adapter: String },
+    /// aoe could not install its pinned copy of the adapter. `repair` is the Daemon's
+    /// `doctor --fix` line for it; a cause stored before it existed has none.
+    AdapterSetupFailed {
+        adapter: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repair: Option<String>,
+    },
     /// The agent CLI the adapter drives, named by `agent`, isn't installed where the Daemon runs.
     AgentCliMissing { agent: String },
     /// aoe's copy of `adapter` can't start until the user acts on `reason`.
     AdapterUnavailable {
         adapter: String,
         reason: AdapterUnavailable,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repair: Option<String>,
     },
     /// A cause a newer daemon wrote that this reader does not know.
     #[serde(other)]
@@ -436,6 +443,14 @@ pub enum AdapterUnavailable {
     Unknown,
 }
 
+/// The Daemon's repair line, else the one for core's copy of `adapter`.
+fn repair_command(adapter: &str, repair: Option<&str>) -> String {
+    repair.map_or_else(
+        || format!("aoe acp doctor --fix --adapter {adapter}"),
+        str::to_string,
+    )
+}
+
 impl StartupCause {
     /// How to fix this cause, usually a command, if aoe knows one.
     pub fn hint(&self) -> Option<String> {
@@ -449,14 +464,22 @@ impl StartupCause {
                 tool,
                 command.as_deref(),
             )),
-            Self::AdapterSetupFailed { adapter } => Some(format!(
-                "Retry; if it fails again, run `aoe acp doctor --fix --adapter {adapter}`"
+            Self::AdapterSetupFailed { adapter, repair } => Some(format!(
+                "Retry; if it fails again, run `{}`",
+                repair_command(adapter, repair.as_deref())
             )),
             Self::AgentCliMissing { agent } => Some(format!("Install {agent}, then Retry")),
-            Self::AdapterUnavailable { adapter, reason } => match reason {
-                AdapterUnavailable::AutoInstallOff | AdapterUnavailable::NodeTooOld => Some(
-                    format!("Run `aoe acp doctor --fix --adapter {adapter}`, then Retry"),
-                ),
+            Self::AdapterUnavailable {
+                adapter,
+                reason,
+                repair,
+            } => match reason {
+                AdapterUnavailable::AutoInstallOff | AdapterUnavailable::NodeTooOld => {
+                    Some(format!(
+                        "Run `{}`, then Retry",
+                        repair_command(adapter, repair.as_deref())
+                    ))
+                }
                 AdapterUnavailable::NotInAdaptersDir => Some(format!(
                     "Add `{adapter}` to AOE_ACP_ADAPTERS_DIR, then Retry"
                 )),

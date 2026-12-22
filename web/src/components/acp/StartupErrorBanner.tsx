@@ -25,10 +25,13 @@ const RETRY = (
 // Matches STOP_FENCE_MESSAGE in src/server/acp_reconciler/mod.rs
 const STOP_FENCE = /\(aoe acp stop\)/;
 
+/** The Daemon's repair line; a cause stored before it carried one names core's copy. */
+const repairCommand = (adapter: string, repair?: string) => repair ?? `aoe acp doctor --fix --adapter ${adapter}`;
+
 /** Copy for the failures a reinstall won't fix, keyed off the message text. */
 /** The fix for each `adapter_unavailable` reason; none of them is an npm install. */
-function unavailableRemediation(adapter: string, reason: AdapterUnavailableReason) {
-  const doctor = <Code>aoe acp doctor --fix --adapter {adapter}</Code>;
+function unavailableRemediation(adapter: string, reason: AdapterUnavailableReason, repair?: string) {
+  const doctor = <Code>{repairCommand(adapter, repair)}</Code>;
   switch (reason) {
     case "auto_install_off":
       return (
@@ -239,10 +242,10 @@ export function StartupErrorBanner({
     ) : cause?.kind === "adapter_setup_failed" ? (
       <>
         AoE couldn't install its copy of <Code>{cause.adapter}</Code>. Retry; if it fails again, run{" "}
-        <Code>aoe acp doctor --fix --adapter {cause.adapter}</Code> where the Daemon runs.
+        <Code>{repairCommand(cause.adapter, cause.repair)}</Code> where the Daemon runs.
       </>
     ) : cause?.kind === "adapter_unavailable" ? (
-      unavailableRemediation(cause.adapter, cause.reason)
+      unavailableRemediation(cause.adapter, cause.reason, cause.repair)
     ) : null;
   const specific = loginCase
     ? null

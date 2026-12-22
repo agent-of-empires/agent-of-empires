@@ -1430,19 +1430,26 @@ pub(super) fn publish_rejection(err: &AcpError, mut publish: impl FnMut(Event)) 
             scheduled_wake: false,
         }),
         AcpError::AdapterUnavailable {
-            adapter, reason, ..
+            adapter,
+            reason,
+            repair,
+            ..
         } => publish(Event::AgentStartupError {
             message: err.to_string(),
             cause: Some(crate::acp::state::StartupCause::AdapterUnavailable {
                 adapter: adapter.clone(),
                 reason: *reason,
+                repair: repair.clone(),
             }),
             scheduled_wake: false,
         }),
-        AcpError::AdapterSetup { adapter, .. } => publish(Event::AgentStartupError {
+        AcpError::AdapterSetup {
+            adapter, repair, ..
+        } => publish(Event::AgentStartupError {
             message: err.to_string(),
             cause: Some(crate::acp::state::StartupCause::AdapterSetupFailed {
                 adapter: adapter.clone(),
+                repair: Some(repair.clone()),
             }),
             scheduled_wake: false,
         }),

@@ -79,9 +79,13 @@ fn host_pinned_adapter(config: &super::SpawnConfig) -> Option<crate::acp::adapte
     })
 }
 
-fn setup_error(adapter: &str, error: impl std::fmt::Display) -> super::AcpError {
+fn setup_error(
+    adapter: &crate::acp::adapters::AdapterRef,
+    error: impl std::fmt::Display,
+) -> super::AcpError {
     super::AcpError::AdapterSetup {
-        adapter: adapter.to_string(),
+        adapter: adapter.binary().to_string(),
+        repair: adapter.install_command(),
         message: error.to_string(),
     }
 }
@@ -119,7 +123,7 @@ pub fn derived_agent_cli_env(
                 agent: display_name.clone(),
                 message: error.to_string(),
             },
-            error => setup_error(adapter.binary(), error),
+            error => setup_error(&adapter, error),
         })?;
     if environment.iter().any(|(k, _)| *k == key) {
         return Ok(None);
@@ -165,7 +169,7 @@ pub async fn install_pinned_adapter(
 ) -> Result<(), super::AcpError> {
     const SETUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
     let binary = adapter.binary();
-    let app_dir = crate::session::get_app_dir().map_err(|e| setup_error(binary, e))?;
+    let app_dir = crate::session::get_app_dir().map_err(|e| setup_error(adapter, e))?;
     crate::acp::adapters::ensure(&app_dir, adapter, Some(SETUP_TIMEOUT))
         .await
         .map_err(|e| match e {
@@ -176,7 +180,7 @@ pub async fn install_pinned_adapter(
             }) if super::errors::node_overridden() => {
                 super::AcpError::node_override_too_old(binary)
             }
-            e => setup_error(binary, e),
+            e => setup_error(adapter, e),
         })
 }
 

@@ -4,6 +4,7 @@ import { cleanup, fireEvent, render, waitFor, within } from "@testing-library/re
 
 import type { AgentInstallInfo } from "../../../lib/api";
 import type { AcpWorkerState } from "../../../lib/types";
+import type { StartupCause } from "../../../lib/acpTypes";
 import { AgentProfileProvider } from "../../../lib/agentProfileContext";
 import type { AgentProfile } from "../../../lib/agentProfile";
 import { CLAUDE_PROFILE, CODEX_PROFILE, makeAgentProfile } from "../../../lib/__tests__/agentProfileFixtures";
@@ -72,8 +73,10 @@ function renderBanner({
   onRetryStarted,
   onRetryFailed,
   profile = CLAUDE_PROFILE,
+  cause = null,
 }: {
   profile?: AgentProfile;
+  cause?: StartupCause | null;
   message?: string;
   onSwitchToTerminal?: () => void;
   switchable?: boolean;
@@ -95,6 +98,7 @@ function renderBanner({
         restartEpoch={restartEpoch}
         onRetryStarted={onRetryStarted}
         onRetryFailed={onRetryFailed}
+        cause={cause}
         onSwitchToTerminal={switchable ? onSwitchToTerminal : undefined}
       />
     </AgentProfileProvider>,
@@ -277,6 +281,17 @@ describe("StartupErrorBanner cause", () => {
     await findByTestId("startup-error-banner-command");
     expect(queryByTestId("startup-error-banner-cause")?.textContent ?? null).toBe(shown);
     expect(container.textContent!.split("runner closed before Hello")).toHaveLength(2);
+  });
+
+  // A plugin adapter may share a bundled binary's name; only the qualified id selects it.
+  const repair = "aoe acp doctor --fix --adapter acme:claude-agent-acp";
+  it.each<StartupCause>([
+    { kind: "adapter_unavailable", adapter: "claude-agent-acp", reason: "auto_install_off", repair },
+    { kind: "adapter_setup_failed", adapter: "claude-agent-acp", repair },
+  ])("names the Daemon's repair line: $kind", (cause) => {
+    stubApi({ info: json(claude()) });
+    const { container } = renderBanner({ cause });
+    expect(container.textContent).toContain(repair);
   });
 });
 
