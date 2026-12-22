@@ -6,7 +6,7 @@ import type { PluginPage, SpeechStatus } from "../../../lib/api";
 import type { ResolvedTheme } from "../../../lib/theme";
 import { setResolvedTheme } from "../../../lib/theme";
 import { setHeaderPageSlot } from "../../../lib/headerSlot";
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { PluginPageView } from "../PluginPageView";
 import { feedDrawerSwipe, useDrawerSwipe } from "../../../hooks/useDrawerSwipe";
 import { mayHaveSoftKeyboard } from "../../../lib/editingFocus";
@@ -764,7 +764,7 @@ describe("PluginPageView", () => {
       let turn!: (readOnly: boolean) => void;
       const Turning = () => {
         const [readOnly, set] = useState(false);
-        turn = set;
+        useEffect(() => void (turn = set), []);
         return <Host readOnly={readOnly} />;
       };
       const { port } = await readyFrame(<Turning />);
