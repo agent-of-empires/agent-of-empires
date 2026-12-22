@@ -803,14 +803,16 @@ const REMOVAL_AFTER_POST_WAIT_MS = 2 * WRITE_RECEIPT_DEADLINE_MS;
 /**
  * The removal the user asked for while the POST was out. It is never withdrawn: one that got no
  * answer may still run, and without it the row would be delivered. It is sent again under the same token,
- * which repeats the answer of one that ran, until one takes the row, one is refused or all have failed.
- * The first stays open for a late answer; each later one ends when the next is sent.
+ * which repeats the answer of one that ran, until one takes the row or all have failed. After a refusal none
+ * is sent, but one still open may take the row. The first stays open for a late answer; each later one ends when
+ * the next is sent.
  */
 async function removeAfterPost(sessionId: string, id: string): Promise<RemovalAnswer> {
   const removal = newRandomId();
   const requests: Promise<RemovalAnswer>[] = [];
   let open = 0;
   let unanswered = false;
+  let refused = false;
   let settle!: (answer: RemovalAnswer) => void;
   const settled = new Promise<RemovalAnswer>((resolve) => (settle = resolve));
   const send = async (signal?: AbortSignal) => {
@@ -820,8 +822,9 @@ async function removeAfterPost(sessionId: string, id: string): Promise<RemovalAn
     const answer = await request;
     open -= 1;
     unanswered ||= answer === "unanswered";
-    // One without an answer may still run, so the others failing settles nothing.
-    if (tookRow(answer) || answer === "refused" || (open === 0 && !unanswered)) settle(answer);
+    refused ||= answer === "refused";
+    // One without an answer may still run, so the others failing settles nothing while more can be sent.
+    if (tookRow(answer) || (open === 0 && (refused || !unanswered))) settle(answer);
   };
   let last: AbortController | undefined;
   for (let attempt = 0; ; attempt++) {
@@ -831,7 +834,7 @@ async function removeAfterPost(sessionId: string, id: string): Promise<RemovalAn
     last = next;
     const wait = QUEUE_LIST_RETRY_MS[Math.min(attempt, QUEUE_LIST_RETRY_MS.length - 1)]!;
     await beforeDeadline(Promise.race([settled, sent]), WRITE_RECEIPT_DEADLINE_MS);
-    const answer = await beforeDeadline(settled, wait);
+    const answer = (await beforeDeadline(settled, wait)) ?? (refused ? await settled : undefined);
     if (answer === undefined) continue;
     last?.abort();
     if (answer === "gone" && attempt > 0) {
@@ -844,7 +847,7 @@ async function removeAfterPost(sessionId: string, id: string): Promise<RemovalAn
 
 /**
  * Settles unanswered DELETEs by their own late answer or by keep, whichever is definite first.
- * "failed": the Daemon has no keep, and all of them ended without taking the row.
+ * "failed": the Daemon has no keep, and all of them ended without its word that one took the row.
  */
 async function settleUnanswered(
   sessionId: string,
@@ -1368,10 +1371,18 @@ export function useAcpSession(
           // Withdraw every DELETE sent, so none can remove an edit made once this settles.
           const late = async () => {
             let outcome = await settleUnanswered(sessionId, id, removals, requests);
-            // With no keep to ask, a first DELETE that fails late still gets its second one.
-            if (outcome === "failed" && requests.length === 1) {
-              const second = await removeServerQueuedPrompt(sessionId, id);
-              if (tookRow(second)) outcome = second;
+            if (outcome === "failed") {
+              // With no keep to ask, a first DELETE that fails late still gets its second one.
+              let answer = await (requests.length === 1 ? removeServerQueuedPrompt(sessionId, id) : requests.at(-1)!);
+              if (tookRow(answer)) outcome = answer;
+              // One that lost its answer may be waiting its turn at the Daemon. A DELETE of no row waits behind it
+              // and, sent this late, takes no edit made elsewhere.
+              for (let attempt = 0; answer === "unanswered"; attempt++) {
+                const wait = QUEUE_LIST_RETRY_MS[Math.min(attempt, QUEUE_LIST_RETRY_MS.length - 1)];
+                await new Promise((resolve) => setTimeout(resolve, wait));
+                answer = await removeServerQueuedPrompt(sessionId, newRandomId());
+                if (answer !== "unanswered") refreshQueue();
+              }
             }
             if (!tookRow(outcome)) return;
             bumpQueueMutations();

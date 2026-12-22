@@ -3957,6 +3957,55 @@ describe("server queue", () => {
     hook.unmount();
   });
 
+  it.each([
+    ["takes the row", "ok", []],
+    ["fails", 500, ["run the tests"]],
+  ] as const)("keeps watching the first DELETE after a refused retry, until it %s", async (_, end, left) => {
+    const landing = Promise.withResolvers<void>();
+    const { hook, sending, id, deletes } = await removedDuringPost(`sess-after-post-refused-${end}`, () => {
+      queueRemovalHeld = landing.promise;
+    });
+    queueRemovalHeld = null;
+    queueRemovalReplies = [403, end];
+    await act(() => vi.advanceTimersByTimeAsync(10 * WRITE_RECEIPT_DEADLINE_MS));
+    await flushAsync();
+    expect(deletes()).toHaveLength(4);
+    expect((await sending).kind).not.toBe("refused");
+    expect(hook.result.current.state.unresolvedRemovals).toEqual([id]);
+
+    await act(async () => landing.resolve());
+    await flushAsync();
+    expect([...serverQueue.values()].map((q) => q.text)).toEqual(left);
+    expect(hook.result.current.state.unresolvedRemovals).toEqual([]);
+    hook.unmount();
+  });
+
+  it.each([
+    ["took nothing, and another device edited the row", false],
+    ["took the row", true],
+  ])("without a keep route, holds a row until the Daemon answers past DELETEs whose loss %s", async (_, taken) => {
+    vi.useFakeTimers();
+    serverQueue.set("q1", row("q1", "first"));
+    const hook = await openSession(`sess-remove-no-keep-network-${taken}`);
+    noKeepRoute = true;
+    queueRemovalOffline = true;
+    await act(async () => hook.result.current.removeQueuedPrompt("q1"));
+    await act(() => vi.advanceTimersByTimeAsync(3_000));
+    await flushAsync();
+    expect(hook.result.current.state.unresolvedRemovals).toEqual(["q1"]);
+    expect(hook.result.current.state.queuedPrompts.map((q) => q.id)).toEqual(["q1"]);
+
+    if (taken) serverQueue.delete("q1");
+    else serverQueue.get("q1")!.text = "edited on the phone";
+    queueRemovalOffline = false;
+    await act(() => vi.advanceTimersByTimeAsync(5_000));
+    await flushAsync();
+    expect(hook.result.current.state.unresolvedRemovals).toEqual([]);
+    expect(hook.result.current.state.queuedPrompts.map((q) => q.text)).toEqual(taken ? [] : ["edited on the phone"]);
+    expect(serverQueue.has("q1")).toBe(!taken);
+    hook.unmount();
+  });
+
   it("holds edits after a removal whose connections were lost, until keep withdraws it", async () => {
     serverQueue.set("q1", row("q1", "first"));
     const hook = await openSession("sess-remove-network");
