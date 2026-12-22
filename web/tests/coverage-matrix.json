@@ -682,7 +682,7 @@
         "web/src/lib/speechWorklet.js",
         "web/src/components/TerminalComposeSheet.tsx"
       ],
-      "notes": "The compose sheet's microphone writes a draft at the caret after each pause, also about every second where the Daemon's live_drafts allows it (an own Speech server), and the final text replaces it. No sound leaves before the provider is known; if it stays unknown, only Try again asks again. A switch to another provider ends the recording: the new one gets only the sound without text, at Try again. A new address for an own server applies at once. A cloud provider hears each second once: at Stop it gets only the rest, and the final text waits for a piece still out and sends a failed one again. Cancel brings the old text back. Send waits for the final text, which dictation never sends by itself. A failed final text keeps the draft and offers Try again, which replaces only that draft and goes away once it is edited. A sound input that never starts ends with a message, and a tap cancels the opening. After Cancel, also while the final text comes, no request starts, and a password prompt ends dictation and hides the microphone. Cancel during Try again keeps edits made after the failure, also after a failure that wrote nothing. A Session switch that hides a kept terminal ends its dictation. A late dictation write leaves a newer draft another tab stored and keeps its own text until a reload, through later saves from that tab, and Undo of its discard brings that text back over theirs. An edit dictation took back never makes the draft look like another tab's. At Stop failed pieces go again one at a time."
+      "notes": "The compose sheet's microphone writes a draft at the caret after each pause, also about every second where the Daemon's live_drafts allows it (an own Speech server), and the final text replaces it. No sound leaves before the provider is known; if it stays unknown, only Try again asks again. A switch to another provider ends the recording: the new one gets only the sound without text, at Try again. A new address for an own server applies at once. A cloud provider hears each second once: at Stop it gets only the rest, and the final text waits for a piece still out and sends a failed one again. Cancel brings the old text back. Send waits for the final text, which dictation never sends by itself. A failed final text keeps the draft and offers Try again, which replaces only that draft and goes away once it is edited. An open microphone that gives no sound, or only zeros, as an iPhone's can after its first permission or a time in the background, is opened anew once by itself, when the page is in sight; without sound after that it ends with a message and Try again, which records anew. A tap cancels the opening. After Cancel, also while the final text comes, no request starts, and a password prompt ends dictation and hides the microphone. Cancel during Try again keeps edits made after the failure, also after a failure that wrote nothing. A Session switch that hides a kept terminal ends its dictation. A late dictation write leaves a newer draft another tab stored and keeps its own text until a reload, through later saves from that tab, and Undo of its discard brings that text back over theirs. An edit dictation took back never makes the draft look like another tab's. At Stop failed pieces go again one at a time."
     },
     {
       "id": "terminal.compose-and-keys",
@@ -708,6 +708,9 @@
         "web/src/components/live-terminal/ForwardScrollbar.tsx",
         "web/src/lib/forwardScrollbar.ts",
         "web/src/components/TerminalComposeSheet.tsx",
+        "web/src/components/MessageField.tsx",
+        "web/src/components/messageFieldClasses.ts",
+        "web/src/components/SendButton.tsx",
         "web/src/components/live-terminal/useTerminalInput.ts",
         "web/src/lib/terminalComposeDrafts.ts",
         "web/src/hooks/useSwipeToClose.ts",
@@ -2432,12 +2435,16 @@
       "id": "settings.sandbox-runtime-status",
       "kind": "vitest",
       "risk": "low",
-      "specs": ["src/components/settings/__tests__/sandboxRuntimeStatus.test.ts"],
+      "specs": [
+        "src/components/settings/__tests__/sandboxRuntimeStatus.test.ts",
+        "src/components/__tests__/SettingsView.sandboxRuntime.test.tsx"
+      ],
       "components": [
+        "web/src/components/SettingsView.tsx",
         "web/src/components/settings/RuntimeStatus.tsx",
         "web/src/components/settings/sandboxRuntimeStatus.ts"
       ],
-      "notes": "Settings > Sandbox reads /api/docker/status on opening the page and again after the Container runtime picker saves, and shows Running, Not running or Not installed before the picker, with what to do under the row when it isn't running. A Daemon whose answer has no installed field shows nothing."
+      "notes": "Settings > Sandbox reads /api/docker/status on opening the page and again after the Container runtime picker saves, and again when a fetch confirms an uncertain save, and shows Running, Not running, Not installed or Couldn't check before the picker, with what to do under the row when it isn't running. A Daemon whose answer has no installed field shows nothing."
     },
     {
       "id": "wizard.pull-latest-image",

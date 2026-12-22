@@ -408,6 +408,15 @@ fn slice_line_columns(line: &ratatui::text::Line, from: u16, to_excl: u16, width
 
 const PAGE_STEP: u16 = 10;
 
+pub(super) fn reply_error_dialog(error: &anyhow::Error) -> InfoDialog {
+    let title = if error.is::<crate::plugin::agent_integration::ReplyNotWoken>() {
+        "Agent Not Woken"
+    } else {
+        "Response Not Sent"
+    };
+    InfoDialog::new(title, &error.to_string())
+}
+
 impl HomeView {
     pub(in crate::tui) fn selected_is_trashed(&self) -> bool {
         self.selected_session
@@ -3436,8 +3445,7 @@ impl HomeView {
                             if let Err(error) = crate::plugin::agent_integration::respond(
                                 instance, &snapshot, response,
                             ) {
-                                self.info_dialog =
-                                    Some(InfoDialog::new("Response Not Sent", &error.to_string()));
+                                self.info_dialog = Some(reply_error_dialog(&error));
                             }
                         } else {
                             self.info_dialog = Some(InfoDialog::new(
@@ -3497,10 +3505,7 @@ impl HomeView {
                                 if let Err(error) = crate::plugin::agent_integration::respond(
                                     instance, &snapshot, response,
                                 ) {
-                                    self.info_dialog = Some(InfoDialog::new(
-                                        "Response Not Sent",
-                                        &error.to_string(),
-                                    ));
+                                    self.info_dialog = Some(reply_error_dialog(&error));
                                 }
                             }
                         }

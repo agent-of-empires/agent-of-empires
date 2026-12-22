@@ -4,6 +4,7 @@ const DOT: Record<RuntimeState, string> = {
   running: "bg-status-running",
   stopped: "bg-status-warning",
   missing: "bg-text-dim",
+  unknown: "bg-text-dim",
 };
 
 export function RuntimeStatusBadge({ state, label }: { state: RuntimeState; label: string }) {

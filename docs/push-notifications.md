@@ -18,6 +18,8 @@ When a notification fires while a focus-mode dashboard window is foregrounded fo
 
 A plugin with the `notifications` capability can send notifications too, for example when it has a question for you. The title starts with the plugin's name. Tapping one opens the page it is about, and a newer one about the same thing replaces it. They follow the same rule as status notifications while you are using aoe, unless the plugin sends a message without a toast: that one comes as a system notification even then. A plugin is limited to 10 in 10 minutes.
 
+On Apple devices a plugin's link is sent with declarative Web Push fields, which iOS 18.4+ can open itself, even after the app was in the background for a long time and where a tap no longer reaches the service worker. iOS 16.4 to 18.3, and workers that still receive the payload, keep the worker's tap handling and use the legacy top-level fields sent alongside them. Other platforms keep the worker's payload.
+
 To silence one plugin, turn it off under Settings, Notifications, *Notifications from plugins*. This applies at once, and the plugin's toasts in the dashboard still show. In the TUI and the config file the setting is the list of silenced plugin ids, `web.notify_muted_plugins`. Nothing is sent in read-only or CityHall mode.
 
 ## A stable HTTPS origin first
