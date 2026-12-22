@@ -28,7 +28,7 @@ import {
 } from "../../lib/acpTypes";
 import { highlightSnippet } from "../../lib/snippetHighlighter";
 import { AgentProfileProvider } from "../../lib/agentProfileContext";
-import { profileFor } from "../../lib/__tests__/agentProfileFixtures";
+import { makeAgentProfile, profileFor } from "../../lib/__tests__/agentProfileFixtures";
 import type { FileRef, FileRefSession } from "../../lib/fileRef";
 import { AcpFileRefContext } from "./AcpFileRefContext";
 import { BackgroundAgentsContext } from "./backgroundAgentsContext";
@@ -953,6 +953,16 @@ describe("AdvisorToolCard", () => {
     toggle();
     expect(text()).toContain(shown);
     if (shown !== reply) expect(text()).not.toContain(reply);
+  });
+
+  it("yields to a card the profile declares for a tool named advisor", () => {
+    const profile = makeAgentProfile({ card_aliases: { execute: ["advisor"] } });
+    const { container } = render(
+      <AgentProfileProvider profile={profile}>
+        <ToolCard tool={advisor} result={makeCompletion({ text: "Check the migration order first." })} />
+      </AgentProfileProvider>,
+    );
+    expect(container.textContent).not.toContain("Advisor");
   });
 
   it("shows the advisor's real arguments next to the reply, without aoe bookkeeping keys", () => {

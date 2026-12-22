@@ -92,10 +92,11 @@ function renderToolCard(tool: ToolCall, result: ActivityRow | undefined, profile
   if (todos.isTodoWrite) return <TodoUpdateCard tool={tool} result={result} todos={todos.todos} />;
   if (classifyWorkflow(tool, profile)) return <WorkflowToolCard tool={tool} result={result} />;
   if (tool.kind === "other" && tool.tool_presentation) return <PresentedToolCard tool={tool} result={result} />;
-  if (classifyAdvisor(tool)) return <AdvisorToolCard tool={tool} result={result} />;
   const { kind, provenance } = reclassifyBash(tool);
   const effectiveKind = resolveEffectiveKind(tool, kind, profile);
   if (effectiveKind === "search") return <SearchToolCard tool={tool} result={result} provenance={provenance} />;
+  // Last resort: a declared card alias for a tool named `advisor` wins.
+  if (effectiveKind === kind && classifyAdvisor(tool)) return <AdvisorToolCard tool={tool} result={result} />;
   const Card = Object.hasOwn(KIND_CARDS, effectiveKind) ? KIND_CARDS[effectiveKind]! : GenericToolCard;
   return <Card tool={tool} result={result} />;
 }
