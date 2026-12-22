@@ -598,13 +598,16 @@ pub fn install(
 
 /// Install `adapter` from its plugin's `package_dir`. The inputs are read once, must
 /// validate against the pin and hash to `expected_digest` (the inputs digest the plugin's
-/// grant approved), and npm installs those same bytes, staged under the data dir.
+/// grant approved), and npm installs those same bytes, staged under the data dir. The
+/// version publishes only while `approved_now`, read under the install lock, still
+/// returns `expected_digest`.
 pub fn install_plugin(
     app_dir: &Path,
     node: &ResolvedNode,
     adapter: &PluginAdapter,
     expected_digest: &str,
     timeout: Option<std::time::Duration>,
+    approved_now: impl Fn() -> Option<String>,
 ) -> Result<(), AdapterError> {
     sweep_orphaned_plugin_adapters(app_dir);
     let inputs = adapter_lock::read_inputs(&adapter.plugin_dir, &adapter.package_dir)?;
@@ -643,9 +646,32 @@ pub fn install_plugin(
         node,
         timeout,
         || adapter.package_bin(&final_dir).is_ok(),
-        |staged| adapter.package_bin(staged).map(drop),
+        |staged| {
+            adapter.package_bin(staged)?;
+            // An update, rollback or uninstall since the caller read the grant.
+            if approved_now().as_deref() != Some(expected_digest) {
+                return Err(AdapterError::LockMismatch(
+                    "the plugin's approval changed during the install".into(),
+                ));
+            }
+            Ok(())
+        },
     )?;
     Ok(())
+}
+
+/// The adapter digest `plugin_id`'s grant in config approves for `agent_id` now. Read from
+/// disk, not the registry snapshot, since another process may have updated the plugin.
+fn approved_digest(plugin_id: &str, agent_id: &str) -> Option<String> {
+    let config = crate::session::Config::load().ok()?;
+    let grant = config.plugins.get(plugin_id)?.grant.as_ref()?;
+    grant.adapter_digests.get(agent_id).cloned()
+}
+
+/// Whether config still lists `plugin_id`. An update moves its tree aside first; an
+/// unreadable config counts as listed.
+fn plugin_is_listed(plugin_id: &str) -> bool {
+    crate::session::Config::load().map_or(true, |config| config.plugins.contains_key(plugin_id))
 }
 
 /// One version of an adapter to build from `files`, staged side by side.
@@ -833,7 +859,9 @@ pub async fn ensure(
         // Checked above; an empty digest matches no inputs.
         AdapterRef::Plugin(plugin) => {
             let granted = plugin.granted_digest.as_deref().unwrap_or_default();
-            install_plugin(&dir, &node, plugin, granted, timeout)
+            install_plugin(&dir, &node, plugin, granted, timeout, || {
+                approved_digest(&plugin.plugin_id, &plugin.agent_id)
+            })
         }
     })
     .await
@@ -1059,7 +1087,8 @@ pub fn remove_plugin_adapters(app_dir: &Path, plugin_id: &str) {
     remove_plugin_adapters_inner(app_dir, plugin_id, true);
 }
 
-/// With `wait` false, a binary dir whose install lock is held is skipped for a later sweep.
+/// With `wait` false (the orphan sweep), a binary dir is skipped when its install lock is
+/// held or, once the lock is taken, config lists the plugin again.
 fn remove_plugin_adapters_inner(app_dir: &Path, plugin_id: &str, wait: bool) {
     let Some(root) = plugin_adapters_dir(app_dir, plugin_id) else {
         return;
@@ -1087,7 +1116,10 @@ fn remove_plugin_adapters_inner(app_dir: &Path, plugin_id: &str, wait: bool) {
                 } else {
                     install_lock.try_lock().is_ok()
                 };
-                if !locked || clean_locked_binary_dir(&parent, &install_lock) {
+                if !locked
+                    || (!wait && plugin_is_listed(plugin_id))
+                    || clean_locked_binary_dir(&parent, &install_lock)
+                {
                     break;
                 }
             }
@@ -1374,7 +1406,9 @@ mod tests {
                 true => "0".repeat(64),
                 false => adapter_lock::inputs_digest(&inputs),
             };
-            let result = install_plugin(&app, &node, &adapter, &digest, None);
+            let result = install_plugin(&app, &node, &adapter, &digest, None, || {
+                Some(digest.clone())
+            });
             let refused = match label {
                 "install script" => matches!(result, Err(AdapterError::NeedsInstallScript(_))),
                 _ => matches!(result, Err(AdapterError::LockMismatch(_))),
@@ -1445,8 +1479,8 @@ mod tests {
         dirs
     }
 
-    /// An approved lock installs the pinned package's own bin, and a later approved lock
-    /// replaces the old version dir.
+    /// An approved lock installs the pinned package's own bin, a later approved lock
+    /// replaces the old version dir, and a lock no longer the current grant publishes nothing.
     #[cfg(unix)]
     #[test]
     fn a_plugin_install_succeeds_and_upgrades_on_a_lock_change() {
@@ -1487,26 +1521,46 @@ mod tests {
             agent_cli: None,
             granted_digest: None,
         };
-        let mut install_with = |integrity: &str| {
+        let write_lock = |integrity: &str| {
             let lock = serde_json::json!({"lockfileVersion": 3, "packages": {
                 "": {"dependencies": {"up": "1.0.0"}},
                 "node_modules/up": {"version": "1.0.0", "integrity": integrity, "bin": {"up": "dist/x.js"},
                     "resolved": "https://registry.npmjs.org/up/-/up-1.0.0.tgz"}}});
             std::fs::write(pkg_dir.join("package-lock.json"), lock.to_string()).unwrap();
-            let inputs = adapter_lock::read_inputs(&plugin_dir, "adapter").unwrap();
-            let digest = adapter_lock::inputs_digest(&inputs);
-            install_plugin(&app, &node, &adapter, &digest, None).unwrap();
-            adapter.granted_digest = Some(digest);
+            adapter_lock::inputs_digest(&adapter_lock::read_inputs(&plugin_dir, "adapter").unwrap())
+        };
+        let mut install_with = |integrity: &str| {
+            let digest = write_lock(integrity);
+            install_plugin(&app, &node, &adapter, &digest, None, || {
+                Some(digest.clone())
+            })
+            .unwrap();
+            adapter.granted_digest = Some(digest.clone());
             let bin = adapter.installed_bin(&app).expect("installed");
             assert!(bin.ends_with("dist/x.js"));
-            adapter.parent(&app).unwrap()
+            (adapter.parent(&app).unwrap(), digest)
         };
-        let parent = install_with("sha512-a");
+        let (parent, _) = install_with("sha512-a");
         let first = adapter_dirs(&parent);
-        install_with("sha512-b");
+        let (_, current) = install_with("sha512-b");
         let second = adapter_dirs(&parent);
         assert_eq!((first.len(), second.len()), (1, 1));
         assert_ne!(first, second, "the old version dir was not replaced");
+
+        // A stale approval snapshot: the inputs match it, but the grant has moved on.
+        let stale = write_lock("sha512-c");
+        let result = install_plugin(&app, &node, &adapter, &stale, None, || {
+            Some(current.clone())
+        });
+        assert!(
+            matches!(result, Err(AdapterError::LockMismatch(_))),
+            "{result:?}"
+        );
+        assert_eq!(
+            adapter_dirs(&parent),
+            second,
+            "the current version must stay"
+        );
     }
 
     /// A bounded install kills npm's whole process group past its timeout, a lifecycle
@@ -1676,7 +1730,8 @@ mod tests {
         assert!(parent.exists());
     }
 
-    /// The sweep clears an uninstalled plugin's leftover install and keeps an installed one's.
+    /// The sweep clears an uninstalled plugin's leftover install and keeps an installed one's,
+    /// and one whose tree an update moved aside while config still lists it.
     #[test]
     #[serial_test::serial]
     fn sweep_removes_adapters_of_uninstalled_plugins_only() {
@@ -1694,8 +1749,12 @@ mod tests {
             std::fs::write(parent.join(".install.lock"), b"").unwrap();
             dir
         };
-        let (orphan, kept) = (version("gone"), version("here"));
+        let (orphan, kept, updating) = (version("gone"), version("here"), version("updating"));
         std::fs::create_dir_all(crate::plugin::plugins_dir_in(&app_dir).join("here")).unwrap();
+        crate::session::update_config(|config| {
+            config.plugins.insert("updating".into(), Default::default())
+        })
+        .unwrap();
         let lease = hold_version_lease(&orphan).unwrap();
 
         sweep_orphaned_plugin_adapters(&app_dir);
@@ -1703,7 +1762,7 @@ mod tests {
 
         drop(lease);
         sweep_orphaned_plugin_adapters(&app_dir);
-        assert!(!orphan.exists() && kept.exists());
+        assert!(!orphan.exists() && kept.exists() && updating.exists());
     }
 
     /// The best-effort sweep skips a binary dir whose install lock is held instead of
