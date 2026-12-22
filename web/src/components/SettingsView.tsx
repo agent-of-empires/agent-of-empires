@@ -565,11 +565,18 @@ export function SettingsView({
         const patch = { [section]: { [field]: toSave } };
         return cityhall ? updateProfileSettings(selectedProfile, patch) : updateSettings(patch, selectedProfile);
       };
-      // The login row re-reads once the credential mode is on the server: when the save commits, or when a fetch confirms an uncertain one.
-      const credential = section === "sandbox" && field === "shared_credential";
-      const reread = () => setCredentialSaves((n) => n + 1);
-      return saveField(selectedProfile, section, field, value, send, 0, credential ? reread : undefined).then((ok) => {
-        if (ok && credential) reread();
+      // The login row and the runtime badge re-read once the change is on the server: when the save commits, or when
+      // a fetch confirms an uncertain one.
+      const reread =
+        section !== "sandbox"
+          ? undefined
+          : field === "shared_credential"
+            ? () => setCredentialSaves((n) => n + 1)
+            : field === "container_runtime"
+              ? () => setRuntimeSaves((n) => n + 1)
+              : undefined;
+      return saveField(selectedProfile, section, field, value, send, 0, reread).then((ok) => {
+        if (ok) reread?.();
         return ok;
       });
     },
@@ -825,14 +832,9 @@ export function SettingsView({
               values={sandbox}
               onSaveField={sendSave}
               advancedSubtitle="Resource limits, custom instructions, environment, volumes, and ports."
-              onAfterSave={(d) => {
-                if (d.field === "container_runtime") setRuntimeSaves((n) => n + 1);
+              beside={{
+                container_runtime: runtime ? <RuntimeStatusBadge state={runtime.state} label={runtime.label} /> : null,
               }}
-              beside={
-                runtime
-                  ? { container_runtime: <RuntimeStatusBadge state={runtime.state} label={runtime.label} /> }
-                  : undefined
-              }
               notes={runtime?.hint ? { container_runtime: () => <RuntimeHintText hint={runtime.hint!} /> } : undefined}
             />
           </>

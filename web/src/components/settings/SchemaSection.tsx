@@ -37,7 +37,8 @@ interface Props {
   restartAbove?: string;
   /** The id of the "Same for every Profile" tag on the section heading above, which open rows leave off. */
   sharedAbove?: string;
-  /** Shown before a field's control, such as the state of what it picks. */
+  /** Shown before a field's control, such as the state of what it picks. A key with a null node keeps the control
+   *  in place, so it is not remounted when the node arrives. */
   beside?: Partial<Record<string, ReactNode>>;
 }
 
@@ -286,7 +287,7 @@ export function SchemaSection({
           sharedAbove={open ? sharedAbove : undefined}
         >
           {(row) =>
-            beside?.[d.field] ? (
+            beside && d.field in beside ? (
               <div className="flex items-center gap-2.5">
                 {beside[d.field]}
                 <div className="min-w-0 flex-1">{node(row)}</div>
