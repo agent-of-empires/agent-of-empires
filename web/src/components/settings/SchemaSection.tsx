@@ -84,6 +84,8 @@ function placement(d: SettingsFieldDescriptor): ControlPlacement {
   switch (w.kind) {
     case "toggle":
       return "toggle";
+    case "number":
+      return "number";
     case "list":
     case "object_list":
       return "block";

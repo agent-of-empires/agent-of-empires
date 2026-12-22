@@ -28,8 +28,10 @@ describe("StructuredViewDisplaySettings localStorage contract", () => {
 
     const limit = getByLabelText("Conversation keep-alive limit");
     fireEvent.change(limit, { target: { value: "4" } });
+    fireEvent.blur(limit);
     expect(readStored().maxPersistentStructuredViews).toBe(4);
     fireEvent.change(limit, { target: { value: "99" } });
+    fireEvent.blur(limit);
     expect(readStored().maxPersistentStructuredViews).toBe(5);
   });
 

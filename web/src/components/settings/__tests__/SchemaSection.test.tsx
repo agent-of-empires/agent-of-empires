@@ -2,6 +2,7 @@
 
 import { describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen } from "@testing-library/react";
+import { CONTROL_CLASS } from "../rowLabel";
 import { SchemaSection } from "../SchemaSection";
 import type { SettingsFieldDescriptor } from "../../../lib/types";
 
@@ -72,15 +73,16 @@ describe("SchemaSection", () => {
   });
 
   it.each([
-    ["text", "old", ["first", "second", "third"], ["first", "second", "third"]],
-    ["number", 1, ["2", "3", "4"], [2, 3, 4]],
+    ["text", "old", ["first", "second", "third"], ["first", "second", "third"], "inline"],
+    ["number", 1, ["2", "3", "4"], [2, 3, 4], "number"],
   ] as const)(
     "keeps typing in a %s field after Enter, and saves it on the next Enter or on blur",
-    (kind, saved, typed, sent) => {
+    (kind, saved, typed, sent, cell) => {
       const { container, onSaveField } = mount([descriptor({ field: "image", label: "Image", widget: { kind } })], {
         image: saved,
       });
       const input = container.querySelector("input")!;
+      expect(input.parentElement!.className).toBe(CONTROL_CLASS[cell]);
       fireEvent.focus(input);
       typed.forEach((value, i) => {
         fireEvent.change(input, { target: { value } });

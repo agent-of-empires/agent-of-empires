@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 
 import { useWebSettings } from "../../hooks/useWebSettings";
-import { ToggleField } from "./FormFields";
+import { ToggleRow } from "./FormFields";
 import { MOBILE_KEYS_ROW } from "./settingsSearchRows";
 import {
   DEFAULT_TOOLBAR_KEYS,
@@ -51,8 +51,8 @@ export function MobileKeysSettings() {
   const full = keys.length >= MAX_TOOLBAR_KEYS;
 
   return (
-    <div className="space-y-3">
-      <div>
+    <>
+      <div className="py-3">
         <div className="flex items-center justify-between gap-3">
           <div className={FIELD_LABEL} data-settings-anchor={MOBILE_KEYS_ROW.id}>
             {MOBILE_KEYS_ROW.label}
@@ -108,12 +108,12 @@ export function MobileKeysSettings() {
         )}
       </div>
 
-      <ToggleField
+      <ToggleRow
         label="Arrow joystick on mobile"
         description="Drag the pad to send arrow keys; drag further to repeat faster."
         checked={settings.showArrowJoystick}
         onChange={(v) => update({ showArrowJoystick: v })}
       />
-    </div>
+    </>
   );
 }

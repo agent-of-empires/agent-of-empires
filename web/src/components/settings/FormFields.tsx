@@ -2,6 +2,7 @@ import { useId, useState, type ReactNode } from "react";
 import { CARD, FIELD_DESCRIPTION, FIELD_LABEL, INPUT } from "../../lib/surfaces";
 
 import { rowGroupProps, rowInputProps, type RowLabel } from "./rowLabel";
+import { PlainRow } from "./SettingRow";
 import { isImeComposing } from "../../lib/ime";
 
 // INPUT carries focus and placeholder styling itself.
@@ -298,9 +299,51 @@ export function NumberField({
         }}
         min={min}
         max={max}
-        className={`${CONTROL} ${FOCUS}`}
+        className={`${CONTROL} ${FOCUS} text-right tabular-nums`}
       />
     </FieldShell>
+  );
+}
+
+/** An on/off preference in the row every Settings setting uses. */
+export function ToggleRow({
+  label,
+  description,
+  checked,
+  onChange,
+}: {
+  label: string;
+  description?: string;
+  checked: boolean;
+  onChange: (v: boolean) => void;
+}) {
+  return (
+    <PlainRow label={label} summary={description} placement="toggle">
+      {(row) => <ToggleField label={label} checked={checked} onChange={onChange} row={row} />}
+    </PlainRow>
+  );
+}
+
+/** A number preference in the row every Settings setting uses; it commits on blur or Enter. */
+export function NumberRow({
+  label,
+  description,
+  value,
+  onChange,
+  min,
+  max,
+}: {
+  label: string;
+  description?: string;
+  value: number;
+  onChange: (v: number) => void;
+  min?: number;
+  max?: number;
+}) {
+  return (
+    <PlainRow label={label} summary={description} placement="number">
+      {(row) => <NumberField label={label} value={value} onChange={onChange} min={min} max={max} row={row} />}
+    </PlainRow>
   );
 }
 

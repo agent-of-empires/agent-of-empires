@@ -21,7 +21,8 @@ const SCHEMA = [
     section: "acp",
     field: "auto_stop_idle_secs",
     label: "Stop Idle Structured view Sessions after",
-    widget: { kind: "number", min: 0 },
+    // A text control keeps the 240px cell these key-slot cases were measured against; a number's is 88px.
+    widget: { kind: "text" },
     web_tab: "defaults",
     summary: IDLE_SUMMARY,
   },
@@ -34,7 +35,7 @@ const SCHEMA = [
   web_write: { policy: "allow" },
   ...d,
 }));
-const SETTINGS = () => ({ session: {}, acp: { auto_stop_idle_secs: 3600 } });
+const SETTINGS = () => ({ session: {}, acp: { auto_stop_idle_secs: "1h" } });
 
 async function open(page: Page, tab: string, first: string) {
   await page.route("**/api/passkeys", (r) => r.fulfill({ json: [] }));

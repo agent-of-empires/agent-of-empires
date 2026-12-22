@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { CARD, CAPTION } from "../../lib/surfaces";
+import { CARD, CAPTION, INPUT, ROWS } from "../../lib/surfaces";
 
 import { useWebSettings } from "../../hooks/useWebSettings";
 import {
@@ -13,7 +13,9 @@ import {
   normalizeStructuredHistoryWindow,
 } from "../../lib/structuredHistoryWindow";
 import { FontSizeControl } from "./FontSizeControl";
-import { ToggleField } from "./FormFields";
+import { NumberRow, ToggleRow } from "./FormFields";
+import { rowInputProps } from "./rowLabel";
+import { PlainRow } from "./SettingRow";
 import { isImeComposing } from "../../lib/ime";
 
 /** Structured view display preferences, stored in `aoe-web-settings` (already clamped). */
@@ -31,50 +33,52 @@ export function StructuredViewDisplaySettings() {
   return (
     <div>
       <h3 className={CAPTION}>Conversation display</h3>
-      <div className={`${CARD} py-4 space-y-4`}>
-        <FontSizeControl
-          label="Mobile font size"
-          testIdPrefix="structured-mobile-font-size"
-          value={settings.structuredMobileFontSize}
-          onChange={(value) => update({ structuredMobileFontSize: value })}
-          description="Font size for Structured View conversation content on mobile devices. Separate from the terminal font size, and shared with your other browsers like the rest of the dashboard preferences."
-        />
-
-        <FontSizeControl
-          label="Desktop font size"
-          testIdPrefix="structured-desktop-font-size"
-          value={settings.structuredDesktopFontSize}
-          onChange={(value) => update({ structuredDesktopFontSize: value })}
-          description="Font size for Structured View conversation content on desktop devices. Separate from the terminal font size, and shared with your other browsers like the rest of the dashboard preferences."
-        />
-
-        <div>
-          <label
-            htmlFor="structured-history-window"
-            className="block text-[13px] md:text-body text-text-secondary mb-1"
-          >
-            Initial visible history (rows)
-          </label>
-          <p className="text-[11px] md:text-meta text-text-muted mb-2">
-            Rows shown when a session opens; older rows load on request. Applies the next time a session opens.
-          </p>
-          <input
-            id="structured-history-window"
-            type="number"
-            min={MIN_STRUCTURED_HISTORY_WINDOW}
-            max={MAX_STRUCTURED_HISTORY_WINDOW}
-            step={1}
-            value={historyDraft ?? settings.structuredHistoryWindow}
-            onChange={(e) => setHistoryDraft(e.target.value)}
-            onBlur={commitHistory}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && !isImeComposing(e)) commitHistory();
-            }}
-            className="bg-surface-800 border border-surface-700 rounded-md px-2 py-1 text-sm text-text-primary font-mono w-20 text-center"
+      <div className={`${CARD} ${ROWS}`}>
+        <div className="py-3">
+          <FontSizeControl
+            label="Mobile font size"
+            testIdPrefix="structured-mobile-font-size"
+            value={settings.structuredMobileFontSize}
+            onChange={(value) => update({ structuredMobileFontSize: value })}
+            description="Font size for Structured View conversation content on mobile devices. Separate from the terminal font size, and shared with your other browsers like the rest of the dashboard preferences."
           />
         </div>
 
-        <ToggleField
+        <div className="py-3">
+          <FontSizeControl
+            label="Desktop font size"
+            testIdPrefix="structured-desktop-font-size"
+            value={settings.structuredDesktopFontSize}
+            onChange={(value) => update({ structuredDesktopFontSize: value })}
+            description="Font size for Structured View conversation content on desktop devices. Separate from the terminal font size, and shared with your other browsers like the rest of the dashboard preferences."
+          />
+        </div>
+
+        {/* Its own input, not NumberField: an emptied field commits the default, not 0. */}
+        <PlainRow
+          label="Initial visible history (rows)"
+          summary="Rows shown when a session opens; older rows load on request. Applies the next time a session opens."
+          placement="number"
+        >
+          {(row) => (
+            <input
+              type="number"
+              {...rowInputProps(row)}
+              min={MIN_STRUCTURED_HISTORY_WINDOW}
+              max={MAX_STRUCTURED_HISTORY_WINDOW}
+              step={1}
+              value={historyDraft ?? settings.structuredHistoryWindow}
+              onChange={(e) => setHistoryDraft(e.target.value)}
+              onBlur={commitHistory}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !isImeComposing(e)) commitHistory();
+              }}
+              className={`${INPUT} text-right tabular-nums`}
+            />
+          )}
+        </PlainRow>
+
+        <ToggleRow
           label="Keep conversations alive (Beta)"
           description="Keep recently viewed structured views mounted so switching back is instant. Each one stays connected and uses more browser memory."
           checked={settings.persistentStructuredViews}
@@ -82,26 +86,13 @@ export function StructuredViewDisplaySettings() {
         />
 
         {settings.persistentStructuredViews && (
-          <div>
-            <label
-              htmlFor="persistent-structured-views-limit"
-              className="block text-[13px] md:text-body text-text-secondary mb-2"
-            >
-              Conversation keep-alive limit
-            </label>
-            <input
-              id="persistent-structured-views-limit"
-              type="number"
-              min={MIN_PERSISTENT_STRUCTURED_VIEWS}
-              max={MAX_PERSISTENT_STRUCTURED_VIEWS}
-              step={1}
-              value={settings.maxPersistentStructuredViews}
-              onChange={(e) =>
-                update({ maxPersistentStructuredViews: normalizePersistentStructuredViewLimit(Number(e.target.value)) })
-              }
-              className="bg-surface-800 border border-surface-700 rounded-md px-2 py-1 text-sm text-text-primary font-mono w-16 text-center"
-            />
-          </div>
+          <NumberRow
+            label="Conversation keep-alive limit"
+            value={settings.maxPersistentStructuredViews}
+            min={MIN_PERSISTENT_STRUCTURED_VIEWS}
+            max={MAX_PERSISTENT_STRUCTURED_VIEWS}
+            onChange={(v) => update({ maxPersistentStructuredViews: normalizePersistentStructuredViewLimit(v) })}
+          />
         )}
       </div>
     </div>

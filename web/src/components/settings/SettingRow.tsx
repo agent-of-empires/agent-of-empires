@@ -16,42 +16,36 @@ const KEY_SLOT =
 const KEY_OVER =
   "sm:pointer-fine:absolute sm:pointer-fine:inset-y-0 sm:pointer-fine:right-0 sm:pointer-fine:w-full sm:pointer-fine:min-w-[1.875rem] sm:pointer-fine:pointer-events-none sm:pointer-fine:opacity-0 sm:pointer-fine:group-hover:opacity-100 sm:pointer-fine:group-focus-within:opacity-100";
 
-/** A schema setting: label, tags and lock, its plain line, its copyable key, and the control. */
-export function SettingRow({
-  descriptor: d,
+/** A row's label, its plain line and the control, in the grid every Settings row shares. `meta` follows the label,
+ *  `after` takes the rest of its line, and `describedBy` adds ids from outside the row. */
+export function PlainRow({
+  label,
+  summary,
+  note,
   placement,
   group = false,
-  note,
-  restartAbove,
-  sharedAbove,
+  meta,
+  after,
+  describedBy: outside = [],
   children,
 }: {
-  descriptor: SettingsFieldDescriptor;
+  label: ReactNode;
+  summary?: ReactNode;
+  /** A line under the summary that describes the control too, such as a preview of its value. */
+  note?: ReactNode;
   placement: ControlPlacement;
   /** A composite control with no one element to focus: the row names it as a group instead of labelling it. */
   group?: boolean;
-  /** A line under the summary that describes the control too, such as a preview of its value. */
-  note?: ReactNode;
-  /** The id of the "Needs restart" tag on the section heading above; a row that needs a restart is described by
-   *  it instead of showing its own, and one that doesn't says "Applies now". */
-  restartAbove?: string;
-  /** The id of the "Same for every Profile" tag on the section heading above, which this row then leaves off. */
-  sharedAbove?: string;
+  meta?: ReactNode;
+  after?: ReactNode;
+  describedBy?: string[];
   children: (row: RowLabel) => ReactNode;
 }) {
   const id = useId();
-  const tags = settingTags(d, !!restartAbove, useContext(ProfilePageContext), !!sharedAbove);
-  const locked = d.web_write.policy === "requires_elevation";
   const metaId = `${id}-meta`;
   const summaryId = `${id}-summary`;
   const noteId = `${id}-note`;
-  const describedBy = [
-    tags.length > 0 || locked ? metaId : null,
-    d.restart && restartAbove ? restartAbove : null,
-    sharedAbove ?? null,
-    d.summary ? summaryId : null,
-    note ? noteId : null,
-  ]
+  const describedBy = [meta ? metaId : null, ...outside, summary ? summaryId : null, note ? noteId : null]
     .filter(Boolean)
     .join(" ");
   const row: RowLabel = {
@@ -59,9 +53,7 @@ export function SettingRow({
     controlId: `${id}-control`,
     describedBy: describedBy || undefined,
   };
-  const key = settingKey(d);
   const Text = group ? "div" : "label";
-  const [copied, copy] = useCopy();
 
   return (
     // With a mouse the hover tint runs to the card's edges.
@@ -71,24 +63,19 @@ export function SettingRow({
             summary stays inside the label, so clicking it still reaches the control. */}
         <Text {...(group ? {} : { htmlFor: row.controlId })} className="contents">
           <span id={row.labelId} className="text-[15px] md:text-sm text-text-primary">
-            {d.label}
+            {label}
           </span>
-          <span id={metaId} className="contents">
-            {tags.map((tag) => (
-              <span key={tag} className={SETTING_TAG}>
-                {tag}
-              </span>
-            ))}
-            {locked && (
-              <Lock role="img" aria-label="Asks for the passphrase" className="h-[13px] w-[13px] text-text-dim" />
-            )}
-          </span>
-          {d.summary && (
+          {meta && (
+            <span id={metaId} className="contents">
+              {meta}
+            </span>
+          )}
+          {summary && (
             <span
               id={summaryId}
               className="order-1 basis-full text-[13px] md:text-body leading-normal text-text-secondary"
             >
-              {d.summary}
+              {summary}
             </span>
           )}
           {note && (
@@ -100,6 +87,65 @@ export function SettingRow({
             </span>
           )}
         </Text>
+        {after}
+      </div>
+      <div className={CONTROL_CLASS[placement]}>{children(row)}</div>
+    </div>
+  );
+}
+
+/** A schema setting: a PlainRow with its tags and lock, and its copyable key. */
+export function SettingRow({
+  descriptor: d,
+  placement,
+  group = false,
+  note,
+  restartAbove,
+  sharedAbove,
+  children,
+}: {
+  descriptor: SettingsFieldDescriptor;
+  placement: ControlPlacement;
+  group?: boolean;
+  note?: ReactNode;
+  /** The id of the "Needs restart" tag on the section heading above; a row that needs a restart is described by
+   *  it instead of showing its own, and one that doesn't says "Applies now". */
+  restartAbove?: string;
+  /** The id of the "Same for every Profile" tag on the section heading above, which this row then leaves off. */
+  sharedAbove?: string;
+  children: (row: RowLabel) => ReactNode;
+}) {
+  const tags = settingTags(d, !!restartAbove, useContext(ProfilePageContext), !!sharedAbove);
+  const locked = d.web_write.policy === "requires_elevation";
+  const key = settingKey(d);
+  const [copied, copy] = useCopy();
+  const outside = [d.restart && restartAbove ? restartAbove : null, sharedAbove ?? null].filter(
+    (x): x is string => !!x,
+  );
+
+  return (
+    <PlainRow
+      label={d.label}
+      summary={d.summary || undefined}
+      note={note}
+      placement={placement}
+      group={group}
+      meta={
+        tags.length > 0 || locked ? (
+          <>
+            {tags.map((tag) => (
+              <span key={tag} className={SETTING_TAG}>
+                {tag}
+              </span>
+            ))}
+            {locked && (
+              <Lock role="img" aria-label="Asks for the passphrase" className="h-[13px] w-[13px] text-text-dim" />
+            )}
+          </>
+        ) : undefined
+      }
+      describedBy={outside}
+      after={
         <div className={KEY_SLOT}>
           <div
             className={`flex min-w-0 items-center gap-1.5 font-mono text-[11.5px] md:text-meta text-text-dim ${KEY_OVER}`}
@@ -120,8 +166,9 @@ export function SettingRow({
             </span>
           </div>
         </div>
-      </div>
-      <div className={CONTROL_CLASS[placement]}>{children(row)}</div>
-    </div>
+      }
+    >
+      {children}
+    </PlainRow>
   );
 }

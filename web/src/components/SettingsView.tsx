@@ -910,7 +910,7 @@ export function SettingsView({
             </div>
             <SettingsGroup title="Diff">
               {settings ? (
-                <div className={`${CARD} py-3`}>
+                <div className={CARD}>
                   <DiffSettings />
                 </div>
               ) : (
