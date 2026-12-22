@@ -1457,7 +1457,7 @@ PUT accepts `{ "path", "version", "content" }` for an existing project UTF-8 tex
 - A writer holding an old open file handle can still write after final verification. Path-level exchange does not cover that case.
 - A failure after publication, such as a directory-sync error, returns 500 with an uncertain-save message. The write may already be applied; check the disk file before retrying.
 
-Read-only and CityHall modes return 403, and archived or trashed sessions return 409 `session_archived` or `session_trashed`. Escaping paths, binary files, and unverified or separate Sandbox volumes cannot be edited. The browser's opt-in setting and workflow are described in [Editing project files](guides/web/dashboard.md#editing-project-files).
+Read-only and CityHall modes return 403, and archived or trashed sessions return 409 `session_archived` or `session_trashed`. Escaping paths, binary files, git data (as [the Files tree](#apisessionsidfiles) defines it), and unverified or separate Sandbox volumes cannot be edited. The browser's opt-in setting and workflow are described in [Editing project files](guides/web/dashboard.md#editing-project-files).
 
 ## /api/sessions/{id}/files
 
@@ -1466,15 +1466,15 @@ The dashboard's Files tree. Every path is relative to the session's project dire
 - `GET ?path=<folder>` lists one folder (`""` for the root) as `{ "entries": [{ "name", "kind": "dir" | "file" | "symlink" }], "truncated" }`, folders first and capped at 5,000 entries. Hidden and ignored entries are included; names that are not valid UTF-8 are left out.
 - `POST { "path", "kind": "file" | "dir" }` creates an empty file or folder and returns 201. An existing entry returns 409.
 - `POST /files/move { "from", "to" }` renames or moves an entry without replacing an existing target (409) and returns 204. Moving a folder into itself returns 400.
-- `DELETE ?path=<entry>` deletes a file, a symlink (not its target) or a folder with its contents, and returns 204.
+- `DELETE ?path=<entry>` deletes a file, a symlink (not its target) or a folder with its contents, and returns 204. A folder delete can fail after removing part of the folder; its error message says so.
 
 An empty write path, which names the session root, returns 400. Writes return 403 for:
 
 - a workspace's repo folders and the folders holding them;
-- git data: a path with a `.git` component in any letter case, a path inside a git directory (any folder holding `HEAD`, `objects` and `refs`, such as a `.bare` layout), and a folder that is or holds a git directory or a `.git` file anywhere below it, such as a nested clone or another session's worktree;
+- git data: a path with a `.git` component in any letter case, a path inside a git directory (any folder holding `HEAD` with `objects` and `refs`, such as a `.bare` layout, or with `commondir`, as a linked worktree's admin folder has), and a folder that is or holds a git directory or a `.git` file anywhere below it, such as a nested clone or another session's worktree;
 - Sandbox folders the container does not share, folders holding a separate Sandbox mount, and a new name the Sandbox mounts separately.
 
-Folders are opened without following symlinks and checked through the opened handles, and a write returns 409 when a folder on its path changed between the checks and the change. Archived and trashed sessions return 409 `session_archived` or `session_trashed`, as `PUT /file` does. Read-only and CityHall modes return 403; CityHall also refuses the listing.
+Folders are opened without following symlinks and checked through the opened handles. A missing parent folder or entry returns 404, and a write returns 409 when a folder on its path changed between the checks and the change. Archived and trashed sessions return 409 `session_archived` or `session_trashed`, as `PUT /file` does. Read-only and CityHall modes return 403; CityHall also refuses the listing.
 
 ## GET /api/sessions/{id}/diff/files and /diff/file
 
