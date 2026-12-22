@@ -364,8 +364,8 @@ pub(crate) enum EditQueuedOutcome {
 /// matching the client's `useAcpSession` split exactly: a clear-command row at
 /// the head fires as its own turn; otherwise the leading run of non-clear rows
 /// combines with blank-line separators (empty-text rows skipped), up to the
-/// attachments one prompt may carry. An agent with no clear aliases has no solo rows. Pure, so the boundary logic is
-/// unit-tested without a live worker.
+/// attachments one prompt may carry. An agent with no clear aliases has no solo
+/// rows. Pure, so the boundary logic is unit-tested without a live worker.
 fn queue_drain_batch<'a>(
     queue: &'a [crate::daemon::QueuedPromptEntry],
     execution: &crate::acp::agent_profiles::Execution,
