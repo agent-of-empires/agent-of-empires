@@ -4,13 +4,17 @@ use crate::time::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::acp::protocol::{
-    SwitchAgentRequest, SwitchAgentResponse, SwitchProviderRequest, SwitchProviderResponse,
+    StopAcpWorkerBody, StopAcpWorkerReceipt, SwitchAgentRequest, SwitchAgentResponse,
+    SwitchProviderRequest, SwitchProviderResponse,
 };
 use crate::server::acp_events::{RetryOrigin, RetryStartingGuard};
 use crate::server::acp_reconciler::{
     discard_restart_continuation, install_rate_limit_continuation, prepare_restart_continuation,
 };
 use crate::server::api::find_instance;
+use crate::server::api::sessions::{
+    stop_structured_with_commit, worker_stop_refused, StructuredStopTarget,
+};
 
 use super::*;
 
@@ -1004,12 +1008,14 @@ pub async fn shutdown_acp(
             if !stop_claim.holds() {
                 return stale_target_response(&state, &id).await;
             }
-            match crate::server::api::sessions::stop_structured_with_commit(
+            match stop_structured_with_commit(
                 &state,
                 instance.source_profile,
                 &id,
-                stop_claim.probe(),
-                None,
+                StructuredStopTarget::Session {
+                    turn: stop_claim.probe(),
+                    highest_seq: None,
+                },
                 None,
             )
             .await
@@ -1034,6 +1040,119 @@ pub async fn shutdown_acp(
     {
         Ok(response) => response,
         Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
+/// Stop one registry-backed worker, not a Session without a worker.
+pub async fn stop_acp_worker(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    body: Result<Json<StopAcpWorkerBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    if let Some(resp) = read_only_block(&state) {
+        return resp;
+    }
+    if let Some(resp) = cityhall_block(&state) {
+        return resp;
+    }
+    let Json(body) = match body {
+        Ok(body) => body,
+        Err(error) => return error.into_response(),
+    };
+    if let Err(error) = crate::process::worker_registry::validate_session_id(&id) {
+        return (StatusCode::BAD_REQUEST, error.to_string()).into_response();
+    }
+    let work = state.runtime.work.clone();
+    match work
+        .run(
+            "server.acp.stop_worker",
+            stop_acp_worker_inner(state, id, body),
+        )
+        .await
+    {
+        Ok(response) => response,
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
+async fn stop_acp_worker_inner(
+    state: Arc<AppState>,
+    id: String,
+    body: StopAcpWorkerBody,
+) -> Response {
+    use crate::acp::runner_lifecycle::RunnerIdentity;
+    use crate::process::worker_registry;
+    use std::time::Duration;
+
+    let _namespace = state.profile_namespace.read().await;
+    if *state.canonical_health.read().await != crate::daemon::RuntimeHealth::Healthy {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    let probe_id = id.clone();
+    let record = tokio::task::spawn_blocking(move || worker_registry::load_strict(&probe_id)).await;
+    let record = match record {
+        Ok(Ok(Some(record))) => record,
+        Ok(Ok(None))
+            if state.acp_supervisor.worker_state(&id).await
+                == crate::daemon::AcpWorkerState::Absent =>
+        {
+            return Json(StopAcpWorkerReceipt::Absent { session_id: id }).into_response();
+        }
+        Ok(Ok(None)) => {
+            return worker_stop_refused("Worker ownership is not available; nothing changed")
+        }
+        Ok(Err(error)) => {
+            tracing::warn!(target: "http.api.sessions", session = %id, %error, "worker selection refused");
+            return worker_stop_refused("Worker ownership could not be read; nothing changed");
+        }
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    let runner = RunnerIdentity::from_record(&record);
+    let Some(profile) = record.source_profile else {
+        return worker_stop_refused("Worker has no verified Session profile; nothing changed");
+    };
+    if record.session_id != id
+        || runner.pid == 0
+        || runner.generation == 0
+        || runner.birth_fingerprint.is_none()
+    {
+        return worker_stop_refused("Worker identity could not be verified; nothing changed");
+    }
+
+    let Some(_submission) = state
+        .session_service
+        .prompt_submission_for_session(&id)
+        .await
+    else {
+        return worker_stop_refused("Worker has no matching Session; nothing changed");
+    };
+    let lock = state.instance_lock(&id).await;
+    let _guard = lock.lock().await;
+    {
+        let instances = state.instances.read().await;
+        let mut exact = instances.iter().filter(|row| row.id == id);
+        if !exact
+            .next()
+            .is_some_and(|row| row.is_structured() && row.source_profile == profile)
+            || exact.next().is_some()
+        {
+            return worker_stop_refused(
+                "Worker has no unique matching Structured Session; nothing changed",
+            );
+        }
+    }
+
+    let selected = StructuredStopTarget::Worker {
+        runner,
+        term_grace: Duration::from_secs(body.timeout_secs),
+    };
+    match stop_structured_with_commit(&state, profile, &id, selected, None).await {
+        Ok(()) => Json(StopAcpWorkerReceipt::Stopped {
+            session_id: id,
+            pid: runner.pid,
+        })
+        .into_response(),
+        Err(response) => response,
     }
 }
 
@@ -1705,6 +1824,114 @@ mod tests {
         assert!(record.runner_identity.is_some());
         crate::process::worker_registry::save(&record).unwrap();
         child
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn acp_stop_worker_only_retires_the_exact_worker_after_request_drop() {
+        use crate::session::{Instance, Status, Storage, View};
+        let _home = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir().unwrap();
+        let row = |id: &str| {
+            let mut row = Instance::new(id, project.path().to_str().unwrap());
+            row.id = id.into();
+            row.source_profile = "default".into();
+            row.view = View::Structured;
+            row.status = Status::Running;
+            row
+        };
+        let (target, neighbor) = (row("exact-a"), row("exact-b"));
+        let rows = vec![target.clone(), neighbor.clone(), row("exact")];
+        crate::server::test_support::seed_instances_on_disk_for_test("default", rows.clone());
+        let state = crate::server::test_support::build_test_app_state(rows);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        let mut runner = live_stop_runner(&target).await;
+        let mut other = live_stop_runner(&neighbor).await;
+        let request = |id: &str| {
+            stop_acp_worker(
+                State(state.clone()),
+                Path(id.into()),
+                Ok(Json(StopAcpWorkerBody { timeout_secs: 0 })),
+            )
+        };
+        let absent = request("exact").await;
+        let body = axum::body::to_bytes(absent.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            serde_json::json!({"outcome": "absent", "session_id": "exact"})
+        );
+
+        let mut request = Box::pin(request(&target.id));
+        assert!(futures_util::poll!(&mut request).is_pending());
+        drop(request);
+        state.runtime.work.drain().await;
+        assert!(runner.try_wait().unwrap().is_some());
+        assert!(other.try_wait().unwrap().is_none());
+        assert!(crate::process::worker_registry::load_strict(&target.id)
+            .unwrap()
+            .is_none());
+        let stored = Storage::open_unwatched("default").unwrap().load().unwrap();
+        for row in stored {
+            assert_eq!(
+                row.status,
+                if row.id == target.id {
+                    Status::Stopped
+                } else {
+                    Status::Running
+                }
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn acp_stop_worker_refuses_unbound_and_replaced_workers() {
+        use crate::acp::runner_lifecycle::RunnerIdentity;
+        use crate::process::worker_registry;
+        use crate::session::{Instance, Status, Storage, View};
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut row = Instance::new("replaced worker", "/");
+        row.source_profile = "default".into();
+        row.status = Status::Running;
+        row.view = View::Structured;
+        let state = durable_stop_state(row.clone()).await;
+        let _old_runner = live_stop_runner(&row).await;
+        let original = worker_registry::load_strict(&row.id).unwrap().unwrap();
+        let mut replacement = live_stop_runner(&row).await;
+        let record_path = worker_registry::record_path(&row.id).unwrap();
+        let bytes = std::fs::read(&record_path).unwrap();
+        let selected = StructuredStopTarget::Worker {
+            runner: RunnerIdentity::from_record(&original),
+            term_grace: std::time::Duration::ZERO,
+        };
+        let refused = stop_structured_with_commit(
+            &state,
+            row.source_profile.clone(),
+            &row.id,
+            selected,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(refused.headers()["AoE-Error-Code"], "stale_target");
+
+        state.instances.write().await.clear();
+        let refused = stop_acp_worker(
+            State(state),
+            Path(row.id.clone()),
+            Ok(Json(StopAcpWorkerBody { timeout_secs: 0 })),
+        )
+        .await;
+        assert_eq!(refused.headers()["AoE-Error-Code"], "stale_target");
+        assert!(replacement.try_wait().unwrap().is_none());
+        assert_eq!(std::fs::read(record_path).unwrap(), bytes);
+        let stored = Storage::open_unwatched("default").unwrap().load().unwrap();
+        assert_eq!(stored[0].status, Status::Running);
+        assert_eq!(stored[0].lifecycle_generation, row.lifecycle_generation);
     }
 
     #[cfg(unix)]

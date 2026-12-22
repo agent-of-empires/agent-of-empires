@@ -245,6 +245,109 @@ async fn acp_restart_requires_the_selected_daemons_ack_without_replay() {
     fixture.assert_not_started();
 }
 
+#[tokio::test]
+#[parallel]
+async fn acp_stop_worker_never_replays_or_uses_local_store() {
+    use axum::{
+        extract::Path,
+        http::StatusCode,
+        response::IntoResponse,
+        routing::{delete, get, post},
+        Json, Router,
+    };
+    use serde_json::{json, Value};
+    use std::sync::{Arc, Mutex};
+
+    let fixture = Fixture::new();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let app = Router::new()
+        .route("/api/sessions", get(|| async { "[]" }))
+        .route(
+            "/api/sessions/{id}/acp",
+            delete({
+                let seen = seen.clone();
+                move |Path(id): Path<String>| {
+                    seen.lock().unwrap().push((id, None));
+                    async { StatusCode::NO_CONTENT }
+                }
+            }),
+        )
+        .route(
+            "/api/sessions/{id}/acp/stop-worker",
+            post({
+                let seen = seen.clone();
+                move |Path(id): Path<String>, Json(body): Json<Value>| {
+                    seen.lock()
+                        .unwrap()
+                        .push((id.clone(), body["timeout_secs"].as_u64()));
+                    async move {
+                        match id.as_str() {
+                            "exact" => {
+                                Json(json!({"outcome": "stopped", "session_id": id, "pid": 42}))
+                                    .into_response()
+                            }
+                            "absent" => {
+                                Json(json!({"outcome": "absent", "session_id": id})).into_response()
+                            }
+                            "unbound" => (
+                                StatusCode::CONFLICT,
+                                "Worker identity could not be verified",
+                            )
+                                .into_response(),
+                            "uncertain" => Json(
+                                json!({"outcome": "stopped", "session_id": "neighbor", "pid": 42}),
+                            )
+                            .into_response(),
+                            _ => StatusCode::NOT_FOUND.into_response(),
+                        }
+                    }
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let cases = [
+        ("exact", None),
+        ("absent", Some(0)),
+        ("unbound", Some(1)),
+        ("uncertain", Some(u64::MAX)),
+        ("legacy", None),
+    ];
+    for (id, timeout) in cases {
+        let mut command = fixture.command(&["--daemon-url", &url, "acp", "stop", id]);
+        if let Some(timeout) = timeout {
+            command.args(["--timeout-secs", &timeout.to_string()]);
+        }
+        let output = tokio::process::Command::from(command)
+            .output()
+            .await
+            .unwrap();
+        match id {
+            "exact" | "absent" => {
+                let text = if id == "exact" {
+                    "Stopped agent worker for exact (PID 42).\n"
+                } else {
+                    "No matching agent workers.\n"
+                };
+                assert!(output.status.success(), "{output:?}");
+                assert_eq!(output.stdout, text.as_bytes());
+            }
+            "unbound" => assert_refused(&output, "Worker identity could not be verified"),
+            "uncertain" => assert_refused(&output, "ACP stop outcome unknown"),
+            _ => assert_refused(&output, "upgrade and restart it on its host"),
+        }
+    }
+    assert_eq!(
+        *seen.lock().unwrap(),
+        cases.map(|(id, secs)| (id.into(), Some(secs.unwrap_or(5))))
+    );
+    assert!(!fixture.app.join("acp-workers").exists());
+    fixture.assert_not_started();
+    server.abort();
+    let _ = server.await;
+}
+
 #[test]
 #[parallel]
 fn pin_writes_require_a_writable_daemon_and_stay_in_profile() {

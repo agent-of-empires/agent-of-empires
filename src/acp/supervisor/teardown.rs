@@ -316,6 +316,15 @@ pub(super) async fn tear_down_lease(
     lease: &Lease,
     killed_before: bool,
 ) -> Settlement {
+    tear_down_lease_with_grace(control, lease, killed_before, TEARDOWN_TERM_GRACE).await
+}
+
+async fn tear_down_lease_with_grace(
+    control: &dyn ProcessControl,
+    lease: &Lease,
+    killed_before: bool,
+    term_grace: Duration,
+) -> Settlement {
     if lease.is_borrowed_attach() {
         return Settlement::Unproven(lease.spawned_runner());
     }
@@ -354,14 +363,22 @@ pub(super) async fn tear_down_lease(
             // No numeric PID/group signal is authorized by missing birth evidence.
             Settlement::Unproven(Some(identity))
         } else {
-            tear_down_runner_from(control, lease.session_id(), Some(identity), killed_before).await
+            tear_down_runner_from(
+                control,
+                lease.session_id(),
+                Some(identity),
+                killed_before,
+                term_grace,
+            )
+            .await
         };
         if combined == Settlement::Proven && result != Settlement::Proven {
             combined = result;
         }
     }
     if current_attempted.is_none() && !previous_attempted {
-        return tear_down_runner_from(control, lease.session_id(), None, killed_before).await;
+        return tear_down_runner_from(control, lease.session_id(), None, killed_before, term_grace)
+            .await;
     }
     combined
 }
@@ -379,6 +396,7 @@ pub struct RetirementTarget {
     pub(crate) scopes: Vec<worker_registry::ScopeOwnership>,
     pub prime: PrimeOwnership,
     pub(crate) journalled: bool,
+    pub(crate) term_grace: Option<Duration>,
 }
 
 impl<S: BroadcastSink> Supervisor<S> {
@@ -530,6 +548,24 @@ impl<S: BroadcastSink> Supervisor<S> {
         &self,
         session_id: &str,
     ) -> Result<RetirementTarget, SupervisorError> {
+        self.capture_retirement_inner(session_id, None)
+    }
+
+    pub fn capture_worker_retirement(
+        &self,
+        session_id: &str,
+        profile: &str,
+        runner: RunnerIdentity,
+        term_grace: Duration,
+    ) -> Result<RetirementTarget, SupervisorError> {
+        self.capture_retirement_inner(session_id, Some((profile, runner, term_grace)))
+    }
+
+    fn capture_retirement_inner(
+        &self,
+        session_id: &str,
+        exact: Option<(&str, RunnerIdentity, Duration)>,
+    ) -> Result<RetirementTarget, SupervisorError> {
         let (lease, running_identity, pending_attach) = {
             let lifecycle = lock_recover(&self.lifecycle);
             let lease = lifecycle.current_lease(session_id);
@@ -579,12 +615,25 @@ impl<S: BroadcastSink> Supervisor<S> {
                 scopes.push(record.scope.clone());
             }
         }
+        if let Some((profile, runner, _)) = exact {
+            if identity != Some(runner)
+                || (lease.is_some() && running_identity != Some(runner))
+                || !record.as_ref().is_some_and(|record| {
+                    record.session_id == session_id
+                        && record.source_profile.as_deref() == Some(profile)
+                        && runner.owns_record(record)
+                })
+            {
+                return Err(SupervisorError::Superseded(session_id.into()));
+            }
+        }
         Ok(RetirementTarget {
             lease,
             identity,
             scopes,
             prime,
             journalled: false,
+            term_grace: exact.map(|(_, _, grace)| grace),
         })
     }
 
@@ -1025,8 +1074,9 @@ impl<S: BroadcastSink> Supervisor<S> {
         };
         // Same lock order as `begin_resume`, so a resume cannot slip between
         // the decision and the handle removal.
+        let term_grace = expected.and_then(|target| target.term_grace);
         let mut workers = self.workers.lock().await;
-        let decision = {
+        let (decision, _driver) = {
             let mut lifecycle = lock_recover(&self.lifecycle);
             // Worker events take their seq under this lock, so one the drain took either moved
             // the counter or still keeps it busy.
@@ -1045,6 +1095,16 @@ impl<S: BroadcastSink> Supervisor<S> {
                 return Err(SupervisorError::Superseded(session_id.into()));
             }
             if let Some(target) = expected {
+                if term_grace.is_some() {
+                    let current = lifecycle.current_lease(session_id);
+                    if current != target.lease
+                        || current.is_some()
+                            && lifecycle.running(session_id).and_then(|(_, runner)| runner)
+                                != target.identity
+                    {
+                        return Err(SupervisorError::TeardownPending(session_id.into()));
+                    }
+                }
                 if !lifecycle.prepare_captured_stop(session_id, target.lease.as_ref()) {
                     return Err(SupervisorError::TeardownPending(session_id.into()));
                 }
@@ -1056,14 +1116,22 @@ impl<S: BroadcastSink> Supervisor<S> {
                     }
                 }
             }
-            lifecycle.begin_stop_with_initiator(
+            let decision = lifecycle.begin_stop_with_initiator(
                 session_id,
                 stop_reason,
                 initiator.as_deref(),
                 delete_adapter_state,
                 terminal,
-            )
+            );
+            let driver = match &decision {
+                StopDecision::TearDown { lease, .. } if term_grace.is_some() => {
+                    Some(lease.drive_stop())
+                }
+                _ => None,
+            };
+            (decision, driver)
         };
+        let grace = term_grace.unwrap_or(TEARDOWN_TERM_GRACE);
         match decision {
             StopDecision::TearDown { lease, identity } => {
                 if let Some(target) = expected {
@@ -1104,7 +1172,8 @@ impl<S: BroadcastSink> Supervisor<S> {
                     self.process_control.capture_stop(identity);
                 }
                 retire_registered_clients(&self.lifecycle, &lease).await;
-                let settlement = tear_down_lease(&*self.process_control, &lease, false).await;
+                let settlement =
+                    tear_down_lease_with_grace(&*self.process_control, &lease, false, grace).await;
                 self.settle_sweeping_if_owed(&lease, settlement).await;
                 Ok(())
             }
@@ -1130,7 +1199,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                     drop(workers);
                     return Err(SupervisorError::UnknownSession(session_id.into()));
                 };
-                let lease = {
+                let (lease, _driver) = {
                     let mut table = lock_recover(&self.lifecycle);
                     table.note_generation(session_id, identity.generation);
                     let lease = table.adopt_for_stop(session_id);
@@ -1165,14 +1234,20 @@ impl<S: BroadcastSink> Supervisor<S> {
                             terminal,
                         );
                     }
-                    lease
+                    let driver = lease
+                        .as_ref()
+                        .filter(|_| term_grace.is_some())
+                        .map(Lease::drive_stop);
+                    (lease, driver)
                 };
                 drop(workers);
                 worker_registry::clear_restart_marker(session_id);
                 if let Some(lease) = lease {
                     self.process_control.capture_stop(identity);
                     retire_registered_clients(&self.lifecycle, &lease).await;
-                    let settlement = tear_down_lease(&*self.process_control, &lease, false).await;
+                    let settlement =
+                        tear_down_lease_with_grace(&*self.process_control, &lease, false, grace)
+                            .await;
                     self.settle_sweeping_if_owed(&lease, settlement).await;
                 }
                 Ok(())
@@ -1690,7 +1765,7 @@ pub(super) async fn tear_down_runner(
     session_id: &str,
     identity: Option<RunnerIdentity>,
 ) -> Settlement {
-    tear_down_runner_from(control, session_id, identity, false).await
+    tear_down_runner_from(control, session_id, identity, false, TEARDOWN_TERM_GRACE).await
 }
 
 /// `killed_before` skips straight to SIGKILL for a process that already ignored a full escalation.
@@ -1699,6 +1774,7 @@ async fn tear_down_runner_from(
     session_id: &str,
     identity: Option<RunnerIdentity>,
     killed_before: bool,
+    term_grace: Duration,
 ) -> Settlement {
     let Some(identity) = identity else {
         return match worker_registry::load_strict(session_id) {
@@ -1717,7 +1793,7 @@ async fn tear_down_runner_from(
     if !killed_before {
         // Sent even to a dead leader: its group's descendants still need the signal.
         control.terminate_group(identity);
-        wait_for_exit(control, identity, TEARDOWN_TERM_GRACE).await;
+        wait_for_exit(control, identity, term_grace).await;
     }
     if control.is_alive(identity) {
         if !killed_before {
@@ -1774,9 +1850,13 @@ pub(super) async fn wait_for_exit(
     identity: RunnerIdentity,
     grace: Duration,
 ) {
-    let deadline = tokio::time::Instant::now() + grace;
-    while control.is_alive(identity) && tokio::time::Instant::now() < deadline {
-        tokio::time::sleep(TEARDOWN_POLL).await;
+    let start = tokio::time::Instant::now();
+    while control.is_alive(identity) {
+        let remaining = grace.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            break;
+        }
+        tokio::time::sleep(TEARDOWN_POLL.min(remaining)).await;
     }
 }
 
@@ -2134,6 +2214,7 @@ mod tests {
                 scopes: Vec::new(),
                 prime: crate::acp::runner_lifecycle::PrimeOwnership::NotPrime,
                 journalled: false,
+                term_grace: None,
             };
             let result = sup
                 .shutdown_captured_and_wait(id, &target, std::time::Duration::from_secs(5))
@@ -2441,6 +2522,55 @@ mod tests {
         let terminals = terminals.map(|seq| seq.expect("owed terminal event persisted"));
         assert!(terminals[0] < terminals[2] && terminals[1] < terminals[2]);
         terminals
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn acp_stop_worker_preserves_term_grace_with_reaper() {
+        let (_home, temp) = isolate_home();
+        for (index, secs) in [0, 5, 20].into_iter().enumerate() {
+            let id = format!("grace-{index}");
+            let pid = 8900 + index as u32;
+            let control = Arc::new(FakeProcessControl::default());
+            control.immortal(pid);
+            let mut record = worker_record(&id, pid, temp.path().join(&id)).with_generation(1);
+            record.source_profile = Some("default".into());
+            record.runner_identity = Some(attested_test_birth(pid, 1));
+            worker_registry::save(&record).unwrap();
+            let sup =
+                Arc::new(Supervisor::new(VecSink::new()).with_process_control(control.clone()));
+            let target = sup
+                .capture_worker_retirement(
+                    &id,
+                    "default",
+                    RunnerIdentity::from_record(&record),
+                    Duration::from_secs(secs),
+                )
+                .unwrap();
+            let stop = tokio::spawn({
+                let (sup, id) = (sup.clone(), id.clone());
+                async move {
+                    sup.shutdown_captured_and_wait(&id, &target, Duration::ZERO)
+                        .await
+                }
+            });
+            control.terminated().await;
+            if secs == 0 {
+                assert_eq!(control.signals(), [(pid, "TERM"), (pid, "KILL")]);
+            } else {
+                tokio::time::pause();
+                lock_recover(&sup.lifecycle).age_stopping(&id, TEARDOWN_ORPHAN_GRACE);
+                sup.retry_pending_teardowns().await;
+                tokio::time::advance(Duration::from_secs(secs - 1)).await;
+                assert_eq!(control.signals(), [(pid, "TERM")]);
+                tokio::time::advance(Duration::from_secs(2)).await;
+                tokio::time::resume();
+            }
+            assert!(stop.await.unwrap().is_err());
+            assert_eq!(control.signals(), [(pid, "TERM"), (pid, "KILL")]);
+            control.exit(pid);
+            sup.retry_pending_teardowns().await;
+        }
     }
 
     #[tokio::test]

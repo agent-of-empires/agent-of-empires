@@ -14,6 +14,19 @@ use crate::daemon::PromptAttachmentKind;
 /// Older Daemons reject this media type before the restart handler mutates anything.
 pub const ACP_RESTART_CONTENT_TYPE: &str = "application/vnd.aoe.acp-restart";
 
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StopAcpWorkerBody {
+    pub timeout_secs: u64,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum StopAcpWorkerReceipt {
+    Absent { session_id: String },
+    Stopped { session_id: String, pid: u32 },
+}
+
 /// `BackgroundAgentLaunched::output_file` and a workflow's `transcript_dir`
 /// are host filesystem paths: persisted in event_json so a restarted daemon can
 /// re-tail them, but never sent to clients. Every place an `Event` is

@@ -183,6 +183,8 @@ struct Construction {
     /// Prompts a restart hands to this launch's session.
     carried_prompts: Mutex<Option<crate::acp::acp_client::CarriedPrompts>>,
     retirement: crate::acp::supervisor::RetirementResources,
+    // A runtime-owned stop with caller-selected grace can outlive orphan recovery's age limit.
+    stop_driver_active: std::sync::atomic::AtomicBool,
     previous_runner: Mutex<Option<RunnerIdentity>>,
     retire_previous: std::sync::atomic::AtomicBool,
     spawn_attestor:
@@ -214,6 +216,7 @@ impl Default for Construction {
             stop_completion: Mutex::default(),
             carried_prompts: Mutex::default(),
             retirement: crate::acp::supervisor::RetirementResources::default(),
+            stop_driver_active: std::sync::atomic::AtomicBool::new(false),
             previous_runner: Mutex::default(),
             retire_previous: std::sync::atomic::AtomicBool::new(false),
             spawn_attestor: Mutex::default(),
@@ -224,6 +227,16 @@ impl Default for Construction {
             unsettled_admissions: std::sync::atomic::AtomicU64::new(0),
             defers_rate_limit_rejection: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+}
+
+pub(crate) struct StopDriver(Arc<Construction>);
+
+impl Drop for StopDriver {
+    fn drop(&mut self) {
+        self.0
+            .stop_driver_active
+            .store(false, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -327,6 +340,13 @@ impl Lease {
         self.construction
             .retirement_authorized
             .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn drive_stop(&self) -> StopDriver {
+        self.construction
+            .stop_driver_active
+            .store(true, std::sync::atomic::Ordering::Release);
+        StopDriver(Arc::clone(&self.construction))
     }
 
     pub fn retirement(&self) -> &crate::acp::supervisor::RetirementResources {
@@ -1616,6 +1636,14 @@ impl LifecycleTable {
         }
     }
 
+    fn stop_driver_expired(entry: &Entry, since: Instant, orphaned_after: Duration) -> bool {
+        !entry
+            .construction
+            .stop_driver_active
+            .load(std::sync::atomic::Ordering::Acquire)
+            && since.elapsed() >= orphaned_after
+    }
+
     /// Claim a parked teardown for another attempt, or one still marked
     /// `Stopping` after `orphaned_after`: its driver was dropped (a request
     /// future cancelled mid-teardown) and would otherwise never settle.
@@ -1627,7 +1655,9 @@ impl LifecycleTable {
         let entry = self.entries.get_mut(session_id)?;
         let (identity, attempts) = match entry.phase {
             Phase::TeardownRetry { identity, attempts } => (identity, attempts),
-            Phase::Stopping { attempts, since } if since.elapsed() >= orphaned_after => {
+            Phase::Stopping { attempts, since }
+                if Self::stop_driver_expired(entry, since, orphaned_after) =>
+            {
                 (None, attempts)
             }
             _ => return None,
@@ -1651,7 +1681,9 @@ impl LifecycleTable {
             .iter()
             .filter(|(_, e)| match e.phase {
                 Phase::TeardownRetry { .. } => true,
-                Phase::Stopping { since, .. } => since.elapsed() >= orphaned_after,
+                Phase::Stopping { since, .. } => {
+                    Self::stop_driver_expired(e, since, orphaned_after)
+                }
                 _ => false,
             })
             .map(|(id, _)| id.clone())
@@ -2536,7 +2568,12 @@ mod tests {
             table.claim_retry(ID, grace).is_none(),
             "a claimed retry is Stopping until it goes stale"
         );
+        let driver = claim.lease.drive_stop();
         table.age_stopping(ID, grace);
+        assert!(table.retry_ids_after(grace).is_empty());
+        assert!(table.claim_retry(ID, grace).is_none());
+        drop(driver);
+        assert_eq!(table.retry_ids_after(grace), [ID]);
         let orphan = table.claim_retry(ID, grace).unwrap();
         assert_eq!(
             orphan.identity, None,

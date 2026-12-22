@@ -2229,7 +2229,7 @@ Stop an agent worker and settle its owned native processes. Unlike `aoe serve --
 
 ###### **Arguments:**
 
-* `<SESSION>` — Session id to stop. Mutually exclusive with `--all`
+* `<SESSION>` — Exact Session id. Stops through the Daemon, with no local fallback. Refuses if the Daemon cannot verify and take ownership of the exact worker. Mutually exclusive with `--all`
 
 ###### **Options:**
 

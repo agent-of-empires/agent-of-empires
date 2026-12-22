@@ -61,7 +61,9 @@ pub enum AcpCommands {
     /// Stop an agent worker and settle its owned native processes.
     /// Unlike `aoe serve --stop`, this ends the worker rather than detaching.
     Stop {
-        /// Session id to stop. Mutually exclusive with `--all`.
+        /// Exact Session id. Stops through the Daemon, with no local fallback.
+        /// Refuses if the Daemon cannot verify and take ownership of the exact worker.
+        /// Mutually exclusive with `--all`.
         session: Option<String>,
         /// Stop every running agent worker.
         #[arg(long, conflicts_with = "session")]
@@ -271,7 +273,11 @@ pub async fn run(command: AcpCommands) -> Result<()> {
             session,
             all,
             timeout_secs,
-        } => stop(session, all, timeout_secs).await,
+        } => match (session, all) {
+            (Some(id), false) => stop_one(&id, timeout_secs).await,
+            (None, true) => stop_all_from_cli(timeout_secs).await,
+            _ => anyhow::bail!("aoe acp stop requires <session> or --all"),
+        },
         AcpCommands::Recover {
             session,
             confirm_prime_stopped,
@@ -832,21 +838,27 @@ pub(crate) fn ps_trap() -> Result<()> {
     )
 }
 
-async fn stop(session: Option<String>, all: bool, timeout_secs: u64) -> Result<()> {
-    use crate::process::worker_registry;
-    let targets: Vec<crate::process::worker_registry::WorkerRecord> = if all {
-        worker_registry::list().unwrap_or_default()
-    } else {
-        let id = match session {
-            Some(s) => s,
-            None => {
-                anyhow::bail!("aoe acp stop requires <session> or --all");
-            }
-        };
-        worker_registry::load(&id)?
-            .map(|r| vec![r])
-            .unwrap_or_default()
-    };
+async fn stop_one(id: &str, timeout_secs: u64) -> Result<()> {
+    crate::process::worker::validate_id(id)?;
+    if let Some(raw) = std::env::var_os("AOE_DAEMON_URL") {
+        let url = raw.to_str().context("AOE_DAEMON_URL must be valid UTF-8")?;
+        anyhow::ensure!(!url.trim().is_empty(), "AOE_DAEMON_URL must not be empty");
+    }
+    let client = HttpClient::new(require_daemon().await?)?;
+    match client.stop_acp_worker(id, timeout_secs).await {
+        Ok(Some(pid)) => println!("Stopped agent worker for {id} (PID {pid})."),
+        Ok(None) => println!("No matching agent workers."),
+        Err(err @ HttpError::AcpWorkerStopUnsupported | err @ HttpError::ReadOnly | err @ HttpError::Unauthorized) => return Err(err.into()),
+        Err(err @ HttpError::Server { status, .. }) if status.is_client_error() => return Err(err.into()),
+        Err(err) => return Err(err).with_context(|| {
+            format!("ACP stop outcome unknown for {id}; check the worker on the selected Daemon before retrying")
+        }),
+    }
+    Ok(())
+}
+
+async fn stop_all_from_cli(timeout_secs: u64) -> Result<()> {
+    let targets = crate::process::worker_registry::list().unwrap_or_default();
     if targets.is_empty() {
         println!("No matching agent workers.");
         return Ok(());
