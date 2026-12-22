@@ -3500,7 +3500,7 @@ rl.on('line', (line) => {
         .unwrap();
         std::fs::write(dir.join("worker.sh"), ": > ran\n").unwrap();
         let error = host.spawn_once(id, 0).await.unwrap_err().to_string();
-        assert!(error.contains("changed on disk"), "{error}");
+        assert!(error.contains("not approved as it is"), "{error}");
         assert!(!dir.join("ran").exists());
     }
 

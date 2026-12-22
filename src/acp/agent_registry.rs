@@ -321,21 +321,7 @@ impl AgentRegistry {
                         tracing::warn!(target: "plugin.agents", plugin = plugin.id(), %tool, agent = %acp.id, %error,
                             "plugin ACP agent cannot be resolved; ignoring it");
                     }
-                    // An approved takeover that refuses on failure must not fall back to the
-                    // bundled adapter it replaces.
-                    if acp.failure_policy
-                        == aoe_plugin_api::agent_integration::AcpFailurePolicy::Refuse
-                    {
-                        if let Some(bundled_row) = self.agents.get(*tool).cloned() {
-                            let mut row =
-                                ResolvedAcpAgent::refusing(bundled_row, plugin.id(), &error);
-                            row.provenance = Provenance::of_plugin(plugin.validation);
-                            for id in &replaced {
-                                self.agents.remove(id);
-                            }
-                            self.agents.insert(row.id.clone(), row);
-                        }
-                    }
+                    self.refuse_takeover(plugin, tool, acp, &error);
                     continue;
                 }
             };
@@ -353,6 +339,42 @@ impl AgentRegistry {
             }
             self.agents.insert(agent.id.clone(), agent);
         }
+        for plugin in plugins.edited() {
+            for entry in &plugin.manifest.agent_integrations {
+                if let Some(acp) = &entry.acp {
+                    if acp_declaration_applies(plugin, entry) {
+                        let error = "a file it runs changed since it was approved";
+                        self.refuse_takeover(plugin, &entry.tool, acp, error);
+                    }
+                }
+            }
+        }
+    }
+
+    /// An approved takeover that refuses on failure must not fall back to the bundled adapter
+    /// it replaces, which would run without its proxy.
+    fn refuse_takeover(
+        &mut self,
+        plugin: &crate::plugin::LoadedPlugin,
+        tool: &str,
+        acp: &aoe_plugin_api::agent_integration::AcpDeclaration,
+        error: &str,
+    ) {
+        use aoe_plugin_api::agent_integration::AcpFailurePolicy;
+        if acp.failure_policy != AcpFailurePolicy::Refuse
+            || !crate::plugin::bundled_agents::contains(tool)
+        {
+            return;
+        }
+        let Some(bundled) = self.builtin_row(tool).cloned() else {
+            return;
+        };
+        let mut row = ResolvedAcpAgent::refusing(bundled, plugin.id(), error);
+        row.provenance = Provenance::of_plugin(plugin.validation);
+        self.agents.retain(|_, agent| {
+            agent.source != AcpAgentSource::Builtin || agent.paired_tool.as_deref() != Some(tool)
+        });
+        self.agents.insert(row.id.clone(), row);
     }
 
     /// The agent `name` addresses: by id, by alias, else the agent paired to the tool `name`
@@ -607,11 +629,24 @@ mod tests {
         aliases: &[&str],
         dir: &std::path::Path,
     ) -> crate::plugin::LoadedPlugin {
+        crate::plugin::LoadedPlugin {
+            manifest: toml::from_str(&acp_manifest(plugin_id, tool, acp_id, aliases)).unwrap(),
+            enabled: true,
+            trust: aoe_plugin_api::TrustLevel::Community,
+            validation: crate::plugin::registry::ValidationState::Local,
+            source: None,
+            dir: Some(dir.to_path_buf()),
+            manifest_hash: String::new(),
+            granted: true,
+        }
+    }
+
+    fn acp_manifest(plugin_id: &str, tool: &str, acp_id: &str, aliases: &[&str]) -> String {
         let aliases = aliases
             .iter()
             .map(|a| format!("\"{a}\""))
             .collect::<Vec<_>>();
-        let manifest = format!(
+        format!(
             "id = \"{plugin_id}\"\nname = \"Acp\"\nversion = \"1.0.0\"\napi_version = 37\n\
              capabilities = [\"acp.agent.provide\"]\n\
              [[agent_integrations]]\ntool = \"{tool}\"\n\
@@ -621,17 +656,7 @@ mod tests {
              protocol_version = 2\nprimitive_schema_version = 3\n\
              [agent_integrations.acp.env]\nallowlist = [\"ZZ_KEY\", \"LD_PRELOAD\"]\n",
             aliases.join(", ")
-        );
-        crate::plugin::LoadedPlugin {
-            manifest: toml::from_str(&manifest).unwrap(),
-            enabled: true,
-            trust: aoe_plugin_api::TrustLevel::Community,
-            validation: crate::plugin::registry::ValidationState::Local,
-            source: None,
-            dir: Some(dir.to_path_buf()),
-            manifest_hash: String::new(),
-            granted: true,
-        }
+        )
     }
 
     fn plugin_dir(root: &std::path::Path, name: &str) -> std::path::PathBuf {
@@ -823,6 +848,34 @@ mod tests {
                     assert!(got.unwrap_err().contains("cannot launch"), "{name}");
                 }
             }
+        }
+    }
+
+    /// Its proxy changed since the approval, so neither the proxy nor the bare adapter may run.
+    #[test]
+    #[serial_test::serial]
+    fn an_edited_refusing_takeover_does_not_fall_back_to_the_bundled_adapter() {
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let plugins = crate::plugin::plugins_dir().unwrap();
+        let dir = plugin_dir(&plugins, "aoe.claude");
+        // The loader rejects a manifest that forwards a reserved variable.
+        let manifest =
+            acp_manifest("aoe.claude", "claude", "claude", &[]).replace(", \"LD_PRELOAD\"", "");
+        crate::session::test_support::install_agent_plugin("aoe.claude", &manifest);
+        let session = crate::session::config::SessionConfig::default();
+        let resolve = |name: &str| {
+            AgentRegistry::with_snapshot(&crate::plugin::registry()).resolve_spec(name, &session)
+        };
+        assert!(resolve("claude").unwrap().unwrap().proxy.is_some());
+
+        std::fs::write(dir.join("bin/proxy"), "edited").unwrap();
+        crate::plugin::reload_registry();
+        for name in ["claude", "claude-code"] {
+            assert!(
+                resolve(name).unwrap_err().contains("changed since"),
+                "{name}"
+            );
         }
     }
 

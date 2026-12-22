@@ -1,6 +1,6 @@
 //! Plugin registry: the compiled-in first-party plugins, the externally
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -164,6 +164,21 @@ pub(super) fn grant_covers(
     manifest_hash: &str,
     plugin_dir: &Path,
 ) -> bool {
+    covers_manifest(grant, manifest, manifest_hash)
+        && match super::run_files::read(plugin_dir, manifest) {
+            Ok(files) => files == grant.run_files,
+            Err(error) => {
+                tracing::warn!(target: "plugin", plugin = %manifest.id.as_str(), "cannot check the files it runs: {error:#}");
+                false
+            }
+        }
+}
+
+fn covers_manifest(
+    grant: &CapabilityGrant,
+    manifest: &PluginManifest,
+    manifest_hash: &str,
+) -> bool {
     grant.manifest_hash == manifest_hash
         && grant.env_policy
             == super::agent_integration::inherited_env_policy(
@@ -174,19 +189,14 @@ pub(super) fn grant_covers(
             .capabilities
             .iter()
             .all(|c| grant.capabilities.iter().any(|g| g == c.as_str()))
-        && match super::run_files::read(plugin_dir, manifest) {
-            Ok(files) => files == grant.run_files,
-            Err(error) => {
-                tracing::warn!(target: "plugin", plugin = %manifest.id.as_str(), "cannot check the files it runs: {error:#}");
-                false
-            }
-        }
 }
 
 type FolderListing = std::sync::OnceLock<Option<Arc<PageFolder>>>;
 
 pub struct PluginRegistry {
     plugins: Vec<LoadedPlugin>,
+    /// Approved plugins that are inactive only because a file they run changed.
+    edited: HashSet<String>,
     load_errors: Vec<String>,
     /// The hash of each page's file, by page URL.
     page_revisions: HashMap<String, String>,
@@ -213,6 +223,7 @@ impl PluginRegistry {
     pub fn from_test_plugins(plugins: Vec<LoadedPlugin>) -> Self {
         Self {
             plugins,
+            edited: HashSet::new(),
             load_errors: Vec::new(),
             page_revisions: HashMap::new(),
             page_folders: Default::default(),
@@ -256,7 +267,17 @@ impl PluginRegistry {
         });
         load_external(config, &featured, &mut plugins, &mut load_errors);
 
+        let edited = plugins
+            .iter()
+            .filter(|p| p.needs_reapproval())
+            .filter(|p| {
+                let grant = config.plugins.get(p.id()).and_then(|c| c.grant.as_ref());
+                grant.is_some_and(|g| covers_manifest(g, &p.manifest, &p.manifest_hash))
+            })
+            .map(|p| p.id().to_string())
+            .collect();
         let mut registry = Self {
+            edited,
             page_revisions: page_revisions(&plugins),
             page_folders: Default::default(),
             plugins,
@@ -300,6 +321,16 @@ impl PluginRegistry {
 
     pub fn all(&self) -> &[LoadedPlugin] {
         &self.plugins
+    }
+
+    /// Enabled, approved plugins that only an edited file they run keeps inactive.
+    pub fn edited(&self) -> impl Iterator<Item = &LoadedPlugin> {
+        let held = super::remote_exposure();
+        self.plugins.iter().filter(move |p| {
+            p.enabled
+                && self.edited.contains(p.id())
+                && !(held && p.validation == ValidationState::Dev)
+        })
     }
 
     pub fn active(&self) -> impl Iterator<Item = &LoadedPlugin> {

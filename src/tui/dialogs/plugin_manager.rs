@@ -923,6 +923,9 @@ impl PluginManagerDialog {
 
     /// Re-approval consent for a grant that no longer covers the manifest.
     fn open_reapprove(&mut self) {
+        if self.pending.is_some() {
+            return;
+        }
         let Some(row) = self.rows.get(self.selected) else {
             return;
         };
