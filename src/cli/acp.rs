@@ -63,6 +63,8 @@ pub enum AcpCommands {
     Stop {
         /// Exact Session id. Stops through the Daemon, with no local fallback.
         /// Refuses if the Daemon cannot verify and take ownership of the exact worker.
+        /// The stop continues if the CLI disconnects, but forced Daemon exit can interrupt it.
+        /// Profile creation, rename, deletion, and default changes wait while the stop settles.
         /// Mutually exclusive with `--all`.
         session: Option<String>,
         /// Stop every running agent worker.

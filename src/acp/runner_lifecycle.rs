@@ -183,8 +183,7 @@ struct Construction {
     /// Prompts a restart hands to this launch's session.
     carried_prompts: Mutex<Option<crate::acp::acp_client::CarriedPrompts>>,
     retirement: crate::acp::supervisor::RetirementResources,
-    // A runtime-owned stop with caller-selected grace can outlive orphan recovery's age limit.
-    stop_driver_active: std::sync::atomic::AtomicBool,
+    exact_stop: Mutex<Option<ExactStop>>,
     previous_runner: Mutex<Option<RunnerIdentity>>,
     retire_previous: std::sync::atomic::AtomicBool,
     spawn_attestor:
@@ -216,7 +215,7 @@ impl Default for Construction {
             stop_completion: Mutex::default(),
             carried_prompts: Mutex::default(),
             retirement: crate::acp::supervisor::RetirementResources::default(),
-            stop_driver_active: std::sync::atomic::AtomicBool::new(false),
+            exact_stop: Mutex::default(),
             previous_runner: Mutex::default(),
             retire_previous: std::sync::atomic::AtomicBool::new(false),
             spawn_attestor: Mutex::default(),
@@ -230,13 +229,33 @@ impl Default for Construction {
     }
 }
 
+struct ExactStop {
+    runner: RunnerIdentity,
+    grace: Duration,
+    term_sent_at: Option<tokio::time::Instant>,
+    driver_active: bool,
+}
+
+impl Construction {
+    fn exact_stop(&self) -> std::sync::MutexGuard<'_, Option<ExactStop>> {
+        self.exact_stop.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn stop_driver_active(&self) -> bool {
+        self.exact_stop()
+            .as_ref()
+            .is_some_and(|stop| stop.driver_active)
+    }
+}
+
+/// Losing a driver leaves the runner's TERM timing available to the reaper.
 pub(crate) struct StopDriver(Arc<Construction>);
 
 impl Drop for StopDriver {
     fn drop(&mut self) {
-        self.0
-            .stop_driver_active
-            .store(false, std::sync::atomic::Ordering::Release);
+        if let Some(stop) = self.0.exact_stop().as_mut() {
+            stop.driver_active = false;
+        }
     }
 }
 
@@ -342,11 +361,41 @@ impl Lease {
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
-    pub(crate) fn drive_stop(&self) -> StopDriver {
-        self.construction
-            .stop_driver_active
-            .store(true, std::sync::atomic::Ordering::Release);
+    pub(crate) fn drive_stop(&self, runner: RunnerIdentity, grace: Duration) -> StopDriver {
+        *self.construction.exact_stop() = Some(ExactStop {
+            runner,
+            grace,
+            term_sent_at: None,
+            driver_active: true,
+        });
         StopDriver(Arc::clone(&self.construction))
+    }
+
+    pub(crate) fn resume_stop_driver(&self) -> Option<StopDriver> {
+        self.construction.exact_stop().as_mut()?.driver_active = true;
+        Some(StopDriver(Arc::clone(&self.construction)))
+    }
+
+    pub(crate) fn stop_term_timing(
+        &self,
+        runner: RunnerIdentity,
+    ) -> Option<(Duration, Option<tokio::time::Instant>)> {
+        self.construction
+            .exact_stop()
+            .as_ref()
+            .filter(|stop| stop.runner == runner)
+            .map(|stop| (stop.grace, stop.term_sent_at))
+    }
+
+    pub(crate) fn note_stop_term_sent(&self, runner: RunnerIdentity) {
+        if let Some(stop) = self
+            .construction
+            .exact_stop()
+            .as_mut()
+            .filter(|stop| stop.runner == runner)
+        {
+            stop.term_sent_at = Some(tokio::time::Instant::now());
+        }
     }
 
     pub fn retirement(&self) -> &crate::acp::supervisor::RetirementResources {
@@ -1636,14 +1685,6 @@ impl LifecycleTable {
         }
     }
 
-    fn stop_driver_expired(entry: &Entry, since: Instant, orphaned_after: Duration) -> bool {
-        !entry
-            .construction
-            .stop_driver_active
-            .load(std::sync::atomic::Ordering::Acquire)
-            && since.elapsed() >= orphaned_after
-    }
-
     /// Claim a parked teardown for another attempt, or one still marked
     /// `Stopping` after `orphaned_after`: its driver was dropped (a request
     /// future cancelled mid-teardown) and would otherwise never settle.
@@ -1653,11 +1694,12 @@ impl LifecycleTable {
         orphaned_after: Duration,
     ) -> Option<RetryClaim> {
         let entry = self.entries.get_mut(session_id)?;
+        if entry.construction.stop_driver_active() {
+            return None;
+        }
         let (identity, attempts) = match entry.phase {
             Phase::TeardownRetry { identity, attempts } => (identity, attempts),
-            Phase::Stopping { attempts, since }
-                if Self::stop_driver_expired(entry, since, orphaned_after) =>
-            {
+            Phase::Stopping { attempts, since } if since.elapsed() >= orphaned_after => {
                 (None, attempts)
             }
             _ => return None,
@@ -1679,12 +1721,13 @@ impl LifecycleTable {
     pub fn retry_ids_after(&self, orphaned_after: Duration) -> Vec<String> {
         self.entries
             .iter()
-            .filter(|(_, e)| match e.phase {
-                Phase::TeardownRetry { .. } => true,
-                Phase::Stopping { since, .. } => {
-                    Self::stop_driver_expired(e, since, orphaned_after)
-                }
-                _ => false,
+            .filter(|(_, e)| {
+                let ready = match e.phase {
+                    Phase::TeardownRetry { .. } => true,
+                    Phase::Stopping { since, .. } => since.elapsed() >= orphaned_after,
+                    _ => false,
+                };
+                ready && !e.construction.stop_driver_active()
             })
             .map(|(id, _)| id.clone())
             .collect()
@@ -2568,7 +2611,7 @@ mod tests {
             table.claim_retry(ID, grace).is_none(),
             "a claimed retry is Stopping until it goes stale"
         );
-        let driver = claim.lease.drive_stop();
+        let driver = claim.lease.drive_stop(identity(9, 1), grace);
         table.age_stopping(ID, grace);
         assert!(table.retry_ids_after(grace).is_empty());
         assert!(table.claim_retry(ID, grace).is_none());
