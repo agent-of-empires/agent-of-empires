@@ -574,7 +574,7 @@ describe("SuggestionsView", () => {
   it.each([
     ["the user moved on while it was pending", ok, true],
     ["the dismissal is refused", { ok: false as const, error: "nope" }, false],
-  ])("leaves the focus alone when %s", async (_n, answer, movesOn) => {
+  ])("keeps the focus where it belongs when %s", async (_n, answer, movesOn) => {
     const reply = Promise.withResolvers<typeof answer>();
     dismissSuggestion.mockReturnValue(reply.promise);
     await open(snapshot({ items: [{ ...item, dismissed: true }] }), { initialDismissed: true });
@@ -583,7 +583,9 @@ describe("SuggestionsView", () => {
     fireEvent.click(forever);
     await waitFor(() => expect((forever as HTMLButtonElement).disabled).toBe(true));
     const elsewhere = screen.getByRole("searchbox");
-    if (movesOn) elsewhere.focus();
+    // A browser takes the focus from a button that is disabled; jsdom does not, even on `blur()`.
+    elsewhere.focus();
+    if (!movesOn) elsewhere.blur();
     const dismissal = answer.ok ? { dismissal: "item" as const } : {};
     fetchSuggestions.mockResolvedValue(snapshot({ items: [{ ...item, dismissed: true, ...dismissal }] }));
     await act(async () => reply.resolve(answer));
