@@ -2259,7 +2259,7 @@ fn acp_declaration_rejects_bad_fields() {
 }
 
 #[test]
-fn acp_agent_cli_needs_api_77_and_a_bare_binary_and_allowed_env() {
+fn acp_agent_cli_needs_api_74_and_a_bare_binary_and_allowed_env() {
     let body = |binary: &str, env: &str| {
         acp_body(&ACP.replace(
             "[agent_integrations.acp.adapter.binary]\n",
@@ -2269,7 +2269,7 @@ fn acp_agent_cli_needs_api_77_and_a_bare_binary_and_allowed_env() {
         ))
     };
     let ok = body("example", "EXAMPLE_CLI_PATH");
-    let parsed = parse(77, &ok);
+    let parsed = parse(74, &ok);
     let adapter = parsed.agent_integrations[0].acp.as_ref().unwrap();
     assert_eq!(
         adapter
@@ -2283,19 +2283,19 @@ fn acp_agent_cli_needs_api_77_and_a_bare_binary_and_allowed_env() {
         "example"
     );
     for (api, text, want) in [
-        (76, ok, "agent_cli requires api_version >= 77"),
+        (73, ok, "agent_cli requires api_version >= 74"),
         (
-            77,
+            74,
             body("bin/example", "EXAMPLE_CLI_PATH"),
             "agent_cli.binary",
         ),
         (
-            77,
+            74,
             body("--example", "EXAMPLE_CLI_PATH"),
             "agent_cli.binary",
         ),
-        (77, body("example", "NODE_OPTIONS"), "agent_cli.env"),
-        (77, body("example", "AOE_CLI_PATH"), "agent_cli.env"),
+        (74, body("example", "NODE_OPTIONS"), "agent_cli.env"),
+        (74, body("example", "AOE_CLI_PATH"), "agent_cli.env"),
     ] {
         let errors = invalid(api, &text);
         assert!(
