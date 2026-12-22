@@ -89,6 +89,9 @@ pub(super) struct Shared {
     /// A turn adopted mid-flight on resume, which no local prompt owns
     /// (#2899).
     pub(super) adopted_turn_active: AtomicBool,
+    /// The adopted turn's runner predates kept turn signals, so a `turn_error`
+    /// the previous daemon consumed is gone; cleared by the next prompt.
+    pub(super) adopted_turn_signals_lost: AtomicBool,
     /// While set, the per-prompt watchdog owns idle detection.
     pub(super) prompt_in_flight: Arc<AtomicBool>,
     pub(super) local_prompt_settled: tokio::sync::Notify,
@@ -180,6 +183,7 @@ impl Shared {
             prompt_sent_since_attach: AtomicBool::new(false),
             terminal_claim: state.terminal_claim.clone(),
             adopted_turn_active: AtomicBool::new(false),
+            adopted_turn_signals_lost: AtomicBool::new(false),
             prompt_in_flight,
             local_prompt_settled: tokio::sync::Notify::new(),
             runner_completion_pending: AtomicBool::new(false),
@@ -875,7 +879,7 @@ impl Shared {
             .as_ref()
         {
             Some(turn_error) => turn_error_limit(turn_error, &error.message, captured.as_ref()),
-            None if self.aoe.handles(Primitive::TurnError) => None,
+            None if self.turn_errors_claimed() => None,
             None => classify_rate_limit_error(error, captured.as_ref(), now),
         }
     }
@@ -929,6 +933,12 @@ impl Shared {
         Some(info)
     }
 
+    /// Whether no `turn_error` means none was sent, so core's own parsing stays off.
+    fn turn_errors_claimed(&self) -> bool {
+        self.aoe.handles(Primitive::TurnError)
+            && !self.adopted_turn_signals_lost.load(Ordering::Relaxed)
+    }
+
     /// Whether a failed prompt reports a missing login, by the same precedence.
     pub(super) fn prompt_needs_auth(&self, error: &agent_client_protocol::Error) -> bool {
         match self
@@ -938,7 +948,7 @@ impl Shared {
             .as_ref()
         {
             Some(turn_error) => turn_error.kind == TurnErrorKind::AuthRequired,
-            None if self.aoe.handles(Primitive::TurnError) => false,
+            None if self.turn_errors_claimed() => false,
             None => {
                 error.code == agent_client_protocol::ErrorCode::AUTH_REQUIRED
                     && crate::acp::acp_client::is_authentication_failure(&error.message)

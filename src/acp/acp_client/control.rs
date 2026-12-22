@@ -271,13 +271,20 @@ impl DaemonControlClient {
         }
     }
 
-    /// Obtain the runner's committed identity without touching agent session state.
-    pub(super) async fn resume_session(&self) -> Result<String, agent_client_protocol::Error> {
+    /// Obtain the runner's committed identity without touching agent session state,
+    /// and whether the runner keeps turn signals for an adopted turn.
+    pub(super) async fn resume_session(
+        &self,
+    ) -> Result<(String, bool), agent_client_protocol::Error> {
         self.send(ControlBody::ResumeSession)
             .await
             .map_err(|e| acp_internal_error(format!("control write failed: {e}")))?;
         match self.handshake_rx.lock().await.recv().await {
-            Some(ControlBody::SessionReady { acp_session_id, .. }) => Ok(acp_session_id),
+            Some(ControlBody::SessionReady {
+                acp_session_id,
+                turn_signals_kept,
+                ..
+            }) => Ok((acp_session_id, turn_signals_kept)),
             Some(ControlBody::HandshakeFailed { error }) => Err(acp_error_from_value(error)),
             _ => Err(acp_internal_error(
                 "control channel closed during resume".into(),
@@ -1555,6 +1562,7 @@ mod tests {
                             acp_session_id: "sid-stored".into(),
                             result: serde_json::json!({}),
                             adapter_frames: 0,
+                            turn_signals_kept: true,
                         },
                         ControlBody::Prompt { request } => {
                             assert_eq!(request["sessionId"], "sid-stored");
@@ -1730,6 +1738,7 @@ mod tests {
                                 acp_session_id: "actual".into(),
                                 result: serde_json::json!({}),
                                 adapter_frames: 0,
+                                turn_signals_kept: true,
                             },
                         )
                         .await
@@ -1952,6 +1961,7 @@ mod tests {
                                 acp_session_id: "s".into(),
                                 result: serde_json::json!({}),
                                 adapter_frames: 0,
+                                turn_signals_kept: true,
                             },
                             ControlBody::Notify {
                                 method: "session/update".into(),

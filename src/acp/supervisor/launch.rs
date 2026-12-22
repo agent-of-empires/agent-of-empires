@@ -5099,6 +5099,7 @@ time.sleep(60)
                         acp_session_id: "acp-sid".into(),
                         result: serde_json::json!({}),
                         adapter_frames: 0,
+                        turn_signals_kept: true,
                     },
                     frame => panic!("unexpected attach handshake frame: {frame:?}"),
                 };

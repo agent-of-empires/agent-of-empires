@@ -308,6 +308,7 @@ async fn adopted_turn_with_carried_prompt(scenario: Scenario) {
                         acp_session_id: "native".into(),
                         result: serde_json::json!({}),
                         adapter_frames: 0,
+                        turn_signals_kept: true,
                     },
                     ControlBody::Prompt { request } => {
                         let text = request["prompt"][0]["text"].as_str().unwrap().to_owned();

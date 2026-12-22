@@ -246,6 +246,7 @@ impl Session {
                 _gate = shared.aoe.lifecycle_gate.lock() => {
                     clear_captured_rejections(&shared.rate_limit_rejections);
                     *shared.turn_error.lock().expect("turn error mutex poisoned") = None;
+                    shared.adopted_turn_signals_lost.store(false, Ordering::Relaxed);
                     break shared.prompt_epoch.fetch_add(1, Ordering::Relaxed) + 1;
                 }
                 // The gate holder may wait on this channel; what it sends is stale.
