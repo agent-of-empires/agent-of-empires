@@ -2,14 +2,15 @@
 
 import { act, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { PluginPage } from "../../../lib/api";
+import type { PluginPage, SpeechStatus } from "../../../lib/api";
 import type { ResolvedTheme } from "../../../lib/theme";
 import { setResolvedTheme } from "../../../lib/theme";
 import { setHeaderPageSlot } from "../../../lib/headerSlot";
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { PluginPageView } from "../PluginPageView";
 import { feedDrawerSwipe, useDrawerSwipe } from "../../../hooks/useDrawerSwipe";
 import { mayHaveSoftKeyboard } from "../../../lib/editingFocus";
+import { startRecorder } from "../../../lib/speechRecorder";
 import { useSplitPaneSession } from "../../../lib/splitPaneSession";
 import type { SessionMenuRequest } from "../PluginSessionMenu";
 
@@ -17,6 +18,7 @@ const h = vi.hoisted(() => ({
   wide: true,
   roomForBeside: true,
   pages: null as PluginPage[] | null,
+  speech: null as SpeechStatus | null,
   mint: vi.fn<(url: string) => Promise<string | null>>(),
   sessions: vi.fn(),
   uiState: vi.fn(),
@@ -39,7 +41,9 @@ vi.mock("../../../lib/pluginUiContext", async (importActual) => ({
   ...(await importActual<typeof import("../../../lib/pluginUiContext")>()),
   usePluginPages: () => h.pages,
 }));
+vi.mock("../../../lib/speechRecorder");
 vi.mock("../../../lib/api", () => ({
+  fetchSpeech: () => Promise.resolve(h.speech),
   mintPluginPageTicket: (url: string) => h.mint(url),
   fetchPluginSessions: (pluginId: string) => h.sessions(pluginId),
   fetchPluginUiState: () => h.uiState(),
@@ -132,6 +136,7 @@ async function openFrame(ui: ReactNode = <Host />) {
 
 beforeEach(() => {
   h.pages = [board];
+  h.speech = null;
   h.mint.mockReset();
   h.sessions.mockReset();
   h.uiState.mockReset();
@@ -400,6 +405,7 @@ describe("PluginPageView", () => {
         headerTabs: true,
         inlineMedia: true,
         workerRequests: true,
+        speech: false,
       },
     });
     act(() => setResolvedTheme(darkTheme));
@@ -681,6 +687,199 @@ describe("PluginPageView", () => {
       expect(h.trash).not.toHaveBeenCalled();
     },
   );
+
+  describe("dictation", () => {
+    const granted = { ...board, capabilities: ["speech.input"] };
+    async function record() {
+      h.pages = [granted];
+      const cancel = vi.fn();
+      const answers: { ok: boolean; text: string; message?: string; code?: string }[] = [];
+      const heard = vi.fn(() => (answers.length ? Promise.resolve(answers.shift()) : new Promise(() => {})));
+      let draft!: (text: string, settled?: number) => void;
+      vi.mocked(startRecorder).mockImplementation(async (_options, { onDraft }) => {
+        draft = onDraft;
+        return {
+          levels: [1, 1],
+          stop: () => heard,
+          cancel,
+        } as never;
+      });
+      const opened = await readyFrame();
+      const ask = (method: string, params = {}) =>
+        opened.request({ aoeBridge: 1, id: method, method: `speech.${method}`, params });
+      // The second one arrives before the first has rendered.
+      await act(async () => void (await Promise.all([ask("start", { hints: ["Desks"] }), ask("start")])));
+      const last = () => pushes(opened.port, "speech").at(-1);
+      await waitFor(() => expect(last()).toMatchObject({ state: "recording" }));
+      act(() => draft("run clipy", 4));
+      return { ...opened, ask, answers, heard, cancel, last };
+    }
+
+    it("gives the page the text as it grows and the final one, with the sound level to draw", async () => {
+      const { ask, answers, last, port } = await record();
+      expect(vi.mocked(startRecorder).mock.lastCall![0].hints).toContain("Desks");
+      expect(last()).toEqual({ id: 1, state: "recording", text: "run clipy", settled: 4 });
+      await waitFor(() => expect(pushes(port, "speechLevel")).toEqual([{ id: 1, level: 1 }]));
+      expect(port.postMessage).toHaveBeenCalledWith(
+        expect.objectContaining({ id: "start", error: expect.objectContaining({ code: "busy" }) }),
+      );
+
+      answers.push({ ok: true, text: "Run Clippy." });
+      // In one act, as when a cloud provider heard all of it already: `finishing` never renders.
+      await act(() => ask("stop", { id: 1 }));
+      await waitFor(() => expect(last()).toEqual({ id: 1, state: "done", text: "Run Clippy.", settled: 11 }));
+    });
+
+    it("keeps the draft of a failed recording for another try, and leaves nothing after a cancelled one", async () => {
+      const { ask, answers, last } = await record();
+      answers.push({ ok: false, text: "", message: "The Speech server is busy." });
+      await ask("stop", { id: 1 });
+      const failed = { state: "failed", text: "run clipy", message: "The Speech server is busy.", retry: true };
+      await waitFor(() => expect(last()).toMatchObject(failed));
+
+      await ask("retry", { id: 1 });
+      expect(last()).toMatchObject({ state: "finishing" });
+      await ask("cancel", { id: 1 });
+      expect(last()).toEqual({ id: 1, state: "cancelled", text: "", settled: 0 });
+    });
+
+    it.each(["stop", "cancel"])("a %s right behind the start ends it, and the page hears so", async (method) => {
+      h.pages = [granted];
+      vi.mocked(startRecorder).mockReturnValue(new Promise(() => {}));
+      const { port, request } = await readyFrame();
+      const ask = (method: string, params = {}) =>
+        request({ aoeBridge: 1, id: method, method: `speech.${method}`, params });
+      await act(async () => void (await Promise.all([ask("start"), ask(method, { id: 1 })])));
+      expect(vi.mocked(startRecorder).mock.lastCall![0].signal.aborted).toBe(true);
+      expect(pushes(port, "speech")).toEqual([{ id: 1, state: "cancelled", text: "", settled: 0 }]);
+      await ask("start");
+      expect(pushes(port, "speech").at(-1)).toMatchObject({ id: 2, state: "opening" });
+    });
+
+    it("ends a recording whose permission goes while its start arrives", async () => {
+      h.pages = [granted];
+      vi.mocked(startRecorder)
+        .mockClear()
+        .mockReturnValue(new Promise(() => {}));
+      let turn!: (readOnly: boolean) => void;
+      const Turning = () => {
+        const [readOnly, set] = useState(false);
+        useEffect(() => void (turn = set), []);
+        return <Host readOnly={readOnly} />;
+      };
+      const { port } = await readyFrame(<Turning />);
+      await act(async () => {
+        turn(true);
+        port.onmessage?.({ data: { aoeBridge: 1, id: "s", method: "speech.start", params: {} } } as MessageEvent);
+      });
+      expect(vi.mocked(startRecorder).mock.lastCall![0].signal.aborted).toBe(true);
+      expect(pushes(port, "speech").at(-1)).toMatchObject({ id: 1, state: "cancelled" });
+    });
+
+    it("takes a repeated stop or retry once", async () => {
+      const { ask, answers, heard, last } = await record();
+      answers.push({ ok: false, text: "", message: "Busy." });
+      const twice = (method: string) =>
+        act(async () => void (await Promise.all([ask(method, { id: 1 }), ask(method, { id: 1 })])));
+      await twice("stop");
+      await waitFor(() => expect(last()).toMatchObject({ state: "failed", retry: true }));
+      expect(heard).toHaveBeenCalledTimes(1);
+      await twice("retry");
+      expect(last()).toMatchObject({ state: "finishing" });
+      expect(heard).toHaveBeenCalledTimes(2);
+    });
+
+    it.each([
+      ["finishing", [], { state: "cancelled", text: "" }],
+      ["failed", [{ ok: false, text: "", message: "Busy." }], { state: "failed", text: "run clipy", retry: false }],
+    ])(
+      "turning read-only while %s leaves the page only a draft it already had to keep",
+      async (state, answer, left) => {
+        const { ask, answers, last, rerender } = await record();
+        answers.push(...answer);
+        await ask("stop", { id: 1 });
+        await waitFor(() => expect(last()).toMatchObject({ state }));
+        rerender(<Host readOnly />);
+        expect(last()).toMatchObject(left);
+      },
+    );
+
+    it("drops a failed recording's sound when the next start finds no Speech server", async () => {
+      const { ask, answers, cancel, last, port } = await record();
+      answers.push({ ok: false, text: "", message: "No server.", code: "speech_not_configured" });
+      await ask("stop", { id: 1 });
+      await waitFor(() => expect(last()).toMatchObject({ state: "failed", retry: true }));
+      fireEvent.keyDown(await screen.findByRole("dialog"), { key: "Escape" });
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      await ask("start");
+      expect(cancel).toHaveBeenCalled();
+      await waitFor(() => expect(last()).toEqual({ id: 2, state: "cancelled", text: "", settled: 0 }));
+      await ask("retry", { id: 2 });
+      expect(port.postMessage).toHaveBeenLastCalledWith(
+        expect.objectContaining({ id: "retry", error: expect.anything() }),
+      );
+    });
+
+    it("stops when the maximized session hides the page, keeps the words, and starts none until it shows", async () => {
+      const { answers, ask, last, port, request } = await record();
+      await request(openSession("s"));
+      answers.push({ ok: true, text: "Run Clippy." });
+      fireEvent.click(screen.getByRole("button", { name: "Maximize session" }));
+      await waitFor(() => expect(last()).toEqual({ id: 1, state: "done", text: "Run Clippy.", settled: 11 }));
+      await ask("start");
+      expect(port.postMessage).toHaveBeenLastCalledWith(
+        expect.objectContaining({ id: "start", error: expect.objectContaining({ code: "failed" }) }),
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Restore split" }));
+      await ask("start");
+      await waitFor(() => expect(last()).toMatchObject({ id: 2, state: "recording" }));
+    });
+
+    it("without a Speech server opens the form instead, and takes no further start while it is open", async () => {
+      h.pages = [granted];
+      h.speech = { connection: null, local_server: null, cloud_providers: [] };
+      const { port, request } = await readyFrame();
+      const start = (id: string) => request({ aoeBridge: 1, id, method: "speech.start", params: {} });
+      await start("first");
+      await screen.findByRole("dialog");
+      expect(pushes(port, "speech")).toEqual([{ id: 1, state: "cancelled", text: "", settled: 0 }]);
+      await start("second");
+      expect(port.postMessage).toHaveBeenLastCalledWith(
+        expect.objectContaining({ id: "second", error: expect.objectContaining({ code: "busy" }) }),
+      );
+    });
+
+    it.each([
+      ["brings the permission to", [board, granted]],
+      ["brings the permission back to", [granted, board, granted]],
+    ])("waits for the reload when an update %s an open page", async (_name, [first, ...updates]) => {
+      h.pages = [first!];
+      const { port, request, rerender } = await readyFrame();
+      for (const update of updates) {
+        h.pages = [update];
+        rerender(<Host />);
+      }
+      expect(pushes(port, "context").at(-1)).toMatchObject({ pageUpdated: true, speech: false });
+      await request({ aoeBridge: 1, id: "s", method: "speech.start", params: {} });
+      expect(port.postMessage).toHaveBeenLastCalledWith(
+        expect.objectContaining({ id: "s", error: expect.objectContaining({ code: "capability_denied" }) }),
+      );
+    });
+
+    it.each([
+      ["the page reloads itself", ({ frame }: Awaited<ReturnType<typeof record>>) => fireEvent.load(frame)],
+      [
+        "the dashboard turns read-only",
+        ({ rerender }: Awaited<ReturnType<typeof record>>) => rerender(<Host readOnly />),
+      ],
+    ])("ends the recording when %s", async (_name, leave) => {
+      const opened = await record();
+      fireEvent.load(opened.frame);
+      expect(opened.cancel).not.toHaveBeenCalled();
+      leave(opened);
+      expect(opened.cancel).toHaveBeenCalled();
+    });
+  });
 
   it("gates an open channel's requests on the current mode", async () => {
     const { send, rerender, nonce } = await openFrame();

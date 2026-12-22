@@ -790,7 +790,7 @@ pub(crate) fn install_zeta_acp_plugin(extra: &str) {
              [agent_integrations.acp]\nid = \"zeta\"\ndisplay_name = \"Zeta\"\n\
              failure_policy = \"neutral_boot\"\n\
              [agent_integrations.acp.proxy]\ncommand = \"bin/proxy\"\n\
-             protocol_version = 2\nprimitive_schema_version = 3\n{extra}"
+             protocol_version = 2\nprimitive_schema_version = 4\n{extra}"
         ),
     );
 }
@@ -841,6 +841,11 @@ pub fn sandbox_needing_login(home: &Path, inst: &mut crate::session::Instance) -
         workspace_root_identity: None,
     });
     shared
+}
+
+/// Creates and certifies `inst`'s private sandbox store, as its first launch does.
+pub fn admit_sandbox_store(inst: &crate::session::Instance) {
+    drop(crate::migrations::v033_isolate_sandbox_content::admit_fresh_instance(inst).unwrap());
 }
 
 /// Writes a fake Claude credential valid for an hour, as a login would.

@@ -43,7 +43,6 @@ describe("AuthStatusHint", () => {
 describe("AuthStatusHint signed out", () => {
   const signIn = (over: Partial<SignInContext> = {}): SignInContext => ({
     sessionId: "s1",
-    agent: "claude",
     agentName: "Claude Code",
     sandboxed: false,
     onOpenTerminal: vi.fn(),
