@@ -3243,18 +3243,19 @@ mod tests {
 
     #[test]
     fn unpinned_hint_names_the_newest_pinned_release() {
-        let _featured = crate::session::test_support::EnvGuard::unset(&["AOE_FEATURED_INDEX_PATH"]);
-        let index = FeaturedIndex::load().unwrap();
-        let entry = index.get("agent-of-empires.github").unwrap();
-        let newest = entry
-            .versions
-            .keys()
-            .max_by_key(|v| semver::Version::parse(v).unwrap())
-            .unwrap();
-        let hint = pinned_hint("agent-of-empires.github");
+        let pins = tempfile::tempdir().unwrap();
+        let index = pins.path().join("featured.toml");
+        std::fs::write(
+            &index,
+            "[plugins.\"acme.board\"]\nsource = \"gh:acme/board\"\nversions = { \"1.9.0\" = \"sha256:a\", \"1.10.0\" = \"sha256:b\" }\n",
+        )
+        .unwrap();
+        let _featured =
+            crate::session::test_support::EnvGuard::set(&[("AOE_FEATURED_INDEX_PATH", &index)]);
         assert!(
-            hint.contains(&format!("aoe plugin install {}@v{newest}", entry.source)),
-            "{hint}"
+            pinned_hint("acme.board").contains("`aoe plugin install gh:acme/board@v1.10.0`"),
+            "{}",
+            pinned_hint("acme.board")
         );
         assert_eq!(
             pinned_hint("acme.unlisted"),
