@@ -2609,6 +2609,7 @@ pub(crate) fn approval_update_for_test(nonce: &str, seq: u64) -> WsMessage {
                     started_at: at,
                     parent_tool_call_id: None,
                     memory_recall: None,
+                    tool_presentation: None,
                     diffs: Vec::new(),
                 },
                 destructive: false,
