@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { ChevronRight } from "lucide-react";
 
 import type { PluginUpdateStatus, PluginView } from "../../lib/api";
@@ -20,7 +21,8 @@ interface Props {
   onOpen: () => void;
   onToggle: (enabled: boolean) => void;
   onUpdate: () => void;
-  onUninstall: () => void;
+  /** `opener` is the row's ⋯, for the confirm to hand focus back to. */
+  onUninstall: (opener: HTMLElement | null) => void;
 }
 
 /** One installed plugin in the list. The row opens the plugin's page; its switch, Update and ⋯ work from here too. */
@@ -36,8 +38,10 @@ export function PluginRow({
   onUninstall,
 }: Props) {
   const repo = githubUrl(plugin.source);
+  const [row, setRow] = useState<HTMLDivElement | null>(null);
+  const uninstall = () => onUninstall(row?.querySelector<HTMLElement>('[aria-haspopup="menu"]') ?? null);
   const menu: OverflowItem[] = [
-    ...(plugin.source ? [{ label: "Uninstall", onClick: onUninstall }] : []),
+    ...(plugin.source ? [{ label: "Uninstall", onClick: uninstall }] : []),
     ...(repo ? [{ label: "View on GitHub", onClick: () => void window.open(repo, "_blank", "noopener") }] : []),
   ];
   const updateButton = !readOnly && update?.needs_update && (
@@ -55,6 +59,7 @@ export function PluginRow({
   return (
     // The name's button covers the row, so all of it opens the page while each control keeps its own clicks.
     <div
+      ref={setRow}
       className="relative flex items-center gap-3 px-4 py-3 transition-colors max-md:flex-wrap first:rounded-t-[inherit] last:rounded-b-[inherit] hover:bg-surface-700/30"
       data-testid={`plugin-${plugin.id}`}
     >

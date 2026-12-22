@@ -562,6 +562,10 @@ describe("uninstall and job progress", () => {
     fireEvent.click(screen.getByRole("button", { name: "More for Example" }));
     fireEvent.click(screen.getByRole("menuitem", { name: "Uninstall" }));
     expect(document.activeElement).toBe(screen.getByTestId("plugin-uninstall-cancel"));
+    fireEvent.click(screen.getByTestId("plugin-uninstall-cancel"));
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "More for Example" }));
+    fireEvent.click(screen.getByRole("button", { name: "More for Example" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Uninstall" }));
     await click("plugin-uninstall-confirm-button");
     await waitFor(() => expect(api.startPluginUninstall).toHaveBeenCalledWith("example.plugin"));
     expect(screen.queryByRole("button", { name: "More for Agent Status Detection" })).toBeNull();

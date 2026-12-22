@@ -71,6 +71,9 @@ export function usePluginList(shown = true) {
 
 export type PluginList = ReturnType<typeof usePluginList>;
 
+// Counts checks started in this page, across visits to Settings, so an earlier one never replaces a later one.
+let checksStarted = 0;
+
 /** On-demand update checks and the preview, review and apply flow. */
 export function usePluginUpdates(setError: (e: string | null) => void, startJob: (job: PluginJobRef) => void) {
   const [lastCheck, setLastCheck] = useState(loadUpdateCheck);
@@ -92,24 +95,19 @@ export function usePluginUpdates(setError: (e: string | null) => void, startJob:
 
   /** `plugins` is the list the check ran against, so a later version change retires its result. */
   const check = async (plugins: PluginView[]) => {
-    const at = Date.now();
+    const started = ++checksStarted;
     setChecking(true);
     setError(null);
     try {
       const res = await fetchPluginUpdates();
       if (res.kind === "ok") {
-        // A check started later, here or in another visit, has already saved its result; keep it.
-        const stored = loadUpdateCheck();
-        if (stored && stored.at > at) {
-          setLastCheck(stored);
-          return;
-        }
+        if (started !== checksStarted) return;
         const installed = new Map(plugins.map((p) => [p.id, p.version]));
         const updates = res.updates.flatMap((s) => {
           const version = installed.get(s.id);
           return version === undefined ? [] : [[s.id, { ...s, installed: version }] as const];
         });
-        const next = { at, updates: Object.fromEntries(updates) };
+        const next = { at: Date.now(), updates: Object.fromEntries(updates) };
         setLastCheck(next);
         saveUpdateCheck(next);
       } else {

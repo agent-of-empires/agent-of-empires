@@ -68,6 +68,15 @@ export function PluginsSettings({
     marketplaceTabRef.current?.focus();
   };
   const uninstallDialogRef = useRef<HTMLDivElement | null>(null);
+  const [uninstallOpener, setUninstallOpener] = useState<HTMLElement | null>(null);
+  const askUninstall = (plugin: PluginView, opener: HTMLElement | null) => {
+    setUninstallOpener(opener);
+    setConfirmUninstall(plugin);
+  };
+  const cancelUninstall = () => {
+    setConfirmUninstall(null);
+    uninstallOpener?.focus();
+  };
   const [confirmWebOff, setConfirmWebOff] = useState<PluginView | null>(null);
   const [job, setJob] = useState<PluginJobRef | null>(null);
   const updates = usePluginUpdates(setError, setJob);
@@ -102,10 +111,11 @@ export function PluginsSettings({
         .find((node) => node instanceof HTMLElement && node.getAttribute("aria-modal") === "true");
       if (dialog && dialog !== uninstallDialogRef.current) return;
       setConfirmUninstall(null);
+      uninstallOpener?.focus();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [confirmUninstall]);
+  }, [confirmUninstall, uninstallOpener]);
 
   const onToggle = async (plugin: PluginView, enabled: boolean) => {
     setBusy(true);
@@ -154,7 +164,7 @@ export function PluginsSettings({
           onOpen={() => onOpenPlugin(plugin)}
           onToggle={(enabled) => requestToggle(plugin, enabled)}
           onUpdate={() => void updates.preview(plugin)}
-          onUninstall={() => setConfirmUninstall(plugin)}
+          onUninstall={(opener) => askUninstall(plugin, opener)}
         />
       ))}
     </div>
@@ -186,7 +196,7 @@ export function PluginsSettings({
           onToggle={(enabled) => requestToggle(opened, enabled)}
           onCheckUpdate={() => void updates.check(data?.plugins ?? [])}
           onUpdate={() => void updates.preview(opened)}
-          onUninstall={() => setConfirmUninstall(opened)}
+          onUninstall={() => askUninstall(opened, document.activeElement as HTMLElement | null)}
           onOpenDetail={() =>
             setDetail({
               source: opened.source ?? "",
@@ -358,7 +368,7 @@ export function PluginsSettings({
           role="dialog"
           aria-modal="true"
           aria-label={`Uninstall ${confirmUninstall.name}`}
-          onClick={() => setConfirmUninstall(null)}
+          onClick={cancelUninstall}
           data-testid="plugin-uninstall-confirm"
         >
           <div className={`w-full max-w-sm ${DIALOG} p-5 text-sm`} onClick={(e) => e.stopPropagation()}>
@@ -371,7 +381,7 @@ export function PluginsSettings({
               <button
                 type="button"
                 className={BUTTON_GHOST}
-                onClick={() => setConfirmUninstall(null)}
+                onClick={cancelUninstall}
                 // Opened from a row's ⋯, whose item is gone; Cancel is the safe place to land.
                 autoFocus
                 data-testid="plugin-uninstall-cancel"
