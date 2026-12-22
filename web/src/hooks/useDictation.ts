@@ -58,6 +58,7 @@ export function useDictation(
   const placed = useRef<Placed>({ before: "", draft: "", after: "" });
   // The recording or final text still waited for. Anything that answers for an earlier one is dropped.
   const attempt = useRef<object | null>(null);
+  const final = useRef(false);
   /** What cancel brings back. */
   const original = useRef({ text: "", caret: 0 });
 
@@ -154,6 +155,7 @@ export function useDictation(
     forget();
     if (!result.text) return setProblem({ text: NOTHING_HEARD, retry: false });
     put(result.text);
+    final.current = true;
   };
 
   const cancel = () => {
@@ -174,12 +176,12 @@ export function useDictation(
     setProblem({ text: NOTHING_HEARD, retry: false });
   };
 
-  const start = async () => {
+  const start = async (words: string[]) => {
     setProblem(null);
     enter("opening");
     setSilent(false);
     levels.current = [];
-    transcribe.current = null;
+    final.current = false;
     anchor();
     original.current = { text: whole(placed.current), caret: placed.current.before.length };
     setText({ ...placed.current, settled: placed.current.draft.length });
@@ -187,7 +189,7 @@ export function useDictation(
     const abort = (opening.current = new AbortController());
     try {
       const opened = await startRecorder(
-        { hints, policy, signal: abort.signal },
+        { hints: words, policy, signal: abort.signal },
         { onDraft: put, onSilent: setSilent, onEnded: stop },
       );
       if (attempt.current !== mine) return opened.cancel();
@@ -216,9 +218,15 @@ export function useDictation(
     levels,
     /** Nothing at all was heard for the first seconds. */
     silent,
-    start: () => {
-      if (configured) void start();
-      else setSetupOpen(true);
+    /** Whether the last recording's final text is in; `finishing` may never have rendered. */
+    final,
+    start: (words = hints) => {
+      // A failed recording must not go to the server connected now, nor a piece of it still being encoded.
+      recorder.current?.cancel();
+      forget();
+      if (configured) return void start(words);
+      setProblem(null);
+      setSetupOpen(true);
     },
     stop,
     /** Ends it and puts the text back as it was before. */
@@ -237,7 +245,9 @@ export function useDictation(
      * the draft itself is edited.
      */
     accepts,
-    /** `busy` as of now. This and the next two also work in a callback an older render made. */
+    /** The phase as of now. This and the next three also work in a callback an older render made. */
+    current: () => now.current,
+    /** `busy` as of now. */
     running: () => now.current !== "idle",
     /** The latest recording or try, for `unfinished`. */
     latest: () => attempt.current,

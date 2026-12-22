@@ -168,6 +168,11 @@ async fn held_back(state: &AppState, request: &PhonePush) -> Option<&'static str
     if toast && (watch == WebWatch::Everything || session.is_some_and(|id| watch.covers(id))) {
         return Some("the web dashboard is active");
     }
+    if let Some(id) = request.session_id.as_deref() {
+        if state.session_hidden(id).await {
+            return Some("the session is hidden");
+        }
+    }
     let plugin_id = request.plugin_id.clone();
     tokio::task::spawn_blocking(move || {
         if toast && crate::session::is_tui_active(IN_USE_WINDOW) {
@@ -420,9 +425,9 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn the_switches_and_cityhall_hold_a_notification_back() {
+    async fn the_switches_cityhall_and_a_hidden_session_hold_a_notification_back() {
         let _reload = crate::plugin::ReloadRegistryOnDrop;
-        let (_guard, state, _, _) = daemon().await;
+        let (_guard, state, _, id) = daemon().await;
         install(r#"["notifications"]"#);
         let mute = |id: &'static str| {
             crate::session::update_config(|c| c.web.notify_muted_plugins = vec![id.into()]).unwrap()
@@ -432,6 +437,16 @@ mod tests {
         mute("acme.desks");
         assert!(held_back(&state, &page()).await.is_some());
         mute("acme.other");
+
+        // A message about a hidden Session stays back, whatever a tap opens and with no toast.
+        let about = PhonePush {
+            toast: false,
+            session_id: Some(id),
+            ..page()
+        };
+        assert_eq!(held_back(&state, &about).await, None);
+        state.instances.write().await[0].hide();
+        assert!(held_back(&state, &about).await.is_some());
 
         let modes: [(&str, fn(&mut AppState)); 2] = [
             ("off for all", |s| {

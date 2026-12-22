@@ -3053,13 +3053,13 @@ impl PluginManifest {
                     ),
                 );
                 check(
-                    self.api_version >= 76
+                    self.api_version >= 74
                         || (profile.use_agent_wording.is_none()
                             && profile.sign_in.is_none()
                             && profile.startup_error_hints.is_empty()),
                     format!(
                         "agent_integrations[{i}].profile.use_agent_wording, sign_in and \
-                         startup_error_hints require api_version >= 76"
+                         startup_error_hints require api_version >= 74"
                     ),
                 );
                 if profile.declares_execution() {
@@ -3717,6 +3717,16 @@ impl PluginManifest {
                     .iter()
                     .any(|c| c.as_str() == MCP_SERVE_CAPABILITY),
                 "the mcp.confirm capability requires mcp.serve".into(),
+            );
+        }
+        if self
+            .capabilities
+            .iter()
+            .any(|c| c.as_str() == "speech.input")
+        {
+            check(
+                self.api_version >= 74,
+                "the speech.input capability requires api_version >= 74".into(),
             );
         }
         if self.api_version < 29 {

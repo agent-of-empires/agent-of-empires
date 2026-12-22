@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { Mic, Square, X } from "lucide-react";
 import type { Dictation } from "../hooks/useDictation";
 import { useFocusTrap } from "../hooks/useFocusTrap";
+import { BAR_MS, barCount, barHeight } from "../lib/waveform";
 import { CloseButton, Dialog, Spinner } from "./Dialog";
 
 const SpeechSetup = lazy(() => import("./SpeechSetup").then((m) => ({ default: m.SpeechSetup })));
@@ -23,9 +24,6 @@ function Elapsed() {
   );
 }
 
-/** Two blocks of sound make one bar, about twelve a second. */
-const BLOCKS = 2;
-const BAR_MS = 85;
 const STEP = 5;
 const BAR = 2.5;
 
@@ -43,7 +41,7 @@ function Waveform({ levels, still }: { levels: Dictation["levels"]; still: boole
     const draw = (now: number) => {
       frame = requestAnimationFrame(draw);
       const all = levels.current;
-      const have = Math.floor(all.length / BLOCKS);
+      const have = barCount(all);
       if (have !== bars) {
         // Without motion it moves on twice a second instead of gliding.
         if (calm && have - bars < 500 / BAR_MS) return;
@@ -59,10 +57,7 @@ function Waveform({ levels, still }: { levels: Dictation["levels"]; still: boole
       paint.fillStyle = getComputedStyle(canvas).color;
       const glide = calm ? 0 : Math.min(1, (now - since) / BAR_MS) * STEP;
       for (let i = 0; i * STEP < width + STEP; i++) {
-        const at = (bars - 1 - i) * BLOCKS;
-        const loud = at < 0 ? 0 : (all[at]! + all[at + 1]!) / 2;
-        // From a quiet room to a raised voice.
-        const size = Math.min(1, Math.max(0, (20 * Math.log10(loud || 1e-9) + 50) / 38)) ** 1.6;
+        const size = barHeight(all, bars - 1 - i);
         const tall = Math.max(BAR, size * height);
         paint.globalAlpha = size ? 1 : 0.4;
         paint.beginPath();
@@ -119,7 +114,7 @@ export function DictationControls({ dictation }: { dictation: Dictation }) {
         {status}
       </span>
       {phase === "idle" ? (
-        <button type="button" data-main aria-label="Dictate" title="Dictate" onClick={start} className={QUIET}>
+        <button type="button" data-main aria-label="Dictate" title="Dictate" onClick={() => start()} className={QUIET}>
           <Mic className="h-[18px] w-[18px] max-md:h-[22px] max-md:w-[22px]" strokeWidth={1.75} aria-hidden />
         </button>
       ) : (
