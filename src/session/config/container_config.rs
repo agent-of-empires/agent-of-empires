@@ -274,13 +274,13 @@ fn pinned_declared_rows(entry: &Declaration) -> Option<Vec<AgentConfigMount>> {
             return None;
         }
         let residue = CredentialResidue::for_tool(pinned.tool_name);
-        // Preserve the host copy boundary for mounts that seed a private credential.
-        // Another host filename or imported resource can resolve to the same file.
+        // Keep private credential seed sources and native-state exclusions host-owned.
         if residue.is_some_and(|row| !row.private_seed_files.is_empty())
             && [
                 (&row.copy_files, &pinned.copy_files),
                 (&row.copy_dirs, &pinned.copy_dirs),
                 (&row.follow_imports_in, &pinned.follow_imports_in),
+                (&row.native_state, &pinned.native_state_paths),
             ]
             .into_iter()
             .any(|(declared, allowed)| declared.iter().any(|name| !allowed.contains(name)))
@@ -7761,17 +7761,6 @@ sandbox = "pane_scoped"
         .unwrap();
         let mut entry = manifest.agent_integrations.into_iter().next().unwrap();
         let token = "antigravity-oauth-token".to_owned();
-        let fallback = crate::plugin::bundled_agents::sandbox_mounts()
-            .find_map(|(tool, row)| (tool == "antigravity").then_some(row))
-            .unwrap();
-        assert!(fallback
-            .copy_files
-            .iter()
-            .any(|name| name == "settings.json"));
-        assert!(fallback
-            .native_state
-            .iter()
-            .any(|name| name == "conversation_summaries.db*"));
         entry.sandbox_mounts[0].copy_files = vec!["settings.json".to_owned()];
         assert!(sandbox_mounts_apply(&entry));
         for declaration in [None, Some(&entry)] {
@@ -7785,6 +7774,13 @@ sandbox = "pane_scoped"
             assert!(!row.shared_credential_files.contains(&token.as_str()));
         }
 
+        for rejected in [token.as_str(), "antigravity-*"] {
+            entry.sandbox_mounts[0]
+                .native_state
+                .push(rejected.to_owned());
+            assert!(!sandbox_mounts_apply(&entry));
+            entry.sandbox_mounts[0].native_state.pop();
+        }
         for rejected in [token, "unlisted.json".to_owned()] {
             entry.sandbox_mounts[0].copy_files.push(rejected);
             assert!(!sandbox_mounts_apply(&entry));

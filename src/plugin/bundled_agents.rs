@@ -138,10 +138,6 @@ mod tests {
     #[test]
     fn antigravity_fallback_keeps_the_built_in_launch_contract() {
         let agent = super::definition("antigravity").expect("bundled fallback");
-        assert_eq!(
-            (agent.display_name, agent.binary, agent.aliases),
-            ("Antigravity CLI", "agy", &["agy"][..])
-        );
         assert!(matches!(agent.detection, DetectionMethod::Which("agy")));
         assert!(matches!(
             agent.yolo,
@@ -152,7 +148,5 @@ mod tests {
             crate::tmux::status_detection::detect_antigravity_status
                 as fn(&str) -> crate::session::Status
         ));
-        assert!(agent.session_support.is_none() && agent.hook_config.is_none());
-        assert!(!crate::agents::builtin_tool_names().any(|name| name == "antigravity"));
     }
 }

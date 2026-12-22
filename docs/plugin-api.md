@@ -362,7 +362,7 @@ home_seed_files = [{ name = ".claude.json", seed = "claude_onboarding" }]
 - `config_dir_env_var` is a `launch.container_env` key whose value is `/root/<container_dir>`.
 - `copy_files` refresh from the host each launch. `copy_dirs` seed only while individually absent in the store. `preserve_files` is a subset of `copy_files` that is not overwritten once present. `native_state` holds guarded globs relative to the mount, where `*` is the only wildcard. `host_process_markers` and `follow_imports_in` (files whose imports are followed, such as `CLAUDE.md`) are plain names. A `copy_files` entry must not equal or sit under a `copy_dirs` entry. Each `follow_imports_in` file must be in `copy_files` and not in `preserve_files`. Every directory and name in a row is ASCII, so no name can fold onto a credential file on a case-folding filesystem. `retains_native_resume = true` on any row keeps native resume for the agent.
 - `home_seed_files` names a host-owned seed, `claude_onboarding` (`.claude.json`) or `github_credential_gitconfig` (`.sandbox-gitconfig`). `name` must be that seed's file name; the plugin never supplies content.
-- When the fallback seeds a private credential, a takeover can only narrow its `copy_files`, `copy_dirs` and `follow_imports_in` lists. AoE still seeds and preserves the credential itself.
+- When the fallback seeds a private credential, a takeover can only narrow its `copy_files`, `copy_dirs`, `follow_imports_in` and `native_state` lists. AoE still seeds and preserves the credential itself.
 
 Current limits of a takeover's rows, which core does not yet apply:
 
