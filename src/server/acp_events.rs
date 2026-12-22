@@ -376,8 +376,19 @@ async fn recover_after_lag(state: &Arc<AppState>, skipped: u64) {
     }
 }
 
-pub(super) async fn acp_event_listener(state: Arc<AppState>) {
-    let mut rx = state.acp_events_tx.subscribe();
+/// Subscribes when called, not when first polled, so a caller can create it before whatever
+/// publishes and spawn it later.
+pub(super) fn acp_event_listener(
+    state: Arc<AppState>,
+) -> impl std::future::Future<Output = ()> + Send + 'static {
+    let rx = state.acp_events_tx.subscribe();
+    listen_to_acp_events(state, rx)
+}
+
+async fn listen_to_acp_events(
+    state: Arc<AppState>,
+    mut rx: tokio::sync::broadcast::Receiver<super::AcpBroadcastFrame>,
+) {
     loop {
         let received = tokio::select! {
             biased;
@@ -2764,12 +2775,6 @@ mod tests {
                 state.acp_supervisor.test_remove_worker(&id).await;
             }
             let listener = tokio::spawn(acp_event_listener(state.clone()));
-            for _ in 0..500 {
-                if state.acp_events_tx.receiver_count() > 0 {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-            }
             let gate = pause_assignment_listener_for_test(&id, 1);
             state
                 .acp_events_tx
@@ -2852,22 +2857,8 @@ mod tests {
             .acp_event_store
             .record(&id, 1, &stopped)
             .expect("record");
-        let listener = tokio::spawn(acp_event_listener(state.clone()));
-
-        // A broadcast only reaches receivers that subscribed before the send,
-        // and the spawned listener subscribes as its first act. Wait for that
-        // rather than racing it; nothing else in this test subscribes, so the
-        // count reaching 1 is precisely "the listener is listening".
-        for _ in 0..500 {
-            if state.acp_events_tx.receiver_count() > 0 {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-        }
-        assert!(
-            state.acp_events_tx.receiver_count() > 0,
-            "listener never subscribed"
-        );
+        // At startup the reconciler can publish before the listener task first runs (#6718).
+        let listener = acp_event_listener(state.clone());
 
         // The turn ends.
         state
@@ -2881,6 +2872,7 @@ mod tests {
                 recorded_at: None,
             })
             .expect("listener is subscribed");
+        let listener = tokio::spawn(listener);
 
         // The listener owns the write, so poll rather than sleeping a fixed
         // interval: the persist is a real flock'd file write. Wait on the
@@ -2932,7 +2924,6 @@ mod tests {
         let state = test_support::build_test_app_state(vec![inst]);
 
         let listener = tokio::spawn(acp_event_listener(state.clone()));
-        await_subscribed(&state).await;
         state
             .acp_events_tx
             .send(AcpBroadcastFrame {
@@ -2990,7 +2981,6 @@ mod tests {
             let mut changes = state.status_tx.subscribe();
 
             let listener = tokio::spawn(acp_event_listener(state.clone()));
-            await_subscribed(&state).await;
             let frame = |seq, event: Event, sidebar_status| AcpBroadcastFrame {
                 session_id: id.clone(),
                 seq,
@@ -4115,7 +4105,6 @@ mod tests {
             let listener = if !replayed {
                 let gate = pause_assignment_listener_for_test(&id, seq);
                 let listener = tokio::spawn(acp_event_listener(state.clone()));
-                await_subscribed(&state).await;
                 state
                     .acp_events_tx
                     .send(AcpBroadcastFrame {
@@ -4344,7 +4333,6 @@ mod tests {
                 }));
             let gate = pause_assignment_listener_for_test(&id, 1);
             let listener = tokio::spawn(acp_event_listener(state.clone()));
-            await_subscribed(&state).await;
             let event = crate::acp::Event::AcpSessionAssigned {
                 acp_session_id: assigned.into(),
             };
@@ -4565,7 +4553,6 @@ mod tests {
             state.acp_supervisor.hydrate_seqs(store.all_session_seqs());
             let gate = assignment_listener_gate_for_test(&id, None);
             let listener = tokio::spawn(acp_event_listener(state.clone()));
-            await_subscribed(&state).await;
             tokio::time::timeout(
                 timeout,
                 state.acp_supervisor.attach(
@@ -4651,17 +4638,6 @@ mod tests {
                 state = build(durable);
             }
         }
-    }
-    /// A broadcast only reaches receivers that subscribed before the send, and a spawned
-    /// listener subscribes as its first act.
-    async fn await_subscribed(state: &AppState) {
-        for _ in 0..500 {
-            if state.acp_events_tx.receiver_count() > 0 {
-                return;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-        }
-        panic!("listener never subscribed");
     }
 
     /// Poll the session row until `want` holds, bounded so a failure reports the reason.

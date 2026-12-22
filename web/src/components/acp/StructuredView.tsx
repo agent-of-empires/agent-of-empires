@@ -54,7 +54,7 @@ import { adapterFix } from "./adapterProtocol";
 import { focusAfterCard } from "./cardFocus";
 import { SystemNotices } from "./SystemNotices";
 import { TRANSCRIPT_COLUMN } from "./transcriptColumn";
-import { DismissLabelledPromptContext } from "./dismissLabelledPrompt";
+import { DismissLabelledPromptContext, PutBackLabelledPromptContext } from "./dismissLabelledPrompt";
 import { AssistantMessage, SendResultStatus, UserMessage } from "./ThreadMessages";
 import { NeedsYouBar } from "./NeedsYouBar";
 import { UsageLimitSection } from "./UsageLimitBanner";
@@ -447,7 +447,9 @@ function AcpChrome({
               )}
 
               <DismissLabelledPromptContext.Provider value={ctx.dismissLabelledPrompt}>
-                <ThreadPrimitive.Messages components={{ UserMessage, AssistantMessage }} />
+                <PutBackLabelledPromptContext.Provider value={ctx.putBackLabelledPrompt}>
+                  <ThreadPrimitive.Messages components={{ UserMessage, AssistantMessage }} />
+                </PutBackLabelledPromptContext.Provider>
               </DismissLabelledPromptContext.Provider>
               <SendResultStatus
                 rows={state.optimisticRows}
@@ -840,7 +842,6 @@ function ComposerDock({
           authStatus={state.authStatus}
           signIn={{
             sessionId,
-            agent: signInAgent,
             agentName: agentName(signInAgent),
             sandboxed: !!view.isSandboxed,
             onOpenTerminal: view.onOpenTerminal,

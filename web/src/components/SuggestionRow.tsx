@@ -308,22 +308,39 @@ function MoreMenu({
   );
 }
 
-/** "Forever" unmounts once the dismissal is permanent. When that button held the
- * keyboard, `fallback` takes its place; a user who focused elsewhere keeps it. */
+/** "Forever" is disabled during its request, which drops the keyboard focus it held, and
+ * unmounts once the dismissal is permanent. Then `fallback` takes the focus; after a refusal
+ * "Forever" gets it back. A user who focused elsewhere meanwhile keeps that. */
 function useForeverHandoff(fallback: RefObject<HTMLButtonElement | null>) {
-  const owed = useRef(false);
+  const owed = useRef<{ button: HTMLButtonElement; returned: boolean } | null>(null);
   // After every render, so a fallback the request in flight has disabled takes the
   // focus once that request lets go of it. The moment to focus arrives with the
   // request's answer, not with a key or click this component can handle.
   useEffect(() => {
     if (!owed.current) return;
-    fallback.current?.focus();
-    // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler -- focus follows the request's answer
-    if (document.activeElement === fallback.current) owed.current = false;
+    const { button, returned } = owed.current;
+    const active = document.activeElement;
+    if (active === button) return;
+    if (active && active !== document.body) {
+      owed.current = null;
+    } else if (!button.isConnected) {
+      fallback.current?.focus();
+      // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler
+      if (document.activeElement === fallback.current) owed.current = null;
+    } else if (!button.disabled) {
+      // Enabled once more just before a permanent dismissal unmounts it, so still owed; but
+      // only once, or a click on the page's background would be undone.
+      if (returned) owed.current = null;
+      else {
+        button.focus();
+        owed.current.returned = true;
+      }
+    }
   });
   /** Wrap the button's `onClick`: records whether it is the focused control. */
-  return (event: { currentTarget: Element }) => {
-    owed.current = document.activeElement === event.currentTarget;
+  return (event: { currentTarget: HTMLButtonElement }) => {
+    const button = event.currentTarget;
+    owed.current = document.activeElement === button ? { button, returned: false } : null;
   };
 }
 

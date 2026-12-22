@@ -192,6 +192,17 @@ impl SettingField {
         .collect()
     }
 
+    /// The word shown after a number field's value, such as "sec".
+    pub fn unit_label(&self) -> Option<&'static str> {
+        match &self.kind {
+            FieldKind::Schema {
+                widget: WidgetKind::Number { unit, .. },
+                ..
+            } => unit.map(|u| u.label()),
+            _ => None,
+        }
+    }
+
     /// Human-readable rendering of the current value (for read-only displays).
     pub fn display_value(&self) -> String {
         match &self.kind {

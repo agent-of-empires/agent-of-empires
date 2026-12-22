@@ -6,6 +6,7 @@ import {
   compareWorkspacesByCustomOrder,
   compareWorkspacesByLastActivity,
   headerTimeMs,
+  latestSession,
   sessionNeedsAttention,
   workspaceAttentionCount,
   workspaceIsPinned,
@@ -169,4 +170,12 @@ describe("plugin tone attention (#4446)", () => {
     expect(workspaceAttentionCount(workspace("w", sessions), attention)).toBe(2);
     expect(workspaceAttentionCount(workspace("w", sessions))).toBe(0);
   });
+});
+
+it("latestSession takes the session used last, whichever time says so, and the first on a tie (#7714)", () => {
+  const stale = session({ id: "stale", created_at: "2025-01-01T00:00:00Z", last_accessed_at: "2025-08-01T00:00:00Z" });
+  const recent = session({ id: "recent", created_at: "2025-11-28T00:00:00Z" });
+  expect(latestSession([stale, recent])?.id).toBe("recent");
+  expect(latestSession([recent, { ...recent, id: "twin" }])?.id).toBe("recent");
+  expect(latestSession([])).toBeUndefined();
 });

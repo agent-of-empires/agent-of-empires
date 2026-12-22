@@ -4738,7 +4738,7 @@ mod tests {
                 proxy: AcpProxy {
                     command: "bin/proxy".into(),
                     protocol_version: 2,
-                    primitive_schema_version: 3,
+                    primitive_schema_version: 4,
                 },
                 adapter: Some(AcpAdapter {
                     upstream_package: "@acme/helper-acp".into(),

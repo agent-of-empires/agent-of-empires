@@ -1504,11 +1504,7 @@ pub async fn update_theme(
     // Reject an unknown name so a typo cannot silently repaint to `default`.
     // Empty is allowed and clears back to the default builtin.
     for name in [&patch.name, &patch.web_name].into_iter().flatten() {
-        if !name.is_empty()
-            && !crate::tui::styles::available_themes()
-                .iter()
-                .any(|t| t == name)
-        {
+        if !name.is_empty() && !crate::theme::available_themes().iter().any(|t| t == name) {
             return api_error(
                 StatusCode::BAD_REQUEST,
                 "unknown_theme",
@@ -1565,7 +1561,7 @@ pub async fn update_theme(
             }
             config.effective_web_theme_name()
         })?;
-        Ok::<_, anyhow::Error>(crate::tui::styles::resolve_theme(&theme_name))
+        Ok::<_, anyhow::Error>(crate::theme::resolve_theme(&theme_name))
     })
     .await;
     if matches!(result, Ok(Ok(_))) {
@@ -2020,10 +2016,10 @@ pub struct ThemeChoice {
 
 pub async fn list_themes() -> Json<Vec<ThemeChoice>> {
     Json(
-        crate::tui::styles::available_themes()
+        crate::theme::available_themes()
             .into_iter()
             .map(|name| ThemeChoice {
-                label: crate::tui::styles::theme_label(&name).to_string(),
+                label: crate::theme::theme_label(&name).to_string(),
                 name,
             })
             .collect(),
@@ -2048,21 +2044,21 @@ const MAX_THEME_NAME_LEN: usize = 128;
 /// not run on a tokio worker thread.
 pub async fn get_resolved_theme(
     axum::extract::Path(name): axum::extract::Path<String>,
-) -> Json<crate::tui::styles::ResolvedTheme> {
+) -> Json<crate::theme::ResolvedTheme> {
     if name.len() > MAX_THEME_NAME_LEN {
         tracing::warn!(
             len = name.len(),
             "GET /api/themes/{{name}} rejected: name exceeds {} bytes",
             MAX_THEME_NAME_LEN,
         );
-        return Json(crate::tui::styles::resolve_theme("zinc"));
+        return Json(crate::theme::resolve_theme("zinc"));
     }
     tracing::debug!(theme = %name, "GET /api/themes/{{name}}");
-    let resolved = tokio::task::spawn_blocking(move || crate::tui::styles::resolve_theme(&name))
+    let resolved = tokio::task::spawn_blocking(move || crate::theme::resolve_theme(&name))
         .await
         .unwrap_or_else(|e| {
             tracing::warn!(error = %e, "theme resolve task panicked, falling back to default");
-            crate::tui::styles::resolve_theme("zinc")
+            crate::theme::resolve_theme("zinc")
         });
     Json(resolved)
 }
@@ -2072,16 +2068,16 @@ pub async fn get_resolved_theme(
 /// config. Sync work runs in `spawn_blocking`.
 pub async fn get_current_theme(
     State(state): State<Arc<AppState>>,
-) -> Json<crate::tui::styles::ResolvedTheme> {
+) -> Json<crate::theme::ResolvedTheme> {
     tracing::debug!(target: "http.api.system", profile = %*state.served_profile(), "GET /api/theme/current");
     let resolved = tokio::task::spawn_blocking(move || {
         let name = crate::session::Config::load_or_warn().effective_web_theme_name();
-        crate::tui::styles::resolve_theme(&name)
+        crate::theme::resolve_theme(&name)
     })
     .await
     .unwrap_or_else(|e| {
         tracing::warn!(error = %e, "current theme resolve task panicked, falling back to default");
-        crate::tui::styles::resolve_theme("zinc")
+        crate::theme::resolve_theme("zinc")
     });
     Json(resolved)
 }
@@ -4322,7 +4318,7 @@ mod tests {
         );
 
         // A fresh name still lands when its stale color mode is dropped from the same patch.
-        let name = crate::tui::styles::available_themes().remove(0);
+        let name = crate::theme::available_themes().remove(0);
         assert_eq!(
             save("tab1.1", Some(name.clone()), Some(ColorMode::Truecolor)).await,
             StatusCode::OK

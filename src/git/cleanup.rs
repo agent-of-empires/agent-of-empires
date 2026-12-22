@@ -211,7 +211,9 @@ fn dirty_files(worktree_path: &Path) -> Result<Vec<String>, git2::Error> {
     let mut opts = git2::StatusOptions::new();
     opts.include_untracked(true)
         .recurse_untracked_dirs(true)
-        .include_ignored(false);
+        .include_ignored(false)
+        // A check must not take `index.lock` from an agent's git.
+        .update_index(false);
 
     let statuses = repo.statuses(Some(&mut opts))?;
 

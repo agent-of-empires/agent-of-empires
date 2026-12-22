@@ -1120,6 +1120,7 @@ impl HeldAttachRunner {
                                     acp_session_id: native_id.clone(),
                                     result: serde_json::json!({}),
                                     adapter_frames: 0,
+                                    turn_signals_kept: true,
                                 },
                             )
                             .await

@@ -104,7 +104,7 @@ fn project_default_tool_is_set_edited_refused_and_cleared_through_the_cli() {
     };
     let supported_agents_include_claude = |stderr: &str| {
         stderr
-            .split_once("Supported built-in and configured custom agents:")
+            .split_once("Supported agents:")
             .is_some_and(|(_, agents)| agents.contains("claude"))
     };
 
