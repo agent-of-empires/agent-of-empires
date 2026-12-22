@@ -162,7 +162,14 @@ function ProjectTree({
     onEntryDeleted?.(row.path);
   };
 
-  const activate = (row: TreeRow) => (row.kind === "dir" ? setOpen(row.path, !row.expanded) : onOpenFile(row.path));
+  const activate = (row: TreeRow) => {
+    if (row.kind !== "dir") return onOpenFile(row.path);
+    // A filtered folder match opens in the tree, which the filter would hide.
+    if (query) {
+      setFilter("");
+      reveal(row.path);
+    } else setOpen(row.path, !row.expanded);
+  };
 
   const onRowKey = (e: KeyboardEvent, row: TreeRow, i: number) => {
     const focus = (j: number) => rowRefs.current[j]?.focus();
