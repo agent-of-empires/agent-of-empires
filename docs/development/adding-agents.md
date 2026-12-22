@@ -62,7 +62,7 @@ An agent that shows a persistent mode line under its input box (Claude Code's `â
 
 **5. Container mount**: add a `BUILTIN_MOUNTS` row (`tool_name`, `host_rel`, `container_suffix`, `copy_files`, `native_state_paths`), or `sandbox_mounts` in a bundled fallback's declaration, so the resolved config store is mounted where the containerized binary reads it, and install hooks and session-id sidecars into that mounted store. Declare a sandbox capture context only after this path is proven.
 
-**Provider routing**: an agent whose CLI switches LLM backends through environment flags declares `providers` on its integration instead of core branching on its name; see [Provider routing](../plugin-api.md#provider-routing-api-79). An agent that declares none cannot switch providers and receives no provider flags, forwarded variables or provider mounts in a sandbox.
+**Provider routing**: an agent whose CLI switches LLM backends through environment flags declares `providers` on its integration instead of core branching on its name; see [Provider routing](../plugin-api.md#provider-routing-api-74). An agent that declares none cannot switch providers and receives no provider flags, forwarded variables or provider mounts in a sandbox.
 
 **6. Dockerfile**: install the agent and add its config dir to the `mkdir -p` block.
 
