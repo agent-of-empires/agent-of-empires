@@ -177,6 +177,7 @@ impl Runner {
                 in_flight,
                 Instant::now() + Duration::from_secs(5),
                 lease,
+                None,
             )
             .await
             .unwrap();
@@ -614,4 +615,47 @@ async fn rejected_prompt_over_the_runner_keeps_the_connection() {
         assert!(client.control_loss().is_none());
         client.shutdown().await.unwrap();
     }
+}
+
+/// A control loss before the fork's assignment keeps the children owed to it.
+#[tokio::test]
+async fn reattach_publishes_the_pending_fork_children_before_the_assignment() {
+    let runner = Runner::new();
+    let mut client = runner.attach(false).await;
+    runner.disconnect(&mut client).await;
+    let child = serde_json::from_value(serde_json::json!({
+        "session_id": "c1", "parent_session_id": "parent", "state": "idle"
+    }))
+    .unwrap();
+    let lease = LifecycleTable::new(1)
+        .admit("recovery", ResumeKind::Attach)
+        .unwrap();
+    let roster = ForkRoster {
+        from: "parent".into(),
+        children: vec![child],
+        logged: Default::default(),
+    };
+    let mut next = client
+        .reattach(
+            "native".into(),
+            false,
+            Instant::now() + Duration::from_secs(5),
+            lease,
+            Some(roster),
+        )
+        .await
+        .unwrap();
+    let mut seen_child = false;
+    timeout(Duration::from_secs(5), async {
+        loop {
+            match next.next_event().await.unwrap() {
+                Event::SubagentUpdated { .. } => seen_child = true,
+                Event::AcpSessionAssigned { .. } => break,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(seen_child, "the child must precede the assignment");
 }

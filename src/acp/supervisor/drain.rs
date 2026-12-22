@@ -25,7 +25,7 @@ use super::{
     PendingContextReset, Persisted, SeqMap, SharedSet, Supervisor, SupervisorError, WorkerKind,
     Workers, MAX_RESPAWNS_IN_WINDOW, RESPAWN_BACKOFF, RESTART_WINDOW,
 };
-use crate::acp::acp_client::{AcpClient, AcpError, ControlLoss, SpawnConfig};
+use crate::acp::acp_client::{AcpClient, AcpError, ControlLoss, ForkRoster, SpawnConfig};
 use crate::acp::runner_lifecycle::{
     InstallError, Lease, LifecycleTable, PrimeOwnership, ProcessControl, RunnerIdentity,
     WorkerPhase,
@@ -905,6 +905,7 @@ impl<S: BroadcastSink> Drain<S> {
             if attempt == 1 && !self.admit_reattach(lease).await {
                 return None;
             }
+            let fork = self.pending_fork_roster(lease).await;
             let resume_by = tokio::time::Instant::now() + CONTROL_REATTACH_DEADLINE;
             let attempt_result = tokio::time::timeout_at(
                 resume_by,
@@ -913,6 +914,7 @@ impl<S: BroadcastSink> Drain<S> {
                     loss.turn_in_flight,
                     resume_by,
                     lease.clone(),
+                    fork,
                 ),
             )
             .await
@@ -938,6 +940,22 @@ impl<S: BroadcastSink> Drain<S> {
             }
         }
         None
+    }
+
+    /// The fork's children still owed, until the assignment consumes the intent.
+    async fn pending_fork_roster(&self, lease: &Lease) -> Option<ForkRoster> {
+        let workers = self.workers.lock().await;
+        let handle = workers
+            .get(&self.session_id)
+            .filter(|handle| handle.lease == *lease)?;
+        let WorkerKind::Runner { spawn_config } = &handle.kind else {
+            return None;
+        };
+        Some(ForkRoster {
+            from: spawn_config.fork_from.clone()?,
+            children: spawn_config.fork_children.clone(),
+            logged: self.sink.logged_subagent_ids(&self.session_id),
+        })
     }
 
     /// Reattaches share the respawn budget, so a channel that keeps closing

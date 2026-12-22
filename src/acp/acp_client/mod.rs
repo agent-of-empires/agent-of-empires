@@ -1102,13 +1102,14 @@ impl AcpClient {
         in_flight_turn: bool,
         deadline: tokio::time::Instant,
         launch_lease: crate::acp::runner_lifecycle::Lease,
+        fork: Option<ForkRoster>,
     ) -> Result<Self, AcpError> {
         let spec = *self.reattach.clone().ok_or(AcpError::NotRunning)?;
         let mode = ConnectMode::Resume {
             acp_session_id: stored_acp_session_id,
             in_flight_turn,
             live_recovery: Some(deadline),
-            fork: None,
+            fork,
         };
         let mut client = Self::resume(
             spec,
