@@ -344,7 +344,7 @@ fn apply_plugins(wanted: &[BundlePlugin], report: &mut ApplyReport) {
             }
             InstalledPlugin::DifferentPin { id, installed } => {
                 report.failures.push(format!(
-                    "plugins: {source}: plugin {id} is installed from {installed} with a different ref; run `aoe plugin update {id}` to change it"
+                    "plugins: {source}: plugin {id} is installed from {installed} with a different ref; run `aoe plugin uninstall {id}` and apply the bundle again"
                 ));
                 continue;
             }
@@ -1270,7 +1270,13 @@ enabled = false
         assert!(report.plugins_installed.is_empty());
         assert_eq!(report.failures.len(), 1, "{:?}", report.failures);
         assert!(
-            report.failures[0].contains("aoe plugin update"),
+            report.failures[0].contains("aoe plugin uninstall acme.widget")
+                && report.failures[0].contains("apply the bundle again"),
+            "{:?}",
+            report.failures
+        );
+        assert!(
+            !report.failures[0].contains("aoe plugin update"),
             "{:?}",
             report.failures
         );
