@@ -600,10 +600,15 @@ pub(crate) fn run_tmux_command_with_timeout(cmd: &mut Command) -> std::io::Resul
 
 /// Runs a `new-session` command, again on a new server if it reached one that was exiting.
 /// Restarting sessions in bulk does that. Never repeat a command that names a session or pane: on
-/// the new server the name or id can belong to another one.
-pub(crate) fn run_new_session(cmd: &mut Command) -> std::io::Result<Output> {
+/// the new server the name or id can belong to another one. `script` is the pane's launch script:
+/// once used up it cannot launch again, and its absence would pass for a launch.
+fn run_new_session(
+    cmd: &mut Command,
+    script: Option<&session::EphemeralEnvFile>,
+) -> std::io::Result<Output> {
     let output = cmd.output()?;
-    if !output.status.success() && tmux_no_server_running(&output.stderr) {
+    let used_up = || script.is_some_and(|script| script.wait_until_consumed(Duration::ZERO));
+    if !output.status.success() && tmux_no_server_running(&output.stderr) && !used_up() {
         return cmd.output();
     }
     Ok(output)
@@ -6153,20 +6158,26 @@ pub(crate) mod tests {
             command.args(["-f", "/dev/null"]).args(args);
             command
         };
-        // Accepts one client and drops it, as a server does that exits.
-        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-        let path = socket.clone();
-        let server = std::thread::spawn(move || {
-            let client = listener.accept().unwrap();
-            drop(listener);
-            std::fs::remove_file(path).unwrap();
-            drop(client);
-        });
-        let mut create = tmux(&["new-session", "-d", "-s", "again", "sleep 60"]);
-        let created = run_new_session(&mut create).unwrap();
-        server.join().unwrap();
-        let _ = tmux(&["kill-server"]).output();
-        assert!(created.status.success(), "{created:?}");
+        for used_up in [true, false] {
+            let mut script = session::EphemeralEnvFile::create(&[], &[]).unwrap();
+            if used_up {
+                script.disarm();
+            }
+            // Accepts one client and drops it, as a server does that exits.
+            let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+            let path = socket.clone();
+            let server = std::thread::spawn(move || {
+                let client = listener.accept().unwrap();
+                drop(listener);
+                std::fs::remove_file(path).unwrap();
+                drop(client);
+            });
+            let mut create = tmux(&["new-session", "-d", "-s", "again", "sleep 60"]);
+            let created = run_new_session(&mut create, Some(&script)).unwrap();
+            server.join().unwrap();
+            let _ = tmux(&["kill-server"]).output();
+            assert_eq!(created.status.success(), !used_up, "{created:?}");
+        }
     }
 
     #[test]

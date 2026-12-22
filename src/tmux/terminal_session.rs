@@ -287,7 +287,10 @@ impl PairedTerminal {
         append_session_setup_args(&mut args, &target, &config, default_shell.as_deref());
         crate::tmux::append_session_kind_args(&mut args, &self.name, self.kind.session_kind());
 
-        let output = crate::tmux::run_new_session(crate::tmux::tmux_command().args(&args))?;
+        let output = crate::tmux::run_new_session(
+            crate::tmux::tmux_command().args(&args),
+            env_file.as_ref(),
+        )?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);

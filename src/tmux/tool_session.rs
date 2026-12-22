@@ -937,7 +937,7 @@ impl ToolSession {
         ]);
         crate::tmux::append_session_kind_args(&mut args, &target, crate::tmux::SessionKind::Tool);
 
-        let output = crate::tmux::run_new_session(crate::tmux::tmux_command().args(&args))?;
+        let output = crate::tmux::run_new_session(crate::tmux::tmux_command().args(&args), None)?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);

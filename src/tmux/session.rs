@@ -698,8 +698,10 @@ impl Session {
             ]);
         }
 
-        let output =
-            crate::tmux::run_new_session(crate::tmux::tmux_command().arg("-u").args(&args))?;
+        let output = crate::tmux::run_new_session(
+            crate::tmux::tmux_command().arg("-u").args(&args),
+            Some(&env_file),
+        )?;
 
         // Never log argv: the pane command can contain legacy credentials.
         tracing::debug!(
