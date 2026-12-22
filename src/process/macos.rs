@@ -1805,7 +1805,7 @@ pub(super) fn runner_group_executing_before(
     let deadline = deadline.min(std::time::Instant::now() + std::time::Duration::from_secs(2));
     let executing = list_processes_until(Some(deadline))?
         .iter()
-        .any(|process| process.group == group && !process.zombie);
+        .any(|process| process.executes_in(group));
     anyhow::ensure!(
         std::time::Instant::now() < deadline,
         "runner group census timed out"
@@ -1813,11 +1813,31 @@ pub(super) fn runner_group_executing_before(
     Ok(executing)
 }
 
+/// Like [`runner_group_executing`], without the members that are already exiting. It does not
+/// prove that writers are gone: an exiting process can still finish a write.
+pub(super) fn runner_group_has_survivor(group: u32) -> anyhow::Result<bool> {
+    Ok(list_processes()?
+        .iter()
+        .any(|process| process.survives_in(group)))
+}
+
 struct ListedProcess {
     pid: u32,
     parent: u32,
     group: u32,
     zombie: bool,
+    /// Set when the exit begins, before its threads stop, its files close and it is a zombie.
+    exiting: bool,
+}
+
+impl ListedProcess {
+    fn executes_in(&self, group: u32) -> bool {
+        self.group == group && !self.zombie
+    }
+
+    fn survives_in(&self, group: u32) -> bool {
+        self.executes_in(group) && !self.exiting
+    }
 }
 
 fn list_processes() -> anyhow::Result<Vec<ListedProcess>> {
@@ -1870,24 +1890,29 @@ fn list_processes_until(
 fn parse_process_list(bytes: &[u8]) -> anyhow::Result<Vec<ListedProcess>> {
     // `struct kinfo_proc` from <sys/sysctl.h>, which libc does not declare.
     const RECORD: usize = 648;
+    const FLAGS: usize = 32;
     const STATE: usize = 36;
     const PID: usize = 40;
     const PARENT: usize = 560;
     const GROUP: usize = 564;
+    // From <sys/proc.h>.
+    const P_WEXIT: u32 = 0x2000;
     let (records, partial) = bytes.as_chunks::<RECORD>();
     anyhow::ensure!(partial.is_empty(), "process list has a partial record");
     let mut processes = records
         .iter()
         .map(|record| {
+            let word =
+                |at: usize| -> [u8; 4] { record[at..at + 4].try_into().expect("four bytes") };
             let id = |at: usize| {
-                let raw = record[at..at + 4].try_into().expect("four bytes");
-                u32::try_from(i32::from_ne_bytes(raw)).context("negative process id")
+                u32::try_from(i32::from_ne_bytes(word(at))).context("negative process id")
             };
             Ok(ListedProcess {
                 pid: id(PID)?,
                 parent: id(PARENT)?,
                 group: id(GROUP)?,
                 zombie: u32::from(record[STATE]) == libc::SZOMB,
+                exiting: u32::from_ne_bytes(word(FLAGS)) & P_WEXIT != 0,
             })
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
@@ -3186,6 +3211,37 @@ mod tests {
             error.downcast_ref::<std::io::Error>().unwrap().kind(),
             std::io::ErrorKind::TimedOut
         );
+    }
+
+    /// For some milliseconds after a kill, a process is listed as running although its identity
+    /// can no longer be read. A stop that took it for a stranger in the group gave up.
+    #[test]
+    fn an_exiting_process_is_no_survivor_but_still_executes() {
+        const RUNNING: u32 = 2;
+        const GROUP: u32 = 77;
+        // SAFETY: getpgrp only reads this process's group.
+        let own_group = unsafe { libc::getpgrp() } as u32;
+        for (state, flags, executes, survives) in [
+            (RUNNING, 0x4004, true, true),
+            (RUNNING, 0x4004 | 0x2000, true, false),
+            (libc::SZOMB, 0x4004 | 0x2000, false, false),
+        ] {
+            let mut bytes = Vec::new();
+            for (pid, group, state, flags) in [
+                (std::process::id(), own_group, RUNNING, 0),
+                (GROUP + 1, GROUP, state, flags),
+            ] {
+                let mut record = [0u8; 648];
+                for (at, value) in [(32, flags), (36, state), (40, pid), (560, 1), (564, group)] {
+                    record[at..at + 4].copy_from_slice(&value.to_ne_bytes());
+                }
+                bytes.extend_from_slice(&record);
+            }
+            let listed = parse_process_list(&bytes).unwrap();
+            let member = listed.iter().find(|p| p.group == GROUP).unwrap();
+            assert_eq!(member.executes_in(GROUP), executes, "{state} {flags:#x}");
+            assert_eq!(member.survives_in(GROUP), survives, "{state} {flags:#x}");
+        }
     }
 
     #[test]
