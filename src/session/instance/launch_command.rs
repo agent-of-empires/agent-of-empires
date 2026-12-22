@@ -3691,11 +3691,13 @@ mod tests {
             install_login_shell_path_command(temp.path(), "prime-fixture", &script(&plugin_marker));
         crate::plugin::reload_registry();
 
-        let prepare = || {
+        let prepare_with = |args: &str| {
             let mut row = Instance::new("prime-fixture", temp.path().to_str().unwrap());
             row.tool = "prime-agent".into();
+            row.extra_args = args.into();
             row.prepare_launch_command(row.conversation_state())
         };
+        let prepare = || prepare_with("");
         let absent = prepare().unwrap();
         assert!(absent.launch_declaration.is_none());
         assert_eq!(
@@ -3777,6 +3779,23 @@ command = "prime-fixture --offline"
             .err()
             .expect("invalid selected command must not launch native");
         assert!(format!("{error:#}").contains("host Terminal takeover"));
+
+        let manifest = manifest.replace("api_version = 21", "api_version = 72");
+        let manifest = format!(
+            "{manifest}\n[agent_integrations.launch.managed_argv]\n\
+             value_options = [\"--resume\", \"--fork\", \"--model\"]\n\
+             switches = [\"--offline\"]\n"
+        );
+        install_agent_plugin(ID, &manifest);
+        let ordinary = prepare_with("--model test-model").unwrap();
+        assert_eq!(ordinary.launch_declaration.unwrap().plugin, ID);
+        assert!(ordinary.command.unwrap().contains("--model test-model"));
+        for flag in ["--resume", "--fork"] {
+            let error = prepare_with(&format!("{flag} prior-id"))
+                .err()
+                .expect("native conversation selector must be refused");
+            assert!(format!("{error:#}").contains(&format!("argument {flag} is not supported")));
+        }
     }
 
     fn prepared_launch(row: &Instance) -> PreparedLaunch {

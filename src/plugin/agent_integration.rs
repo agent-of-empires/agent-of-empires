@@ -584,11 +584,7 @@ impl DeclaredAgent {
         // `--fork` launch as one that honours a reserved child id, and adopts a
         // placeholder the agent never learns. The store stays the fallback's,
         // which every route reads by native identity.
-        let fallback = super::bundled_agents::definition(&entry.tool).or_else(|| {
-            super::bundled_agents::host_terminal_provider(&entry.tool)
-                .filter(|provider| *provider == self.plugin_id())
-                .and_then(|_| crate::agents::get_agent(&entry.tool))
-        });
+        let fallback = fallback_agent(self.plugin_id(), entry);
         if let Some(fallback) = fallback {
             definition.fork_strategy = fallback.fork_strategy;
             definition.fork_host_only = fallback.fork_host_only;
@@ -601,10 +597,9 @@ impl DeclaredAgent {
         // switches, value options and refused subcommands; the bundled selector and
         // hook-disabling rules describe the binary, so declared ones only add to them.
         let grammar = definition.argv_grammar();
-        let bundled = fallback
-            .or_else(|| bundled_agent_for(grammar))
-            .and_then(|bundled| bundled.managed_argv);
-        let floor = selector_floor(grammar);
+        let argv_source = fallback.or_else(|| bundled_agent_for(grammar));
+        let bundled = argv_source.and_then(|agent| agent.managed_argv);
+        let floor = selector_floor(argv_source);
         let merged = definition
             .managed_argv
             .zip(bundled)
@@ -629,6 +624,17 @@ impl DeclaredAgent {
     }
 }
 
+fn fallback_agent(
+    plugin_id: &str,
+    entry: &AgentIntegrationContribution,
+) -> Option<&'static crate::agents::AgentDef<'static>> {
+    super::bundled_agents::definition(&entry.tool).or_else(|| {
+        claims_host_terminal(plugin_id, entry)
+            .then(|| crate::agents::get_agent(&entry.tool))
+            .flatten()
+    })
+}
+
 fn bundled_agent_for(
     grammar: Option<crate::agents::SessionCaptureBackend>,
 ) -> Option<&'static crate::agents::AgentDef<'static>> {
@@ -636,21 +642,15 @@ fn bundled_agent_for(
         .find(|bundled| grammar.is_some() && bundled.argv_grammar() == grammar)
 }
 
-/// The flags that pick a conversation whatever a declaration lists: the bundled agent's
-/// selectors and resume flags, and OMP's other `--resume`-style flags, which its bundled
-/// table leaves unlisted rather than refused.
-fn selector_floor(grammar: Option<crate::agents::SessionCaptureBackend>) -> Vec<&'static str> {
-    let Some(bundled) = bundled_agent_for(grammar) else {
+/// Native conversation selectors a declaration cannot turn into ordinary options.
+fn selector_floor(agent: Option<&'static crate::agents::AgentDef<'static>>) -> Vec<&'static str> {
+    let Some(agent) = agent else {
         return Vec::new();
     };
-    let mut floor = bundled
+    let mut floor = agent
         .managed_argv
         .map_or_else(Vec::new, |argv| argv.selector_flags.to_vec());
-    match bundled
-        .session_support
-        .as_ref()
-        .map(|support| support.resume)
-    {
+    match agent.session_support.as_ref().map(|support| support.resume) {
         Some(crate::agents::ResumeStrategy::Flag(flag)) => floor.push(flag),
         Some(crate::agents::ResumeStrategy::FlagPair {
             existing,
@@ -658,7 +658,10 @@ fn selector_floor(grammar: Option<crate::agents::SessionCaptureBackend>) -> Vec<
         }) => floor.extend([existing, new_session]),
         _ => {}
     }
-    if grammar == Some(crate::agents::SessionCaptureBackend::Omp) {
+    if let crate::agents::ForkStrategy::ValueFlag(flag) = agent.fork_strategy {
+        floor.push(flag);
+    }
+    if agent.argv_grammar() == Some(crate::agents::SessionCaptureBackend::Omp) {
         floor.extend(crate::session::capture::OMP_RESUME_STYLE_FLAGS);
     }
     floor
@@ -1347,23 +1350,19 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
         }
         lines.extend(launch_env_line(launch));
         if let Some(argv) = &launch.managed_argv {
-            let grammar = super::bundled_agents::definition(&integration.tool)
-                .and_then(|bundled| bundled.argv_grammar())
-                .or_else(|| {
-                    launch
-                        .capture
-                        .as_ref()
-                        .and_then(|capture| match capture.backend {
-                            aoe_plugin_api::agent_integration::AgentCaptureBackend::Omp => {
-                                Some(crate::agents::SessionCaptureBackend::Omp)
-                            }
-                            aoe_plugin_api::agent_integration::AgentCaptureBackend::ExtensionSidecar => {
-                                Some(crate::agents::SessionCaptureBackend::ExtensionSidecar)
-                            }
-                            _ => None,
-                        })
-                });
-            lines.extend(managed_argv_consent_lines(argv, &selector_floor(grammar)));
+            let fallback = fallback_agent(plugin_id, integration).or_else(|| {
+                let grammar = match launch.capture.as_ref()?.backend {
+                    aoe_plugin_api::agent_integration::AgentCaptureBackend::Omp => {
+                        crate::agents::SessionCaptureBackend::Omp
+                    }
+                    aoe_plugin_api::agent_integration::AgentCaptureBackend::ExtensionSidecar => {
+                        crate::agents::SessionCaptureBackend::ExtensionSidecar
+                    }
+                    _ => return None,
+                };
+                bundled_agent_for(Some(grammar))
+            });
+            lines.extend(managed_argv_consent_lines(argv, &selector_floor(fallback)));
         }
         if let Some(resume) = &launch.resume {
             let resume = match resume {
