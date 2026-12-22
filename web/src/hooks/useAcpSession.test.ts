@@ -1173,9 +1173,18 @@ describe("sendPrompt outcomes", () => {
   it("keeps a send refused before it had a row as a Not sent row, with its attachments, sending nothing", async () => {
     calls = installAcpFakes(() => undefined);
     const { result, unmount } = await openSession("s-1");
-    act(() => result.current.keepNotSent("wake me up", [SHOT]));
+    // 1534 bytes end in two padding characters; counted as data they make 1536, which reads 2 KB, not 1 KB.
+    const padded = { ...SHOT, name: "padded.png", dataB64: "A".repeat(2046) + "==" };
+    act(() => result.current.keepNotSent("wake me up", [SHOT, padded]));
     const kept = result.current.state.optimisticRows.find((r) => r.text === "wake me up");
-    expect(kept).toMatchObject({ kind: "user_prompt", notSent: true, attachments: [{ name: "shot.png" }] });
+    expect(kept).toMatchObject({
+      kind: "user_prompt",
+      notSent: true,
+      attachments: [
+        { name: "shot.png", size: 3 },
+        { name: "padded.png", size: 1534 },
+      ],
+    });
     expect(result.current.state.inflightPromptIds).not.toContain(kept!.id);
     expect(posts("/acp/prompt")).toHaveLength(0);
     unmount();

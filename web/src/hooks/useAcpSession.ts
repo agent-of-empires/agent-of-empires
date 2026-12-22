@@ -102,7 +102,7 @@ function attachmentPreviews(attachments: PromptAttachmentInput[] | undefined): A
     kind: a.kind,
     mimeType: a.mimeType,
     name: a.name,
-    size: Math.floor((a.dataB64.length * 3) / 4),
+    size: Math.floor((a.dataB64.replace(/=+$/, "").length * 3) / 4),
     url: `data:${a.mimeType};base64,${a.dataB64}`,
   }));
 }
