@@ -32,9 +32,9 @@ The Daemon already serves `GET /api/plugins/commands` and `POST /api/plugins/com
 - **Distinguish failures and uncertain outcomes.** For plugin invocations, reserve exit code 125 for CLI, API and transport failures, and 130 for Ctrl-C. A command's nonzero exit is still a command result. Classify API failures by HTTP status and `AoE-Error-Code`, not prose. Distinguish auth and policy refusal, unsupported invocation, inactive or stale command, invalid context or arguments, unavailable worker, invalid reply, and timeout. Neither interruption nor connection loss proves the worker stopped. Report an unknown outcome when dispatch cannot be ruled out. Never retry automatically, kill the shared worker, or claim rollback.
 - **Fail closed on an older Daemon.** A missing catalog is different from an empty catalog or a denied request. A catalog without advertised CLI support can still describe legacy commands but cannot authorize a result-bearing call. Require advertised support before sending the new form. That form must also fail against a legacy handler before it queues a notification. In particular, do not add `argv` to the old body with a top-level `session_id`: an old handler can ignore the new field and accept the old request. Preserve the existing UI request and response unchanged.
 
-### Worker placement
+### Plugin worker placement
 
-V1 routes only to workers already reachable by the selected Daemon. If placement is unavailable, refuse invocation without falling back to Client-local execution or transferring credentials. Workers local to the Client, including those that hold hardware keys or forge credentials, remain a separate placement and delegation decision under [#4507](https://github.com/agent-of-empires/agent-of-empires/issues/4507#issuecomment-7623866840) and [#4508](https://github.com/agent-of-empires/agent-of-empires/issues/4508). A local install grant is not consent for remote-triggered execution.
+V1 routes only to plugin workers already reachable by the selected Daemon. If placement is unavailable, refuse invocation without falling back to Client-local execution or transferring credentials. Client-local plugin workers, including those that hold hardware keys or forge credentials, remain a separate placement and delegation decision under [#4507](https://github.com/agent-of-empires/agent-of-empires/issues/4507#issuecomment-7623866840) and [#4508](https://github.com/agent-of-empires/agent-of-empires/issues/4508). A local install grant is not consent for remote-triggered execution.
 
 ## Considered options
 
@@ -54,4 +54,4 @@ V1 routes only to workers already reachable by the selected Daemon. If placement
 - An authenticated read-write caller can invoke an opted-in command without elevation. Denied credentials, read-only invocation and CityHall mode reach no worker. Existing grants, legacy UI notifications and client actions remain in force.
 - Missing catalog, empty catalog, denied catalog, and a legacy catalog without CLI support remain distinguishable. Sending the new request form to an old Daemon never queues the legacy notification.
 - Ctrl-C and a connection drop after dispatch never submit a second invocation. The CLI never reports remote cancellation without evidence.
-- If the selected Daemon cannot reach the worker, the CLI reports failure without invoking a Client-local worker or transferring credentials.
+- If the selected Daemon cannot reach the plugin worker, the CLI reports failure without invoking a Client-local plugin worker or transferring credentials.
