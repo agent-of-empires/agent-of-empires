@@ -174,9 +174,34 @@ async function mustShowNotification() {
 }
 
 // Two notifications about one item share a link, and a plugin page moves on without changing the address. With the seq
-// in it, the address is never one that a window already has, so each tap loads the link.
+// in it, the address is never one that a window already has, so each tap loads the link. A declarative payload
+// carries it already.
 function tapUrl({ url, seq }) {
-  return url && seq != null && url.includes("?link=") ? `${url}&push=${seq}` : url || "/";
+  if (!url) return "/";
+  if (seq == null || !url.includes("?link=")) return url;
+  try {
+    if (new URL(url, self.location.origin).searchParams.has("push")) return url;
+  } catch {
+    /* a URL the parser rejects is passed on as it came */
+  }
+  return `${url}&push=${seq}`;
+}
+
+// Newer WebKit shows a declarative payload itself, opens its `navigate` URL and never runs this handler. An engine
+// that does not know the marker still delivers the same JSON here, so put it back into the shape below reads.
+function readable(payload) {
+  if (!payload || payload.web_push !== 8030 || !payload.notification) return payload;
+  const n = payload.notification;
+  const data = n.data || {};
+  return {
+    title: n.title,
+    body: n.body || "",
+    url: n.navigate || "/",
+    tag: n.tag,
+    seq: data.seq,
+    session_id: data.session_id || "",
+    toast: data.toast,
+  };
 }
 
 // Apple revokes after silent pushes, so there a stale notice is shown under its own tag, keeping the newer one, and
@@ -201,6 +226,7 @@ self.addEventListener("push", (event) => {
       payload = { title: "Agent of Empires", body: event.data.text() };
     }
   }
+  payload = readable(payload);
   // Retract path: a "clear" push closes a previously shown approval or
   // question notification once that request was handled on another device,
   // so a backgrounded phone or second computer stops showing a stale alert.

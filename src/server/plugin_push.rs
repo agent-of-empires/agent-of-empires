@@ -31,6 +31,67 @@ struct Message {
     toast: bool,
 }
 
+/// WebKit shows a payload with this marker itself and opens its `navigate` URL, without running the service
+/// worker. It is the only path the WebKit bug tracker reports as stable while a Home Screen app is backgrounded
+/// (bugs 268797 and 263687 lose `notificationclick`, `openWindow` and `showNotification`'s `navigate`).
+const DECLARATIVE_WEB_PUSH: u16 = 8030;
+
+#[derive(Serialize)]
+struct Declarative {
+    web_push: u16,
+    notification: DeclarativeNotification,
+}
+
+#[derive(Serialize)]
+struct DeclarativeNotification {
+    title: String,
+    body: String,
+    navigate: String,
+    tag: String,
+    renotify: bool,
+    data: DeclarativeData,
+}
+
+/// What the service worker would otherwise read from the top level, for the engines that still deliver a
+/// declarative payload to JavaScript.
+#[derive(Serialize)]
+struct DeclarativeData {
+    seq: i64,
+    session_id: String,
+    toast: bool,
+}
+
+/// The link with the push's seq, so a second tap loads it again. Mirrors `tapUrl` in `web/public/sw.js`.
+fn tap_url(url: &str, seq: i64) -> String {
+    format!("{url}&push={seq}")
+}
+
+/// The push body for one device. Apple opens a plugin link itself; every other case keeps the worker's path.
+fn body(sub: &Subscription, message: &Message) -> serde_json::Value {
+    let payload = &message.payload;
+    let declarative =
+        crate::server::push::is_apple_endpoint(&sub.endpoint) && payload.url.contains("?link=");
+    if !declarative {
+        return serde_json::to_value(message).expect("a message serializes");
+    }
+    serde_json::to_value(Declarative {
+        web_push: DECLARATIVE_WEB_PUSH,
+        notification: DeclarativeNotification {
+            title: payload.title.clone(),
+            body: payload.body.clone(),
+            navigate: tap_url(&payload.url, message.seq),
+            tag: payload.tag.clone(),
+            renotify: true,
+            data: DeclarativeData {
+                seq: message.seq,
+                session_id: payload.session_id.clone(),
+                toast: message.toast,
+            },
+        },
+    })
+    .expect("a declarative message serializes")
+}
+
 /// Larger than `last` even if the clock went back, and than any number before a restart.
 fn next_seq(last: i64) -> i64 {
     crate::time::Timestamp::now().as_millis().max(last + 1)
@@ -94,7 +155,7 @@ async fn send(
         tracing::debug!(target: "push.plugin", plugin = %request.plugin_id, "not sent: {reason}");
         return;
     }
-    deliver(push, client, sub, message, PUSH_TTL_SECS).await;
+    deliver(push, client, sub, &body(sub, message), PUSH_TTL_SECS).await;
 }
 
 /// One message per subscribed device.
@@ -236,23 +297,27 @@ mod tests {
         );
     }
 
+    fn sub(endpoint: &str) -> Subscription {
+        Subscription {
+            endpoint: endpoint.into(),
+            p256dh: "pk".into(),
+            auth: "auth".into(),
+            owner_token_hash: [1; 32],
+            user_agent: "UA".into(),
+            created_at: crate::time::Timestamp::now(),
+            generation: 0,
+            origin: "https://aoe.example".into(),
+            client: None,
+        }
+    }
+
     /// A Daemon with one subscribed device and one Session.
     async fn daemon() -> (AppDirGuard, Arc<AppState>, PushState, String) {
         let guard = isolate_app_dir();
         let app_dir = crate::session::get_app_dir().unwrap();
         let push = PushState::init(&app_dir).unwrap();
         push.store
-            .upsert(Subscription {
-                endpoint: "https://push.example/a".into(),
-                p256dh: "pk".into(),
-                auth: "auth".into(),
-                owner_token_hash: [1; 32],
-                user_agent: "UA".into(),
-                created_at: crate::time::Timestamp::now(),
-                generation: 0,
-                origin: "https://aoe.example".into(),
-                client: None,
-            })
+            .upsert(sub("https://push.example/a"))
             .await
             .unwrap();
         let session = Instance::new("Build", "/tmp");
@@ -293,6 +358,45 @@ mod tests {
             assert_eq!(sent["seq"], 7);
             assert_eq!(sent["url"], payload.url);
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_apple_device_gets_a_plugin_link_as_declarative_web_push() {
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let (_guard, state, push, _) = daemon().await;
+        install("[]");
+        let (_, message) = messages(&state, &push, &page(), 7).await.remove(0);
+
+        let value = body(&sub("https://web.push.apple.com/Q"), &message);
+        assert_eq!(value["web_push"], DECLARATIVE_WEB_PUSH);
+        assert_eq!(
+            value["notification"]["navigate"],
+            "https://aoe.example/plugins/acme.desks/desk?link=c-1&push=7"
+        );
+        assert_eq!(value["notification"]["tag"], "plugin:acme.desks:c-1");
+        // What the service worker needs if an engine still hands it the payload.
+        assert_eq!(value["notification"]["data"]["seq"], 7);
+        assert!(
+            value.get("title").is_none(),
+            "the worker reads `notification`"
+        );
+
+        // Anything else keeps the payload the service worker already handles.
+        let legacy = body(&sub("https://fcm.googleapis.com/fcm/send/x"), &message);
+        assert_eq!(
+            legacy["url"],
+            "https://aoe.example/plugins/acme.desks/desk?link=c-1"
+        );
+        assert_eq!(legacy["seq"], 7);
+        assert!(legacy.get("web_push").is_none());
+        let dashboard = messages(&state, &push, &request(PushTarget::Dashboard), 8)
+            .await
+            .remove(0)
+            .1;
+        assert!(body(&sub("https://web.push.apple.com/Q"), &dashboard)
+            .get("web_push")
+            .is_none());
     }
 
     #[test]
