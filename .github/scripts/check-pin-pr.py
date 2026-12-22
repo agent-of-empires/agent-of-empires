@@ -23,7 +23,8 @@ squash merge writes the checked entry, while other plugins' pins merged since
 do not hold the PR. `--recompute` also hashes each added release's tag with
 aoe-featured-pins, from main's index, and needs every hash to match. No page of
 those same trees may ask for `web_images`, which rests on a review here (ADR
-0005). It runs in a job without the merge token and with main's full history checked out.
+0005). It runs in a job without the merge token. Both jobs need main's full history
+checked out, for the pins main once withdrew.
 `--author` also needs the branch's newest
 push to be the head, pushed by that user, so a commit anyone else pushed never
 merges itself.
@@ -129,8 +130,8 @@ def index_changes(base, head, plugin):
     return ([] if problems else added), problems
 
 
-def check_states(required, runs):
-    """'ok', 'wait' or the first failure, from the required contexts and the head's check runs."""
+def check_states(required, runs, workflow_runs):
+    """'ok', 'wait' or the first failure, from the required contexts, the head's check runs and its workflow runs."""
     if not required:
         return "main requires no checks, so nothing was evaluated"
     for ctx in required:
@@ -144,6 +145,15 @@ def check_states(required, runs):
             return "wait"
         if latest["conclusion"] not in PASSING:
             return f"{ctx['context']} is {latest['conclusion']}"
+        # A job gets its check run only when it starts, so a new attempt, or a new run, still shows the old result.
+        own = next((w for w in workflow_runs if w["check_suite_id"] == latest["check_suite"]["id"]), None)
+        same = [w for w in workflow_runs if own and w["workflow_id"] == own["workflow_id"]]
+        if not own or any(w["status"] != "completed" for w in same):
+            return "wait"
+        # The newest one can end without any check run, as when it fails to start.
+        for w in (own, max(same, key=lambda w: w["id"])):
+            if w["conclusion"] not in PASSING:
+                return f"{w['name']} is {w['conclusion']}"
     return "ok"
 
 
@@ -199,13 +209,16 @@ def raw(repo, sha):
                           check=True, capture_output=True, text=True).stdout
 
 
-def pinned_on_main(plugin):
-    """Every version of `plugin` that main's index has ever pinned, from the full history checked out here."""
+def pinned_on_main(plugin, revision="HEAD"):
+    """Every version of `plugin` that main's index has ever pinned up to `revision`, from the full history here."""
     git = lambda *args: subprocess.run(["git", *args], check=True, capture_output=True, text=True).stdout
     if git("rev-parse", "--is-shallow-repository").strip() != "false":
         raise SystemExit("the checkout is shallow, so a withdrawn pin would go unseen")
+    if revision != "HEAD":
+        # Main may have moved since the checkout.
+        git("fetch", "-q", "origin", revision)
     versions = set()
-    for commit in git("log", "--format=%H", "--diff-filter=AM", "--", INDEX).split():
+    for commit in git("log", "--format=%H", "--diff-filter=AM", revision, "--", INDEX).split():
         try:
             entry = tomllib.loads(git("show", f"{commit}:{INDEX}")).get("plugins", {}).get(plugin, {})
         except tomllib.TOMLDecodeError:
@@ -308,7 +321,7 @@ def list_ineligible(repo, plugin):
             print(tag)
 
 
-def decide(repo, number, sha, author=None, tool=None, past=lambda plugin: set()):
+def decide(repo, number, sha, author=None, tool=None, past=pinned_on_main):
     """(exit code, reason) for one PR at head `sha`."""
     pr = api(f"repos/{repo}/pulls/{number}")[0]
     plugin = pr["head"]["ref"][len(BRANCH):]
@@ -340,7 +353,7 @@ def decide(repo, number, sha, author=None, tool=None, past=lambda plugin: set())
     branch = default_branch(source)
     if not requires_approval(source, branch):
         return 1, f"{source} does not require an approval on {branch}, so its pins need a review here"
-    refused = ineligible(source, branch, tags, past(plugin), rejected(repo, plugin))
+    refused = ineligible(source, branch, tags, past(plugin, compare["base_commit"]["sha"]), rejected(repo, plugin))
     if refused:
         return 1, "; ".join(f"{tag} {why}" for tag, why in refused.items())
     reviews = {}
@@ -353,7 +366,9 @@ def decide(repo, number, sha, author=None, tool=None, past=lambda plugin: set())
     required = [c for r in rules if r["type"] == "required_status_checks"
                 for c in r["parameters"]["required_status_checks"]]
     runs = [r for page in api(f"repos/{repo}/commits/{sha}/check-runs?per_page=100") for r in page["check_runs"]]
-    state = check_states(required, runs)
+    # Read after the checks, so that an attempt which began before that read is seen.
+    workflow_runs = [r for page in api(f"repos/{repo}/actions/runs?head_sha={sha}&per_page=100") for r in page["workflow_runs"]]
+    state = check_states(required, runs, workflow_runs)
     if state == "wait":
         return 2, "required checks are still running"
     if state != "ok":
@@ -493,8 +508,10 @@ def self_test():
             bad.append(f"{name}: {got_added} {got}")
     ok = {"context": "Clippy"}
     app = {"context": "Vitest", "integration_id": 15368}
-    run = lambda name, status="completed", conclusion="success", app_id=15368, id=1: {
-        "name": name, "status": status, "conclusion": conclusion, "app": {"id": app_id}, "id": id}
+    run = lambda name, status="completed", conclusion="success", app_id=15368, id=1, suite=1: {
+        "name": name, "status": status, "conclusion": conclusion, "app": {"id": app_id}, "id": id, "check_suite": {"id": suite}}
+    tests = lambda status="completed", conclusion="success", suite=1, workflow=1: {
+        "id": suite, "name": "Tests", "status": status, "conclusion": conclusion, "check_suite_id": suite, "workflow_id": workflow}
     states = [
         ("all green", [ok, app], [run("Clippy"), run("Vitest", conclusion="skipped")], "ok"),
         ("one missing", [ok, app], [run("Clippy")], "wait"),
@@ -505,8 +522,20 @@ def self_test():
         ("one failed", [ok], [run("Clippy", conclusion="failure")], "Clippy is failure"),
         ("another app's run", [app], [run("Vitest", app_id=1)], "wait"),
     ]
-    bad += [f"{name}: {check_states(req, runs)}" for name, req, runs, want in states
-            if not check_states(req, runs).startswith(want)]
+    states = [(name, req, runs, [tests()], want) for name, req, runs, want in states] + [
+        # The job of the new attempt waits for others, so only the old attempt's check run is there.
+        ("a new attempt whose job has not started", [ok], [run("Clippy", conclusion="skipped")], [tests("in_progress", None)], "wait"),
+        ("a new run whose job has not started", [ok], [run("Clippy")], [tests("queued", None, suite=2), tests()], "wait"),
+        ("a new attempt cancelled before the job started", [ok], [run("Clippy")], [tests(conclusion="cancelled")], "Tests is cancelled"),
+        ("a new run that failed to start", [ok], [run("Clippy")], [tests(), tests(conclusion="startup_failure", suite=2)], "Tests is startup"),
+        ("a cancelled attempt of the run with the newest check, and a newer run", [ok], [run("Clippy")],
+         [tests(suite=2), tests(conclusion="cancelled")], "Tests is cancelled"),
+        ("an older run that was cancelled", [ok], [run("Clippy", suite=2)], [tests(suite=2), tests(conclusion="cancelled")], "ok"),
+        ("another workflow still runs", [ok], [run("Clippy")], [tests("in_progress", None, suite=2, workflow=2), tests()], "ok"),
+        ("a check of no workflow run", [ok], [run("Clippy", suite=3)], [tests()], "wait"),
+    ]
+    bad += [f"{name}: {check_states(req, runs, workflow_runs)}" for name, req, runs, workflow_runs, want in states
+            if not check_states(req, runs, workflow_runs).startswith(want)]
     pushed = lambda kind="force_push", who="bot", after="s1": [{"activity_type": kind, "actor": {"login": who}, "after": after}]
     pushes = [
         ("the bot's push", pushed(), None),
@@ -566,6 +595,7 @@ def self_test():
             f"{a}/compare/{ref}...main": {"behind_by": 2 if name == "a tag off the plugin's main" else 0},
             "repos/o/r/pulls/1/reviews": [], "repos/o/r/rules/branches/main": checks,
             "repos/o/r/commits/s1/check-runs?per_page=100": {"check_runs": [run("Clippy")]},
+            "repos/o/r/actions/runs?head_sha=s1&per_page=100": {"workflow_runs": [tests()]},
         }
         # A merged one, a fork's and, in its own case, a rejected one, each with 1.1.0.
         closed = lambda number, merged, full_name: {
@@ -581,7 +611,7 @@ def self_test():
             globals()["recompute"] = lambda tool, text, plugin, exclude, source, tags: (
                 {"1.1.0": head_hash} if exclude == ["v1.2.0"] and tags == [tag] else {}, held)
             code, why = decide("o/r", 1, "s1", tool="tool" if tag == "v1.1.0" else None,
-                               past=lambda plugin: {"1.1.0"} if name == "a pin that main withdrew" else {"1.0.0"})
+                               past=lambda plugin, main: {"1.1.0"} if (name, main) == ("a pin that main withdrew", "m1") else {"1.0.0"})
         except KeyError as e:
             code, why = None, f"asked for {e}"
         finally:
@@ -594,18 +624,24 @@ def self_test():
         git = lambda *args: subprocess.run(["git", "-C", d, *args], check=True, capture_output=True, env=env)
         git("init", "-q")
         Path(d, "plugins").mkdir()
-        for text in (base, added, base):
-            Path(d, INDEX).write_text(text)
-            git("add", INDEX)
-            git("commit", "-qm", "index")
         here = os.getcwd()
-        os.chdir(d)
         try:
+            for text in (base, added, base):
+                Path(d, INDEX).write_text(text)
+                git("add", INDEX)
+                git("commit", "-qm", "index")
+                if text == base and not Path(d, "job").exists():
+                    git("clone", "-q", d, "job")
+            os.chdir(d)
             past = [pinned_on_main("acme.a"), pinned_on_main("acme.b")]
+            main = git("rev-parse", "HEAD").stdout.decode().strip()
+            os.chdir(Path(d, "job"))
+            past += [pinned_on_main("acme.a"), pinned_on_main("acme.a", main)]
         finally:
             os.chdir(here)
     lists = [
-        ("a withdrawn pin stays in the history", past, [{"1.0.0", "1.1.0"}, set()]),
+        ("a withdrawn pin stays in the history", past[:2], [{"1.0.0", "1.1.0"}, set()]),
+        ("one withdrawn since the checkout is there too", past[2:], [{"1.0.0"}, {"1.0.0", "1.1.0"}]),
         ("only releases from the newest pin up", unpinned({"1.2.0": "", "1.10.0": ""}, ["v1.2.0", "v1.3.0", "1.10.1", "v1.10.0", "v1.10.0+b.1"]), ["1.10.1", "v1.10.0+b.1"]),
         ("nothing pinned yet", unpinned({}, ["v0.1.0"]), ["v0.1.0"]),
         # branch, base, local, branch_later, snapshot_later
@@ -689,10 +725,8 @@ def main():
         return 0
     if bool(a.author) == bool(a.recompute):
         p.error("give one of --author and --recompute")
-    # The merge job has no history, and needs none: a pin withdrawn since the first job changed main's
-    # entry after the branch was cut, which `decide` refuses. Nor does it read a manifest: the first job
-    # did, in the tree this head's hash names.
-    code, why = decide(a.repo, a.pr, a.sha, a.author, a.recompute, *([pinned_on_main] if a.recompute else []))
+    # The merge job reads no manifest: the first job did, in the tree this head's hash names.
+    code, why = decide(a.repo, a.pr, a.sha, a.author, a.recompute)
     print(f"#{a.pr}: {why}")
     return code
 
