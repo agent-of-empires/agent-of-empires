@@ -3940,6 +3940,37 @@ describe("server queue", () => {
     hook.unmount();
   });
 
+  it.each([
+    ["sends it again after a lost connection", "network", 4, false],
+    ["leaves the row when a retry is refused", 403, 4, true],
+  ] as const)("after a late POST, %s", async (_, second, deletesLeft, queued) => {
+    const { hook, id, deletes, keeps } = await removedDuringPost(`sess-after-post-again-${second}`, () => {
+      queueRemovalReplies = second === "network" ? ["network"] : ["network", second];
+    });
+    await act(() => vi.advanceTimersByTimeAsync(10 * WRITE_RECEIPT_DEADLINE_MS));
+    await flushAsync();
+    expect(serverQueue.has(id)).toBe(queued);
+    expect(deletes()).toHaveLength(deletesLeft);
+    expect(keeps()).toEqual([]);
+    expect(hook.result.current.state.unresolvedRemovals).toEqual([]);
+    hook.unmount();
+  });
+
+  it("holds edits after a removal whose connections were lost, until keep withdraws it", async () => {
+    serverQueue.set("q1", row("q1", "first"));
+    const hook = await openSession("sess-remove-network");
+    const keep = Promise.withResolvers<void>();
+    queueKeepHeld = keep.promise;
+    queueRemovalReplies = ["network", "network"];
+    await act(async () => hook.result.current.removeQueuedPrompt("q1"));
+    await waitFor(() => expect(hook.result.current.state.unresolvedRemovals).toEqual(["q1"]));
+    await act(async () => keep.resolve());
+    await waitFor(() => expect(hook.result.current.state.unresolvedRemovals).toEqual([]));
+    expect(hook.result.current.state.queuedPrompts.map((q) => q.id)).toEqual(["q1"]);
+    expect(withdrawnRemovals.size).toBe(2);
+    hook.unmount();
+  });
+
   it("learns that a cut-off retry took the row from the next one", async () => {
     const { hook, sending, id, deletes, keeps } = await removedDuringPost("sess-after-post-cut", () => {
       queueRemovalReplies = ["stalled", "late"];

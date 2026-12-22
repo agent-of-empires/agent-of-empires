@@ -2518,13 +2518,17 @@ export async function editServerQueuedPrompt(
   }
 }
 
-/** Remove one queued prompt (DELETE /queue/{id}); `removal` names it for `keepServerQueuedPrompt`. */
+/**
+ * Remove one queued prompt (DELETE /queue/{id}); `removal` names it for `keepServerQueuedPrompt`.
+ * "unanswered": the request ended without an answer, so the Daemon may still run it.
+ * "refused": this dashboard may not remove rows, now or on a retry.
+ */
 export async function removeServerQueuedPrompt(
   sessionId: string,
   promptId: string,
   removal?: string,
   signal?: AbortSignal,
-): Promise<"removed" | "gone" | "withdrawn" | "failed"> {
+): Promise<"removed" | "gone" | "withdrawn" | "refused" | "failed" | "unanswered"> {
   const query = removal === undefined ? "" : `?removal=${encodeURIComponent(removal)}`;
   try {
     const response = await fetch(`${queuePath(sessionId, promptId)}${query}`, { method: "DELETE", signal });
@@ -2532,9 +2536,10 @@ export async function removeServerQueuedPrompt(
     if (response.status === 409 && response.headers.get("AoE-Error-Code") === "queue_removal_withdrawn") {
       return "withdrawn";
     }
+    if (response.status === 401 || response.status === 403) return "refused";
     return response.status === 404 ? "gone" : "failed";
   } catch {
-    return "failed";
+    return "unanswered";
   }
 }
 

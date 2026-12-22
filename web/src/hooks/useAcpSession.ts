@@ -790,20 +790,20 @@ async function withdrawRemovals(
   return undefined;
 }
 
-/** How long the sends behind a late POST wait for its removal: one try, a wait and a second try. */
+/** How long the sends behind a late POST wait for its removal: one try, and most of a second. */
 const REMOVAL_AFTER_POST_WAIT_MS = 2 * WRITE_RECEIPT_DEADLINE_MS;
 
 /**
  * The removal the user asked for while the POST was out. It is never withdrawn: one that got no
  * answer may still run, and without it the row would be delivered. It is sent again under the same token,
- * which repeats the answer of one that ran, until one takes the row or all have failed with an answer.
+ * which repeats the answer of one that ran, until one takes the row, one is refused or all have failed.
  * The first stays open for a late answer; each later one ends when the next is sent.
  */
 async function removeAfterPost(sessionId: string, id: string): Promise<RemovalAnswer> {
   const removal = newRandomId();
   const requests: Promise<RemovalAnswer>[] = [];
   let open = 0;
-  let cut = false;
+  let unanswered = false;
   let settle!: (answer: RemovalAnswer) => void;
   const settled = new Promise<RemovalAnswer>((resolve) => (settle = resolve));
   const send = async (signal?: AbortSignal) => {
@@ -812,9 +812,9 @@ async function removeAfterPost(sessionId: string, id: string): Promise<RemovalAn
     requests.push(request);
     const answer = await request;
     open -= 1;
-    cut ||= !!signal?.aborted;
-    // One that was cut off may still run, so the others failing settles nothing.
-    if (tookRow(answer) || (open === 0 && !cut)) settle(answer);
+    unanswered ||= answer === "unanswered";
+    // One without an answer may still run, so the others failing settles nothing.
+    if (tookRow(answer) || answer === "refused" || (open === 0 && !unanswered)) settle(answer);
   };
   let last: AbortController | undefined;
   for (let attempt = 0; ; attempt++) {
@@ -1345,13 +1345,18 @@ export function useAcpSession(
           requests.push(request);
           return beforeDeadline(request, WRITE_RECEIPT_DEADLINE_MS);
         };
+        const mayRun = (answer: RemovalAnswer | undefined) => answer === undefined || answer === "unanswered";
         let result = await attempt();
+        let unresolved = mayRun(result);
         // The queue list omits a row during its handoff; a second DELETE waits for the outcome, and
         // answers "gone" when only the first response was lost.
-        if (result === "failed") result = await attempt();
+        if (result !== undefined && !tookRow(result)) {
+          result = await attempt();
+          unresolved ||= mayRun(result);
+        }
         if (result === "removed" || result === "gone") return settle(result);
         const owner = `remove:${id}:${++queueRemovals}`;
-        if (result === undefined) {
+        if (unresolved) {
           // Withdraw every DELETE sent, so none can remove an edit made once this settles.
           const late = async () => {
             let outcome = await settleUnanswered(sessionId, id, removals, requests);

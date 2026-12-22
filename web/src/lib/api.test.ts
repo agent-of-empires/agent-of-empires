@@ -1057,14 +1057,16 @@ it("callPluginWorker gives up on a reply whose body stalls, later than any decla
 });
 
 describe("removeServerQueuedPrompt", () => {
-  it("tells a row that is gone from a removal that failed", async () => {
+  it("tells a removal's answers apart, and one that has none", async () => {
     const remove = () => api.removeServerQueuedPrompt("s1", "q1");
     fetchSpy.mockResolvedValueOnce(new Response("queued prompt not found", { status: 404 }));
     expect(await remove()).toBe("gone");
     fetchSpy.mockResolvedValueOnce(new Response("not saved", { status: 500 }));
     expect(await remove()).toBe("failed");
+    fetchSpy.mockResolvedValueOnce(new Response("read-only", { status: 403 }));
+    expect(await remove()).toBe("refused");
     fetchSpy.mockRejectedValueOnce(new TypeError("offline"));
-    expect(await remove()).toBe("failed");
+    expect(await remove()).toBe("unanswered");
     fetchSpy.mockResolvedValueOnce(
       new Response(null, { status: 409, headers: { "AoE-Error-Code": "queue_removal_withdrawn" } }),
     );
