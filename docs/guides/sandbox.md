@@ -258,6 +258,8 @@ Claude Code empties both tokens after failed authentication, making the shared f
 
 To seed from a new host login, stop every Claude sandbox, delete only `sandbox-v2/.credentials.json`, and start one. Older containers are recreated when stopped; a running one must be stopped before relaunch. `/logout` in any sandbox revokes all sandboxes' tokens but cannot remove the mounted file; log in again to replace the revoked credential.
 
+AoE reads at most 1 MiB of the shared file, the host `.credentials.json` and the Keychain entry. A host file or Keychain entry over that cap is never seeded. A shared file over the cap is kept as it is: AoE neither seeds nor merges into it, and `aoe sandbox login` refuses it. To start over, delete `sandbox-v2/.credentials.json`, then start a sandbox (`host_seed`) or log in again (`separate_login`).
+
 
 #### Separate sandbox login
 
