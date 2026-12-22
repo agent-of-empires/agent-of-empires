@@ -13,6 +13,7 @@ import { mayHaveSoftKeyboard } from "../../../lib/editingFocus";
 import { NoSound, startRecorder } from "../../../lib/speechRecorder";
 import { useSplitPaneSession } from "../../../lib/splitPaneSession";
 import type { SessionMenuRequest } from "../PluginSessionMenu";
+import { READ_RETRY_PAUSE_MS } from "../../../lib/readRetry";
 
 const h = vi.hoisted(() => ({
   wide: true,
@@ -158,6 +159,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   act(() => setHeaderPageSlot(null));
   headerSlot.remove();
@@ -221,6 +223,24 @@ describe("PluginPageView", () => {
     await request({ aoeBridge: 1, id: 3, method: "sessions.list" });
     await waitFor(() => expect(port.postMessage).toHaveBeenCalledWith({ aoeBridge: 1, id: 3, result: [{ id: "s" }] }));
     expect(h.sessions.mock.calls).toEqual([["acme.kit"]]);
+  });
+
+  it("reads plugins.uiState once more after a pause when the Daemon was not reached", async () => {
+    // A returning phone's first read fails before its network is back; the call must answer, not fail.
+    h.uiState.mockResolvedValueOnce(null).mockResolvedValue({ entries: [], notifications: [], pages: [] });
+    const { port, request } = await readyFrame();
+    vi.useFakeTimers();
+    await request({ aoeBridge: 1, id: 7, method: "plugins.uiState" });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(READ_RETRY_PAUSE_MS);
+    });
+    expect(port.postMessage.mock.lastCall![0]).toStrictEqual({
+      aoeBridge: 1,
+      id: 7,
+      result: { entries: [], notifications: [], pages: [] },
+    });
+    const sent = port.postMessage.mock.calls.map(([m]) => m).filter((m) => m.id === 7);
+    expect(sent).toHaveLength(1);
   });
 
   it("keeps `hidden` on its own plugin's pages in plugins.uiState and off every other plugin's", async () => {
