@@ -402,6 +402,8 @@ describe("installFetchErrorToasts", () => {
     // The session that sent it says so, or the bar does with the session's name.
     ["a prompt", json(500, {}), "/api/sessions/abc/acp/prompt", { method: "POST" }, false, null],
     ["a queued message's removal", json(500, {}), "/api/sessions/abc/queue/q1", { method: "DELETE" }, false, null],
+    ["one with its token", json(500, {}), "/api/sessions/abc/queue/q1?removal=t1", { method: "DELETE" }, false, null],
+    ["its withdrawal", json(503, {}), "/api/sessions/abc/queue/q1/keep", { method: "POST" }, false, null],
     [
       "queueing a message",
       json(500, {}),
