@@ -116,13 +116,23 @@ async fn an_omitted_agent_lists_the_servers_of_the_default_agent_create_picks() 
         r#"{ "mcpServers": { "native": { "command": "n" } } }"#,
     )
     .unwrap();
+    let detected = agent_of_empires::tmux::AgentAvailabilityGuard::capture();
+    for agent in agent_of_empires::agents::listed_agents() {
+        detected.seed(agent.name, agent.name == "codex");
+    }
+    let app = build_router_for_test(build_test_app_state(Vec::new()));
+    let (status, body) = call(&app, Method::GET, "/api/mcp/servers", Value::Null).await;
+    assert_eq!(
+        (status, body["agent"].as_str()),
+        (StatusCode::OK, Some("codex"))
+    );
+
     let app_dir = agent_of_empires::session::get_app_dir().unwrap();
     std::fs::write(
         app_dir.join("config.toml"),
         "[session]\ndefault_tool = \"Claude\"\n",
     )
     .unwrap();
-    let app = build_router_for_test(build_test_app_state(Vec::new()));
 
     let (status, body) = call(&app, Method::GET, "/api/mcp/servers", Value::Null).await;
 
