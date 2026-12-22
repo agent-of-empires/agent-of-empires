@@ -114,6 +114,8 @@ pub(super) fn log_recovery<T>(result: &Result<T>) {
 pub(crate) const OPERATION_LOCK: &str = ".plugin-operation.lock";
 pub(crate) const STAGING_MARKER: &str = ".plugin-staging-active";
 pub(crate) const RECOVERY_MARKER: &str = ".plugin-recovery-required";
+/// How to lift the fence that [`RECOVERY_MARKER`] keeps.
+pub(crate) const RECOVERY_STEPS: &str = "stop the Daemon, check that no plugin command or worker still runs, restore the installed plugins if a change was cut short, detach any mounted staging image, delete .plugin-recovery-required and any other recovery file its log names from its app folder, then start it again";
 static LIVE_STAGING: parking_lot::Mutex<BTreeSet<PathBuf>> =
     parking_lot::Mutex::new(BTreeSet::new());
 
@@ -557,20 +559,34 @@ pub(crate) fn recover_stale_staging() -> Result<()> {
     recover_staging(&root)
 }
 
+/// A plugin change refused by the fence of an earlier command.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}; {steps}", steps = RECOVERY_STEPS)]
+struct RecoveryPending(String);
+
+/// Whether `error` leaves plugin changes fenced until someone clears the recovery evidence.
+pub fn is_fenced(error: &anyhow::Error) -> bool {
+    error.is::<super::execution::RecoveryRequired>() || error.is::<RecoveryPending>()
+}
+
 pub fn check_recovery_evidence() -> Result<()> {
     recover_stale_staging()?;
     check_recovery_evidence_inner(true)
 }
 
+fn check_not_fenced_by_this_process(root: &Path) -> Result<()> {
+    let state = RECOVERY_STATE.lock();
+    if state.unknown_root || state.roots.contains(root) {
+        return Err(
+            RecoveryPending("plugin recovery is required in this Daemon process".into()).into(),
+        );
+    }
+    Ok(())
+}
+
 fn check_recovery_evidence_inner(allow_live_staging: bool) -> Result<()> {
     let root = crate::session::get_app_dir()?;
-    let required = {
-        let state = RECOVERY_STATE.lock();
-        state.unknown_root || state.roots.contains(&root)
-    };
-    if required {
-        bail!("plugin recovery is required in this Daemon process; stop the Daemon, verify owned commands have exited and restore the installation before restarting");
-    }
+    check_not_fenced_by_this_process(&root)?;
     let live = LIVE_STAGING.lock();
     for name in [RECOVERY_MARKER, STAGING_MARKER, publication::MARKER] {
         let evidence = root.join(name);
@@ -578,7 +594,13 @@ fn check_recovery_evidence_inner(allow_live_staging: bool) -> Result<()> {
             continue;
         }
         match std::fs::symlink_metadata(&evidence) {
-            Ok(_) => bail!("plugin recovery evidence exists at {}; stop the Daemon, verify owned commands have exited and restore the installation before removing this file, then restart the Daemon", evidence.display()),
+            Ok(_) => {
+                return Err(RecoveryPending(format!(
+                    "plugin recovery evidence exists at {}",
+                    evidence.display()
+                ))
+                .into())
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error).context("checking plugin recovery evidence"),
         }
@@ -618,15 +640,18 @@ pub fn begin_operation() -> Result<Arc<StorageFlock>> {
     fetch::test_gate::reach(&root, "operation-admission");
     let lock = crate::session::try_acquire_storage_flock(&root, OPERATION_LOCK)
         .context("acquiring plugin operation lock")?
-        .map(Arc::new)
-        .ok_or_else(|| {
-            anyhow!("another plugin operation is running; inspect its outcome before retrying")
-        })?;
-    publication::recover(&root).context("recovering interrupted plugin publication")?;
+        .map(Arc::new);
+    // An operation that ended in recovery keeps the lock, so it must not read as a running one.
+    check_not_fenced_by_this_process(&root)?;
+    let lock = lock.ok_or_else(|| {
+        anyhow!("another plugin operation is running; inspect its outcome before retrying")
+    })?;
+    let pending = |marker| RecoveryPending(format!("cannot recover from {marker}"));
+    publication::recover(&root).map_err(|error| error.context(pending(publication::MARKER)))?;
     if !LIVE_STAGING.lock().contains(&root.join(STAGING_MARKER))
         && std::fs::symlink_metadata(root.join(STAGING_MARKER)).is_ok()
     {
-        recover_staging(&root).context("recovering abandoned plugin staging")?;
+        recover_staging(&root).map_err(|error| error.context(pending(STAGING_MARKER)))?;
     }
     check_recovery_evidence_inner(false)?;
     Ok(lock)

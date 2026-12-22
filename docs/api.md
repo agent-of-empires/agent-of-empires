@@ -501,6 +501,8 @@ A reserved-namespace candidate the featured index will not vouch for names its
 reason instead, all `502`: `plugin_reserved_namespace` (the id is not in the
 index), `plugin_version_unpinned` (the version has no vetted tree in this build)
 and `plugin_tree_hash_mismatch` (the version is pinned at a different tree).
+While plugin changes are fenced for recovery, a preview returns `502` with
+`AoE-Error-Code: plugin_recovery_required`.
 An already-installed install preview returns `409` with
 `AoE-Error-Code: plugin_already_installed`; conflicting Daemon jobs return `409`
 with `AoE-Error-Code: plugin_job_active`. Native clients show fixed recovery
