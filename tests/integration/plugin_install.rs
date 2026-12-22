@@ -363,13 +363,10 @@ capabilities = ["net"]
     text.push_str("\n# tampered after disclosure\n");
     std::fs::write(&installed, text).unwrap();
 
-    let err = install::approve_installed(
-        "acme.stale",
-        &consent.fingerprint,
-        &consent.adapter_digests,
-    )
-    .unwrap_err()
-    .to_string();
+    let err =
+        install::approve_installed("acme.stale", &consent.fingerprint, &consent.adapter_digests)
+            .unwrap_err()
+            .to_string();
     assert!(err.contains("changed since disclosure"), "got: {err}");
     assert!(
         load_registry()
