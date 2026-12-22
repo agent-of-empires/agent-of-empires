@@ -2439,9 +2439,14 @@ method = "{tool}.session_id"
 {}{plain}"#,
             launch(true)
         );
+        install_plugin_manifest(plugin_id, &manifest);
+    }
+
+    /// Write and grant `manifest` as `plugin_id`, then reload the registry.
+    pub(crate) fn install_plugin_manifest(plugin_id: &str, manifest: &str) {
         let dir = crate::plugin::plugins_dir().unwrap().join(plugin_id);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("aoe-plugin.toml"), &manifest).unwrap();
+        std::fs::write(dir.join("aoe-plugin.toml"), manifest).unwrap();
         crate::session::update_config(|config| {
             config.plugins.insert(
                 plugin_id.to_string(),

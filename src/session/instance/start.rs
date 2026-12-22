@@ -1818,6 +1818,60 @@ mod tests {
         assert_eq!(report(&state, &id, &launch, false).unwrap(), applied);
     }
 
+    /// A declaration updated to a resume-only flag after an accepted absence report resumes the
+    /// id, so a failed launch keeps resume recovery and records no new mint.
+    #[test]
+    #[serial_test::serial]
+    fn a_reported_absent_id_resumes_once_the_declaration_stops_preassigning() {
+        use crate::plugin::host_api::tests::{
+            install_capture_plugin_at, install_plugin_manifest, report, seed_reserved, state,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir_at(tmp.path());
+        let _path = crate::session::test_support::install_login_shell_path_command(
+            tmp.path(),
+            "capture-helper",
+            "#!/bin/sh\nexit 1\n",
+        );
+        install_capture_plugin_at("acme.capture", "capture-helper", 74);
+        let state = state(tmp.path());
+        let id = seed_reserved(
+            tmp.path(),
+            "capture-helper",
+            crate::session::Status::Stopped,
+        );
+        report(&state, &id, "launch-1", false).unwrap();
+        let path = crate::plugin::plugins_dir()
+            .unwrap()
+            .join("acme.capture/aoe-plugin.toml");
+        let manifest = std::fs::read_to_string(path).unwrap();
+        let resume_only = manifest
+            .replace("kind = \"flag_pair\"\nexisting", "kind = \"flag\"\nflag")
+            .replace("new_session = \"--session-id\"\n", "")
+            .replace("preassign = true", "preassign = false");
+        install_plugin_manifest("acme.capture", &resume_only);
+        let storage = crate::session::Storage::new_unwatched("default").unwrap();
+        let mut inst = storage
+            .load()
+            .unwrap()
+            .into_iter()
+            .find(|i| i.id == id)
+            .unwrap();
+        assert!(inst.unwritten_pin.is_some());
+
+        let mut prepared = inst
+            .prepare_launch_command(inst.conversation_state())
+            .unwrap();
+        let command = prepared.command.clone().unwrap();
+        assert!(
+            prepared.is_existing && command.contains("--resume minted"),
+            "{command}"
+        );
+        inst.apply_prepared_launch_state(&mut prepared, None);
+        assert_eq!(inst.minted_launch.unwrap().launch_id, "launch-1");
+    }
+
     /// A launch replaces the process whose hooks wrote `status`, so that value must not be served
     /// as the new process's, while the Session's other sidecars outlive it.
     #[test]
