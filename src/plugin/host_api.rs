@@ -741,14 +741,18 @@ fn session_capture_exists(
         .into_iter()
         .find(|instance| instance.id == session_id)
         .ok_or_else(|| DispatchError::invalid_params(format!("unknown session {session_id:?}")))?;
-    if !super::agent_integration::owns_capture(&instance, &ctx.plugin_id) {
+    // One snapshot answers both checks, so a registry reload cannot split them.
+    let declared = instance
+        .declared_agent()
+        .filter(|agent| agent.owns_capture(&ctx.plugin_id));
+    let Some(declared) = declared else {
         return Err(DispatchError::with_kind(
             codes::FORBIDDEN,
             "not_capture_owner",
             "this plugin does not own session-id capture for the session's tool",
         ));
-    }
-    if !super::agent_integration::declares_preassign(&instance) {
+    };
+    if !declared.preassigns() {
         return Ok(json!({ "applied": false, "reason": "unbound" }));
     }
     // A start holds this lock while it reloads the row, before it reserves; a write now would
@@ -2909,5 +2913,32 @@ method = "{tool}.session_id"
             refusal(&row(&id)),
             crate::session::fork::ForkDenied::AgentCannotFork { .. }
         ));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_declared_agent_answers_ownership_and_preassign_from_one_declaration() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir_at(tmp.path());
+        install_capture_plugin_at("acme.capture", "capture-helper", 74);
+        let id = seed_reserved(
+            tmp.path(),
+            "capture-helper",
+            crate::session::Status::Stopped,
+        );
+        let old = row(&id).declared_agent().unwrap();
+
+        let path = crate::plugin::plugins_dir()
+            .unwrap()
+            .join("acme.capture/aoe-plugin.toml");
+        let resume_only = std::fs::read_to_string(path)
+            .unwrap()
+            .replace("preassign = true", "preassign = false");
+        install_plugin_manifest("acme.capture", &resume_only);
+
+        assert!(old.owns_capture("acme.capture") && old.preassigns());
+        let fresh = row(&id).declared_agent().unwrap();
+        assert!(fresh.owns_capture("acme.capture") && !fresh.preassigns());
     }
 }
