@@ -1629,18 +1629,8 @@ describe("server queue", () => {
   let queueRemovalHeld: Promise<void> | null;
   // One per request, then "ok". "lost" removes the row and loses the reply, "late" removes it
   // and never answers, "stalled" never answers; a status or "network" leaves the row queued.
-  // 404 and 500 are the Daemon's own; "sign-in", "proxy 404" and "proxy 500" are not.
-  let queueRemovalReplies: (
-    | "ok"
-    | "lost"
-    | "late"
-    | "stalled"
-    | "network"
-    | "sign-in"
-    | "proxy 404"
-    | "proxy 500"
-    | number
-  )[];
+  // A number is the Daemon's own answer; "sign-in" and "proxy ..." are not.
+  let queueRemovalReplies: ("ok" | "lost" | "late" | "stalled" | "network" | "sign-in" | `proxy ${number}` | number)[];
   // Rows a removal took out, which keep reports as cleared.
   let clearedIds: Set<string>;
   // Removal tokens a keep withdrew, and those whose DELETE took its row. A keep waits for
@@ -1770,10 +1760,12 @@ describe("server queue", () => {
               if (reply === "stalled") return new Promise<Response>(() => {});
               if (reply === "network") throw new TypeError("connection lost");
               if (reply === "sign-in") return new Response("<!doctype html>", { status: 200 });
-              if (reply === "proxy 404") return new Response("404 page not found", { status: 404 });
-              if (reply === "proxy 500") return new Response("no", { status: 500 });
+              if (typeof reply === "string" && reply.startsWith("proxy")) {
+                return new Response("not from the Daemon", { status: Number(reply.slice(6)) });
+              }
               if (typeof reply === "number") {
-                const headers = reply === 500 ? { "AoE-Error-Code": "queue_clear_not_saved" } : undefined;
+                const code = { 403: "read_only", 500: "queue_clear_not_saved" }[reply];
+                const headers = code ? { "AoE-Error-Code": code } : undefined;
                 return new Response(reply === 404 ? "queued prompt not found" : "no", { status: reply, headers });
               }
               if (!queue.delete(decodeURIComponent(item))) {
@@ -3976,7 +3968,7 @@ describe("server queue", () => {
 
   it.each([
     ["sends it again after a lost connection", "network", 4, false],
-    ["sends it again after a proxy gave up", 504, 4, false],
+    ["sends it again after a proxy gave up", "proxy 504", 4, false],
     ["holds the row when a retry is refused and the first has no answer", 403, 4, true],
   ] as const)("after a late POST, %s", async (_, second, deletesLeft, queued) => {
     const { hook, id, deletes, keeps } = await removedDuringPost(`sess-after-post-again-${second}`, () => {
@@ -4020,6 +4012,8 @@ describe("server queue", () => {
     ["the second of its two", [500, "network"]],
     ["one of its two, the other refused,", ["network", 403]],
     ["the first of its two, to a proxy's own 500,", ["proxy 500", 500]],
+    ["the first of its two, to a proxy's own 403,", ["proxy 403", 500]],
+    ["the first of its two, to a proxy's own 429,", ["proxy 429", 500]],
     ["both, the second to a sign-in page,", ["network", "sign-in"]],
     ["both, the second to a router's 404,", ["network", "proxy 404"]],
   ] as const)("without a keep route, holds a row whose removal lost the answer to %s DELETEs", async (_, replies) => {
@@ -4162,6 +4156,39 @@ describe("server queue", () => {
     await act(() => vi.advanceTimersByTimeAsync(WRITE_RECEIPT_DEADLINE_MS));
     await flushAsync();
     expect((await sending).kind).toBe("uncertain");
+    hook.unmount();
+  });
+
+  it.each([
+    ["before the enqueue reply is lost", true, true],
+    ["before the enqueue reply arrives", true, false],
+    ["after the enqueue reply was lost", false, true],
+    ["after the enqueue reply arrived", false, false],
+  ])("on a Daemon without keep, a removal confirmed %s ends the send as removed", async (_, first, lost) => {
+    vi.useFakeTimers();
+    const [reply, confirmed] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+    queuePostHeld = reply.promise;
+    workerDown = true;
+    noKeepRoute = true;
+    const hook = await openSession(`sess-confirmed-removal-${first}-${lost}`);
+    let sending!: Promise<PromptSendOutcome>;
+    act(() => void (sending = hook.result.current.sendPrompt("run the tests")));
+    await flushAsync();
+    const id = hook.result.current.state.queuedPrompts[0]!.id;
+    queueRemovalReplies = first ? ["ok"] : ["late", "stalled"];
+    queueRemovalLate = confirmed.promise;
+    await act(async () => hook.result.current.removeQueuedPrompt(id));
+    await flushAsync();
+    expect(serverQueue.has(id)).toBe(false);
+    await act(async () => (lost ? reply.reject(new TypeError("response lost")) : reply.resolve()));
+    await flushAsync();
+    // The one after the enqueue goes out only while the first is not confirmed.
+    expect(calls.filter((c) => c.method === "DELETE")).toHaveLength(first ? 1 : 2);
+    await act(async () => confirmed.resolve());
+    await act(() => vi.advanceTimersByTimeAsync(3 * WRITE_RECEIPT_DEADLINE_MS));
+    await flushAsync();
+    expect(await sending).toEqual(REMOVED);
+    expect(hook.result.current.state).toMatchObject({ queuedPrompts: [], unresolvedRemovals: [] });
     hook.unmount();
   });
 

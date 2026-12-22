@@ -219,6 +219,8 @@ interface QueuePosts {
   posting?: { id: string; controller: AbortController; retired?: boolean };
   posted: Set<string>;
   removed: Set<string>;
+  /** Removals the Daemon confirmed. No POST of theirs can bring the row back. */
+  taken: Set<string>;
   edited: Map<string, { text: string; confirm: () => void }>;
 }
 const queuePosts = new Map<string, QueuePosts>();
@@ -520,6 +522,7 @@ function postQueuedInOrder<T>(sessionId: string, task: (entry: QueuePosts) => Pr
     tail: Promise.resolve(),
     posted: new Set<string>(),
     removed: new Set<string>(),
+    taken: new Set<string>(),
     edited: new Map(),
   };
   const run = entry.tail.then(() => task(entry));
@@ -568,6 +571,7 @@ async function postQueuedRow(
   entry.posting = undefined;
   // A removal can reach the server before the POST.
   const removeLate = async (posted: boolean): Promise<QueuePostResult> => {
+    if (entry.taken.has(row.id)) return "cleared";
     const settled = removeAfterPost(sessionId, row.id);
     holdEditsDuring(sessionId, row.id, settled);
     const drop = () => {
@@ -576,6 +580,7 @@ async function postQueuedRow(
       dispatchQueueAction(sessionId, { kind: "dequeue_prompt", id: row.id });
     };
     const answer = await beforeDeadline(settled, REMOVAL_AFTER_POST_WAIT_MS);
+    if (entry.taken.has(row.id)) return "cleared";
     if (answer === undefined) {
       // The removal goes on, and the sends behind this one no longer wait for it.
       void settled.then((late) => {
@@ -1361,7 +1366,10 @@ export function useAcpSession(
       markQueuedRemoved(sessionId, [id]);
       bumpQueueMutations();
       const settle = (result: "removed" | "gone") => {
-        if (result === "removed") notifyQueueDrop(sessionId, [id]);
+        if (result === "removed") {
+          queuePosts.get(sessionId)?.taken.add(id);
+          notifyQueueDrop(sessionId, [id]);
+        }
         dispatchQueueAction(sessionId, { kind: "dequeue_prompt", id });
       };
       const remove = async () => {

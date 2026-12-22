@@ -1069,17 +1069,21 @@ describe("removeServerQueuedPrompt", () => {
       new Response("not saved", { status: 500, headers: { "AoE-Error-Code": "queue_clear_not_saved" } }),
     );
     expect(await remove()).toBe("failed");
-    fetchSpy.mockResolvedValueOnce(new Response("read-only", { status: 403 }));
+    fetchSpy.mockResolvedValueOnce(new Response("{}", { status: 403, headers: { "AoE-Error-Code": "read_only" } }));
     expect(await remove()).toBe("refused");
+    for (const error of ["login_required", "unauthorized"]) {
+      fetchSpy.mockResolvedValueOnce(json({ error }, 401));
+      expect(await remove()).toBe("refused");
+    }
     fetchSpy.mockResolvedValueOnce(new Response("404 page not found", { status: 404 }));
     expect(await remove()).toBe("unanswered");
     fetchSpy.mockResolvedValueOnce(new Response("<!doctype html>", { status: 200 }));
     expect(await remove()).toBe("unanswered");
     fetchSpy.mockRejectedValueOnce(new TypeError("offline"));
     expect(await remove()).toBe("unanswered");
-    for (const status of [408, 500, 502, 503, 504]) {
+    for (const status of [400, 401, 403, 408, 409, 429, 500, 502, 503, 504]) {
       fetchSpy.mockResolvedValueOnce(new Response("gave up", { status }));
-      expect(await remove()).toBe("unanswered");
+      expect(await remove(), String(status)).toBe("unanswered");
     }
     fetchSpy.mockResolvedValueOnce(
       new Response(null, { status: 409, headers: { "AoE-Error-Code": "queue_removal_withdrawn" } }),
