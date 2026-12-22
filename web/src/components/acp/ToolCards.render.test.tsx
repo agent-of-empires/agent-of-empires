@@ -955,6 +955,17 @@ describe("AdvisorToolCard", () => {
     if (shown !== reply) expect(text()).not.toContain(reply);
   });
 
+  it("shows the advisor's real arguments next to the reply, without aoe bookkeeping keys", () => {
+    const tool = { ...advisor, args_preview: args({ _aoe_title: "advisor", question: "Which order?" }) };
+    const { text, toggle } = renderCard(tool, makeCompletion({ text: "Check the migration order first." }), {
+      toolKey: "claude",
+    });
+    toggle();
+    expect(text()).toContain("Which order?");
+    expect(text()).toContain("Check the migration order first.");
+    expect(text()).not.toContain("_aoe_");
+  });
+
   it("keeps aoe bookkeeping keys out of a generic tool's input", () => {
     const tool = makeToolCall({
       name: "Frobnicate",
