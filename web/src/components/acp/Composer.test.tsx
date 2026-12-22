@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import {
   AssistantRuntimeProvider,
@@ -8,12 +8,13 @@ import {
   type ThreadMessageLike,
 } from "@assistant-ui/react";
 
-import { clearScheduleAttempt, getScheduleAttempt } from "../../lib/acpDrafts";
+import { clearScheduleAttempt, getScheduleAttempt, saveScheduleAttempt } from "../../lib/acpDrafts";
 import { requestComposerPrefill } from "../../lib/composerPrefill";
 import type { PluginUiEntry, SpeechText } from "../../lib/api";
 import type { PromptAttachmentInput, QueuedPrompt } from "../../lib/acpTypes";
 import { buildSkillIndex, type SkillIndex } from "../../lib/skillProvenance";
 import { NoSound, startRecorder } from "../../lib/speechRecorder";
+import { toastBus, type ToastApi } from "../../lib/toastBus";
 import type { ComposerField } from "./composerField";
 import { Composer } from "./Composer";
 
@@ -933,17 +934,17 @@ describe("dictation", () => {
     });
     const enqueuePrompt = vi.fn();
     const { textarea } = mount({ isRunning: true, enqueuePrompt });
-    const send = () => screen.getByRole<HTMLButtonElement>("button", { name: /message/i });
+    const send = () => screen.queryByRole<HTMLButtonElement>("button", { name: /message/i });
 
     fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
     const stop = await screen.findByRole("button", { name: "Stop dictating" });
     expect(textarea().value).toBe("fix the work tree");
-    expect(send().disabled).toBe(true);
+    expect(send()).toBeNull();
     fireEvent.keyDown(textarea(), { key: "Enter" });
     expect(enqueuePrompt).not.toHaveBeenCalled();
     fireEvent.click(stop);
     await waitFor(() => expect(textarea().value).toBe("fix the worktree"));
-    expect(send().disabled).toBe(false);
+    expect(send()!.disabled).toBe(false);
 
     fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
     fireEvent.click(await screen.findByRole("button", { name: "Stop dictating" }));
@@ -951,6 +952,164 @@ describe("dictation", () => {
     fireEvent.keyDown(textarea(), { key: "Enter" });
     expect(enqueuePrompt).toHaveBeenCalledExactlyOnceWith("fix the worktree fix the work tree", undefined);
     expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+  });
+
+  it("the arrow stops and sends the final text, once it is in", async () => {
+    const final = Promise.withResolvers<SpeechText>();
+    vi.mocked(startRecorder).mockImplementation(async (_options, { onDraft }) => {
+      onDraft("fix the work tree");
+      return { levels: [], stop: () => () => final.promise, cancel: () => {} };
+    });
+    const enqueuePrompt = vi.fn();
+    const { textarea } = mount({ enqueuePrompt });
+    fireEvent.change(textarea(), { target: { value: "Please" } });
+    fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Stop and send" }));
+    expect(screen.queryByRole("button", { name: "Stop and send" })).toBeNull();
+    expect(enqueuePrompt).not.toHaveBeenCalled();
+    await act(async () => final.resolve({ ok: true, text: "fix the worktree" }));
+    expect(enqueuePrompt).toHaveBeenCalledExactlyOnceWith("Please fix the worktree", undefined);
+    expect(textarea().value).toBe("");
+  });
+
+  it.each([
+    ["the final text fails", { ok: false, code: null, message: "No answer." }],
+    ["nothing was heard", { ok: true, text: "" }],
+    ["it is cancelled meanwhile", null],
+  ] as [string, SpeechText | null][])("the arrow sends nothing when %s, nor does a later Stop", async (_, first) => {
+    const finals = [Promise.withResolvers<SpeechText>(), Promise.withResolvers<SpeechText>()];
+    const waits = finals.map(({ promise }) => promise);
+    vi.mocked(startRecorder).mockResolvedValue({ levels: [], stop: () => () => waits.shift()!, cancel: () => {} });
+    const enqueuePrompt = vi.fn();
+    const { textarea } = mount({ enqueuePrompt });
+    fireEvent.change(textarea(), { target: { value: "Please" } });
+    fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Stop and send" }));
+    if (first) await act(async () => finals[0]!.resolve(first));
+    else fireEvent.click(screen.getByRole("button", { name: "Cancel dictation" }));
+    expect(textarea().value).toBe("Please");
+
+    const again = screen.queryByRole("button", { name: "Try again" });
+    expect(!!again).toBe(first?.ok === false);
+    if (again) fireEvent.click(again);
+    else {
+      fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+      fireEvent.click(await screen.findByRole("button", { name: "Stop dictating" }));
+    }
+    await act(async () => finals[1]!.resolve({ ok: true, text: "fix the worktree" }));
+    expect(textarea().value).toBe("Please fix the worktree");
+    expect(enqueuePrompt).not.toHaveBeenCalled();
+  });
+
+  it("the arrow saves a recalled queued message, and there is none while a Clear holds Send off", async () => {
+    vi.mocked(startRecorder).mockResolvedValue({
+      levels: [],
+      stop: () => async () => ({ ok: true, text: "and the lint" }),
+      cancel: () => {},
+    });
+    const editQueuedPrompt = vi.fn(async () => true);
+    const queuedPrompts = [{ id: "q1", text: "run the tests", queuedAt: "2026-06-23T00:00:00Z" }];
+    const props = { isRunning: true, queuedPrompts, editQueuedPrompt };
+    const { textarea, rerender } = mount(props);
+    textarea().focus();
+    fireEvent.keyDown(textarea(), { key: "ArrowUp" });
+    await waitFor(() => expect(textarea().value).toBe("run the tests"));
+    textarea().setSelectionRange(13, 13);
+    fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Stop and save" }));
+    await waitFor(() => expect(editQueuedPrompt).toHaveBeenCalledExactlyOnceWith("q1", "run the tests and the lint"));
+
+    fireEvent.click(await screen.findByRole("button", { name: "Dictate" }));
+    await screen.findByRole("button", { name: "Stop and send" });
+    rerender(<Harness {...props} queueClearState="unconfirmed" />);
+    expect(screen.queryByRole("button", { name: /^Stop and/ })).toBeNull();
+    rerender(<Harness {...props} scheduled={{ prompts: [], readAt: 0, pending: true, error: "", update: vi.fn() }} />);
+    expect(screen.queryByRole("button", { name: /^Stop and/ })).toBeNull();
+    expect(screen.getByRole("button", { name: "Stop dictating" })).toBeTruthy();
+  });
+
+  it.each([
+    ["before the press, sends its text as a new one", false, "run the tests and the lint", []],
+    ["after a press that said save, keeps the text and says so", true, null, ["Queued message not saved"]],
+  ] as const)("the arrow, when the recalled message was delivered %s", async (_, pressedFirst, sent, said) => {
+    const error = vi.fn();
+    toastBus.handler = { error } as unknown as ToastApi;
+    onTestFinished(() => void (toastBus.handler = null));
+    const final = Promise.withResolvers<SpeechText>();
+    vi.mocked(startRecorder).mockResolvedValue({ levels: [], stop: () => () => final.promise, cancel: () => {} });
+    const [enqueuePrompt, editQueuedPrompt] = [vi.fn(), vi.fn(async () => true)];
+    const queuedPrompts = [{ id: "q1", text: "run the tests", queuedAt: "2026-06-23T00:00:00Z" }];
+    const props = { isRunning: true, enqueuePrompt, editQueuedPrompt };
+    const { textarea, rerender } = mount({ ...props, queuedPrompts });
+    textarea().focus();
+    fireEvent.keyDown(textarea(), { key: "ArrowUp" });
+    await waitFor(() => expect(textarea().value).toBe("run the tests"));
+    textarea().setSelectionRange(13, 13);
+    fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+    const save = await screen.findByRole("button", { name: "Stop and save" });
+    if (pressedFirst) fireEvent.click(save);
+    rerender(<Harness {...props} queuedPrompts={[]} />);
+    if (!pressedFirst) fireEvent.click(screen.getByRole("button", { name: "Stop and send" }));
+    await act(async () => final.resolve({ ok: true, text: "and the lint" }));
+    expect(enqueuePrompt.mock.calls.map(([text]) => text)).toEqual(sent ? [sent] : []);
+    expect(editQueuedPrompt).not.toHaveBeenCalled();
+    expect(textarea().value).toBe(sent ? "" : "run the tests and the lint");
+    expect(error.mock.calls.map(([text]) => text.split(":")[0])).toEqual(said);
+  });
+
+  it("has no arrow while the text waits for the retry of a Send later", async () => {
+    vi.mocked(startRecorder).mockResolvedValue({ levels: [], stop: () => null, cancel: () => {} });
+    const attempt = { id: "a", text: "run the tests", dueAt: null, sessionId: "sess" };
+    expect(saveScheduleAttempt(attempt)).toBe(true);
+    onTestFinished(() => void clearScheduleAttempt(attempt));
+    const { textarea } = mount();
+    fireEvent.change(textarea(), { target: { value: "run the tests" } });
+    fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+    await screen.findByRole("button", { name: "Stop dictating" });
+    expect(screen.queryByRole("button", { name: "Stop and send" })).toBeNull();
+  });
+
+  it("says so when the box closes between the arrow and the final text, and not after a plain Stop", async () => {
+    const error = vi.fn();
+    toastBus.handler = { error } as unknown as ToastApi;
+    onTestFinished(() => void (toastBus.handler = null));
+    for (const [button, times] of [
+      ["Stop dictating", 0],
+      ["Stop and send", 1],
+    ] as const) {
+      const final = Promise.withResolvers<SpeechText>();
+      vi.mocked(startRecorder).mockResolvedValue({ levels: [], stop: () => () => final.promise, cancel: () => {} });
+      const enqueuePrompt = vi.fn();
+      const { rerender, unmount } = mount({ enqueuePrompt });
+      fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+      fireEvent.click(await screen.findByRole("button", { name: button }));
+      rerender(<Harness enqueuePrompt={enqueuePrompt} active={false} />);
+      await act(async () => final.resolve({ ok: true, text: "fix the worktree" }));
+      expect(enqueuePrompt).not.toHaveBeenCalled();
+      expect(error).toHaveBeenCalledTimes(times);
+      unmount();
+    }
+  });
+
+  it("takes a press just after the recording ended by itself as the same stop", async () => {
+    const final = Promise.withResolvers<SpeechText>();
+    const stop = vi.fn(() => () => final.promise);
+    let ended!: () => void;
+    vi.mocked(startRecorder).mockImplementation(async (_options, { onEnded }) => {
+      ended = onEnded;
+      return { levels: [], stop, cancel: () => {} };
+    });
+    const enqueuePrompt = vi.fn();
+    mount({ enqueuePrompt });
+    fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+    const arrow = await screen.findByRole("button", { name: "Stop and send" });
+    await act(async () => {
+      ended();
+      arrow.click();
+    });
+    await act(async () => final.resolve({ ok: true, text: "fix the worktree" }));
+    expect(stop).toHaveBeenCalledOnce();
+    expect(enqueuePrompt).toHaveBeenCalledExactlyOnceWith("fix the worktree", undefined);
   });
 
   it("leaves a newer draft another tab stored when dictation writes, and keeps its own text until Send", async () => {
