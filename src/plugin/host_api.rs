@@ -760,11 +760,9 @@ fn session_capture_exists(
         return Ok(json!({ "applied": false, "reason": "active" }));
     };
     // The status gate below reads the row under the update, which can differ from this copy, so
-    // probe for every absence. An unreadable tmux answer counts as live.
-    let live_pane = !exists
-        && crate::tmux::Session::new(&instance.id, &instance.title).map_or(true, |tmux| {
-            crate::tmux::utils::session_has_live_pane(tmux.name())
-        });
+    // probe for every absence. Panes are found by instance id, not the stored title; an
+    // unreadable scan counts as live.
+    let live_pane = !exists && crate::session::trash::has_live_owned_pane(&instance);
     let expected = instance.conversation_state();
     let reason = storage
         .update(|instances, _groups| {

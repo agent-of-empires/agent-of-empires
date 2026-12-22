@@ -523,7 +523,7 @@ enum ReconcilePlan {
 
 /// Any pane Trash stops (agent, terminals, tools) still alive. A failed scan reads as alive:
 /// only a confirmed absence lets the checkout move.
-fn has_live_owned_pane(inst: &Instance) -> bool {
+pub(crate) fn has_live_owned_pane(inst: &Instance) -> bool {
     match crate::tmux::scan_live_sessions() {
         crate::tmux::LiveScan::NoServer => false,
         crate::tmux::LiveScan::Unknown => true,
