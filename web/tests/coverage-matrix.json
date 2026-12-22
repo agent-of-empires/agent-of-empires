@@ -3408,6 +3408,23 @@
       "notes": "The List options menu holds the shared Group by (Repository, Groups) ending in + New group…, Sort by (Custom, Newest first, Name), this browser's plugin sorts, and Show filter bar; the trigger marks the grouping and sort (#5896), and sidebar.list-options-name covers its name. On a read-only Daemon or under CityHall the menu opens on the current choice and says why; the Group by and Sort by options stay focusable and announced as aria-disabled, described by that reason, and picking one does nothing, except that re-picking the shared sort still drops this browser's plugin sort; CityHall still drags Group headers under Custom and creates Groups."
     },
     {
+      "id": "sidebar.group-rename",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": [
+        "tests/sidebar-group-rename.spec.ts",
+        "src/components/__tests__/WorkspaceSidebarView.test.tsx",
+        "src/hooks/useSessionGroups.test.ts"
+      ],
+      "components": [
+        "web/src/components/sidebar/GroupRenameField.tsx",
+        "web/src/components/sidebar/SidebarGroupHeader.tsx",
+        "web/src/lib/groupRename.ts",
+        "web/src/hooks/useCollapsedKeys.ts"
+      ],
+      "notes": "Rename group, first in a stored Group's header menu (right-click, Shift+F10, long press), edits the last part of its path in place through PATCH /api/groups, one request per profile its Sessions span; the parent stays and the Daemon moves child Groups and Sessions. A name the sidebar shows in any of those profiles is refused before sending, and a later profile's refusal names the profiles renamed and not. Refusals are worded by status and code and keep the field open. Collapsed flags move to the new path, children included (#7824). Not offered for Ungrouped, Repository headers, the Hidden section, offline or read-only."
+    },
+    {
       "id": "sidebar.new-group",
       "kind": "mocked-playwright",
       "risk": "medium",

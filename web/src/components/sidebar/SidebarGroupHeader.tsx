@@ -1,4 +1,5 @@
 import { memo, useId, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { Folder } from "lucide-react";
 import { archivableSessions, type SidebarGroup, type SidebarWorkspaceView } from "../../lib/sidebarGroups";
 import { SCRATCH_GROUP_ID } from "../../hooks/useRepoGroups";
@@ -20,6 +21,7 @@ import { Tooltip } from "../Tooltip";
 import { GROUP_DOT_STATE, MARK_MEANING, meaningText } from "../../lib/sidebarMarks";
 import { useContextMenu } from "../useContextMenu";
 import { useLongPress } from "./useLongPress";
+import { GroupRenameField } from "./GroupRenameField";
 import { FoldChevron, PlusIcon } from "../icons";
 import { COUNT_PILL, DISABLED_ICON_BUTTON } from "./styles";
 import { rowSessionCount, type SessionTest } from "./filterGroups";
@@ -45,6 +47,8 @@ interface Props {
   /** Hides the Group, or unhides it when `hidden`; omitted hides the item. */
   onToggleHidden?: () => void;
   hidden?: boolean;
+  /** Renames the Group to the path given; resolves to the refusal to show, or null. Omitted hides Rename. */
+  onRename?: (path: string) => Promise<string | null>;
   offline: boolean;
   dragHandle?: DragHandleProps;
   /** Id of the element wrapping this Group's rows, for `aria-controls`. */
@@ -61,10 +65,13 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
   const canEditProject =
     !!props.onEditProject &&
     (group.id === SCRATCH_GROUP_ID || (group.capabilities.create === "repo" && !!group.repoPath));
-  const hasMenu = archivableCount > 0 || canPin || canUnpin || canEditProject || !!props.onToggleHidden;
+  const hasMenu =
+    archivableCount > 0 || canPin || canUnpin || canEditProject || !!props.onToggleHidden || !!props.onRename;
   const rowRef = useRef<HTMLDivElement | null>(null);
   const buttonRef = useRef<HTMLButtonElement>(null);
   const openedAtRef = useRef(0);
+  // While renaming, the field stands in for the header button.
+  const [renaming, setRenaming] = useState(false);
   const { menu, menuRef, openMenu, closeMenu } = useContextMenu<{ x: number; y: number }>(openedAtRef);
   // iOS Safari fires no contextmenu on a hold, so a hold opens the menu, as on a Session row.
   const longPress = useLongPress(hasMenu, (x, y) => {
@@ -131,6 +138,7 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
         {dot}
         <button
           ref={buttonRef}
+          hidden={renaming}
           onClick={() => !longPress.fired.current && onClick()}
           {...longPress.handlers}
           onKeyDown={(e) => {
@@ -254,7 +262,18 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
             </span>
           )}
         </button>
-        {!compact && (
+        {renaming && props.onRename && group.groupPath && (
+          <GroupRenameField
+            path={group.groupPath}
+            onRename={props.onRename}
+            onClose={() => {
+              // Shows the button again before handing it focus back.
+              flushSync(() => setRenaming(false));
+              buttonRef.current?.focus();
+            }}
+          />
+        )}
+        {!compact && !renaming && (
           <Tooltip text={offline ? OFFLINE_TITLE : "New session"}>
             <button
               onClick={onNewSession}
@@ -302,6 +321,7 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
             canPin={canPin}
             canUnpin={canUnpin}
             canEditProject={canEditProject}
+            onStartRename={() => setRenaming(true)}
             close={closeMenu}
             closeToHeader={() => {
               closeMenu();
@@ -326,6 +346,8 @@ function GroupMenuItems({
   canPin,
   canUnpin,
   canEditProject,
+  onRename,
+  onStartRename,
   close,
   closeToHeader,
 }: Props & {
@@ -333,6 +355,7 @@ function GroupMenuItems({
   canPin: boolean;
   canUnpin: boolean;
   canEditProject: boolean;
+  onStartRename: () => void;
   close: () => void;
   /** Close and return focus to the header button, for actions that leave the header in place. */
   closeToHeader: () => void;
@@ -347,6 +370,11 @@ function GroupMenuItems({
     };
   return (
     <>
+      {onRename && (
+        <MenuItem onClick={act(onStartRename, false)} testId="sidebar-group-context-menu-rename">
+          Rename group
+        </MenuItem>
+      )}
       {canPin && (
         <MenuItem
           onClick={act(() => group.repoPath && onPin?.(group.repoPath))}

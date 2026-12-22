@@ -365,3 +365,85 @@ describe("the Hidden section", () => {
     expect(hideRequests()).toEqual([{ group: { profile: "one", path: "a/b" }, hidden: true }]);
   });
 });
+
+describe("Rename group", () => {
+  const header = (name: string) =>
+    screen.getAllByTestId("sidebar-group-header").find((h) => h.textContent?.includes(name))!;
+  const openRename = (name: string) => {
+    fireEvent.contextMenu(header(name));
+    fireEvent.click(screen.getByTestId("sidebar-group-context-menu-rename"));
+    return screen.getByRole("textbox", { name: "Group name" }) as HTMLInputElement;
+  };
+  const renames = () =>
+    fetchSpy.mock.calls
+      .filter(([, init]) => init?.method === "PATCH")
+      .map(([, init]) => JSON.parse(init!.body as string));
+  const repo = { id: "/repo-a", repoPath: "/repo-a", displayName: "repo-a", remoteOwner: null, remoteOwnerKey: null };
+  const byRepo = (workspaces: Workspace[]) => ({
+    groupBy: "project" as const,
+    nestedGroups: buildNestedSidebarGroups(
+      [{ ...repo, workspaces, status: "idle", collapsed: false, registeredProjects: [] }],
+      { idleDecayWindowMs: 60_000, compareWorkspace: () => 0, isSubgroupCollapsed: () => false },
+    ),
+  });
+  const TWO = [ws("a", { group_path: "team" }), ws("b")];
+
+  it.each<[string, Partial<Props>, string, boolean]>([
+    ["a stored Group", {}, "team", true],
+    ["Ungrouped", {}, "Ungrouped", false],
+    ["a read-only Daemon", { readOnly: true }, "team", false],
+    ["a Repository header", byRepo(TWO), "repo-a", false],
+    ["a Group under a Repository", byRepo(TWO), "team", true],
+  ])("offers Rename on %s", (_n, over, name, offered) => {
+    renderSidebar(TWO, over);
+    fireEvent.contextMenu(header(name));
+    expect(!!screen.queryByTestId("sidebar-group-context-menu-rename")).toBe(offered);
+  });
+
+  it("renames a nested Group in each profile, keeping its parent; Escape sends nothing and refocuses", async () => {
+    const onGroupRenamed = vi.fn();
+    const workspaces = [ws("a", { group_path: "team/web", profile: "work" }), ws("b", { group_path: "team/web" })];
+    renderSidebar(workspaces, { onGroupRenamed });
+    let field = openRename("web");
+    expect([field.value, field.selectionStart, field.selectionEnd]).toEqual(["web", 0, 3]);
+    fireEvent.keyDown(field, { key: "Escape" });
+    expect(screen.queryByRole("textbox", { name: "Group name" })).toBeNull();
+    expect(document.activeElement).toBe(within(header("web")).getByRole("button", { expanded: true }));
+    field = openRename("web");
+    fireEvent.change(field, { target: { value: "app" } });
+    fireEvent.keyDown(field, { key: "Enter" });
+    await waitFor(() => expect(screen.queryByRole("textbox", { name: "Group name" })).toBeNull());
+    expect(renames()).toEqual(
+      ["default", "work"].map((profile) => ({
+        source: { profile, path: "team/web" },
+        target: { profile, path: "team/app" },
+      })),
+    );
+    expect(onGroupRenamed).toHaveBeenCalledWith("team/web", "team/app");
+  });
+
+  const TAKEN = "Another group already has that name, or one of its sessions is busy.";
+  it.each<[string, Workspace[], number, string]>([
+    // The sidebar already shows the name in this profile, so nothing is sent.
+    ["a name in use", [ws("a", { group_path: "web" }), ws("b", { group_path: "app" })], 0, TAKEN],
+    [
+      "a later profile refusing",
+      [ws("a", { group_path: "web" }), ws("b", { group_path: "web", profile: "work" })],
+      2,
+      `Renamed in default, not in work. ${TAKEN}`,
+    ],
+  ])("keeps the field open with the reason after %s", async (_n, workspaces, sent, reason) => {
+    const answer = fetchSpy.getMockImplementation()!;
+    let patches = 0;
+    fetchSpy.mockImplementation(async (url, init) =>
+      init?.method === "PATCH" ? new Response(null, { status: patches++ === 0 ? 204 : 409 }) : answer(url, init),
+    );
+    renderSidebar(workspaces);
+    const field = openRename("web");
+    fireEvent.change(field, { target: { value: "app" } });
+    fireEvent.keyDown(field, { key: "Enter" });
+    expect((await screen.findByRole("alert")).textContent).toBe(reason);
+    expect(screen.getByRole("textbox", { name: "Group name" })).toBe(field);
+    expect(renames()).toHaveLength(sent);
+  });
+});

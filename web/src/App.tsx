@@ -3420,6 +3420,7 @@ function AppContent({
                       setShowSessionWizard(true);
                     }}
                     onGroupCreated={refreshSessions}
+                    onGroupRenamed={sidebar.moveGroupCollapsed}
                     onCreateSession={handleCreateSession}
                     onOpenPalette={() => setShowPalette(true)}
                     onPinProject={projectsReady ? handlePinProject : undefined}

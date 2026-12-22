@@ -258,6 +258,15 @@ export function useSidebarModel({
   );
   const session = useSessionGroups(workspaces, compareWorkspace, comparePaths);
   const nested = useNestedSidebarGroups(repo.groups, compareWorkspace, comparePaths);
+  const { moveGroupCollapsed: moveFlat } = session;
+  const { moveSubgroupCollapsed: moveNested } = nested;
+  const moveGroupCollapsed = useCallback(
+    (from: string, to: string) => {
+      moveFlat(from, to);
+      moveNested(from, to);
+    },
+    [moveFlat, moveNested],
+  );
 
   // The rendered groups in display order, so drags follow what the user sees.
   const displayGroups = useMemo(
@@ -744,6 +753,7 @@ export function useSidebarModel({
     toggleGroupCollapsed: session.toggleGroupCollapsed,
     nestedGroups: nested.groups,
     toggleSubgroupCollapsed: nested.toggleSubgroupCollapsed,
+    moveGroupCollapsed,
     moveWorkspace,
     moveRepository,
     moveGroupHeader,

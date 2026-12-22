@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useState } from "react";
-import { safeGetItem, safeRemoveItem, safeSetItem } from "../lib/safeStorage";
+import { safeGetItem, safeKeys, safeRemoveItem, safeSetItem } from "../lib/safeStorage";
 
 export interface CollapsedKeys {
   isCollapsed: (key: string) => boolean;
   toggle: (key: string) => void;
+  /** Moves each flag whose key `rename` maps to another, dropping the old key. */
+  moveKeys: (rename: (key: string) => string | null) => void;
 }
 
 /** Collapsed flags for one sidebar level, remembered under `prefix` in local storage. */
@@ -17,6 +19,22 @@ export function useCollapsedKeys(prefix: string): CollapsedKeys {
     [stored],
   );
 
+  const moveKeys = useCallback(
+    (rename: (key: string) => string | null) =>
+      setMap((prev) => {
+        const next = { ...prev };
+        const stale = safeKeys(prefix).map((k) => k.slice(prefix.length));
+        for (const key of new Set([...Object.keys(prev), ...stale])) {
+          const to = rename(key);
+          if (to === null || to === key) continue;
+          if (prev[key] ?? stored(key)) next[to] = true;
+          next[key] = false;
+        }
+        return next;
+      }),
+    [prefix, stored],
+  );
+
   useEffect(() => {
     for (const [key, collapsed] of Object.entries(map)) {
       if (collapsed) safeSetItem(`${prefix}${key}`, "1");
@@ -24,5 +42,5 @@ export function useCollapsedKeys(prefix: string): CollapsedKeys {
     }
   }, [map, prefix]);
 
-  return { isCollapsed, toggle };
+  return { isCollapsed, toggle, moveKeys };
 }

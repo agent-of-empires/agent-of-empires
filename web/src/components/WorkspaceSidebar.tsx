@@ -51,6 +51,7 @@ import { useMenuFilters } from "./sidebar/useMenuFilters";
 import { SidebarNav } from "./sidebar/SidebarNav";
 import { PluginPageDrawerRows } from "./plugin/PluginPageButtons";
 import { NewGroupDialog } from "./sidebar/NewGroupDialog";
+import { groupPathTaken, renameGroupInProfiles } from "../lib/groupRename";
 import { TrashMenu } from "./sidebar/TrashMenu";
 import { useFacetFilter } from "./sidebar/useFacetFilter";
 import { useSidebarSelection } from "./sidebar/useSidebarSelection";
@@ -96,8 +97,10 @@ interface Props {
   onSelect: (workspaceId: string, sessionId: string | null) => void;
   onToggleGroup: (groupId: string) => void;
   onNew: (prefill?: { group?: string; scratch?: boolean }) => void;
-  /** Reloads the list once New group has moved its Sessions. */
+  /** Reloads the list once New group or Rename has moved Sessions. */
   onGroupCreated?: () => void;
+  /** Moves a renamed Group's collapsed flags to its new path. */
+  onGroupRenamed?: (from: string, to: string) => void;
   /** Opens the command palette from the sidebar's Search row. */
   onOpenPalette?: () => void;
   /** Phone: the list is a drawer from the left, opened and closed through `open`. */
@@ -245,6 +248,17 @@ export function WorkspaceSidebar(props: Props) {
     return [...slices, ...sessionWorkspaces(slices)];
   }, [groups, nestedGroups]);
   const triage = useSidebarTriage(triageWorkspaces);
+  const pathTaken = useMemo(() => groupPathTaken(triageWorkspaces.flatMap((ws) => ws.sessions)), [triageWorkspaces]);
+  const { onGroupCreated, onGroupRenamed } = props;
+  const onRenameGroup = useCallback(
+    async (from: string, profiles: string[], to: string) => {
+      const refusal = await renameGroupInProfiles(from, to, profiles, pathTaken);
+      if (refusal === null) onGroupRenamed?.(from, to);
+      onGroupCreated?.();
+      return refusal;
+    },
+    [pathTaken, onGroupCreated, onGroupRenamed],
+  );
   // Rows, not workspaces: Groups renders a workspace once per Group, and each row's actions belong to its
   // own session. Filtering keeps the selection, so ranges use `filtered`.
   const [orderedIds, rows] = useMemo(() => {
@@ -308,6 +322,7 @@ export function WorkspaceSidebar(props: Props) {
     onEditProjectSettings: props.onEditProjectSettings,
     onArchiveGroup,
     onHideGroup: triage.groupHiddenToggle,
+    onRenameGroup,
     rowProps: (v: SidebarWorkspaceView) => ({
       rowKey: v.key,
       workspace: v.workspace,

@@ -438,13 +438,26 @@ export function clearWebPluginSortOnUnload(): void {
   }).catch(() => {});
 }
 
-export type CreateGroupResult = { ok: true } | { ok: false; status: number; code: string | null };
+export type GroupWriteResult = { ok: true } | { ok: false; status: number; code: string | null };
 
 /** Creates the Group `path` in `profile` with `sessions` moved into it, in one commit. */
-export async function createGroup(profile: string, path: string, sessions: string[]): Promise<CreateGroupResult> {
+export async function createGroup(profile: string, path: string, sessions: string[]): Promise<GroupWriteResult> {
   try {
     const res = await fetch("/api/groups", {
       ...jsonInit("POST", { profile, path, sessions }),
+      signal: AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS),
+    });
+    return res.ok ? { ok: true } : { ok: false, status: res.status, code: res.headers.get("aoe-error-code") };
+  } catch {
+    return { ok: false, status: 0, code: null };
+  }
+}
+
+/** Renames the Group `from` in `profile` to `to`; its Sessions and child Groups move with it. */
+export async function renameGroup(profile: string, from: string, to: string): Promise<GroupWriteResult> {
+  try {
+    const res = await fetch("/api/groups", {
+      ...jsonInit("PATCH", { source: { profile, path: from }, target: { profile, path: to } }),
       signal: AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS),
     });
     return res.ok ? { ok: true } : { ok: false, status: res.status, code: res.headers.get("aoe-error-code") };
