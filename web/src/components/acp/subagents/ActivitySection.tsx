@@ -40,7 +40,7 @@ const KIND_ICONS: Record<string, LucideIcon> = {
 };
 
 const GLYPHS: Record<ToolStatus, { char: string; cls: string; word: string }> = {
-  running: { char: "●", cls: "text-status-waiting animate-pulse", word: "running" },
+  running: { char: "●", cls: "text-status-running animate-pulse", word: "running" },
   ok: { char: "✓", cls: "text-status-running", word: "ok" },
   err: { char: "✕", cls: "text-status-error", word: "failed" },
   stopped: { char: "■", cls: "text-text-dim", word: "stopped" },
