@@ -1297,7 +1297,7 @@ After `speech.start`, `speech` pushes `{ "id", "state", "text", "settled", "sile
 
 `speechLevel` is `{ "id", "level" }`, how loud the last moment was, from 0 to 1. One bar for each, as tall as its `level`, gives the dashboard's own waveform.
 
-Closing or reloading the page ends the recording.
+Closing or reloading the page ends the recording. So does taking the permission away, by disabling the plugin or with an update that drops `speech.input`; an open page gets it back only after its `reload`. The user approves `speech.input` once, for all of the plugin's pages, and the approval says what it allows. The browser gives out the microphone only over https or on localhost.
 
 ##### Page updates
 

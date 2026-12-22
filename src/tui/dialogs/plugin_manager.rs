@@ -18,7 +18,7 @@ use super::{centered_rect, DialogResult};
 use crate::plugin::changelog::{ChangelogEntry, UpdateChangelog};
 use crate::plugin::discover::{DiscoveryBadge, DiscoveryResult};
 use crate::plugin::install::{
-    InstallConsent, LiveToggle, ReapproveConsent, UpdateConsent, UpdatePreview,
+    capability_note, InstallConsent, LiveToggle, ReapproveConsent, UpdateConsent, UpdatePreview,
 };
 use crate::plugin::update_check::UpdateStatus;
 use crate::tui::components::hint_buttons::ListMouse;
@@ -402,6 +402,31 @@ fn setting_type_label(t: aoe_plugin_api::SettingType) -> &'static str {
 }
 
 /// What a consent popup says about a plugin's UI: its slots, and the commands its pages run in the terminal.
+fn capability_lines(capabilities: &[String], theme: &Theme) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    for cap in capabilities {
+        lines.push(Line::from(Span::styled(
+            format!("  {cap}"),
+            Style::default().fg(theme.text),
+        )));
+        lines.extend(capability_notes(std::slice::from_ref(cap), theme));
+    }
+    lines
+}
+
+fn capability_notes(capabilities: &[String], theme: &Theme) -> Vec<Line<'static>> {
+    capabilities
+        .iter()
+        .filter_map(|cap| capability_note(cap))
+        .map(|note| {
+            Line::from(Span::styled(
+                format!("    {note}"),
+                Style::default().fg(theme.dimmed),
+            ))
+        })
+        .collect()
+}
+
 fn ui_lines(ui: &[crate::plugin::install::UiView], theme: &Theme) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     let mut slots: Vec<&str> = ui.iter().map(|u| u.slot.as_str()).collect();
@@ -1498,6 +1523,7 @@ impl PluginManagerDialog {
                 ),
                 Style::default().fg(theme.waiting),
             )));
+            lines.extend(capability_notes(&consent.added_capabilities, theme));
         }
         if !consent.removed_capabilities.is_empty() {
             lines.push(Line::from(Span::styled(
@@ -1602,12 +1628,7 @@ impl PluginManagerDialog {
                 "Capabilities:",
                 Style::default().fg(theme.waiting),
             )));
-            for cap in &consent.capabilities {
-                lines.push(Line::from(Span::styled(
-                    format!("  {cap}"),
-                    Style::default().fg(theme.text),
-                )));
-            }
+            lines.extend(capability_lines(&consent.capabilities, theme));
         }
         if !consent.build_steps.is_empty() {
             lines.push(Line::from(Span::styled(
@@ -1688,12 +1709,7 @@ impl PluginManagerDialog {
                 "Capabilities:",
                 Style::default().fg(theme.waiting),
             )));
-            for cap in &consent.capabilities {
-                lines.push(Line::from(Span::styled(
-                    format!("  {cap}"),
-                    Style::default().fg(theme.text),
-                )));
-            }
+            lines.extend(capability_lines(&consent.capabilities, theme));
         }
         lines.extend(ui_lines(&consent.ui, theme));
         if !consent.agent_integrations.is_empty() {
@@ -1819,12 +1835,7 @@ impl PluginManagerDialog {
                     theme.waiting
                 }),
             )));
-            for cap in &view.capabilities {
-                lines.push(Line::from(Span::styled(
-                    format!("  {cap}"),
-                    Style::default().fg(theme.text),
-                )));
-            }
+            lines.extend(capability_lines(&view.capabilities, theme));
         }
         if !view.ui_contributions.is_empty() {
             lines.push(Line::from(Span::styled(

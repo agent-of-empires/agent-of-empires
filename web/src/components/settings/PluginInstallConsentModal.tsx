@@ -1,6 +1,6 @@
 import type { PluginInstallConsent } from "../../lib/api";
 import { agentIntegrationDetails, displayAgentText } from "./agentIntegrationDetails";
-import { BuildSteps, ModalActions, ModalSection, PluginModal, PluginUiDisclosure } from "./PluginModal";
+import { BuildSteps, CapabilityList, ModalActions, ModalSection, PluginModal, PluginUiDisclosure } from "./PluginModal";
 
 interface Props {
   consent: PluginInstallConsent;
@@ -52,11 +52,7 @@ export function PluginInstallConsentModal({ consent, busy, error, onApprove, onC
         </p>
       )}
 
-      {consent.capabilities.length > 0 && (
-        <ModalSection label="Capabilities" warn testId="plugin-install-caps">
-          {consent.capabilities.join(", ")}
-        </ModalSection>
-      )}
+      <CapabilityList label="Capabilities" capabilities={consent.capabilities} testId="plugin-install-caps" />
       {consent.agent_integrations.length > 0 && (
         <ModalSection label="Agent declarations" warn testId="plugin-install-agent-integrations">
           <ul className="space-y-0.5">
