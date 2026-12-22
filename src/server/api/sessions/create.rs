@@ -110,6 +110,19 @@ pub(super) fn fork_parent<'a>(
     }
 }
 
+/// The one row of `profile`'s store holding structured conversation `parent_id`;
+/// `None` when no row or several rows hold it.
+pub(super) fn unique_structured_fork_source<'a>(
+    parent_id: &str,
+    profile: &str,
+    rows: &'a [crate::session::Instance],
+) -> Option<&'a crate::session::Instance> {
+    let mut sources = rows.iter().filter(|row| {
+        row.acp_session_id.as_deref() == Some(parent_id) && row.effective_profile() == profile
+    });
+    sources.next().filter(|_| sources.next().is_none())
+}
+
 fn elect_fork_parent<'a>(
     parent_id: &str,
     parents: &'a [crate::session::Instance],
@@ -2331,21 +2344,22 @@ pub(crate) async fn create_session_with(
                     };
                     (fork_toggles, fork_workspace) = if structured {
                         let rows = state.instances.read().await;
-                        let parent = fork_parent(parent_id, true, &rows);
                         if let crate::session::ForkSeed::Structured {
                             parent_session_id, ..
                         } = &mut seed
                         {
-                            *parent_session_id = parent.map(|row| row.id.clone());
-                            if parent.is_none() {
+                            *parent_session_id =
+                                unique_structured_fork_source(parent_id, validation_profile, &rows)
+                                    .map(|row| row.id.clone());
+                            if parent_session_id.is_none() {
                                 tracing::warn!(
                                     target: "session.create",
                                     parent_acp_session_id = %parent_id,
-                                    "structured fork found no parent session row; it gets no copied subagent children"
+                                    "structured fork found no single parent session row in its profile; it gets no copied subagent children"
                                 );
                             }
                         }
-                        parent.map(inherited)
+                        fork_parent(parent_id, true, &rows).map(inherited)
                     } else {
                         fork_parent(parent_id, false, &parents).map(inherited)
                     }
