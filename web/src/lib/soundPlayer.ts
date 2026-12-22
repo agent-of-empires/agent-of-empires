@@ -65,35 +65,89 @@ async function loadSettings(): Promise<SoundSettings | null> {
   return sound;
 }
 
+/** Safari's say over how the page's sound gets along with other apps. */
+const audioSession = () => (navigator as { audioSession?: { type: string } }).audioSession;
+const setType = (type: "ambient" | "auto") => {
+  const session = audioSession();
+  if (session) session.type = type;
+};
+
 // One context for the page: browsers start it suspended until a user gesture, and once resumed it stays unlocked,
-// where each new <audio> element would need its own gesture on iOS. Every gesture resumes it, since the system can
-// suspend it again later, as iOS does when the page goes to the background.
-let context: AudioContext | null = null;
+// where each new <audio> element would need its own gesture on iOS. On iOS a running one can pause the music of
+// other apps unless the page says "ambient", so in Safari it runs only for a chime, or for the gesture that unlocks it.
+interface PageSound {
+  context: AudioContext;
+  /** Chimes and gestures that need it to run now. */
+  uses: number;
+  unlocked: boolean;
+}
+let page: PageSound | null = null;
+/** While a recording runs the page makes no sound of its own. */
+let held = false;
+/** How many others record, which fails as "ambient". */
+let recorders = 0;
 const UNLOCK_EVENTS = ["pointerdown", "keydown", "touchend"] as const;
 
-function audioContext(): AudioContext | null {
-  if (!context && globalThis.AudioContext) context = new globalThis.AudioContext();
-  return context;
+function pageSound(): PageSound | null {
+  if (!held && !page && globalThis.AudioContext)
+    page = { context: new globalThis.AudioContext(), uses: 0, unlocked: false };
+  return page;
+}
+
+// A resume outside a gesture settles soon when the page was unlocked earlier, and never when it was not.
+const RESUME_WAIT_MS = 1000;
+/** So that the end of a chime is still heard. */
+const TAIL_MS = 500;
+
+/** Runs the page's sound until `end`, and resolves whether it does. */
+async function start(sound: PageSound): Promise<boolean> {
+  sound.uses++;
+  if (!recorders) setType("ambient");
+  // Also when it runs: the last chime may be suspending it.
+  const resumed = sound.context.resume().then(
+    () => true,
+    () => false,
+  );
+  sound.unlocked = await Promise.race([
+    resumed,
+    new Promise<boolean>((r) => setTimeout(() => r(false), RESUME_WAIT_MS)),
+  ]);
+  return sound.unlocked;
+}
+
+function end(sound: PageSound): void {
+  if (--sound.uses || sound !== page || !audioSession()) return;
+  void sound.context.suspend().catch(() => {});
+  setType("auto");
 }
 
 function unlock(): void {
-  const ctx = audioContext();
-  if (!ctx || ctx.state === "running") return;
-  void ctx.resume().catch(() => {});
+  const sound = pageSound();
+  if (!sound || sound.context.state === "running" || (sound.unlocked && audioSession())) return;
+  void start(sound).then(() => end(sound));
+}
+
+/**
+ * Closes the page's sound for a recording, and unlocks a new one after it. WebKit lets go of a sound session only with
+ * the page's last context, so one that iOS cut in the background could stay dead for the recording too.
+ */
+export function holdSounds(on: boolean): void {
+  held = on;
+  if (!on) return unlock();
+  void page?.context.close().catch(() => {});
+  page = null;
+  setType("auto");
+}
+
+/** Leaves the kind of sound alone while something else on the page records, until the returned call. */
+export function leaveSoundType(): () => void {
+  recorders++;
+  setType("auto");
+  return () => void recorders--;
 }
 
 if (typeof window !== "undefined") {
   for (const type of UNLOCK_EVENTS) window.addEventListener(type, unlock, { capture: true, passive: true });
-}
-
-// A resume outside a gesture settles at once when the page was unlocked earlier, and never when it was not.
-const RESUME_WAIT_MS = 200;
-
-async function running(ctx: AudioContext): Promise<boolean> {
-  if (ctx.state === "running") return true;
-  await Promise.race([ctx.resume().catch(() => {}), new Promise((r) => setTimeout(r, RESUME_WAIT_MS))]);
-  // `resume` changes the state, which narrowing from the check above does not see.
-  return (ctx.state as AudioContextState) === "running";
 }
 
 function loadBuffer(ctx: AudioContext, event: SoundEvent): Promise<AudioBuffer | null> {
@@ -162,17 +216,20 @@ export async function playSoundFor(event: SoundEvent, context: SoundContext = {}
   if (generation !== cacheGeneration) return false;
   if (!sound || !sound.enabled || sound.browser_enabled === false) return false;
   if (sound[`browser_${event}_enabled` as const] === false || !inScope(sound, context)) return false;
-  const ctx = audioContext();
-  if (!ctx) return false;
-  const buffer = await loadBuffer(ctx, event);
-  // The tab may have come back to the foreground while the sound loaded.
-  if (!buffer || generation !== cacheGeneration || !inScope(sound, context)) return false;
-  const unlocked = await running(ctx);
-  if (generation !== cacheGeneration || !inScope(sound, context)) return false;
-  if (!unlocked) {
-    reportBlocked();
+  const mine = pageSound();
+  if (!mine) return false;
+  const buffer = await loadBuffer(mine.context, event);
+  // The tab may have come back to the foreground while the sound loaded, or a recording closed the context.
+  if (!buffer || mine !== page || generation !== cacheGeneration || !inScope(sound, context)) return false;
+  const unlocked = await start(mine);
+  // A recording may have closed it meanwhile, which no tap undoes.
+  const wanted = generation === cacheGeneration && inScope(sound, context) && mine === page;
+  if (!wanted || !unlocked) {
+    end(mine);
+    if (wanted) reportBlocked();
     return false;
   }
+  const ctx = mine.context;
   const gain = ctx.createGain();
   gain.gain.value = typeof sound.browser_volume === "number" ? Math.max(0, sound.browser_volume) : 1.0;
   gain.connect(ctx.destination);
@@ -180,6 +237,8 @@ export async function playSoundFor(event: SoundEvent, context: SoundContext = {}
   source.buffer = buffer;
   source.connect(gain);
   source.start();
+  // By the clock, since an interrupted context never says that the sound ended.
+  setTimeout(() => end(mine), buffer.duration * 1000 + TAIL_MS);
   return true;
 }
 

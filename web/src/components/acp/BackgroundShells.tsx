@@ -25,7 +25,7 @@ export function ShellRow({ shell, onOpen }: { shell: BackgroundTask; onOpen: (ta
       className="flex w-full items-center gap-2 px-3 py-2 text-left hover:bg-surface-800"
     >
       <span
-        className={`h-2 w-2 shrink-0 rounded-full ${finished ? "bg-text-dim/60" : "bg-status-waiting animate-pulse"}`}
+        className={`h-2 w-2 shrink-0 rounded-full ${finished ? "bg-text-dim/60" : "bg-status-running animate-pulse"}`}
       />
       <Terminal className="h-3.5 w-3.5 shrink-0 text-text-dim" />
       <span className="min-w-0 flex-1 truncate font-mono text-xs md:text-meta text-text-secondary">

@@ -1,8 +1,10 @@
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi, type Mock } from "vitest";
 import { transcribeSpeech, type SpeechText } from "../api";
-import { settledLength, startRecorder, type SpeechPolicy } from "../speechRecorder";
+import { holdSounds } from "../soundPlayer";
+import { microphoneInUse, NoSound, settledLength, startRecorder, type SpeechPolicy } from "../speechRecorder";
 
 vi.mock("../api");
+vi.mock("../soundPlayer", () => ({ holdSounds: vi.fn() }));
 
 const CLOUD: SpeechPolicy = { provider: "elevenlabs", live: false };
 const OWN: SpeechPolicy = { provider: "own", live: true };
@@ -12,29 +14,158 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-it("gives up on a sound input that never starts, and closes the microphone", async () => {
-  vi.useFakeTimers();
-  const track = { stop: vi.fn() };
-  const close = vi.fn(async () => {});
-  vi.stubGlobal("navigator", { mediaDevices: { getUserMedia: async () => ({ getTracks: () => [track] }) } });
-  vi.stubGlobal(
-    "AudioContext",
-    class {
-      audioWorklet = { addModule: async () => {} };
-      resume = () => new Promise(() => {});
-      close = close;
+describe("a microphone that does not open as it should, as an iPhone's can after its permission or a time in the background", () => {
+  type Kind = "sound" | "never given" | "no worklet" | "no block" | "stops" | "ends" | "zeros";
+  /** The microphones of one start after the other; each start opens one. */
+  function phone(...kinds: Kind[]) {
+    vi.useFakeTimers();
+    const tracks: { stop: Mock; onended: () => void }[] = [];
+    const contexts: { close: Mock }[] = [];
+    const page = Object.assign(new EventTarget(), { hidden: false });
+    let give!: () => void;
+    let asked = 0;
+    /** Of the microphone that is open. */
+    let kind: Kind;
+    const getUserMedia = async () => {
+      expect(holdSounds).toHaveBeenLastCalledWith(true);
+      const mine = kinds[asked++]!;
+      if (mine === "never given") await new Promise<void>((resolve) => (give = resolve));
+      kind = mine;
+      const track = { stop: vi.fn(), onended: () => {} };
+      tracks.push(track);
+      return { getTracks: () => [track], getAudioTracks: () => [track] };
+    };
+    vi.stubGlobal("navigator", { mediaDevices: { getUserMedia } });
+    vi.stubGlobal("document", page);
+    vi.stubGlobal(
+      "AudioContext",
+      class {
+        sampleRate = 48_000;
+        audioWorklet = { addModule: () => (kind === "no worklet" ? new Promise(() => {}) : Promise.resolve()) };
+        close = vi.fn(async () => {});
+        // An interrupted one never answers.
+        resume = () => new Promise<void>(() => {});
+        createMediaStreamSource = () => ({ connect: () => ({ connect: () => {} }) });
+        constructor() {
+          contexts.push(this);
+        }
+      },
+    );
+    vi.stubGlobal(
+      "AudioWorkletNode",
+      class {
+        port = { onmessage: (_: { data: Float32Array }) => {} };
+        constructor() {
+          if (kind === "no block") return;
+          const level = kind === "sound" ? 0.2 : 0;
+          const block = () => this.port.onmessage({ data: new Float32Array(2048).fill(level) });
+          if (kind === "stops") setTimeout(block, 43);
+          else setInterval(block, 43);
+        }
+      },
+    );
+    const events = { onDraft: () => {}, onEnded: vi.fn(), onSilent: vi.fn() };
+    const start = (signal = new AbortController().signal) => {
+      const started = startRecorder({ hints: [], policy: async () => CLOUD, signal }, events);
+      return {
+        started,
+        refused: started.then(
+          () => null,
+          (e: unknown) => e,
+        ),
+      };
+    };
+    return { start, tracks, contexts, page, ...events, give: () => give() };
+  }
+
+  it.each<[string, Kind, number]>([
+    ["the microphone never comes", "never given", 30_000],
+    ["the sound worklet never loads", "no worklet", 5000],
+    ["no sound comes", "no block", 5000],
+    ["the page is hidden", "zeros", 100],
+  ])("%s: says so in time, lets go of all of it, and opens at the next try", async (why, kind, ms) => {
+    const { start, tracks, contexts, page } = phone(kind, "sound");
+    page.hidden = why === "the page is hidden";
+    const { refused } = start();
+    await vi.advanceTimersByTimeAsync(ms - 50);
+    expect(microphoneInUse()).toBe(!page.hidden);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(await refused).toBeInstanceOf(NoSound);
+    expect(microphoneInUse()).toBe(false);
+    expect(tracks.every(({ stop }) => stop.mock.calls.length === 1)).toBe(true);
+    expect(contexts.every(({ close }) => close.mock.calls.length === 1)).toBe(true);
+    expect(vi.mocked(holdSounds).mock.calls).toEqual([[true], [false]]);
+    page.hidden = false;
+    const { started } = start();
+    await vi.advanceTimersByTimeAsync(100);
+    (await started).cancel();
+    expect(tracks.at(-1)!.stop).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ["the limit", 30_000],
+    ["a cancel", 1000],
+  ])(
+    "the microphone comes after %s: switches it off, and leaves the recording that runs by then alone",
+    async (_, ms) => {
+      const { start, tracks, give } = phone("never given", "sound");
+      const abort = new AbortController();
+      const { refused } = start(abort.signal);
+      await vi.advanceTimersByTimeAsync(ms);
+      abort.abort();
+      const { started } = start();
+      await vi.advanceTimersByTimeAsync(100);
+      give();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(await refused).toBeInstanceOf(Error);
+      expect(tracks.map(({ stop }) => stop.mock.calls.length > 0)).toEqual([false, true]);
+      expect(microphoneInUse()).toBe(true);
+      (await started).cancel();
+      expect(vi.mocked(holdSounds).mock.calls).toEqual([[true], [false], [true], [false]]);
     },
   );
-  const started = expect(
-    startRecorder(
-      { hints: [], policy: async () => CLOUD, signal: new AbortController().signal },
-      { onDraft: () => {}, onEnded: () => {} },
-    ),
-  ).rejects.toThrow("The sound did not start.");
-  await vi.advanceTimersByTimeAsync(3000);
-  await started;
-  expect(track.stop).toHaveBeenCalledOnce();
-  expect(close).toHaveBeenCalledOnce();
+
+  it("opens slowly: says so and takes the word back; cancelled before, says none", async () => {
+    const late = phone("never given");
+    const { started } = late.start();
+    await vi.advanceTimersByTimeAsync(9000);
+    expect(late.onSilent.mock.calls).toEqual([[true]]);
+    late.give();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(late.onSilent.mock.calls).toEqual([[true], [false]]);
+    (await started).cancel();
+    const cancelled = phone("never given");
+    const abort = new AbortController();
+    void cancelled.start(abort.signal);
+    abort.abort();
+    await vi.advanceTimersByTimeAsync(9000);
+    expect(cancelled.onSilent).not.toHaveBeenCalled();
+  });
+
+  it.each<[string, Kind]>([
+    ["no more sound comes", "stops"],
+    ["the system takes the microphone away", "ends"],
+  ])("%s in a recording: ends it", async (_, kind) => {
+    const { start, tracks, onEnded } = phone(kind);
+    const { started } = start();
+    await vi.advanceTimersByTimeAsync(100);
+    const recorder = await started;
+    expect(onEnded).not.toHaveBeenCalled();
+    if (kind === "ends") tracks[0]!.onended();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(onEnded).toHaveBeenCalledOnce();
+    expect(recorder.stop()).toBeNull();
+    expect(tracks[0]!.stop).toHaveBeenCalledOnce();
+  });
+
+  it("only zeros come: says that it hears nothing, and goes on", async () => {
+    const { start, onSilent, onEnded } = phone("zeros");
+    const { started } = start();
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(onSilent.mock.calls).toEqual([[true]]);
+    expect(onEnded).not.toHaveBeenCalled();
+    expect((await started).stop()).toBeNull();
+  });
 });
 
 it("closes the microphone at once when cancelled while it opens", async () => {
@@ -90,6 +221,10 @@ function fakeMicrophone() {
     "AudioWorkletNode",
     class {
       port = port;
+      constructor() {
+        // One block of silence, since a recording begins with its first.
+        queueMicrotask(() => port.onmessage({ data: new Float32Array(2048) }));
+      }
     },
   );
   vi.stubGlobal(
@@ -217,7 +352,7 @@ it("sends nothing before it knows the provider, then each second once to a cloud
   await vi.waitFor(() => expect(transcribeSpeech).toHaveBeenCalledTimes(2));
   mic.answers[1]!.resolve({ ok: true, text: "now" });
   expect(await final).toEqual({ ok: true, text: "run clippy now" });
-  expect(mic.sizes).toEqual([27, 9]);
+  expect(mic.sizes).toEqual([28, 9]);
 });
 
 it("sends nothing at Stop when the provider stayed unknown; only Try again asks for it", async () => {

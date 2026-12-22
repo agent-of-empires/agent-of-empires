@@ -73,7 +73,7 @@ import { SCRATCH_GROUP_ID } from "./hooks/useRepoGroups";
 import { useSendFailures } from "./hooks/app/useSendFailures";
 import { useSidebarModel } from "./hooks/app/useSidebarModel";
 import { PluginUiProvider, usePluginPages, usePluginUiEntries } from "./lib/pluginUiContext";
-import { buildPluginPageActions } from "./lib/pluginPages";
+import { buildPluginPageActions, pluginPagePath } from "./lib/pluginPages";
 import type { SidebarGroup } from "./lib/sidebarGroups";
 import { useProjects } from "./hooks/useProjects";
 import { useKeyboardShortcuts } from "./hooks/useKeyboardShortcuts";
@@ -722,20 +722,29 @@ function AppContent({
   // Shown in focus mode too: the focused session's sounds are blocked like any other.
   useEffect(() => onSoundBlocked(() => toastBus.handler?.info("Click anywhere on this page to turn on sounds.")), []);
 
-  // Remember the active session and restore it on a PWA relaunch (#2103). A focus window is not the main window.
+  const pluginPages = usePluginPages();
+  // Remember the open session or plugin page and restore it on a PWA relaunch (#2103). A focus window is not the main
+  // window.
   useLastSessionRestore({
     activeSessionId: focusMode ? null : activeSessionId,
+    activePluginPagePath:
+      pluginPageMatch && !focusMode
+        ? pluginPagePath({
+            plugin_id: pluginPageMatch.params.pluginId ?? "",
+            id: pluginPageMatch.params.pageId ?? "",
+          })
+        : null,
     sessions,
     sessionsLoaded,
     trashedCount,
     trashLoaded,
     loadTrash,
+    pluginPages,
   });
 
   useOrphanSweep(sessions, sessionsLoaded, error, sessionsIncomplete, trashedCount);
 
   const pluginUiEntries = usePluginUiEntries();
-  const pluginPages = usePluginPages();
   const openPluginPage = pluginPageMatch
     ? pluginPages?.find(
         (p) => p.plugin_id === pluginPageMatch.params.pluginId && p.id === pluginPageMatch.params.pageId,
@@ -2089,10 +2098,10 @@ function AppContent({
   }, [navigate, activeSessionId]);
 
   const handleClosePluginPage = useCallback(() => {
-    // A deep link has no in-app history to pop.
-    if (location.key !== "default") navigate(-1);
+    // A deep link or a restored page has no in-app history to pop. The key does not tell: a replace changes it.
+    if (((window.history.state as { idx?: number } | null)?.idx ?? 0) > 0) navigate(-1);
     else navigate("/");
-  }, [navigate, location.key]);
+  }, [navigate]);
 
   const handleOpenHelp = useCallback(() => {
     setShowHelp(true);

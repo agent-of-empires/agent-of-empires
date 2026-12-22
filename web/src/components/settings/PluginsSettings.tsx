@@ -1,7 +1,16 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 
 import { setPluginEnabled, startPluginUninstall, type PluginView } from "../../lib/api";
-import { BACKDROP, BUTTON_DANGER, BUTTON_GHOST, BUTTON_SECONDARY, CARD, DIALOG, ROWS } from "../../lib/surfaces";
+import {
+  BACKDROP,
+  BUTTON_DANGER,
+  BUTTON_GHOST,
+  BUTTON_INLINE,
+  BUTTON_SECONDARY,
+  CARD,
+  DIALOG,
+  ROWS,
+} from "../../lib/surfaces";
 import { CancelButton, ConfirmButton, Dialog } from "../Dialog";
 import { Notice, PanelMessage } from "../panelParts";
 import { useConfirmKeys, useDialogFocus } from "../dialogHooks";
@@ -10,11 +19,11 @@ import { PluginInstallConsentModal } from "./PluginInstallConsentModal";
 import { PluginJobProgressModal } from "./PluginJobProgressModal";
 import { PluginMarketplace } from "./PluginMarketplace";
 import { PluginPage } from "./PluginPage";
-import { PluginRow } from "./PluginRow";
+import { PluginRow, WEB_PLUGIN_ID } from "./PluginRow";
 import { PluginUpdateConsentModal } from "./PluginUpdateConsentModal";
+import { splitInstalled, updateFor } from "./installedPlugins";
 import { usePluginMarketplace, usePluginUpdates, type PluginJobRef, type PluginList } from "./pluginFlows";
-
-const WEB_PLUGIN_ID = "aoe.web";
+import { agoLabel } from "../../lib/suggestionTime";
 
 type DetailTarget = Pick<Parameters<typeof PluginDetailModal>[0], "source" | "title" | "fallback" | "installCommand">;
 
@@ -52,6 +61,12 @@ export function PluginsSettings({
   );
   const [detail, setDetail] = useState<DetailTarget | null>(null);
   const [confirmUninstall, setConfirmUninstall] = useState<PluginView | null>(null);
+  const marketplaceTabRef = useRef<HTMLButtonElement>(null);
+  // The link goes away with the empty list, so focus moves to the tab it opened.
+  const openMarketplace = () => {
+    setTab("marketplace");
+    marketplaceTabRef.current?.focus();
+  };
   const uninstallDialogRef = useRef<HTMLDivElement | null>(null);
   const [confirmWebOff, setConfirmWebOff] = useState<PluginView | null>(null);
   const [job, setJob] = useState<PluginJobRef | null>(null);
@@ -125,6 +140,25 @@ export function PluginsSettings({
     plugin.id === WEB_PLUGIN_ID && !enabled ? setConfirmWebOff(plugin) : void onToggle(plugin, enabled);
 
   const review = updates.review;
+  const installed = splitInstalled(data?.plugins ?? [], updates.updates);
+  const rows = (plugins: PluginView[]) => (
+    <div className={`${CARD} !px-0 ${ROWS}`}>
+      {plugins.map((plugin) => (
+        <PluginRow
+          key={plugin.id}
+          plugin={plugin}
+          update={updateFor(plugin, updates.updates[plugin.id])}
+          readOnly={readOnly}
+          toggleBusy={busy}
+          updating={updates.updatingId === plugin.id}
+          onOpen={() => onOpenPlugin(plugin)}
+          onToggle={(enabled) => requestToggle(plugin, enabled)}
+          onUpdate={() => void updates.preview(plugin)}
+          onUninstall={() => setConfirmUninstall(plugin)}
+        />
+      ))}
+    </div>
+  );
   const opened = pluginId === null ? undefined : data?.plugins.find((p) => p.id === pluginId);
   return (
     <div className="space-y-4">
@@ -143,14 +177,14 @@ export function PluginsSettings({
         <PluginPage
           key={opened.id}
           plugin={opened}
-          update={updates.updates[opened.id]}
+          update={updateFor(opened, updates.updates[opened.id])}
           readOnly={readOnly}
           toggleBusy={busy}
           updating={updates.updatingId === opened.id}
           checking={updates.checking}
           settings={renderSettings?.(opened.id)}
           onToggle={(enabled) => requestToggle(opened, enabled)}
-          onCheckUpdate={() => void updates.check()}
+          onCheckUpdate={() => void updates.check(data?.plugins ?? [])}
           onUpdate={() => void updates.preview(opened)}
           onUninstall={() => setConfirmUninstall(opened)}
           onOpenDetail={() =>
@@ -182,24 +216,44 @@ export function PluginsSettings({
 
       {/* Read-only (CityHall) hides the marketplace and every lifecycle control. */}
       {pluginId === null && !readOnly && (
-        <div role="tablist" className="flex gap-4 border-b border-surface-700/50 px-1">
-          {(["installed", "marketplace"] as const).map((t) => (
-            <button
-              key={t}
-              type="button"
-              role="tab"
-              aria-selected={tab === t}
-              onClick={() => setTab(t)}
-              data-testid={`plugins-tab-${t}`}
-              className={`-mb-px min-h-9 max-md:min-h-11 cursor-pointer border-b-2 md:text-body max-md:text-[15px] capitalize transition-colors ${
-                tab === t
-                  ? "border-brand-500 font-medium text-text-primary"
-                  : "border-transparent text-text-dim hover:text-text-secondary"
-              }`}
-            >
-              {t}
-            </button>
-          ))}
+        <div className="flex flex-wrap items-end gap-x-4 border-b border-surface-700/50 px-1">
+          <div role="tablist" className="flex gap-4">
+            {(["installed", "marketplace"] as const).map((t) => (
+              <button
+                key={t}
+                ref={t === "marketplace" ? marketplaceTabRef : undefined}
+                type="button"
+                role="tab"
+                aria-selected={tab === t}
+                onClick={() => setTab(t)}
+                data-testid={`plugins-tab-${t}`}
+                className={`-mb-px min-h-9 max-md:min-h-11 cursor-pointer border-b-2 md:text-body max-md:text-[15px] capitalize transition-colors ${
+                  tab === t
+                    ? "border-brand-500 font-medium text-text-primary"
+                    : "border-transparent text-text-dim hover:text-text-secondary"
+                }`}
+              >
+                {t}
+                {t === "installed" && data && (
+                  <span className="ml-1.5 font-mono text-meta text-text-dim">{data.plugins.length}</span>
+                )}
+              </button>
+            ))}
+          </div>
+          {tab === "installed" && (
+            <span className="ml-auto flex items-center gap-2 pb-2 text-meta text-text-dim">
+              {!updates.checking && updates.checkedAt !== null && <span>Checked {agoLabel(updates.checkedAt)}</span>}
+              <button
+                type="button"
+                className={BUTTON_INLINE}
+                disabled={updates.checking || !data}
+                onClick={() => void updates.check(data?.plugins ?? [])}
+                data-testid="plugins-check-updates"
+              >
+                {updates.checking ? "Checking…" : "Check for updates"}
+              </button>
+            </span>
+          )}
         </div>
       )}
 
@@ -221,39 +275,39 @@ export function PluginsSettings({
             </Notice>
           )}
 
-          {!readOnly && (
-            <button
-              type="button"
-              className={BUTTON_SECONDARY}
-              disabled={updates.checking}
-              onClick={() => void updates.check()}
-              data-testid="plugins-check-updates"
-            >
-              {updates.checking ? "Checking…" : "Check for updates"}
-            </button>
-          )}
-
-          {data && data.plugins.length === 0 && (
-            <PanelMessage className="px-1" testId="plugins-empty">
-              No plugins detected.
-            </PanelMessage>
-          )}
-          {data && data.plugins.length > 0 && (
-            <div className={`${CARD} !px-0 overflow-hidden ${ROWS}`}>
-              {data.plugins.map((plugin) => (
-                <PluginRow
-                  key={plugin.id}
-                  plugin={plugin}
-                  update={updates.updates[plugin.id]}
-                  readOnly={readOnly}
-                  toggleBusy={busy}
-                  updating={updates.updatingId === plugin.id}
-                  onOpen={() => onOpenPlugin(plugin)}
-                  onToggle={(enabled) => requestToggle(plugin, enabled)}
-                  onUpdate={() => void updates.preview(plugin)}
-                />
-              ))}
-            </div>
+          {data && (
+            <>
+              <InstalledSection
+                title="Yours"
+                aside={
+                  installed.updateCount > 0 &&
+                  `${installed.updateCount} ${installed.updateCount === 1 ? "update" : "updates"} available`
+                }
+                testId="plugins-yours"
+              >
+                {installed.yours.length === 0 ? (
+                  <PanelMessage className="px-1" testId="plugins-empty">
+                    No plugins of your own yet.{" "}
+                    {!readOnly && (
+                      <button type="button" className={BUTTON_INLINE} onClick={openMarketplace}>
+                        Browse the Marketplace
+                      </button>
+                    )}
+                  </PanelMessage>
+                ) : (
+                  rows(installed.yours)
+                )}
+              </InstalledSection>
+              {installed.builtIn.length > 0 && (
+                <InstalledSection
+                  title="Built in"
+                  aside="Part of AoE. You can turn these off, not remove them."
+                  testId="plugins-built-in"
+                >
+                  {rows(installed.builtIn)}
+                </InstalledSection>
+              )}
+            </>
           )}
         </div>
       )}
@@ -318,6 +372,8 @@ export function PluginsSettings({
                 type="button"
                 className={BUTTON_GHOST}
                 onClick={() => setConfirmUninstall(null)}
+                // Opened from a row's ⋯, whose item is gone; Cancel is the safe place to land.
+                autoFocus
                 data-testid="plugin-uninstall-cancel"
               >
                 Cancel
@@ -391,5 +447,27 @@ function WebDashboardOffConfirm({ onConfirm, onCancel }: { onConfirm: () => void
         on.
       </p>
     </Dialog>
+  );
+}
+
+function InstalledSection({
+  title,
+  aside,
+  testId,
+  children,
+}: {
+  title: string;
+  aside: ReactNode;
+  testId: string;
+  children: ReactNode;
+}) {
+  return (
+    <section className="space-y-2" aria-label={title} data-testid={testId}>
+      <div className="flex flex-wrap items-baseline justify-between gap-x-3 px-1">
+        <h3 className="text-sm font-semibold text-text-primary">{title}</h3>
+        {aside && <p className="text-meta text-text-dim">{aside}</p>}
+      </div>
+      {children}
+    </section>
   );
 }
