@@ -152,6 +152,8 @@ pub use storage::{acquire_session_identity_lock, try_acquire_session_identity_lo
 pub use storage::{
     duplicate_reports, reconcile_profile_duplicates, DuplicateIdReport, ProfileMovePlan,
 };
+#[cfg(unix)]
+pub(crate) use storage::{edit_file_no_follow, Edited};
 pub use storage::{
     try_acquire_terminal_handoff_driver, with_storages_locked, TerminalHandoffDriver,
 };

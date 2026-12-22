@@ -19,6 +19,7 @@ use crate::session::sandbox_login::{claude, now_ms, AgentLogin, CredentialState,
 use crate::hooks::SymlinkPolicy;
 use crate::session::environment::collect_environment;
 use crate::session::instance::SandboxInfo;
+use crate::session::Edited;
 
 mod seed;
 use seed::{sync_agent_config, NativeStateBoundary};
@@ -817,7 +818,8 @@ const STORE_FILE_READ_MAX: u64 = 1024 * 1024;
 /// declared key that starts with the host home so it starts with the container
 /// home. The store is container-writable: no link is followed, and the
 /// credential file, anything but a regular file and a file over
-/// [`STORE_FILE_READ_MAX`] are left alone.
+/// [`STORE_FILE_READ_MAX`] are left alone. A container write made meanwhile is
+/// kept within the limits [`crate::session::edit_file_no_follow`] states.
 fn rewrite_home_paths(
     sandbox_dir: &Path,
     host_home: &Path,
@@ -838,56 +840,34 @@ fn rewrite_home_paths(
             tracing::warn!(target: "session.profile", file = %file, "Not rewriting home paths in the credential file");
             continue;
         }
-        let content = match crate::session::read_file_no_follow_capped(
+        let edited = crate::session::edit_file_no_follow(
             sandbox_dir,
             rel,
             STORE_FILE_READ_MAX,
-        ) {
-            Ok(Some(bytes)) if bytes.len() as u64 > STORE_FILE_READ_MAX => {
-                tracing::warn!(target: "session.profile", file = %file, "Not rewriting home paths in an oversized file");
-                continue;
-            }
-            Ok(Some(bytes)) => match String::from_utf8(bytes) {
-                Ok(content) => content,
-                Err(_) => continue,
+            |bytes| {
+                let mut value: serde_json::Value = match serde_json::from_slice(bytes) {
+                    Ok(value) => value,
+                    Err(e) => {
+                        tracing::warn!(target: "session.profile", file = %file, error = %e, "Failed to parse file");
+                        return None;
+                    }
+                };
+                rewrite_value_home_paths(&mut value, &rewrite.keys, &host_home)
+                    .then(|| serde_json::to_vec(&value).ok())
+                    .flatten()
             },
-            Ok(None) => continue,
+        );
+        match edited {
+            Ok(Edited::Missing | Edited::Unchanged | Edited::Written) => {}
+            Ok(Edited::Oversized) => {
+                tracing::warn!(target: "session.profile", file = %file, "Not rewriting home paths in an oversized file");
+            }
+            Ok(Edited::Contended) => {
+                tracing::warn!(target: "session.profile", file = %file,
+                    "File kept changing during the home-path rewrite; it may hold the rewrite of an older version");
+            }
             Err(e) => {
-                tracing::warn!(target: "session.profile", file = %file, error = %e, "Failed to read file");
-                continue;
-            }
-        };
-        let mut value: serde_json::Value = match serde_json::from_str(&content) {
-            Ok(value) => value,
-            Err(e) => {
-                tracing::warn!(target: "session.profile", file = %file, error = %e, "Failed to parse file");
-                continue;
-            }
-        };
-        if rewrite_value_home_paths(&mut value, &rewrite.keys, &host_home) {
-            use std::os::unix::fs::PermissionsExt;
-            let unchanged = matches!(
-                crate::session::read_file_no_follow_capped(sandbox_dir, rel, STORE_FILE_READ_MAX),
-                Ok(Some(bytes)) if bytes == content.as_bytes()
-            );
-            if !unchanged {
-                tracing::warn!(target: "session.profile", file = %file, "Not rewriting a file that changed during the rewrite");
-                continue;
-            }
-            let mode = std::fs::symlink_metadata(sandbox_dir.join(rel))
-                .map_or(0o644, |metadata| metadata.permissions().mode() & 0o777);
-            let written = serde_json::to_vec(&value)
-                .map_err(anyhow::Error::from)
-                .and_then(|bytes| {
-                    crate::session::replace_file_no_follow_as(
-                        sandbox_dir,
-                        rel,
-                        &bytes,
-                        nix::sys::stat::Mode::from_bits_truncate(mode as _),
-                    )
-                });
-            if let Err(e) = written {
-                tracing::warn!(target: "session.profile", file = %file, error = %e, "Failed to write file");
+                tracing::warn!(target: "session.profile", file = %file, error = %e, "Failed to rewrite file");
             }
         }
     }
