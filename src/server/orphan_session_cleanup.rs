@@ -406,6 +406,12 @@ fn retained_resources(
     }
     if row.agent_session_id.is_some()
         || row.agent_session_binding.is_some()
+        || !row.prior_tool_session_ids.is_empty()
+        || row.resume_binding.is_some()
+        || matches!(
+            row.resume_intent,
+            crate::session::ResumeIntent::Use(_) | crate::session::ResumeIntent::Fork { .. }
+        )
         || !state
             .acp_event_store
             .highest_seq_checked(&row.id)
@@ -630,12 +636,26 @@ mod tests {
             crate::process::worker_registry::ScopeOwnership::Unscoped,
         ]);
         assert!(retained_resources(&state, &empty, &row).is_none());
-        row.agent_session_id = Some("native-conversation".into());
-        assert!(matches!(
-            retained_resources(&state, &empty, &row),
-            Some(Keep::HistoryRetained)
-        ));
-        row.agent_session_id = None;
+        let mut current = row.clone();
+        current.tool = "claude".into();
+        current.agent_session_id = Some("native-conversation".into());
+        let mut parked = current.clone();
+        parked.swap_tool("pi");
+        assert!(parked.agent_session_id.is_none());
+        let mut bound = row.clone();
+        bound.resume_binding = Some(crate::session::ConversationBinding::unknown("native"));
+        let mut pinned = row.clone();
+        pinned.resume_intent = crate::session::ResumeIntent::Use("native".into());
+        let mut forked = row.clone();
+        forked.resume_intent = crate::session::ResumeIntent::Fork {
+            from: "parent".into(),
+        };
+        for candidate in [current, parked, bound, pinned, forked] {
+            assert!(matches!(
+                retained_resources(&state, &empty, &candidate),
+                Some(Keep::HistoryRetained)
+            ));
+        }
         state
             .acp_event_store
             .record(&row.id, 1, &crate::acp::Event::SessionCleared)
