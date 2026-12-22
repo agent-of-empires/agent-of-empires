@@ -583,10 +583,23 @@ async function postQueuedRow(
   if (entry.removed.has(row.id)) {
     const settled = removeAfterPost(sessionId, row.id);
     holdEditsDuring(sessionId, row.id, settled);
-    if ((await settled) !== "removed") return "confirmed";
-    // The removal that came first may have failed and put the row back.
-    bumpQueueMutations();
-    dispatchQueueAction(sessionId, { kind: "dequeue_prompt", id: row.id });
+    const drop = () => {
+      // The removal that came first may have failed and put the row back.
+      bumpQueueMutations();
+      dispatchQueueAction(sessionId, { kind: "dequeue_prompt", id: row.id });
+    };
+    const answer = await beforeDeadline(settled, REMOVAL_AFTER_POST_WAIT_MS);
+    if (answer === undefined) {
+      // Not known yet: the removal goes on, and the sends behind this one no longer wait for it.
+      void settled.then((late) => {
+        if (late !== "removed") return;
+        drop();
+        notifyQueueDrop(sessionId, [row.id]);
+      });
+      return "confirmed";
+    }
+    if (answer !== "removed") return "confirmed";
+    drop();
     return "cleared";
   }
   // A replay can return a row committed before the local edit.
@@ -777,11 +790,14 @@ async function withdrawRemovals(
   return undefined;
 }
 
+/** How long the sends behind a late POST wait for its removal: one try, a wait and a second try. */
+const REMOVAL_AFTER_POST_WAIT_MS = 2 * WRITE_RECEIPT_DEADLINE_MS;
+
 /**
- * The removal the user asked for while the POST was out. It is not withdrawn while it is tried: the
- * row could be delivered before the next one. It is sent again under the same token, which repeats the answer
- * of one that ran, until one takes the row or all have failed. The first stays open for a late
- * answer; each later one ends when the next is sent.
+ * The removal the user asked for while the POST was out. It is never withdrawn: one that got no
+ * answer may still run, and without it the row would be delivered. It is sent again under the same token,
+ * which repeats the answer of one that ran, until one takes the row or all have failed with an answer.
+ * The first stays open for a late answer; each later one ends when the next is sent.
  */
 async function removeAfterPost(sessionId: string, id: string): Promise<RemovalAnswer> {
   const removal = newRandomId();
@@ -797,7 +813,8 @@ async function removeAfterPost(sessionId: string, id: string): Promise<RemovalAn
     const answer = await request;
     open -= 1;
     cut ||= !!signal?.aborted;
-    if (tookRow(answer) || open === 0) settle(answer);
+    // One that was cut off may still run, so the others failing settles nothing.
+    if (tookRow(answer) || (open === 0 && !cut)) settle(answer);
   };
   let last: AbortController | undefined;
   for (let attempt = 0; ; attempt++) {
@@ -813,10 +830,7 @@ async function removeAfterPost(sessionId: string, id: string): Promise<RemovalAn
       // A Daemon that does not know tokens says so when the first DELETE took the row.
       return (await beforeDeadline(requests[0]!, WRITE_RECEIPT_DEADLINE_MS)) === "removed" ? "removed" : "gone";
     }
-    if (tookRow(answer) || !cut) return answer;
-    // One that was cut off may have run, or still may: keep says what became of the row.
-    const outcome = await settleUnanswered(sessionId, id, [removal], requests);
-    return outcome === "kept" ? "failed" : outcome;
+    return answer;
   }
 }
 

@@ -3911,22 +3911,51 @@ describe("server queue", () => {
     hook.unmount();
   });
 
-  it("asks keep what became of the row when a retry that took it was cut off", async () => {
-    const first = Promise.withResolvers<void>();
-    const { hook, sending, id, deletes, keeps } = await removedDuringPost("sess-after-post-cut", () => {
-      queueRemovalHeld = first.promise;
+  it("never withdraws the removal after a late POST, and lets later sends go on while it is unanswered", async () => {
+    const { hook, sending, id, deletes, keeps } = await removedDuringPost("sess-after-post-unresolved", () => {
+      queueRemovalReplies = ["stalled"];
     });
-    queueRemovalHeld = null;
-    queueRemovalReplies = ["late"];
+    queueRemovalOffline = true;
+    const next = hook.result.current.sendPrompt("and the lint");
+    await act(() => vi.advanceTimersByTimeAsync(2 * WRITE_RECEIPT_DEADLINE_MS - 1));
+    expect([...serverQueue.values()].map((q) => q.text)).toEqual(["run the tests"]);
+    await act(() => vi.advanceTimersByTimeAsync(1));
+    await flushAsync();
+    expect((await sending).kind).not.toBe("refused");
+    expect((await next).kind).not.toBe("refused");
+    expect([...serverQueue.values()].map((q) => q.text)).toEqual(["run the tests", "and the lint"]);
+    // Still being removed: no edit, and never a keep, which would let the row be delivered.
+    expect(hook.result.current.state.unresolvedRemovals).toEqual([id]);
+    await act(() => vi.advanceTimersByTimeAsync(4 * WRITE_RECEIPT_DEADLINE_MS));
+    expect(serverQueue.has(id)).toBe(true);
+
+    queueRemovalOffline = false;
+    await act(() => vi.advanceTimersByTimeAsync(3 * WRITE_RECEIPT_DEADLINE_MS));
+    await flushAsync();
+    expect([...serverQueue.values()].map((q) => q.text)).toEqual(["and the lint"]);
+    expect(new Set(deletes().slice(2)).size).toBe(1);
+    expect(keeps()).toEqual([]);
+    expect(hook.result.current.state.unresolvedRemovals).toEqual([]);
+    expect(hook.result.current.state.queuedPrompts.map((q) => q.text)).toEqual(["and the lint"]);
+    hook.unmount();
+  });
+
+  it("learns that a cut-off retry took the row from the next one", async () => {
+    const { hook, sending, id, deletes, keeps } = await removedDuringPost("sess-after-post-cut", () => {
+      queueRemovalReplies = ["stalled", "late"];
+    });
+    const dropped: string[] = [];
+    const stop = subscribeQueueDrops("sess-after-post-cut", (ids) => dropped.push(...ids));
     await act(() => vi.advanceTimersByTimeAsync(WRITE_RECEIPT_DEADLINE_MS + 2000));
     expect(serverQueue.has(id)).toBe(false);
-    queueRemovalOffline = true;
     await act(() => vi.advanceTimersByTimeAsync(WRITE_RECEIPT_DEADLINE_MS + 5000));
-    expect(deletes()).toHaveLength(5);
-    await act(async () => first.resolve());
     await flushAsync();
-    expect(keeps()).toHaveLength(1);
-    expect(await sending).toEqual(REMOVED);
+    expect(deletes()).toHaveLength(5);
+    expect(keeps()).toEqual([]);
+    expect((await sending).kind).not.toBe("refused");
+    expect(dropped).toEqual([id]);
+    expect(hook.result.current.state.queuedPrompts).toEqual([]);
+    stop();
     hook.unmount();
   });
 
