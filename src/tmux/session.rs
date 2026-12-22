@@ -2003,9 +2003,7 @@ impl Session {
     /// input path: raw bytes from the browser (printables, CSI sequences,
     /// control bytes) all ride the same encoding.
     pub fn send_raw_bytes(&self, bytes: &[u8]) -> Result<()> {
-        let target =
-            self.live_pane_target_with_deadline(&crate::tmux::TmuxCommandDeadline::new())?;
-        InputPane::Resolved(&target).send_raw_bytes(bytes)
+        InputPane::Observed(&self.observe_live_pane()?).send_raw_bytes(bytes)
     }
 
     /// Paste `text` into the session's first pane through tmux's own paste
@@ -2017,9 +2015,7 @@ impl Session {
     ///
     /// tmux translates LF to CR by default.
     pub fn paste_text(&self, text: &str) -> Result<()> {
-        let target =
-            self.live_pane_target_with_deadline(&crate::tmux::TmuxCommandDeadline::new())?;
-        InputPane::Resolved(&target).paste(text)
+        InputPane::Observed(&self.observe_live_pane()?).paste(text)
     }
 
     pub fn get_pane_pid(&self) -> Option<u32> {
@@ -2039,7 +2035,7 @@ impl Session {
     }
 
     /// Send literal text to the session's first window pane, followed by Enter.
-    /// Short single-line text is delivered via `send-keys -l`; multi-line or
+    /// Short single-line text is delivered via `send-keys`; multi-line or
     /// long payloads route through `paste-buffer -p` (bracketed paste) so the
     /// receiving agent ingests the whole block as a paste rather than
     /// submitting per line.
@@ -2057,9 +2053,7 @@ impl Session {
             bail!("Session does not exist: {}", self.name);
         }
 
-        let target =
-            self.live_pane_target_with_deadline(&crate::tmux::TmuxCommandDeadline::new())?;
-        Self::send_keys_to(InputPane::Resolved(&target), text, enter_delay_ms, || {})
+        Self::send_keys_to_observed_pane(&self.observe_live_pane()?, text, enter_delay_ms, || {})
     }
 
     /// Send text and Enter to the selected physical pane, not a later replacement.
@@ -2086,6 +2080,14 @@ impl Session {
 
     pub fn observe_input_pane(&self, pane: &str) -> Result<crate::session::LegacyToolObservation> {
         super::utils::observe_input_pane(&self.name, pane, &crate::tmux::TmuxCommandDeadline::new())
+    }
+
+    /// The live pane with its session, process and server: another server can reuse a bare
+    /// pane id for another session, so input must not address one.
+    fn observe_live_pane(&self) -> Result<crate::session::LegacyToolObservation> {
+        let deadline = crate::tmux::TmuxCommandDeadline::new();
+        let pane = self.live_pane_target_with_deadline(&deadline)?;
+        super::utils::observe_input_pane(&self.name, &pane, &deadline)
     }
 
     pub fn send_keys_to_observed_pane(
@@ -2346,16 +2348,14 @@ impl Session {
             bail!("Session does not exist: {}", self.name);
         }
 
-        let target =
-            self.live_pane_target_with_deadline(&crate::tmux::TmuxCommandDeadline::new())?;
+        let receipt = self.observe_live_pane()?;
+        #[cfg(test)]
+        crate::tmux::test_helpers::after_input_check(&receipt.identity.pane_id);
+        let input = InputPane::Observed(&receipt);
         for token in tokens {
             match token {
-                crate::agents::KeyToken::Literal(text) => {
-                    InputPane::Resolved(&target).send_keys(&["-l", "--", text])?;
-                }
-                crate::agents::KeyToken::Named(name) => {
-                    InputPane::Resolved(&target).send_keys(&[name])?;
-                }
+                crate::agents::KeyToken::Literal(text) => input.send_literal(text)?,
+                crate::agents::KeyToken::Named(name) => input.send_keys(&[name])?,
             }
         }
 
@@ -5506,6 +5506,66 @@ mod tests {
             "one complete input line",
             |session| session.capture_pane(20),
         );
+    }
+
+    /// A new server starts its pane ids over, so the pane found for an approval reply can
+    /// belong to another session by the time the keys are sent.
+    #[cfg(unix)]
+    #[test]
+    fn an_approval_reply_does_not_reach_a_session_on_a_later_server() {
+        const CHILD: &str = "AOE_TEST_REPLY_AFTER_SERVER_SWAP_CHILD";
+        super::super::test_helpers::require_tmux!();
+        if std::env::var_os(CHILD).is_none() {
+            let _env = crate::session::test_support::EnvGuard::read_lock();
+            let root = tempfile::tempdir().unwrap();
+            let name = "an_approval_reply_does_not_reach_a_session_on_a_later_server";
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([name, "--nocapture"])
+                .env(CHILD, "1")
+                .env(crate::tmux::TMUX_SOCKET_ENV, root.path().join("s"))
+                .env("HOME", root.path())
+                .env_remove("XDG_CONFIG_HOME")
+                .env_remove("TMUX")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&child.stdout);
+            assert!(stdout.contains("1 passed"), "{stdout}{child:?}");
+            return;
+        }
+        let socket =
+            std::path::PathBuf::from(std::env::var_os(crate::tmux::TMUX_SOCKET_ENV).unwrap());
+        let first_server = socket.with_extension("first");
+        let start = |name: &str| {
+            let command = r#"sh -c 'read -r line; printf "got:<%s>" "$line"; sleep 60'"#;
+            start_composite_session(name, 80, 24, command)
+        };
+        let asked = start("asked");
+        assert_eq!(only_pane_id("asked"), "%0");
+        let moved = first_server.clone();
+        super::super::test_helpers::on_input_checked("%0", move || {
+            std::fs::rename(&socket, moved).unwrap();
+            start("other");
+            assert_eq!(only_pane_id("other"), "%0");
+        });
+        let sent = asked.send_key_tokens(&[crate::agents::KeyToken::Literal("y")]);
+        let other = Session::from_name("other");
+        InputPane::Resolved("%0")
+            .send_keys(&["fence", "Enter"])
+            .unwrap();
+        wait_for_text(&other, "got:<", "the other session's input", |session| {
+            session.capture_pane(20)
+        });
+        let seen = other.capture_pane(20).unwrap();
+        crate::tmux::tmux_command()
+            .arg("kill-server")
+            .output()
+            .unwrap();
+        crate::tmux::tmux_query_command_for_socket(first_server.to_str().unwrap())
+            .arg("kill-server")
+            .output()
+            .unwrap();
+        assert!(seen.contains("got:<fence>"), "{seen}");
+        assert!(sent.unwrap_err().is::<InputTargetChanged>());
     }
 
     /// #3265: tmux silently falls back to its server's `$HOME` when `-c`
