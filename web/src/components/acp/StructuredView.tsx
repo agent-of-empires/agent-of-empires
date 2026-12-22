@@ -842,7 +842,6 @@ function ComposerDock({
           authStatus={state.authStatus}
           signIn={{
             sessionId,
-            agent: signInAgent,
             agentName: agentName(signInAgent),
             sandboxed: !!view.isSandboxed,
             onOpenTerminal: view.onOpenTerminal,
