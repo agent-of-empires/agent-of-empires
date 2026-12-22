@@ -145,8 +145,7 @@ fn item_renames(published: &[Suggestion]) -> Vec<(String, String)> {
     renames
 }
 
-const SINGLE_ROW_TABLES: [&str; 4] = [
-    "suggestion_links",
+const SINGLE_ROW_TABLES: [&str; 3] = [
     "suggestion_auto_started",
     "suggestion_auto_skips",
     "suggestion_stale",
@@ -167,6 +166,9 @@ fn apply_item_renames(
         return Ok(());
     }
     reconcile_dismissals(tx, profile, provider_id, renames, published_hashes)?;
+    for (old, new) in renames {
+        move_link_row(tx, profile, provider_id, old, new)?;
+    }
     for table in SINGLE_ROW_TABLES {
         for (old, new) in renames {
             tx.execute(
@@ -196,6 +198,56 @@ fn apply_item_renames(
             params![profile, provider_id, old, new],
         )?;
     }
+    Ok(())
+}
+
+/// Moves the primary link of `old` to `new`. An occupied destination keeps its
+/// row, unless only the source claim is still in flight: a rename must not drop
+/// the holder of a create that is provisioning this item.
+fn move_link_row(
+    tx: &rusqlite::Transaction<'_>,
+    profile: &str,
+    provider_id: &str,
+    old: &str,
+    new: &str,
+) -> rusqlite::Result<()> {
+    let link = |id: &str| -> rusqlite::Result<Option<(String, bool)>> {
+        tx.query_row(
+            "SELECT holder, pending FROM suggestion_links
+             WHERE profile = ?1 AND provider_id = ?2 AND item_id = ?3",
+            params![profile, provider_id, id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+    };
+    let Some((holder, pending)) = link(old)? else {
+        return Ok(());
+    };
+    let destination = link(new)?;
+    let in_flight = pending && is_starting(&holder);
+    let destination_in_flight = destination
+        .as_ref()
+        .is_some_and(|(holder, pending)| *pending && is_starting(holder));
+    if destination.is_some() && !(in_flight && !destination_in_flight) {
+        tx.execute(
+            "DELETE FROM suggestion_links
+             WHERE profile = ?1 AND provider_id = ?2 AND item_id = ?3",
+            params![profile, provider_id, old],
+        )?;
+        return Ok(());
+    }
+    if destination.is_some() {
+        tx.execute(
+            "DELETE FROM suggestion_links
+             WHERE profile = ?1 AND provider_id = ?2 AND item_id = ?3",
+            params![profile, provider_id, new],
+        )?;
+    }
+    tx.execute(
+        "UPDATE suggestion_links SET item_id = ?4
+         WHERE profile = ?1 AND provider_id = ?2 AND item_id = ?3",
+        params![profile, provider_id, old, new],
+    )?;
     Ok(())
 }
 
@@ -683,14 +735,8 @@ mod tests {
         let p = provider();
         const P: &str = "acme.github";
         let mut old = item("old", "assigned");
-        old.stale = true;
         old.source_url = "https://example.com/old-url".into();
-        publish(&conn, "p", &[old]);
-        let since: i64 = scalar(
-            &conn,
-            "SELECT since FROM suggestion_stale WHERE item_id = 'old'",
-        );
-        assert!(set_dismissed(&conn, "p", &p, "old", true, DismissScope::Item, None).unwrap());
+        publish(&conn, "p", &[old.clone()]);
         assert!(claim_auto(&conn, "p", P, "old").unwrap());
         fail_auto(&conn, "p", P, "old", "boom").unwrap();
         set_auto_skips(&conn, "p", P, &[("old".into(), "skip note".into())], true).unwrap();
@@ -717,6 +763,13 @@ mod tests {
             Claim::Won
         );
         settle_link(&conn, "p", P, "s1").unwrap();
+        assert!(set_dismissed(&conn, "p", &p, "old", true, DismissScope::Item, None).unwrap());
+        old.stale = true;
+        publish(&conn, "p", &[old]);
+        let since: i64 = scalar(
+            &conn,
+            "SELECT since FROM suggestion_stale WHERE item_id = 'old'",
+        );
 
         let mut renamed_item = renamed("new", &["old"]);
         renamed_item.stale = true;

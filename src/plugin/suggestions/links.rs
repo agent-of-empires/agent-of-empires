@@ -118,19 +118,26 @@ pub fn claim_link(
         auto_start,
     } = start;
     let tx = conn.unchecked_transaction()?;
+    // Re-read publication inside the transaction: a rename can retire this id
+    // after the caller's earlier check, so a claim on it would start a second
+    // Session for the renamed item.
+    let live = match providers().into_iter().find(|p| p.id == provider_id) {
+        Some(provider) => live_occurrence(&tx, profile, &provider, item_id)?,
+        None => stored_occurrence(&tx, profile, provider_id, item_id)?,
+    };
+    let Some((criterion, trigger)) = live else {
+        return Ok(Claim::Stale);
+    };
     if let Some(origin) = auto_start {
         if let Some(expected) = origin.occurrence.as_deref() {
-            let live = match providers().into_iter().find(|p| p.id == provider_id) {
-                Some(provider) => live_occurrence(&tx, profile, &provider, item_id)?,
-                None => None,
-            };
-            if live
-                .as_ref()
-                .map(|(criterion, trigger)| (criterion.as_str(), trigger.as_str()))
-                != Some((origin.criterion.as_str(), expected))
-            {
+            if (criterion.as_str(), trigger.as_str()) != (origin.criterion.as_str(), expected) {
                 return Ok(Claim::Stale);
             }
+        }
+        // A rename can transfer a dismissal onto this item after its attempt
+        // was claimed; auto start must not start a dismissed suggestion.
+        if table_has_state(&tx, "suggestion_dismissals", profile, provider_id, item_id)? {
+            return Ok(Claim::Stale);
         }
     }
     if let Some(attempt) = auto_start.and_then(|origin| origin.attempt) {
@@ -200,6 +207,28 @@ pub fn claim_link(
     record_auto(&tx, profile, provider_id, item_id, session_id, auto_start)?;
     tx.commit()?;
     Ok(Claim::Won)
+}
+
+/// The live occurrence of `id` when its provider is not in the active registry,
+/// as with the fixture provider in store tests.
+fn stored_occurrence(
+    conn: &Connection,
+    profile: &str,
+    provider_id: &str,
+    id: &str,
+) -> rusqlite::Result<Option<(String, String)>> {
+    let stored: Option<String> = conn
+        .query_row(
+            "SELECT item_json FROM suggestion_items
+             WHERE profile = ?1 AND provider_id = ?2 AND item_id = ?3",
+            params![profile, provider_id, id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(stored
+        .and_then(|stored| serde_json::from_str::<Suggestion>(&stored).ok())
+        .filter(|item| !item.stale)
+        .map(|item| (item.criterion.clone(), trigger_hash(&item))))
 }
 
 /// Records the Session an auto start made, by its own id: a Session the user
@@ -309,6 +338,8 @@ mod tests {
     #[test]
     fn the_database_admits_one_primary_link_per_item() {
         let conn = store();
+        publish(&conn, "p", &[item("a", "assigned"), item("b", "assigned")]);
+        publish(&conn, "q", &[item("a", "assigned")]);
         let none = |_: &str| false;
         let claim = |session: &str, live: &dyn Fn(&str) -> bool| {
             claim_link(
@@ -379,6 +410,7 @@ mod tests {
     #[test]
     fn a_claim_stranded_by_a_crash_is_taken_over_and_a_slow_create_is_not() {
         let conn = store();
+        publish(&conn, "p", &[item("a", "assigned")]);
         let claim = |session: &str| {
             claim_link(
                 &conn,
@@ -406,6 +438,7 @@ mod tests {
     #[test]
     fn a_pending_claim_whose_session_was_persisted_is_settled_not_taken_over() {
         let conn = store();
+        publish(&conn, "p", &[item("a", "assigned")]);
         let live = |id: &str| id == "made";
         let claim = |session: &str| {
             claim_link(
@@ -441,6 +474,7 @@ mod tests {
     #[test]
     fn a_claim_refuses_an_attempt_that_moved_to_another_item() {
         let conn = store();
+        publish(&conn, "p", &[item("a", "assigned"), item("b", "assigned")]);
         let attempt = claim_auto_attempt(&conn, "p", "acme.github", "a")
             .unwrap()
             .unwrap();
@@ -507,6 +541,7 @@ mod tests {
     #[test]
     fn a_failed_start_takes_its_attribution_with_it() {
         let conn = store();
+        publish(&conn, "p", &[item("a", "assigned")]);
         let auto_start = AutoOrigin {
             criterion: "assigned".into(),
             project_path: "/repos/acme".into(),
@@ -533,5 +568,129 @@ mod tests {
             })
             .unwrap();
         assert_eq!(pending, 0, "no Session holds a slot after a failed create");
+    }
+
+    #[test]
+    fn a_manual_claim_refuses_an_id_retired_by_a_rename() {
+        let conn = store();
+        publish(&conn, "p", &[item("old", "assigned")]);
+        let mut moved = item("new", "assigned");
+        moved.previous_ids = vec!["old".into()];
+        publish(&conn, "p", &[moved]);
+        let claim = claim_link(
+            &conn,
+            "p",
+            "acme.github",
+            "old",
+            Start {
+                session_id: "s1",
+                via: StartedVia::Start(None),
+                auto_start: None,
+            },
+            &|_| false,
+        )
+        .unwrap();
+        assert_eq!(claim, Claim::Stale);
+        assert!(links(&conn, "p").unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_auto_claim_refuses_a_dismissal_moved_onto_the_item_by_a_rename() {
+        let conn = store();
+        let p = provider();
+        publish(
+            &conn,
+            "p",
+            &[item("old", "assigned"), item("new", "assigned")],
+        );
+        assert!(set_dismissed(&conn, "p", &p, "old", true, DismissScope::Item, None).unwrap());
+        let attempt = claim_auto_attempt(&conn, "p", "acme.github", "new")
+            .unwrap()
+            .unwrap();
+        let mut moved = item("new", "assigned");
+        moved.previous_ids = vec!["old".into()];
+        publish(&conn, "p", &[moved]);
+        let auto_start = AutoOrigin {
+            criterion: "assigned".into(),
+            project_path: "/repos/acme".into(),
+            attempt: Some(attempt),
+            occurrence: Some(trigger_hash(&item("new", "assigned"))),
+        };
+        let claim = claim_link(
+            &conn,
+            "p",
+            "acme.github",
+            "new",
+            Start {
+                session_id: "s1",
+                via: StartedVia::Start(None),
+                auto_start: Some(&auto_start),
+            },
+            &|_| false,
+        )
+        .unwrap();
+        assert_eq!(claim, Claim::Stale);
+        assert!(links(&conn, "p").unwrap().is_empty());
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM suggestion_auto_sessions", [], |r| r
+                .get::<_, i64>(
+                0
+            ))
+            .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn a_rename_keeps_an_in_progress_claim_over_the_destination_link() {
+        let conn = store();
+        publish(&conn, "p", &[item("a", "assigned"), item("b", "assigned")]);
+        let none = |_: &str| false;
+        claim_link(
+            &conn,
+            "p",
+            "acme.github",
+            "b",
+            Start {
+                session_id: "sB",
+                via: StartedVia::Wizard,
+                auto_start: None,
+            },
+            &none,
+        )
+        .unwrap();
+        settle_link(&conn, "p", "acme.github", "sB").unwrap();
+        let starting = mark_starting("sA");
+        assert_eq!(
+            claim_link(
+                &conn,
+                "p",
+                "acme.github",
+                "a",
+                Start {
+                    session_id: "sA",
+                    via: StartedVia::Start(None),
+                    auto_start: None,
+                },
+                &none,
+            )
+            .unwrap(),
+            Claim::Won
+        );
+        let mut moved = item("b", "assigned");
+        moved.previous_ids = vec!["a".into()];
+        publish(&conn, "p", &[moved]);
+        let rows = links(&conn, "p").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0].item_id.as_str(), rows[0].session_id.as_str()),
+            ("b", "sA")
+        );
+        settle_link(&conn, "p", "acme.github", "sA").unwrap();
+        let pending: bool = conn
+            .query_row("SELECT pending FROM suggestion_links", [], |r| r.get(0))
+            .unwrap();
+        assert!(!pending, "the renamed claim still settles by its Session");
+        drop(starting);
     }
 }

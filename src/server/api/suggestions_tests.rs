@@ -1798,3 +1798,74 @@ async fn an_auto_start_refuses_a_replaced_occurrence() {
     assert_eq!(answer["error"], "stale_suggestion");
     assert!(f.state.instances.read().await.is_empty(), "nothing started");
 }
+
+/// A dismissal that arrives after the sweep read the item must still refuse the
+/// link claim, and the refused start must create neither a link nor a Session.
+#[tokio::test]
+#[serial_test::serial]
+async fn an_auto_start_refuses_a_dismissed_suggestion() {
+    let f = fixture();
+    f.seed_item("a", Some("acme/web"), "42");
+    let repo = f.repo.to_string_lossy().into_owned();
+    f.call(
+        Method::PUT,
+        "/api/suggestions/mappings",
+        json!({ "provider_id": PROVIDER, "mapping_key": "acme/web", "projects": [repo] }),
+    )
+    .await;
+    let (_, _, prepared) = f
+        .call(
+            Method::POST,
+            "/api/suggestions/prepare",
+            json!({ "provider_id": PROVIDER, "id": "a" }),
+        )
+        .await;
+    let project = prepared["project"]["path"].as_str().unwrap().to_string();
+    let (_, _, snapshot) = f.call(Method::GET, "/api/suggestions", Value::Null).await;
+    let occurrence = items_by_id(&snapshot)["a"]["trigger"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    f.host.with_suggestions_db(|conn, profile| {
+        let mut preset = crate::plugin::suggestions::default_preset(
+            &crate::session::config::profile_config::resolve_config_or_warn(profile),
+        );
+        preset.agent = "claude".into();
+        preset.view = crate::plugin::suggestions::PresetView::Terminal;
+        crate::plugin::suggestions::set_preset(conn, profile, PROVIDER, "assigned", &preset)
+            .unwrap();
+    });
+    let (status, _, _) = f
+        .call(
+            Method::POST,
+            "/api/suggestions/dismiss",
+            json!({ "provider_id": PROVIDER, "id": "a" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let body = serde_json::from_value(json!({ "provider_id": PROVIDER, "id": "a" })).unwrap();
+    let response = super::suggestions::start_suggestion_with(
+        &f.state,
+        Ok(axum::Json(body)),
+        Some(crate::plugin::suggestions::AutoOrigin {
+            criterion: "assigned".into(),
+            project_path: project,
+            attempt: None,
+            occurrence: Some(occurrence),
+        }),
+        None,
+    )
+    .await;
+    let (status, answer) = super::suggestions::response_json(response).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(answer["error"], "stale_suggestion", "{answer}");
+    assert!(
+        f.state.instances.read().await.is_empty(),
+        "no Session was created"
+    );
+    let linked: i64 = f.host.with_suggestions_db(|conn, _| {
+        conn.query_row("SELECT COUNT(*) FROM suggestion_links", [], |r| r.get(0))
+            .unwrap()
+    });
+    assert_eq!(linked, 0, "no link was created");
+}
