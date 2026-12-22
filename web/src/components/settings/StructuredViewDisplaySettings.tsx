@@ -13,7 +13,8 @@ import {
   normalizeStructuredHistoryWindow,
 } from "../../lib/structuredHistoryWindow";
 import { FontSizeControl } from "./FontSizeControl";
-import { NumberRow, ToggleRow } from "./FormFields";
+import { ToggleRow } from "./FormFields";
+import { NumberRow } from "./UnitNumberField";
 import { rowInputProps } from "./rowLabel";
 import { PlainRow } from "./SettingRow";
 import { isImeComposing } from "../../lib/ime";
