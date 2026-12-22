@@ -3,7 +3,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { NavigationType } from "react-router-dom";
 import { ChevronRight, Users } from "lucide-react";
 import { CARD, PHONE_BANNER_CARD } from "../lib/surfaces";
-import { ProfilePageContext } from "../lib/settingRow";
+import { EVERY_PROFILE_TAG, SettingsPageContext } from "../lib/settingRow";
 
 import { useServerDown } from "../lib/connectionState";
 import { useIsWideViewport } from "../hooks/useIsWideViewport";
@@ -78,6 +78,7 @@ import {
   sectionShownOn,
   settingsPage,
   profileScopedPages,
+  allWebOnly,
   showsEveryProfile,
   tabOf,
   type TabId,
@@ -1112,7 +1113,8 @@ export function SettingsView({
   const introId = introsKnown && pluginId === null && isSettingsIntroId(introCandidate) ? introCandidate : null;
   const introFolded = introId !== null && foldedIntros.has(introId);
   const showProfilePicker = !cityhall && profileScopedTabs.includes(activeTab);
-  const showEveryProfile = !cityhall && showsEveryProfile(schema, activeTab);
+  const showEveryProfile = !cityhall && showsEveryProfile(searchSchema, activeTab);
+  const allWeb = allWebOnly(searchSchema, activeTab);
   const pageIntro = settingsPage(activeTab).intro;
 
   return (
@@ -1257,7 +1259,7 @@ export function SettingsView({
                 >
                   <span className="inline-flex h-8 items-center gap-1.5 rounded-md border border-dashed border-surface-600 px-2.5 text-text-primary">
                     <Users className="h-3.5 w-3.5 text-text-secondary" aria-hidden />
-                    Every Profile
+                    {EVERY_PROFILE_TAG}
                   </span>
                   <span className="text-text-secondary">{currentTabLabel} can't be customized per Profile.</span>
                 </div>
@@ -1282,9 +1284,9 @@ export function SettingsView({
               disabled={offline}
               className="space-y-5 disabled:opacity-50 border-0 m-0 p-0 min-w-0"
             >
-              <ProfilePageContext.Provider value={showProfilePicker}>
+              <SettingsPageContext.Provider value={{ profilePage: showProfilePicker, allWeb }}>
                 <SettingsFolds>{renderTabContent()}</SettingsFolds>
-              </ProfilePageContext.Provider>
+              </SettingsPageContext.Provider>
             </fieldset>
             {/* Saved on this device, so it works offline too. */}
             {activeTab === "logs" && (

@@ -27,8 +27,6 @@ pub struct SettingsPage {
     pub blurb: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub intro: Option<&'static str>,
-    #[serde(skip_serializing_if = "is_false")]
-    pub every_profile: bool,
     #[serde(skip_serializing_if = "is_empty")]
     pub keywords: &'static [&'static str],
     #[serde(skip_serializing_if = "is_empty")]
@@ -57,7 +55,6 @@ const fn page(id: &'static str, label: &'static str) -> SettingsPage {
         label,
         blurb: None,
         intro: None,
-        every_profile: false,
         keywords: &[],
         replaces: &[],
         unavailable: false,
@@ -86,7 +83,6 @@ pub static SETTINGS_GROUPS: &[SettingsGroup] = &[
             SettingsPage {
                 blurb: Some("Colors for the Web dashboard and the terminal app."),
                 intro: Some("How the Web dashboard and the terminal app look."),
-                every_profile: true,
                 keywords: &["dark mode", "light mode", "colour", "appearance"],
                 sections: &["theme"],
                 web_notice: Some("Dashboard fonts must be set in the Web dashboard."),

@@ -2,7 +2,7 @@ import { useContext, useId, type ReactNode } from "react";
 import { Check, Copy, Lock } from "lucide-react";
 
 import type { SettingsFieldDescriptor } from "../../lib/types";
-import { ProfilePageContext, settingKey, settingTags } from "../../lib/settingRow";
+import { SettingsPageContext, settingKey, settingTags } from "../../lib/settingRow";
 import { SETTING_TAG } from "../../lib/surfaces";
 import { COMPACT_COPY_BUTTON_CLASS, useCopy } from "../acp/useCopy";
 import { CONTROL_CLASS, type ControlPlacement, type RowLabel } from "./rowLabel";
@@ -102,6 +102,7 @@ export function SettingRow({
   note,
   restartAbove,
   sharedAbove,
+  heading,
   children,
 }: {
   descriptor: SettingsFieldDescriptor;
@@ -113,9 +114,16 @@ export function SettingRow({
   restartAbove?: string;
   /** The id of the "Same for every Profile" tag on the section heading above, which this row then leaves off. */
   sharedAbove?: string;
+  /** The section's heading, so a tag it already says is left off. */
+  heading?: string;
   children: (row: RowLabel) => ReactNode;
 }) {
-  const tags = settingTags(d, !!restartAbove, useContext(ProfilePageContext), !!sharedAbove);
+  const tags = settingTags(d, {
+    ...useContext(SettingsPageContext),
+    restartAbove: !!restartAbove,
+    sharedAbove: !!sharedAbove,
+    heading,
+  });
   const locked = d.web_write.policy === "requires_elevation";
   const key = settingKey(d);
   const [copied, copy] = useCopy();

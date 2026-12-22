@@ -9,7 +9,6 @@ export const SETTINGS_GROUPS = [
         "label": "Theme",
         "blurb": "Colors for the Web dashboard and the terminal app.",
         "intro": "How the Web dashboard and the terminal app look.",
-        "everyProfile": true,
         "keywords": [
           "dark mode",
           "light mode",

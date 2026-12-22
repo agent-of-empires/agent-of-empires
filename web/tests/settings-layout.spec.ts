@@ -23,7 +23,8 @@ const SCHEMA = [
     label: "Stop Idle Structured view Sessions after",
     // A text control keeps the 240px cell these key-slot cases were measured against; a number's is 88px.
     widget: { kind: "text" },
-    web_tab: "defaults",
+    // Under Idle, not a Structured view heading, so the row keeps its "Structured view only" tag.
+    web_tab: "idle-and-sleep",
     summary: IDLE_SUMMARY,
   },
 ].map((d) => ({
@@ -78,7 +79,7 @@ test("every section is a 240px heading column beside 640px rows, and every card 
 });
 
 test("with a mouse the key sits after a long label's tag, adding no line before the summary", async ({ page }) => {
-  await open(page, "defaults", "Start in Yolo mode");
+  await open(page, "idle-and-sleep", "Stop Idle Structured view Sessions after");
   const r = row(page, "acp.auto_stop_idle_secs");
   const tag = await box(r.getByText("Structured view only"));
   const key = await box(r.getByText("acp.auto_stop_idle_secs", { exact: true }));
@@ -115,7 +116,7 @@ test("with a mouse a focused copy button shows whole where its line leaves under
   page,
 }) => {
   await page.setViewportSize({ width: 1280, height: 960 });
-  await open(page, "defaults", "Start in Yolo mode");
+  await open(page, "idle-and-sleep", "Stop Idle Structured view Sessions after");
   const r = row(page, "acp.auto_stop_idle_secs");
   const tag = await box(r.getByText("Structured view only"));
   expect((await box(r.getByText(IDLE_SUMMARY))).y - (tag.y + tag.height)).toBeLessThanOrEqual(10);
