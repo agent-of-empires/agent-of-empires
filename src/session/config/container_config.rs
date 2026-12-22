@@ -840,23 +840,15 @@ fn rewrite_home_paths(
             tracing::warn!(target: "session.profile", file = %file, "Not rewriting home paths in the credential file");
             continue;
         }
-        let edited = crate::session::edit_file_no_follow(
-            sandbox_dir,
-            rel,
-            STORE_FILE_READ_MAX,
-            |bytes| {
-                let mut value: serde_json::Value = match serde_json::from_slice(bytes) {
-                    Ok(value) => value,
-                    Err(e) => {
-                        tracing::warn!(target: "session.profile", file = %file, error = %e, "Failed to parse file");
-                        return None;
-                    }
-                };
-                rewrite_value_home_paths(&mut value, &rewrite.keys, &host_home)
-                    .then(|| serde_json::to_vec(&value).ok())
-                    .flatten()
-            },
-        );
+        let edited =
+            crate::session::edit_file_no_follow(sandbox_dir, rel, STORE_FILE_READ_MAX, |bytes| {
+                let mut value: serde_json::Value = serde_json::from_slice(bytes)?;
+                Ok(
+                    rewrite_value_home_paths(&mut value, &rewrite.keys, &host_home)
+                        .then(|| serde_json::to_vec(&value))
+                        .transpose()?,
+                )
+            });
         match edited {
             Ok(Edited::Missing | Edited::Unchanged | Edited::Written) => {}
             Ok(Edited::Oversized) => {
