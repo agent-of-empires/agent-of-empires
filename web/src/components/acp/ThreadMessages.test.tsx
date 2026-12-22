@@ -88,6 +88,31 @@ describe("UserMessage attachment bubble", () => {
     fireEvent.load(img);
     expect(card.textContent).toBe("screen.png390 × 844 · 212 KB");
   });
+
+  it("keeps each image's own name on a Not sent row whose two images share a URL", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, blob: async () => new Blob(["x"]) }));
+    // Two files with the same bytes get the same in-browser URL, and a Not sent row keeps those URLs.
+    const same = { kind: "image" as const, mimeType: "image/png", size: 1_024, url: "data:image/png;base64,AAAA" };
+    const rows: ActivityRow[] = [
+      {
+        id: "u2",
+        kind: "user_prompt",
+        text: "",
+        at: "2026-10-06T00:00:00Z",
+        notSent: true,
+        attachments: [
+          { ...same, id: "a", name: "before.png" },
+          { ...same, id: "b", name: "after.png" },
+        ],
+      },
+    ];
+    const { container } = render(<Harness messages={activityToThreadMessages(rows, false)} />);
+    await waitFor(() => expect(container.querySelectorAll("img.acp-artifact-image")).toHaveLength(2));
+    const images = Array.from(container.querySelectorAll("img.acp-artifact-image"));
+    expect(images.map((img) => img.getAttribute("alt"))).toEqual(["before.png", "after.png"]);
+    const names = Array.from(container.querySelectorAll('[data-testid="user-image"] figcaption span:first-child'));
+    expect(names.map((n) => n.textContent)).toEqual(["before.png", "after.png"]);
+  });
 });
 
 describe("UserMessage send labels", () => {

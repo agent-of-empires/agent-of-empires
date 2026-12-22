@@ -286,22 +286,22 @@ export function UserMessage() {
 // A bare <img src> can't carry the auth headers the attachment route requires
 // (e.g. the passphrase device-binding header), so route it through the same
 // authenticated-fetch-to-blob-URL path artifacts already use.
-function UserImage({ image }: { image: string }) {
-  const info = useAttachmentInfo(image);
+function UserImage({ image, filename }: { image: string; filename?: string }) {
+  const size = useAttachmentSize(image);
   const [pixels, setPixels] = useState<{ width: number; height: number }>();
-  const caption = attachmentCaption(pixels, info?.size);
+  const caption = attachmentCaption(pixels, size);
   return (
     <figure data-testid="user-image" className="m-0 flex w-[150px] max-w-full flex-col items-end gap-1 self-end">
       <ArtifactImage
         url={image}
-        alt={info?.name ?? "attachment"}
+        alt={filename ?? "attachment"}
         expandable
-        caption={info?.name}
+        caption={filename}
         onLoad={(img) => setPixels({ width: img.naturalWidth, height: img.naturalHeight })}
       />
-      {(info?.name || caption) && (
+      {(filename || caption) && (
         <figcaption className="flex max-w-full min-w-0 flex-col items-end text-meta leading-tight">
-          {info?.name && <span className="max-w-full truncate text-text-primary">{info.name}</span>}
+          {filename && <span className="max-w-full truncate text-text-primary">{filename}</span>}
           {caption && <span className="text-text-secondary tabular-nums">{caption}</span>}
         </figcaption>
       )}
@@ -309,12 +309,11 @@ function UserImage({ image }: { image: string }) {
   );
 }
 
-/** A sent file's name and byte size, which its message part doesn't hold. */
-function useAttachmentInfo(url: string) {
+/** A sent image's byte size, which its message part doesn't hold. */
+function useAttachmentSize(url: string) {
   return useAuiState(
     (s) =>
-      (s.message.metadata?.custom as { attachmentInfo?: Record<string, { name?: string; size: number }> } | undefined)
-        ?.attachmentInfo?.[url],
+      (s.message.metadata?.custom as { attachmentSizes?: Record<string, number> } | undefined)?.attachmentSizes?.[url],
   );
 }
 
