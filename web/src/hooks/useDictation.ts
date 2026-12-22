@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { fetchSpeech, type SpeechStatus, type SpeechText } from "../lib/api";
-import { startRecorder, type Recorder } from "../lib/speechRecorder";
+import { NoSound, startRecorder, type Recorder } from "../lib/speechRecorder";
 
 /** The text box the words go into. */
 export interface DictationBox {
@@ -44,7 +44,8 @@ export function useDictation(
     now.current = next;
     setPhase(next);
   };
-  const [problem, setProblem] = useState<{ text: string; retry: boolean } | null>(null);
+  /** `anew`: there is no sound to send again, so Try again records. */
+  const [problem, setProblem] = useState<{ text: string; retry: boolean; anew?: boolean } | null>(null);
   // Unknown counts as set up, so the first tap records at once; the Daemon's refusal then opens the form.
   const [configured, setConfigured] = useState(true);
   const [setupOpen, setSetupOpen] = useState(false);
@@ -59,6 +60,8 @@ export function useDictation(
   // The recording or final text still waited for. Anything that answers for an earlier one is dropped.
   const attempt = useRef<object | null>(null);
   const final = useRef(false);
+  /** The hints of the last start, for another one. */
+  const wanted = useRef(hints);
   /** What cancel brings back. */
   const original = useRef({ text: "", caret: 0 });
 
@@ -176,7 +179,15 @@ export function useDictation(
     setProblem({ text: NOTHING_HEARD, retry: false });
   };
 
+  const mute = (why: NoSound) => {
+    attempt.current = null;
+    forget();
+    enter("idle");
+    setProblem({ text: why.message, retry: true, anew: true });
+  };
+
   const start = async (words: string[]) => {
+    wanted.current = words;
     setProblem(null);
     enter("opening");
     setSilent(false);
@@ -190,7 +201,7 @@ export function useDictation(
     try {
       const opened = await startRecorder(
         { hints: words, policy, signal: abort.signal },
-        { onDraft: put, onSilent: setSilent, onEnded: stop },
+        { onDraft: put, onSilent: setSilent, onEnded: stop, onNoSound: mute },
       );
       if (attempt.current !== mine) return opened.cancel();
       recorder.current = opened;
@@ -199,8 +210,18 @@ export function useDictation(
     } catch (e) {
       if (attempt.current !== mine) return;
       enter("idle");
+      if (e instanceof NoSound) return mute(e);
       setProblem({ text: (e as Error).message, retry: false });
     }
+  };
+
+  const begin = (words: string[]) => {
+    // A failed recording must not go to the server connected now, nor a piece of it still being encoded.
+    recorder.current?.cancel();
+    forget();
+    if (configured) return void start(words);
+    setProblem(null);
+    setSetupOpen(true);
   };
 
   return {
@@ -220,23 +241,17 @@ export function useDictation(
     silent,
     /** Whether the last recording's final text is in; `finishing` may never have rendered. */
     final,
-    start: (words = hints) => {
-      // A failed recording must not go to the server connected now, nor a piece of it still being encoded.
-      recorder.current?.cancel();
-      forget();
-      if (configured) return void start(words);
-      setProblem(null);
-      setSetupOpen(true);
-    },
+    start: (words = hints) => begin(words),
     stop,
     /** Ends it and puts the text back as it was before. */
     cancel,
     retry: () => {
+      if (problem?.anew) return begin(wanted.current);
       // An edit after a failure that wrote nothing left no draft to follow: the words then go to the caret.
       if (box.read().text !== whole(placed.current)) anchor();
       // Cancel then undoes only this try, not edits made since the first.
-      const { text, start } = box.read();
-      original.current = { text, caret: start };
+      const now = box.read();
+      original.current = { text: now.text, caret: now.start };
       void finish();
     },
     /**

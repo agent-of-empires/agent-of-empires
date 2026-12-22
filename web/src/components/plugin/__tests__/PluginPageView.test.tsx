@@ -10,7 +10,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { PluginPageView } from "../PluginPageView";
 import { feedDrawerSwipe, useDrawerSwipe } from "../../../hooks/useDrawerSwipe";
 import { mayHaveSoftKeyboard } from "../../../lib/editingFocus";
-import { startRecorder } from "../../../lib/speechRecorder";
+import { NoSound, startRecorder } from "../../../lib/speechRecorder";
 import { useSplitPaneSession } from "../../../lib/splitPaneSession";
 import type { SessionMenuRequest } from "../PluginSessionMenu";
 
@@ -833,6 +833,26 @@ describe("PluginPageView", () => {
       fireEvent.click(screen.getByRole("button", { name: "Restore split" }));
       await ask("start");
       await waitFor(() => expect(last()).toMatchObject({ id: 2, state: "recording" }));
+    });
+
+    it("tells a microphone that sends no sound as a failure, and Try again records anew with the same hints", async () => {
+      h.pages = [granted];
+      vi.mocked(startRecorder).mockRejectedValueOnce(Object.assign(new NoSound(), { message: "No sound." }));
+      const { port, request } = await readyFrame();
+      const last = () => pushes(port, "speech").at(-1);
+      await request({ aoeBridge: 1, id: 1, method: "speech.start", params: { hints: ["Desks"] } });
+      await waitFor(() => expect(last()).toMatchObject({ id: 1, state: "failed", message: "No sound.", retry: true }));
+      vi.mocked(startRecorder).mockResolvedValueOnce({ levels: [], stop: () => null, cancel: () => {} });
+      // Not while the maximized session hides the page, and with it Stop.
+      vi.mocked(startRecorder).mockClear();
+      await request(openSession("s"));
+      fireEvent.click(screen.getByRole("button", { name: "Maximize session" }));
+      await request({ aoeBridge: 1, id: 2, method: "speech.retry", params: { id: 1 } });
+      expect(startRecorder).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole("button", { name: "Restore split" }));
+      await request({ aoeBridge: 1, id: 3, method: "speech.retry", params: { id: 1 } });
+      await waitFor(() => expect(last()).toMatchObject({ id: 1, state: "recording" }));
+      expect(vi.mocked(startRecorder).mock.lastCall![0].hints).toEqual(["Desks"]);
     });
 
     it("without a Speech server opens the form instead, and takes no further start while it is open", async () => {
