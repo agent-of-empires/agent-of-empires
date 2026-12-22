@@ -13,7 +13,7 @@ import { requestComposerPrefill } from "../../lib/composerPrefill";
 import type { PluginUiEntry, SpeechText } from "../../lib/api";
 import type { PromptAttachmentInput, QueuedPrompt } from "../../lib/acpTypes";
 import { buildSkillIndex, type SkillIndex } from "../../lib/skillProvenance";
-import { NoSound, startRecorder } from "../../lib/speechRecorder";
+import { NoSound, startRecorder, type RecorderEvents } from "../../lib/speechRecorder";
 import { toastBus, type ToastApi } from "../../lib/toastBus";
 import type { ComposerField } from "./composerField";
 import { Composer } from "./Composer";
@@ -212,8 +212,17 @@ describe("toolbar and send", () => {
     expect(screen.getByRole("button", { name: "Cancel dictation" })).toBeTruthy();
   });
 
-  it("keeps a waiting draft when a dictation started during Clear got no sound and can be tried again", async () => {
-    vi.mocked(startRecorder).mockRejectedValue(Object.assign(new NoSound(), { message: "No sound." }));
+  it.each([
+    ["got no sound", () => Promise.reject(new NoSound())],
+    [
+      "ended by itself with nothing heard",
+      async (_: unknown, { onEnded }: RecorderEvents) => {
+        setTimeout(onEnded);
+        return { levels: [], stop: () => null, cancel: () => {} };
+      },
+    ],
+  ])("keeps a waiting draft when a dictation started during Clear %s and can be tried again", async (_, record) => {
+    vi.mocked(startRecorder).mockImplementation(record);
     const enqueuePrompt = vi.fn();
     const { textarea, rerender } = mount({ enqueuePrompt, queueClearState: "pending" });
     fireEvent.change(textarea(), { target: { value: "waiting draft" } });

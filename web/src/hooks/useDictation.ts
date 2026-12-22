@@ -59,7 +59,7 @@ export function useDictation(
   const placed = useRef<Placed>({ before: "", draft: "", after: "" });
   // The recording or final text still waited for. Anything that answers for an earlier one is dropped.
   const attempt = useRef<object | null>(null);
-  /** It got no sound, and Try again would record: its words are still to come, for `unfinished`. */
+  /** It failed without a sound, and Try again would record: its words are still to come, for `unfinished`. */
   const unheard = useRef(false);
   const final = useRef(false);
   /** The hints of the last start, for another one. */
@@ -175,13 +175,14 @@ export function useDictation(
     enter("idle");
   };
 
-  const stop = () => {
+  const stop = (byItself = false) => {
     // It can end by itself just before a press.
     if (now.current === "idle" || now.current === "finishing") return;
     // The recorder stays until the final text is in, so a cancel meanwhile still stops it sending.
     transcribe.current = recorder.current?.stop() ?? null;
     if (transcribe.current) return void finish();
     forget();
+    unheard.current = byItself;
     enter("idle");
     setProblem({ text: NOTHING_HEARD, retry: true, anew: true });
   };
@@ -201,7 +202,7 @@ export function useDictation(
     try {
       const opened = await startRecorder(
         { hints: words, policy, signal: abort.signal },
-        { onDraft: put, onSilent: setSilent, onEnded: stop },
+        { onDraft: put, onSilent: setSilent, onEnded: () => stop(true) },
       );
       if (attempt.current !== mine) return opened.cancel();
       recorder.current = opened;
@@ -243,7 +244,7 @@ export function useDictation(
     /** Whether the last recording's final text is in; `finishing` may never have rendered. */
     final,
     start: (words = hints) => begin(words),
-    stop,
+    stop: () => stop(),
     /** Ends it and puts the text back as it was before. */
     cancel,
     retry: () => {

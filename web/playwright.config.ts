@@ -36,7 +36,10 @@ export default defineConfig({
       ? (["firefox", "webkit"] as const).map((browserName) => ({
           name: browserName,
           use: { browserName },
-          testMatch: `**/{plugin-page-links${browserName === "webkit" ? ",dictation-opening" : ""}}.spec.ts`,
+          testMatch: [
+            "**/plugin-page-links.spec.ts",
+            ...(browserName === "webkit" ? ["**/dictation-opening.spec.ts"] : []),
+          ],
         }))
       : []),
   ],
