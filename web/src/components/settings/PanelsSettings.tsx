@@ -7,7 +7,7 @@ export function PanelsSettings() {
   const { settings, update } = useWebSettings();
 
   return (
-    <div className={CARD}>
+    <div className={`${CARD} overflow-hidden`}>
       <ToggleRow
         label="Edit project text files"
         description="Allow editing existing UTF-8 text files in the Files pane. Saves refuse changes made on disk since opening."

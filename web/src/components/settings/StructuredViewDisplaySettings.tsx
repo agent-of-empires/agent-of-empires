@@ -33,7 +33,7 @@ export function StructuredViewDisplaySettings() {
   return (
     <div>
       <h3 className={CAPTION}>Conversation display</h3>
-      <div className={`${CARD} ${ROWS}`}>
+      <div className={`${CARD} ${ROWS} overflow-hidden`}>
         <div className="py-3">
           <FontSizeControl
             label="Mobile font size"

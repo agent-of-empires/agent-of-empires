@@ -910,7 +910,7 @@ export function SettingsView({
             </div>
             <SettingsGroup title="Diff">
               {settings ? (
-                <div className={CARD}>
+                <div className={`${CARD} overflow-hidden`}>
                   <DiffSettings />
                 </div>
               ) : (

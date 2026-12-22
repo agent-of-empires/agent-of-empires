@@ -1,7 +1,7 @@
 // Settings layout at 1440px: untitled content keeps the page's 760px, a titled section is two columns (240px heading,
 // 640px rows) 920px wide, and with a mouse the config key never adds a line to a row, yet always has room to show its
-// copy button. Across 768px, focus on the Back that closes Settings moves to the other layout's Back. jsdom can't lay
-// out, so this spec measures in a browser.
+// copy button. Across 768px, focus on the Back that closes Settings moves to the other layout's Back. On a phone a
+// switch takes taps 44px tall. jsdom can't lay out, so this spec measures in a browser.
 
 import { test, expect } from "./helpers/mockedTest";
 import { mockSettingsApis } from "./helpers/apiMocks";
@@ -135,4 +135,17 @@ test("with a mouse a focused copy button shows whole where its line leaves under
     return btn.parentElement!.contains(document.elementFromPoint(r.left + 1, r.top + r.height / 2));
   });
   expect(underEdge).toBe(false);
+});
+
+test("on a phone a switch takes taps 8px above and below its 26px track", async ({ page }) => {
+  await page.setViewportSize({ width: 375, height: 812 });
+  await open(page, "defaults", "Start in Yolo mode");
+  const b = await box(row(page, "session.yolo_mode_default").getByRole("switch"));
+  for (const y of [b.y - 8, b.y + b.height + 8]) {
+    const hit = await page.evaluate(
+      ([x, y]) => document.elementFromPoint(x, y)?.closest("[role=switch]") != null,
+      [b.x + b.width / 2, y],
+    );
+    expect(hit, `tap at y=${y}`).toBe(true);
+  }
 });

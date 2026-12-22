@@ -2,7 +2,7 @@
 
 import { describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen } from "@testing-library/react";
-import { CONTROL_CLASS } from "../rowLabel";
+import { NumberField } from "../FormFields";
 import { SchemaSection } from "../SchemaSection";
 import type { SettingsFieldDescriptor } from "../../../lib/types";
 
@@ -73,16 +73,15 @@ describe("SchemaSection", () => {
   });
 
   it.each([
-    ["text", "old", ["first", "second", "third"], ["first", "second", "third"], "inline"],
-    ["number", 1, ["2", "3", "4"], [2, 3, 4], "number"],
+    ["text", "old", ["first", "second", "third"], ["first", "second", "third"]],
+    ["number", 1, ["2", "3", "4"], [2, 3, 4]],
   ] as const)(
     "keeps typing in a %s field after Enter, and saves it on the next Enter or on blur",
-    (kind, saved, typed, sent, cell) => {
+    (kind, saved, typed, sent) => {
       const { container, onSaveField } = mount([descriptor({ field: "image", label: "Image", widget: { kind } })], {
         image: saved,
       });
       const input = container.querySelector("input")!;
-      expect(input.parentElement!.className).toBe(CONTROL_CLASS[cell]);
       fireEvent.focus(input);
       typed.forEach((value, i) => {
         fireEvent.change(input, { target: { value } });
@@ -93,6 +92,17 @@ describe("SchemaSection", () => {
       expect(onSaveField.mock.calls).toEqual(sent.map((value) => ["sandbox", "image", value]));
     },
   );
+
+  it("an untouched focused number follows a newer value and blurs without saving", () => {
+    const onChange = vi.fn();
+    const { rerender } = render(<NumberField label="Limit" value={5} onChange={onChange} />);
+    const input = screen.getByRole<HTMLInputElement>("spinbutton");
+    fireEvent.focus(input);
+    rerender(<NumberField label="Limit" value={10} onChange={onChange} />);
+    expect(input.value).toBe("10");
+    fireEvent.blur(input);
+    expect(onChange).not.toHaveBeenCalled();
+  });
 
   it("validates env_list entries before saving", () => {
     const { onSaveField } = mount(

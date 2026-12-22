@@ -33,7 +33,8 @@ function FieldShell({
   );
 }
 
-/** Edits a local draft from focus or typing until it commits, so typing never fights the saved value. */
+/** A local draft from the first keystroke until it commits, so typing never fights the saved value. Until then
+ *  it follows the saved value, focused or not, and commits nothing: a stale draft never overwrites a newer value. */
 function useDraft(value: string, onCommit: (draft: string) => void) {
   const [local, setLocal] = useState(value);
   const [editing, setEditing] = useState(false);
@@ -41,7 +42,7 @@ function useDraft(value: string, onCommit: (draft: string) => void) {
   if (!editing && local !== value) setLocal(value);
 
   const commit = () => {
-    onCommit(local);
+    if (editing) onCommit(local);
     setEditing(false);
   };
   return {
@@ -52,7 +53,6 @@ function useDraft(value: string, onCommit: (draft: string) => void) {
         setLocal(e.target.value);
         setEditing(true);
       },
-      onFocus: () => setEditing(true),
       onBlur: commit,
     },
   };
@@ -137,8 +137,9 @@ export function ToggleField({
       disabled={disabled}
       {...(row ? rowInputProps(row) : { "aria-label": label })}
       onClick={() => onChange(!checked)}
-      // iOS's switch proportions: a 51 by 31 track with a 27 knob, scaled to the row.
-      className={`relative inline-flex h-[26px] w-[44px] shrink-0 items-center rounded-full transition-colors duration-200 cursor-pointer disabled:cursor-not-allowed disabled:opacity-50 ${checked ? "bg-brand-600" : "bg-surface-600"}`}
+      // iOS's switch proportions: a 51 by 31 track with a 27 knob, scaled to the row. The `before` box takes taps
+      // 9px above and below, a 44px target.
+      className={`relative inline-flex before:absolute before:inset-x-0 before:-inset-y-[9px] before:content-[''] h-[26px] w-[44px] shrink-0 items-center rounded-full transition-colors duration-200 cursor-pointer disabled:cursor-not-allowed disabled:opacity-50 ${checked ? "bg-brand-600" : "bg-surface-600"}`}
     >
       <span
         className={`inline-block h-[22px] w-[22px] rounded-full bg-white shadow-(--bubble-shadow) transition-transform duration-200 ${checked ? "translate-x-[20px]" : "translate-x-[2px]"}`}
@@ -190,10 +191,7 @@ export function TextField({
           draft.props.onChange(e);
           onDraft(e.target.value);
         },
-        onFocus: () => {
-          draft.props.onFocus();
-          onDraft(draft.props.value);
-        },
+        onFocus: () => onDraft(draft.props.value),
       }
     : draft.props;
 
