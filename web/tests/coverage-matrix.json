@@ -7112,18 +7112,6 @@
       "components": ["web/src/components/acp/StructuredView.tsx", "web/src/components/acp/SessionBanners.tsx"]
     },
     {
-      "id": "onboarding.settings-tab-intros",
-      "kind": "vitest",
-      "risk": "low",
-      "specs": ["src/lib/__tests__/webUiSync.test.ts"],
-      "components": [
-        "web/src/components/settings/SettingsIntro.tsx",
-        "web/src/components/SettingsView.tsx",
-        "web/src/lib/settingsIntros.ts",
-        "web/src/lib/webUiSync.ts"
-      ]
-    },
-    {
       "id": "onboarding.first-run",
       "kind": "mocked-playwright",
       "risk": "medium",

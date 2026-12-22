@@ -43,15 +43,6 @@ import { PanelsSettings } from "./settings/PanelsSettings";
 import { TelemetrySettings } from "./settings/TelemetrySettings";
 import { CityHallSettings } from "./settings/CityHallSettings";
 import { PluginsSettings } from "./settings/PluginsSettings";
-import { SettingsIntro, SettingsIntroReopen } from "./settings/SettingsIntro";
-import { isWebUiStateHydrated, onWebUiStateHydrated } from "../lib/webUiHydration";
-import {
-  SETTINGS_INTRO_IDS,
-  foldSettingsIntro,
-  isSettingsIntroFolded,
-  isSettingsIntroId,
-  type SettingsIntroId,
-} from "../lib/settingsIntros";
 import { PluginSettingsSection } from "./settings/PluginSettingsSections";
 import { LogsSettings } from "./settings/LogsSettings";
 import { LiveDebugSetting } from "./settings/LiveDebugSetting";
@@ -258,8 +249,6 @@ function PluginHeading({ name, onClose }: { name: string; onClose?: () => void }
     </div>
   );
 }
-
-const storedIntroFolds = () => new Set(SETTINGS_INTRO_IDS.filter(isSettingsIntroFolded));
 
 export function SettingsView({
   banner,
@@ -510,38 +499,6 @@ export function SettingsView({
   }
 
   const defaultProfile = profiles.find((p) => p.is_default)?.name ?? "default";
-
-  // Reopening with "About" is local to this visit; "Got it" folds it again.
-  const [foldedIntros, setFoldedIntros] = useState<ReadonlySet<SettingsIntroId>>(storedIntroFolds);
-  // Until hydration settles, a new Device would show an intro the Daemon has folded.
-  const [introsKnown, setIntrosKnown] = useState(isWebUiStateHydrated);
-  // Intros the user acted on this visit; the Daemon's folds arriving late must not undo that.
-  const touchedIntros = useRef(new Set<SettingsIntroId>());
-  const foldIntro = (id: SettingsIntroId) => {
-    touchedIntros.current.add(id);
-    foldSettingsIntro(id, readOnly);
-    setFoldedIntros((prev) => new Set(prev).add(id));
-  };
-  const reopenIntro = (id: SettingsIntroId) => {
-    touchedIntros.current.add(id);
-    setFoldedIntros((prev) => new Set([...prev].filter((f) => f !== id)));
-  };
-  // A Device landing straight on Settings can mount before the Daemon's folds arrive.
-  useEffect(
-    () =>
-      onWebUiStateHydrated(() => {
-        setIntrosKnown(true);
-        setFoldedIntros((current) => {
-          const next = storedIntroFolds();
-          for (const id of touchedIntros.current) {
-            if (current.has(id)) next.add(id);
-            else next.delete(id);
-          }
-          return next;
-        });
-      }),
-    [],
-  );
 
   const handleSetDefault = async (name: string) => {
     const ok = await setDefaultProfile(name);
@@ -1105,17 +1062,10 @@ export function SettingsView({
     profiles: profiles.length > 0 ? String(profiles.length) : undefined,
     devices: deviceCount === null ? undefined : String(deviceCount),
   };
-  // Intro ids are synced fold keys named after the tabs that first had them.
-  const introTab = ({ worktrees: "worktree", defaults: "structured-view" } as Partial<Record<TabId, string>>)[
-    activeTab
-  ];
-  const introCandidate = introTab ?? activeTab;
-  const introId = introsKnown && pluginId === null && isSettingsIntroId(introCandidate) ? introCandidate : null;
-  const introFolded = introId !== null && foldedIntros.has(introId);
   const showProfilePicker = !cityhall && profileScopedTabs.includes(activeTab);
   const showEveryProfile = !cityhall && showsEveryProfile(searchSchema, activeTab);
   const allWeb = allWebOnly(searchSchema, activeTab);
-  const pageIntro = settingsPage(activeTab).intro;
+  const pageIntro = pluginId === null ? settingsPage(activeTab).intro : undefined;
 
   return (
     // On a wide screen the nav and the page share the canvas; each section is one card of rows.
@@ -1241,7 +1191,6 @@ export function SettingsView({
                 ) : (
                   <h2 className="max-md:hidden text-lg font-semibold text-text-primary">{currentTabLabel}</h2>
                 )}
-                {introId && introFolded && <SettingsIntroReopen onReopen={() => reopenIntro(introId)} />}
               </div>
               {showProfilePicker && (
                 <div data-testid="settings-profile-picker">
@@ -1266,8 +1215,6 @@ export function SettingsView({
               )}
             </div>
             {pageIntro && <p className="-mt-3 text-[13.5px] leading-normal text-text-secondary">{pageIntro}</p>}
-
-            {introId && !introFolded && <SettingsIntro key={introId} id={introId} onFold={() => foldIntro(introId)} />}
             {/* Keying on tab + profileEpoch remounts the content subtree on a
                 tab switch or a user-initiated profile switch, which resets every
                 component-local <CollapsibleSection> "Advanced" fold back to
