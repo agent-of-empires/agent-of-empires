@@ -2436,6 +2436,10 @@ const stringList = (value: unknown) => (Array.isArray(value) ? value : []);
 
 type QueueWriteOutcome = "accepted" | "refused" | "unconfirmed";
 
+/** The Daemon's own word that a removal changed nothing. A 500 without it can come from a proxy, with the request still running. */
+const removalNotSaved = (response: Response) =>
+  response.status === 500 && response.headers.get("AoE-Error-Code") === "queue_clear_not_saved";
+
 async function queueWrite<T>(
   sessionId: string,
   init: RequestInit,
@@ -2445,10 +2449,7 @@ async function queueWrite<T>(
     const response = await fetch(queuePath(sessionId), init);
     const result = read(response);
     if (result !== undefined) return await result;
-    if (
-      (response.status >= 400 && response.status < 500 && response.status !== 408) ||
-      (response.status === 500 && response.headers.get("AoE-Error-Code") === "queue_clear_not_saved")
-    ) {
+    if ((response.status >= 400 && response.status < 500 && response.status !== 408) || removalNotSaved(response)) {
       return "refused";
     }
   } catch {
@@ -2538,7 +2539,7 @@ export async function removeServerQueuedPrompt(
     }
     if (response.status === 401 || response.status === 403) return "refused";
     // A proxy that gave up on the Daemon, or a write the Daemon could not confirm.
-    if (response.status === 408 || response.status > 500) return "unanswered";
+    if (response.status === 408 || (response.status >= 500 && !removalNotSaved(response))) return "unanswered";
     return response.status === 404 ? "gone" : "failed";
   } catch {
     return "unanswered";

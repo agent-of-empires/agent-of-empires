@@ -1061,13 +1061,15 @@ describe("removeServerQueuedPrompt", () => {
     const remove = () => api.removeServerQueuedPrompt("s1", "q1");
     fetchSpy.mockResolvedValueOnce(new Response("queued prompt not found", { status: 404 }));
     expect(await remove()).toBe("gone");
-    fetchSpy.mockResolvedValueOnce(new Response("not saved", { status: 500 }));
+    fetchSpy.mockResolvedValueOnce(
+      new Response("not saved", { status: 500, headers: { "AoE-Error-Code": "queue_clear_not_saved" } }),
+    );
     expect(await remove()).toBe("failed");
     fetchSpy.mockResolvedValueOnce(new Response("read-only", { status: 403 }));
     expect(await remove()).toBe("refused");
     fetchSpy.mockRejectedValueOnce(new TypeError("offline"));
     expect(await remove()).toBe("unanswered");
-    for (const status of [408, 502, 503, 504]) {
+    for (const status of [408, 500, 502, 503, 504]) {
       fetchSpy.mockResolvedValueOnce(new Response("gave up", { status }));
       expect(await remove()).toBe("unanswered");
     }
