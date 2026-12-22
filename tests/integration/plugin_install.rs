@@ -1331,9 +1331,11 @@ async fn unchanged_sources_repair_missing_or_stale_approval() {
             install::update_clean(&id).await.unwrap(),
             install::UpdateOutcome::Skipped { .. }
         ));
-        for fingerprint in [None, Some("stale".to_string())] {
+        // Everything but the edits: the token a preview gave before the worker was edited.
+        let before_edit = fingerprint.rsplit_once('|').unwrap().0.to_string();
+        for stale in [None, Some(before_edit)] {
             assert!(
-                install::apply_update(&id, fingerprint, true, install::OperationLog::Inherit,)
+                install::apply_update(&id, stale, true, install::OperationLog::Inherit,)
                     .await
                     .is_err()
             );

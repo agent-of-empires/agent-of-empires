@@ -1457,12 +1457,12 @@ async fn prepare_update(
                 super::registry::grant_covers(grant, manifest, hash, &installed_dir)
             })
         });
-        let replaced_files = prior_grant
+        let (replaced_files, replaced_digests) = prior_grant
             .as_ref()
             .zip(installed.as_ref())
             .map(|(grant, (manifest, _))| {
                 let now = super::run_files::read(&installed_dir, manifest).unwrap_or_default();
-                super::run_files::changed(&grant.run_files, &now)
+                (super::run_files::changed(&grant.run_files, &now), now)
             })
             .unwrap_or_default();
         let prior_grant = prior_grant.filter(|_| grant_valid);
@@ -1515,12 +1515,17 @@ async fn prepare_update(
                 prior_policy.as_deref(),
             )
         });
-        let fingerprint = fingerprint(
+        let mut fingerprint = fingerprint(
             &fetched.tree_hash,
             fetched.asset_sha256.as_deref(),
             trust,
             env_policy.as_deref(),
         );
+        // An edit after the preview needs a new one, which names the files it would discard.
+        if !replaced_files.is_empty() {
+            let edits = PluginManifest::hash_bytes(format!("{replaced_digests:?}").as_bytes());
+            fingerprint = format!("{fingerprint}|{edits}");
+        }
 
         let prior_caps: BTreeSet<&str> = prior_grant
             .as_ref()

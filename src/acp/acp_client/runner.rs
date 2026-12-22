@@ -363,11 +363,13 @@ pub(super) async fn spawn_runner_detached(
     super::spawn::prepend_to_configured_path(&mut host_environment, &extra_path_dirs);
 
     if let Some(proxy) = &config.proxy {
-        let id = proxy.plugin_id.clone();
-        tokio::task::spawn_blocking(move || crate::plugin::run_files::check_approved(&id))
-            .await
-            .map_err(|e| AcpError::Spawn(format!("plugin check: {e}")))?
-            .map_err(|e| AcpError::Spawn(format!("{e:#}")))?;
+        let (id, command) = (proxy.plugin_id.clone(), proxy.command.clone());
+        tokio::task::spawn_blocking(move || {
+            crate::plugin::run_files::check_approved_proxy(&id, &command)
+        })
+        .await
+        .map_err(|e| AcpError::Spawn(format!("plugin check: {e}")))?
+        .map_err(|e| AcpError::Spawn(format!("{e:#}")))?;
     }
     let launch_config = if config.proxy.is_some() {
         Some(write_proxy_launch_config(config, &session_id)?)

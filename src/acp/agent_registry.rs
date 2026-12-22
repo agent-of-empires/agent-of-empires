@@ -288,11 +288,7 @@ impl AgentRegistry {
                 continue;
             }
             let replaced: Vec<String> = if crate::plugin::bundled_agents::contains(tool) {
-                self.agents
-                    .values()
-                    .filter(|builtin| builtin.paired_tool.as_deref() == Some(*tool))
-                    .map(|builtin| builtin.id.clone())
-                    .collect()
+                self.paired_ids(tool)
             } else {
                 Vec::new()
             };
@@ -342,13 +338,24 @@ impl AgentRegistry {
         for plugin in plugins.edited() {
             for entry in &plugin.manifest.agent_integrations {
                 if let Some(acp) = &entry.acp {
-                    if acp_declaration_applies(plugin, entry) {
+                    let replaced = self.paired_ids(&entry.tool);
+                    if acp_declaration_applies(plugin, entry)
+                        && collision(&acp.id, &acp.aliases, &replaced).is_none()
+                    {
                         let error = "a file it runs changed since it was approved";
                         self.refuse_takeover(plugin, &entry.tool, acp, error);
                     }
                 }
             }
         }
+    }
+
+    fn paired_ids(&self, tool: &str) -> Vec<String> {
+        self.agents
+            .values()
+            .filter(|agent| agent.paired_tool.as_deref() == Some(tool))
+            .map(|agent| agent.id.clone())
+            .collect()
     }
 
     /// An approved takeover that refuses on failure must not fall back to the bundled adapter
@@ -859,23 +866,50 @@ mod tests {
         let _home = crate::session::test_support::isolate_app_dir();
         let plugins = crate::plugin::plugins_dir().unwrap();
         let dir = plugin_dir(&plugins, "aoe.claude");
-        // The loader rejects a manifest that forwards a reserved variable.
-        let manifest =
-            acp_manifest("aoe.claude", "claude", "claude", &[]).replace(", \"LD_PRELOAD\"", "");
-        crate::session::test_support::install_agent_plugin("aoe.claude", &manifest);
+        let index = plugins.join("featured.toml");
+        let _index = crate::session::test_support::EnvGuard::set(&[(
+            "AOE_FEATURED_INDEX_PATH",
+            index.as_os_str(),
+        )]);
         let session = crate::session::config::SessionConfig::default();
         let resolve = |name: &str| {
             AgentRegistry::with_snapshot(&crate::plugin::registry()).resolve_spec(name, &session)
         };
-        assert!(resolve("claude").unwrap().unwrap().proxy.is_some());
+        // A featured plugin loses its pin with the edit. One that claims another built-in's name
+        // never replaced the adapter, so its edit changes nothing.
+        for (featured, aliases) in [(false, &[][..]), (true, &[]), (false, &["codex"])] {
+            let approved = aliases.is_empty();
+            std::fs::write(dir.join("bin/proxy"), "").unwrap();
+            // The loader rejects a manifest that forwards a reserved variable.
+            let manifest = acp_manifest("aoe.claude", "claude", "claude", aliases)
+                .replace(", \"LD_PRELOAD\"", "");
+            std::fs::write(dir.join("aoe-plugin.toml"), &manifest).unwrap();
+            let hash = aoe_plugin_api::integrity::tree_hash(&dir).unwrap();
+            std::fs::write(
+                &index,
+                format!("[plugins.\"aoe.claude\"]\nsource = \"gh:acme/claude\"\nversions = {{ \"1.0.0\" = \"{hash}\" }}\n"),
+            )
+            .unwrap();
+            crate::session::test_support::install_agent_plugin("aoe.claude", &manifest);
+            crate::session::update_config(|config| {
+                config.plugins.get_mut("aoe.claude").unwrap().dev = !featured;
+            })
+            .unwrap();
+            crate::plugin::reload_registry();
+            let proxy = resolve("claude").unwrap().unwrap().proxy;
+            assert_eq!(proxy.is_some(), approved, "{featured} {aliases:?}");
+            if let Some(proxy) = proxy {
+                use crate::plugin::run_files::check_approved_proxy;
+                check_approved_proxy("aoe.claude", &proxy.command).unwrap();
+                assert!(check_approved_proxy("aoe.claude", "/bin/false").is_err());
+            }
 
-        std::fs::write(dir.join("bin/proxy"), "edited").unwrap();
-        crate::plugin::reload_registry();
-        for name in ["claude", "claude-code"] {
-            assert!(
-                resolve(name).unwrap_err().contains("changed since"),
-                "{name}"
-            );
+            std::fs::write(dir.join("bin/proxy"), "edited").unwrap();
+            crate::plugin::reload_registry();
+            for name in ["claude", "claude-code"] {
+                let refused = resolve(name).is_err_and(|error| error.contains("changed since"));
+                assert_eq!(refused, approved, "{name} {featured} {aliases:?}");
+            }
         }
     }
 

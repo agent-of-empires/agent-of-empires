@@ -1,6 +1,6 @@
 //! Plugin registry: the compiled-in first-party plugins, the externally
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -84,6 +84,7 @@ pub fn is_builtin_id(id: &str) -> bool {
     })
 }
 
+#[derive(Clone)]
 pub struct LoadedPlugin {
     pub manifest: PluginManifest,
     pub enabled: bool,
@@ -195,8 +196,9 @@ type FolderListing = std::sync::OnceLock<Option<Arc<PageFolder>>>;
 
 pub struct PluginRegistry {
     plugins: Vec<LoadedPlugin>,
-    /// Approved plugins that are inactive only because a file they run changed.
-    edited: HashSet<String>,
+    /// Approved plugins that are inactive only because a file they run changed. A featured one
+    /// may be here alone: the edit also cost it the pin its reserved name needs.
+    edited: Vec<LoadedPlugin>,
     load_errors: Vec<String>,
     /// The hash of each page's file, by page URL.
     page_revisions: HashMap<String, String>,
@@ -223,7 +225,7 @@ impl PluginRegistry {
     pub fn from_test_plugins(plugins: Vec<LoadedPlugin>) -> Self {
         Self {
             plugins,
-            edited: HashSet::new(),
+            edited: Vec::new(),
             load_errors: Vec::new(),
             page_revisions: HashMap::new(),
             page_folders: Default::default(),
@@ -265,16 +267,17 @@ impl PluginRegistry {
             load_errors.push(format!("reading featured plugin index: {e:#}"));
             FeaturedIndex::default()
         });
-        load_external(config, &featured, &mut plugins, &mut load_errors);
+        let unpinned = load_external(config, &featured, &mut plugins, &mut load_errors);
 
         let edited = plugins
             .iter()
+            .chain(&unpinned)
             .filter(|p| p.needs_reapproval())
             .filter(|p| {
                 let grant = config.plugins.get(p.id()).and_then(|c| c.grant.as_ref());
                 grant.is_some_and(|g| covers_manifest(g, &p.manifest, &p.manifest_hash))
             })
-            .map(|p| p.id().to_string())
+            .cloned()
             .collect();
         let mut registry = Self {
             edited,
@@ -326,11 +329,9 @@ impl PluginRegistry {
     /// Enabled, approved plugins that only an edited file they run keeps inactive.
     pub fn edited(&self) -> impl Iterator<Item = &LoadedPlugin> {
         let held = super::remote_exposure();
-        self.plugins.iter().filter(move |p| {
-            p.enabled
-                && self.edited.contains(p.id())
-                && !(held && p.validation == ValidationState::Dev)
-        })
+        self.edited
+            .iter()
+            .filter(move |p| p.enabled && !(held && p.validation == ValidationState::Dev))
     }
 
     pub fn active(&self) -> impl Iterator<Item = &LoadedPlugin> {
@@ -405,25 +406,27 @@ fn validation_for(
     }
 }
 
+/// Returns the plugins it skipped because their reserved name has no matching pin.
 fn load_external(
     config: &Config,
     featured: &FeaturedIndex,
     plugins: &mut Vec<LoadedPlugin>,
     load_errors: &mut Vec<String>,
-) {
+) -> Vec<LoadedPlugin> {
+    let mut unpinned = Vec::new();
     let root = match super::plugins_dir() {
         Ok(root) => root,
         Err(e) => {
             load_errors.push(format!("cannot resolve plugins dir: {e}"));
-            return;
+            return unpinned;
         }
     };
     let entries = match std::fs::read_dir(&root) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return unpinned,
         Err(e) => {
             load_errors.push(format!("reading {}: {e}", root.display()));
-            return;
+            return unpinned;
         }
     };
 
@@ -473,16 +476,14 @@ fn load_external(
         let dev = plugin_config.is_some_and(|p| p.dev);
         let validation = validation_for(featured, &id, &dir, source.as_deref(), dev);
 
-        if manifest.id.is_reserved_namespace()
-            && !matches!(validation, ValidationState::Featured | ValidationState::Dev)
-        {
+        let skipped = manifest.id.is_reserved_namespace()
+            && !matches!(validation, ValidationState::Featured | ValidationState::Dev);
+        if skipped {
             load_errors.push(format!(
                 "plugin {id:?} at {} uses a reserved namespace and was skipped",
                 dir.display()
             ));
-            continue;
-        }
-        if is_builtin_id(&id) || plugins.iter().any(|p| p.id() == id) {
+        } else if is_builtin_id(&id) || plugins.iter().any(|p| p.id() == id) {
             load_errors.push(format!(
                 "plugin {id:?} at {} collides with an existing plugin id and was skipped",
                 dir.display()
@@ -497,7 +498,12 @@ fn load_external(
             .map(|g| grant_covers(g, &manifest, &manifest_hash, &dir))
             .unwrap_or(false);
 
-        plugins.push(LoadedPlugin {
+        let list = if skipped {
+            &mut unpinned
+        } else {
+            &mut *plugins
+        };
+        list.push(LoadedPlugin {
             manifest,
             enabled,
             trust: TrustLevel::Community,
@@ -508,6 +514,7 @@ fn load_external(
             granted,
         });
     }
+    unpinned
 }
 
 #[cfg(test)]

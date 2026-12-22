@@ -96,6 +96,28 @@ pub fn check_approved(id: &str) -> Result<()> {
     Ok(())
 }
 
+/// [`check_approved`] for an ACP proxy, whose path was resolved when the registry loaded: it must
+/// still be the file the approved manifest names.
+pub fn check_approved_proxy(id: &str, command: &str) -> Result<()> {
+    check_approved(id)?;
+    let dir = super::plugins_dir()?.join(id);
+    let manifest = super::install::installed_manifest(id).map(|(manifest, _)| manifest);
+    let current = manifest
+        .iter()
+        .flat_map(|m| &m.agent_integrations)
+        .any(|agent| {
+            let proxy = agent.acp.as_ref().map(|acp| dir.join(&acp.proxy.command));
+            proxy.is_some_and(|path| path.canonicalize().is_ok_and(|p| p == Path::new(command)))
+        });
+    if !current {
+        super::reload_registry_if_config_reads()?;
+        bail!(
+            "the proxy of plugin {id} was replaced while the session was starting; start it again"
+        );
+    }
+    Ok(())
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;

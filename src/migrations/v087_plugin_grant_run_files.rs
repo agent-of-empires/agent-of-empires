@@ -21,6 +21,14 @@ pub(crate) fn run_in(app_dir: &Path) -> Result<()> {
     if std::fs::read(&path).is_ok_and(|bytes| std::str::from_utf8(&bytes).is_err()) {
         return Ok(());
     }
+    // Recovery after a crash compares this plugin's entry with its journal, and a mismatch blocks
+    // every plugin. Left as it is, only this one needs a new approval.
+    let unsettled = std::fs::read(app_dir.join(".plugin-publication-active"))
+        .ok()
+        .and_then(|journal| serde_json::from_slice::<serde_json::Value>(&journal).ok());
+    let unsettled = unsettled
+        .as_ref()
+        .and_then(|journal| journal["id"].as_str());
     config_file::rewrite(&path, |doc| {
         let Some(plugins) = doc.get_mut("plugins").and_then(|p| p.as_table_mut()) else {
             return false;
@@ -30,7 +38,7 @@ pub(crate) fn run_in(app_dir: &Path) -> Result<()> {
             let Some(grant) = plugin.get_mut("grant").and_then(|g| g.as_table_mut()) else {
                 continue;
             };
-            if grant.contains_key("run_files") {
+            if grant.contains_key("run_files") || unsettled == Some(id.as_str()) {
                 continue;
             }
             let approved = grant.get("manifest_hash").and_then(|hash| hash.as_str());
@@ -80,6 +88,10 @@ mod tests {
         for (id, hash) in [
             ("acme.tool", PluginManifest::hash_bytes(MANIFEST.as_bytes())),
             ("acme.void", "sha256:older".to_string()),
+            (
+                "acme.unsettled",
+                PluginManifest::hash_bytes(MANIFEST.as_bytes()),
+            ),
         ] {
             let dir = app.path().join("plugins").join(id);
             std::fs::create_dir_all(dir.join("bin")).unwrap();
@@ -91,6 +103,8 @@ mod tests {
             );
         }
         std::fs::write(&config, text).unwrap();
+        let journal = app.path().join(".plugin-publication-active");
+        std::fs::write(journal, "{\"id\":\"acme.unsettled\"}\n").unwrap();
         let recorded = |id: &str| {
             let doc: toml::Table = std::fs::read_to_string(&config).unwrap().parse().unwrap();
             let files = doc["plugins"][id]["grant"].get("run_files")?;
@@ -101,6 +115,7 @@ mod tests {
         let today = PluginManifest::hash_bytes(b"today");
         assert_eq!(recorded("acme.tool"), Some(today.clone()));
         assert_eq!(recorded("acme.void"), None);
+        assert_eq!(recorded("acme.unsettled"), None);
 
         std::fs::write(app.path().join("plugins/acme.tool/bin/worker"), "later").unwrap();
         run_in(app.path()).unwrap();
