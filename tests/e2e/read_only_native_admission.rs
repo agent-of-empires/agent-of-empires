@@ -152,9 +152,20 @@ done
     assert_ne!(read_only.epoch, writable.epoch);
     assert_eq!(daemon_title(&daemon, &read_only.epoch, &id).await, fresh);
 
+    // Render after readiness, then span a normal two-second Serve probe cycle.
+    // This does not cover arbitrarily delayed retries.
     h.send_keys("Down");
-    h.assert_screen_contains("[ r Reconnect ]");
-    h.assert_screen_not_contains(fresh);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let mut observation = tokio::time::interval(Duration::from_millis(100));
+    loop {
+        observation.tick().await;
+        let screen = h.capture_screen();
+        assert!(screen.contains("[ r Reconnect ]"), "{screen}");
+        assert!(!screen.contains(fresh), "{screen}");
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+    }
     assert_eq!(panes(&h), before);
 
     h.send_keys("r");
@@ -171,7 +182,11 @@ done
     submit_rename(&h, "Forbidden Rename");
     h.wait_for("Could Not Rename");
     h.send_keys("Escape");
-    h.send_keys("Escape");
+    h.wait_for_absent("Could Not Rename", TIMEOUT);
+    if h.capture_screen().contains("Edit Session") {
+        h.send_keys("Escape");
+        h.wait_for_absent("Edit Session", TIMEOUT);
+    }
 
     h.send_keys(LIVE_KEY);
     h.wait_for("Live send failed");
