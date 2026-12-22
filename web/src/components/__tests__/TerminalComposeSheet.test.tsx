@@ -203,14 +203,14 @@ describe("TerminalComposeSheet", () => {
       return { levels: [], stop: () => async () => results.shift()!, cancel: () => {} };
     });
     const { text, type, onSubmit, unmount } = renderSheet("dictated");
-    const send = screen.getByRole<HTMLButtonElement>("button", { name: "Send" });
+    const send = () => screen.queryByRole<HTMLButtonElement>("button", { name: "Send" });
 
     fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
     const stop = await screen.findByRole("button", { name: "Stop dictating" });
     // An edit dictation takes back never reached the draft, so it can't make the draft look like another tab's.
     type("fix the work treex");
     fireEvent.click(stop);
-    expect(send.disabled).toBe(true);
+    expect(send()).toBeNull();
     fireEvent.keyDown(text, { key: "Enter", metaKey: true });
     expect(onSubmit).not.toHaveBeenCalled();
 
@@ -219,9 +219,26 @@ describe("TerminalComposeSheet", () => {
     expect(screen.queryByText("Draft kept until you reload")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Try again" }));
     await vi.waitFor(() => expect(text.value).toBe("fix the worktree"));
-    expect(send.disabled).toBe(false);
+    expect(send()!.disabled).toBe(false);
     unmount();
     expect(getComposeDraft("dictated")).toBe("fix the worktree");
+  });
+
+  it("the arrow sends the final text once it is in and closes, and a refused send keeps it", async () => {
+    vi.mocked(startRecorder).mockImplementation(async (_options, { onDraft }) => {
+      onDraft("fix the work tree");
+      return { levels: [], stop: () => async () => ({ ok: true, text: "fix the worktree" }), cancel: () => {} };
+    });
+    for (const taken of [false, true]) {
+      const { text, onSubmit, onClose, unmount } = renderSheet(`arrow-${taken}`, taken);
+      fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+      fireEvent.click(await screen.findByRole("button", { name: "Stop and send" }));
+      expect(onSubmit).not.toHaveBeenCalled();
+      await vi.waitFor(() => expect(onSubmit).toHaveBeenCalledExactlyOnceWith("fix the worktree"));
+      expect(onClose.mock.calls).toEqual(taken ? [[false]] : []);
+      expect(text.value).toBe("fix the worktree");
+      unmount();
+    }
   });
 
   it("after an edit around the draft Try again replaces only the draft, and an edit of the draft takes it away", async () => {

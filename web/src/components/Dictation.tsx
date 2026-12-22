@@ -1,8 +1,9 @@
-import { Suspense, lazy, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Suspense, lazy, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Mic, Square, X } from "lucide-react";
+import { ArrowUp, Mic, Square, X } from "lucide-react";
 import type { Dictation } from "../hooks/useDictation";
 import { useFocusTrap } from "../hooks/useFocusTrap";
+import { reportError } from "../lib/toastBus";
 import { BAR_MS, barCount, barHeight } from "../lib/waveform";
 import { CloseButton, Dialog, Spinner } from "./Dialog";
 
@@ -82,9 +83,37 @@ function Waveform({ levels, still }: { levels: Dictation["levels"]; still: boole
 const ROUND = `inline-flex h-8 w-8 max-md:h-11 max-md:w-11 shrink-0 cursor-pointer items-center justify-center rounded-full ${FOCUS}`;
 const QUIET = `${ROUND} text-text-secondary hover:bg-surface-700/50 hover:text-text-primary`;
 
-/** The microphone beside Send. While it listens it takes the whole row: cancel, the waveform, the time, stop. */
-export function DictationControls({ dictation }: { dictation: Dictation }) {
-  const { phase, status, silent, levels, start, stop, cancel, offered } = dictation;
+/**
+ * The microphone beside Send. While it listens it takes the whole row: cancel, the waveform, the time, stop, and with
+ * `onSend` an arrow in Send's place, which stops and sends once the final text is in the box.
+ */
+export function DictationControls({
+  dictation,
+  onSend,
+  sendLabel = "Stop and send",
+}: {
+  dictation: Dictation;
+  onSend?: () => void;
+  sendLabel?: string;
+}) {
+  const { phase, status, silent, levels, final, start, stop, cancel, offered } = dictation;
+  const sends = useRef(false);
+  const ended = useEffectEvent(() => {
+    const send = sends.current && final.current;
+    sends.current = false;
+    if (send) onSend?.();
+  });
+  useEffect(() => {
+    // The final text arrives long after the press, and a render before the box may be sent.
+    // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler
+    if (phase === "idle") ended();
+  }, [phase]);
+  useEffect(
+    () => () => {
+      if (sends.current) reportError("Dictated message not sent: its box closed before the last words were in.");
+    },
+    [],
+  );
   const root = useRef<HTMLDivElement>(null);
   const inside = useRef(false);
   // Its buttons change places; a keyboard user stays on the main one.
@@ -142,6 +171,20 @@ export function DictationControls({ dictation }: { dictation: Dictation }) {
               >
                 <Square className="h-3 w-3 max-md:h-3.5 max-md:w-3.5 fill-current" aria-hidden />
               </button>
+              {onSend && (
+                <button
+                  type="button"
+                  aria-label={sendLabel}
+                  title={sendLabel}
+                  onClick={() => {
+                    sends.current = true;
+                    stop();
+                  }}
+                  className={`${ROUND} bg-brand-600 text-text-on-brand hover:bg-brand-hover`}
+                >
+                  <ArrowUp className="h-4 w-4 max-md:h-5 max-md:w-5" aria-hidden />
+                </button>
+              )}
             </>
           ) : (
             <span data-main tabIndex={-1} className={ROUND}>

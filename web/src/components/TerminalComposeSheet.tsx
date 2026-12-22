@@ -238,13 +238,15 @@ export function TerminalComposeSheet({
                 {stored ? "Draft saved" : "Draft kept until you reload"}
               </span>
             )}
-            {!readOnly && !secretPrompt && <DictationControls dictation={dictation} />}
-            <SendButton
-              disabled={readOnly || dictation.busy || empty}
-              label="Send"
-              title="Send, Ctrl or Cmd+Enter"
-              onSend={() => deliver(false)}
-            />
+            {!readOnly && !secretPrompt && <DictationControls dictation={dictation} onSend={() => deliver(false)} />}
+            {!dictation.busy && (
+              <SendButton
+                disabled={readOnly || empty}
+                label="Send"
+                title="Send, Ctrl or Cmd+Enter"
+                onSend={() => deliver(false)}
+              />
+            )}
           </div>
         </div>
       </div>

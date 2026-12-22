@@ -30,8 +30,8 @@ export interface LiveText extends Placed {
 const whole = ({ before, draft, after }: Placed) => before + draft + after;
 
 /**
- * Writes what the user says into `box` at the caret, and never sends it. While `busy` the box must not be sent, since
- * the final text still replaces the draft.
+ * Writes what the user says into `box` at the caret; sending is the caller's. While `busy` the box must not be sent,
+ * since the final text still replaces the draft.
  */
 export function useDictation(
   box: DictationBox,
@@ -148,6 +148,11 @@ export function useDictation(
     const mine = (attempt.current = {});
     const result = await transcribe.current();
     if (attempt.current !== mine) return;
+    // First, as writing into the box can render at once: with "idle" the text is in.
+    if (result.ok && result.text) {
+      put(result.text);
+      final.current = true;
+    }
     enter("idle");
     if (!result.ok) {
       if (result.code === "speech_not_configured") {
@@ -158,9 +163,7 @@ export function useDictation(
       return;
     }
     forget();
-    if (!result.text) return setProblem({ text: NOTHING_HEARD, retry: false });
-    put(result.text);
-    final.current = true;
+    if (!result.text) setProblem({ text: NOTHING_HEARD, retry: false });
   };
 
   const cancel = () => {
@@ -173,6 +176,8 @@ export function useDictation(
   };
 
   const stop = () => {
+    // It can end by itself just before a press.
+    if (now.current === "idle" || now.current === "finishing") return;
     // The recorder stays until the final text is in, so a cancel meanwhile still stops it sending.
     transcribe.current = recorder.current?.stop() ?? null;
     if (transcribe.current) return void finish();

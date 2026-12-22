@@ -229,6 +229,7 @@ export function Composer(props: Props) {
   // A recalled message whose delivery went unconfirmed meanwhile is held and can't be saved: submitting leaves editing
   // and keeps the text as a draft.
   const recalledHeld = !clearing && queuedPrompts.some((p) => p.id === recall.recallId && p.held);
+  const recalledQueued = queuedPrompts.some((p) => p.id === recall.recallId && !p.held);
   // A touch keyboard's Enter adds a line, so there Send is what submits.
   const submitKey = isMobile ? "Send" : "Enter";
   const sendReason = offForClear
@@ -796,8 +797,14 @@ export function Composer(props: Props) {
                 )}
                 {/* The agent can still be stopped while dictating. */}
                 {turnActive && <StopButton />}
-                {dictating && <DictationControls dictation={dictation} />}
-                {turnActive ? (
+                {dictating && (
+                  <DictationControls
+                    dictation={dictation}
+                    onSend={offForClear || scheduled?.pending ? undefined : submitComposer}
+                    sendLabel={recalledQueued ? "Stop and save" : undefined}
+                  />
+                )}
+                {dictation.busy ? null : turnActive ? (
                   <QueueSendButton
                     connected={connected}
                     waitingFor={props.waitingFor}
