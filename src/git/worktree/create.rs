@@ -526,9 +526,7 @@ impl GitWorktree {
             .is_some_and(|branches| {
                 branches.filter_map(|b| b.ok()).any(|(b, _)| {
                     b.name()
-                        .ok()
-                        .flatten()
-                        .is_some_and(|name| name.ends_with(&suffix) || name == branch)
+                        .is_ok_and(|name| name.ends_with(&suffix) || name == branch)
                 })
             });
         if has_remote {
