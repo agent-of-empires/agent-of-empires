@@ -178,6 +178,23 @@ pub(crate) enum SessionRequest {
     SmartRename,
 }
 
+impl SessionRequest {
+    /// A click's request: it changes nothing, so however it fails there is no outcome to resolve.
+    fn changes_nothing(&self) -> bool {
+        matches!(
+            self,
+            Self::EnsureAgent {
+                only_if_running: true,
+                ..
+            } | Self::EnsureAuxiliary {
+                only_if_running: true,
+                adoption: None,
+                ..
+            }
+        )
+    }
+}
+
 pub(crate) enum SessionCommandOutcome {
     Trashed(MutationReceipt<crate::daemon::TrashOutcome>),
     Purged(MutationReceipt<crate::daemon::PurgeOutcome>),
@@ -473,8 +490,15 @@ impl CapturedRequest {
         assert!(self.reply.send(reply).is_ok());
     }
 
-    pub fn commit(self, cursor: RuntimeCursor) {
-        assert!(self.reply.send(Ok(CommandReply::Mutation(cursor))).is_ok());
+    /// Answer with a committed change, and with `refused` that what followed it was refused.
+    pub fn commit(self, cursor: RuntimeCursor, refused: bool) {
+        let reply = if refused {
+            let failure = CommandFailure::Rejected("refused".into());
+            CommandReply::CommittedFailure { cursor, failure }
+        } else {
+            CommandReply::Mutation(cursor)
+        };
+        assert!(self.reply.send(Ok(reply)).is_ok());
     }
 }
 
@@ -580,6 +604,14 @@ impl PendingCommand {
         self.terminal
             .as_ref()
             .is_some_and(|terminal| terminal.cancelled.load(Ordering::SeqCst))
+    }
+
+    /// The pane request waiting behind a superseded one, if `failure` is a known refusal: that is
+    /// about the pane left behind, not the next one.
+    fn successor(&mut self, failure: &CommandFailure) -> Option<Box<DeferredNativePreparation>> {
+        (self.superseded() && !matches!(failure, CommandFailure::Unknown(_)))
+            .then(|| self.deferred_native.take())
+            .flatten()
     }
 
     fn fail(&mut self, id: &str, failure: CommandFailure, errors: &mut Vec<SessionCommandError>) {
@@ -809,6 +841,10 @@ async fn run_queued_command(
         || grant.load(Ordering::SeqCst) == request.lease,
         NativeLease::is_valid,
     );
+    let changes_nothing = matches!(
+        &request.request,
+        CommandRequest::Session { request, .. } if request.changes_nothing()
+    );
     let result = if !allowed {
         Err(CommandFailure::Rejected(
             "Request not submitted: runtime permission changed or continuation was cancelled"
@@ -986,6 +1022,7 @@ async fn run_queued_command(
             },
         }
         .or_else(|error| match error {
+            error if changes_nothing => Err(CommandFailure::Rejected(error.to_string())),
             error @ crate::daemon::DaemonClientError::Committed { .. } => {
                 let message = error.to_string();
                 let crate::daemon::DaemonClientError::Committed { cursor, code, .. } = error else {
@@ -2367,10 +2404,8 @@ impl SessionFeed {
                     Ok(Err(error)) => {
                         if matches!(&error, CommandFailure::Unknown(_)) {
                             unknown_ids.push(id.clone());
-                        } else if pending.superseded() {
-                            // The refusal is about the pane left behind, not the next one.
-                            deferred.extend(pending.deferred_native.take().map(|child| (id.clone(), child)));
                         }
+                        deferred.extend(pending.successor(&error).map(|child| (id.clone(), child)));
                         pending.fail(id, error, &mut errors);
                         return false;
                     }
@@ -2407,6 +2442,7 @@ impl SessionFeed {
                         if matches!(&failure, CommandFailure::Unknown(_)) {
                             unknown_ids.push(id.clone());
                         }
+                        deferred.extend(pending.successor(&failure).map(|child| (id.clone(), child)));
                         pending.fail(id, failure, &mut errors);
                         return false;
                     }
@@ -3263,6 +3299,48 @@ mod tests {
             server.abort();
             let _ = server.await;
         }
+    }
+
+    #[tokio::test]
+    async fn a_failed_click_does_not_block_its_session() {
+        let app = axum::Router::new()
+            .fallback(|| async { axum::http::StatusCode::INTERNAL_SERVER_ERROR });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        for click in [true, false] {
+            for agent in [true, false] {
+                let (mut feed, requests) = feed_with_native_lane();
+                let initial = native_identity_snapshot(1);
+                feed.publish_for_test(SessionFeedResult::Snapshot(initial.clone()));
+                feed.mark_snapshot_applied(initial);
+                let writer = tokio::spawn(run_command_writer(
+                    crate::daemon::DaemonClient::new(&url, None).unwrap(),
+                    "test".into(),
+                    feed.grant.clone(),
+                    requests,
+                    None,
+                ));
+                let mut prepared = if agent {
+                    feed.ensure_agent("session".into(), None, click)
+                } else {
+                    let target = AuxiliaryTarget::Host { index: 0 };
+                    feed.ensure_auxiliary("session".into(), target, None, None, click)
+                }
+                .unwrap();
+                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    while prepared.result.try_recv().is_err() {
+                        feed.drain_command_errors();
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("the failure arrives");
+                assert_eq!(feed.can_submit("session"), click, "agent: {agent}");
+                writer.abort();
+            }
+        }
+        server.abort();
     }
 
     #[tokio::test]

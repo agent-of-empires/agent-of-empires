@@ -454,8 +454,13 @@ pub(super) async fn agent_target_response(
                 };
                 let input_pane = crate::tmux::Session::from_name(name)
                     .observe_input_pane(&pane.pane_id)
-                    .ok()
-                    .filter(|receipt| receipt.identity.pane_pid == pane.pane_pid);
+                    .and_then(|receipt| {
+                        anyhow::ensure!(
+                            receipt.identity.pane_pid == pane.pane_pid,
+                            crate::tmux::InputTargetChanged
+                        );
+                        Ok(receipt)
+                    });
                 (
                     name.to_owned(),
                     confirmed,
@@ -465,10 +470,15 @@ pub(super) async fn agent_target_response(
                 )
             })?
             .ok_or(AgentTargetUnavailable)?;
-        anyhow::ensure!(
-            !only_if_running || input_pane.is_some() || !crate::tmux::utils::pane_ended(&name),
-            AgentTargetUnavailable
-        );
+        let input_pane = match input_pane {
+            Err(error) if only_if_running => {
+                let ended = error.is::<crate::tmux::InputTargetChanged>()
+                    || crate::tmux::utils::pane_ended(&name);
+                anyhow::ensure!(!ended, AgentTargetUnavailable);
+                return Err(error);
+            }
+            observed => observed.ok(),
+        };
         native.adopt_agent_observation(
             &instance,
             crate::session::PaneObservation {

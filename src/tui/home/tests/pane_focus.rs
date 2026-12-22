@@ -186,7 +186,7 @@ fn input_typed_before_the_clicked_pane_is_ready_is_only_for_that_pane() {
 #[test]
 #[serial]
 fn a_click_in_the_other_pane_waits_for_the_first_request() {
-    for first_ended in [false, true] {
+    for answer in ["prepared", "refused", "started, then refused"] {
         let (mut env, _cache) = running_split(ViewMode::Structured);
         let view = &mut env.view;
         let mut sent = view.session_feed.capture_request_driver_for_test();
@@ -207,16 +207,16 @@ fn a_click_in_the_other_pane_waits_for_the_first_request() {
 
         let revision = view.session_feed.next_revision_for_test();
         let snapshot = daemon_snapshot(view, &id, "Idle");
-        if first_ended {
-            first.finish(Err("ended".into()));
-        } else {
-            let epoch = "test".into();
-            first.commit(crate::daemon::RuntimeCursor { epoch, revision });
+        let epoch = "test".into();
+        let cursor = crate::daemon::RuntimeCursor { epoch, revision };
+        match answer {
+            "refused" => first.finish(Err("ended".into())),
+            answer => first.commit(cursor, answer != "prepared"),
         }
         view.session_feed.publish_for_test(snapshot);
         view.apply_session_feed();
         assert!(matches!(
-            sent().expect("the last click goes out").request,
+            sent().expect(answer).request,
             SessionRequest::EnsureAgent {
                 only_if_running: true,
                 ..
