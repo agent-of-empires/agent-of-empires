@@ -138,14 +138,12 @@ pub fn revalidate_plugin_adapter(config: &mut super::SpawnConfig) {
         return;
     }
     let registry = crate::acp::agent_registry::AgentRegistry::with_defaults();
-    let Some(current) = registry.refresh_plugin_adapter(&mut config.spec) else {
+    // A dropped proxy stays dropped: only a launch still holding one takes the current one.
+    let Some(current) = registry.refresh_plugin_adapter(&mut config.spec, config.proxy.as_mut())
+    else {
         return;
     };
     config.adapter_compat.clone_from(&current.adapter);
-    if let Some(proxy) = config.proxy.as_mut() {
-        proxy.adapter.clone_from(&current.adapter);
-        proxy.compat.clone_from(&current.compat);
-    }
 }
 
 /// The adapter to install before this Session starts: missing or predating

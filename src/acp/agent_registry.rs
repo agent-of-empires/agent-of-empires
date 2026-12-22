@@ -410,14 +410,15 @@ impl AgentRegistry {
     }
 
     /// Move a captured plugin adapter launch to what its agent declares now: the adapter, its
-    /// arguments and its grant together, keeping arguments a command override put first.
-    /// Returns the row's proxy, whose compat the launch takes too. A row that is gone,
-    /// disabled or names another binary keeps the capture without a grant, so nothing
-    /// installs or runs it.
+    /// arguments, its grant and the launched proxy together, keeping arguments a command
+    /// override put first. Returns the row's proxy, whose compat the launch takes too. A row
+    /// that is gone, disabled or names another binary keeps the capture without a grant, so
+    /// nothing installs or runs it.
     pub fn refresh_plugin_adapter(
         &self,
         spec: &mut AgentSpec,
-    ) -> Option<&crate::acp::acp_client::ProxySpec> {
+        launched_proxy: Option<&mut ProxySpec>,
+    ) -> Option<&ProxySpec> {
         let captured = spec.plugin_adapter.as_mut()?;
         let current = self.agents.values().find_map(|agent| {
             let row = agent.spec.plugin_adapter.as_ref()?;
@@ -436,6 +437,9 @@ impl AgentRegistry {
         };
         spec.args = args;
         *captured = row.clone();
+        if let Some(launched) = launched_proxy {
+            launched.clone_from(proxy);
+        }
         Some(proxy)
     }
 
@@ -702,7 +706,7 @@ mod tests {
     #[test]
     fn plugin_adapter_carries_the_approved_digest_not_the_disk_one() {
         use crate::acp::adapter_lock::{inputs_digest, read_inputs};
-        use aoe_plugin_api::agent_integration::{AcpAdapter, AcpCompat};
+        use aoe_plugin_api::agent_integration::{AcpAdapter, AcpCompat, AcpFailurePolicy};
         let temp = tempfile::tempdir().unwrap();
         let dir = plugin_dir(temp.path(), "acme");
         std::fs::create_dir_all(dir.join("adapter")).unwrap();
@@ -710,10 +714,17 @@ mod tests {
         std::fs::write(dir.join("adapter/package-lock.json"), "{}").unwrap();
         let approved = inputs_digest(&read_inputs(&dir, "adapter").unwrap());
         std::fs::write(dir.join("adapter/package-lock.json"), "{\"changed\":1}").unwrap();
-        let updated = |grant: Option<&str>, pin: &str, package_dir: &str, args: &[&str]| {
+        std::fs::write(dir.join("bin/proxy-v2"), "").unwrap();
+        let updated = |grant: Option<&str>,
+                       pin: &str,
+                       package_dir: &str,
+                       args: &[&str],
+                       (proxy, policy): (&str, AcpFailurePolicy)| {
             let mut loaded = acp_plugin("acme.zeta", "zzzeta", "zeta-acp", &[], &dir);
             let acp = loaded.manifest.agent_integrations[0].acp.as_mut().unwrap();
             acp.adapter_args = args.iter().map(|arg| arg.to_string()).collect();
+            acp.proxy.command = proxy.into();
+            acp.failure_policy = policy;
             acp.compat = Some(AcpCompat {
                 expected_agent_name: None,
                 min_version: Some(pin.into()),
@@ -733,7 +744,8 @@ mod tests {
             }
             AgentRegistry::with_snapshot(&plugins)
         };
-        let registry = |grant: Option<&str>| updated(grant, "2.1.0", "adapter", &["--acp"]);
+        let first = ("bin/proxy", AcpFailurePolicy::Refuse);
+        let registry = |grant: Option<&str>| updated(grant, "2.1.0", "adapter", &["--acp"], first);
         let spec =
             |grant: Option<&str>| registry(grant).resolved("zeta-acp").cloned().unwrap().spec;
         let on_disk = inputs_digest(&read_inputs(&dir, "adapter").unwrap());
@@ -747,10 +759,28 @@ mod tests {
         // A command override's arguments come before the declared ones and stay.
         captured.args.insert(0, "--override".into());
         let mut launch = captured.clone();
-        let proxy = updated(Some("update"), "2.2.0", "adapter-v2", &["--acp", "--v2"])
-            .refresh_plugin_adapter(&mut launch)
-            .cloned()
+        let mut launched = registry(None).resolved("zeta-acp").cloned();
+        let launched = launched
+            .as_mut()
+            .and_then(|row| row.proxy.as_mut())
             .unwrap();
+        let next = ("bin/proxy-v2", AcpFailurePolicy::NeutralBoot);
+        let proxy = updated(
+            Some("update"),
+            "2.2.0",
+            "adapter-v2",
+            &["--acp", "--v2"],
+            next,
+        )
+        .refresh_plugin_adapter(&mut launch, Some(launched))
+        .cloned()
+        .unwrap();
+        // The launched proxy moves with its adapter.
+        assert!(launched.command.ends_with("acme/bin/proxy-v2"));
+        assert_eq!(
+            launched.failure_policy,
+            crate::acp::acp_client::ProxyFailurePolicy::NeutralBoot
+        );
         let update = launch.plugin_adapter.unwrap();
         assert_eq!(update.granted_digest.as_deref(), Some("update"));
         assert_eq!(
@@ -762,7 +792,7 @@ mod tests {
         assert_eq!(floor, Some(semver::Version::new(2, 2, 0)));
         let mut withdrawn = captured;
         assert!(registry(None)
-            .refresh_plugin_adapter(&mut withdrawn)
+            .refresh_plugin_adapter(&mut withdrawn, None)
             .is_some());
         assert_eq!(withdrawn.plugin_adapter.unwrap().granted_digest, None);
     }
