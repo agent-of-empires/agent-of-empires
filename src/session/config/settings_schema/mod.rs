@@ -218,6 +218,9 @@ pub enum ObjectFieldWidget {
 pub struct SelectOption {
     pub value: String,
     pub label: String,
+    /// What choosing this option does; lets a client draw it as a radio row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
 }
 
 impl SelectOption {
@@ -225,6 +228,14 @@ impl SelectOption {
         Self {
             value: value.to_string(),
             label: label.to_string(),
+            description: None,
+        }
+    }
+
+    pub fn described(value: &str, label: &str, description: &str) -> Self {
+        Self {
+            description: Some(description.to_string()),
+            ..Self::new(value, label)
         }
     }
 }

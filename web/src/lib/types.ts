@@ -648,10 +648,11 @@ export type QueueReasonWire = "turn_active" | "cancelling" | "compacting" | "wor
 
 // Settings schema mirrors `crate::session::config::settings_schema` (`GET /api/settings/schema`).
 
-/** `value` is written to disk; `label` is shown. */
+/** `value` is written to disk; `label` is shown; `description` says what the option does. */
 export interface SettingsSelectOption {
   value: string;
   label: string;
+  description?: string;
 }
 
 export type SettingsWidget =
