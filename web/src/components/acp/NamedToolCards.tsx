@@ -12,6 +12,7 @@ import {
   CalendarPlus,
   CalendarX,
   Clock,
+  Lightbulb,
   Plug,
   Search,
   Send,
@@ -202,6 +203,53 @@ export function classifyWorkflow(tool: ToolCall, profile: AgentProfile): boolean
     ""
   ).trim();
   return profile.special_titles.workflow_names.includes(title);
+}
+
+/** The advisor tool is a plain `other` call named `advisor`. */
+export function classifyAdvisor(tool: ToolCall): boolean {
+  if (tool.kind !== "other") return false;
+  const args = parseJsonObject(tool.args_preview);
+  const name = (
+    pickStr(args, "_aoe_raw_tool_name") ??
+    tool.raw_name ??
+    pickStr(args, "_aoe_title") ??
+    tool.name ??
+    ""
+  ).trim();
+  return name === "advisor";
+}
+
+/** What the API returns when it withholds the advisor's reply. */
+export const ADVISOR_REDACTED_TEXT = "Advisor guidance applied server-side.";
+
+export function AdvisorToolCard({ tool, result }: ToolCardProps) {
+  const status = statusFor(result);
+  const [open, setOpen] = useToolCardExpansion(status);
+  const output = result?.text ?? "";
+  const hidden = output === ADVISOR_REDACTED_TEXT;
+  return (
+    <CardChrome
+      status={status}
+      startedAt={tool.started_at}
+      endedAt={result?.at}
+      icon={<Lightbulb className={ICON} />}
+      label="Advisor"
+      primary=""
+      expanded={open}
+      onToggle={status === "err" || output ? () => setOpen((v) => !v) : undefined}
+      body={
+        <ToolErrorBody status={status} errorText={result?.text}>
+          {hidden ? (
+            <p className="border-t border-surface-800 px-3 py-2 text-xs md:text-meta italic text-text-secondary">
+              Reply hidden by the API
+            </p>
+          ) : (
+            output && status !== "err" && <ToolOutputBlock text={output} prose />
+          )}
+        </ToolErrorBody>
+      }
+    />
+  );
 }
 
 function lastEnd(agents: { endedAt: string | null }[]): string | undefined {

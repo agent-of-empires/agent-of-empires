@@ -25,6 +25,8 @@ import {
   SkillToolCard,
   PresentedToolCard,
   WorkflowToolCard,
+  AdvisorToolCard,
+  classifyAdvisor,
   classifySkill,
   classifyWorkflow,
 } from "./NamedToolCards";
@@ -82,6 +84,7 @@ function renderToolCard(tool: ToolCall, result: ActivityRow | undefined, profile
   if (memory.isMemory) return <MemoryCard tool={tool} result={result} hit={memory} />;
   const mcp = classifyMcp(tool, profile);
   if (mcp.isMcp) return <McpToolCard tool={tool} result={result} server={mcp.server} verb={mcp.verb} />;
+  if (classifyAdvisor(tool)) return <AdvisorToolCard tool={tool} result={result} />;
   if (profile.skills) {
     const skill = classifySkill(tool, profile);
     if (skill.isSkill) return <SkillToolCard tool={tool} result={result} skillName={skill.name} />;

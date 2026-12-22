@@ -932,6 +932,36 @@ describe("WorkflowToolCard", () => {
   });
 });
 
+describe("AdvisorToolCard", () => {
+  const advisor = makeToolCall({ id: "toolu_adv", name: "advisor", kind: "other", args_preview: "{}" });
+
+  it.each([
+    ["Advisor guidance applied server-side.", "Reply hidden by the API"],
+    ["Check the migration order first.", "Check the migration order first."],
+  ])("shows the reply %j as %j", (reply, shown) => {
+    const { text, toggle } = renderCard(advisor, makeCompletion({ text: reply }), { toolKey: "claude" });
+    expect(text()).toContain("Advisor");
+    toggle();
+    expect(text()).toContain(shown);
+    if (shown !== reply) expect(text()).not.toContain(reply);
+  });
+
+  it("keeps aoe bookkeeping keys out of a generic tool's input", () => {
+    const tool = makeToolCall({
+      name: "Frobnicate",
+      kind: "other",
+      args_preview: args({ _aoe_title: "Frobnicate", _aoe_started_at: "2026-01-01", real: "kept" }),
+    });
+    const { text, toggle } = renderCard(tool, makeCompletion({ text: "ok" }));
+    toggle();
+    expect(text()).toContain("kept");
+    expect(text()).not.toContain("_aoe_");
+    cleanup();
+    const bare = renderCard({ ...tool, args_preview: args({ _aoe_title: "Frobnicate" }) });
+    expect(bare.container.querySelector('[data-testid="tool-input"]')).toBeNull();
+  });
+});
+
 describe("HighlightedBlock stale-content transitions (#3974)", () => {
   afterEach(() => {
     vi.mocked(highlightSnippet).mockReset();
