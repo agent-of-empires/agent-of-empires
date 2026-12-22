@@ -34,7 +34,9 @@ import {
   getPendingSwitchAgent,
   subscribePendingSwitchAgent,
 } from "../../lib/switchAgentTrigger";
-import { DictationControls, DictationNotices, DictationText } from "../Dictation";
+import { DictationControls, DictationNotices } from "../Dictation";
+import { MessageField } from "../MessageField";
+import { MESSAGE_FRAME, messageFieldClass } from "../messageFieldClasses";
 import { PluginComposerActionRows, PluginComposerActions, PluginComposerStatus } from "../plugin/PluginSlots";
 import { composerDraftOperation, type ComposerDraftOperation } from "../plugin/composerDraftOperation";
 import {
@@ -529,11 +531,7 @@ export function Composer(props: Props) {
               e.preventDefault();
               submitComposer();
             }}
-            className={[
-              "group relative flex flex-col gap-2 rounded-xl border border-surface-700 bg-surface-850",
-              "shadow-[inset_0_1px_0_rgba(255,255,255,0.02)]",
-              "transition-colors duration-150",
-            ].join(" ")}
+            className={MESSAGE_FRAME}
           >
             {recall.recallInfo && (
               <div className="flex items-center justify-between gap-2 rounded-t-lg border-b border-surface-700 bg-surface-800 px-3 py-1.5 text-xs md:text-meta text-text-secondary">
@@ -566,7 +564,7 @@ export function Composer(props: Props) {
             </ComposerPrimitive.Unstable_TriggerPopover>
 
             {/* asChild: the default TextareaAutosize writes inline heights that override field-sizing. */}
-            <div className="relative flex flex-col">
+            <MessageField dictation={dictation} size="text-sm">
               <ComposerPrimitive.Input
                 asChild
                 ref={taRef}
@@ -632,17 +630,11 @@ export function Composer(props: Props) {
                   addFiles(files);
                 }}
                 autoFocus={!isMobile}
-                className={[
-                  "field-sizing-content min-h-[56px] max-h-[200px] resize-none bg-transparent",
-                  "px-4 pt-3 pb-1 text-sm leading-6 text-text-primary",
-                  "placeholder:text-text-dim focus:outline-none",
-                  dictation.busy ? "text-transparent!" : "",
-                ].join(" ")}
+                className={messageFieldClass(dictation.busy, "text-sm")}
               >
                 <textarea />
               </ComposerPrimitive.Input>
-              <DictationText dictation={dictation} className="px-4 pt-3 pb-1 text-sm leading-6 text-text-primary" />
-            </div>
+            </MessageField>
 
             <AttachmentChips
               attachments={attachments.supported}
