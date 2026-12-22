@@ -752,6 +752,11 @@ function QueuedPromptEditor({
       onBlur={(e) => {
         if (!e.currentTarget.contains(e.relatedTarget)) save();
       }}
+      onKeyDown={(e) => {
+        if (e.key !== "Escape") return;
+        e.preventDefault();
+        onCancel();
+      }}
     >
       <textarea
         ref={textarea}
@@ -763,9 +768,6 @@ function QueuedPromptEditor({
           if (e.key === "Enter" && !isImeComposing(e) && !e.shiftKey) {
             e.preventDefault();
             save();
-          } else if (e.key === "Escape") {
-            e.preventDefault();
-            onCancel();
           }
         }}
         rows={Math.min(6, Math.max(1, draft.split("\n").length))}
