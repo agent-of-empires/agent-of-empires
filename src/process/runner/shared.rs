@@ -112,7 +112,10 @@ pub(super) struct TurnSignals {
 }
 
 fn update_session(params: &serde_json::Value) -> Option<&str> {
-    params.get("sessionId").and_then(|id| id.as_str())
+    params
+        .get("sessionId")
+        .or_else(|| params.get(0))
+        .and_then(|id| id.as_str())
 }
 
 fn turn_signals(update: &serde_json::Value) -> Vec<TurnSignal> {
@@ -310,6 +313,45 @@ impl ControlChannel {
         frames
             .map(|f| (QueuedKind::TurnSignal, &f.wire, f.adapter_frames))
             .chain(completion.map(|wire| (QueuedKind::ReplayedCompletion, wire, 0)))
+    }
+
+    /// A queued signal frame a newer one replaces may be shed again, so at most one
+    /// per signal is protected.
+    fn unprotect_superseded(&mut self, latest: &[TurnSignal]) {
+        let in_flight = self.in_flight;
+        for frame in &mut self.queue {
+            let superseded = frame.kind == QueuedKind::TurnSignal
+                && in_flight != Some(frame.id)
+                && frame
+                    .turn_signals
+                    .as_ref()
+                    .is_some_and(|t| t.signals.iter().all(|s| latest.contains(s)));
+            if superseded {
+                frame.kind = QueuedKind::Notify;
+            }
+        }
+    }
+
+    /// Drops the copies an earlier attachment or turn left queued. `renumber` credits
+    /// their adapter frames to a marker, for a daemon already told to number them.
+    fn drop_replay_copies(&mut self, renumber: bool) {
+        let mut index = 0;
+        while index < self.queue.len() {
+            let frame = &self.queue[index];
+            let copy = matches!(
+                frame.kind,
+                QueuedKind::TurnSignal | QueuedKind::ReplayedCompletion
+            ) && frame.turn_signals.is_none()
+                && self.in_flight != Some(frame.id);
+            if !copy {
+                index += 1;
+                continue;
+            }
+            let dropped = self.remove_at(index);
+            if renumber && dropped.adapter_frames > 0 {
+                self.record_shed(index, dropped.scope, dropped.adapter_frames);
+            }
+        }
     }
 
     fn has_kept_frames(&self) -> bool {
@@ -878,6 +920,8 @@ impl RunnerShared {
                 return false;
             }
         };
+        // A turn signal waits for room, so the frame is counted on the first pass only.
+        let mut counted = false;
         loop {
             let space = self.control_space.notified();
             {
@@ -887,7 +931,7 @@ impl RunnerShared {
                         return false;
                     }
                 }
-                if adapter_frame {
+                if adapter_frame && !std::mem::replace(&mut counted, true) {
                     channel.adapter_frames += 1;
                     #[cfg(debug_assertions)]
                     if let Some(path) = std::env::var_os("AOE_E2E_ADAPTER_FRAMES_FILE") {
@@ -900,14 +944,18 @@ impl RunnerShared {
                 let turn_signals = signals
                     .as_ref()
                     .filter(|(session, _)| {
-                        channel
-                            .kept_turn
-                            .as_ref()
-                            .is_some_and(|kept| kept.session.as_deref() == Some(session))
+                        channel.last_prompt_completion.is_none()
+                            && channel
+                                .kept_turn
+                                .as_ref()
+                                .is_some_and(|kept| kept.session.as_deref() == Some(session))
                     })
                     .map(|(_, signals)| signals.clone());
-                let kind = match turn_signals {
-                    Some(_) => QueuedKind::TurnSignal,
+                let kind = match &turn_signals {
+                    Some(signals) => {
+                        channel.unprotect_superseded(&signals.signals);
+                        QueuedKind::TurnSignal
+                    }
                     None => kind,
                 };
                 if channel.make_room(wire.len()) {
@@ -978,6 +1026,8 @@ impl RunnerShared {
             let mut channel = self.control.lock().await;
             channel.active_attachment = Some(attachment_id);
             channel.session_announced = false;
+            // The new SessionReady counts what stays queued, so no marker is needed.
+            channel.drop_replay_copies(false);
             // Delivered before anything still queued, so they go back in front.
             let replay: Vec<_> = channel
                 .turn_replay()
@@ -1022,6 +1072,7 @@ impl RunnerShared {
 
     pub(super) async fn open_prompt_turn(&self, session: Option<String>) {
         let mut channel = self.control.lock().await;
+        channel.drop_replay_copies(true);
         channel.last_prompt_completion = None;
         channel.kept_turn = Some(KeptTurn {
             session,
@@ -1685,6 +1736,9 @@ mod tests {
             }
             shared.disconnect_control(first, &stdin, "s").await;
             assert!(shared.cached_prompt_completion().await.is_none());
+            // An attachment lost before its replay drained leaves no second copy.
+            let second = shared.begin_attachment().await;
+            shared.disconnect_control(second, &stdin, "s").await;
             shared.begin_attachment().await;
             if !completion_delivered {
                 shared.deliver_line(reply.as_bytes(), &stdin).await;
