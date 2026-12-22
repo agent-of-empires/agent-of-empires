@@ -191,6 +191,15 @@ describe("toolbar and send", () => {
     await waitFor(() => expect(enqueuePrompt).toHaveBeenCalledExactlyOnceWith("waiting draft", undefined));
   });
 
+  it("says so when the microphone takes long to open", async () => {
+    vi.mocked(startRecorder).mockReturnValue(new Promise(() => {}));
+    mount();
+    fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+    act(() => vi.mocked(startRecorder).mock.lastCall![1].onSilent!(true));
+    expect(screen.getByRole("alert").textContent).toContain("No sound yet");
+    expect(screen.getByRole("button", { name: "Cancel dictation" })).toBeTruthy();
+  });
+
   it("keeps a waiting draft when a dictation started during Clear got no sound and can be tried again", async () => {
     vi.mocked(startRecorder).mockRejectedValue(Object.assign(new NoSound(), { message: "No sound." }));
     const enqueuePrompt = vi.fn();
