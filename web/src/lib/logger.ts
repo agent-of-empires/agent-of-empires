@@ -110,7 +110,10 @@ async function flush(viaBeacon: boolean): Promise<void> {
       return;
     }
     const controller = new AbortController();
-    const { promise: deadline, reject: rejectDeadline } = Promise.withResolvers<never>();
+    let rejectDeadline: (reason: Error) => void = () => {};
+    const deadline = new Promise<never>((_, reject) => {
+      rejectDeadline = reject;
+    });
     timeout = setTimeout(() => {
       controller.abort();
       rejectDeadline(new Error("log flush timeout"));

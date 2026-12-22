@@ -166,6 +166,7 @@ export function useSessionStatusStream(handlers: SessionStatusStreamHandlers): S
       const gap = now - lastTick;
       lastTick = now;
       if (gap <= SUSPEND_GAP_MS) return;
+      if (document.visibilityState !== "visible") return;
       hiddenAt = 0;
       redial();
     }, LIVENESS_INTERVAL_MS);
