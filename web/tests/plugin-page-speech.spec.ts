@@ -16,20 +16,30 @@ const PAGE = {
   placement: "sidebar",
 };
 
+// The page keeps a strip free under its field and says where it is; aoe draws the row there.
 const FIXTURE = `<!doctype html><meta name="viewport" content="width=device-width">
-<style>body { font: 16px system-ui; padding: 16px; color: #ddd } textarea { width: 100%; height: 6em; font: inherit }</style>
-<textarea aria-label="Reply"></textarea><button id="speak" hidden>Speak</button>
-<button id="finish" hidden>Stop</button><output id="level"></output><script>
+<style>body { font: 16px system-ui; padding: 16px; color: #ddd } textarea { width: 100%; height: 6em; font: inherit }
+#strip { height: 44px } #tall { height: 3000px }</style>
+<textarea aria-label="Reply"></textarea><div id="strip"></div><button id="speak" hidden>Speak</button>
+<output id="sent"></output><div id="tall"></div><script>
 const { port1, port2 } = new MessageChannel();
+const reply = document.querySelector("textarea");
+let recording = 0;
+const place = () => {
+  const { x, y, width, height } = strip.getBoundingClientRect();
+  const seen = document.elementFromPoint(x + 1, y + height / 2) === strip;
+  port1.postMessage({ aoeBridge: 1, id: 4, method: "speech.place", params: { id: recording, strip: seen ? { x, y, width, height } : null } });
+};
+addEventListener("scroll", place);
 port1.onmessage = ({ data: { event, data } }) => {
   if (event === "context") speak.hidden = !data.speech;
-  if (event === "speechLevel") level.value += data.level > 0.3 ? "|" : ".";
   if (event !== "speech") return;
-  document.querySelector("textarea").value = data.text;
-  finish.hidden = data.state !== "recording";
-  finish.onclick = () => port1.postMessage({ aoeBridge: 1, id: 3, method: "speech.stop", params: { id: data.id } });
+  if (recording !== data.id) { recording = data.id; place(); }
+  reply.value = data.text;
+  if (data.send) sent.value += data.text;
 };
-speak.onclick = () => port1.postMessage({ aoeBridge: 1, id: 2, method: "speech.start" });
+speak.onmousedown = (e) => e.preventDefault();
+speak.onclick = () => port1.postMessage({ aoeBridge: 1, id: 2, method: "speech.start", params: { send: true } });
 parent.postMessage({ aoeBridge: 1, id: 1, method: "ready", params: { nonce: location.hash.slice(1) } }, "*", [port2]);
 </script>`;
 
@@ -51,7 +61,9 @@ for (const [name, device] of [
   test.describe(name, () => {
     test.use(device);
 
-    test("a tap in a plugin page dictates into its field, which draws the recording itself", async ({ page }) => {
+    test("a tap in a plugin page dictates into its field, with aoe's own row on the strip it keeps for it", async ({
+      page,
+    }) => {
       await page.addInitScript(speak);
       await mockStaticApis(page);
       await mockSessionShellApis(page);
@@ -83,13 +95,34 @@ for (const [name, device] of [
       await frame.getByRole("button", { name: "Speak" }).click();
       const reply = frame.getByRole("textbox", { name: "Reply" });
       await expect(reply).toHaveValue("run clipy");
-      // A recording under half a second counts as nothing heard; this is a whole one of the tone.
-      await expect(frame.getByRole("status")).toContainText("|".repeat(12));
-      await expect(page.getByRole("button", { name: "Stop dictating" })).toHaveCount(0);
+      const row = page.getByTestId("plugin-page-dictation");
+      const strip = frame.locator("#strip");
+      const same = async () => {
+        const [a, b] = [(await row.boundingBox())!, (await strip.boundingBox())!];
+        return Math.max(Math.abs(a.x - b.x), Math.abs(a.y - b.y), Math.abs(a.width - b.width)) < 1;
+      };
+      await expect.poll(same).toBe(true);
+
+      // Out of sight, the row and its Stop go to the bottom of the page.
+      await frame.locator("body").evaluate(() => scrollTo(0, 1500));
+      const bottom = async () => {
+        const [a, b] = [(await row.boundingBox())!, (await page.getByTestId("plugin-page-frame").boundingBox())!];
+        return Math.round(b.y + b.height - a.y - a.height);
+      };
+      await expect.poll(bottom).toBe(0);
+      await frame.locator("body").evaluate(() => scrollTo(0, 0));
+      await expect.poll(same).toBe(true);
 
       final = true;
-      await frame.getByRole("button", { name: "Stop" }).click();
+      await reply.focus();
+      // A recording under half a second counts as nothing heard.
+      await expect(row.getByText(/^0:0[1-9]$/)).toBeVisible();
+      const send = page.getByRole("button", { name: "Stop and send" });
+      await (device === iPhone13 ? send.tap() : send.click());
+      await expect(frame.getByRole("status")).toHaveText("Run Clippy again.");
       await expect(reply).toHaveValue("Run Clippy again.");
+      await expect(reply).toBeFocused();
+      await expect(row).toBeHidden();
     });
   });
 }
