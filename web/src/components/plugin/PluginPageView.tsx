@@ -23,7 +23,6 @@ import { isDeepLinkValue } from "../../lib/pluginHref";
 import { usePluginPages } from "../../lib/pluginUiContext";
 import type { SessionMenuRequest } from "./PluginSessionMenu";
 import { openSessionTab, requestOpenSession } from "../../lib/sessionRoute";
-import { createPluginSpeechHost, type PluginSpeechHost, type SpeechEvent } from "../../lib/pluginSpeech";
 import { safeGetItem, safeSetItem } from "../../lib/safeStorage";
 import { getResolvedTheme, subscribeTheme, type ResolvedTheme } from "../../lib/theme";
 import { feedDrawerSwipe, subscribeDrawerEngage } from "../../hooks/useDrawerSwipe";
@@ -244,13 +243,6 @@ export function PluginPageView({
   const loads = useRef(0);
   // Transferred by the page with `ready`; a later document can never reach it, so nothing crosses a navigation.
   const port = useRef<MessagePort | null>(null);
-  // The host exists before `ready` hands over the port, so it emits on a bus this instance owns and drains.
-  const [speechBus] = useState(() => new EventTarget());
-  const [speech] = useState<PluginSpeechHost>(() =>
-    createPluginSpeechHost((event) =>
-      speechBus.dispatchEvent(new CustomEvent<SpeechEvent>("speech", { detail: event })),
-    ),
-  );
   // The modes the page last heard in `context`, so a re-render with the same ones sends nothing.
   const pushedModes = useRef<string | null>(null);
   // Rides the frame URL's fragment, which never reaches the server; `ready` must echo it, so a document the page navigates to cannot take its identity.
@@ -354,7 +346,6 @@ export function PluginPageView({
     workerRequests: { running: 0 },
     setTabs: (list: PageTabList) => setTabs(list),
     openSession: (id: string, newTab: boolean) => (newTab ? openSessionTab(id) : openSessionRef.current(id)),
-    speech,
     openMenu: ({ x, y, ...rest }: MenuArgs): Promise<string | null> => {
       // The page sends frame coordinates, kept inside its frame; the menu floats in the dashboard viewport.
       const rect = frameRef.current?.getBoundingClientRect();
@@ -381,37 +372,14 @@ export function PluginPageView({
     [],
   );
 
-  const attachFrame = useCallback(
-    (frame: HTMLIFrameElement | null) => {
-      frameRef.current = frame;
-      loads.current = 0;
-      speech.dispose();
-      closePort(port);
-      setTabs(null);
-      menuResolve.current?.(null);
-      setMenuRequest(null);
-    },
-    [speech],
-  );
-
-  // Drains the host to the port `ready` handed over, which arrives after the host exists.
-  useEffect(() => {
-    const forward = (event: Event) => {
-      const speechEvent = (event as CustomEvent<SpeechEvent>).detail;
-      port.current?.postMessage(bridgePush("speech", speechEvent));
-    };
-    speechBus.addEventListener("speech", forward);
-    return () => {
-      speechBus.removeEventListener("speech", forward);
-      speech.dispose();
-    };
-  }, [speechBus, speech]);
-
-  // A poll replaces `page` without touching the frame, so only a lost `speech` grant
-  // stops the host; a refresh must not.
-  useEffect(() => {
-    if (!page?.capabilities?.includes("speech")) speech.dispose();
-  }, [speech, page]);
+  const attachFrame = useCallback((frame: HTMLIFrameElement | null) => {
+    frameRef.current = frame;
+    loads.current = 0;
+    closePort(port);
+    setTabs(null);
+    menuResolve.current?.(null);
+    setMenuRequest(null);
+  }, []);
 
   const installed = useRef({ revision, webLinks: opensLinks, webImages: loadsImages });
   useEffect(() => {
@@ -492,7 +460,6 @@ export function PluginPageView({
         },
         pageUpdated,
         reload: () => reloadRef.current(channel),
-        speech,
       };
       runCall(resolved.call, page.plugin_id, live).then(
         (result) => reply((id) => bridgeReply(id, result)),
@@ -544,7 +511,7 @@ export function PluginPageView({
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, [page, pluginId, pageId, readOnly, cityhall, pageUpdated, theme, host, speech, webLinks, webImages]);
+  }, [page, pluginId, pageId, readOnly, cityhall, pageUpdated, theme, host, webLinks, webImages]);
 
   useEffect(
     () =>
@@ -559,7 +526,6 @@ export function PluginPageView({
     loads.current += 1;
     if (loads.current === 1) setLoadedNonce(nonce.current);
     if (loads.current > 1) {
-      speech.dispose();
       closePort(port);
       setTabs(null);
       menuResolve.current?.(null);

@@ -217,45 +217,6 @@ describe("resolveRequest", () => {
     },
     { method: "input.focus", params: { keyboard: false }, grants: { readOnly: true, cityhall: true }, error: null },
     { method: "input.focus", params: { keyboard: "yes" }, grants: {}, error: "invalid_params" },
-    {
-      method: "speech.status",
-      params: {},
-      grants: { capabilities: ["speech"], readOnly: true, cityhall: true },
-      error: null,
-    },
-    { method: "speech.status", params: {}, grants: { capabilities: [] }, error: "capability_denied" },
-    { method: "speech.start", params: { lang: "en-US" }, grants: { capabilities: ["speech"] }, error: null },
-    { method: "speech.start", params: {}, grants: { capabilities: ["speech"], readOnly: true }, error: "read_only" },
-    {
-      method: "speech.start",
-      params: {},
-      grants: { capabilities: ["speech"], cityhall: true },
-      error: "cityhall_mode",
-    },
-    { method: "speech.start", params: { lang: "\n" }, grants: { capabilities: ["speech"] }, error: "invalid_params" },
-    {
-      method: "speech.stop",
-      params: {},
-      grants: { capabilities: ["speech"], readOnly: true, cityhall: true },
-      error: null,
-    },
-    { method: "speech.speak", params: { text: "hello", rate: 1.1 }, grants: { capabilities: ["speech"] }, error: null },
-    { method: "speech.speak", params: { text: "" }, grants: { capabilities: ["speech"] }, error: "invalid_params" },
-    {
-      method: "speech.speak",
-      params: { text: "hello", rate: 3 },
-      grants: { capabilities: ["speech"] },
-      error: "invalid_params",
-    },
-    { method: "speech.cancel", params: {}, grants: { capabilities: ["speech"] }, error: null },
-    { method: "wakeLock.acquire", params: {}, grants: { capabilities: ["speech"] }, error: null },
-    {
-      method: "wakeLock.release",
-      params: {},
-      grants: { capabilities: ["speech"], readOnly: true },
-      error: null,
-    },
-    { method: "wakeLock.acquire", params: {}, grants: {}, error: "capability_denied" },
     { method: "input.tab", params: { shift: true }, grants: { capabilities: [] }, error: "unknown_method" },
     { method: "sessions.archive", params: {}, grants: {}, error: "unknown_method" },
     { method: "toString", params: {}, grants: {}, error: "unknown_method" },
@@ -266,19 +227,6 @@ describe("resolveRequest", () => {
   it("maps a session target to the call", () => {
     expect(resolve("session.trash", { id: "s" }, { capabilities: RW })).toEqual({
       call: { method: "session.trash", sessionId: "s" },
-    });
-  });
-
-  it("maps speech and wake-lock calls", () => {
-    expect(resolve("speech.start", { lang: "en-US" }, { capabilities: ["speech"] })).toEqual({
-      call: { method: "speech.start", lang: "en-US" },
-    });
-    expect(resolve("speech.speak", { text: "hi", rate: 1.25 }, { capabilities: ["speech"] })).toEqual({
-      call: { method: "speech.speak", text: "hi", rate: 1.25 },
-    });
-    expect(resolve("speech.stop", {}, { capabilities: ["speech"] })).toEqual({ call: { method: "speech.stop" } });
-    expect(resolve("wakeLock.acquire", {}, { capabilities: ["speech"] })).toEqual({
-      call: { method: "wakeLock.acquire" },
     });
   });
 

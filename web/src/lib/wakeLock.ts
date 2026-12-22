@@ -1,8 +1,7 @@
-// Holds the screen on for dictation and a plugin page's voice panel (through the
-// dashboard's speech bridge). The platform drops a wake lock whenever the page
-// hides, so it is taken again on the way back. A browser without the API, or one
-// that refuses the request, is not an error: the loop works, the screen just
-// sleeps on its own timeout.
+// Holds the screen on for dictation. The platform drops a wake lock whenever
+// the page hides, so it is taken again on the way back. A browser without the
+// API, or one that refuses the request, is not an error: dictation works, the
+// screen just sleeps on its own timeout.
 
 interface WakeLockSentinelLike {
   readonly released: boolean;

@@ -354,11 +354,6 @@ test("the + sheet groups attach, mention and command, and puts the trigger at th
   await page.getByTestId("mobile-add-command").tap();
   await expect(box).toHaveValue("@ /");
   await expect(box).toBeFocused();
-
-  await trigger.tap();
-  await page.getByTestId("mobile-add-voice").tap();
-  await expect(sheet).toBeHidden();
-  await expect(page.getByTestId("voice-mode")).toBeVisible();
 });
 
 test("an open sheet sits on body, so the composer collapse toggle cannot cover it", async ({ page }) => {

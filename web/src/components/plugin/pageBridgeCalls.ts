@@ -9,7 +9,6 @@ import {
   trashSession,
 } from "../../lib/api";
 import { BridgeRefusal, type BridgeCall, type PageTabs } from "../../lib/pluginBridge";
-import type { PluginSpeechHost } from "../../lib/pluginSpeech";
 import { openExternalHref } from "../../lib/pluginHref";
 import type { SessionMenuRequest } from "./PluginSessionMenu";
 
@@ -30,8 +29,6 @@ export interface PageHost {
   pageUpdated: boolean;
   /** Swaps the frame for one with the page's installed version; rejects and keeps it when that can't be done. */
   reload: () => Promise<void>;
-  /** Top-level dashboard speech and wake lock, granted by the `speech` capability. */
-  speech: PluginSpeechHost;
 }
 
 export async function runCall(call: BridgeCall, pluginId: string, host: PageHost): Promise<unknown> {
@@ -103,33 +100,6 @@ export async function runCall(call: BridgeCall, pluginId: string, host: PageHost
     case "input.touch":
     case "input.key":
     case "input.focus":
-      return null;
-    case "speech.status":
-      return host.speech.status();
-    case "speech.start":
-      try {
-        host.speech.start(call.lang);
-      } catch (e) {
-        throw new BridgeRefusal("failed", e instanceof Error ? e.message : "Speech recognition could not start.");
-      }
-      return null;
-    case "speech.stop":
-      host.speech.stop();
-      return null;
-    case "speech.abort":
-      host.speech.abort();
-      return null;
-    case "speech.speak":
-      await host.speech.speak(call.text, call.lang, call.rate);
-      return null;
-    case "speech.cancel":
-      host.speech.cancel();
-      return null;
-    case "wakeLock.acquire":
-      host.speech.acquireWakeLock();
-      return null;
-    case "wakeLock.release":
-      host.speech.releaseWakeLock();
       return null;
   }
 }
