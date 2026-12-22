@@ -73,7 +73,7 @@ export function ApprovalCard({ approval, onResolve }: Props) {
   const previewToggle = (id: string | undefined, label: string) =>
     options.find((o) => o.option_id === id)?.preview ? (
       <button
-        key={id}
+        key={label}
         type="button"
         className={`${PROMPT_SECONDARY} shrink-0 gap-1`}
         aria-expanded={pinnedOption === id}
