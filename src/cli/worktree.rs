@@ -125,10 +125,13 @@ async fn cleanup_session_records(profile: &str, force: bool) -> Result<()> {
         .await
         .map_err(|error| match &error {
             DaemonClientError::Status {
+                code: Some(ApiErrorCode::StaleTarget),
+                ..
+            } => anyhow!("Cleanup plan is no longer applicable; run a fresh preview."),
+            DaemonClientError::Status {
                 code:
                     Some(
-                        ApiErrorCode::StaleTarget
-                        | ApiErrorCode::RuntimeEpochMismatch
+                        ApiErrorCode::RuntimeEpochMismatch
                         | ApiErrorCode::CleanupInventoryUnavailable
                         | ApiErrorCode::ReadOnly
                         | ApiErrorCode::CityhallMode

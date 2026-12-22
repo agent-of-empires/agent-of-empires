@@ -47,18 +47,24 @@ struct Plan {
 }
 
 impl Plans {
-    fn insert(&self, plan: Plan) -> Option<String> {
+    fn insert(&self, plan: Plan) -> String {
         let mut plans = self
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         plans.retain(|_, entry| entry.expires > Instant::now());
         if plans.len() >= MAX_PLANS {
-            return None;
+            // Reclaim this caller's oldest plan first so its abandoned prompts cannot block others.
+            let (oldest, _) = plans
+                .iter()
+                .min_by_key(|(_, entry)| (entry.caller != plan.caller, entry.expires))
+                .expect("full plan cache is nonempty");
+            let oldest = *oldest;
+            plans.remove(&oldest);
         }
         let id = Uuid::new_v4();
         plans.insert(id, plan);
-        Some(id.to_string())
+        id.to_string()
     }
 
     fn take(&self, id: &str, caller: &Caller) -> Option<Plan> {
@@ -225,16 +231,13 @@ pub(super) async fn plan_orphan_sessions(
         return inventory_unavailable();
     };
     let plan_id = if body.prepare_apply && !rows.is_empty() {
-        let Some(id) = state.runtime.orphan_session_plans.insert(Plan {
+        Some(state.runtime.orphan_session_plans.insert(Plan {
             caller,
             expires: Instant::now() + PLAN_TTL,
             profile: profile.clone(),
             identity,
             rows,
-        }) else {
-            return inventory_unavailable();
-        };
-        Some(id)
+        }))
     } else {
         None
     };
@@ -262,14 +265,18 @@ pub(super) async fn apply_orphan_session_plan(
     principal: Option<Extension<Principal>>,
     login: Option<Extension<AuthenticatedBrowserSession>>,
     token: Option<Extension<AuthenticatedTokenHash>>,
-    Json(body): Json<OrphanSessionApplyBody>,
+    body: Result<Json<OrphanSessionApplyBody>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    if let Some(response) = cityhall_block(&state) {
-        return response;
-    }
     if state.read_only {
         return read_only_response();
     }
+    if let Some(response) = cityhall_block(&state) {
+        return response;
+    }
+    let Json(body) = match body {
+        Ok(body) => body,
+        Err(error) => return axum::response::IntoResponse::into_response(error),
+    };
     let Some(caller) = caller(&headers, principal, login, token) else {
         return denied(&headers);
     };
@@ -422,4 +429,35 @@ fn apply(
         }
     }
     Ok(outcome)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_plan_cache_reclaims_callers_abandoned_preview_before_other_profiles() {
+        let plans = Plans::default();
+        let caller = |uid| (Principal::LocalPeer { uid }, None, None);
+        let now = Instant::now();
+        let plan = |uid, profile: &str, offset| Plan {
+            caller: caller(uid),
+            expires: now + PLAN_TTL + Duration::from_secs(offset),
+            profile: profile.to_owned(),
+            identity: (1, 1),
+            rows: BTreeMap::new(),
+        };
+
+        let preserved = plans.insert(plan(2, "other", 0));
+        let oldest = plans.insert(plan(1, "default", 1));
+        for offset in 2..MAX_PLANS as u64 {
+            plans.insert(plan(1, "default", offset));
+        }
+
+        let fresh = plans.insert(plan(1, "default", MAX_PLANS as u64));
+        assert!(plans.take(&oldest, &caller(1)).is_none());
+        assert_eq!(plans.take(&preserved, &caller(2)).unwrap().profile, "other");
+        assert!(plans.take(&fresh, &caller(2)).is_none());
+        assert_eq!(plans.take(&fresh, &caller(1)).unwrap().profile, "default");
+    }
 }
