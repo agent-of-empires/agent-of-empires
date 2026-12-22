@@ -16,14 +16,14 @@ was opened by `--author` (the token the Featured pins workflow pushes with),
 changes only `plugins/featured.toml`, and there only adds versions to the
 `<id>` entry, each a published stable release of that entry's
 `gh:agent-of-empires/...` source. That repository must require an approval on
-its default branch, `ineligible` must have nothing against the release, and none
-of its pages may ask for `web_images`, which rests on a review here (ADR 0005).
+its default branch, and `ineligible` must have nothing against the release.
 Every other byte of the file must stay as it was.
 The `<id>` entry must also be unchanged on main since the branch was cut, so the
 squash merge writes the checked entry, while other plugins' pins merged since
 do not hold the PR. `--recompute` also hashes each added release's tag with
-aoe-featured-pins, from main's index, and needs every hash to match; it
-runs in a job without the merge token and with main's full history checked out.
+aoe-featured-pins, from main's index, and needs every hash to match. No page of
+those same trees may ask for `web_images`, which rests on a review here (ADR
+0005). It runs in a job without the merge token and with main's full history checked out.
 `--author` also needs the branch's newest
 push to be the head, pushed by that user, so a commit anyone else pushed never
 merges itself.
@@ -35,6 +35,7 @@ releases `--index` adds to `--main` that a closed pin PR held, for the publisher
 to ask again right before it opens a PR: one may have closed since.
 """
 import argparse
+import hashlib
 import itertools
 import json
 import os
@@ -166,15 +167,24 @@ def mismatched(added, head, recomputed):
     return [v for v in added if recomputed.get(v) != head[v]]
 
 
-def recompute(tool, base_text, plugin, exclude):
-    """The plugin's versions after aoe-featured-pins pins its releases, bar the tags in `exclude`, onto main's index."""
+def recompute(tool, base_text, plugin, exclude, source, tags):
+    """(the plugin's versions after aoe-featured-pins pins its releases, bar the tags in `exclude`, onto main's index,
+    {tag: why its pin needs a review here}).
+
+    Both come from one copy of `tags`, so a tag that moves meanwhile cannot show a manifest other than the hashed one.
+    """
     with tempfile.TemporaryDirectory() as d:
-        index = Path(d) / "featured.toml"
+        index, copy, url = Path(d) / "featured.toml", Path(d) / "copy", f"https://github.com/{source}.git"
+        subprocess.run(["git", "init", "-q", "--bare", copy], check=True)
+        subprocess.run(["git", "-C", copy, "fetch", "-q", "--depth=1", url, *(f"refs/tags/{t}:refs/tags/{t}" for t in tags)], check=True)
+        held = {tag: why for tag in tags if (why := needs_review(copy, tag))}
+        # The tool's clone of `url` reads the copy too.
+        env = {**os.environ, "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": f"url.file://{copy}.insteadOf", "GIT_CONFIG_VALUE_0": url}
         index.write_text(base_text)
         # A release it fails to hash is left out, so its pin does not match.
         skip = [arg for tag in exclude for arg in ("--exclude", tag)]
-        subprocess.run([tool, "--index", str(index), "--only", plugin, *skip], check=False)
-        return tomllib.loads(index.read_text())["plugins"][plugin].get("versions", {})
+        subprocess.run([tool, "--index", str(index), "--only", plugin, *skip], check=False, env=env)
+        return tomllib.loads(index.read_text())["plugins"][plugin].get("versions", {}), held
 
 
 def api(path, paginate=True):
@@ -184,8 +194,8 @@ def api(path, paginate=True):
     return [x for p in pages for x in (p if isinstance(p, list) else [p])]
 
 
-def raw(repo, ref, path=INDEX):
-    return subprocess.run(["gh", "api", "-H", "Accept: application/vnd.github.raw", f"repos/{repo}/contents/{path}?ref={ref}"],
+def raw(repo, sha):
+    return subprocess.run(["gh", "api", "-H", "Accept: application/vnd.github.raw", f"repos/{repo}/contents/{INDEX}?ref={sha}"],
                           check=True, capture_output=True, text=True).stdout
 
 
@@ -262,12 +272,18 @@ def requires_approval(source, branch):
                for r in api(f"repos/{source}/rules/branches/{branch}"))
 
 
-def needs_review(source, tag):
-    """Why the pin of this release has to be reviewed here even so, or None."""
+def needs_review(repo, tag):
+    """Why the pin of this release in the local git `repo` has to be reviewed here, or None.
+
+    Reads a checkout made like aoe-featured-pins': `.gitattributes` can make it differ from the committed file.
+    """
     try:
-        manifest = tomllib.loads(raw(source, "refs/tags/" + urllib.parse.quote(tag, safe=""), MANIFEST))
+        with tempfile.TemporaryDirectory() as d:
+            subprocess.run(["git", "-c", "core.autocrlf=false", "clone", "-q", "--depth=1", "--branch", tag, "--", f"file://{repo}", d],
+                           check=True, capture_output=True)
+            manifest = tomllib.loads(Path(d, MANIFEST).read_text(encoding="utf-8"))
         return "asks for web_images" if any(ui.get("web_images") for ui in manifest.get("ui", [])) else None
-    except (subprocess.CalledProcessError, ValueError, TypeError, AttributeError):
+    except (subprocess.CalledProcessError, OSError, ValueError, TypeError, AttributeError):
         return f"has no readable {MANIFEST}"
 
 
@@ -327,9 +343,6 @@ def decide(repo, number, sha, author=None, tool=None, past=lambda plugin: set())
     refused = ineligible(source, branch, tags, past(plugin), rejected(repo, plugin))
     if refused:
         return 1, "; ".join(f"{tag} {why}" for tag, why in refused.items())
-    held = [f"{tag} {why}" for tag in tags if (why := needs_review(source, tag))]
-    if held:
-        return 1, f"{'; '.join(held)}, so this PR needs a review here"
     reviews = {}
     for r in api(f"repos/{repo}/pulls/{number}/reviews"):
         if r["state"] in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
@@ -354,9 +367,12 @@ def decide(repo, number, sha, author=None, tool=None, past=lambda plugin: set())
         # The releases the publisher left out stay out here too: one that fails to hash stops the ones above it.
         pinned = tomllib.loads(main_text)["plugins"][plugin].get("versions", {})
         others = [t for t in unpinned(pinned, published) if t not in tags]
-        wrong = mismatched(added, head, recompute(tool, main_text, plugin, others))
+        hashes, held = recompute(tool, main_text, plugin, others, source, tags)
+        wrong = mismatched(added, head, hashes)
         if wrong:
             return 1, f"{', '.join(wrong)} does not hash to the pinned tree"
+        if held:
+            return 1, f"{'; '.join(f'{tag} {why}' for tag, why in held.items())}, so this PR needs a review here"
     return 0, f"pins {', '.join(added)} of {plugin}"
 
 
@@ -411,6 +427,46 @@ def publish(main_text, local_text, closed_text, carried, closes, open_pr):
         git("remote", "add", "origin", str(d / "remote"))
         step = subprocess.run(["bash", "-c", publish_step()], cwd=work, env=env, capture_output=True, text=True)
         return bool(git("ls-remote", "origin")), "pr create" in (d / "calls").read_text(), step.returncode
+
+
+def check_release(manifest, moved_to, attributes):
+    """What `recompute` says about v1.1.0 with this manifest, when the tag moves to a tree with `moved_to` before the
+    tool hashes it: (the hash of the manifest the tool saw, why it is held). None stands for no manifest."""
+    source = "agent-of-empires/plugin-a"
+    with tempfile.TemporaryDirectory() as d:
+        remote, tool = Path(d, "remote"), Path(d, "tool")
+        git = lambda *args: subprocess.run(["git", "-C", d, *args], check=True, capture_output=True, text=True).stdout.strip()
+        git("init", "-q", str(remote))
+        commits = []
+        for text in (manifest, moved_to):
+            (remote / MANIFEST).unlink(missing_ok=True)
+            if text is not None:
+                (remote / MANIFEST).write_text(text)
+            git("-C", str(remote), "add", "-A")
+            # After the manifest, which is then committed as written here.
+            (remote / ".gitattributes").write_text(attributes)
+            git("-C", str(remote), "add", ".gitattributes")
+            attributes += "\n"
+            git("-C", str(remote), "-c", "user.name=t", "-c", "user.email=t", "commit", "-qm", "release", "--allow-empty")
+            commits.append(git("-C", str(remote), "rev-parse", "HEAD"))
+        git("-C", str(remote), "tag", "v1.1.0", commits[0])
+        # Hashes the manifest instead of the tree, from a clone by tag like aoe-featured-pins.
+        tool.write_text(f"""#!/bin/sh
+git -C '{remote}' tag -f v1.1.0 {commits[1]} > /dev/null
+git clone -q --depth 1 --branch v1.1.0 -- https://github.com/{source}.git '{d}/tree' 2> /dev/null
+touch '{d}/tree/{MANIFEST}'
+printf '[plugins."acme.a"]\\nversions = {{"1.1.0" = "%s"}}\\n' "$(sha256sum < '{d}/tree/{MANIFEST}' | cut -c1-64)" > "$2"
+""")
+        tool.chmod(0o755)
+        github = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": f"url.file://{remote}.insteadOf",
+                  "GIT_CONFIG_VALUE_0": f"https://github.com/{source}.git"}
+        os.environ.update(github)
+        try:
+            versions, held = recompute(tool, "", "acme.a", [], source, ["v1.1.0"])
+        finally:
+            for key in github:
+                del os.environ[key]
+    return versions["1.1.0"], held.get("v1.1.0")
 
 
 def self_test():
@@ -492,8 +548,6 @@ def self_test():
         ("a plugin repository with no rules", base, added, tag, "does not require an approval"),
         ("a rule that asks for no approval", base, added, tag, "does not require an approval"),
         ("a page that asks for web_images", base, added, tag, "v1.1.0 asks for web_images"),
-        ("a manifest that does not parse", base, added, tag, "v1.1.0 has no readable"),
-        ("a release with no manifest", base, added, tag, "v1.1.0 has no readable"),
     ]
     review = lambda count: [{"type": "deletion"}, {"type": "pull_request", "parameters": {"required_approving_review_count": count}}]
     real, head_hash = (api, raw, recompute), "sha256:" + "b" * 64
@@ -519,20 +573,13 @@ def self_test():
         responses["repos/o/r/pulls?state=closed&base=main&head=o:featured-pin/acme.a&per_page=100"] = [
             closed(5, "2026", "o/r"), closed(6, None, "fork/r"),
             *([closed(7, None, "o/r")] if name == "a pin PR with this release was closed" else [])]
-        page = '[[ui]]\nslot = "page"\n'
-        manifest = {"a page that asks for web_images": page * 2 + "web_images = true\n", "a manifest that does not parse": "[[ui"}
-        texts = {"b1": base, "m1": main_text, "s1": head_text, "c1": added,
-                 f"refs/tags/{ref}": manifest.get(name, page + "web_images = false\n")}
-
-        def read(repo, ref, path=INDEX):
-            if path == MANIFEST and name == "a release with no manifest":
-                raise subprocess.CalledProcessError(1, "gh")
-            return texts[ref]
-
+        texts = {"b1": base, "m1": main_text, "s1": head_text, "c1": added}
+        held = {tag: "asks for web_images"} if name == "a page that asks for web_images" else {}
         globals()["api"] = lambda path, paginate=True: (lambda v: v if isinstance(v, list) else [v])(responses[path])
-        globals()["raw"] = read
+        globals()["raw"] = lambda repo, ref: texts[ref]
         try:
-            globals()["recompute"] = lambda tool, text, plugin, exclude: {"1.1.0": head_hash} if exclude == ["v1.2.0"] else {}
+            globals()["recompute"] = lambda tool, text, plugin, exclude, source, tags: (
+                {"1.1.0": head_hash} if exclude == ["v1.2.0"] and tags == [tag] else {}, held)
             code, why = decide("o/r", 1, "s1", tool="tool" if tag == "v1.1.0" else None,
                                past=lambda plugin: {"1.1.0"} if name == "a pin that main withdrew" else {"1.0.0"})
         except KeyError as e:
@@ -594,9 +641,27 @@ def self_test():
         got = publish(base, added, closed_text, carried, closes, open_pr)
         if got != want:
             bad.append(f"publish, {name}: pushed, opened, exit {got}")
+    plain = '[[ui]]\nslot = "page"\nweb_images = false\n'
+    asks, unreadable = plain + '[[ui]]\nslot = "page"\nweb_images = true\n', f"has no readable {MANIFEST}"
+    # The checkout writes the yen sign as a backslash, which makes this key `web_images`.
+    escaped, yen = asks.replace("web_images = true", '"\\u0077eb_images" = true'), f"{MANIFEST} working-tree-encoding=ISO646-JP"
+    # The manifest at the tag, the one it moves to, .gitattributes, the manifest as checked out, why it is held.
+    releases = [
+        ("no page asks for web_images", plain, plain, "", plain, None),
+        ("a page asks for web_images", asks, asks, "", asks, "asks for web_images"),
+        ("a page asks only once checked out", escaped.replace("\\", "\u00a5"), plain, yen, escaped, "asks for web_images"),
+        ("a manifest that does not parse", "[[ui", "[[ui", "", "[[ui", unreadable),
+        ("no manifest", None, None, "", "", unreadable),
+        ("the tag moves to a page that asks before it is hashed", plain, asks, "", plain, None),
+        ("the tag moves away from one", asks, plain, "", asks, "asks for web_images"),
+    ]
+    for name, manifest, moved_to, attributes, checkout, why in releases:
+        got = check_release(manifest, moved_to, attributes)
+        if got != (hashlib.sha256(checkout.encode()).hexdigest(), why):
+            bad.append(f"release, {name}: {got}")
     for line in bad:
         print(f"FAIL {line}")
-    total = len(cases) + len(states) + len(pushes) + len(hashes) + len(prs) + len(lists) + len(carry) + len(pushed_and_opened)
+    total = len(cases) + len(states) + len(pushes) + len(hashes) + len(prs) + len(lists) + len(carry) + len(pushed_and_opened) + len(releases)
     print(f"{total - len(bad)} of {total} cases pass")
     return 1 if bad else 0
 
@@ -625,7 +690,8 @@ def main():
     if bool(a.author) == bool(a.recompute):
         p.error("give one of --author and --recompute")
     # The merge job has no history, and needs none: a pin withdrawn since the first job changed main's
-    # entry after the branch was cut, which `decide` refuses.
+    # entry after the branch was cut, which `decide` refuses. Nor does it read a manifest: the first job
+    # did, in the tree this head's hash names.
     code, why = decide(a.repo, a.pr, a.sha, a.author, a.recompute, *([pinned_on_main] if a.recompute else []))
     print(f"#{a.pr}: {why}")
     return code
