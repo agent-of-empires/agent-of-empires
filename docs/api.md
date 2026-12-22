@@ -2021,16 +2021,18 @@ A removal that gets no answer can be withdrawn. Name it with
 `?removal=<token>` (1 to 64 bytes) on the `DELETE`, then send
 `POST /api/sessions/{id}/queue/{promptId}/keep` with `{"removals": [token, ...]}`
 (1 to 16 tokens). Once it answers `200` with `{"queued": bool, "cleared": bool}`,
-none of those removals can change the Session's queue while the Daemon remembers
-its token: one that arrives later answers `409` with
-`AoE-Error-Code: queue_removal_withdrawn`. `queued` says whether the row is in
+none of those removals can take the row while it is queued: one that arrives
+later answers `409` with `AoE-Error-Code: queue_removal_withdrawn`. A row takes at
+most 64 withdrawn tokens; more answer `503` with `outcome_unconfirmed` and change
+nothing. `queued` says whether the row is in
 the queue at that point; `cleared` says it is not because a removal cleared it.
 A prompt the Daemon has no record of is removed too, since its enqueue may still
 arrive, and counts as `cleared`. With both `false`, the row left the queue
 another way, such as delivery.
 A repeated `DELETE` whose token already removed its row answers `204` again and
-changes nothing. The Daemon remembers the last 4,096 tokens across Sessions, in
-memory until it restarts, each for the Session it was sent to.
+changes nothing. Beside the withdrawn tokens of queued rows, the Daemon remembers
+the last 4,096 tokens across Sessions. All are in memory until it restarts, each
+for the Session it was sent to.
 
 A queue replay returns `200` with the current row or with its ID and one of
 `delivered: true`, `cleared: true`, or `delivery_unknown: true`.
