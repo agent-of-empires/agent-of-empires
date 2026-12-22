@@ -1943,6 +1943,10 @@ fn drive_terminal_handoff(
                     claimed = true;
                 }
                 HandoffStage::RetirementPending => {
+                    // A new switch arrives claimed; `sandbox.required` may have turned on since.
+                    if state.acp_supervisor.has_unstopped_worker(&id) {
+                        crate::session::config::enforce_sandbox(row.is_sandboxed())?;
+                    }
                     let mut held = owner.take().expect("claimed handoff");
                     anyhow::ensure!(
                         held.key == Some(key),
@@ -5808,17 +5812,34 @@ mod tests {
         Ok(())
     }
 
-    /// `sandbox.required` turned on under a reserved switch: a running worker is kept and the switch
-    /// dropped, even with its socket gone, while one already stopped is retired as usual before the
-    /// refused launch ends it.
+    async fn drive_claimed_switch(state: &Arc<AppState>, id: &str) -> anyhow::Result<()> {
+        let (native, row) = load_handoff_row(state, "default", id).await?;
+        let key = handoff_key(&row)?;
+        let intent_id = key.id;
+        let driver = Arc::new(crate::session::try_acquire_terminal_handoff_driver(id)?.unwrap());
+        let unclaimed = TerminalHandoff::new(native, id.to_owned(), driver.clone());
+        let owner = tokio::task::spawn_blocking(move || claim_handoff_in(unclaimed, key)).await??;
+        let profile = "default".to_owned();
+        let target = HandoffTarget {
+            id: id.to_owned(),
+            profile,
+            intent_id,
+        };
+        drive_terminal_handoff(state.clone(), target, None, Some(owner), driver, true).await
+    }
+
+    /// `sandbox.required` turned on under a reserved switch, new or retried: a running worker is
+    /// kept and the switch dropped, even with its socket gone, while one already stopped is retired
+    /// as usual before the refused launch ends it.
     #[tokio::test]
     #[serial_test::serial]
     async fn sandbox_required_ends_a_switch_without_stopping_its_worker() -> anyhow::Result<()> {
-        use crate::acp::supervisor::test_support::save_agent_record;
+        use crate::acp::supervisor::test_support::save_child_record;
         use crate::server::test_support::seed_instances_on_disk_for_test;
-        for (runs, view, status) in [
-            (true, View::Structured, Status::Running),
-            (false, View::Terminal, Status::Error),
+        for (runs, claimed, view, status) in [
+            (true, false, View::Structured, Status::Running),
+            (true, true, View::Structured, Status::Running),
+            (false, false, View::Terminal, Status::Error),
         ] {
             let _home = crate::session::test_support::isolate_app_dir();
             let mut row = structured_claude_row("reserved", "/tmp", None);
@@ -5837,16 +5858,22 @@ mod tests {
             let state = handoff_test_app_state(vec![row.clone()]);
             seed_instances_on_disk_for_test("default", vec![row.clone()]);
             crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-            if runs {
-                save_agent_record(&row.id, "claude", false);
-            }
+            let worker = runs.then(|| save_child_record(&row.id));
             crate::session::update_config(|config| config.sandbox.required = true)?;
 
-            let id = Path(row.id.clone());
-            let retry = acp_disable(State(state.clone()), id, Default::default()).await;
-            let retry = retry.into_response();
-            let code = &retry.headers()[crate::daemon::ERROR_CODE_HEADER];
-            assert_eq!(code, "sandbox_required", "runs={runs}");
+            if claimed {
+                let refused = drive_claimed_switch(&state, &row.id).await.unwrap_err();
+                assert!(
+                    refused.is::<crate::session::config::SandboxRequired>(),
+                    "{refused:#}"
+                );
+            } else {
+                let id = Path(row.id.clone());
+                let retry = acp_disable(State(state.clone()), id, Default::default()).await;
+                let retry = retry.into_response();
+                let code = &retry.headers()[crate::daemon::ERROR_CODE_HEADER];
+                assert_eq!(code, "sandbox_required", "runs={runs}");
+            }
             recover_pending_terminal_handoffs(&state, HandoffRecovery::Maintenance).await;
             let after = find_instance(&state, &row.id).await.unwrap();
             assert!(after.terminal_handoff.is_none(), "runs={runs}");
@@ -5856,6 +5883,9 @@ mod tests {
                 .as_deref()
                 .is_some_and(|e| e.contains("sandbox.required"));
             assert_eq!(named, !runs, "{:?}", after.last_error);
+            if let Some(mut worker) = worker {
+                assert!(worker.0.try_wait()?.is_none(), "claimed={claimed}");
+            }
         }
         Ok(())
     }

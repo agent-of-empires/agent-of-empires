@@ -765,6 +765,31 @@ pub fn save_agent_record(
     })
 }
 
+/// A `sleep` child recorded as the session's runner, in its own process group so stopping the
+/// runner signals only the child. Dropping it reaps the child.
+pub struct RecordedChild(pub std::process::Child);
+
+impl Drop for RecordedChild {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+pub fn save_child_record(session_id: &str) -> RecordedChild {
+    use std::os::unix::process::CommandExt;
+    let child = std::process::Command::new("sleep")
+        .arg("60")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let socket = worker_registry::socket_path_for(session_id).unwrap();
+    let mut record = worker_record(session_id, child.id(), socket);
+    record.runner_identity = None;
+    worker_registry::save(&record).unwrap();
+    RecordedChild(child)
+}
+
 #[cfg(test)]
 pub(crate) fn save_record(session_id: &str, pid: u32, generation: u64) {
     let socket = worker_registry::socket_path_for(session_id).unwrap();

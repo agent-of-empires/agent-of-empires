@@ -768,6 +768,15 @@ pub(super) async fn respawn_drained_stale_workers(state: &Arc<AppState>) {
         if busy || refused {
             continue;
         }
+        // A worker started since the mark already runs this build.
+        if worker_registry::load(&id)
+            .ok()
+            .flatten()
+            .is_some_and(|record| worker_registry::is_build_current(&record))
+        {
+            state.acp_supervisor.clear_respawn_pending(&id);
+            continue;
+        }
         tracing::info!(target: "acp.supervisor", session = %id, reason = "build_stale", "stale structured view worker drained; respawning");
         let generation = state
             .acp_supervisor
@@ -1095,9 +1104,12 @@ mod tests {
         respawn_drained_stale_workers(&state).await;
         assert_eq!(state.acp_supervisor.respawn_pending_ids(), [id]);
 
+        // Turned off after a current worker replaced the stale one: the mark goes, the worker stays.
+        let mut worker = crate::acp::supervisor::test_support::save_child_record(id);
         crate::session::update_config(|config| config.sandbox.required = false).unwrap();
         respawn_drained_stale_workers(&state).await;
         assert!(state.acp_supervisor.respawn_pending_ids().is_empty());
+        assert!(worker.0.try_wait().unwrap().is_none());
     }
 
     #[tokio::test]
