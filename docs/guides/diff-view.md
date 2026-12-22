@@ -32,7 +32,7 @@ Base changes save through the Daemon for the original session and profile. The T
 
 The changed-files list has two layouts, toggled in its header: **flat** lists every path, **tree** nests them under collapsible directories with per-directory file counts and `+`/`-` stats. Arrow keys move the selection, left and right expand or collapse a directory, and Enter or Space opens a file. Per-repo collapse state persists to your web settings. Right-click a file or folder for **Copy relative path**. On a file, **Open file** opens its current working-tree copy in a new browser tab. It is disabled for deleted files.
 
-The **Files** pane (in the menu beside the review panel button) browses the session's whole working directory, not just its git changes, so it lists files even in a non-git scratch session. Right-click a file there for the same **Open file** and **Copy relative path** actions. Markdown renders as HTML with a **Rendered** / **Raw** toggle, in this pane and from the diff list. Files an agent cites that live outside the session's repo open only when that agent actually read or wrote them during this session: the dashboard cannot open an arbitrary host path.
+The **Files** pane (in the menu beside the review panel button) shows the session's whole working directory as a folder tree, not just its git changes, so it lists files even in a non-git scratch session; see [the dashboard guide](web/dashboard.md) for what it can change. Right-click a file there for the same **Open file** and **Copy relative path** actions. A file picked there or in the diff list opens in the main area, where Markdown renders as HTML with a **Rendered** / **Raw** toggle. Files an agent cites that live outside the session's repo open only when that agent actually read or wrote them during this session: the dashboard cannot open an arbitrary host path.
 
 ### "Open file" and the raw route
 
@@ -50,8 +50,8 @@ pane reads `GET /api/sessions/<id>/file/raw`. Both responses:
   `..` segment is a `400`, and a file deleted from the worktree is a `404`. The
   **Files** pane is confined like the file viewer, so the session root, any
   workspace member and any file the agent read or wrote during this session
-  open, and a path outside them is a `403`; an absolute path or a touched path
-  outside the repo opens from the pane while the diff route refuses it;
+  open, and a path outside them is a `403`; the viewer opens an absolute
+  path or a touched path outside the repo, which the diff route refuses;
 - always carry `X-Content-Type-Options: nosniff`;
 - are sent as `Content-Disposition: attachment` for every type a browser would
   not render in a tab, and additionally for every *scriptable* type (HTML, SVG,
