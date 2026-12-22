@@ -91,6 +91,7 @@ import {
 import { useSwitchViewSeq } from "./hooks/useSwitchViewSeq";
 import {
   selectionRaisesKeyboard,
+  sessionRuntime,
   structuredCandidates,
   surfaceSwitchIsDeviceLocal,
   switchOffer,
@@ -1826,15 +1827,19 @@ function AppContent({
           capability = latestCapability;
           continue;
         }
+        // A surfaces document whose runtime disagrees with this row is a stale row (for example after
+        // a conversion from another device); retry within the deadline rather than converting.
+        const expectedRuntime = sessionRuntime(session) === "structured" ? "worker" : "pane";
+        if (surfaces && surfaces.runtime !== expectedRuntime) {
+          continue;
+        }
         if (surfaces) {
           settled = true;
           break;
         }
       }
       if (!settled) {
-        if (surfaces === null) {
-          toastBus.handler?.error("Couldn't read this Session's view options. Please try again.");
-        }
+        toastBus.handler?.error("Couldn't read this Session's view options. Please try again.");
         return;
       }
       if (surfaces && surfaceSwitchIsDeviceLocal(session, surfaces, target)) {
@@ -2594,18 +2599,21 @@ function AppContent({
     if (sessionActionEligible("switchView", s) || (deviceSurface.canChoose && !s.structured_view_off)) {
       const offer = switchOffer(surface);
       const deviceLocal = surfaceSwitchIsDeviceLocal(s, deviceSurface.document, offer);
-      items.push({
-        id: `switch-view:${s.id}`,
-        label: deviceLocal
-          ? offer === "structured"
-            ? "Show structured view on this device"
-            : "Show terminal on this device"
-          : offer === "structured"
-            ? "Switch to structured view…"
-            : "Switch to terminal…",
-        icon: offer === "structured" ? Sparkles : SquareTerminal,
-        onClick: () => void handleSwitchView(s.id, offer === "structured"),
-      });
+      // A Terminal conversion needs the terminal capability; a writable CityHall client has none.
+      if (!(offer === "terminal" && !deviceLocal && !caps.canUseTerminal)) {
+        items.push({
+          id: `switch-view:${s.id}`,
+          label: deviceLocal
+            ? offer === "structured"
+              ? "Show structured view on this device"
+              : "Show terminal on this device"
+            : offer === "structured"
+              ? "Switch to structured view…"
+              : "Switch to terminal…",
+          icon: offer === "structured" ? Sparkles : SquareTerminal,
+          onClick: () => void handleSwitchView(s.id, offer === "structured"),
+        });
+      }
     }
     items.push(
       s.pinned_at != null
@@ -2631,6 +2639,7 @@ function AppContent({
     singlePane,
     activeSession,
     caps.readOnly,
+    caps.canUseTerminal,
     rightPanelView,
     cycleTap,
     handleSessionStateAction,
