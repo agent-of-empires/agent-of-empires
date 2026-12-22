@@ -167,9 +167,10 @@
   --color-status-error: #ef4444;
   /* Text on a solid status-error fill: black or white, whichever reads (see resolved.rs). */
   --color-text-on-status-error: #000000;
-  /* Error and warning as text, lifted to 4.5:1 on the surfaces and their banner tint (resolved.rs); zinc's defaults. */
+  /* Error, warning and unread as text, lifted to 4.5:1 on the surfaces and their tint (resolved.rs); zinc's defaults. */
   --color-status-error-text: #f26262;
   --color-status-warning-text: var(--color-status-warning);
+  --color-status-unread-text: var(--color-status-unread);
   --color-status-starting: #f59e0b;
   --color-status-stopped: #525252;
   /* Dormant: a structured-view worker auto-stopped for inactivity

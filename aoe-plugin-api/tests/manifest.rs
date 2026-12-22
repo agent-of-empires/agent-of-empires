@@ -1198,6 +1198,15 @@ fn agent_profile_round_trips_and_rejects_unknown_fields() {
     let reparsed = PluginManifest::from_toml_str(&toml::to_string(&m).unwrap()).unwrap();
     assert_eq!(reparsed.agent_integrations[0], m.agent_integrations[0]);
 
+    // The removed schedule and harness lists still parse, at any api_version.
+    let deprecated = PROFILE.replace(
+        "skill_names = [\"Skill\"]\n",
+        "skill_names = [\"Skill\"]\nschedule_names = [\"Cron\"]\nharness_names = [\"Run\"]\n",
+    );
+    for api in [35, aoe_plugin_api::API_VERSION] {
+        parse(api, &deprecated);
+    }
+
     for extra in [
         "key = \"x\"\n",
         "oneshot_gate = \"x\"\n",
@@ -1530,6 +1539,140 @@ fn agent_profile_is_validated() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn tool_presentations_are_validated() {
+    let entry = |title: &str, body: &str| {
+        format!("[agent_integrations.profile.tool_presentations.\"{title}\"]\n{body}\n")
+    };
+    let table = |title: &str, body: &str| acp_body(&format!("{}{ACP}", entry(title, body)));
+    let ok = table("Wake", "label = \"Wake\"");
+    let titles = (0..33)
+        .map(|n| format!("[agent_integrations.profile.tool_presentations.t{n}]\n"))
+        .collect::<String>();
+    let cases = [
+        (
+            ok.clone(),
+            68,
+            "tool_presentations requires api_version >= 74",
+        ),
+        (
+            agent(&entry("Wake", "label = \"Wake\"")),
+            74,
+            "tool_presentations require acp",
+        ),
+        (format!("{PROFILE}{titles}"), 74, "at most 32 tools"),
+        (table(&"x".repeat(65), ""), 74, "at most 64 bytes"),
+        (table("Wake", "icon = \"Bad_Icon\""), 74, ".icon"),
+        (table("Wake", "label = \"\""), 74, ".label"),
+        (
+            table("Wake", "primary_args = [\"a\", \"b\", \"c\", \"d\", \"e\"]"),
+            74,
+            ".primary_args",
+        ),
+        (
+            table("Wake", &format!("primary_args = [\"{}\"]", "a".repeat(65))),
+            74,
+            ".primary_args",
+        ),
+        (
+            table(
+                "Wake",
+                "chips = [\"1\", \"2\", \"3\", \"4\", \"5\", \"6\", \"7\"]",
+            ),
+            74,
+            ".chips",
+        ),
+        (
+            table("Wake", "primary_templates = [\"{a}\", \"{b}\", \"{c}\"]"),
+            74,
+            ".primary_templates",
+        ),
+        (
+            table(
+                "Wake",
+                &format!("primary_templates = [\"{{a}}{}\"]", "x".repeat(94)),
+            ),
+            74,
+            ".primary_templates",
+        ),
+        (
+            table("Wake", "primary_templates = [\"no placeholder\"]"),
+            74,
+            ".primary_templates",
+        ),
+        (
+            table("Wake", "primary_templates = [\"{a:flag}\"]"),
+            74,
+            ".primary_templates",
+        ),
+        (
+            table("Wake", "primary_templates = [\"{a:hours}\"]"),
+            74,
+            ".primary_templates",
+        ),
+        (
+            table("Wake", "primary_templates = [\"{a\"]"),
+            74,
+            ".primary_templates",
+        ),
+        (
+            table("Wake", "primary_templates = [\"{a}: '\\\"'\"]"),
+            74,
+            ".primary_templates",
+        ),
+        (
+            table(
+                "Wake",
+                &format!("fallback_primary = \"{}\"", "x".repeat(49)),
+            ),
+            74,
+            ".fallback_primary",
+        ),
+        (
+            table(
+                "Wake",
+                "chip_templates = [\"{a}\", \"{b}\", \"{c}\", \"{d}\"]",
+            ),
+            74,
+            ".chip_templates",
+        ),
+        (
+            table(
+                "Wake",
+                &format!("chip_templates = [\"{{a}}{}\"]", "x".repeat(46)),
+            ),
+            74,
+            ".chip_templates",
+        ),
+        (
+            table("Wake", "omit_args = [\"a\", \"b\", \"c\"]"),
+            74,
+            ".omit_args",
+        ),
+        (
+            table("Wake", &format!("omit_args = [\"{}\"]", "a".repeat(49))),
+            74,
+            ".omit_args",
+        ),
+    ];
+    parse(
+        74,
+        &table(
+            "Wake",
+            "primary_templates = [\"in {d:duration}: {r}\"]\nfallback_primary = \"later\"\n\
+             chip_templates = [\"{p:flag}\", \"{t:duration_ms}\"]\nomit_args = [\"prompt\"]",
+        ),
+    );
+    parse(74, &ok);
+    for (body, api, want) in cases {
+        let errors = invalid(api, &body);
+        assert!(
+            errors.iter().any(|e| e.contains(want)),
+            "{want}: {errors:?}"
+        );
     }
 }
 
@@ -1959,7 +2102,7 @@ const ACP: &str = "[agent_integrations.acp]\n\
     failure_policy = \"neutral_boot\"\n\
     [agent_integrations.acp.proxy]\n\
     command = \"bin/proxy\"\n\
-    protocol_version = 1\n\
+    protocol_version = 2\n\
     primitive_schema_version = 3\n\
     [agent_integrations.acp.adapter]\n\
     upstream_package = \"@example/acp\"\n\
@@ -2016,7 +2159,7 @@ fn acp_declaration_is_gated_and_round_trips() {
 
 #[test]
 fn acp_declaration_rejects_bad_fields() {
-    let cases: [(&str, &str, &str); 42] = [
+    let cases: [(&str, &str, &str); 43] = [
         ("id = \"example\"", "id = \"Bad Id\"", "acp.id"),
         ("id = \"example\"", "id = \"\"", "acp.id"),
         ("[\"example-cli\"]", "[\"example\"]", "aliases"),
@@ -2025,8 +2168,9 @@ fn acp_declaration_rejects_bad_fields() {
         ("command = \"bin/proxy\"", "command = \"/bin/proxy\"", "proxy.command"),
         ("command = \"bin/proxy\"", "command = \"../proxy\"", "proxy.command"),
         ("command = \"bin/proxy\"", "command = \"\"", "proxy.command"),
-        ("protocol_version = 1", "protocol_version = 2", "protocol_version"),
+        ("protocol_version = 2", "protocol_version = 3", "protocol_version"),
         ("primitive_schema_version = 3", "primitive_schema_version = 0", "primitive_schema_version"),
+        ("primitive_schema_version = 3", "primitive_schema_version = 5", "primitive_schema_version"),
         ("upstream_pin = \"1.2.3\"", "upstream_pin = \"^1.2.3\"", "upstream_pin"),
         ("upstream_pin = \"1.2.3\"", "upstream_pin = \">=1.2\"", "upstream_pin"),
         ("package_dir = \"adapter\"", "package_dir = \"../adapter\"", "package_dir"),

@@ -22,6 +22,7 @@ import { AlertTriangle, Check, ChevronDown, MessageCircleQuestion, Shield, X } f
 import type { Approval, ApprovalDecision, ApprovalOptionKind } from "../../lib/acpTypes";
 import { useServerDown, OFFLINE_TITLE } from "../../lib/connectionState";
 import { hasArgsBody, humanizePermissionTitle, parseJsonObject, previewFromArgs } from "../../lib/acpArgs";
+import { OptionPreview } from "./OptionPreview";
 import { PlanModal } from "./PlanModal";
 import { approvalLabel, isChoiceApproval } from "./approvalLabel";
 import { useRequestState, type RequestPhase } from "./requestState";
@@ -49,6 +50,7 @@ export function ApprovalCard({ approval, onResolve }: Props) {
   const [progress, setProgress] = useState(0);
   const [held, setHeld] = useState<string | null>(null);
   const [planOpen, setPlanOpen] = useState(false);
+  const [focusedOption, setFocusedOption] = useState<string | null>(null);
   const pressTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const progressTimer = useRef<ReturnType<typeof setInterval> | null>(null);
   const holdGeneration = useRef(0);
@@ -56,6 +58,14 @@ export function ApprovalCard({ approval, onResolve }: Props) {
   const raw = approval.tool_call.args_preview;
   const options = approval.options ?? [];
   const isChoice = isChoiceApproval(approval);
+  const focusedPreview = options.find((o) => o.option_id === focusedOption)?.preview;
+  // Allow, Always and Deny show the preview of the option of their kind on hover or focus,
+  // with the backend's fallback order (pick_option_id). No match clears the preview.
+  const previewOf = (...kinds: ApprovalOptionKind[]) => {
+    const id = kinds.map((k) => options.find((o) => o.kind === k)?.option_id).find((v) => v !== undefined);
+    const focus = () => setFocusedOption(id ?? null);
+    return { onFocus: focus, onMouseEnter: focus };
+  };
   // A destructive tool can still ask its question through an option
   // list, and single-tapping one of those would run it. Every allowing
   // option keeps the hold; a reject-kind option is safe to tap, which
@@ -281,6 +291,8 @@ export function ApprovalCard({ approval, onResolve }: Props) {
                 onTouchCancel={needsHold ? cancelLongPress : undefined}
                 onKeyDown={needsHold ? (e) => holdKeyDown(e, option.option_id, pick) : undefined}
                 onKeyUp={needsHold ? holdKeyUp : undefined}
+                onFocus={() => setFocusedOption(option.option_id)}
+                onMouseEnter={() => setFocusedOption(option.option_id)}
                 onBlur={needsHold ? cancelLongPress : undefined}
               >
                 <span className="relative z-10">{option.name}</span>
@@ -294,6 +306,13 @@ export function ApprovalCard({ approval, onResolve }: Props) {
               </button>
             );
           })}
+          {focusedPreview && <OptionPreview text={focusedPreview} />}
+        </div>
+      )}
+
+      {!isChoice && focusedPreview && (
+        <div className="px-2 pt-1">
+          <OptionPreview text={focusedPreview} />
         </div>
       )}
 
@@ -316,6 +335,7 @@ export function ApprovalCard({ approval, onResolve }: Props) {
             onKeyDown={(e) => holdKeyDown(e, "allow", () => void submit("Allow"))}
             onKeyUp={holdKeyUp}
             onBlur={cancelLongPress}
+            {...previewOf("allow_once", "allow_always")}
           >
             <Check className="h-3.5 w-3.5 relative z-10" />
             <span className="relative z-10">{submitting ? "Approving…" : "Hold to allow"}</span>
@@ -332,6 +352,7 @@ export function ApprovalCard({ approval, onResolve }: Props) {
               className={`${PROMPT_PRIMARY} flex-1 ${blockedClass}`}
               disabled={blocked}
               onClick={() => void submit("Allow")}
+              {...previewOf("allow_once", "allow_always")}
             >
               <Check className="h-3.5 w-3.5" />
               Allow
@@ -342,6 +363,7 @@ export function ApprovalCard({ approval, onResolve }: Props) {
               disabled={blocked}
               onClick={() => void submit("AllowAlways")}
               title={offline ? OFFLINE_TITLE : "Allow this tool for the whole session"}
+              {...previewOf("allow_always", "allow_once")}
             >
               Always
             </button>
@@ -356,6 +378,9 @@ export function ApprovalCard({ approval, onResolve }: Props) {
           // a Deny would be mapped onto the first reject-kind option and
           // sent as the user's answer. See #3741.
           onClick={() => void submit(isChoice ? "Cancelled" : "Deny")}
+          {...(isChoice
+            ? { onFocus: () => setFocusedOption(null), onMouseEnter: () => setFocusedOption(null) }
+            : previewOf("reject_once", "reject_always"))}
         >
           <X className="h-3.5 w-3.5" />
           {isChoice ? "Dismiss" : "Deny"}

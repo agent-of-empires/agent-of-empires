@@ -12,9 +12,10 @@ import {
 import { parseJsonObject } from "../../lib/acpArgs";
 import { pickDiffs } from "../../lib/diffPreview";
 import { pickMemoryRecall } from "../../lib/memoryRecall";
+import { pickToolPresentation } from "../../lib/toolPresentation";
 import { openInNewTab } from "../../lib/openInNewTab";
 import { ArtifactImage } from "./artifactMedia";
-import { DismissLabelledPromptContext } from "./dismissLabelledPrompt";
+import { DismissLabelledPromptContext, PutBackLabelledPromptContext } from "./dismissLabelledPrompt";
 import { DiffCommentsUserCard } from "../diff/comments/DiffCommentsUserCard";
 import { isDiffCommentsCardPayload, parseDiffCommentsSentinel } from "../diff/comments/buildPrompt";
 import {
@@ -161,6 +162,8 @@ export function UserMessage() {
     return typeof label === "number" || label === null ? label : undefined;
   });
   const dismissLabelled = useContext(DismissLabelledPromptContext);
+  const putBack = useContext(PutBackLabelledPromptContext);
+  const [putBackBusy, setPutBackBusy] = useState(false);
   // Cards (diff comments, elicitation answers) bring their own chrome.
   const shareBubble = useAuiState((s) => {
     const custom = s.message.metadata?.custom as { diffComments?: unknown; elicitationAnswers?: unknown } | undefined;
@@ -194,6 +197,16 @@ export function UserMessage() {
               {unconfirmed === true ? UNCONFIRMED_SEND : OUTCOME_UNKNOWN}
             </div>
           )}
+          {notSent === true && putBack && (
+            <button
+              type="button"
+              onClick={() => setPutBackBusy(putBack(messageId, attempt, browserLabel) === "busy")}
+              aria-label="Put this unsent message back in the message box"
+              className={LABEL_DISMISS}
+            >
+              Put back
+            </button>
+          )}
           {dismissLabelled && (
             <button
               type="button"
@@ -210,6 +223,16 @@ export function UserMessage() {
               Dismiss
             </button>
           )}
+        </div>
+      )}
+      {labelled && notSent === true && putBack && (
+        // Mounted with the row, so the reason is announced when a press finds the message box in use.
+        <div
+          data-testid="user-message-put-back-status"
+          role="status"
+          className="text-meta text-text-secondary text-right"
+        >
+          {putBackBusy && "Empty the message box to put this back"}
         </div>
       )}
       {labelled && typeof sendFailure === "string" && (
@@ -451,6 +474,7 @@ function toToolItem(part: ToolPart): { tool: ToolCall; result?: ActivityRow; kin
     args_preview: part.argsText ?? safeStringify(part.args ?? null),
     started_at: pickStartedAt(part.args, part.argsText) ?? fallbackAt,
     memory_recall: pickMemoryRecall(part.args, part.argsText),
+    tool_presentation: pickToolPresentation(part.args, part.argsText),
     diffs: pickDiffs(part.args, part.argsText),
     prompt: pickPrompt(part.args, part.argsText),
   };

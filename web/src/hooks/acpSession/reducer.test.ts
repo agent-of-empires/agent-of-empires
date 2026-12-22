@@ -320,6 +320,13 @@ describe("a labelled prompt whose row is gone", () => {
     const dismiss: Action = { kind: "dismiss_labelled_prompt", id: "p1", attempt: 4 };
     expect(sent(land, label("notSent"), dismiss, { kind: "reset" }).dismissedLabels).toEqual(["p1@4"]);
     expect(sent(land, dismiss).dismissedLabels).toEqual([]);
+    // Put back takes the attempt's row out of the transcript, labelled or not.
+    expect(sent(land, label("notSent"), { ...dismiss, remove: true }).dismissedLabels).toEqual([
+      "p1@4",
+      "p1@4:put-back",
+    ]);
+    const landed: Action = { kind: "transcript_append", row: row("p1", { text: "lost", promptSeq: 4 }) };
+    expect(sent(landed, { ...dismiss, remove: true }).dismissedLabels).toEqual(["p1@4:put-back"]);
   });
 
   it("labels a held prompt from a raw failure, whose row the replayed page lacks, for its own attempt only", () => {

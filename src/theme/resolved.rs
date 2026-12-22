@@ -312,10 +312,11 @@ fn web_projection(theme: &Theme, appearance: ThemeAppearance) -> CssVarProjectio
         "--color-text-on-status-error".into(),
         hex(readable_on(theme.error)),
     );
-    // Error and warning hues lifted to read as text on these surfaces and their banner's `/10` tint.
+    // Error, warning and unread hues lifted to read as text on these surfaces and their own `/10` tint.
     for (key, hue) in [
         ("--color-status-error-text", theme.error),
         ("--color-status-warning-text", theme.waiting),
+        ("--color-status-unread-text", theme.unread),
     ] {
         css.insert(
             key.into(),
@@ -678,15 +679,18 @@ mod tests {
             contrast_ratio(fg, composite(bg, surface, 0.4)) >= 4.5,
             "catppuccin-latte: text-brand-100 must remain readable on bg-brand-900/40"
         );
-        // A warning hue too pale to read is lifted; one that reads stays, as index.css's zinc default.
+        // A warning or unread hue too pale to read is lifted; one that reads stays, as in index.css's zinc.
         for (name, lifted) in [("catppuccin-latte", true), ("zinc", false)] {
             let vars = resolve_theme(name).web.css_vars;
-            assert_eq!(
-                vars["--color-status-warning-text"] != vars["--color-status-warning"],
-                lifted,
-                "{name}: status-warning-text {} lifted off status-warning",
-                if lifted { "was not" } else { "was" }
-            );
+            for role in ["warning", "unread"] {
+                assert_eq!(
+                    vars[&format!("--color-status-{role}-text")]
+                        != vars[&format!("--color-status-{role}")],
+                    lifted,
+                    "{name}: status-{role}-text {} lifted off status-{role}",
+                    if lifted { "was not" } else { "was" }
+                );
+            }
         }
 
         for name in builtin_theme_names() {
@@ -724,10 +728,11 @@ mod tests {
                 segment >= TEXT_CONTRAST_RATIO,
                 "{name}: --color-text-primary on --color-surface-950 is {segment:.2}, below body-text AA"
             );
-            // Status error and warning text, and the notices strip's body text, sit on these surfaces.
+            // Status error, warning and unread text, and the notices strip's body text, sit on these surfaces.
             for fg in [
                 "--color-status-error-text",
                 "--color-status-warning-text",
+                "--color-status-unread-text",
                 "--color-text-primary",
                 "--color-text-subtle",
             ] {

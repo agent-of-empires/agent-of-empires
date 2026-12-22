@@ -2065,6 +2065,14 @@ impl Instance {
     }
 
     pub(super) fn managed_user_argv(&self, agent: &AgentDef<'_>) -> Result<Option<String>> {
+        self.managed_user_argv_from(agent, None)
+    }
+
+    fn managed_user_argv_from(
+        &self,
+        agent: &AgentDef<'_>,
+        selected_command: Option<&str>,
+    ) -> Result<Option<String>> {
         let extra = if self.command.is_empty() {
             crate::session::config::quote_model_value_in_args(&self.extra_args)
         } else {
@@ -2076,9 +2084,10 @@ impl Instance {
             )
             .context(ManagedResumeCause::UnsupportedManagedArguments));
         }
-        let mut words = super::launch_command::parse_launch_command(&self.get_tool_command())
-            .context(ManagedResumeCause::UnsupportedManagedArguments)?
-            .words;
+        let mut words =
+            super::launch_command::parse_launch_command(&self.tool_command_from(selected_command))
+                .context(ManagedResumeCause::UnsupportedManagedArguments)?
+                .words;
         words.extend(
             shell_words::split(&extra).context(ManagedResumeCause::UnsupportedManagedArguments)?,
         );
@@ -2120,13 +2129,14 @@ impl Instance {
                     || agent.contribution().command.as_deref() == Some(self.command.as_str())
             }) {
                 let identity = NativeAgent::Declared(declared.clone());
+                let selected = declared.contribution().command.as_deref();
                 let resolved = declared.with_definition(|agent| {
                     anyhow::ensure!(
-                        !Self::contains_active_shell_syntax(&self.get_tool_command())
-                            && self.launch_invokes_resolved_agent_directly(agent),
+                        !Self::contains_active_shell_syntax(&self.tool_command_from(selected))
+                            && self.launch_invokes_agent_directly_from(agent, selected),
                         "managed conversation requires the declared direct executable"
                     );
-                    self.resolve_native_execution_for(target, &config, agent, identity)
+                    self.resolve_native_execution_for(target, &config, agent, identity, selected)
                 });
                 // A declaration that records no store cannot answer a binding the
                 // bundled identity launched, so that launch keeps the recorded
@@ -2142,7 +2152,7 @@ impl Instance {
         }
         let agent =
             Self::execution_agent_for(&self.tool, &self.get_tool_command(), &config.session)?;
-        self.resolve_native_execution_for(target, &config, agent, NativeAgent::Builtin(agent))
+        self.resolve_native_execution_for(target, &config, agent, NativeAgent::Builtin(agent), None)
     }
 
     fn resolve_native_execution_for(
@@ -2151,14 +2161,16 @@ impl Instance {
         config: &crate::session::config::Config,
         agent: &AgentDef<'_>,
         identity: NativeAgent,
+        selected_command: Option<&str>,
     ) -> Result<NativeExecution> {
-        let session_dir = self.managed_user_argv(agent)?;
-        let direct_capture = self.launch_invokes_resolved_agent_directly(agent);
+        let session_dir = self.managed_user_argv_from(agent, selected_command)?;
+        let direct_capture = self.launch_invokes_agent_directly_from(agent, selected_command);
         let target_session_id = target.map(|(sid, _, _)| sid.to_owned());
         let mut resolved_target_session_id = None;
         let mut inputs = self.native_launch_inputs(agent, config)?;
-        let parsed = super::launch_command::parse_launch_command(&self.get_tool_command())
-            .context("native program is missing")?;
+        let parsed =
+            super::launch_command::parse_launch_command(&self.tool_command_from(selected_command))
+                .context("native program is missing")?;
         inputs.environment.extend(parsed.assignments);
         anyhow::ensure!(
             inputs.container.as_ref().is_none_or(|container| {
@@ -4551,6 +4563,86 @@ sandbox = "pane_scoped"
         instance
             .validate_conversation_target(&fork.binding, Some(sid))
             .expect("the fork validates against the parent binding");
+
+        // A launch on the retained built-in route records no owner; a fresh one records it.
+        instance.resume_intent = ResumeIntent::Default;
+        let retained = instance
+            .prepare_launch_command(instance.conversation_state())
+            .expect("the retained binding launches");
+        assert_eq!(retained.launch_declaration, None);
+        let mut fresh = Instance::new("omp-fresh", project.to_str().unwrap());
+        fresh.tool = "omp".into();
+        fresh.command = "omp".into();
+        let fresh = fresh
+            .prepare_launch_command(fresh.conversation_state())
+            .expect("a fresh launch prepares");
+        assert_eq!(
+            fresh.launch_declaration,
+            Some(crate::session::LaunchDeclaration {
+                plugin: "aoe.sidecar".into(),
+                command: "omp".into()
+            })
+        );
+    }
+
+    /// A blank stored command launches the command of the declaration it records as owner.
+    #[test]
+    #[serial_test::serial]
+    fn a_blank_command_launches_the_declaration_it_records() {
+        let temp = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            ("HOME", temp.path().to_path_buf()),
+            ("XDG_CONFIG_HOME", temp.path().join(".config")),
+            ("USERPROFILE", temp.path().to_path_buf()),
+        ]);
+        let _featured = crate::session::test_support::EnvGuard::unset(&["AOE_FEATURED_INDEX_PATH"]);
+        let _bin = crate::session::test_support::install_login_shell_path_command(
+            temp.path(),
+            "omp-next",
+            "#!/bin/sh\nexit 0\n",
+        );
+        install_declared_manifest(
+            "aoe.sidecar",
+            r#"
+id = "aoe.sidecar"
+name = "Sidecar"
+version = "1.0.0"
+api_version = 34
+[[agent_integrations]]
+tool = "omp"
+command = "omp-next"
+[agent_integrations.launch.resume]
+kind = "flag"
+flag = "--continue"
+[agent_integrations.launch.capture]
+backend = "extension_sidecar"
+host = "pane_scoped"
+sandbox = "pane_scoped"
+"#,
+        );
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let mut fresh = Instance::new("omp-blank", project.to_str().unwrap());
+        fresh.tool = "omp".into();
+        let prepared = fresh
+            .prepare_launch_command(fresh.conversation_state())
+            .expect("a blank-command launch prepares");
+        assert!(
+            prepared
+                .command
+                .as_deref()
+                .is_some_and(|c| c.contains("omp-next")),
+            "{:?}",
+            prepared.command
+        );
+        assert_eq!(
+            prepared.launch_declaration.map(|owner| owner.command),
+            Some("omp-next".to_owned())
+        );
+        let execution = prepared.execution.expect("the declared launch pins");
+        assert_eq!(execution.program.file_name().unwrap(), "omp-next");
     }
 
     /// Installs an OMP-backed declaration for `example-helper` in the isolated

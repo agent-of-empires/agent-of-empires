@@ -1,5 +1,4 @@
 import {
-  type CSSProperties,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -2455,7 +2454,7 @@ function AppContent({
     };
   }, [singlePane, activeSession, caps.canUseTerminal, dockPaneIds, shellGroups.length, rightPanelView, paneDescriptor]);
   // The open Session's actions, a phone's only way to them; desktop keeps the sidebar row's menu.
-  // The open Session's full menu, the one a long press on its row opens, from a phone's title pill. Kept mounted after
+  // The open Session's full menu, the one a long press on its row opens, from a phone's title. Kept mounted after
   // it closes so a picker it opened, such as Rename, can finish.
   const [titleMenu, setTitleMenu] = useState<SessionMenuRequest | null>(null);
   const renderSessionMenu = (request: SessionMenuRequest) => (
@@ -2719,6 +2718,7 @@ function AppContent({
                           acpWorkerState={session.acp_worker_state ?? "absent"}
                           rateLimitAutoResume={session.rate_limit_auto_resume}
                           rateLimitFailoverTo={session.rate_limit_failover_to}
+                          rateLimitPoolExhausted={session.rate_limit_pool_exhausted}
                           accessRequest={session.access_request}
                           accessPeerTitle={linkPeerTitle(sessions, session.access_request)}
                           accessPeerLevel={linkPeerAccess(sessions, session.access_request)}
@@ -3354,12 +3354,6 @@ function AppContent({
               // The session drawer's colour on a phone: its home, and behind a Session card the drawer pushes aside, so
               // nothing lighter shows past the card's rounded edge.
               className={`h-(--app-height) flex flex-col ${phoneDrawer ? "bg-surface-950" : "bg-surface-900"} md:bg-surface-950 md:chrome-canvas text-text-primary overflow-hidden safe-area-inset`}
-              // What a phone's floating header covers, for the views that keep their banners and first lines clear of it.
-              style={
-                phoneDrawer
-                  ? ({ "--phone-header-h": "76px", "--phone-overlay-top": "76px" } as CSSProperties)
-                  : undefined
-              }
             >
               {phoneDrawer && (
                 <ClockStrip surface={drawerPushed || (phoneHome && !sidebarPluginPage) ? "950" : "900"} />
@@ -3474,9 +3468,9 @@ function AppContent({
                   ref={cardRef}
                   // With a Session open on a phone this is a card over the session drawer: the drawer pushes it aside
                   // whole, header and all, as clawbolt's and Claude's apps do.
-                  className={`flex-1 flex flex-col min-h-0 min-w-0 ${PUSH_MOTION} ${phoneHome ? "max-md:pt-[var(--phone-header-h)]" : ""} ${
+                  className={`flex-1 flex flex-col min-h-0 min-w-0 ${PUSH_MOTION} ${
                     phoneDrawer
-                      ? `max-md:relative max-md:z-10 ${phoneHome && !sidebarPluginPage ? "max-md:bg-surface-950" : "max-md:bg-surface-900"} max-md:has-[>[data-phone-banner]:not(:empty)]:[--phone-overlay-top:0px]`
+                      ? `max-md:relative max-md:z-10 ${phoneHome && !sidebarPluginPage ? "max-md:bg-surface-950" : "max-md:bg-surface-900"}`
                       : ""
                   } ${
                     drawerPushed
@@ -3485,18 +3479,15 @@ function AppContent({
                   }`}
                 >
                   {phoneDrawer && (
-                    // Floats over the Session, which scrolls beneath it; only its controls take taps. Placed by `top`, not a
-                    // transform, which would bound the ⋯ backdrop's `fixed` box to this strip.
-                    <div className="md:hidden absolute inset-x-0 top-[var(--vv-offset-top,0px)] z-30 pointer-events-none [&_:is(a,button,[role=menu],[role=dialog])]:pointer-events-auto">
-                      {topBar}
-                    </div>
+                    // Heads the card in its flow, so the Session starts under it. Placed by `top`, not a transform, which
+                    // would bound the ⋯ backdrop's `fixed` box to this strip.
+                    <div className="md:hidden relative top-[var(--vv-offset-top,0px)] z-30 shrink-0">{topBar}</div>
                   )}
                   {phoneDrawer && (
-                    // In the card's flow under the floating header, whose menus open over it and which it follows when
-                    // iOS pans. While it shows, the views below it start right under it instead of clearing the header.
+                    // In the card's flow under the header, whose menus open over it and which it follows when iOS pans.
                     <div
                       data-phone-banner
-                      className={`md:hidden relative top-[var(--vv-offset-top,0px)] z-20 shrink-0 mx-3 mb-2 ${phoneHome ? "" : "mt-[var(--phone-header-h)]"} ${PHONE_BANNER_CARD}`}
+                      className={`md:hidden relative top-[var(--vv-offset-top,0px)] z-20 shrink-0 mx-3 my-2 empty:my-0 ${PHONE_BANNER_CARD}`}
                     >
                       {bannerStack}
                     </div>

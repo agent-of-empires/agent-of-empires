@@ -1615,7 +1615,14 @@ fn question_picker(
         details: question
             .options
             .iter()
-            .map(|o| o.description.clone().filter(|d| !d.trim().is_empty()))
+            .map(|o| {
+                let parts: Vec<&str> = [o.description.as_deref(), o.preview.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .filter(|t| !t.trim().is_empty())
+                    .collect();
+                (!parts.is_empty()).then(|| parts.join("\n"))
+            })
             .collect(),
         options: question
             .options
@@ -1668,7 +1675,11 @@ fn approval_option_picker(pending: &reducer::PendingApproval) -> ChoicePicker {
     ChoicePicker {
         title: format!(" {} (Enter=pick · Esc=dismiss) ", pending.title),
         context: None,
-        details: Vec::new(),
+        details: pending
+            .options
+            .iter()
+            .map(|o| o.preview.clone().filter(|p| !p.trim().is_empty()))
+            .collect(),
         options: pending
             .options
             .iter()
@@ -2773,6 +2784,7 @@ mod tests {
                 option_id: format!("choice-{i}"),
                 name: (*name).into(),
                 kind,
+                preview: None,
             })
             .collect()
     }
@@ -2825,8 +2837,11 @@ mod tests {
     /// agent's own `option_id`, not an allow-once guess. See #3741.
     #[test]
     fn approval_option_picker_submits_the_agents_option_ids() {
-        let pending = pending_approval(true, answer_options(ApprovalOptionKind::AllowOnce));
+        let mut options = answer_options(ApprovalOptionKind::AllowOnce);
+        options[1].preview = Some("Draft reply".into());
+        let pending = pending_approval(true, options);
         let picker = approval_option_picker(&pending);
+        assert_eq!(picker.details, vec![None, Some("Draft reply".to_string())]);
         assert!(picker.title.contains("Pick a plan"));
         assert_eq!(
             picker.options,

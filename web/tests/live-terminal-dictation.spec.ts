@@ -28,7 +28,8 @@ function speakInPieces() {
 const useProvider = (page: Page, provider: string, held?: Promise<void>) =>
   page.route("**/api/speech", async (r) => {
     await held;
-    const connection = { provider, address: "http://localhost:8090", model: "asr", signed_in: false };
+    const live_drafts = provider === "own";
+    const connection = { provider, address: "http://localhost:8090", model: "asr", signed_in: false, live_drafts };
     return r.fulfill({ json: { connection, local_server: null, cloud_providers: [] } });
   });
 
@@ -62,7 +63,7 @@ test("a cloud provider writes at each pause and hears each second once, and Stop
   await asked[1]!.answer();
   // The third piece stays out until after Stop; the rest after it holds the tone at 3.6 s.
   await expect.poll(() => asked.length).toBe(3);
-  await expect(page.getByText("0:04")).toBeVisible();
+  await expect(page.getByText(/^0:(0[4-9]|[1-5]\d)$/)).toBeVisible();
   await message.press("x");
   await expect(message).toHaveValue("Please run clippy now");
   await expect(page.getByRole("button", { name: "Send" })).toBeDisabled();

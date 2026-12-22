@@ -488,20 +488,27 @@ pub(crate) async fn project_sessions(
                                     &store,
                                 )
                             });
+                    let exhausted = workerless
+                        .as_ref()
+                        .filter(|_| park.is_some() && failover_to.is_none())
+                        .and_then(|row| {
+                            crate::server::acp_reconciler::pool_exhausted(row, &failover, &store)
+                        });
                     let park = park.map(|park| {
                         park.info
                             .unwrap_or_else(crate::acp::state::RateLimitInfo::undated)
                     });
-                    (i, auto_resume, park, failover_to)
+                    (i, auto_resume, park, failover_to, exhausted)
                 })
                 .collect::<Vec<_>>()
         })
         .await
         .unwrap_or_default();
-        for (i, auto_resume, park, failover_to) in overlays {
+        for (i, auto_resume, park, failover_to, exhausted) in overlays {
             sessions[i].rate_limit_auto_resume = Some(auto_resume);
             sessions[i].rate_limit = park;
             sessions[i].rate_limit_failover_to = failover_to;
+            sessions[i].rate_limit_pool_exhausted = exhausted;
         }
     }
 
@@ -637,21 +644,32 @@ struct ScopedRow<'a> {
 
 impl serde::Serialize for ScopedRow<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let foreign = self.owner.is_some_and(|owner| owner != self.row.id);
-        if foreign
-            && (self.row.access_request.is_some()
-                || !self.row.mcp_links.is_empty()
-                || self.row.suggestion.is_some())
-        {
-            let mut row = self.row.clone();
-            row.access_request = None;
-            row.mcp_links.clear();
-            row.suggestion = None;
-            row.serialize(serializer)
-        } else {
-            self.row.serialize(serializer)
+        match self.owner {
+            Some(owner) => confined_row(self.row, owner).serialize(serializer),
+            None => self.row.serialize(serializer),
         }
     }
+}
+
+/// `row` as the confined caller `owner` may see it. Account limits are recorded by every session
+/// on the account, so the pool state is hidden on its own row too.
+pub(crate) fn confined_row<'a>(
+    row: &'a SessionResponse,
+    owner: &str,
+) -> std::borrow::Cow<'a, SessionResponse> {
+    let mut shown = std::borrow::Cow::Borrowed(row);
+    if row.rate_limit_pool_exhausted.is_some() {
+        shown.to_mut().rate_limit_pool_exhausted = None;
+    }
+    if owner != row.id
+        && (row.access_request.is_some() || !row.mcp_links.is_empty() || row.suggestion.is_some())
+    {
+        let shown = shown.to_mut();
+        shown.access_request = None;
+        shown.mcp_links.clear();
+        shown.suggestion = None;
+    }
+    shown
 }
 
 /// Each profile's Group paths in `groups.json` order, the Custom order of its Group headers.
@@ -1570,6 +1588,7 @@ mod workspace_ordering_tests {
             rate_limit: None,
             rate_limit_auto_resume: None,
             rate_limit_failover_to: None,
+            rate_limit_pool_exhausted: None,
             queued_count: 0,
             queue_reason: None,
             acp_capable: false,
@@ -1603,6 +1622,15 @@ mod workspace_ordering_tests {
             hidden_group: None,
             snoozed_until: None,
             unread: false,
+        }
+    }
+
+    #[test]
+    fn a_confined_caller_never_sees_the_state_of_other_accounts() {
+        let mut row = mock_response("s1", "/tmp/repo", None);
+        row.rate_limit_pool_exhausted = Some(crate::daemon::PoolExhausted { next_free: None });
+        for owner in ["s1", "s2"] {
+            assert_eq!(confined_row(&row, owner).rate_limit_pool_exhausted, None);
         }
     }
 

@@ -4,12 +4,13 @@ import { useAui } from "@assistant-ui/react";
 import { useEffect } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { setDraftAttachments, getDraftAttachments } from "../../../lib/acpDrafts";
+import { setDraft, setDraftAttachments, getDraftAttachments } from "../../../lib/acpDrafts";
 import { toastBus } from "../../../lib/toastBus";
 import { emptyAcpState, type ActivityRow, type PromptAttachmentInput } from "../../../lib/acpTypes";
 
 const session = vi.hoisted(() => ({
   activity: [] as ActivityRow[],
+  optimistic: [] as ActivityRow[],
   releaseSend: null as (() => void) | null,
 }));
 const sendPrompt = vi.hoisted(() =>
@@ -25,6 +26,8 @@ const unsentRows = vi.hoisted(() => ({
   markPromptNotSent: vi.fn(),
   keepNotSent: vi.fn(),
   showSendFailure: vi.fn(),
+  dismissLabelledPrompt: vi.fn(),
+  removeLabelledPrompt: vi.fn(),
 }));
 
 // Gates and counts the restore read/save so ordering is controlled, never slept on.
@@ -58,7 +61,7 @@ vi.mock("../../../lib/attachmentStore", async (importOriginal) => {
 
 vi.mock("../../../hooks/useAcpSession", () => ({
   useAcpSession: () => ({
-    state: { ...emptyAcpState(), activity: session.activity },
+    state: { ...emptyAcpState(), activity: session.activity, optimisticRows: session.optimistic },
     sendPrompt,
     ...unsentRows,
     cancelPrompt: async () => {},
@@ -67,7 +70,7 @@ vi.mock("../../../hooks/useAcpSession", () => ({
 }));
 
 import { AcpRuntime } from "../AcpRuntime";
-import { withOptimisticRows, withoutDismissedLabels } from "../optimisticRows";
+import { withOptimisticRows, withoutDismissedLabels, withoutPutBack } from "../optimisticRows";
 import type { ComposerField } from "../composerField";
 
 const row = (id: string, kind: ActivityRow["kind"], text: string): ActivityRow => ({
@@ -119,6 +122,7 @@ describe("AcpRuntime", () => {
     pendingAttachments: PromptAttachmentInput[];
     setPendingAttachments: (u: (p: PromptAttachmentInput[]) => PromptAttachmentInput[]) => void;
     composerFieldRef: { current: ComposerField | null };
+    putBackLabelledPrompt: (id: string, attempt: number | undefined) => "put" | "busy";
   };
   function Panel({ ctx, field }: { ctx: Ctx; field?: ComposerField }) {
     const thread = useAui().thread;
@@ -138,6 +142,9 @@ describe("AcpRuntime", () => {
         </button>
         <button type="button" onClick={() => ctx.setPendingAttachments((p) => [...p, staged])}>
           stage
+        </button>
+        <button type="button" onClick={(e) => (e.currentTarget.dataset.result = ctx.putBackLabelledPrompt("row-1", 3))}>
+          put back
         </button>
       </>
     );
@@ -272,18 +279,79 @@ describe("AcpRuntime", () => {
       unsentRows.showSendFailure.mockClear();
     });
 
-    it("goes back in an empty field with its attachments, and its row carries the message the strip says why", async () => {
-      session.activity = [];
-      const field = typed("");
-      const release = answer(unsent("row-1", [staged]));
-      const view = mount("sess-unsent", field);
+    // Text typed after sending, then emptied just before the refusal settles: its save is still pending.
+    it.each([
+      ["", undefined],
+      [" though the box was emptied before its draft saved", "typed after sending"],
+    ])(
+      "goes back in an empty field with its attachments%s, and its row carries the message the strip says why",
+      async (_label, savedHere) => {
+        session.activity = [];
+        const field = typed("");
+        const release = answer(unsent("row-1", [staged]));
+        const id = savedHere ? "sess-unsent-saved" : "sess-unsent";
+        const view = mount(id, field);
+        await flush();
+        await click(view, "append");
+        if (savedHere) setDraft(id, savedHere);
+        await release();
+        expect(unsentRows.restoreUnsentPrompt).toHaveBeenCalledWith("row-1", "Could not send prompt (400). too long");
+        expect(unsentRows.markPromptNotSent).not.toHaveBeenCalled();
+        expect(field.load).toHaveBeenCalledWith("go");
+        expect(names(view)).toBe("staged.png");
+        expect(unsentRows.showSendFailure).not.toHaveBeenCalled();
+      },
+    );
+
+    // Put back asks what the automatic restore asks, never loads over what the message box holds, and keeps the
+    // message until the box's draft and files are stored.
+    it.each([
+      ["an empty message box takes the text and the files still in memory", "", "memory", "put", "staged.png", 0],
+      ["a message box in use is left as it was", "newer", "memory", "busy", "", 0],
+      ["a box just emptied takes it before its draft is saved", "", "memory", "put", "staged.png", 0, "newer"],
+      ["files read back after a reload stay behind, and a toast says so", "", "reloaded", "put", "", 2],
+      ["a landed server row takes the files this browser still holds", "", "landed", "put", "staged.png", 0],
+      ["a draft storage refuses leaves the message to retry from", "", "refused", "put", "staged.png", 0],
+    ] as const)("Put back: %s", async (_label, text, shape, result, files, notKept, savedHere?: string) => {
+      const file = (url: string) => [
+        { id: "a", kind: "image" as const, mimeType: "image/png", name: "staged.png", size: 6, url },
+      ];
+      const inMemory = file(`data:image/png;base64,${staged.dataB64}`);
+      const attempt = { ...row("row-1", "user_prompt", "go"), promptSeq: 3 };
+      session.activity = [
+        shape === "landed"
+          ? { ...attempt, attachments: file("/api/sessions/s/acp/attachments/a") }
+          : {
+              ...attempt,
+              notSent: true,
+              ...(shape === "reloaded" ? { attachmentsNotKept: 2 } : { attachments: inMemory }),
+            },
+      ];
+      session.optimistic = shape === "landed" ? [{ ...attempt, notSent: true, attachments: inMemory }] : [];
+      unsentRows.removeLabelledPrompt.mockClear();
+      const notes: string[] = [];
+      toastBus.handler = { push: () => {}, error: () => {}, info: (m) => void notes.push(m), openLink: () => {} };
+      const refuse = vi.spyOn(Storage.prototype, "setItem");
+      if (shape === "refused")
+        refuse.mockImplementation(() => {
+          throw new DOMException("full", "QuotaExceededError");
+        });
+      const field = typed(text);
+      const id = `sess-put-back-${shape}-${text}-${savedHere ?? ""}`;
+      if (savedHere) setDraft(id, savedHere);
+      const view = mount(id, field);
       await flush();
-      await click(view, "append");
-      await release();
-      expect(unsentRows.restoreUnsentPrompt).toHaveBeenCalledWith("row-1", "Could not send prompt (400). too long");
-      expect(unsentRows.markPromptNotSent).not.toHaveBeenCalled();
-      expect(field.load).toHaveBeenCalledWith("go");
-      expect(names(view)).toBe("staged.png");
+      await click(view, "put back");
+      expect(view.getByText("put back").dataset.result).toBe(result);
+      expect(names(view)).toBe(files);
+      await flush();
+      refuse.mockRestore();
+      if (result === "put") expect(field.load).toHaveBeenCalledWith("go");
+      else expect(field.load).not.toHaveBeenCalled();
+      if (result === "busy" || shape === "refused") expect(unsentRows.removeLabelledPrompt).not.toHaveBeenCalled();
+      else await vi.waitFor(() => expect(unsentRows.removeLabelledPrompt).toHaveBeenCalledWith("row-1", 3, undefined));
+      expect(unsentRows.dismissLabelledPrompt).not.toHaveBeenCalled();
+      expect(notes).toEqual(notKept ? [expect.stringContaining(`its ${notKept} attachments`)] : []);
       expect(unsentRows.showSendFailure).not.toHaveBeenCalled();
     });
 
@@ -439,6 +507,7 @@ describe("withOptimisticRows", () => {
     expect(labels(["a@1", "b@2"])).toEqual([false, false, true]);
     // `c` failed again after its dismissed attempt.
     expect(labels(["c@1"])).toEqual([true, true, true]);
+    expect(withoutPutBack(rows, ["a@1", "a@1:put-back"]).map((r) => r.id)).toEqual(["b", "c"]);
   });
 
   it.each([

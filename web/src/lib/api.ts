@@ -1095,7 +1095,7 @@ export interface PluginAgentProfile {
   mcp_prefixes?: string[];
   mcp_title_separator?: string | null;
   card_aliases?: Partial<Record<"execute" | "read" | "edit" | "delete" | "search" | "fetch" | "think", string[]>>;
-  special_titles?: Partial<Record<"skill_names" | "schedule_names" | "harness_names" | "workflow_names", string[]>>;
+  special_titles?: Partial<Record<"skill_names" | "workflow_names", string[]>>;
   memory_path_regex?: string | null;
   mobile_monitor_only?: boolean;
   free_text_options?: FreeTextOptions | null;
@@ -4820,6 +4820,8 @@ export interface SpeechConnection {
   address: string;
   model: string;
   signed_in: boolean;
+  /** Whether to send the words still being said about every second; a cloud provider hears each second once. */
+  live_drafts: boolean;
 }
 
 export interface SpeechCloudProvider {
@@ -4827,6 +4829,8 @@ export interface SpeechCloudProvider {
   name: string;
   /** Where the user gets a key. */
   keys_at: string;
+  /** What it costs beyond other providers. */
+  note?: string;
 }
 
 export interface SpeechStatus {
@@ -4855,7 +4859,7 @@ export type SpeechConnectResult = { ok: true; connection: SpeechConnection; seco
 /** `"refused"` where this Daemon offers no speech, as in CityHall mode; `null` when it did not answer. */
 export async function fetchSpeech(): Promise<SpeechStatus | "refused" | null> {
   try {
-    const reply = await fetch("/api/speech");
+    const reply = await fetch("/api/speech", { signal: AbortSignal.timeout(SETUP_REQUEST_TIMEOUT_MS) });
     if (reply.status === 403) return "refused";
     return reply.ok ? ((await reply.json()) as SpeechStatus) : null;
   } catch {
@@ -4878,11 +4882,15 @@ export function forgetSpeech(): Promise<{ ok: true } | SpeechRefusal> {
 
 export type SpeechText = { ok: true; text: string } | SpeechRefusal;
 
-/** `hints` are words to expect, such as names. */
-export function transcribeSpeech(wav: Blob, hints: string[]): Promise<SpeechText> {
+/** `hints` are words to expect, such as names. The Daemon refuses it once `provider` is not the connected one. */
+export function transcribeSpeech(wav: Blob, hints: string[], provider: string): Promise<SpeechText> {
   return askSpeech("/api/speech/transcriptions", {
     method: "POST",
-    headers: { "Content-Type": "audio/wav", "AoE-Speech-Hints": encodeURIComponent(hints.join("\n")) },
+    headers: {
+      "Content-Type": "audio/wav",
+      "AoE-Speech-Hints": encodeURIComponent(hints.join("\n")),
+      "AoE-Speech-Provider": provider,
+    },
     body: wav,
   });
 }

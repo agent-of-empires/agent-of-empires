@@ -67,6 +67,8 @@ pub struct ToolCall {
     pub parent_tool_call_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_recall: Option<MemoryRecall>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_presentation: Option<ToolPresentation>,
     /// File diffs attached via ACP `ToolCallContent::Diff`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub diffs: Vec<DiffPreview>,
@@ -80,6 +82,38 @@ pub struct MemoryRecall {
     pub paths: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub synthesized_text: Option<String>,
+}
+
+/// A tool card header, from `_meta.aoe.tool_presentation` or the agent profile.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ToolPresentation {
+    /// An icon name; clients fall back to a default icon for one they do not know.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chips: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<crate::acp::aoe_meta::ToolRole>,
+    /// Input arguments the card leaves out of its input block.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub omit_args: Vec<String>,
+    /// Built by AoE rather than sent by the agent, so it never replaces the agent's own.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub synthesized: bool,
+}
+
+impl ToolPresentation {
+    /// `incoming` over `prev`, except that a synthesized header never replaces an agent's own.
+    pub fn merged(incoming: Option<&Self>, prev: Option<&Self>) -> Option<Self> {
+        match (incoming, prev) {
+            (Some(new), Some(old)) if new.synthesized && !old.synthesized => Some(old.clone()),
+            (new, old) => new.or(old).cloned(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -931,7 +965,7 @@ pub struct AcpState {
 /// semantics or `AcpState`'s fields change: a checkpoint from another version
 /// is discarded and the log replayed from the start. Bump it too when
 /// `AcpState::sidebar_status` changes, since boot trusts the stored status.
-pub const FOLD_VERSION: u32 = 4;
+pub const FOLD_VERSION: u32 = 5;
 
 /// A fold as persisted: `AcpState`'s wire form omits fields the fold needs.
 #[derive(Serialize)]
@@ -1120,6 +1154,12 @@ pub enum Event {
         /// Replaces the call's diffs when present (Codex sends them on updates).
         #[serde(default)]
         diffs: Option<Vec<DiffPreview>>,
+        /// Adopted only while the call has no parent yet.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_tool_call_id: Option<String>,
+        /// A header the agent profile builds once the call's input arrives.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_presentation: Option<ToolPresentation>,
     },
     ApprovalRequested {
         approval: Approval,
@@ -1594,6 +1634,8 @@ impl AcpState {
                 prompt,
                 started_at,
                 diffs,
+                parent_tool_call_id,
+                tool_presentation,
             } => {
                 if let Some(tool) = self
                     .in_flight_tool
@@ -1617,6 +1659,13 @@ impl AcpState {
                     if let Some(diffs) = diffs {
                         tool.diffs = diffs;
                     }
+                    if tool.parent_tool_call_id.is_none() {
+                        tool.parent_tool_call_id = parent_tool_call_id;
+                    }
+                    tool.tool_presentation = ToolPresentation::merged(
+                        tool_presentation.as_ref(),
+                        tool.tool_presentation.as_ref(),
+                    );
                 }
             }
             Event::ApprovalRequested { approval } => {
@@ -2039,13 +2088,18 @@ impl AcpState {
             self.compaction_tool_id = Some(tool_call.id.clone());
         }
         match self.in_flight_tool.as_mut() {
-            // A repeated start frame for the same call keeps diffs an update already attached.
+            // A repeated start frame for the same call keeps the diffs, parent and memory
+            // recall an earlier frame attached.
             Some(existing) if existing.id == tool_call.id => {
                 let diffs = std::mem::take(&mut existing.diffs);
+                let parent = existing.parent_tool_call_id.take();
+                let recall = existing.memory_recall.take();
                 *existing = tool_call;
                 if existing.diffs.is_empty() {
                     existing.diffs = diffs;
                 }
+                existing.parent_tool_call_id = existing.parent_tool_call_id.take().or(parent);
+                existing.memory_recall = existing.memory_recall.take().or(recall);
             }
             _ => self.in_flight_tool = Some(tool_call),
         }
@@ -2373,6 +2427,7 @@ pub mod test_support {
                 started_at: crate::time::Timestamp::default(),
                 parent_tool_call_id: None,
                 memory_recall: None,
+                tool_presentation: None,
                 diffs: Vec::new(),
             },
         }
@@ -2452,6 +2507,7 @@ mod tests {
                 started_at: crate::time::Timestamp::now(),
                 parent_tool_call_id: None,
                 memory_recall: None,
+                tool_presentation: None,
                 diffs: Vec::new(),
             },
             Vec::new(),
@@ -2782,6 +2838,7 @@ mod tests {
             started_at: Timestamp::now(),
             parent_tool_call_id: None,
             memory_recall: None,
+            tool_presentation: None,
             diffs: Vec::new(),
         };
         let approval = build_approval(tool(), Vec::new());
@@ -3059,6 +3116,7 @@ mod tests {
             started_at: Timestamp::now(),
             parent_tool_call_id: None,
             memory_recall: None,
+            tool_presentation: None,
             diffs: Vec::new(),
         }
     }
@@ -3275,6 +3333,8 @@ mod tests {
             args_preview: None,
             started_at: None,
             diffs: None,
+            parent_tool_call_id: None,
+            tool_presentation: None,
         };
         assert!(
             !applied([compact_tool(), retitle, tool_done("tc-compact", false)]).compacting,

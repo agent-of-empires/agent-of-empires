@@ -129,12 +129,12 @@ test("the phone footer keeps mode and options in compact chips on one row", asyn
   expect(footerBox.height).toBeLessThan(60);
   expect(modeBox.height).toBeGreaterThanOrEqual(44);
   expect(optionsBox.height).toBeGreaterThanOrEqual(44);
-  for (const name of ["Add to your message"]) {
+  for (const name of ["Add to your message", "Dictate"]) {
     const box = (await page.getByRole("button", { name }).boundingBox())!;
     expect(box.height).toBeGreaterThanOrEqual(44);
     expect(box.width).toBeGreaterThanOrEqual(44);
   }
-  for (const name of ["Add file context (@)", "Slash command (/)", /Attach files/]) {
+  for (const name of ["Add file context (@)", "Slash command (/)", /Attach files/, "Voice mode"]) {
     await expect(page.getByRole("button", { name })).toHaveCount(0);
   }
   expect(Math.abs(modeBox.y - optionsBox.y)).toBeLessThan(6);
@@ -354,6 +354,11 @@ test("the + sheet groups attach, mention and command, and puts the trigger at th
   await page.getByTestId("mobile-add-command").tap();
   await expect(box).toHaveValue("@ /");
   await expect(box).toBeFocused();
+
+  await trigger.tap();
+  await page.getByTestId("mobile-add-voice").tap();
+  await expect(sheet).toBeHidden();
+  await expect(page.getByTestId("voice-mode")).toBeVisible();
 });
 
 test("an open sheet sits on body, so the composer collapse toggle cannot cover it", async ({ page }) => {
@@ -418,17 +423,23 @@ test("a long mode name and a running turn keep the phone footer on one row", asy
   const footer = page.getByTestId("composer-footer");
   expect((await footer.boundingBox())!.height).toBeLessThan(60);
   expect(await footer.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(0);
-  for (const control of [
-    page.getByTestId("composer-mode-chip"),
-    page.getByTestId("composer-options-chip"),
-    page.getByRole("button", { name: "Add to your message" }),
-    page.getByRole("button", { name: "Stop", exact: true }),
-    page.getByRole("button", { name: "Queue follow-up message" }),
-  ]) {
-    const bounds = (await control.boundingBox())!;
-    expect(bounds.height).toBeGreaterThanOrEqual(44);
-    expect(bounds.x).toBeGreaterThanOrEqual(0);
-    expect(bounds.x + bounds.width).toBeLessThanOrEqual(page.viewportSize()!.width);
+  for (const width of [390, 360]) {
+    await page.setViewportSize({ width, height: 664 });
+    let end = 0;
+    for (const control of [
+      page.getByRole("button", { name: "Add to your message" }),
+      page.getByTestId("composer-mode-chip"),
+      page.getByTestId("composer-options-chip"),
+      page.getByRole("button", { name: "Stop", exact: true }),
+      page.getByRole("button", { name: "Dictate" }),
+      page.getByRole("button", { name: "Queue follow-up message" }),
+    ]) {
+      const bounds = (await control.boundingBox())!;
+      expect(bounds.height).toBeGreaterThanOrEqual(44);
+      expect(bounds.x).toBeGreaterThanOrEqual(end);
+      end = bounds.x + bounds.width;
+    }
+    expect(end).toBeLessThanOrEqual(width);
   }
 });
 
