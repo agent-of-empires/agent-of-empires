@@ -22,6 +22,7 @@ pub(crate) fn config() -> Value {
             "grant": {
                 "manifest_hash": "abc",
                 "capabilities": ["sessions"],
+                "run_files": {"bin/worker": "sha256:abc"},
                 "granted_at": "2026-01-02T03:04:05Z",
             },
             "dismissed_update": "1.2.3",

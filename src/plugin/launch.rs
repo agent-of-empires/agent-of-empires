@@ -165,6 +165,18 @@ pub fn resolve_launch(
     })
 }
 
+/// Plugin-relative path of a release-binary worker.
+pub(super) fn release_binary_path<'a>(
+    asset: &'a str,
+    version: &str,
+    bin: Option<&'a str>,
+) -> std::borrow::Cow<'a, str> {
+    match bin {
+        Some(bin) => std::borrow::Cow::Borrowed(bin),
+        None => super::fetch::render_asset_template(asset, version),
+    }
+}
+
 pub(crate) fn resolve_release_binary(
     plugin_id: &str,
     dir: &Path,
@@ -173,10 +185,7 @@ pub(crate) fn resolve_release_binary(
     bin: Option<&str>,
     resolver: &dyn LaunchResolver,
 ) -> Result<PathBuf, LaunchError> {
-    let target = match bin {
-        Some(bin) => std::borrow::Cow::Borrowed(bin),
-        None => super::fetch::render_asset_template(asset, version),
-    };
+    let target = release_binary_path(asset, version, bin);
     resolve_in_tree(plugin_id, dir, target.as_ref(), resolver, |path| {
         LaunchError::ReleaseBinaryMissing {
             plugin_id: plugin_id.to_owned(),

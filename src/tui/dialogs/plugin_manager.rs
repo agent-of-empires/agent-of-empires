@@ -655,10 +655,7 @@ impl PluginManagerDialog {
             },
             Popup::Reapprove(consent) => match key.code {
                 KeyCode::Char('y') | KeyCode::Enter => {
-                    match crate::plugin::install::approve_installed(
-                        &consent.id,
-                        &consent.manifest_hash,
-                    ) {
+                    match crate::plugin::install::approve_installed(&consent) {
                         Ok(()) => {
                             self.info = Some(format!("Approved {}.", consent.id));
                             self.error = None;
@@ -1670,9 +1667,18 @@ impl PluginManagerDialog {
             Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
         ))];
         lines.push(Line::from(Span::styled(
-            "Its manifest changed since the last approval; it stays inactive until re-approved.",
+            "It changed since the last approval; it stays inactive until re-approved.",
             Style::default().fg(theme.dimmed),
         )));
+        if !consent.changed_files.is_empty() {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "Changed files it runs: {}",
+                    consent.changed_files.join(", ")
+                ),
+                Style::default().fg(theme.waiting),
+            )));
+        }
         lines.push(Line::from(Span::styled(
             format!("Validation: {}", consent.validation),
             Style::default().fg(theme.dimmed),
@@ -2493,6 +2499,8 @@ mod mouse_tests {
                 },
             ],
             manifest_hash: "sha256:hash".into(),
+            run_files: Default::default(),
+            changed_files: vec!["bin/worker".into()],
         }));
         let buffer = draw(100, 30, |f, theme| dialog.render(f, f.area(), theme));
         // The command renders with visible escapes and its plain text intact,

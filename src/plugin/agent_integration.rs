@@ -3368,6 +3368,7 @@ send_keys_enter_delay_ms = {delay_ms}
                         ),
                         capabilities: capabilities.iter().map(|c| (*c).to_owned()).collect(),
                         env_policy: None,
+                        run_files: Default::default(),
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..PluginConfig::default()
@@ -3415,6 +3416,7 @@ oneshot_flag = "-p"
                         ),
                         capabilities: Vec::new(),
                         env_policy: None,
+                        run_files: Default::default(),
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..Default::default()
@@ -3501,6 +3503,7 @@ oneshot_flag = "-p"
                             ),
                             capabilities: Vec::new(),
                             env_policy: None,
+                            run_files: Default::default(),
                             granted_at: crate::time::Timestamp::now(),
                         }),
                         ..Default::default()
@@ -3673,6 +3676,7 @@ mode = "native_only"
                         ),
                         capabilities: vec!["session.integration".into()],
                         env_policy: None,
+                        run_files: Default::default(),
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..Default::default()

@@ -1,0 +1,208 @@
+//! The files in a plugin's folder that its manifest tells the host to run. A grant records their
+//! digests, so one that changes on disk needs a new approval (#7593).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use anyhow::{bail, Context, Result};
+use aoe_plugin_api::{PluginManifest, RuntimeSpec};
+
+/// Digest by the path the manifest gives.
+pub type RunFiles = BTreeMap<String, String>;
+
+/// Every word of a command counts when it names a file, since `node dist/worker.js` runs the
+/// script. What those programs load themselves is not covered.
+pub fn read(dir: &Path, manifest: &PluginManifest) -> Result<RunFiles> {
+    let mut words = BTreeSet::new();
+    match &manifest.runtime {
+        Some(RuntimeSpec::Command { command, .. }) => words.extend(command.iter().cloned()),
+        Some(RuntimeSpec::ReleaseBinary { asset, bin }) => {
+            words.insert(
+                super::launch::release_binary_path(asset, &manifest.version, bin.as_deref())
+                    .into_owned(),
+            );
+        }
+        None => {}
+    }
+    words.extend(manifest.ui.iter().flat_map(|ui| ui.terminal.clone()));
+    words.extend(
+        manifest
+            .agent_integrations
+            .iter()
+            .filter_map(|agent| Some(agent.acp.as_ref()?.proxy.command.clone())),
+    );
+    let mut files = RunFiles::new();
+    for word in words {
+        let digest = digest(dir, &word).with_context(|| format!("reading {word:?}"))?;
+        files.extend(digest.map(|digest| (word, digest)));
+    }
+    Ok(files)
+}
+
+fn digest(dir: &Path, word: &str) -> Result<Option<String>> {
+    let path = dir.join(word);
+    if Path::new(word).is_absolute() || !path.is_file() {
+        return Ok(None);
+    }
+    let root = dir.canonicalize()?;
+    if path.canonicalize()?.starts_with(&root) {
+        return Ok(Some(PluginManifest::hash_bytes(&std::fs::read(&path)?)));
+    }
+    // A venv links to the system's Python, whose upgrades are not the plugin's: record where the
+    // link leaves the folder, not the bytes there.
+    let mut at = path;
+    while let Ok(target) = std::fs::read_link(&at) {
+        let parent = at.parent().unwrap_or(dir).to_path_buf();
+        at = parent.join(target);
+        let inside = at
+            .parent()
+            .and_then(|parent| parent.canonicalize().ok())
+            .is_some_and(|parent| parent.starts_with(&root));
+        if !inside {
+            break;
+        }
+    }
+    Ok(Some(format!("link:{}", at.display())))
+}
+
+/// Refuses to launch from plugin `id` once its files on disk are not the approved ones. The loaded
+/// registry may predate the change, so it is reloaded then and every surface shows the plugin inactive.
+pub fn check_approved(id: &str) -> Result<()> {
+    let config = crate::session::Config::load()?;
+    let dir = super::plugins_dir()?.join(id);
+    let grant = config.plugins.get(id).and_then(|p| p.grant.as_ref());
+    let approved = grant
+        .zip(super::install::installed_manifest(id))
+        .is_some_and(|(grant, (manifest, hash))| {
+            super::registry::grant_covers(grant, &manifest, &hash, &dir)
+        });
+    if !approved {
+        super::reload_registry_if_config_reads()?;
+        bail!(
+            "plugin {id} changed on disk since it was approved; review it with `aoe plugin update {id}`"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::plugin::install::{approve_installed, reapprove_consent};
+    use crate::session::{update_config, CapabilityGrant, PluginConfig};
+
+    fn manifest(api_version: u32, rest: &str) -> String {
+        format!(
+            "id = \"acme.tool\"\nname = \"Tool\"\nversion = \"1.0.0\"\n\
+             api_version = {api_version}\n{rest}"
+        )
+    }
+
+    /// The files each kind of declaration runs, script arguments included, and no other.
+    #[test]
+    fn every_file_the_manifest_runs_counts_and_no_other() {
+        use aoe_plugin_api::API_VERSION;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("plugin");
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        for name in ["bin/worker", "worker.py", "bin/view", "bin/proxy", "other"] {
+            std::fs::write(dir.join(name), name).unwrap();
+        }
+        std::os::unix::fs::symlink("/bin/sh", dir.join("bin/python")).unwrap();
+        let runtime = |body: &str| {
+            manifest(
+                API_VERSION,
+                &format!("capabilities = [\"runtime.worker\"]\n\n[runtime]\n{body}\n"),
+            )
+        };
+        let hash = |name: &str| PluginManifest::hash_bytes(name.as_bytes());
+        for (toml, expected) in [
+            (
+                runtime("kind = \"command\"\ncommand = [\"bin/worker\", \"--flag\", \"/bin/sh\"]"),
+                vec![("bin/worker", hash("bin/worker"))],
+            ),
+            (
+                runtime("kind = \"command\"\nsystem = true\ncommand = [\"python3\", \"worker.py\"]"),
+                vec![("worker.py", hash("worker.py"))],
+            ),
+            (
+                runtime("kind = \"command\"\ncommand = [\"bin/python\"]"),
+                vec![("bin/python", "link:/bin/sh".to_string())],
+            ),
+            (
+                runtime("kind = \"release-binary\"\nasset = \"tool.tar.gz\"\nbin = \"bin/worker\""),
+                vec![("bin/worker", hash("bin/worker"))],
+            ),
+            (
+                manifest(
+                    API_VERSION,
+                    "capabilities = [\"process.spawn\"]\n\n[[ui]]\nslot = \"page\"\nid = \"board\"\n\
+                     title = \"Board\"\nentry = \"board.html\"\nterminal = [\"bin/view\"]\n",
+                ),
+                vec![("bin/view", hash("bin/view"))],
+            ),
+            (
+                manifest(
+                    API_VERSION,
+                    "capabilities = [\"acp.agent.provide\"]\n\n[[agent_integrations]]\ntool = \"zz\"\n\
+                     command = \"zz\"\n\n[agent_integrations.acp]\nid = \"zz\"\ndisplay_name = \"ZZ\"\n\
+                     failure_policy = \"refuse\"\n\n[agent_integrations.acp.proxy]\n\
+                     command = \"bin/proxy\"\nprotocol_version = 2\nprimitive_schema_version = 3\n",
+                ),
+                vec![("bin/proxy", hash("bin/proxy"))],
+            ),
+        ] {
+            let manifest = PluginManifest::from_toml_str(&toml).unwrap();
+            let expected = expected.into_iter().map(|(path, hash)| (path.into(), hash));
+            assert_eq!(read(&dir, &manifest).unwrap(), expected.collect(), "{toml}");
+        }
+    }
+
+    /// An edit after the registry loaded stops a launch, and only the reviewed bytes are approved.
+    #[test]
+    #[serial_test::serial]
+    fn an_edited_worker_stays_inactive_until_what_was_reviewed_is_approved() {
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let id = "acme.tool";
+        let toml = manifest(
+            aoe_plugin_api::API_VERSION,
+            "capabilities = [\"runtime.worker\"]\n\n[runtime]\nkind = \"command\"\ncommand = [\"bin/worker\"]\n",
+        );
+        let dir = crate::plugin::plugins_dir().unwrap().join(id);
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        std::fs::write(dir.join("aoe-plugin.toml"), &toml).unwrap();
+        let edit = |text: &str| std::fs::write(dir.join("bin/worker"), text).unwrap();
+        edit("approved");
+        let grant = CapabilityGrant {
+            manifest_hash: PluginManifest::hash_bytes(toml.as_bytes()),
+            capabilities: vec!["runtime.worker".into()],
+            env_policy: None,
+            run_files: read(&dir, &PluginManifest::from_toml_str(&toml).unwrap()).unwrap(),
+            granted_at: crate::time::Timestamp::now(),
+        };
+        let entry = PluginConfig {
+            source: Some("gh:acme/tool".into()),
+            grant: Some(grant),
+            ..PluginConfig::default()
+        };
+        update_config(|config| config.plugins.insert(id.into(), entry)).unwrap();
+        let active = || crate::plugin::registry().get(id).unwrap().active();
+        crate::plugin::reload_registry();
+        assert!(active());
+        check_approved(id).unwrap();
+
+        edit("edited");
+        assert!(check_approved(id).is_err());
+        assert!(!active(), "the refusal updates what every surface shows");
+
+        let shown = reapprove_consent(id).unwrap();
+        assert_eq!(shown.changed_files, ["bin/worker"]);
+        edit("edited again");
+        assert!(approve_installed(&shown).is_err());
+        assert!(!active());
+        approve_installed(&reapprove_consent(id).unwrap()).unwrap();
+        assert!(active());
+        check_approved(id).unwrap();
+    }
+}

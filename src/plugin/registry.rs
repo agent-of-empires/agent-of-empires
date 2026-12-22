@@ -162,6 +162,7 @@ pub(super) fn grant_covers(
     grant: &CapabilityGrant,
     manifest: &PluginManifest,
     manifest_hash: &str,
+    plugin_dir: &Path,
 ) -> bool {
     grant.manifest_hash == manifest_hash
         && grant.env_policy
@@ -173,6 +174,13 @@ pub(super) fn grant_covers(
             .capabilities
             .iter()
             .all(|c| grant.capabilities.iter().any(|g| g == c.as_str()))
+        && match super::run_files::read(plugin_dir, manifest) {
+            Ok(files) => files == grant.run_files,
+            Err(error) => {
+                tracing::warn!(target: "plugin", plugin = %manifest.id.as_str(), "cannot check the files it runs: {error:#}");
+                false
+            }
+        }
 }
 
 type FolderListing = std::sync::OnceLock<Option<Arc<PageFolder>>>;
@@ -455,7 +463,7 @@ fn load_external(
         let enabled = plugin_config.map(|p| p.enabled).unwrap_or(true);
         let granted = plugin_config
             .and_then(|p| p.grant.as_ref())
-            .map(|g| grant_covers(g, &manifest, &manifest_hash))
+            .map(|g| grant_covers(g, &manifest, &manifest_hash, &dir))
             .unwrap_or(false);
 
         plugins.push(LoadedPlugin {
@@ -576,23 +584,25 @@ capabilities = ["net", "fs.read"]
             manifest_hash: hash.to_string(),
             capabilities: vec!["net".into(), "fs.read".into()],
             env_policy: None,
+            run_files: Default::default(),
             granted_at: crate::time::Timestamp::now(),
         };
-        assert!(grant_covers(&full, &manifest, hash));
+        assert!(grant_covers(&full, &manifest, hash, Path::new(".")));
 
         let stale = CapabilityGrant {
             manifest_hash: "sha256:old".to_string(),
             env_policy: None,
             ..full.clone()
         };
-        assert!(!grant_covers(&stale, &manifest, hash));
+        assert!(!grant_covers(&stale, &manifest, hash, Path::new(".")));
 
         let partial = CapabilityGrant {
             manifest_hash: hash.to_string(),
             capabilities: vec!["net".into()],
             env_policy: None,
+            run_files: Default::default(),
             granted_at: crate::time::Timestamp::now(),
         };
-        assert!(!grant_covers(&partial, &manifest, hash));
+        assert!(!grant_covers(&partial, &manifest, hash, Path::new(".")));
     }
 }

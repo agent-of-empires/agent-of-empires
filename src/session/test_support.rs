@@ -694,13 +694,13 @@ pub fn install_agent_plugin(id: &str, manifest: &str) {
     let dir = crate::plugin::plugins_dir().unwrap().join(id);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("aoe-plugin.toml"), manifest).unwrap();
-    let capabilities: Vec<String> = aoe_plugin_api::PluginManifest::from_toml_str(manifest)
+    let (capabilities, run_files) = aoe_plugin_api::PluginManifest::from_toml_str(manifest)
         .map(|parsed| {
-            parsed
-                .capabilities
-                .iter()
-                .map(|c| c.as_str().to_owned())
-                .collect()
+            let capabilities = parsed.capabilities.iter();
+            (
+                capabilities.map(|c| c.as_str().to_owned()).collect(),
+                crate::plugin::run_files::read(&dir, &parsed).unwrap(),
+            )
         })
         .unwrap_or_default();
     let reserved = aoe_plugin_api::PluginId::new(id.to_owned())
@@ -716,6 +716,7 @@ pub fn install_agent_plugin(id: &str, manifest: &str) {
                     manifest_hash: aoe_plugin_api::PluginManifest::hash_bytes(manifest.as_bytes()),
                     capabilities,
                     env_policy: None,
+                    run_files,
                     granted_at: crate::time::Timestamp::now(),
                 }),
                 ..crate::session::PluginConfig::default()

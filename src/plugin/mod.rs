@@ -34,6 +34,7 @@ pub mod page_terminal;
 pub mod phone_push;
 pub mod protocol;
 pub mod provider_call;
+pub mod run_files;
 pub mod sandbox;
 pub mod session_rpc;
 pub mod suggestions;
@@ -340,6 +341,8 @@ command = {command}
     let dir = plugins_dir().unwrap().join(plugin_id);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("aoe-plugin.toml"), &manifest).unwrap();
+    let parsed = aoe_plugin_api::PluginManifest::from_toml_str(&manifest).unwrap();
+    let run_files = run_files::read(&dir, &parsed).unwrap();
     update_config(|config| {
         config.plugins.insert(
             plugin_id.to_string(),
@@ -348,6 +351,7 @@ command = {command}
                     manifest_hash: aoe_plugin_api::PluginManifest::hash_bytes(manifest.as_bytes()),
                     capabilities: capabilities.iter().map(|c| c.to_string()).collect(),
                     env_policy: None,
+                    run_files: run_files.clone(),
                     granted_at: crate::time::Timestamp::now(),
                 }),
                 ..PluginConfig::default()

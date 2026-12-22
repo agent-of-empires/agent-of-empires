@@ -1616,6 +1616,8 @@ platforms = ["linux", "macos"]
 
 Build into `.aoe-build/` (the host's build-output directory); the host excludes it from the plugin tree hash, so a venv, `node_modules`, or `target/` there does not break integrity verification.
 
+A grant covers the bytes of every file that `command` names, arguments included, as they were after the build. Do not let the worker write to a file its own command names: the plugin would need approval again.
+
 #### Build step
 
 | Key | Type | Required | Notes |

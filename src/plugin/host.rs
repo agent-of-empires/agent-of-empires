@@ -1043,6 +1043,14 @@ impl PluginHost {
     /// registry each spawn so an enable/disable/regrant between restarts is
     /// honored.
     async fn spawn_once(&self, plugin_id: &str, supervisor_id: u64) -> Result<()> {
+        let external = crate::plugin::registry()
+            .get(plugin_id)
+            .is_some_and(|p| !p.builtin() && p.active());
+        if external {
+            let id = plugin_id.to_string();
+            tokio::task::spawn_blocking(move || crate::plugin::run_files::check_approved(&id))
+                .await??;
+        }
         let registry = crate::plugin::registry();
         let plugin = registry
             .get(plugin_id)
@@ -3470,6 +3478,32 @@ rl.on('line', (line) => {
         host.shutdown().await;
     }
 
+    /// The registry was loaded while the script was still the approved one.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_worker_edited_since_its_approval_is_not_launched() {
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let home = crate::session::test_support::isolate_app_dir();
+        let id = "acme.edited";
+        let dir = crate::plugin::plugins_dir().unwrap().join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("worker.sh"), "exit 0\n").unwrap();
+        install_worker(id, r#"["sh", "worker.sh"]"#);
+        crate::plugin::reload_registry();
+        let host = PluginHost::new(
+            &home.path().join("host"),
+            "default",
+            None,
+            Arc::new(crate::runtime_work::RuntimeWork::default()),
+        )
+        .unwrap();
+        std::fs::write(dir.join("worker.sh"), ": > ran\n").unwrap();
+        let error = host.spawn_once(id, 0).await.unwrap_err().to_string();
+        assert!(error.contains("changed on disk"), "{error}");
+        assert!(!dir.join("ran").exists());
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial]
@@ -3625,6 +3659,7 @@ variables = []
                             ),
                             capabilities: vec!["runtime.worker".to_string()],
                             env_policy: None,
+                            run_files: Default::default(),
                             granted_at: crate::time::Timestamp::now(),
                         }),
                         ..PluginConfig::default()

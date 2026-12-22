@@ -2284,6 +2284,7 @@ method = "{tool}.session_id"
                         ),
                         capabilities: vec!["runtime.worker".into()],
                         env_policy: None,
+                        run_files: Default::default(),
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..Default::default()

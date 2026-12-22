@@ -1,5 +1,5 @@
 {
-  "current_version": 86,
+  "current_version": 87,
   "types": {
     "AppStateConfig": {
       "archived_section_collapsed": "boolean",
@@ -176,7 +176,10 @@
               "string"
             ],
             "granted_at": "string",
-            "manifest_hash": "string"
+            "manifest_hash": "string",
+            "run_files": {
+              "bin/worker": "string"
+            }
           },
           "settings": {
             "key": "string"

@@ -1122,6 +1122,7 @@ fn settle_install(
             &p.capabilities,
             &p.manifest_hash,
             p.env_policy.clone(),
+            super::run_files::read(final_dir, &p.fetched.manifest)?,
             p.dev,
         )?;
         write_lock(
@@ -1388,7 +1389,7 @@ fn fingerprint(
     )
 }
 
-fn installed_manifest(id: &str) -> Option<(PluginManifest, String)> {
+pub(super) fn installed_manifest(id: &str) -> Option<(PluginManifest, String)> {
     let bytes = std::fs::read(super::plugins_dir().ok()?.join(id).join("aoe-plugin.toml")).ok()?;
     let hash = PluginManifest::hash_bytes(&bytes);
     let manifest = PluginManifest::from_toml_str(std::str::from_utf8(&bytes).ok()?).ok()?;
@@ -1446,10 +1447,11 @@ async fn prepare_update(
 
         let manifest_hash = PluginManifest::hash_bytes(&fetched.manifest_bytes);
         let installed = prior_grant.as_ref().and_then(|_| installed_manifest(id));
+        let installed_dir = super::plugins_dir()?.join(id);
         let grant_valid = installed.as_ref().is_some_and(|(manifest, hash)| {
-            prior_grant
-                .as_ref()
-                .is_some_and(|grant| super::registry::grant_covers(grant, manifest, hash))
+            prior_grant.as_ref().is_some_and(|grant| {
+                super::registry::grant_covers(grant, manifest, hash, &installed_dir)
+            })
         });
         let prior_grant = prior_grant.filter(|_| grant_valid);
         let installed_matches_source = grant_valid
@@ -1638,6 +1640,14 @@ fn apply_prepared(
         node_env,
         log,
         || {
+            // The build may have made or changed them.
+            let grant = match grant {
+                Some(grant) => Some(CapabilityGrant {
+                    run_files: super::run_files::read(&final_dir, &prepared.fetched.manifest)?,
+                    ..grant
+                }),
+                None => None,
+            };
             persist_update(id, &prepared.source_str, grant)?;
             write_lock(
                 id,
@@ -1720,6 +1730,7 @@ async fn update_with_consent(id: &str, mode: ConsentMode) -> Result<UpdateOutcom
                     manifest_hash: prepared.manifest_hash.clone(),
                     capabilities: prepared.capabilities.clone(),
                     env_policy: prepared.env_policy.clone(),
+                    run_files: Default::default(),
                     granted_at: crate::time::Timestamp::now(),
                 })
             } else {
@@ -1730,6 +1741,7 @@ async fn update_with_consent(id: &str, mode: ConsentMode) -> Result<UpdateOutcom
                 manifest_hash: prepared.manifest_hash.clone(),
                 capabilities: vec![],
                 env_policy: prepared.env_policy.clone(),
+                run_files: Default::default(),
                 granted_at: crate::time::Timestamp::now(),
             })
         } else {
@@ -1737,6 +1749,7 @@ async fn update_with_consent(id: &str, mode: ConsentMode) -> Result<UpdateOutcom
                 manifest_hash: prepared.manifest_hash.clone(),
                 capabilities: g.capabilities,
                 env_policy: prepared.env_policy.clone(),
+                run_files: Default::default(),
                 granted_at: g.granted_at,
             })
         })
@@ -1895,6 +1908,7 @@ pub async fn apply_update(
         manifest_hash: prepared.manifest_hash.clone(),
         capabilities: prepared.capabilities.clone(),
         env_policy: prepared.env_policy.clone(),
+        run_files: Default::default(),
         granted_at: crate::time::Timestamp::now(),
     });
     let node_env = apply_node_env(&prepared.fetched.manifest).await;
@@ -1924,6 +1938,9 @@ pub struct ReapproveConsent {
     pub ui: Vec<UiView>,
     pub agent_integrations: Vec<AgentIntegrationContribution>,
     pub manifest_hash: String,
+    pub run_files: super::run_files::RunFiles,
+    /// Files the plugin runs that differ from the last approval.
+    pub changed_files: Vec<String>,
 }
 
 pub fn reapprove_consent(id: &str) -> Result<ReapproveConsent> {
@@ -1947,6 +1964,24 @@ pub fn reapprove_consent(id: &str) -> Result<ReapproveConsent> {
             unknown.join(", ")
         );
     }
+    let run_files = match &plugin.dir {
+        Some(dir) => super::run_files::read(dir, &plugin.manifest)
+            .with_context(|| format!("reading the files {id} runs"))?,
+        None => Default::default(),
+    };
+    let approved = Config::load()?
+        .plugins
+        .get(id)
+        .and_then(|p| Some(p.grant.as_ref()?.run_files.clone()))
+        .unwrap_or_default();
+    let changed_files = approved
+        .keys()
+        .chain(run_files.keys())
+        .filter(|path| approved.get(*path) != run_files.get(*path))
+        .map(|path| super::agent_integration::display_command(path))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
     Ok(ReapproveConsent {
         id: id.to_string(),
         version: plugin.manifest.version.clone(),
@@ -1960,14 +1995,18 @@ pub fn reapprove_consent(id: &str) -> Result<ReapproveConsent> {
         ui: ui_views(&plugin.manifest.ui),
         agent_integrations: disclosure_integrations(id, &plugin.manifest.agent_integrations),
         manifest_hash: plugin.manifest_hash.clone(),
+        run_files,
+        changed_files,
     })
 }
 
-pub fn approve_installed(id: &str, expected_manifest_hash: &str) -> Result<()> {
+/// Approves what `shown` disclosed, unless the plugin changed since.
+pub fn approve_installed(shown: &ReapproveConsent) -> Result<()> {
+    let id = shown.id.as_str();
     let _operation = begin_operation()?;
     super::reload_registry();
     let consent = reapprove_consent(id)?;
-    if consent.manifest_hash != expected_manifest_hash {
+    if consent.manifest_hash != shown.manifest_hash || consent.run_files != shown.run_files {
         bail!("{id} changed on disk since its disclosure was shown; review it again");
     }
     let env_policy = super::registry().get(id).and_then(|plugin| {
@@ -1984,6 +2023,7 @@ pub fn approve_installed(id: &str, expected_manifest_hash: &str) -> Result<()> {
             manifest_hash: consent.manifest_hash.clone(),
             capabilities: consent.capabilities.clone(),
             env_policy: env_policy.clone(),
+            run_files: consent.run_files.clone(),
             granted_at: crate::time::Timestamp::now(),
         });
         Ok(())
@@ -3037,6 +3077,7 @@ fn persist_install(
     capabilities: &[String],
     manifest_hash: &str,
     env_policy: Option<String>,
+    run_files: super::run_files::RunFiles,
     dev: bool,
 ) -> Result<()> {
     update_config(|config| {
@@ -3050,6 +3091,7 @@ fn persist_install(
             manifest_hash: manifest_hash.to_string(),
             capabilities: capabilities.to_vec(),
             env_policy,
+            run_files,
             granted_at: crate::time::Timestamp::now(),
         });
     })
@@ -3145,8 +3187,16 @@ pub mod publication_crash {
             } else {
                 std::fs::create_dir(&final_dir).unwrap();
                 std::fs::write(final_dir.join("payload"), b"old").unwrap();
-                persist_install(PUBLICATION_SOURCE, PUBLICATION_ID, &[], "old", None, false)
-                    .unwrap();
+                persist_install(
+                    PUBLICATION_SOURCE,
+                    PUBLICATION_ID,
+                    &[],
+                    "old",
+                    None,
+                    Default::default(),
+                    false,
+                )
+                .unwrap();
                 write_lock(PUBLICATION_ID, &fetched, "old", "unpinned").unwrap();
                 let prior = PriorMetadata::capture(PUBLICATION_ID).unwrap();
                 replace_and_build(
@@ -4629,6 +4679,7 @@ mod tests {
             manifest_hash: approved.manifest_hash.clone(),
             capabilities: approved.capabilities.clone(),
             env_policy: approved.env_policy.clone(),
+            run_files: Default::default(),
             granted_at: crate::time::Timestamp::now(),
         };
         finish_update(approved, Some(grant), operation, provision)
@@ -4780,10 +4831,11 @@ mod tests {
             manifest_hash: "sha256:abc".into(),
             capabilities: vec![],
             env_policy,
+            run_files: Default::default(),
             granted_at: crate::time::Timestamp::now(),
         };
         let covers = |g: &CapabilityGrant, m: &PluginManifest| {
-            super::super::registry::grant_covers(g, m, "sha256:abc")
+            super::super::registry::grant_covers(g, m, "sha256:abc", Path::new("."))
         };
 
         let policy = inherited_env_policy("aoe.claude", &manifest.agent_integrations);

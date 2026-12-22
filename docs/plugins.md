@@ -279,6 +279,8 @@ Bundled plugins are `builtin` and fully trusted. Installed plugins are `communit
 
 A grant is pinned to the installed manifest, so an update that widens what the plugin can do (new capabilities, changed build steps, UI slots or terminal view commands, a runtime or trust change) must be approved before it becomes active. Approve with `aoe plugin update <id>` (`--yes` skips the prompt), or in-app: the web and TUI plugin managers show an Update action with a popup describing what changed. Declining keeps the current version and stops the prompt until the next version. Approval is pinned to the exact fetched content, so an update that changed since you reviewed it is refused rather than applied.
 
+A grant also covers the files in the plugin's folder that its manifest tells aoe to run: the worker, the ACP proxy and a page's terminal command, and any argument of those commands that names a file. If one changes on disk outside an install or update, the plugin becomes inactive until you approve it again, and aoe checks once more before each launch. Modules those programs load are not covered, and neither is a program they link to outside the folder, such as a venv's Python.
+
 Update also offers fingerprint-bound repair when the source is unchanged but
 the installed manifest or its approval is invalid. Refusing leaves it inactive;
 clean-only auto-update never approves that repair. A healthy disabled plugin

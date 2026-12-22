@@ -4514,6 +4514,7 @@ mod tests {
                             ),
                             capabilities: vec![],
                             env_policy: None,
+                            run_files: Default::default(),
                             granted_at: crate::time::Timestamp::now(),
                         }),
                         ..PluginConfig::default()

@@ -2981,6 +2981,7 @@ id = "voice"
                             manifest_hash: PluginManifest::hash_bytes(manifest.as_bytes()),
                             capabilities: Vec::new(),
                             env_policy: None,
+                            run_files: Default::default(),
                             granted_at: crate::time::Timestamp::now(),
                         }),
                         ..PluginConfig::default()
@@ -3159,6 +3160,7 @@ id = "voice"
                         manifest_hash: PluginManifest::hash_bytes(manifest.as_bytes()),
                         capabilities: Vec::new(),
                         env_policy: None,
+                        run_files: Default::default(),
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..PluginConfig::default()
@@ -3224,6 +3226,7 @@ id = "voice"
                         manifest_hash: PluginManifest::hash_bytes(manifest.as_bytes()),
                         capabilities: vec!["browser_open".into()],
                         env_policy: None,
+                        run_files: Default::default(),
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..PluginConfig::default()
@@ -3841,6 +3844,7 @@ id = "voice"
                         manifest_hash: PluginManifest::hash_bytes(manifest.as_bytes()),
                         capabilities: vec!["process.spawn".into()],
                         env_policy: None,
+                        run_files: Default::default(),
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..PluginConfig::default()
@@ -4032,6 +4036,7 @@ id = "voice"
                     manifest_hash: reader_hash,
                     capabilities: reader_caps.iter().map(|cap| cap.to_string()).collect(),
                     env_policy: None,
+                    run_files: Default::default(),
                     granted_at: crate::time::Timestamp::now(),
                 }),
                 ..PluginConfig::default()
@@ -4044,6 +4049,7 @@ id = "voice"
                     manifest_hash: plain_hash,
                     capabilities: plain_caps.iter().map(|cap| cap.to_string()).collect(),
                     env_policy: None,
+                    run_files: Default::default(),
                     granted_at: crate::time::Timestamp::now(),
                 }),
                 ..PluginConfig::default()
@@ -4088,6 +4094,7 @@ id = "voice"
                         manifest_hash: hash,
                         capabilities: caps.iter().map(|cap| cap.to_string()).collect(),
                         env_policy: None,
+                        run_files: Default::default(),
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..PluginConfig::default()

@@ -362,6 +362,13 @@ pub(super) async fn spawn_runner_detached(
         };
     super::spawn::prepend_to_configured_path(&mut host_environment, &extra_path_dirs);
 
+    if let Some(proxy) = &config.proxy {
+        let id = proxy.plugin_id.clone();
+        tokio::task::spawn_blocking(move || crate::plugin::run_files::check_approved(&id))
+            .await
+            .map_err(|e| AcpError::Spawn(format!("plugin check: {e}")))?
+            .map_err(|e| AcpError::Spawn(format!("{e:#}")))?;
+    }
     let launch_config = if config.proxy.is_some() {
         Some(write_proxy_launch_config(config, &session_id)?)
     } else {
@@ -727,6 +734,31 @@ mod tests {
             proxy_launch_config_json(&config, "sess-1", root)["container_id"],
             "abc123"
         );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_proxy_whose_plugin_is_not_approved_as_it_is_on_disk_is_not_launched() {
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let home = crate::session::test_support::isolate_app_dir();
+        let mut config =
+            super::super::test_helpers::env_test_spawn_config(home.path().to_path_buf());
+        config.spec.command = env_bin();
+        config.proxy = Some(ProxySpec {
+            plugin_id: "acme.gone".into(),
+            command: "/bin/false".into(),
+            args: Vec::new(),
+            failure_policy: super::super::ProxyFailurePolicy::Refuse,
+            display_name: "Gone".into(),
+            compat: Default::default(),
+            adapter: None,
+        });
+        let socket = home.path().join("runner.sock");
+        let error = spawn_runner_detached(&config, &socket, "proxy-check".into(), None)
+            .await
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("changed on disk"), "{error}");
     }
 
     fn env_bin() -> String {
