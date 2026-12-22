@@ -86,6 +86,8 @@ capabilities = ["net"]
     );
     std::fs::write(&manifest, text).unwrap();
 
+    h.stop_daemon_on_drop();
+    h.start_daemon_with(&[]);
     h.spawn_tui();
     open_manager(&h);
     h.wait_for("Tui Test v0.1.0");
@@ -100,7 +102,7 @@ capabilities = ["net"]
     // how tall the disclosure body is.
     h.assert_screen_contains("y approve");
     h.send_keys("y");
-    h.wait_for("Approved acme.tui");
+    h.wait_for("daemon refreshed.");
     h.wait_for_absent("needs approval", std::time::Duration::from_secs(5));
 
     // Uninstall the same row behind the confirmation popup.
