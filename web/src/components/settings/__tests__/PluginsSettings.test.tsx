@@ -2,7 +2,7 @@
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useState } from "react";
-import { act, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 
 import type {
   PluginInstallPreviewResult,
@@ -121,6 +121,7 @@ const WIDGET = {
 };
 
 beforeEach(() => {
+  localStorage.clear();
   Object.values(api).forEach((fn) => fn.mockReset());
   reportInfo.mockReset();
   api.fetchPlugins.mockResolvedValue(list());
@@ -390,10 +391,34 @@ describe("updates", () => {
     if (failed) {
       expect((await screen.findByTestId("plugin-update-consent-error")).textContent).toContain("read-only");
       expect(screen.getByTestId("plugin-update-consent-modal")).toBeTruthy();
-      await screen.findByTestId("plugin-update-available-example.plugin");
+      await screen.findByTestId("plugin-update-example.plugin");
     } else {
       await waitFor(() => expect(screen.queryByTestId("plugin-update-consent-modal")).toBeNull());
     }
+  });
+
+  it("lists your plugins apart from built-in ones, and keeps the last check for the next visit", async () => {
+    outdated({});
+    const first = renderWith();
+    await click("plugins-check-updates");
+    const yours = await screen.findByTestId("plugins-yours");
+    await waitFor(() => expect(yours.textContent).toContain("1 update available"));
+    expect(within(yours).getByTestId("plugin-update-example.plugin").textContent).toBe("Update to def5678");
+    const builtIn = screen.getByTestId("plugins-built-in");
+    expect(within(builtIn).getByTestId("plugin-aoe.status").textContent).not.toContain(STATUS.version);
+    first.unmount();
+
+    // A later visit shows the stored result without checking again, until the plugin's version moves on.
+    api.fetchPluginUpdates.mockClear();
+    const second = renderWith();
+    expect((await screen.findByTestId("plugin-update-example.plugin")).textContent).toBe("Update to def5678");
+    expect(screen.getByText("Checked just now")).toBeTruthy();
+    expect(api.fetchPluginUpdates).not.toHaveBeenCalled();
+    second.unmount();
+    renderWith([STATUS, { ...EXAMPLE, version: "0.2.0" }]);
+    await screen.findByTestId("plugin-example.plugin");
+    expect(screen.queryByTestId("plugin-update-example.plugin")).toBeNull();
+    expect(screen.getByTestId("plugins-yours").textContent).not.toContain("update available");
   });
 
   it("a safe update reviews a truncated changelog before applying", async () => {
@@ -513,6 +538,20 @@ describe("uninstall and job progress", () => {
     await waitFor(() => expect(screen.queryByTestId("plugin-job-modal")).toBeNull());
     // The page of a plugin that is gone gives way to the list.
     await screen.findByTestId("plugin-aoe.status");
+  });
+
+  it("a row's ⋯ offers Uninstall, with the same confirm, and the plugin's GitHub page", async () => {
+    const open = vi.spyOn(window, "open").mockReturnValue(null);
+    renderWith();
+    fireEvent.click(await screen.findByRole("button", { name: "More for Example" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "View on GitHub" }));
+    expect(open).toHaveBeenCalledWith("https://github.com/example/plugin", "_blank", "noopener");
+    fireEvent.click(screen.getByRole("button", { name: "More for Example" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Uninstall" }));
+    await click("plugin-uninstall-confirm-button");
+    await waitFor(() => expect(api.startPluginUninstall).toHaveBeenCalledWith("example.plugin"));
+    expect(screen.queryByRole("button", { name: "More for Agent Status Detection" })).toBeNull();
+    open.mockRestore();
   });
 
   it("leaves the user where they went while the list was still refreshing", async () => {

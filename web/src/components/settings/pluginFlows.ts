@@ -14,10 +14,10 @@ import {
   type PluginListResponse,
   type PluginUpdateChangelog,
   type PluginUpdateConsent,
-  type PluginUpdateStatus,
   type PluginView,
 } from "../../lib/api";
 import { reportInfo } from "../../lib/toastBus";
+import { loadUpdateCheck, saveUpdateCheck } from "./installedPlugins";
 
 export interface PluginJobRef {
   id: string;
@@ -73,7 +73,8 @@ export type PluginList = ReturnType<typeof usePluginList>;
 
 /** On-demand update checks and the preview, review and apply flow. */
 export function usePluginUpdates(setError: (e: string | null) => void, startJob: (job: PluginJobRef) => void) {
-  const [updates, setUpdates] = useState<Record<string, PluginUpdateStatus>>({});
+  const [lastCheck, setLastCheck] = useState(loadUpdateCheck);
+  const updates = lastCheck?.updates ?? {};
   const [checking, setChecking] = useState(false);
   const [updatingId, setUpdatingId] = useState<string | null>(null);
   const [review, setReview] = useState<UpdateReview | null>(null);
@@ -81,21 +82,30 @@ export function usePluginUpdates(setError: (e: string | null) => void, startJob:
   const [reviewError, setReviewError] = useState<string | null>(null);
 
   const clearBadge = (id: string) =>
-    setUpdates((u) => {
-      const next = { ...u };
-      delete next[id];
+    setLastCheck((last) => {
+      if (!last?.updates[id]) return last;
+      const next = { ...last, updates: { ...last.updates } };
+      delete next.updates[id];
+      saveUpdateCheck(next);
       return next;
     });
 
-  const check = async () => {
+  /** `plugins` is the list the check ran against, so a later version change retires its result. */
+  const check = async (plugins: PluginView[]) => {
     setChecking(true);
     setError(null);
     try {
       const res = await fetchPluginUpdates();
       if (res.kind === "ok") {
-        setUpdates(Object.fromEntries(res.updates.map((s) => [s.id, s])));
+        const installed = new Map(plugins.map((p) => [p.id, p.version]));
+        const next = {
+          at: Date.now(),
+          updates: Object.fromEntries(res.updates.map((s) => [s.id, { ...s, installed: installed.get(s.id) }])),
+        };
+        setLastCheck(next);
+        saveUpdateCheck(next);
       } else {
-        setUpdates({});
+        // The last check that worked still stands.
         setError(res.message);
       }
     } finally {
@@ -173,6 +183,7 @@ export function usePluginUpdates(setError: (e: string | null) => void, startJob:
 
   return {
     updates,
+    checkedAt: lastCheck?.at ?? null,
     checking,
     updatingId,
     review,
