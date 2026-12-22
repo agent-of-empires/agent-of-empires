@@ -1368,6 +1368,7 @@ fn parse_bundle(
 /// project registry, and clones repositories on this host.
 pub async fn apply_cityhall_bundle(
     _guard: super::mutation_guard::ElevatedMutationGuard,
+    State(state): State<Arc<AppState>>,
     loopback: Option<axum::Extension<Principal>>,
     body: String,
 ) -> axum::response::Response {
@@ -1380,7 +1381,16 @@ pub async fn apply_cityhall_bundle(
     })
     .await;
     match applied {
-        Ok(Ok(report)) => Json(report).into_response(),
+        Ok(Ok(report)) => {
+            // A live apply installs into a running daemon: start what the bundle just
+            // installed, as the plugin-install route does. Startup reaches `host.start()`.
+            if !report.plugins_installed.is_empty() {
+                if let Some(host) = state.plugin_host.clone() {
+                    host.reconcile(&crate::plugin::registry()).await;
+                }
+            }
+            Json(report).into_response()
+        }
         Ok(Err((status, code, e))) => {
             tracing::warn!(target: "http.api.system", "CityHall bundle apply failed: {e:#}");
             api_error(status, code, format!("{e:#}"))

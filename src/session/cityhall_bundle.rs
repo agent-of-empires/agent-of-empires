@@ -17,7 +17,8 @@ use super::mcp::mcp_overrides::reconcile_cityhall_servers;
 use super::mcp::project_mcp::{ProjectMcpServer, ProjectMcpTransport};
 use super::projects::{self, Project, ProjectScope};
 
-/// Oldest format version. [`export`] writes it, so any aoe can read an export.
+/// Oldest format version. [`export`] writes it for a plugin-free bundle, so any aoe can read
+/// an export.
 const BASE_SCHEMA_VERSION: u32 = 1;
 
 /// Format version of a bundle with `[[mcp_servers]]`. An older aoe refuses it outright
@@ -154,7 +155,8 @@ pub struct ApplyReport {
     pub cloned: Vec<String>,
     /// Projects added to the registry by this run.
     pub registered: Vec<String>,
-    /// Projects already checked out and already registered, so this run had nothing to do.
+    /// Projects already checked out and registered, and plugin sources already installed,
+    /// so this run had nothing to do.
     pub preserved: Vec<String>,
     /// Names of the MCP servers now managed in `mcp.json`.
     #[serde(default)]
@@ -241,8 +243,16 @@ pub fn export() -> Result<CityHallBundle> {
         }
     }
 
+    let plugins = export_plugins()?;
+
     Ok(CityHallBundle {
-        schema_version: BASE_SCHEMA_VERSION,
+        // A reader that predates plugins refuses a version too low for them outright
+        // instead of dropping the section, so an export carrying any must declare v3.
+        schema_version: if plugins.is_empty() {
+            BASE_SCHEMA_VERSION
+        } else {
+            PLUGINS_SCHEMA_VERSION
+        },
         meta: Some(Meta {
             generated_by: Some(format!("aoe {}", env!("CARGO_PKG_VERSION"))),
         }),
@@ -250,7 +260,7 @@ pub fn export() -> Result<CityHallBundle> {
         projects: projects_out,
         git: None,
         mcp_servers: Vec::new(),
-        plugins: export_plugins()?,
+        plugins,
     })
 }
 
@@ -302,8 +312,8 @@ fn apply_mcp_servers(wanted: &[BundleMcpServer], report: &mut ApplyReport) {
 /// Install each bundle plugin source, non-interactively. Only remote `gh:` sources are
 /// installable; a source the install pipeline would refuse (a local path, a `--dev`
 /// claim) is recorded as a failure instead, and an install that fails is recorded
-/// rather than failing the whole apply. A plugin already installed is left alone:
-/// the bundle installs, it never uninstalls.
+/// rather than failing the whole apply. A plugin already installed is skipped before any
+/// fetch and reported as preserved: the bundle installs, it never uninstalls.
 fn apply_plugins(wanted: &[BundlePlugin], report: &mut ApplyReport) {
     for plugin in wanted {
         let source = plugin.source.trim();
@@ -317,6 +327,10 @@ fn apply_plugins(wanted: &[BundlePlugin], report: &mut ApplyReport) {
             report.failures.push(format!(
                 "plugins: {source}: plugin source must be a gh:owner/repo slug"
             ));
+            continue;
+        }
+        if is_installed(source) {
+            report.preserved.push(source.to_string());
             continue;
         }
         // Run the install on a dedicated thread with its own runtime: `apply` can run
@@ -334,6 +348,14 @@ fn apply_plugins(wanted: &[BundlePlugin], report: &mut ApplyReport) {
             .expect("spawning plugin install thread");
         match handle.join() {
             Ok(Ok(install)) => report.plugins_installed.push(install.id),
+            // A source the pre-fetch check could not match (a different `@ref`, a race)
+            // still ends at the same place: the install pipeline refuses to replace it.
+            Ok(Err(e))
+                if e.downcast_ref::<crate::plugin::install::PluginAlreadyInstalled>()
+                    .is_some() =>
+            {
+                report.preserved.push(source.to_string());
+            }
             Ok(Err(e)) => report.failures.push(format!("plugins: {source}: {e:#}")),
             Err(_) => {
                 report
@@ -344,13 +366,30 @@ fn apply_plugins(wanted: &[BundlePlugin], report: &mut ApplyReport) {
     }
 }
 
+/// Whether an installed plugin already carries this exact source, so a later boot can skip
+/// the fetch instead of re-downloading and refusing the plugin again.
+fn is_installed(source: &str) -> bool {
+    let Ok(config) = Config::load() else {
+        return false;
+    };
+    let Some(id) = config
+        .plugins
+        .iter()
+        .find(|(_, entry)| entry.source.as_deref() == Some(source))
+        .map(|(id, _)| id)
+    else {
+        return false;
+    };
+    crate::plugin::plugins_dir().is_ok_and(|dir| dir.join(id).exists())
+}
+
 /// The install's external plugins, so an exported bundle round-trips what an operator
 /// provisioned on another machine.
 fn export_plugins() -> Result<Vec<BundlePlugin>> {
     Ok(crate::session::Config::load()?
         .plugins
-        .iter()
-        .filter_map(|(_, entry)| {
+        .values()
+        .filter_map(|entry| {
             let source = entry.source.as_ref()?;
             if !source.starts_with("gh:") {
                 return None;
@@ -1083,5 +1122,36 @@ source = "/opt/acme/local"
             }],
             "only the installable gh: source round-trips"
         );
+        assert_eq!(
+            bundle.schema_version, PLUGINS_SCHEMA_VERSION,
+            "an export carrying plugins must declare a version that permits them"
+        );
+        let parsed = CityHallBundle::from_toml(&bundle.to_toml().unwrap()).unwrap();
+        assert_eq!(parsed, bundle);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn an_installed_plugin_the_bundle_names_is_preserved_instead_of_refetched() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        std::fs::write(
+            super::super::config::config_path().unwrap(),
+            "[plugins.\"acme.widget\"]\nsource = \"gh:acme/widget\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(crate::plugin::plugins_dir().unwrap().join("acme.widget")).unwrap();
+
+        let bundle = CityHallBundle {
+            schema_version: PLUGINS_SCHEMA_VERSION,
+            plugins: vec![BundlePlugin {
+                source: "gh:acme/widget".into(),
+            }],
+            ..Default::default()
+        };
+        let report = apply(&bundle).unwrap();
+        assert_eq!(report.preserved, vec!["gh:acme/widget"]);
+        assert!(report.plugins_installed.is_empty());
+        // No fetch: a re-download would either fail or refuse the existing install.
+        assert!(report.failures.is_empty(), "{:?}", report.failures);
     }
 }
