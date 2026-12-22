@@ -1,7 +1,8 @@
 import { useId, useState, type ReactNode } from "react";
 import { CARD, FIELD_DESCRIPTION, FIELD_LABEL, INPUT } from "../../lib/surfaces";
+import type { SettingsSelectOption } from "../../lib/types";
 
-import { rowGroupProps, rowInputProps, type RowLabel } from "./rowLabel";
+import { choiceAsRadios, rowGroupProps, rowInputProps, type RowLabel } from "./rowLabel";
 import { PlainRow } from "./SettingRow";
 import { isImeComposing } from "../../lib/ime";
 
@@ -260,6 +261,46 @@ export function SelectField({
         ))}
       </select>
     </FieldShell>
+  );
+}
+
+/** A schema choice: radio rows, each with its own line, or a dropdown (see `choiceAsRadios`). */
+export function ChoiceField({
+  label,
+  value,
+  onChange,
+  options,
+  row,
+}: {
+  label: string;
+  value: string;
+  onChange: (v: string) => void;
+  options: SettingsSelectOption[];
+  row?: RowLabel;
+}) {
+  const name = useId();
+  if (!choiceAsRadios(options)) {
+    return <SelectField label={label} value={value} onChange={onChange} options={options} row={row} />;
+  }
+  return (
+    <div {...(row ? rowGroupProps(row) : { "aria-label": label })} role="radiogroup">
+      {options.map((o) => (
+        <label key={o.value} className="flex cursor-pointer items-start gap-3 py-1.5 max-md:py-2.5">
+          <input
+            type="radio"
+            name={name}
+            value={o.value}
+            checked={value === o.value}
+            onChange={() => onChange(o.value)}
+            className="mt-0.5 h-4 w-4 shrink-0 cursor-pointer accent-brand-600"
+          />
+          <span className="min-w-0">
+            <span className="block text-[15px] md:text-sm text-text-primary">{o.label}</span>
+            <span className="block text-[13px] md:text-body leading-normal text-text-secondary">{o.description}</span>
+          </span>
+        </label>
+      ))}
+    </div>
   );
 }
 

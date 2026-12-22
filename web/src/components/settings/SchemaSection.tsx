@@ -9,8 +9,8 @@ import {
   visibleFields,
 } from "../../lib/settingRow";
 import type { SettingsFieldDescriptor, SettingsValidation } from "../../lib/types";
-import { ListField, NumberField, SelectField, SliderField, TextField, ToggleField } from "./FormFields";
-import type { ControlPlacement, RowLabel } from "./rowLabel";
+import { ChoiceField, ListField, NumberField, SliderField, TextField, ToggleField } from "./FormFields";
+import { choiceAsRadios, type ControlPlacement, type RowLabel } from "./rowLabel";
 import { CUSTOM_SETTINGS_WIDGETS } from "./customWidgetRegistry";
 import { SettingRow } from "./SettingRow";
 import { SettingsGroup } from "./SettingsGroup";
@@ -90,7 +90,12 @@ const WIDE_CUSTOM_WIDGETS = new Set([
 /** Composites the row names as a group: they have no single control for the label to focus. */
 function isGroup(d: SettingsFieldDescriptor): boolean {
   const w = d.widget;
-  return w.kind === "list" || w.kind === "object_list" || (w.kind === "custom" && WIDE_CUSTOM_WIDGETS.has(w.id));
+  return (
+    w.kind === "list" ||
+    w.kind === "object_list" ||
+    (w.kind === "select" && choiceAsRadios(w.options)) ||
+    (w.kind === "custom" && WIDE_CUSTOM_WIDGETS.has(w.id))
+  );
 }
 
 function placement(d: SettingsFieldDescriptor): ControlPlacement {
@@ -103,6 +108,8 @@ function placement(d: SettingsFieldDescriptor): ControlPlacement {
     case "list":
     case "object_list":
       return "block";
+    case "select":
+      return choiceAsRadios(w.options) ? "block" : "inline";
     case "text":
       return w.multiline ? "block" : "inline";
     case "custom":
@@ -177,7 +184,7 @@ function renderField(
       );
     case "select":
       return (
-        <SelectField
+        <ChoiceField
           key={d.field}
           {...common}
           value={typeof raw === "string" ? raw : (widget.options[0]?.value ?? "")}

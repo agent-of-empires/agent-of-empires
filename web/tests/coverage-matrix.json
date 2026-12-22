@@ -1655,7 +1655,10 @@
       "id": "settings.schema-renderer",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/components/settings/__tests__/SchemaSection.test.tsx"],
+      "specs": [
+        "src/components/settings/__tests__/SchemaSection.test.tsx",
+        "src/components/settings/__tests__/ChoiceField.test.tsx"
+      ],
       "components": [
         "web/src/components/settings/SchemaSection.tsx",
         "web/src/components/SettingsView.tsx",
