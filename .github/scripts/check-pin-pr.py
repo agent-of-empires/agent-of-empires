@@ -4,6 +4,7 @@
     python3 .github/scripts/check-pin-pr.py --pr <number> --sha <head> --repo <owner/repo> --recompute <aoe-featured-pins>
     python3 .github/scripts/check-pin-pr.py --pr <number> --sha <head> --repo <owner/repo> --author <login>
     python3 .github/scripts/check-pin-pr.py --ineligible <plugin id> --repo <owner/repo>
+    python3 .github/scripts/check-pin-pr.py --rejected <plugin id> --repo <owner/repo> --main <index> --index <index>
     python3 .github/scripts/check-pin-pr.py --self-test
 
 Exit 0: it may merge. 2: not yet (checks still running, or a draft). 1: never
@@ -28,9 +29,12 @@ merges itself.
 
 `--ineligible` prints the tags of the unpinned releases the merge would refuse,
 from the index and history checked out here, so the publisher leaves them out
-and they do not hold back the releases around them.
+and they do not hold back the releases around them. `--rejected` prints the
+releases `--index` adds to `--main` that a closed pin PR held, for the publisher
+to ask again right before it opens a PR: one may have closed since.
 """
 import argparse
+import itertools
 import json
 import os
 import re
@@ -209,6 +213,13 @@ def rejected(repo, plugin):
     return versions
 
 
+def rejected_pins(repo, plugin, main_text, local_text):
+    """{version: PR number} for the versions `local_text` adds to main's entry that a closed pin PR held."""
+    pins = lambda text: tomllib.loads(text)["plugins"][plugin].get("versions", {}).keys()
+    new, closed = pins(local_text) - pins(main_text), rejected(repo, plugin)
+    return {v: closed[v] for v in sorted(new & closed.keys())}
+
+
 def stable_tags(source):
     """The tags of a plugin repository's published stable releases."""
     return [r["tag_name"] for r in api(f"repos/{source}/releases")
@@ -333,6 +344,59 @@ def decide(repo, number, sha, author=None, tool=None, past=lambda plugin: set())
         if wrong:
             return 1, f"{', '.join(wrong)} does not hash to the pinned tree"
     return 0, f"pins {', '.join(added)} of {plugin}"
+
+
+def publish_step():
+    """The script of the publisher's step that pushes the pin branch and opens its PR."""
+    lines = (Path(__file__).parents[1] / "workflows/featured-pins.yml").read_text().splitlines()
+    start = lines.index("        run: |", lines.index("      - name: Open or update the pin pull request")) + 1
+    body = itertools.takewhile(lambda line: not line.strip() or line.startswith(" " * 10), lines[start:])
+    return "\n".join(line[10:] for line in body)
+
+
+# Answers `gh` for `publish`. The pin PR counts as closed from the `closes`th read of the closed PRs on.
+FAKE_GH = """#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+args, d = " ".join(sys.argv[1:]), Path(os.environ["FAKE"])
+with open(d / "calls", "a") as f:
+    f.write(args + "\\n")
+if "pulls?state=closed" in args:
+    reads = (d / "calls").read_text().count("pulls?state=closed")
+    pr = {"number": 7, "merged_at": None, "head": {"sha": "c1", "repo": {"full_name": "o/r"}}}
+    print(json.dumps([[pr] if reads >= int(os.environ["CLOSES"]) else []]))
+elif "contents/" in args:
+    print((d / "closed.toml").read_text(), end="")
+elif args.startswith("pr list"):
+    print(os.environ["OPEN"])
+"""
+
+
+def publish(main_text, local_text, closed_text, carried, closes, open_pr):
+    """(whether it pushed, whether it opened a PR, exit code) of the publisher's step, against a local remote."""
+    with tempfile.TemporaryDirectory() as d:
+        d = Path(d)
+        work, pin, tools = d / "work", d / "pin", d / "tools"
+        for path in (work / "plugins", work / ".github/scripts", pin, tools):
+            path.mkdir(parents=True)
+        (work / INDEX).write_text(main_text)
+        (work / ".github/scripts/check-pin-pr.py").write_text(Path(__file__).read_text())
+        for path, text in ((d / "main.toml", main_text), (d / "closed.toml", closed_text), (d / "calls", ""),
+                           (pin / "acme.a.toml", local_text), (pin / "acme.a.md", "- tree\n"), (pin / "acme.a.time", "1\n"),
+                           (tools / "gh", FAKE_GH)):
+            path.write_text(text)
+        (tools / "gh").chmod(0o755)
+        env = {"PATH": f"{tools}:{os.environ['PATH']}", "HOME": str(d), "GIT_CONFIG_NOSYSTEM": "1", "RUNNER_TEMP": str(d),
+               "GITHUB_REPOSITORY": "o/r", "TOKEN": "t", "BRANCH": "featured-pin/acme.a", "ID": "acme.a", "PIN": str(pin),
+               "CARRIED": carried, "FAKE": str(d), "CLOSES": str(closes), "OPEN": open_pr}
+        git = lambda *args: subprocess.run(["git", *args], cwd=work, env=env, check=True, capture_output=True, text=True).stdout
+        git("init", "-q", "--bare", str(d / "remote"))
+        git("init", "-q")
+        git("add", ".")
+        git("-c", "user.name=t", "-c", "user.email=t", "commit", "-qm", "main")
+        git("remote", "add", "origin", str(d / "remote"))
+        step = subprocess.run(["bash", "-c", publish_step()], cwd=work, env=env, capture_output=True, text=True)
+        return bool(git("ls-remote", "origin")), "pr create" in (d / "calls").read_text(), step.returncode
 
 
 def self_test():
@@ -490,9 +554,23 @@ def self_test():
     ]
     bad += [f"{name}: {carries(branch, local, 'acme.a')}" for name, branch, local, want in carry
             if carries(branch, local, "acme.a") != want]
+    # The generated pin set adds 1.1.0. The pin PR that holds it closes before the publisher's first or
+    # second look at the closed PRs, or not before it is done.
+    pushed_and_opened = [
+        ("no pin PR was closed", added, "false", 9, "", (True, True, 0)),
+        ("its pin PR closed since the pins were generated", added, "false", 1, "", (False, False, 0)),
+        ("it closed, and the branch carries the pins", added, "true", 1, "", (False, False, 0)),
+        ("it closed during the push", added, "false", 2, "", (True, False, 0)),
+        ("it closed, and a later run opened the next one", added, "false", 1, "8", (False, False, 0)),
+        ("the closed one held only what main has", base, "false", 1, "", (True, True, 0)),
+    ]
+    for name, closed_text, carried, closes, open_pr, want in pushed_and_opened:
+        got = publish(base, added, closed_text, carried, closes, open_pr)
+        if got != want:
+            bad.append(f"publish, {name}: pushed, opened, exit {got}")
     for line in bad:
         print(f"FAIL {line}")
-    total = len(cases) + len(states) + len(pushes) + len(hashes) + len(prs) + len(lists) + len(carry)
+    total = len(cases) + len(states) + len(pushes) + len(hashes) + len(prs) + len(lists) + len(carry) + len(pushed_and_opened)
     print(f"{total - len(bad)} of {total} cases pass")
     return 1 if bad else 0
 
@@ -506,11 +584,18 @@ def main():
     p.add_argument("--author")
     p.add_argument("--recompute", metavar="AOE_FEATURED_PINS")
     p.add_argument("--ineligible", metavar="PLUGIN_ID")
+    p.add_argument("--rejected", metavar="PLUGIN_ID")
+    p.add_argument("--main", type=Path)
+    p.add_argument("--index", type=Path)
     a = p.parse_args()
     if a.self_test:
         return self_test()
     if a.ineligible:
         return list_ineligible(a.repo, a.ineligible)
+    if a.rejected:
+        found = rejected_pins(a.repo, a.rejected, a.main.read_text(), a.index.read_text())
+        print(", ".join(f"{v} was in #{number}" for v, number in found.items()))
+        return 0
     if bool(a.author) == bool(a.recompute):
         p.error("give one of --author and --recompute")
     # The merge job has no history, and needs none: a pin withdrawn since the first job changed main's

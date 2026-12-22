@@ -271,6 +271,19 @@ jobs:
             --state open --json number,isCrossRepository \
             --jq '[.[] | select(.isCrossRepository == false)] | .[0].number // empty')"
 
+          # Closing a pin PR rejects its releases, and one may have closed since
+          # the `pin` job looked. The next run pins the releases that remain.
+          stop_if_rejected() {
+            local closed
+            closed="$(python3 .github/scripts/check-pin-pr.py --rejected "$ID" --repo "$GITHUB_REPOSITORY" \
+              --main "$RUNNER_TEMP/main.toml" --index "$PIN/$ID.toml")"
+            if [ -n "$closed" ]; then
+              echo "::notice title=Featured pins::$ID is not published: $closed, which was closed."
+              exit 0
+            fi
+          }
+          stop_if_rejected
+
           # A run that adds no new pin for this plugin must not restart the open
           # PR's CI, but it still has to publish: a push can land and its PR
           # creation fail, and the retry carries the same pin set.
@@ -344,6 +357,8 @@ jobs:
             echo "::notice::Updated the open pin pull request."
             exit 0
           fi
+          # Again, since the push takes a while.
+          stop_if_rejected
           gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$BRANCH" \
             --title "chore(plugins): pin featured plugin releases for $ID" \
             --body-file "$RUNNER_TEMP/body.md"
