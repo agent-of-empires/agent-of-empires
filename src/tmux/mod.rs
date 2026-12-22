@@ -544,7 +544,7 @@ impl TmuxCommandDeadline {
     }
 
     pub fn run(&self, cmd: &mut Command) -> std::io::Result<Output> {
-        self.run_with_stdin(cmd, Stdio::null())
+        rerun_if_server_exited(|| self.run_with_stdin(cmd, Stdio::null()))
     }
 
     pub(crate) fn run_with_stdin(
@@ -590,6 +590,28 @@ fn run_tmux_command_with_timeout_inner(
 
 pub(crate) fn run_tmux_command_with_timeout(cmd: &mut Command) -> std::io::Result<Output> {
     TmuxCommandDeadline::new().run(cmd)
+}
+
+/// Runs a tmux command again when it reached a server that was exiting after its last session
+/// ended. That server never ran the command.
+fn rerun_if_server_exited(
+    mut run: impl FnMut() -> std::io::Result<Output>,
+) -> std::io::Result<Output> {
+    let output = run()?;
+    let exited = !output.status.success()
+        && String::from_utf8_lossy(&output.stderr)
+            .lines()
+            .any(|line| line.trim() == "server exited unexpectedly");
+    if exited {
+        run()
+    } else {
+        Ok(output)
+    }
+}
+
+/// Runs a `new-session` command. Restarting sessions in bulk can reach a server that is exiting.
+pub(crate) fn run_new_session(cmd: &mut Command) -> std::io::Result<Output> {
+    rerun_if_server_exited(|| cmd.output())
 }
 
 /// Result of the authoritative `list-sessions` scan performed by
@@ -6115,6 +6137,44 @@ pub(crate) mod tests {
             SessionExistence::Present,
             "a live SessionCacheGuard must own the snapshot"
         );
+    }
+
+    #[test]
+    fn a_command_that_reached_an_exiting_server_runs_again() {
+        if !tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let socket = root.path().join("tmux.sock");
+        let tmux = |args: &[&str]| {
+            let mut command = tmux_query_command_for_socket(socket.to_str().unwrap());
+            command.args(["-f", "/dev/null"]).args(args);
+            command
+        };
+        // Accepts one client and drops it, as a server does that exits.
+        let exiting_server = || {
+            let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+            let socket = socket.clone();
+            std::thread::spawn(move || {
+                let client = listener.accept().unwrap();
+                drop(listener);
+                std::fs::remove_file(socket).unwrap();
+                drop(client);
+            })
+        };
+
+        let server = exiting_server();
+        let listed = run_tmux_command_with_timeout(&mut tmux(&["list-sessions"])).unwrap();
+        server.join().unwrap();
+        assert!(tmux_no_server_running(&listed.stderr), "{listed:?}");
+
+        let server = exiting_server();
+        let mut create = tmux(&["new-session", "-d", "-s", "again", "sleep 60"]);
+        let created = run_new_session(&mut create).unwrap();
+        server.join().unwrap();
+        let _ = tmux(&["kill-server"]).output();
+        assert!(created.status.success(), "{created:?}");
     }
 
     #[test]
