@@ -838,6 +838,11 @@ pub fn sandbox_needing_login(home: &Path, inst: &mut crate::session::Instance) -
     shared
 }
 
+/// Creates and certifies `inst`'s private sandbox store, as its first launch does.
+pub fn admit_sandbox_store(inst: &crate::session::Instance) {
+    drop(crate::migrations::v033_isolate_sandbox_content::admit_fresh_instance(inst).unwrap());
+}
+
 /// Writes a fake Claude credential valid for an hour, as a login would.
 pub fn write_fake_shared_credential(shared: &Path) {
     let expires_at = crate::time::Timestamp::now().as_millis() + 3_600_000;

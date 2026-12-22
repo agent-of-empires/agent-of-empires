@@ -25,7 +25,9 @@ mod quickstart;
 mod view;
 mod worker;
 
-pub(crate) use attachments::{sniff_image_mime, validate_attachments};
+pub(crate) use attachments::{
+    sniff_image_mime, validate_attachments, MAX_ATTACHMENTS, MAX_TOTAL_ATTACHMENT_BYTES,
+};
 pub use config::{acp_set_config_option, acp_set_mode};
 pub use history::{
     acp_context_primer, acp_files, acp_replay, acp_task_output, acp_worker_log,
