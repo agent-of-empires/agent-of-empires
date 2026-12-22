@@ -924,8 +924,12 @@ pub struct PluginAlreadyInstalled {
 pub enum ReservedNamespaceRefusal {
     #[error("plugin id {id:?} uses a reserved namespace (aoe.* / agent-of-empires.*); only a featured-verified plugin may claim one")]
     Unlisted { id: String },
-    #[error("plugin {id:?} release {version} is not pinned in this build's featured index; upgrade aoe before installing it")]
-    UnpinnedVersion { id: String, version: String },
+    #[error("plugin {id:?} release {version} is not pinned in this build's featured index; {pinned_hint}")]
+    UnpinnedVersion {
+        id: String,
+        version: String,
+        pinned_hint: String,
+    },
     #[error("plugin {id:?} release {version} does not hash to its pinned featured tree; the release may have been replaced")]
     TreeHashMismatch { id: String, version: String },
 }
@@ -2287,6 +2291,7 @@ fn reject_reserved_or_builtin(
         FeaturedGate::Unpinned => ReservedNamespaceRefusal::UnpinnedVersion {
             id: id.to_string(),
             version: manifest.version.clone(),
+            pinned_hint: pinned_hint(id),
         }
         .into(),
         FeaturedGate::TreeHashMismatch => ReservedNamespaceRefusal::TreeHashMismatch {
@@ -2295,6 +2300,30 @@ fn reject_reserved_or_builtin(
         }
         .into(),
     })
+}
+
+/// What to do about an unpinned release: install the newest pinned one, or upgrade aoe.
+/// An installed plugin cannot be installed over, so it is only told to upgrade aoe.
+fn pinned_hint(id: &str) -> String {
+    let newest = FeaturedIndex::load().ok().and_then(|index| {
+        let entry = index.get(id)?;
+        let (_, version) = entry
+            .versions
+            .keys()
+            .filter_map(|v| Some((semver::Version::parse(v).ok()?, v)))
+            .max()?;
+        Some((entry.source.clone(), version.clone()))
+    });
+    let installed = super::plugins_dir().is_ok_and(|dir| dir.join(id).exists());
+    match newest {
+        Some((_, version)) if installed => {
+            format!("this build pins {version} as the newest; upgrade aoe for a newer release")
+        }
+        Some((source, version)) => format!(
+            "this build pins {version} as the newest; install it with `aoe plugin install {source}@v{version}`, or upgrade aoe for a newer release"
+        ),
+        None => "upgrade aoe before installing it".to_string(),
+    }
 }
 
 fn reject_incompatible_host(manifest: &PluginManifest) -> Result<()> {
@@ -3241,6 +3270,37 @@ mod tests {
     use crate::session::test_support::isolate_app_dir;
     use aoe_plugin_api::UiSlot;
     use serial_test::serial;
+
+    #[test]
+    fn unpinned_hint_names_the_newest_pinned_release() {
+        let pins = tempfile::tempdir().unwrap();
+        let index = pins.path().join("featured.toml");
+        std::fs::write(
+            &index,
+            "[plugins.\"acme.board\"]\nsource = \"gh:acme/board\"\nversions = { \"1.9.0\" = \"sha256:a\", \"1.10.0\" = \"sha256:b\", \"not-a-version\" = \"sha256:c\" }\n",
+        )
+        .unwrap();
+        let _featured =
+            crate::session::test_support::EnvGuard::set(&[("AOE_FEATURED_INDEX_PATH", &index)]);
+        let _home = isolate_app_dir();
+        assert!(
+            pinned_hint("acme.board").contains("`aoe plugin install gh:acme/board@v1.10.0`"),
+            "{}",
+            pinned_hint("acme.board")
+        );
+        std::fs::create_dir_all(crate::plugin::plugins_dir().unwrap().join("acme.board")).unwrap();
+        let installed = pinned_hint("acme.board");
+        assert!(
+            installed.contains("1.10.0")
+                && installed.contains("upgrade aoe")
+                && !installed.contains("aoe plugin install"),
+            "{installed}"
+        );
+        assert_eq!(
+            pinned_hint("acme.unlisted"),
+            "upgrade aoe before installing it"
+        );
+    }
 
     #[test]
     #[ignore = "subprocess fixture for staging crash recovery"]
