@@ -1456,7 +1456,8 @@ Cleanup orphaned worktrees
 
 ###### **Options:**
 
-* `-f`, `--force` — Actually remove worktrees (default is dry-run), except those with uncommitted changes
+* `--sessions-only` — Clean up only orphaned Session records through the Daemon; never remove checkouts
+* `-f`, `--force` — Ask for confirmation before removing eligible items (default is dry-run)
 
 
 

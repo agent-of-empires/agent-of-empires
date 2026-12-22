@@ -35,19 +35,48 @@ pub(super) fn purge_aside_path(inst: &Instance) -> Option<PathBuf> {
 /// A row is orphaned once its checkout is gone and no lifecycle operation, such as a purge that
 /// may restore it, has it reserved.
 pub fn is_orphaned_session(inst: &Instance, now: crate::time::Timestamp) -> bool {
+    orphaned_session_if(inst, now, |path| Ok(!path.exists())).unwrap_or(false)
+}
+
+pub fn checked_orphaned_session(
+    inst: &Instance,
+    now: crate::time::Timestamp,
+) -> std::io::Result<bool> {
+    orphaned_session_if(inst, now, |path| {
+        if !path.is_absolute() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Session checkout path is relative",
+            ));
+        }
+        match path.symlink_metadata() {
+            Ok(_) => Ok(false),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+            Err(error) => Err(error),
+        }
+    })
+}
+
+fn orphaned_session_if(
+    inst: &Instance,
+    now: crate::time::Timestamp,
+    missing: impl Fn(&Path) -> std::io::Result<bool>,
+) -> std::io::Result<bool> {
     if inst.has_fresh_lifecycle_reservation(now)
         || inst.has_pending_trash()
         || inst.pending_attach_move.is_some()
     {
-        return false;
+        return Ok(false);
     }
     if inst.worktree_info.is_some() {
-        !Path::new(&inst.project_path).exists()
-            && purge_aside_path(inst).is_none_or(|aside| !aside.exists())
+        if !missing(Path::new(&inst.project_path))? {
+            return Ok(false);
+        }
+        purge_aside_path(inst).map_or(Ok(true), |aside| missing(&aside))
     } else if let Some(ws_info) = &inst.workspace_info {
-        !Path::new(&ws_info.workspace_dir).exists()
+        missing(Path::new(&ws_info.workspace_dir))
     } else {
-        false
+        Ok(false)
     }
 }
 

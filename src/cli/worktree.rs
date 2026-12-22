@@ -27,7 +27,11 @@ pub enum WorktreeCommands {
 
     /// Cleanup orphaned worktrees
     Cleanup {
-        /// Actually remove worktrees (default is dry-run), except those with uncommitted changes
+        /// Clean up only orphaned Session records through the Daemon; never remove checkouts
+        #[arg(long)]
+        sessions_only: bool,
+
+        /// Ask for confirmation before removing eligible items (default is dry-run)
         #[arg(short = 'f', long = "force")]
         force: bool,
     },
@@ -38,8 +42,116 @@ pub async fn run(profile: &str, command: WorktreeCommands) -> Result<()> {
     match command {
         WorktreeCommands::List => list_worktrees().await,
         WorktreeCommands::Info { identifier } => show_info(profile, &identifier).await,
-        WorktreeCommands::Cleanup { force } => cleanup_orphaned(profile, force).await,
+        WorktreeCommands::Cleanup {
+            force,
+            sessions_only: false,
+        } => cleanup_orphaned(profile, force).await,
+        WorktreeCommands::Cleanup {
+            force,
+            sessions_only: true,
+        } => cleanup_session_records(profile, force).await,
     }
+}
+
+async fn cleanup_session_records(profile: &str, force: bool) -> Result<()> {
+    use super::terminal_text;
+    use crate::acp::client::HttpClient;
+    use crate::daemon::{
+        ApiErrorCode, DaemonClientError, OrphanSessionApplyBody, OrphanSessionKeepReason,
+        OrphanSessionPlanBody,
+    };
+    use std::io::{self, Write};
+
+    anyhow::ensure!(
+        !matches!(
+            std::env::var("AOE_DAEMON_URL"),
+            Err(std::env::VarError::NotUnicode(_))
+        ),
+        "AOE_DAEMON_URL must be valid UTF-8"
+    );
+    let endpoint = super::daemon_start::require_config_daemon().await?;
+    let (client, info, _) = HttpClient::new(endpoint)?.runtime_mutation_client().await?;
+    anyhow::ensure!(
+        info.cli_orphan_session_cleanup,
+        "Daemon does not support Session-only cleanup; upgrade the Daemon"
+    );
+    let plan = client
+        .plan_orphan_sessions(
+            &OrphanSessionPlanBody {
+                profile: (!profile.is_empty()).then(|| profile.to_owned()),
+                prepare_apply: force,
+            },
+            &info.epoch,
+        )
+        .await?
+        .outcome;
+
+    println!(
+        "Orphaned Sessions in profile '{}':",
+        terminal_text(&plan.profile)
+    );
+    for row in &plan.sessions {
+        println!(
+            "  {} ({})",
+            terminal_text(&row.title),
+            terminal_text(&row.id)
+        );
+        println!("    Missing checkout: {}", terminal_text(&row.missing_path));
+    }
+    if plan.sessions.is_empty() {
+        println!("No orphaned Sessions found.");
+        return Ok(());
+    }
+    if !force {
+        println!("Dry-run: use --force to confirm removal of Session records.");
+        return Ok(());
+    }
+    let plan_id = plan
+        .plan_id
+        .context("Daemon did not return an applicable cleanup plan")?;
+    print!(
+        "Remove these {} Session records (no checkouts)? (y/N): ",
+        plan.sessions.len()
+    );
+    io::stdout().flush()?;
+    let mut response = String::new();
+    io::stdin().read_line(&mut response)?;
+    if !matches!(response.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+        println!("Cleanup cancelled.");
+        return Ok(());
+    }
+    let outcome = client
+        .apply_orphan_session_plan(&OrphanSessionApplyBody { plan_id }, &info.epoch)
+        .await
+        .map_err(|error| match &error {
+            DaemonClientError::Status {
+                code:
+                    Some(
+                        ApiErrorCode::StaleTarget
+                        | ApiErrorCode::RuntimeEpochMismatch
+                        | ApiErrorCode::CleanupInventoryUnavailable
+                        | ApiErrorCode::ReadOnly
+                        | ApiErrorCode::CityhallMode
+                        | ApiErrorCode::AccessPolicyDenied,
+                    ),
+                ..
+            } => error.into(),
+            _ => anyhow!(error).context(
+                "Cleanup outcome unconfirmed; inspect the same Daemon before trying again",
+            ),
+        })?
+        .outcome;
+    for id in &outcome.removed {
+        println!("Removed Session {}", terminal_text(id));
+    }
+    for row in outcome.kept {
+        let reason = match row.reason {
+            OrphanSessionKeepReason::Busy => "busy",
+            OrphanSessionKeepReason::Changed => "no longer matches the preview",
+        };
+        println!("Kept Session {}: {reason}", terminal_text(&row.id));
+    }
+    Ok(())
 }
 
 async fn list_worktrees() -> Result<()> {

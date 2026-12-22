@@ -1,0 +1,425 @@
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use axum::{
+    extract::{Extension, State},
+    http::HeaderMap,
+    response::Response,
+    Json,
+};
+use uuid::Uuid;
+
+use super::{
+    api::{api_error_with_code_header, cityhall_block, read_only_response},
+    auth::{AuthenticatedBrowserSession, AuthenticatedTokenHash},
+    principal::Principal,
+    session_store::NativeSessionStore,
+    AppState,
+};
+use crate::{
+    daemon::{
+        ApiErrorCode, KeptOrphanSession, OrphanSessionApplyBody, OrphanSessionCandidate,
+        OrphanSessionKeepReason as Keep, OrphanSessionOutcome, OrphanSessionPlan,
+        OrphanSessionPlanBody, RuntimeHealth, RUNTIME_EPOCH_HEADER,
+    },
+    session::{orphans::checked_orphaned_session, Instance, SessionStore, Storage},
+    time::Timestamp,
+};
+
+const PLAN_TTL: Duration = Duration::from_secs(300);
+const MAX_PLANS: usize = 32;
+const MAX_CANDIDATES: usize = 512;
+
+type Caller = (Principal, Option<String>, Option<[u8; 32]>);
+
+#[derive(Default)]
+pub(super) struct Plans(Mutex<HashMap<Uuid, Plan>>);
+
+struct Plan {
+    caller: Caller,
+    expires: Instant,
+    profile: String,
+    identity: (u64, u64),
+    rows: BTreeMap<String, RowIdentity>,
+}
+
+impl Plans {
+    fn insert(&self, plan: Plan) -> Option<String> {
+        let mut plans = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        plans.retain(|_, entry| entry.expires > Instant::now());
+        if plans.len() >= MAX_PLANS {
+            return None;
+        }
+        let id = Uuid::new_v4();
+        plans.insert(id, plan);
+        Some(id.to_string())
+    }
+
+    fn take(&self, id: &str, caller: &Caller) -> Option<Plan> {
+        let id = Uuid::parse_str(id).ok()?;
+        let mut plans = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        plans.retain(|_, entry| entry.expires > Instant::now());
+        (plans.get(&id)?.caller == *caller)
+            .then(|| plans.remove(&id))
+            .flatten()
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct RowIdentity {
+    created_at: Timestamp,
+    generation: u64,
+    title: String,
+    project_path: String,
+    missing_path: String,
+    worktree: bool,
+}
+
+impl RowIdentity {
+    fn of(row: &Instance) -> Option<Self> {
+        let worktree = row.worktree_info.is_some();
+        let missing_path = if worktree {
+            &row.project_path
+        } else {
+            &row.workspace_info.as_ref()?.workspace_dir
+        };
+        Some(Self {
+            created_at: row.created_at,
+            generation: row.lifecycle_generation,
+            title: row.title.clone(),
+            project_path: row.project_path.clone(),
+            missing_path: missing_path.clone(),
+            worktree,
+        })
+    }
+}
+
+fn caller(
+    headers: &HeaderMap,
+    principal: Option<Extension<Principal>>,
+    login: Option<Extension<AuthenticatedBrowserSession>>,
+    token: Option<Extension<AuthenticatedTokenHash>>,
+) -> Option<Caller> {
+    let principal = principal?.0;
+    let login = login.map(|Extension(AuthenticatedBrowserSession(id))| id);
+    let token = token.map(|Extension(AuthenticatedTokenHash(hash))| hash);
+    (headers.contains_key(RUNTIME_EPOCH_HEADER)
+        && match principal {
+            Principal::LocalPeer { .. } => true,
+            Principal::Device => login.is_some(),
+            Principal::TokenHolder => token.is_some_and(|hash| hash != [0; 32]),
+        })
+    .then_some((principal, login, token))
+}
+
+fn refuse(code: ApiErrorCode, message: &'static str) -> Response {
+    api_error_with_code_header(code, message)
+}
+
+fn denied(headers: &HeaderMap) -> Response {
+    if headers.contains_key(RUNTIME_EPOCH_HEADER) {
+        refuse(
+            ApiErrorCode::AccessPolicyDenied,
+            "An authenticated owner is required",
+        )
+    } else {
+        refuse(
+            ApiErrorCode::RuntimeEpochMismatch,
+            "A Daemon epoch is required",
+        )
+    }
+}
+
+fn stale_plan() -> Response {
+    refuse(
+        ApiErrorCode::StaleTarget,
+        "Cleanup plan is no longer applicable; preview again",
+    )
+}
+
+fn inventory_unavailable() -> Response {
+    refuse(
+        ApiErrorCode::CleanupInventoryUnavailable,
+        "The Session inventory could not be checked",
+    )
+}
+
+fn outcome_unconfirmed() -> Response {
+    refuse(
+        ApiErrorCode::OutcomeUnconfirmed,
+        "Check the Session inventory before trying cleanup again",
+    )
+}
+
+pub(super) async fn plan_orphan_sessions(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    principal: Option<Extension<Principal>>,
+    login: Option<Extension<AuthenticatedBrowserSession>>,
+    token: Option<Extension<AuthenticatedTokenHash>>,
+    Json(body): Json<OrphanSessionPlanBody>,
+) -> Response {
+    if let Some(response) = cityhall_block(&state) {
+        return response;
+    }
+    let Some(caller) = caller(&headers, principal, login, token) else {
+        return denied(&headers);
+    };
+    if state.read_only && body.prepare_apply {
+        return read_only_response();
+    }
+    let namespace = state.profile_namespace.clone().read_owned().await;
+    if *state.canonical_health.read().await != RuntimeHealth::Healthy {
+        return inventory_unavailable();
+    }
+    let profile = {
+        let metadata = state.canonical_metadata.read().await;
+        let profile = body
+            .profile
+            .unwrap_or_else(|| metadata.default_profile.clone());
+        if !metadata.profiles.iter().any(|entry| entry.name == profile) {
+            return refuse(ApiErrorCode::ProfileNotFound, "Profile not found");
+        }
+        profile
+    };
+    let worker_profile = profile.clone();
+    let result = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        let _namespace = namespace;
+        let storage = Storage::open_unwatched(&worker_profile)?;
+        let identity = storage.bound_profile_identity()?;
+        let mut rows = BTreeMap::new();
+        let mut candidates = Vec::new();
+        let now = Timestamp::now();
+        for row in storage.load_instances_complete()? {
+            if checked_orphaned_session(&row, now)? {
+                let binding = RowIdentity::of(&row).expect("orphaned rows have a checkout");
+                candidates.push(OrphanSessionCandidate {
+                    id: row.id.clone(),
+                    title: row.title,
+                    missing_path: binding.missing_path.clone(),
+                });
+                anyhow::ensure!(
+                    rows.insert(row.id, binding).is_none(),
+                    "duplicate Session ID"
+                );
+                anyhow::ensure!(rows.len() <= MAX_CANDIDATES, "too many orphaned Sessions");
+            }
+        }
+        storage.verify_bound_profile()?;
+        Ok((identity, candidates, rows))
+    })
+    .await;
+    let Ok(Ok((identity, sessions, rows))) = result else {
+        return inventory_unavailable();
+    };
+    let Ok(snapshot) = state.runtime.publish(&state).await else {
+        return inventory_unavailable();
+    };
+    let plan_id = if body.prepare_apply && !rows.is_empty() {
+        let Some(id) = state.runtime.orphan_session_plans.insert(Plan {
+            caller,
+            expires: Instant::now() + PLAN_TTL,
+            profile: profile.clone(),
+            identity,
+            rows,
+        }) else {
+            return inventory_unavailable();
+        };
+        Some(id)
+    } else {
+        None
+    };
+    super::runtime::mutation_response(
+        &snapshot.value.cursor,
+        Json(OrphanSessionPlan {
+            profile,
+            sessions,
+            plan_id,
+        }),
+    )
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("no confirmed Session remains eligible")]
+struct NoChange;
+
+#[derive(Debug, thiserror::Error)]
+#[error("the bound profile changed")]
+struct ProfileChanged;
+
+pub(super) async fn apply_orphan_session_plan(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    principal: Option<Extension<Principal>>,
+    login: Option<Extension<AuthenticatedBrowserSession>>,
+    token: Option<Extension<AuthenticatedTokenHash>>,
+    Json(body): Json<OrphanSessionApplyBody>,
+) -> Response {
+    if let Some(response) = cityhall_block(&state) {
+        return response;
+    }
+    if state.read_only {
+        return read_only_response();
+    }
+    let Some(caller) = caller(&headers, principal, login, token) else {
+        return denied(&headers);
+    };
+    let Some(mut plan) = state
+        .runtime
+        .orphan_session_plans
+        .take(&body.plan_id, &caller)
+    else {
+        return stale_plan();
+    };
+    let namespace = state.profile_namespace.clone().read_owned().await;
+    if *state.canonical_health.read().await != RuntimeHealth::Healthy {
+        return inventory_unavailable();
+    }
+    if !state
+        .canonical_metadata
+        .read()
+        .await
+        .profiles
+        .iter()
+        .any(|entry| entry.name == plan.profile)
+    {
+        return stale_plan();
+    }
+    let mut busy = Vec::new();
+    let mut guards = Vec::new();
+    for id in plan.rows.keys() {
+        match state.instance_lock(id).await.try_lock_owned() {
+            Ok(guard) => guards.push(guard),
+            Err(_) => busy.push(KeptOrphanSession {
+                id: id.clone(),
+                reason: Keep::Busy,
+            }),
+        }
+    }
+    for row in &busy {
+        plan.rows.remove(&row.id);
+    }
+    let worker = state.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let _guards = (namespace, guards);
+        apply(&worker, plan, busy)
+    })
+    .await;
+    let outcome = match result {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(error)) if error.is::<ProfileChanged>() => return stale_plan(),
+        Ok(Err(error)) if error.is::<crate::session::NativeStoreUnavailable>() => {
+            return inventory_unavailable();
+        }
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "orphan Session cleanup outcome unavailable");
+            return outcome_unconfirmed();
+        }
+        Err(_) => return outcome_unconfirmed(),
+    };
+    let Ok(snapshot) = state.runtime.publish(&state).await else {
+        return outcome_unconfirmed();
+    };
+    super::runtime::mutation_response(&snapshot.value.cursor, Json(outcome))
+}
+
+fn apply(
+    state: &Arc<AppState>,
+    mut plan: Plan,
+    kept: Vec<KeptOrphanSession>,
+) -> anyhow::Result<OrphanSessionOutcome> {
+    let store = NativeSessionStore::open(state.clone(), &plan.profile, None)
+        .map_err(|error| error.context(crate::session::NativeStoreUnavailable))?;
+    let storage = store.storage();
+    let identity = plan.identity;
+    let check_profile = || -> anyhow::Result<()> {
+        storage
+            .verify_bound_profile()
+            .map_err(|error| error.context(ProfileChanged))?;
+        anyhow::ensure!(
+            storage.bound_profile_identity()? == identity,
+            ProfileChanged
+        );
+        Ok(())
+    };
+    check_profile()?;
+    let mut held = Vec::new();
+    let mut outcome = OrphanSessionOutcome {
+        removed: Vec::new(),
+        kept,
+    };
+    let mut lock_result = Ok(());
+    plan.rows.retain(
+        |id, _| match storage.try_acquire_instance_lifecycle_lock(id) {
+            Ok(Some(lock)) => {
+                held.push(lock);
+                true
+            }
+            Ok(None) => {
+                outcome.kept.push(KeptOrphanSession {
+                    id: id.clone(),
+                    reason: Keep::Busy,
+                });
+                false
+            }
+            Err(error) => {
+                lock_result = Err(error);
+                false
+            }
+        },
+    );
+    lock_result?;
+    if plan.rows.is_empty() {
+        return Ok(outcome);
+    }
+    let result = store.commit(&mut |rows, _| {
+        check_profile()?;
+        let now = Timestamp::now();
+        let mut seen = std::collections::HashSet::new();
+        for row in rows.iter() {
+            let Some(expected) = plan.rows.get(&row.id) else {
+                continue;
+            };
+            anyhow::ensure!(
+                seen.insert(row.id.as_str()),
+                crate::session::NativeStoreUnavailable
+            );
+            if RowIdentity::of(row).as_ref() == Some(expected)
+                && checked_orphaned_session(row, now).map_err(|error| {
+                    anyhow::Error::from(error).context(crate::session::NativeStoreUnavailable)
+                })?
+            {
+                outcome.removed.push(row.id.clone());
+            }
+        }
+        if outcome.removed.is_empty() {
+            return Err(NoChange.into());
+        }
+        outcome.removed.sort_unstable();
+        rows.retain(|row| outcome.removed.binary_search(&row.id).is_err());
+        Ok(())
+    });
+    if let Err(error) = result {
+        if !error.is::<NoChange>() {
+            return Err(error);
+        }
+    }
+    for id in plan.rows.into_keys() {
+        if outcome.removed.binary_search(&id).is_err() {
+            outcome.kept.push(KeptOrphanSession {
+                id,
+                reason: Keep::Changed,
+            });
+        }
+    }
+    Ok(outcome)
+}

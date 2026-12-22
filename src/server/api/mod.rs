@@ -2129,6 +2129,7 @@ mod tests {
             (Method::POST, "/api/sessions/missing/trash"),
             (Method::POST, "/api/plugins/commands/missing/invoke"),
             (Method::POST, "/api/sessions/empty-trash"),
+            (Method::POST, "/api/sessions/orphan-cleanup/apply"),
             (Method::POST, "/api/sessions/restart-all"),
             (Method::POST, "/api/groups"),
             (Method::PATCH, "/api/groups"),

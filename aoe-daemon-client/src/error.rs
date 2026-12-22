@@ -66,6 +66,7 @@ pub enum ApiErrorCode {
     PinSelectionRefused,
     PinNamespaceBusy,
     OutcomeUnconfirmed,
+    CleanupInventoryUnavailable,
     RenameNotApplied,
     QueueClearNotSaved,
     /// The project path is not a directory on the Daemon host.
@@ -227,6 +228,7 @@ impl ApiErrorCode {
             Self::PinSelectionRefused => "pin_selection_refused",
             Self::PinNamespaceBusy => "pin_namespace_busy",
             Self::OutcomeUnconfirmed => "outcome_unconfirmed",
+            Self::CleanupInventoryUnavailable => "cleanup_inventory_unavailable",
             Self::RenameNotApplied => "rename_not_applied",
             Self::QueueClearNotSaved => "queue_clear_not_saved",
             Self::WorkingDirMissing => "working_dir_missing",
@@ -443,9 +445,10 @@ impl ApiErrorCode {
             Self::PinSelectionRefused | Self::SetBaseSelectionRefused => {
                 StatusCode::UNPROCESSABLE_ENTITY
             }
-            Self::OutcomeUnconfirmed | Self::RenameNotApplied | Self::WorkerNotReady => {
-                StatusCode::SERVICE_UNAVAILABLE
-            }
+            Self::OutcomeUnconfirmed
+            | Self::CleanupInventoryUnavailable
+            | Self::RenameNotApplied
+            | Self::WorkerNotReady => StatusCode::SERVICE_UNAVAILABLE,
             Self::TerminalSwitchRefused(
                 TerminalSwitchReason::HandoffPending | TerminalSwitchReason::ContextUnconfirmed,
             ) => StatusCode::SERVICE_UNAVAILABLE,
@@ -511,6 +514,7 @@ impl ApiErrorCode {
             b"pin_selection_refused" => Self::PinSelectionRefused,
             b"pin_namespace_busy" => Self::PinNamespaceBusy,
             b"outcome_unconfirmed" => Self::OutcomeUnconfirmed,
+            b"cleanup_inventory_unavailable" => Self::CleanupInventoryUnavailable,
             b"rename_not_applied" => Self::RenameNotApplied,
             b"queue_clear_not_saved" => Self::QueueClearNotSaved,
             b"agent_hooks_not_approved" => Self::AgentHooksNotApproved,
@@ -963,6 +967,7 @@ mod tests {
             PinSelectionRefused,
             PinNamespaceBusy,
             OutcomeUnconfirmed,
+            CleanupInventoryUnavailable,
             RenameNotApplied,
             QueueClearNotSaved,
             WorkingDirMissing,

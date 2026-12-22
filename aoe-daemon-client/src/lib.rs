@@ -1319,6 +1319,26 @@ impl DaemonClient {
             .await
     }
 
+    pub async fn plan_orphan_sessions(
+        &self,
+        body: &OrphanSessionPlanBody,
+        epoch: &str,
+    ) -> Result<MutationReceipt<OrphanSessionPlan>, DaemonClientError> {
+        let url = format!("{}/orphan-cleanup/plan", self.sessions_url);
+        self.request_mutation_with_outcome(self.http.post(url).json(body), epoch)
+            .await
+    }
+
+    pub async fn apply_orphan_session_plan(
+        &self,
+        body: &OrphanSessionApplyBody,
+        epoch: &str,
+    ) -> Result<MutationReceipt<OrphanSessionOutcome>, DaemonClientError> {
+        let url = format!("{}/orphan-cleanup/apply", self.sessions_url);
+        self.request_mutation_with_outcome(self.http.post(url).json(body), epoch)
+            .await
+    }
+
     pub async fn empty_trash(
         &self,
         body: &EmptyTrashBody,

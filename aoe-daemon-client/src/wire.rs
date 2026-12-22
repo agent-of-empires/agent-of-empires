@@ -658,6 +658,51 @@ pub struct GroupSessionFailure {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+pub struct OrphanSessionPlanBody {
+    pub profile: Option<String>,
+    pub prepare_apply: bool,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct OrphanSessionPlan {
+    pub profile: String,
+    pub sessions: Vec<OrphanSessionCandidate>,
+    pub plan_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct OrphanSessionCandidate {
+    pub id: String,
+    pub title: String,
+    pub missing_path: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrphanSessionApplyBody {
+    pub plan_id: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct OrphanSessionOutcome {
+    pub removed: Vec<String>,
+    pub kept: Vec<KeptOrphanSession>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct KeptOrphanSession {
+    pub id: String,
+    pub reason: OrphanSessionKeepReason,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrphanSessionKeepReason {
+    Busy,
+    Changed,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
 pub struct EmptyTrashBody {
     pub profile: String,
 }

@@ -35,6 +35,12 @@ fn skips_cli_sink(cli: &Cli) -> bool {
             | Some(Commands::ExtractSessionId(_))
             | Some(Commands::Tmux { .. })
             | Some(Commands::Logs(_))
+            | Some(Commands::Worktree {
+                command: cli::worktree::WorktreeCommands::Cleanup {
+                    sessions_only: true,
+                    ..
+                },
+            })
     )
 }
 
@@ -413,6 +419,17 @@ async fn run(
         }) => {
             return exit_zero(
                 cli::group::run(cli.profile.as_deref().unwrap_or_default(), command).await,
+            );
+        }
+        Some(Commands::Worktree {
+            command:
+                command @ cli::worktree::WorktreeCommands::Cleanup {
+                    sessions_only: true,
+                    ..
+                },
+        }) => {
+            return exit_zero(
+                cli::worktree::run(cli.profile.as_deref().unwrap_or_default(), command).await,
             );
         }
         Some(Commands::Setup(args)) => return exit_zero(cli::setup::run(args).await),
