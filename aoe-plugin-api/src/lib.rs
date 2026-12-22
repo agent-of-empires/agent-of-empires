@@ -37,8 +37,8 @@ pub const API_VERSION: u32 = 74;
 
 /// The last release's `API_VERSION`. `release-plz.yml` rewrites this line in the release PR.
 ///
-/// Until v1.31.0 it is a one-time baseline instead: no release shipped 73. v1.30.0 shipped 53 and
-/// `main` was at 74 when the rule began, so the first rewrite, to 74, is not a jump of one.
+/// Until v1.31.0 it is a baseline, not a shipped number: v1.30.0 shipped 53 and `main` was at 74
+/// when the rule began.
 #[cfg(test)]
 const RELEASED_API_VERSION: u32 = 73;
 
@@ -50,8 +50,9 @@ mod tests {
     fn api_version_rises_at_most_once_per_release() {
         assert!(
             (RELEASED_API_VERSION..=RELEASED_API_VERSION + 1).contains(&API_VERSION),
-            "API_VERSION is {API_VERSION}, but the last release's is {RELEASED_API_VERSION}: keep \
-             main's number and gate new keys at it (CONTRIBUTING.md, \"Plugin API version\")"
+            "API_VERSION is {API_VERSION}, but the last release's is {RELEASED_API_VERSION}: never go \
+             below that or more than one above it. Keep main's number and gate new keys at it \
+             (CONTRIBUTING.md, \"Plugin API version\")"
         );
     }
 }

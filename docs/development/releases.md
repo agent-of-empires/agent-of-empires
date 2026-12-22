@@ -16,7 +16,7 @@ A new workspace crate starts at the root's version and gets a `[[package]]` entr
 
 release-plz force-pushes the release PR on every update, so edits made on its branch are lost. To ship a different version, merge a normal PR that sets the same version in all workspace `Cargo.toml` files and in `Cargo.lock`. The version group takes the highest proposed version, so a root-only override loses to child commits. release-plz keeps a version that is already ahead of the last tag.
 
-After each refresh, `release-plz.yml` commits `RELEASED_API_VERSION` in `aoe-plugin-api/src/lib.rs` to the release PR, set to the `API_VERSION` that release ships. This is what lets the next PR raise the [plugin API version](../../CONTRIBUTING.md#plugin-api-version). If a release ships without it, set it to the number in that release's tag in a normal PR.
+After each refresh, `release-plz.yml` commits `RELEASED_API_VERSION` in `aoe-plugin-api/src/lib.rs` to the release PR, set to `main`'s `API_VERSION` at that moment. This is what lets the next PR raise the [plugin API version](../../CONTRIBUTING.md#plugin-api-version). If a release ships another number, because the step failed or a raise landed after the last refresh, set it to the number in that release's tag in a normal PR.
 
 ## Featured plugin pins
 
