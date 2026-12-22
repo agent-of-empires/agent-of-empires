@@ -35,12 +35,14 @@ interface Props {
   appMenu?: boolean;
   /** A window event that opens the menu. */
   openOn?: string;
+  /** The trigger's name, when the page has more than one ⋯. */
+  label?: string;
 }
 
 /** How long the live region stays blank before a repeated note is restored, so it is announced again. */
 export const REPEAT_ANNOUNCE_GAP_MS = 100;
 
-export function OverflowMenu({ items, appMenu = false, phoneFloating = false, openOn }: Props) {
+export function OverflowMenu({ items, appMenu = false, phoneFloating = false, openOn, label = "More options" }: Props) {
   const [open, setOpen] = useState(false);
   // The kept-open item last tapped: the detail last announced (at first, the one tapped), what was said, and the note
   // its tap returned. Each later detail is compared with the last one said, so A, B, then A again announces A.
@@ -103,7 +105,7 @@ export function OverflowMenu({ items, appMenu = false, phoneFloating = false, op
             ? "max-md:w-10 max-md:h-10 max-md:rounded-full max-md:float-control max-md:text-text-secondary"
             : ""
         }`}
-        aria-label="More options"
+        aria-label={label}
         aria-haspopup="menu"
         aria-expanded={open}
       >
