@@ -66,7 +66,7 @@ impl<S: BroadcastSink> Supervisor<S> {
 
     /// A test's home is deleted under a running `npm ci`, which then fills it again.
     pub fn without_adapter_installs(mut self) -> Self {
-        self.installs_adapters = false;
+        self.adapter_installer = None;
         self
     }
 
