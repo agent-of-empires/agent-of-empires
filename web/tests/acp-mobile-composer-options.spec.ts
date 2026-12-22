@@ -138,6 +138,7 @@ test("the phone footer keeps mode and options in compact chips on one row", asyn
     await expect(page.getByRole("button", { name })).toHaveCount(0);
   }
   expect(Math.abs(modeBox.y - optionsBox.y)).toBeLessThan(6);
+  expect(sendBox.height).toBeGreaterThanOrEqual(44);
   expect(modeBox.y + modeBox.height).toBeGreaterThan(sendBox.y);
   expect(sendBox.y + sendBox.height).toBeGreaterThan(modeBox.y);
   expect(await footer.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(0);
@@ -425,6 +426,7 @@ test("a long mode name and a running turn keep the phone footer on one row", asy
     page.getByRole("button", { name: "Queue follow-up message" }),
   ]) {
     const bounds = (await control.boundingBox())!;
+    expect(bounds.height).toBeGreaterThanOrEqual(44);
     expect(bounds.x).toBeGreaterThanOrEqual(0);
     expect(bounds.x + bounds.width).toBeLessThanOrEqual(page.viewportSize()!.width);
   }

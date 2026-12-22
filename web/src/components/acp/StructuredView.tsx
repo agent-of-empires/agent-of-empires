@@ -696,6 +696,7 @@ function ComposerDock({
         onEdit={ctx.editQueuedPrompt}
         onClear={ctx.clearQueue}
         clearing={ctx.queueClearState !== null}
+        unresolvedRemovals={state.unresolvedRemovals}
         onSendNow={ctx.sendQueuedNow}
         canSendNow={ctx.canSendQueuedNow}
         reason={queuedReason({

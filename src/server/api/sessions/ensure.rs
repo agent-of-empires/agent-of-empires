@@ -220,7 +220,7 @@ pub(super) fn move_restored_shell_aside(
         || row.unproven_native_birth_generation.is_some()
         || !row.terminal_launch_resolves_command()
         || row.expects_shell()
-        || !row.launches_agent_itself()
+        || !row.launches_agent_for_terminal_pane()
     {
         return Ok(false);
     }
@@ -353,6 +353,8 @@ pub(super) async fn agent_target_response(
     state: &Arc<AppState>,
     id: &str,
     outcome: Option<crate::session::StartOutcome>,
+    resume_command: Option<String>,
+    launch_generation: Option<u64>,
 ) -> axum::response::Response {
     use crate::session::StartOutcome;
     let already_running = outcome.is_none();
@@ -513,15 +515,30 @@ pub(super) async fn agent_target_response(
             crate::session::LifecycleReservationError::Superseded.into(),
         );
     }
+    // The outcome and its recovery hint describe the launch that produced them.
+    if launch_generation.is_some_and(|launch| launch != target.lifecycle_generation) {
+        return agent_target_error(
+            state,
+            crate::session::LifecycleReservationError::Superseded.into(),
+        );
+    }
     let mut body = serde_json::json!(target);
     if let Some(resume_outcome) = resume_outcome {
         body["resume_outcome"] = resume_outcome.into();
     }
     if let Some(sid) = prior_session_id {
-        body["message"] = format!(
-            "Started fresh; the prior conversation {sid} remains available in the agent's history."
-        )
+        body["message"] = match &resume_command {
+            Some(command) => format!(
+                "Started fresh; the prior conversation {sid} can be reopened in the agent with `{command}`."
+            ),
+            None => format!(
+                "Started fresh; the prior conversation {sid} remains available in the agent's history."
+            ),
+        }
         .into();
+        if let Some(command) = resume_command {
+            body["resume_command"] = command.into();
+        }
         body["prior_session_id"] = sid.into();
     }
     crate::server::runtime::mutation_response(&snapshot.value.cursor, Json(body))
@@ -825,6 +842,8 @@ mod indeterminate_tests {
                 &state,
                 &row.id,
                 Some(crate::session::StartOutcome::Indeterminate { cause }),
+                None,
+                None,
             )
             .await;
             assert_eq!(response.status(), StatusCode::CONFLICT);

@@ -20,14 +20,13 @@ mod omp;
 mod opencode;
 mod pi;
 mod prime;
+pub mod store;
 
 pub use claude::encode_claude_project_path;
-pub use claude::exports_claude_store;
 pub use claude::{
     claude_home_for_host_environment, claude_host_transcript_confirmed_absent,
     claude_host_transcript_lookup, claude_transcript_confirmed_absent_in,
-    claude_transcript_lookup_in, is_default_claude_store, is_explicit_claude_store_route,
-    ClaudeStorePin,
+    claude_transcript_lookup_in, is_default_claude_store, ClaudeStorePin,
 };
 #[cfg(test)]
 pub(crate) use codex::with_codex_admission_scan_limit;

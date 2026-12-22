@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 use super::canonicalize_or_raw;
 
@@ -20,74 +20,33 @@ pub fn encode_claude_project_path(project_path: &str) -> String {
         .collect()
 }
 
-/// The Claude config root the launched pane will read and write.
-///
-/// A declared `session.agent_config_dir` wins outright, matching
-/// [`crate::hooks::declared_trust_path`]: the wrappers that setting exists for
-/// export the variable themselves, after AoE has handed the launch its
-/// environment, so it is absent from `host_env` in exactly that case. Without
-/// one, precedence follows `crate::hooks::agent_settings_path_in`: the
-/// session's host environment, then AoE's own env, then `~/.claude`.
+/// The Claude config root the launched pane will read and write: the declared
+/// `session.agent_config_dir`, which wrappers export after AoE hands the launch
+/// its environment, then `CLAUDE_CONFIG_DIR` from the host environment or AoE's
+/// own, then `~/.claude`, as `crate::hooks::agent_settings_path_in` resolves it.
 pub fn claude_home_for_host_environment(
     declared: Option<&Path>,
     host_env: &[String],
 ) -> Result<PathBuf> {
-    if let Some(dir) = declared {
-        return Ok(dir.to_path_buf());
-    }
-    match crate::hooks::resolve_config_dir_override("CLAUDE_CONFIG_DIR", host_env) {
-        Some(dir) => Ok(PathBuf::from(dir)),
-        None => Ok(dirs::home_dir()
-            .ok_or_else(|| anyhow::anyhow!("Cannot determine home directory"))?
-            .join(".claude")),
-    }
-}
-
-/// The identity a store path is compared by: symlinks resolved, a missing
-/// leaf compared lexically.
-fn claude_store_identity(path: &Path) -> PathBuf {
-    super::canonicalize_allowing_missing_leaf(path).unwrap_or_else(|| path.to_path_buf())
+    let store =
+        super::store::declared_store("claude").context("Claude declares no native store")?;
+    let ambient = crate::hooks::resolve_config_dir_override(&store.config_dir_env, host_env)
+        .map(PathBuf::from);
+    let home = dirs::home_dir();
+    let inputs = super::store::StoreInputs {
+        recorded: None,
+        declared,
+        ambient: ambient.as_deref(),
+        home: home.as_deref(),
+        container: false,
+    };
+    Ok(super::store::resolve(store, &inputs, |path| Ok(path.to_path_buf()))?.dir)
 }
 
 /// Whether `store` is Claude's built-in `<home>/.claude` store.
 pub fn is_default_claude_store(store: &Path, home: &Path) -> bool {
-    claude_store_identity(store) == claude_store_identity(&home.join(".claude"))
-}
-
-/// Whether the default store at `store` was *named* rather than left implicit
-/// (#4127), which is the only case that must keep exporting
-/// `CLAUDE_CONFIG_DIR`: Claude reads `$CLAUDE_CONFIG_DIR/.claude.json`
-/// whenever the variable is set, so an implicit default has to stay unset.
-///
-/// Both ways of naming it count, and the callers differ in which they observe:
-/// a launch routes from the declared `session.agent_config_dir` and the ambient
-/// `CLAUDE_CONFIG_DIR`, while a legacy binding is re-derived at read time from
-/// the same two sources. A declaration naming the built-in store outright
-/// (`<home>/.claude` itself) is not a name of it, only an alias of it is.
-pub fn is_explicit_claude_store_route(
-    store: &Path,
-    home: &Path,
-    declared: Option<&Path>,
-    ambient: Option<&Path>,
-) -> bool {
-    if !is_default_claude_store(store, home) {
-        return false;
-    }
-    let aliases_default = declared.is_some_and(|declared| {
-        is_default_claude_store(declared, home)
-            && crate::git::template::lexical_normalize(declared)
-                != crate::git::template::lexical_normalize(&home.join(".claude"))
-    });
-    aliases_default
-        || ambient
-            .is_some_and(|ambient| claude_store_identity(ambient) == claude_store_identity(store))
-}
-
-/// Whether the effective route for `pin` exports `CLAUDE_CONFIG_DIR` at `home`.
-pub fn exports_claude_store(pin: &ClaudeStorePin, home: Option<&Path>) -> bool {
-    !home.is_some_and(|home| {
-        is_default_claude_store(&pin.store, home) && pin.exported_default_store != Some(true)
-    })
+    super::store::declared_store("claude")
+        .is_some_and(|declared| super::store::is_default(declared, store, home))
 }
 
 /// The store and export provenance pinned by a conversation binding.
@@ -98,6 +57,23 @@ pub struct ClaudeStorePin {
 }
 
 impl ClaudeStorePin {
+    /// Whether a launch at `home` exports the pinned store's variable.
+    pub fn exports(
+        &self,
+        store: &aoe_plugin_api::agent_integration::AgentStoreDeclaration,
+        home: Option<&Path>,
+    ) -> bool {
+        let inputs = super::store::StoreInputs {
+            recorded: Some((&self.store, self.exported_default_store)),
+            declared: None,
+            ambient: None,
+            home,
+            container: false,
+        };
+        super::store::resolve(store, &inputs, |path| Ok(path.to_path_buf()))
+            .is_ok_and(|route| route.export)
+    }
+
     pub fn of(execution: &crate::session::ExecutionBinding) -> Option<Self> {
         Some(Self {
             store: execution.stores.first()?.clone(),

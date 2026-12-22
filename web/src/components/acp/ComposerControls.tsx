@@ -338,6 +338,7 @@ function sendButtonClass(disabled: boolean, extra = "") {
   return [
     `group/send ${extra}inline-flex items-center justify-center gap-1`,
     "rounded-lg bg-brand-600 px-2.5 py-1.5 text-text-on-brand shadow-sm",
+    "pointer-coarse:min-h-11 pointer-coarse:min-w-11",
     "transition-all duration-100",
     disabled ? "cursor-not-allowed opacity-40" : "hover:bg-brand-hover active:scale-[0.98]",
   ].join(" ");
@@ -405,6 +406,7 @@ export function StopButton() {
         "inline-flex items-center justify-center gap-1.5",
         "rounded-lg border border-surface-600 bg-surface-800",
         "px-2.5 py-1.5 text-[12px] md:text-meta font-medium text-text-secondary",
+        "pointer-coarse:min-h-11",
         "hover:border-rose-700/60 hover:bg-rose-950/30 hover:text-rose-300",
         "active:scale-[0.98] transition-all duration-100",
       ].join(" ")}

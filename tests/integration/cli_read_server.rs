@@ -311,6 +311,13 @@ async fn terminal_restart_uses_the_selected_daemon_once() -> anyhow::Result<()> 
         ),
         (
             "terminal",
+            "fresh_declared",
+            "reopen the old conversation in the agent with `/resume prior-id`",
+            true,
+            1,
+        ),
+        (
+            "terminal",
             "resume_failed",
             "Resume failed for sid prior-id; preserved for explicit retry",
             false,
@@ -416,7 +423,8 @@ async fn terminal_restart_uses_the_selected_daemon_once() -> anyhow::Result<()> 
                     }
                     _ => json!({"outcome": {
                         "lifecycle_generation": 1, "profile": "work", "target": null,
-                        "prior_session_id": (mode == "fresh").then_some("prior-id")
+                        "prior_session_id": mode.starts_with("fresh").then_some("prior-id"),
+                        "resume_command": (mode == "fresh_declared").then_some("/resume prior-id")
                     }}).to_string(),
                 };
                 receipt.body(axum::body::Body::from(body)).unwrap()

@@ -1392,7 +1392,9 @@ The outgoing worker must exit before its replacement is admitted.
 `aoe-runtime-epoch`, and the session must still be a Terminal session in that
 source profile. It does not move the session. A guarded
 restart that starts fresh after a previous resume failed includes
-`outcome.prior_session_id`; the prior conversation remains in the agent's history.
+`outcome.prior_session_id`. When the agent declares a resume command, the outcome
+also carries `resume_command`, the command that reopens the prior conversation;
+otherwise the prior conversation remains in the agent's history.
 
 ```json
 { "command_override": "my-agent", "extra_args": "--verbose", "unsnooze": true }
@@ -1489,7 +1491,7 @@ Before delivery, the HTTP endpoint removes bracketed-paste delimiters and remain
 | `409` | `{"error": "sandbox_login_required", "message", "tool", "profile"?, "command"?}` | Reviving a sandbox needs the sandbox login of its agent (`sandbox.shared_credential = "separate_login"`); `tool` is the one to log in. `profile` is the profile the session runs under (pass it as `-p <profile>`, or in the login request's `profile`); `command` only when the session runs its own command for the tool and `aoe sandbox login --tool <tool>` alone would log in another file than the launch waits for (pass it as `--command <command>`). Terminal sessions have no queue, so the message is not kept; send it again after `aoe sandbox login --tool <tool>` |
 | `500` | `{"error": "tmux_error"}` or `{"error": "internal"}` | Unexpected failure (logged server-side) |
 
-After a prior failed resume probe, a default restart or send-driven revival can start a new conversation and deliver input there. The old native transcript is not deleted, but its AoE association is abandoned. `/ensure` reports this as `resume_outcome: "fresh_after_failed_resume"` with `prior_session_id` and a message, rather than claiming a successful resume. See [session recovery policy](guides/session-resume.md#pinning-or-resetting-a-conversation) for explicit retry and direct CLI start behavior.
+After a prior failed resume probe, a default restart or send-driven revival can start a new conversation and deliver input there. The old native transcript is not deleted, but its AoE association is abandoned. `/ensure` reports this as `resume_outcome: "fresh_after_failed_resume"` with `prior_session_id`, a message and, when the agent declares a resume command and the id is safe to show, `resume_command` (for example `/resume <id>`), rather than claiming a successful resume. See [session recovery policy](guides/session-resume.md#pinning-or-resetting-a-conversation) for explicit retry and direct CLI start behavior.
 
 A structured-view prompt (`POST /api/sessions/{id}/acp/prompt`) that would revive a sandbox needing the login answers `409` with `{"error": "sandbox_login_required", "message", "tool", "profile"?, "command"?, "queued_id"}` instead (`profile` and `command` as in the `409` above): the prompt is kept in the session's queue under `queued_id` and delivered after the login, so do not send it again. The session also shows the instruction as its startup error until the login exists.
 
@@ -1530,6 +1532,9 @@ curl -sS -X POST \
 With tmux 3.4 or later, the Daemon can rename a detached session whose only
 pane has a shell in the foreground, then continue normal conversation resume
 and readiness checks. The shell keeps its process, background jobs and scrollback.
+A stored command with literal environment assignments before the agent's own
+bare executable can qualify. This environment-prefix rule does not apply to
+launchers, shell expressions, or assignments that change executable lookup.
 Send with `revive: false` does not request recovery.
 
 Sandboxed sessions are excluded. An idle host shell cannot prove that the
