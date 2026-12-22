@@ -918,92 +918,6 @@ fn should_overwrite_credential(
     }
 }
 
-/// Read a credential from the macOS Keychain. `None` when there is no usable
-/// entry.
-#[cfg(target_os = "macos")]
-fn read_keychain_credential(service: &str) -> Result<Option<String>> {
-    use std::process::Command;
-
-    let user = std::env::var("USER").unwrap_or_default();
-    let output = Command::new("security")
-        .args(["find-generic-password", "-a"])
-        .arg(&user)
-        .args(["-w", "-s", service])
-        .output()?;
-
-    if !output.status.success() {
-        let code = output.status.code().unwrap_or(-1);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let miss = keychain_miss(code);
-        if miss == KeychainMiss::Denied {
-            tracing::warn!(target: "session.profile",
-                "Keychain access denied for service '{}' (exit code 36). \
-                 The keychain may be locked. Run 'security unlock-keychain' and restart. \
-                 Stderr: {}",
-                service,
-                stderr.trim()
-            );
-        } else if miss == KeychainMiss::NotFound {
-            tracing::debug!(target: "session.profile",
-                "No keychain entry found for service '{}' (account '{}')",
-                service,
-                user
-            );
-        } else {
-            tracing::warn!(target: "session.profile",
-                "Failed to extract keychain credential for service '{}' \
-                 (account '{}', exit code {}): {}",
-                service,
-                user,
-                code,
-                stderr.trim()
-            );
-        }
-        return Ok(None);
-    }
-
-    if output.stdout.len() as u64 > STORE_FILE_READ_MAX {
-        tracing::warn!(target: "session.profile", service = %service,
-            max = STORE_FILE_READ_MAX, "Keychain entry is larger than the cap");
-        return Ok(None);
-    }
-    let content = String::from_utf8_lossy(&output.stdout);
-    let trimmed = content.trim();
-    if trimmed.is_empty() {
-        tracing::warn!(target: "session.profile",
-            "Keychain entry for service '{}' exists but has empty content",
-            service
-        );
-        return Ok(None);
-    }
-    Ok(Some(trimmed.to_string()))
-}
-
-#[cfg(not(target_os = "macos"))]
-fn read_keychain_credential(_service: &str) -> Result<Option<String>> {
-    Ok(None)
-}
-
-/// Why `security find-generic-password` found no credential.
-#[cfg(any(target_os = "macos", test))]
-#[derive(Debug, PartialEq, Eq)]
-enum KeychainMiss {
-    /// 36, errSecInteractionNotAllowed: the keychain is locked or its ACL denies the read.
-    Denied,
-    /// 44, errSecItemNotFound.
-    NotFound,
-    Failed,
-}
-
-#[cfg(any(target_os = "macos", test))]
-fn keychain_miss(code: i32) -> KeychainMiss {
-    match code {
-        36 => KeychainMiss::Denied,
-        44 => KeychainMiss::NotFound,
-        _ => KeychainMiss::Failed,
-    }
-}
-
 /// The shared credential file for the store root `sandbox_dir` sits under, or
 /// `None` for the legacy single shared store, whose parent is the host config.
 fn shared_credential_path(sandbox_dir: &Path, name: &str) -> Option<PathBuf> {
@@ -1148,14 +1062,9 @@ fn sync_shared_credential(
         return Ok(None);
     };
     std::fs::create_dir_all(root)?;
-    let candidates = credential_candidates(
-        mount,
-        host_dir,
-        sandbox_dir,
-        name,
-        fold,
-        read_keychain_credential,
-    );
+    let candidates = credential_candidates(mount, host_dir, sandbox_dir, name, fold, |service| {
+        crate::process::read_keychain_credential(service, STORE_FILE_READ_MAX)
+    });
 
     // The candidates are gathered outside the lock (the Keychain read is a
     // subprocess); the file is read again under it, right before the write,
@@ -8136,13 +8045,6 @@ sandbox = "pane_scoped"
         };
         rewrite_home_paths(&store, home.path(), &rewrite, None);
         assert_eq!(fs::read_to_string(outside.join("x.json")).unwrap(), body);
-    }
-
-    #[test]
-    fn keychain_exit_codes_36_and_44_are_a_denied_and_a_missing_entry() {
-        assert_eq!(keychain_miss(36), KeychainMiss::Denied);
-        assert_eq!(keychain_miss(44), KeychainMiss::NotFound);
-        assert_eq!(keychain_miss(1), KeychainMiss::Failed);
     }
 
     /// A takeover that declares its Claude mount gets it at the native path,
