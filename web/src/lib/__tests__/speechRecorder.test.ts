@@ -123,11 +123,12 @@ function fakeMicrophone() {
 const settle = () => new Promise((done) => setTimeout(done));
 const FAILED = { ok: false, code: "speech_unreachable", message: null } as const;
 
-it("starts no request after cancel: not for a piece still being encoded, nor to resend one that fails later", async () => {
+it("refuses a second recording until the first ends, and starts no request after cancel: not for a piece still being encoded, nor to resend one that fails later", async () => {
   const mic = fakeMicrophone();
   const encoding = Promise.withResolvers<void>();
   mic.hold(encoding.promise);
   const cancelled = await mic.open();
+  await expect(mic.open()).rejects.toThrow("Another recording is still running.");
   mic.speak(true);
   cancelled.cancel();
   encoding.resolve();
@@ -144,6 +145,38 @@ it("starts no request after cancel: not for a piece still being encoded, nor to 
   mic.answers[0]!.resolve(FAILED);
   await final;
   expect(transcribeSpeech).toHaveBeenCalledTimes(2);
+});
+
+it("lets go of the microphone when the sound can't be read, so the next recording starts", async () => {
+  const mic = fakeMicrophone();
+  const Node = globalThis.AudioWorkletNode;
+  vi.stubGlobal("AudioWorkletNode", vi.fn().mockThrow(new Error("no node")));
+  await expect(mic.open()).rejects.toThrow("The microphone did not open.");
+  vi.stubGlobal("AudioWorkletNode", Node);
+  (await mic.open()).cancel();
+});
+
+it("sends a hint cut inside an emoji without its half, and tells any error as a failure to try again", async () => {
+  const mic = fakeMicrophone();
+  const { transcribeSpeech: real } = await vi.importActual<typeof import("../api")>("../api");
+  const fetched = vi.fn(async (_url: string, _init: RequestInit) => new Response(JSON.stringify({ text: "yes" })));
+  vi.stubGlobal("fetch", fetched);
+  const recording = await mic.open();
+  mic.speak(false);
+  const final = recording.stop()!;
+  vi.mocked(transcribeSpeech).mockImplementation(() => {
+    throw new URIError("malformed");
+  });
+  expect(await final()).toMatchObject({ ok: false });
+  vi.mocked(transcribeSpeech).mockImplementation((file, _hints, provider) =>
+    real(file, ["tmux", "Ship \ud83d"], provider),
+  );
+  expect(await final()).toEqual({ ok: true, text: "yes" });
+  expect(fetched.mock.lastCall![1].headers).toMatchObject({ "AoE-Speech-Hints": "tmux%0AShip%20" });
+  // A proxy in front of the Daemon may refuse a header of 8 KB.
+  await real(new Blob(), ["tmux", ...Array<string>(100).fill("ж".repeat(200))], "own");
+  const { "AoE-Speech-Hints": long } = fetched.mock.lastCall![1].headers as Record<string, string>;
+  expect([long!.startsWith("tmux%0A%D0%B6"), long!.length <= 4000]).toEqual([true, true]);
 });
 
 it("at Stop a cloud provider gets the rest at once and failed pieces again one at a time, joined in order", async () => {
