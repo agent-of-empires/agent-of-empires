@@ -4281,6 +4281,14 @@
       "notes": "The find bar ignores Enter while an IME composes."
     },
     {
+      "id": "settings.number-units",
+      "kind": "vitest",
+      "risk": "medium",
+      "specs": ["src/components/settings/__tests__/UnitNumberField.test.tsx"],
+      "components": ["web/src/components/settings/UnitNumberField.tsx"],
+      "notes": "A number shows in the largest unit that divides it and saves in its stored unit; a 0 that is not an amount gets a switch."
+    },
+    {
       "id": "settings.diff-section",
       "kind": "vitest",
       "risk": "low",

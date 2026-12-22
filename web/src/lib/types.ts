@@ -655,11 +655,36 @@ export interface SettingsSelectOption {
   description?: string;
 }
 
+/** What a number setting is stored in. */
+export type NumberUnit =
+  | "seconds"
+  | "minutes"
+  | "mib"
+  | "percent"
+  | "columns"
+  | "rows"
+  | "events"
+  | "tasks"
+  | "sessions"
+  | "files"
+  | "lines";
+
+/** What a stored 0 means when it is not an amount. */
+export type ZeroMeaning = "off" | "unlimited" | "forever" | "default";
+
 export type SettingsWidget =
   | { kind: "toggle" }
   | { kind: "text"; multiline?: boolean; mono?: boolean }
   | { kind: "optional_text"; mono?: boolean }
-  | { kind: "number"; min?: number; max?: number }
+  | {
+      kind: "number";
+      min?: number;
+      max?: number;
+      unit?: NumberUnit;
+      zero?: ZeroMeaning;
+      /** What leaving `zero` fills in, in the stored unit; unset uses the default. */
+      on_default?: number;
+    }
   | { kind: "slider"; min: number; max: number; step: number }
   | { kind: "select"; options: SettingsSelectOption[] }
   | { kind: "list" }

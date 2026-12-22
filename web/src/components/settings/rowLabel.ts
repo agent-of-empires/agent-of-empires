@@ -19,12 +19,13 @@ export function rowGroupProps(row: RowLabel) {
 }
 
 /** Where the control sits: right of the text, or under it for wide editors. Phones put `inline` under it too;
- *  a `number` is narrow enough to stay right of it. A `split` control places its own parts with `CONTROL_CLASS`. */
-export type ControlPlacement = "toggle" | "number" | "inline" | "block" | "split";
+ *  a `number` is narrow enough to stay right of it; a `unit` number, with a picker or a zero switch, is not. A `split` control places its own parts with `CONTROL_CLASS`. */
+export type ControlPlacement = "toggle" | "number" | "unit" | "inline" | "block" | "split";
 
 export const CONTROL_CLASS: Record<ControlPlacement, string> = {
   toggle: "col-start-2 row-start-1 pt-0.5 md:self-center md:pt-0",
-  number: "col-start-2 row-start-1 w-[5.5rem] md:self-center",
+  number: "col-start-2 row-start-1 md:self-center",
+  unit: "col-span-2 pt-1.5 sm:col-span-1 sm:col-start-2 sm:row-start-1 sm:pt-0 md:self-center",
   inline: "col-span-2 pt-1.5 sm:col-span-1 sm:col-start-2 sm:row-start-1 sm:w-60 sm:pt-0 md:self-center",
   block: "col-span-2 pt-2",
   split: "contents",
