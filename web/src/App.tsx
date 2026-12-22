@@ -167,6 +167,7 @@ import {
 } from "./lib/panelDefaults";
 import { MobileKeyBarContext, parseMobileKeyBar, type MobileKeyBar } from "./lib/mobileKeyBar";
 import { settleSettingsIntrosReadOnly } from "./lib/settingsIntros";
+import { latestSession } from "./lib/sidebarSort";
 import { onSettingsChanged } from "./lib/settingsEvents";
 import { parseSidebarCountsShown, SidebarCountsShownContext } from "./lib/sidebarCounts";
 import { parseSystemHealthEnabled, SystemHealthEnabledContext } from "./lib/systemHealth";
@@ -1811,10 +1812,7 @@ function AppContent({
 
   const handleCreateSession = useCallback(
     (repoPath: string) => {
-      const projectSessions = sessions
-        .filter((s) => (s.main_repo_path || s.project_path) === repoPath)
-        .sort((a, b) => (b.last_accessed_at ?? "").localeCompare(a.last_accessed_at ?? ""));
-      const latest = projectSessions[0];
+      const latest = latestSession(sessions.filter((s) => (s.main_repo_path || s.project_path) === repoPath));
       const profile = latest?.profile || requireProjectProfile();
       if (!profile) return;
       const key = normalizeProjectPathKey(repoPath);

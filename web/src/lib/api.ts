@@ -1104,6 +1104,9 @@ export interface PluginAgentProfile {
   clear_requires_driven_reset?: boolean | null;
   yolo_mode_id?: string | null;
   legacy_mode_fallback?: boolean | null;
+  use_agent_wording?: boolean | null;
+  sign_in?: { command: string; api_key_env: string; sandbox_command?: string | null } | null;
+  startup_error_hints?: { match: string; title: string; body: string; docs_url?: string | null }[];
 }
 
 export interface PluginAcpDeclaration {
@@ -4820,6 +4823,8 @@ export interface SpeechConnection {
   address: string;
   model: string;
   signed_in: boolean;
+  /** Whether to send the words still being said about every second; a cloud provider hears each second once. */
+  live_drafts: boolean;
 }
 
 export interface SpeechCloudProvider {
@@ -4827,6 +4832,8 @@ export interface SpeechCloudProvider {
   name: string;
   /** Where the user gets a key. */
   keys_at: string;
+  /** What it costs beyond other providers. */
+  note?: string;
 }
 
 export interface SpeechStatus {

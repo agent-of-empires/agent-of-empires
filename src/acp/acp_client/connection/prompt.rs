@@ -20,15 +20,11 @@ use crate::acp::acp_client::commands::{ClientCmd, PromptInput};
 use crate::acp::acp_client::control::{prompt_outcome_to_response, PromptStartError};
 use crate::acp::acp_client::delete::handle_delete_session_cmd;
 use crate::acp::acp_client::errors::{
-    acp_internal_error, control_transport_closed_error, is_authentication_failure,
-    prompt_runtime_error, public_error_message,
+    acp_internal_error, control_transport_closed_error, prompt_runtime_error, public_error_message,
 };
 use crate::acp::acp_client::lifecycle::{LifecycleSignal, OffProtocolWorkKind};
 use crate::acp::acp_client::opencode::recover_opencode_prompt_error;
-use crate::acp::acp_client::rate_limit::{
-    captured_rate_limit_reset, classify_rate_limit_error, clear_captured_rejections,
-    is_unsupported_session_error, take_rate_limit_from_captured_rejection,
-};
+use crate::acp::acp_client::rate_limit::{clear_captured_rejections, is_unsupported_session_error};
 use crate::acp::acp_client::reset::ResetSessionOutcome;
 use crate::acp::acp_client::steer::{SteerOutcome, SteerRequest};
 use crate::acp::acp_client::turns::CancelOutcome;
@@ -233,7 +229,6 @@ impl Session {
         shared.prompt_in_flight.store(true, Ordering::Release);
         let _scope = LocalPromptScope(shared.clone());
         shared.between_prompt.reset_for_prompt();
-        clear_captured_rejections(&shared.rate_limit_rejections);
         shared
             .agent_turn_text
             .lock()
@@ -243,8 +238,21 @@ impl Session {
         let identity = shared.start_turn().await;
         info!(target: "acp.protocol", "sending prompt ({} content blocks)", blocks.len());
         // Bump the epoch before sending so envelopes from a handler parked on
-        // the previous prompt are discarded.
-        let epoch = shared.prompt_epoch.fetch_add(1, Ordering::Relaxed) + 1;
+        // the previous prompt are discarded. Under the gate, so none refills the
+        // cleared limits.
+        let epoch = loop {
+            tokio::select! {
+                biased;
+                _gate = shared.aoe.lifecycle_gate.lock() => {
+                    clear_captured_rejections(&shared.rate_limit_rejections);
+                    *shared.turn_error.lock().expect("turn error mutex poisoned") = None;
+                    shared.adopted_turn_signals_lost.store(false, Ordering::Relaxed);
+                    break shared.prompt_epoch.fetch_add(1, Ordering::Relaxed) + 1;
+                }
+                // The gate holder may wait on this channel; what it sends is stale.
+                Some(_) = self.lifecycle_rx.recv() => {}
+            }
+        };
         while self.lifecycle_rx.try_recv().is_ok() {}
 
         let base_grace = silent_orphan_grace(self.source_profile.as_deref());
@@ -417,12 +425,15 @@ impl Session {
             turn.flags.prompt_cancelled = matches!(response.stop_reason, StopReason::Cancelled);
             turn.flags.agent_stop_reason = Some(response.stop_reason);
         }
-        if let Some(info) = self.completion_rate_limit(&res) {
+        if let Some(info) = self
+            .shared
+            .completion_rate_limit(&res, turn.flags.cancelling || turn.flags.orphan_cancel_sent)
+        {
             turn.flags.rate_limit = Some(info);
             turn.flags.shutdown = true;
             return Ok(Flow::Break);
         }
-        let e = match res {
+        let mut e = match res {
             Ok(_) => return Ok(Flow::Break),
             Err(e) => e,
         };
@@ -452,8 +463,7 @@ impl Session {
         }
         // A login needs a fresh adapter, which the startup error's sign-in
         // steps and its Retry respawn provide.
-        let auth_required = e.code == agent_client_protocol::ErrorCode::AUTH_REQUIRED
-            && is_authentication_failure(&e.message);
+        let auth_required = self.shared.mark_sign_in_failure(&mut e);
         if dropped_session || auth_required || !rejected {
             return Err(e);
         }
@@ -476,35 +486,6 @@ impl Session {
             debug!(target: "acp.protocol", %error, "cancel after a rejected prompt failed");
         }
         Ok(Flow::Break)
-    }
-
-    /// The adapter can end a limited turn normally, so a still-future rejected
-    /// window captured during it is the only evidence; park like the error path.
-    pub(super) fn completion_rate_limit(
-        &self,
-        result: &AcpResult<PromptResponse>,
-    ) -> Option<RateLimitInfo> {
-        let shared = &self.shared;
-        match result {
-            Err(error) => {
-                let now = crate::time::Timestamp::now();
-                let captured = captured_rate_limit_reset(&shared.rate_limit_rejections, now);
-                return classify_rate_limit_error(error, captured.as_ref(), now);
-            }
-            Ok(response) if matches!(response.stop_reason, StopReason::Cancelled) => return None,
-            Ok(_) => {}
-        }
-        let info = take_rate_limit_from_captured_rejection(
-            &shared.rate_limit_rejections,
-            crate::time::Timestamp::now(),
-        )?;
-        info!(
-            target: "acp.protocol",
-            session = %shared.session_label,
-            resets_at = ?info.resets_at,
-            "prompted turn ended on a rejected rate-limit window; parking session"
-        );
-        Some(info)
     }
 
     /// Starts the cancel escalation grace once and returns its deadline; a

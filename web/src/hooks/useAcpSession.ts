@@ -1363,6 +1363,7 @@ export function useAcpSession(
           // Back in the queue, so no row is labelled: the strip says why.
           if (result.kind !== "worker_not_ready" && result.message)
             dispatchQueueAction(sid, { kind: "error", message: result.message });
+          dispatchQueueAction(sid, { kind: "rollback_optimistic_prompt", id: prompt.id });
           showServerQueued(sid, prompt.id, prompt.text, prompt.attachments);
         }
       });
@@ -1447,6 +1448,11 @@ export function useAcpSession(
       },
       dismissLabelledPrompt: (id: string, attempt: number | undefined, browserLabel?: number | null) => {
         if (sessionId) dispatchQueueAction(sessionId, { kind: "dismiss_labelled_prompt", id, attempt, browserLabel });
+      },
+      /** Dismiss for a put back attempt: its server row leaves the transcript too. */
+      removeLabelledPrompt: (id: string, attempt: number | undefined, browserLabel?: number | null) => {
+        if (sessionId)
+          dispatchQueueAction(sessionId, { kind: "dismiss_labelled_prompt", id, attempt, browserLabel, remove: true });
       },
     }),
     [sessionId],

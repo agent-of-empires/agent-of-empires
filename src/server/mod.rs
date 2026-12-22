@@ -14,6 +14,7 @@ pub mod api;
 pub(crate) mod assets;
 pub(crate) mod attach_project;
 pub mod auth;
+mod body_drain;
 pub mod callback;
 pub(crate) mod conversation_summary;
 pub(crate) mod create_progress;

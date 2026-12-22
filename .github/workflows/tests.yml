@@ -679,6 +679,8 @@ jobs:
           flags: vitest
       - uses: actions/upload-artifact@v7.0.2
         if: ${{ !cancelled() }}
+        # A failed artifact upload must not fail a job whose tests passed; the same goes for those below.
+        continue-on-error: true
         with:
           name: vitest-coverage
           path: web/coverage/vitest/
@@ -814,12 +816,14 @@ jobs:
           flags: playwright-mocked
       - uses: actions/upload-artifact@v7.0.2
         if: ${{ !cancelled() }}
+        continue-on-error: true
         with:
           name: playwright-report
           path: web/playwright-report/
           retention-days: 14
       - uses: actions/upload-artifact@v7.0.2
         if: ${{ !cancelled() }}
+        continue-on-error: true
         with:
           name: playwright-mocked-coverage
           path: web/coverage/merged/
@@ -933,12 +937,14 @@ jobs:
           flags: playwright-live
       - uses: actions/upload-artifact@v7.0.2
         if: ${{ !cancelled() }}
+        continue-on-error: true
         with:
           name: playwright-live-report
           path: web/playwright-live-report/
           retention-days: 14
       - uses: actions/upload-artifact@v7.0.2
         if: ${{ !cancelled() }}
+        continue-on-error: true
         with:
           name: playwright-live-coverage
           path: web/coverage/merged/

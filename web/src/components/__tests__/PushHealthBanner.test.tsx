@@ -48,7 +48,7 @@ describe("PushHealthBanner", () => {
   it("stays dismissed for the same failure but returns for a different one", () => {
     const { rerender } = render(<PushHealthBanner />);
     expect(screen.getByRole("alert").className).toContain("text-text-primary");
-    expect(screen.getByRole("alert").className).not.toContain("text-status-waiting");
+    expect(screen.getByRole("alert").className).not.toContain("text-status-warning");
     const dismiss = screen.getByRole("button", { name: "Dismiss notifications notice" });
     expect(dismiss.className).toContain("text-text-subtle");
     expect(dismiss.className).not.toMatch(/text-text-(muted|secondary)/);
