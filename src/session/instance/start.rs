@@ -1306,7 +1306,13 @@ impl Instance {
                 super::execution::attest_observed_default_store(&mut binding, attested.as_ref());
                 self.attest_launch_default_store(attested.as_ref());
                 // A launch that resumes the id leaves the minting launch's record alone.
-                if binding.provenance == ConversationProvenance::Preallocated
+                // A reported-absent id is minted again by the launch that restarts it.
+                let restarts_reported_absent = self
+                    .unwritten_pin
+                    .as_ref()
+                    .is_some_and(|pin| pin.session_id == sid);
+                if (binding.provenance == ConversationProvenance::Preallocated
+                    || restarts_reported_absent)
                     && !prepared.is_existing
                     && !matches!(prepared.expected_conversation.intent, ResumeIntent::Use(_))
                 {
@@ -1639,6 +1645,90 @@ mod tests {
             assert_eq!(inst.sandbox_launch, want, "{launched:?}");
             assert!(inst.active_execution.is_none());
         }
+    }
+
+    /// The launch that restarts a reported-absent observed id is the one a second absence report names.
+    #[test]
+    fn a_reported_absent_observed_id_is_minted_by_its_restarting_launch() {
+        use super::super::execution::{ExecutionBinding, NativeAgent, NativeExecution};
+        let cwd = std::path::PathBuf::from("/tmp");
+        let mut inst = Instance::new("restart", "/tmp");
+        inst.tool = "claude".into();
+        inst.agent_session_id = Some("sid".into());
+        let binding = ExecutionBinding {
+            agent: "claude".into(),
+            stores: Vec::new(),
+            configuration: Vec::new(),
+            cwd: cwd.clone(),
+            cwd_filesystem: "host".into(),
+            filesystem: "host".into(),
+            exported_default_store: None,
+        };
+        inst.agent_session_binding = Some(ConversationBinding {
+            session_id: "sid".into(),
+            execution: Some(binding.clone()),
+            provenance: ConversationProvenance::Observed,
+            transcript_path: None,
+        });
+        inst.unwritten_pin = Some(super::super::UnwrittenPin {
+            session_id: "sid".into(),
+            launch_id: "launch-1".into(),
+        });
+        inst.minted_launch = Some(super::super::MintedLaunch {
+            session_id: "sid".into(),
+            launch_id: "launch-1".into(),
+            confirmed: true,
+        });
+        let execution = NativeExecution {
+            agent: NativeAgent::Builtin(crate::agents::get_agent("claude").unwrap()),
+            binding,
+            routing: Vec::new(),
+            case_insensitive_routing: &[],
+            omp: None,
+            inputs: super::super::execution::NativeLaunchInputs {
+                launch_id: "launch-2".into(),
+                environment: Default::default(),
+                raw_environment: Vec::new(),
+                cwd,
+                profile: "default".into(),
+                container: None,
+                docker_env: None,
+                pane_env: Vec::new(),
+                identity_extension: None,
+            },
+            program: "claude".into(),
+            capture: None,
+            pi_transcript_path: None,
+            namespace_arguments: Vec::new(),
+            target_session_id: None,
+            resolved_target_session_id: None,
+            pi_pinnable: false,
+            opencode_preassign: false,
+            opencode_schema: None,
+            store_override: None,
+        };
+        let mut prepared = PreparedLaunch {
+            command: None,
+            is_existing: false,
+            omp_capture_plan: None,
+            fork_mints_child: false,
+            fork_child_capturable: false,
+            launch_env: Default::default(),
+            expected_conversation: inst.conversation_state(),
+            sandbox_context_reset: None,
+            canonical_conversation: None,
+            expected_prior_omp_generation: None,
+            execution: Some(execution),
+            sandbox_launch: None,
+            launch_declaration: None,
+            require_conversation_publication: false,
+        };
+        inst.apply_prepared_launch_state(&mut prepared, None);
+        let minted = inst.minted_launch.unwrap();
+        assert_eq!(
+            (minted.launch_id.as_str(), minted.confirmed),
+            ("launch-2", false)
+        );
     }
 
     /// A launch replaces the process whose hooks wrote `status`, so that value must not be served
