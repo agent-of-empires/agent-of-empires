@@ -355,7 +355,9 @@ mod tests {
     /// A plugin agent may share a bundled adapter's binary name; the message and the hint
     /// clients show still select the plugin's copy, not core's.
     #[test]
+    #[serial_test::serial]
     fn a_same_name_plugin_adapter_keeps_its_qualified_repair_command() {
+        let _unset = crate::session::test_support::EnvGuard::unset(&["AOE_ACP_ADAPTERS_DIR"]);
         let mut config = super::super::test_helpers::env_test_spawn_config(std::env::temp_dir());
         config.spec.command = "claude-agent-acp".into();
         config.spec.plugin_adapter = Some(crate::acp::adapters::PluginAdapter {

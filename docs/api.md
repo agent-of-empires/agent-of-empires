@@ -878,6 +878,22 @@ gets a row with an `unavailable` field (`plugin_id`, `install_hint`); clients
 must not select it. A create naming such an agent returns `400` with
 `aoe-error-code: agent_unavailable` and the install hint in its message.
 
+An agent whose adapter a plugin declares has no `acp_install_command`: aoe
+installs that adapter itself, as it does the ones it pins, so a global copy
+would never run.
+
+## GET /api/sessions/{id}/acp/install-info and POST /api/sessions/{id}/acp/install-agent
+
+For a host Session whose adapter is aoe-managed, core-pinned or declared by a
+plugin, `install-agent` never runs npm. It returns `400` with
+`AoE-Error-Code: not_npm_installable`, and `install-info` reports `managed_by`.
+With `acp.auto_install_adapters` off, `doctor_command` is the command that
+installs it: `aoe acp doctor --fix --adapter <adapter>` for a pinned adapter,
+`aoe acp doctor --fix --adapter <plugin>:<agent>` for a plugin's. A prebuilt
+`AOE_ACP_ADAPTERS_DIR` replaces core's adapters only, never a plugin's. Whether
+a plugin's adapter installs is decided when the Session starts or by `doctor --fix`;
+see [Structured view troubleshooting](structured-view/troubleshooting.md).
+
 ## POST /api/sessions
 
 Create a session. The web dashboard uses this endpoint for the new-session
