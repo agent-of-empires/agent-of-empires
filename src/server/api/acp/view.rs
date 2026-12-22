@@ -437,7 +437,7 @@ async fn deferred_enable_request(
     exclusion: crate::server::acp_sandbox::LaunchExclusion,
 ) -> Option<Result<(SpawnRequest, crate::acp::supervisor::ResumeReservation), EnableFailure>> {
     let session_id = expected.id.as_str();
-    let instance = find_instance(state, session_id).await.filter(|row| {
+    let mut instance = find_instance(state, session_id).await.filter(|row| {
         row.is_structured()
             && row.terminal_handoff.is_none()
             && row.launch_is_finalized()
@@ -446,11 +446,6 @@ async fn deferred_enable_request(
             && row.ensure_startable().is_ok()
     })?;
     let claude_store_pin = instance.selected_claude_store_pin();
-    let resume_sid = selected_conversation
-        .as_ref()
-        .map(|(sid, _)| sid.as_str())
-        .or(instance.agent_session_id.as_deref());
-    let seed = enable_seed(&instance, &agent_name, resume_sid);
     let (native, exclusion) = match launch_store_for(state, &instance, exclusion).await {
         Ok(store) => store,
         Err(_) => {
@@ -485,6 +480,15 @@ async fn deferred_enable_request(
             }));
         }
     };
+    // The container may have corrected the workdir that locates the transcript.
+    if sandbox_info.is_some() {
+        instance.sandbox_info.clone_from(&sandbox_info);
+    }
+    let resume_sid = selected_conversation
+        .as_ref()
+        .map(|(sid, _)| sid.as_str())
+        .or(instance.agent_session_id.as_deref());
+    let seed = enable_seed(&instance, &agent_name, resume_sid);
     let reservation = match state
         .acp_supervisor
         .reserve_spawn(
