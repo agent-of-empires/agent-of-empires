@@ -89,11 +89,22 @@ fn setup_error(adapter: &str, error: impl std::fmt::Display) -> super::AcpError 
 /// Point a pinned adapter at the user's agent CLI: aoe's install omits the
 /// copy the adapter would bundle.
 pub fn inject_agent_cli_env(config: &mut super::SpawnConfig) -> Result<(), super::AcpError> {
+    if let Some(pair) = derived_agent_cli_env(config)? {
+        config.host_environment.push(pair);
+    }
+    Ok(())
+}
+
+/// The variable [`inject_agent_cli_env`] adds, without adding it; `None` when the adapter
+/// drives no CLI or either env layer already sets it.
+pub fn derived_agent_cli_env(
+    config: &super::SpawnConfig,
+) -> Result<Option<(String, String)>, super::AcpError> {
     let Some(adapter) = host_pinned_adapter(config) else {
-        return Ok(());
+        return Ok(None);
     };
     let Some(cli) = adapter.agent_cli() else {
-        return Ok(());
+        return Ok(None);
     };
     // The inherited layer is applied before `host_environment`, which outranks it.
     let environment: Vec<(String, String)> = super::spawn::inherited_host_env_pairs(config)
@@ -110,11 +121,10 @@ pub fn inject_agent_cli_env(config: &mut super::SpawnConfig) -> Result<(), super
             },
             error => setup_error(adapter.binary(), error),
         })?;
-    if !environment.iter().any(|(k, _)| *k == key) {
-        let value = path.to_string_lossy().into_owned();
-        config.host_environment.push((key, value));
+    if environment.iter().any(|(k, _)| *k == key) {
+        return Ok(None);
     }
-    Ok(())
+    Ok(Some((key, path.to_string_lossy().into_owned())))
 }
 
 /// Every new process runs the adapter its plugin declares now, under the approval in force

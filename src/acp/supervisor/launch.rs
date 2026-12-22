@@ -1345,8 +1345,9 @@ pub(super) async fn set_up_adapter(
     if cancellation.is_cancelled() {
         return AdapterSetup::Cancelled;
     }
-    // A missing agent CLI fails the start anyway, so check it before downloading.
-    if let Err(error) = crate::acp::acp_client::inject_agent_cli_env(config) {
+    // A missing agent CLI fails the start anyway, so check it before downloading. Only the
+    // launch sets the variable, so a fallback to another adapter never inherits it.
+    if let Err(error) = crate::acp::acp_client::derived_agent_cli_env(config) {
         return AdapterSetup::Failed(error);
     }
     let connector = crate::acp::adapters::connector_label(adapter.binary());
@@ -5820,6 +5821,44 @@ time.sleep(60)
             "the failed proxy runner is retired before the raw relaunch: {:?}",
             at_launch[1]
         );
+    }
+
+    /// A cold install checks the agent CLI without writing it into the launch env, so a
+    /// fallback to another adapter cannot read it as the operator's.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn adapter_setup_leaves_the_agent_cli_env_to_the_launch() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        crate::session::test_support::write_stub_adapter(&bin, "codex");
+        let _env = crate::session::test_support::isolate_home(tmp.path()).and_set("PATH", &bin);
+        let _unset =
+            crate::session::test_support::EnvGuard::unset(&["AOE_ACP_ADAPTERS_DIR", "CODEX_PATH"]);
+        let _fixed = crate::acp::acp_client::skip_fixed_search_dirs();
+        let installs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = installs.clone();
+        let installer: super::super::AdapterInstaller = Arc::new(move |_| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { Ok(()) })
+        });
+        let operator = ("CODEX_PATH".to_string(), "/opt/codex".to_string());
+        for environment in [vec![], vec![operator]] {
+            let mut config = runner_config(tmp.path().join("unused.sock"));
+            config.cwd = tmp.path().to_path_buf();
+            config.spec.command = "codex-acp".into();
+            config.host_environment = environment.clone();
+            let setup = set_up_adapter(
+                Some(&installer),
+                &mut config,
+                &CancellationToken::new(),
+                |_| {},
+            )
+            .await;
+            assert!(matches!(setup, AdapterSetup::Ready));
+            assert_eq!(config.host_environment, environment);
+        }
+        assert_eq!(installs.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
