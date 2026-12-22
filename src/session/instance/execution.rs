@@ -3358,6 +3358,7 @@ impl ConversationState {
             && self.resume_binding == instance.resume_binding
             && self.active == instance.active_execution
             && self.pi_session_path == instance.pi_session_path
+            && self.minted_launch == instance.minted_launch
     }
 
     /// Whether a launch from this state resumes a conversation, as `Instance::conversation_target` decides.
