@@ -1365,7 +1365,8 @@ fn parse_bundle(
 
 /// `POST /api/cityhall/apply` applies a TOML bundle to this install and returns
 /// the `ApplyReport`. Applying writes settings, the git identity and the
-/// project registry, and clones repositories on this host.
+/// project registry, and clones repositories on this host. Plugins are installed
+/// under the plugin lifecycle admission and only with candidate-bound consent.
 pub async fn apply_cityhall_bundle(
     _guard: super::mutation_guard::ElevatedMutationGuard,
     State(state): State<Arc<AppState>>,
@@ -1373,30 +1374,69 @@ pub async fn apply_cityhall_bundle(
     body: String,
 ) -> axum::response::Response {
     let local_owner = authorize(loopback.as_deref(), Capability::SkipElevation);
-    let applied = tokio::task::spawn_blocking(move || {
-        let bundle = parse_bundle(&body, local_owner)
-            .map_err(|e| (StatusCode::BAD_REQUEST, "bad_bundle", e))?;
-        crate::session::cityhall_bundle::apply(&bundle)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "apply_failed", e))
-    })
-    .await;
-    match applied {
-        Ok(Ok(report)) => {
-            // A live apply installs into a running daemon: start what the bundle just
-            // installed, as the plugin-install route does. Startup reaches `host.start()`.
-            if !report.plugins_installed.is_empty() {
-                if let Some(host) = state.plugin_host.clone() {
-                    host.reconcile(&crate::plugin::registry()).await;
-                }
-            }
-            Json(report).into_response()
-        }
-        Ok(Err((status, code, e))) => {
-            tracing::warn!(target: "http.api.system", "CityHall bundle apply failed: {e:#}");
-            api_error(status, code, format!("{e:#}"))
-        }
+    let parsed = tokio::task::spawn_blocking(move || parse_bundle(&body, local_owner)).await;
+    let bundle = match parsed {
+        Ok(Ok(bundle)) => bundle,
+        Ok(Err(e)) => return api_error(StatusCode::BAD_REQUEST, "bad_bundle", format!("{e:#}")),
         Err(e) => {
-            tracing::error!(target: "http.api.system", "CityHall bundle apply panicked: {e}");
+            tracing::error!(target: "http.api.system", "CityHall bundle parse panicked: {e}");
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                "Internal server error",
+            );
+        }
+    };
+    if bundle.plugins.is_empty() {
+        let applied = tokio::task::spawn_blocking(move || {
+            crate::session::cityhall_bundle::apply_base(&bundle)
+        })
+        .await;
+        return match applied {
+            Ok(Ok(report)) => Json(report).into_response(),
+            Ok(Err(e)) => {
+                tracing::warn!(target: "http.api.system", "CityHall bundle apply failed: {e:#}");
+                api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "apply_failed",
+                    format!("{e:#}"),
+                )
+            }
+            Err(e) => {
+                tracing::error!(target: "http.api.system", "CityHall bundle apply panicked: {e}");
+                api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal",
+                    "Internal server error",
+                )
+            }
+        };
+    }
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    // The job runs on Daemon work and settles under plugin admission even if this request drops.
+    if !super::plugins::start_bundle_apply_job(
+        state.clone(),
+        bundle,
+        crate::session::cityhall_bundle::PluginApproval::Interactive,
+        Some(sender),
+    ) {
+        return super::api_error_with_code_header(
+            crate::daemon::ApiErrorCode::PluginJobActive,
+            "Another plugin operation is already running",
+        );
+    }
+    match receiver.await {
+        Ok(Ok(report)) => Json(report).into_response(),
+        Ok(Err(e)) => {
+            tracing::warn!(target: "http.api.system", "CityHall bundle plugin apply failed: {e:#}");
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "apply_failed",
+                format!("{e:#}"),
+            )
+        }
+        Err(_) => {
+            tracing::error!(target: "http.api.system", "CityHall bundle plugin task ended without a result");
             api_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal",

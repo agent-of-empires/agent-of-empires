@@ -345,6 +345,43 @@ impl PluginRegistry {
 /// `Featured` is re-derived from the embedded index and tree hash, never trusted from the
 /// user-writable lockfile, because it also lifts the reserved-namespace gate. `Dev` needs a
 /// local source and outranks `Featured`, so a dev install never reads as verified.
+/// Whether the loader loads the external plugin directory `dir` as `id`, and whether the
+/// configured grant covers its installed manifest.
+pub(crate) struct InstalledPluginState {
+    pub granted: bool,
+}
+
+pub(crate) fn installed_plugin_state(
+    config: &Config,
+    id: &str,
+    dir: &Path,
+) -> Option<InstalledPluginState> {
+    let entry = config.plugins.get(id)?;
+    let bytes = std::fs::read(dir.join("aoe-plugin.toml")).ok()?;
+    let manifest = std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|text| PluginManifest::from_toml_str(text).ok())?;
+    if manifest.id.as_str() != id || is_builtin_id(id) {
+        return None;
+    }
+    if manifest.host_compat(env!("CARGO_PKG_VERSION")).is_err() {
+        return None;
+    }
+    let featured = FeaturedIndex::load().unwrap_or_default();
+    let validation = validation_for(&featured, id, dir, entry.source.as_deref(), entry.dev);
+    if manifest.id.is_reserved_namespace()
+        && !matches!(validation, ValidationState::Featured | ValidationState::Dev)
+    {
+        return None;
+    }
+    let manifest_hash = PluginManifest::hash_bytes(&bytes);
+    let granted = entry
+        .grant
+        .as_ref()
+        .is_some_and(|grant| grant_covers(grant, &manifest, &manifest_hash));
+    Some(InstalledPluginState { granted })
+}
+
 fn validation_for(
     featured: &FeaturedIndex,
     id: &str,

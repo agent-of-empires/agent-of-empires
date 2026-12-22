@@ -1468,7 +1468,7 @@ pub async fn run(profile: &str, mut args: ServeArgs, startup: Option<ServeStartu
     let _serve_lock = serve_lock;
 
     let _lifetime = transaction.lifetime()?;
-    apply_cityhall_bundle(args.bundle_token.take()).await?;
+    let cityhall_plugins = apply_cityhall_bundle(args.bundle_token.take()).await?;
     // After the bundle, which can name the tmux server: the first tmux command settles it.
     clear_tmux_secrets().await;
 
@@ -1516,6 +1516,7 @@ pub async fn run(profile: &str, mut args: ServeArgs, startup: Option<ServeStartu
             open_browser: args.opens_browser(),
             extra_allowed_hosts: args.allowed_host.clone(),
             extra_allowed_origins: args.allowed_origin.clone(),
+            cityhall_plugins,
         },
         transaction,
     )
@@ -1569,7 +1570,9 @@ const BUNDLE_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 /// A bundle that arrives but is malformed or carries an unknown settings key is
 /// fatal either way: that is an admin error, and swallowing it would leave the
 /// admin believing a broken document had been applied.
-async fn apply_cityhall_bundle(token: Option<String>) -> Result<()> {
+async fn apply_cityhall_bundle(
+    token: Option<String>,
+) -> Result<Vec<crate::session::cityhall_bundle::BundlePlugin>> {
     use crate::session::cityhall_bundle::{self, CityHallBundle};
 
     let Some(url) = std::env::var(BUNDLE_URL_ENV)
@@ -1577,7 +1580,7 @@ async fn apply_cityhall_bundle(token: Option<String>) -> Result<()> {
         .map(|u| u.trim().to_string())
         .filter(|u| !u.is_empty())
     else {
-        return Ok(());
+        return Ok(Vec::new());
     };
     let token = token.unwrap_or_default();
     let cache = cityhall_bundle::cache_path()?;
@@ -1590,7 +1593,7 @@ async fn apply_cityhall_bundle(token: Option<String>) -> Result<()> {
                 error = %e,
                 "could not refresh the CityHall config bundle; serving the cached configuration"
             );
-            return Ok(());
+            return Ok(Vec::new());
         }
         Err(e) => {
             return Err(e.context(
@@ -1601,7 +1604,7 @@ async fn apply_cityhall_bundle(token: Option<String>) -> Result<()> {
 
     let bundle = CityHallBundle::from_toml(&raw)
         .map_err(|_| anyhow::anyhow!("Invalid CityHall config bundle"))?;
-    let report = cityhall_bundle::apply(&bundle)?;
+    let report = cityhall_bundle::apply_base(&bundle)?;
     tracing::info!(
         target: "serve.cityhall",
         settings = report.settings_applied,
@@ -1609,7 +1612,7 @@ async fn apply_cityhall_bundle(token: Option<String>) -> Result<()> {
         registered = ?report.registered,
         preserved = ?report.preserved,
         mcp_servers = ?report.mcp_servers,
-        plugins_installed = ?report.plugins_installed,
+        deferred_plugins = bundle.plugins.len(),
         "applied the CityHall config bundle"
     );
     for failure in &report.failures {
@@ -1621,7 +1624,7 @@ async fn apply_cityhall_bundle(token: Option<String>) -> Result<()> {
     if let Err(e) = cityhall_bundle::write_owner_only(&cache, &raw) {
         tracing::warn!(target: "serve.cityhall", error = %e, "could not cache the bundle");
     }
-    Ok(())
+    Ok(bundle.plugins)
 }
 
 async fn fetch_cityhall_bundle(url: &str, token: &str) -> Result<String> {
@@ -3290,6 +3293,41 @@ mod tests {
         // Boot 2: the service is down, the cache lets the workspace start.
         drop(boot1);
         apply_cityhall_bundle(None).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn cityhall_startup_defers_plugin_provisioning() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let _home = crate::session::test_support::isolate_app_dir();
+        let source = "gh:acme/widget@0123456789abcdef0123456789abcdef01234567";
+        let body = format!("schema_version = 3\n[[plugins]]\nsource = \"{source}\"\n");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/bundle", listener.local_addr().unwrap());
+        let served = body.clone();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            assert!(stream.read(&mut request).await.unwrap() > 0);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{served}",
+                served.len()
+            );
+            stream.write_all(head.as_bytes()).await.unwrap();
+        });
+        let _env = crate::session::test_support::EnvGuard::set(&[(BUNDLE_URL_ENV, url)]);
+        let plugins = apply_cityhall_bundle(None).await.unwrap();
+        server.await.unwrap();
+        assert_eq!(plugins.len(), 1);
+        assert_eq!(plugins[0].source, source);
+        assert!(
+            !crate::plugin::plugins_dir()
+                .unwrap()
+                .join("acme.widget")
+                .exists(),
+            "startup must not wait for plugin provisioning"
+        );
+        assert!(crate::session::Config::load().unwrap().plugins.is_empty());
     }
 
     #[test]

@@ -1587,25 +1587,22 @@ impl PluginJobRegistry {
     }
 }
 
-/// Admit one lifecycle job; return its id while its work remains tracked.
-async fn start_job<F, Fut>(
+/// Admit one lifecycle job and spawn it on the Daemon's work queue, so a dropped request
+/// cannot cancel the operation through its cleanup and reconciliation. Returns the job id, or
+/// `None` when another lifecycle job already holds admission.
+fn spawn_tracked_job<F, Fut>(
     state: std::sync::Arc<AppState>,
     kind: PluginJobKind,
     target: String,
     run: F,
-) -> Response
+) -> Option<String>
 where
     F: FnOnce(OperationLog) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
 {
     use futures_util::FutureExt;
 
-    let Some((job_id, log_path)) = state.plugin_jobs.begin(kind, target) else {
-        return super::api_error_with_code_header(
-            crate::daemon::ApiErrorCode::PluginJobActive,
-            "Another plugin operation is already running",
-        );
-    };
+    let (job_id, log_path) = state.plugin_jobs.begin(kind, target)?;
     let jobs = state.plugin_jobs.clone();
     let id = job_id.clone();
     state.runtime.work.spawn("server.plugin_job", async move {
@@ -1629,7 +1626,121 @@ where
         };
         jobs.finish(&id, result);
     });
-    (StatusCode::ACCEPTED, Json(PluginJobAccepted { job_id })).into_response()
+    Some(job_id)
+}
+
+/// Admit one lifecycle job; return its id while its work remains tracked.
+async fn start_job<F, Fut>(
+    state: std::sync::Arc<AppState>,
+    kind: PluginJobKind,
+    target: String,
+    run: F,
+) -> Response
+where
+    F: FnOnce(OperationLog) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
+{
+    match spawn_tracked_job(state, kind, target, run) {
+        Some(job_id) => (StatusCode::ACCEPTED, Json(PluginJobAccepted { job_id })).into_response(),
+        None => super::api_error_with_code_header(
+            crate::daemon::ApiErrorCode::PluginJobActive,
+            "Another plugin operation is already running",
+        ),
+    }
+}
+
+fn spawn_bundle_job(
+    state: std::sync::Arc<AppState>,
+    plugins: Vec<crate::session::cityhall_bundle::BundlePlugin>,
+    approval: crate::session::cityhall_bundle::PluginApproval,
+    report: crate::session::cityhall_bundle::ApplyReport,
+    base: Option<crate::session::cityhall_bundle::CityHallBundle>,
+    finished: Option<
+        tokio::sync::oneshot::Sender<anyhow::Result<crate::session::cityhall_bundle::ApplyReport>>,
+    >,
+) -> bool {
+    let task_state = state.clone();
+    spawn_tracked_job(
+        state,
+        PluginJobKind::Install,
+        "cityhall bundle".into(),
+        move |log| async move {
+            let mut report = match base {
+                Some(bundle) => match tokio::task::spawn_blocking(move || {
+                    crate::session::cityhall_bundle::apply_base(&bundle)
+                })
+                .await
+                {
+                    Ok(Ok(report)) => report,
+                    Ok(Err(error)) => {
+                        let message = format!("{error:#}");
+                        if let Some(finished) = finished {
+                            let _ = finished.send(Err(error));
+                        }
+                        return Err(anyhow::anyhow!("{message}"));
+                    }
+                    Err(error) => {
+                        let error = anyhow::anyhow!("bundle apply task failed: {error}");
+                        if let Some(finished) = finished {
+                            let _ = finished.send(Err(anyhow::anyhow!("bundle apply task failed")));
+                        }
+                        return Err(error);
+                    }
+                },
+                None => report,
+            };
+            crate::session::cityhall_bundle::apply_plugins(&plugins, approval, &mut report, &log)
+                .await;
+            if let Some(host) = task_state.plugin_host.clone() {
+                host.reconcile(&crate::plugin::registry()).await;
+            }
+            let failures = report.failures.clone();
+            if let Some(finished) = finished {
+                let _ = finished.send(Ok(report));
+            }
+            if failures.is_empty() {
+                Ok(())
+            } else {
+                Err(anyhow::anyhow!(failures.join("; ")))
+            }
+        },
+    )
+    .is_some()
+}
+
+/// Apply a bundle's non-plugin sections and its plugins under the plugin lifecycle admission.
+/// Returns `false` when another plugin operation holds admission.
+pub(crate) fn start_bundle_apply_job(
+    state: std::sync::Arc<AppState>,
+    bundle: crate::session::cityhall_bundle::CityHallBundle,
+    approval: crate::session::cityhall_bundle::PluginApproval,
+    finished: Option<
+        tokio::sync::oneshot::Sender<anyhow::Result<crate::session::cityhall_bundle::ApplyReport>>,
+    >,
+) -> bool {
+    let plugins = bundle.plugins.clone();
+    spawn_bundle_job(
+        state,
+        plugins,
+        approval,
+        crate::session::cityhall_bundle::ApplyReport::default(),
+        Some(bundle),
+        finished,
+    )
+}
+
+/// Provision a bundle's plugins under the plugin lifecycle admission, after the Daemon is ready.
+/// Returns `false` when another plugin operation holds admission.
+pub(crate) fn start_bundle_plugins_job(
+    state: std::sync::Arc<AppState>,
+    plugins: Vec<crate::session::cityhall_bundle::BundlePlugin>,
+    approval: crate::session::cityhall_bundle::PluginApproval,
+    report: crate::session::cityhall_bundle::ApplyReport,
+    finished: Option<
+        tokio::sync::oneshot::Sender<anyhow::Result<crate::session::cityhall_bundle::ApplyReport>>,
+    >,
+) -> bool {
+    spawn_bundle_job(state, plugins, approval, report, None, finished)
 }
 
 /// `POST /api/plugins/install/preview`: disclose a candidate before approval.
@@ -2465,6 +2576,147 @@ mod tests {
         if let Err(panic) = outcome {
             std::panic::resume_unwind(panic);
         }
+    }
+
+    #[cfg(unix)]
+    fn gh_plugin_fixture(base: &std::path::Path, owner_repo: &str, id: &str) -> String {
+        let repo = base.join(format!("{owner_repo}.git"));
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(
+            repo.join("aoe-plugin.toml"),
+            format!("id = \"{id}\"\nname = \"Fixture\"\nversion = \"1.0.0\"\napi_version = 2\n"),
+        )
+        .unwrap();
+        for args in [
+            ["init", "--initial-branch=main"].as_slice(),
+            ["add", "aoe-plugin.toml"].as_slice(),
+            [
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.test",
+                "commit",
+                "-m",
+                "fixture",
+            ]
+            .as_slice(),
+        ] {
+            let output = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        String::from_utf8(output.stdout).unwrap().trim().to_string()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn bundle_plugin_job_holds_admission_and_settles_after_disconnect() {
+        let _reload = plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let repo_base = tempfile::tempdir().unwrap();
+        let _git_paths = crate::session::test_support::EnvGuard::unset(&[
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_COMMON_DIR",
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_TEMPLATE_DIR",
+        ]);
+        let clone_base = format!("file://{}", repo_base.path().display());
+        let _git = crate::session::test_support::EnvGuard::set(&[
+            ("AOE_GITHUB_CLONE_BASE", clone_base.as_str()),
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+        ]);
+        let sha = gh_plugin_fixture(repo_base.path(), "acme/bundle", "acme.bundle");
+        let source = format!("gh:acme/bundle@{sha}");
+        let final_dir = plugin::plugins_dir().unwrap().join("acme.bundle");
+        let mut gate = plugin::fetch::test_gate::install(&final_dir, "metadata-commit");
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let bundle = crate::session::cityhall_bundle::CityHallBundle {
+            schema_version: 3,
+            plugins: vec![crate::session::cityhall_bundle::BundlePlugin {
+                source: source.clone(),
+                fingerprint: None,
+            }],
+            ..Default::default()
+        };
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        assert!(start_bundle_apply_job(
+            state.clone(),
+            bundle.clone(),
+            crate::session::cityhall_bundle::PluginApproval::Publisher,
+            Some(sender),
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(30), &mut gate.entered)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert!(
+            !start_bundle_apply_job(
+                state.clone(),
+                bundle,
+                crate::session::cityhall_bundle::PluginApproval::Publisher,
+                None,
+            ),
+            "a second bundle apply must not overlap the admitted operation"
+        );
+        let other = start_job(
+            state.clone(),
+            PluginJobKind::Uninstall,
+            "acme.other".into(),
+            |_| async { Ok(()) },
+        )
+        .await;
+        assert_eq!(other.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            crate::daemon::ApiErrorCode::from_headers(other.status(), other.headers(), false),
+            Some(crate::daemon::ApiErrorCode::PluginJobActive)
+        );
+
+        // The request never observes the result; the job must still settle through cleanup.
+        drop(receiver);
+        gate.release();
+        state.runtime.work.drain().await;
+        let job = state
+            .plugin_jobs
+            .jobs
+            .lock()
+            .unwrap()
+            .values()
+            .next()
+            .expect("bundle job was admitted")
+            .job
+            .clone();
+        assert!(
+            matches!(job.status, PluginJobStatus::Succeeded),
+            "{:?}",
+            job.status
+        );
+        assert!(job.finished_at.is_some());
+        assert!(final_dir.join("aoe-plugin.toml").is_file());
+        assert!(Config::load().unwrap().plugins["acme.bundle"]
+            .grant
+            .is_some());
     }
 
     #[tokio::test]
