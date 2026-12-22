@@ -9,7 +9,7 @@ use super::panes::PaneIntent;
 use super::plugin_pages::{PageIntent, PageKey};
 use super::{HomeView, TerminalMode, ViewMode};
 use crate::plugin::ui_state::TerminalPageState;
-use crate::session::{PanePresence, Status};
+use crate::session::{LegacyToolObservation, PanePresence, Status};
 use crate::tui::dialogs::InfoDialog;
 
 /// A left press on a pane without the keyboard. Releasing it on the same cell focuses the
@@ -25,6 +25,13 @@ pub(super) struct PanePress {
 pub(in crate::tui) enum HeldInput {
     Key(KeyEvent),
     Paste(String),
+}
+
+/// Input for the clicked pane, and the last answer about it: a pane instance or a refusal.
+#[derive(Default)]
+pub(super) struct Held {
+    input: Vec<HeldInput>,
+    answer: Option<Option<LegacyToolObservation>>,
 }
 
 /// Whose panes the preview shows.
@@ -205,7 +212,7 @@ impl HomeView {
         if live_send::chord_list_matches(&self.live_send_chords.exit, key) {
             self.leave_live();
         } else if let Some(held) = &mut self.held_input {
-            held.push(HeldInput::Key(key));
+            held.input.push(HeldInput::Key(key));
         }
         true
     }
@@ -216,9 +223,21 @@ impl HomeView {
             return false;
         }
         if let Some(held) = &mut self.held_input {
-            held.push(HeldInput::Paste(text.to_owned()));
+            held.input.push(HeldInput::Paste(text.to_owned()));
         }
         true
+    }
+
+    /// A preparation settled on `pane`, or was refused. What was typed so far is only for the
+    /// clicked pane, so an opening that starts another one gets none of it, not even its end.
+    pub(super) fn settle_held_input(&mut self, pane: Option<LegacyToolObservation>) {
+        if let Some(held) = &mut self.held_input {
+            let changed = held.answer.as_ref().is_some_and(|answer| *answer != pane);
+            if pane.is_none() || changed {
+                held.input.clear();
+            }
+            held.answer = Some(pane);
+        }
     }
 
     /// What the clicked pane is owed once live mode has it. Input for a pane that refused is
@@ -227,7 +246,7 @@ impl HomeView {
         if self.entering_live() {
             return Vec::new();
         }
-        let held = self.held_input.take().unwrap_or_default();
+        let held = self.held_input.take().unwrap_or_default().input;
         if self.live_send.is_some() {
             held
         } else {

@@ -694,7 +694,7 @@ pub struct HomeView {
 
     pub(super) mouse_forward_btn: Option<u16>,
     pane_press: Option<pane_focus::PanePress>,
-    held_input: Option<Vec<pane_focus::HeldInput>>,
+    held_input: Option<pane_focus::Held>,
 
     pub(super) hover_forward_cell: Option<(u16, u16)>,
 

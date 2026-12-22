@@ -375,6 +375,10 @@ impl HomeView {
             return None;
         }
         let mut pending = self.pending_native_attachment.take()?;
+        self.settle_held_input(match &result {
+            Ok(Ok(ready)) => ready.input_pane.clone(),
+            _ => None,
+        });
         // A failed start is shown, also to a click that waited behind it.
         let settled = pending.only_if_running || matches!(result, Ok(Ok(_)));
         if settled

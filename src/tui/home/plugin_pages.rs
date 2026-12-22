@@ -212,6 +212,12 @@ impl HomeView {
             Ok(opened) => opened,
         };
         let pending = self.pending_plugin_page.take()?;
+        self.settle_held_input(
+            opened
+                .as_ref()
+                .ok()
+                .and_then(|view| view.input_pane.clone()),
+        );
         // A failed start is shown, also to a click that waited behind it.
         let settled = pending.only_if_running || opened.is_ok();
         if settled && pending.only_if_running != (pending.intent == PageIntent::Focus) {
