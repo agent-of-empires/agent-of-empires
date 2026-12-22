@@ -685,7 +685,7 @@ pub async fn latest_release_tag(owner: &str, repo: &str) -> Result<Option<String
     }
 }
 
-fn is_full_commit_sha(s: &str) -> bool {
+pub(crate) fn is_full_commit_sha(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 

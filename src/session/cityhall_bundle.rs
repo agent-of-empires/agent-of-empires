@@ -62,9 +62,10 @@ pub struct CityHallBundle {
     pub git: Option<GitIdentity>,
 
     /// Global MCP servers (HTTP), written to `mcp.json`. Needs `schema_version = 2`. A v1 bundle
-    /// leaves managed servers alone and an empty v2 list removes them. Never written by [`export`].
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub mcp_servers: Vec<BundleMcpServer>,
+    /// leaves managed servers alone and an empty v2 list removes them. A v3 bundle reconciles only
+    /// when the section is present. Never written by [`export`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_servers: Option<Vec<BundleMcpServer>>,
 
     /// Plugin sources to install in the workspace. Needs `schema_version = 3`. A plugin the
     /// bundle does not name is left alone: the section installs, it never uninstalls.
@@ -190,7 +191,9 @@ impl CityHallBundle {
                 self.schema_version
             );
         }
-        if self.schema_version < MCP_SCHEMA_VERSION && !self.mcp_servers.is_empty() {
+        if self.schema_version < MCP_SCHEMA_VERSION
+            && self.mcp_servers.as_deref().is_some_and(|s| !s.is_empty())
+        {
             bail!("a CityHall bundle with mcp_servers needs schema_version {MCP_SCHEMA_VERSION}");
         }
         if self.schema_version < PLUGINS_SCHEMA_VERSION && !self.plugins.is_empty() {
@@ -259,7 +262,7 @@ pub fn export() -> Result<CityHallBundle> {
         settings,
         projects: projects_out,
         git: None,
-        mcp_servers: Vec::new(),
+        mcp_servers: None,
         plugins,
     })
 }
@@ -279,8 +282,13 @@ pub fn apply(bundle: &CityHallBundle) -> Result<ApplyReport> {
     }
 
     apply_projects(&bundle.projects, &app_dir, &mut report);
-    if bundle.schema_version >= MCP_SCHEMA_VERSION {
-        apply_mcp_servers(&bundle.mcp_servers, &mut report);
+    match (bundle.schema_version, bundle.mcp_servers.as_deref()) {
+        (version, Some(servers)) if version >= MCP_SCHEMA_VERSION => {
+            apply_mcp_servers(servers, &mut report);
+        }
+        // v2 has always treated an omitted section as an empty list that removes managed servers.
+        (MCP_SCHEMA_VERSION, None) => apply_mcp_servers(&[], &mut report),
+        _ => {}
     }
     apply_plugins(&bundle.plugins, &mut report);
 
@@ -333,6 +341,10 @@ fn apply_plugins(wanted: &[BundlePlugin], report: &mut ApplyReport) {
             report.preserved.push(source.to_string());
             continue;
         }
+        if let Some(refusal) = plugin_source_refusal(source) {
+            report.failures.push(refusal);
+            continue;
+        }
         // Run the install on a dedicated thread with its own runtime: `apply` can run
         // inside a tokio runtime (serve path), where block_on on a fresh runtime panics.
         let owned = source.to_string();
@@ -366,8 +378,8 @@ fn apply_plugins(wanted: &[BundlePlugin], report: &mut ApplyReport) {
     }
 }
 
-/// Whether an installed plugin already carries this exact source, so a later boot can skip
-/// the fetch instead of re-downloading and refusing the plugin again.
+/// Whether an installed plugin already carries this source and a manifest the loader accepts,
+/// so a later boot can skip the fetch instead of re-downloading and refusing the plugin again.
 fn is_installed(source: &str) -> bool {
     let Ok(config) = Config::load() else {
         return false;
@@ -375,27 +387,55 @@ fn is_installed(source: &str) -> bool {
     let Some(id) = config
         .plugins
         .iter()
-        .find(|(_, entry)| entry.source.as_deref() == Some(source))
+        .find(|(_, entry)| entry.source.as_deref().map(str::trim) == Some(source))
         .map(|(id, _)| id)
     else {
         return false;
     };
-    crate::plugin::plugins_dir().is_ok_and(|dir| dir.join(id).exists())
+    let Ok(dir) = crate::plugin::plugins_dir() else {
+        return false;
+    };
+    std::fs::read_to_string(dir.join(id).join("aoe-plugin.toml"))
+        .is_ok_and(|text| aoe_plugin_api::PluginManifest::from_toml_str(&text).is_ok())
 }
 
-/// The install's external plugins, so an exported bundle round-trips what an operator
-/// provisioned on another machine.
+/// Why a bundle plugin source cannot be installed without prompts, if it cannot.
+///
+/// `apply_plugins` approves every capability without a preview, so a source the featured index
+/// does not vouch for must name an immutable commit.
+fn plugin_source_refusal(source: &str) -> Option<String> {
+    let parsed = match crate::plugin::source::PluginSource::parse(source) {
+        Ok(parsed) => parsed,
+        Err(e) => return Some(format!("plugins: {source}: {e}")),
+    };
+    let featured = crate::plugin::featured::FeaturedIndex::load()
+        .map(|index| index.is_featured_source(&parsed.slug()))
+        .unwrap_or(false);
+    if featured
+        || parsed
+            .reference()
+            .is_some_and(crate::plugin::fetch::is_full_commit_sha)
+    {
+        return None;
+    }
+    Some(format!(
+        "plugins: {source}: a source that is not featured-verified needs a full commit sha in @ref"
+    ))
+}
+
+/// The install's external plugins a bundle can apply, so an exported bundle round-trips what an
+/// operator provisioned on another machine.
 fn export_plugins() -> Result<Vec<BundlePlugin>> {
     Ok(crate::session::Config::load()?
         .plugins
         .values()
         .filter_map(|entry| {
-            let source = entry.source.as_ref()?;
-            if !source.starts_with("gh:") {
+            let source = entry.source.as_deref()?.trim();
+            if plugin_source_refusal(source).is_some() {
                 return None;
             }
             Some(BundlePlugin {
-                source: source.clone(),
+                source: source.to_string(),
             })
         })
         .collect())
@@ -836,7 +876,7 @@ mod tests {
     fn mcp_bundle(servers: Vec<BundleMcpServer>) -> CityHallBundle {
         CityHallBundle {
             schema_version: MCP_SCHEMA_VERSION,
-            mcp_servers: servers,
+            mcp_servers: Some(servers),
             ..Default::default()
         }
     }
@@ -860,16 +900,16 @@ headers = { Authorization = "Bearer secret-token" }
         .unwrap();
         assert_eq!(
             bundle.mcp_servers,
-            vec![mcp(
+            Some(vec![mcp(
                 "docs",
                 "https://mcp.example/mcp",
                 &[("Authorization", "Bearer secret-token")]
-            )]
+            )])
         );
         assert!(!format!("{bundle:?}").contains("secret-token"));
 
         let bare = CityHallBundle::from_toml("schema_version = 1\n").unwrap();
-        assert!(bare.mcp_servers.is_empty());
+        assert!(bare.mcp_servers.is_none());
         assert!(!bare.to_toml().unwrap().contains("mcp_servers"));
     }
 
@@ -1101,24 +1141,30 @@ source = "gh:acme/widget"
 
     #[test]
     #[serial_test::serial]
-    fn export_round_trips_the_gh_plugins_from_config() {
+    fn export_round_trips_only_the_gh_plugins_a_bundle_can_apply() {
         let _home = crate::session::test_support::isolate_app_dir();
+        let pinned = "gh:acme/widget@0123456789abcdef0123456789abcdef01234567";
         std::fs::write(
             super::super::config::config_path().unwrap(),
-            r#"
+            format!(
+                r#"
 [plugins."acme.widget"]
-source = "gh:acme/widget"
+source = "{pinned}"
+
+[plugins."acme.loose"]
+source = "gh:acme/loose"
 
 [plugins."acme.local"]
 source = "/opt/acme/local"
-"#,
+"#
+            ),
         )
         .unwrap();
         let bundle = export().unwrap();
         assert_eq!(
             bundle.plugins,
             vec![BundlePlugin {
-                source: "gh:acme/widget".into(),
+                source: pinned.into(),
             }],
             "only the installable gh: source round-trips"
         );
@@ -1132,26 +1178,71 @@ source = "/opt/acme/local"
 
     #[test]
     #[serial_test::serial]
-    fn an_installed_plugin_the_bundle_names_is_preserved_instead_of_refetched() {
+    fn an_exported_plugin_bundle_applies_and_preserves_an_installed_plugin() {
         let _home = crate::session::test_support::isolate_app_dir();
+        let source = "gh:acme/widget@0123456789abcdef0123456789abcdef01234567";
         std::fs::write(
             super::super::config::config_path().unwrap(),
-            "[plugins.\"acme.widget\"]\nsource = \"gh:acme/widget\"\n",
+            format!("[plugins.\"acme.widget\"]\nsource = \"{source}\"\n"),
         )
         .unwrap();
-        std::fs::create_dir_all(crate::plugin::plugins_dir().unwrap().join("acme.widget")).unwrap();
+        let dir = crate::plugin::plugins_dir().unwrap().join("acme.widget");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(
+            !is_installed(source),
+            "a directory without a manifest is not installed"
+        );
+        std::fs::write(
+            dir.join("aoe-plugin.toml"),
+            "id = \"acme.widget\"\nname = \"Widget\"\nversion = \"1.0.0\"\napi_version = 2\n",
+        )
+        .unwrap();
 
-        let bundle = CityHallBundle {
-            schema_version: PLUGINS_SCHEMA_VERSION,
-            plugins: vec![BundlePlugin {
-                source: "gh:acme/widget".into(),
-            }],
-            ..Default::default()
-        };
-        let report = apply(&bundle).unwrap();
-        assert_eq!(report.preserved, vec!["gh:acme/widget"]);
+        let bundle = export().unwrap();
+        let parsed = CityHallBundle::from_toml(&bundle.to_toml().unwrap()).unwrap();
+        let report = apply(&parsed).unwrap();
+        assert_eq!(report.preserved, vec![source]);
         assert!(report.plugins_installed.is_empty());
         // No fetch: a re-download would either fail or refuse the existing install.
         assert!(report.failures.is_empty(), "{:?}", report.failures);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_non_featured_source_needs_a_full_commit_in_its_ref() {
+        let _featured = crate::session::test_support::EnvGuard::unset(&["AOE_FEATURED_INDEX_PATH"]);
+        assert!(plugin_source_refusal("gh:acme/widget").is_some());
+        assert!(plugin_source_refusal("gh:acme/widget@v1.0.0").is_some());
+        assert!(plugin_source_refusal("gh:acme").is_some());
+        assert!(
+            plugin_source_refusal("gh:acme/widget@0123456789abcdef0123456789abcdef01234567")
+                .is_none()
+        );
+        assert!(plugin_source_refusal("gh:agent-of-empires/plugin-github").is_none());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_v3_bundle_reconciles_mcp_servers_only_when_the_section_is_present() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let path = mcp_json();
+        apply(&mcp_bundle(vec![mcp("docs", "https://e/mcp", &[])])).unwrap();
+        let provisioned = std::fs::read_to_string(&path).unwrap();
+
+        let omitted = CityHallBundle {
+            schema_version: PLUGINS_SCHEMA_VERSION,
+            ..Default::default()
+        };
+        let report = apply(&omitted).unwrap();
+        assert!(report.mcp_removed.is_empty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), provisioned);
+
+        let explicit_empty = CityHallBundle {
+            schema_version: PLUGINS_SCHEMA_VERSION,
+            mcp_servers: Some(vec![]),
+            ..Default::default()
+        };
+        let report = apply(&explicit_empty).unwrap();
+        assert_eq!(report.mcp_removed, vec!["docs"]);
     }
 }
