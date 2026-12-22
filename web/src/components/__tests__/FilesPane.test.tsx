@@ -67,7 +67,7 @@ describe("FilesPane", () => {
     expect(screen.queryByRole("menuitem", { name: "Rename" })).toBeNull();
     unmount();
 
-    window.localStorage.setItem("aoe-web-settings", JSON.stringify({ fileEditing: true }));
+    editingOn();
     const move = vi.spyOn(api, "moveSessionEntry").mockResolvedValue({ ok: true });
     const onEntryMoved = vi.fn();
     render(<FilesPane sessionId="s2" onOpenFile={vi.fn()} onEntryMoved={onEntryMoved} />);
