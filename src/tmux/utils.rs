@@ -1608,16 +1608,15 @@ pub fn tmux_prefix_display() -> &'static str {
 /// Kill a session, accepting only confirmed session or server absence.
 /// Callers refresh the session cache after success.
 pub(crate) fn kill_session_if_present(name: &str) -> Result<()> {
-    // Not `run`, which repeats a command whose server exited: by then the name can belong to a
-    // new session.
-    let output = crate::tmux::TmuxCommandDeadline::new().run_with_stdin(
-        crate::tmux::tmux_query_command().args(["kill-session", "-t", &format!("={name}")]),
-        std::process::Stdio::null(),
-    )?;
+    let output =
+        crate::tmux::run_tmux_command_with_timeout(crate::tmux::tmux_query_command().args([
+            "kill-session",
+            "-t",
+            &format!("={name}"),
+        ]))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let absent = crate::tmux::tmux_no_server_running(&output.stderr)
-            || crate::tmux::tmux_server_exited(&output.stderr)
             || stderr
                 .lines()
                 .any(|line| line.trim().starts_with("can't find session:"));

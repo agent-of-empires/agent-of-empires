@@ -3619,7 +3619,7 @@ mod tests {
                 "error connecting to /tmp/can't find.sock (Permission denied)\n".to_string(),
                 false,
             ),
-            ("server exited unexpectedly\n".to_string(), false),
+            ("server exited unexpectedly\n".to_string(), true),
         ] {
             assert_eq!(
                 crate::tmux::tmux_session_absent(stderr.as_bytes()),
