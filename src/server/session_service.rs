@@ -386,16 +386,16 @@ impl WithdrawnRemovals {
 
     /// Withdraws `removals` for as long as `row` is queued. False when the row has too many.
     fn withdraw_queued(&mut self, session: &str, row: &str, removals: Vec<String>) -> bool {
-        let unseen: HashSet<String> = removals
+        let withdrawn: HashSet<String> = removals
             .into_iter()
-            .filter(|token| self.get(session, token).is_none())
+            .filter(|token| self.get(session, token) != Some(RemovalToken::Removed))
             .collect();
         let rows = self.queued.entry(session.to_owned()).or_default();
         let tokens = rows.entry(row.to_owned()).or_default();
-        if tokens.len() + unseen.len() > MAX_WITHDRAWN_PER_ROW {
+        if tokens.union(&withdrawn).count() > MAX_WITHDRAWN_PER_ROW {
             return false;
         }
-        tokens.extend(unseen);
+        tokens.extend(withdrawn);
         true
     }
 
