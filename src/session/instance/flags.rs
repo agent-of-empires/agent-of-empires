@@ -626,10 +626,9 @@ impl Instance {
         self.pinned_at.is_some()
     }
 
-    /// List the session in the Hidden section. It is a place in the list, not a
-    /// sink state: attention, notifications and sends are unchanged, and use
-    /// does not clear it. Archive and trash outrank it while set and keep it; a snoozed
-    /// session stays in the section.
+    /// List the session in the Hidden section, where it goes quiet (CONTEXT.md
+    /// **Hidden**). Use does not clear it. Archive and trash outrank it while set and
+    /// keep it; a snoozed session stays in the section.
     /// Hiding clears a pin, and pinning clears the mark.
     pub fn hide(&mut self) {
         self.hidden_at.get_or_insert_with(Timestamp::now);

@@ -30,7 +30,6 @@ it("keeps the waiting colour to the files that show a Session needing you", () =
     "components/acp/subagents/ActivitySection.tsx",
     "components/acp/subagents/SubagentDetail.tsx",
     "components/plugin/paneBlocks.tsx",
-    "components/sidebar/HiddenSection.tsx",
     "components/sidebar/SessionRow.tsx",
     "components/sidebar/SidebarGroupHeader.tsx",
     "index.css",
