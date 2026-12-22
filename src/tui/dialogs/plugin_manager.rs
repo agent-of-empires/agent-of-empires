@@ -92,8 +92,8 @@ enum Pending {
     Discover(oneshot::Receiver<Result<Vec<DiscoveryResult>, String>>),
     Preview(oneshot::Receiver<Result<(crate::acp::client::HttpClient, UpdatePreview), String>>),
     Apply(tokio::sync::watch::Receiver<UpdateObservation>),
-    /// An enable/disable; the Ok string says whether the daemon reconciled.
-    Toggle(oneshot::Receiver<Result<String, String>>),
+    /// A plugin change and its daemon reconciliation result.
+    Mutation(oneshot::Receiver<Result<String, String>>),
     InstallPreview(oneshot::Receiver<Result<InstallConsent, String>>),
     InstallApply(oneshot::Receiver<Result<String, String>>),
     Uninstall(oneshot::Receiver<Result<String, String>>),
@@ -681,13 +681,7 @@ impl PluginManagerDialog {
             },
             Popup::Reapprove(consent) => match key.code {
                 KeyCode::Char('y') | KeyCode::Enter => {
-                    match crate::plugin::install::approve_installed(&consent) {
-                        Ok(()) => {
-                            self.reload();
-                            self.start_after_approval(consent.id.clone());
-                        }
-                        Err(e) => self.error = Some(format!("{e:#}")),
-                    }
+                    self.start_reapproval(consent);
                     DialogResult::Continue
                 }
                 KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('q') => DialogResult::Continue,
@@ -840,27 +834,42 @@ impl PluginManagerDialog {
             };
             let _ = tx.send(message);
         });
-        self.pending = Some(Pending::Toggle(rx));
+        self.pending = Some(Pending::Mutation(rx));
         self.loading = Some("Applying…");
         self.error = None;
     }
 
-    /// A running Daemon holds the plugin inactive until it reloads.
-    fn start_after_approval(&mut self, id: String) {
+    fn start_reapproval(&mut self, consent: ReapproveConsent) {
         let (tx, rx) = oneshot::channel();
         tokio::spawn(async move {
-            let message = match crate::plugin::install::restart_worker_live(&id).await {
-                LiveRestart::Daemon | LiveRestart::NoDaemon => format!("Approved {id}."),
-                LiveRestart::ReadOnlyDaemon => {
-                    format!("Approved {id}. The read-only daemon still shows it as inactive; restart it.")
-                }
-                LiveRestart::DaemonStale { reason } => {
-                    format!("Approved {id}. Daemon not updated ({reason}); restart it.")
-                }
+            let ReapproveConsent {
+                id, fingerprint, ..
+            } = consent;
+            let approval = tokio::task::spawn_blocking({
+                let id = id.clone();
+                move || crate::plugin::install::approve_installed(&id, &fingerprint)
+            })
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|result| result.map_err(|error| format!("{error:#}")));
+            let result = match approval {
+                Err(error) => Err(error),
+                Ok(()) => Ok(match crate::plugin::install::restart_worker_live(&id).await {
+                    LiveRestart::Daemon => format!("Approved {id}; daemon refreshed."),
+                    LiveRestart::NoDaemon => {
+                        format!("Approved {id} locally; restart a running daemon to apply it.")
+                    }
+                    LiveRestart::ReadOnlyDaemon => format!(
+                        "Approved {id} locally. The read-only daemon still shows it as inactive; restart it."
+                    ),
+                    LiveRestart::DaemonStale { reason } => format!(
+                        "Approved {id} locally. Daemon not refreshed ({reason}); restart it before launching affected sessions."
+                    ),
+                }),
             };
-            let _ = tx.send(Ok(message));
+            let _ = tx.send(result);
         });
-        self.pending = Some(Pending::Toggle(rx));
+        self.pending = Some(Pending::Mutation(rx));
         self.loading = Some("Applying…");
         self.error = None;
     }
@@ -1342,7 +1351,7 @@ impl PluginManagerDialog {
                 }
                 true
             }
-            Pending::Toggle(rx) => match rx.try_recv() {
+            Pending::Mutation(rx) => match rx.try_recv() {
                 Ok(result) => {
                     self.pending = None;
                     self.loading = None;
@@ -1358,7 +1367,7 @@ impl PluginManagerDialog {
                 }
                 Err(TryRecvError::Empty) => false,
                 Err(TryRecvError::Closed) => {
-                    self.error = Some("Toggle failed.".to_string());
+                    self.error = Some("Plugin change interrupted.".to_string());
                     self.pending = None;
                     self.loading = None;
                     true
@@ -2542,8 +2551,7 @@ mod mouse_tests {
                     ..Default::default()
                 },
             ],
-            manifest_hash: "sha256:hash".into(),
-            run_files: Default::default(),
+            fingerprint: "sha256:hash".into(),
             changed_files: vec!["bin/worker".into()],
         }));
         let buffer = draw(100, 30, |f, theme| dialog.render(f, f.area(), theme));

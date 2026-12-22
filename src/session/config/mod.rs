@@ -236,6 +236,9 @@ pub struct CapabilityGrant {
     /// Digests of the plugin's files the manifest tells the host to run, by path.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub run_files: std::collections::BTreeMap<String, String>,
+    /// Digest of the effective Terminal and ACP takeovers and sandbox mount eligibility.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub takeover_policy: Option<String>,
     /// When the user approved the grant.
     pub granted_at: crate::time::Timestamp,
 }

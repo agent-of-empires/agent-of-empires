@@ -36,6 +36,7 @@ pub fn register_provider() -> crate::plugin::ReloadRegistryOnDrop {
                     capabilities: vec!["runtime.worker".to_string()],
                     env_policy: None,
                     run_files: Default::default(),
+                    takeover_policy: None,
                     granted_at: crate::time::Timestamp::now(),
                 }),
                 ..crate::session::PluginConfig::default()

@@ -22,6 +22,7 @@ import {
   type ScheduleAttempt,
 } from "../../lib/acpDrafts";
 import { newRandomId } from "../../lib/randomId";
+import { reportError } from "../../lib/toastBus";
 import type { ComposerField } from "./composerField";
 import type { AcpState, PromptAttachmentInput, PromptCapabilities, QueuedPrompt } from "../../lib/acpTypes";
 import { isImeComposing } from "../../lib/ime";
@@ -34,7 +35,10 @@ import {
   getPendingSwitchAgent,
   subscribePendingSwitchAgent,
 } from "../../lib/switchAgentTrigger";
-import { DictationControls, DictationNotices, DictationText } from "../Dictation";
+import { DictationControls, DictationNotices } from "../Dictation";
+import { MessageField } from "../MessageField";
+import { SendButton } from "../SendButton";
+import { MESSAGE_FRAME, messageFieldClass } from "../messageFieldClasses";
 import { PluginComposerActionRows, PluginComposerActions, PluginComposerStatus } from "../plugin/PluginSlots";
 import { composerDraftOperation, type ComposerDraftOperation } from "../plugin/composerDraftOperation";
 import {
@@ -42,7 +46,6 @@ import {
   ModePicker,
   PopoverItems,
   QueueSendButton,
-  SendButton,
   StopButton,
   ToolbarButton,
   AuthStatusHint,
@@ -145,6 +148,7 @@ interface Props {
   scheduled?: ReturnType<typeof useScheduledPrompts>;
 }
 
+const STOP_AND_SAVE = "Stop and save";
 const POPOVER_CLASS = `absolute bottom-full left-0 right-0 mb-2 z-30 overflow-hidden ${MENU} !py-0`;
 
 export function Composer(props: Props) {
@@ -227,6 +231,7 @@ export function Composer(props: Props) {
   // A recalled message whose delivery went unconfirmed meanwhile is held and can't be saved: submitting leaves editing
   // and keeps the text as a draft.
   const recalledHeld = !clearing && queuedPrompts.some((p) => p.id === recall.recallId && p.held);
+  const recalledQueued = queuedPrompts.some((p) => p.id === recall.recallId && !p.held);
   // A touch keyboard's Enter adds a line, so there Send is what submits.
   const submitKey = isMobile ? "Send" : "Enter";
   const sendReason = offForClear
@@ -384,6 +389,12 @@ export function Composer(props: Props) {
     keepRecalled,
   ]);
 
+  /** A save stays a save: once the message can't be edited, its text must not go out as a new one. */
+  const sendDictated = (pressed: string) => {
+    if (pressed !== STOP_AND_SAVE || recalledQueued) return submitComposer();
+    reportError("Queued message not saved: it can no longer be edited. Your text is still in the box.");
+  };
+
   const completePendingSend = useEffectEvent(() => {
     if (props.active === false || clearUnconfirmed || props.blockedReason) {
       pendingSend.current = null;
@@ -529,11 +540,7 @@ export function Composer(props: Props) {
               e.preventDefault();
               submitComposer();
             }}
-            className={[
-              "group relative flex flex-col gap-2 rounded-xl border border-surface-700 bg-surface-850",
-              "shadow-[inset_0_1px_0_rgba(255,255,255,0.02)]",
-              "transition-colors duration-150",
-            ].join(" ")}
+            className={MESSAGE_FRAME}
           >
             {recall.recallInfo && (
               <div className="flex items-center justify-between gap-2 rounded-t-lg border-b border-surface-700 bg-surface-800 px-3 py-1.5 text-xs md:text-meta text-text-secondary">
@@ -566,7 +573,7 @@ export function Composer(props: Props) {
             </ComposerPrimitive.Unstable_TriggerPopover>
 
             {/* asChild: the default TextareaAutosize writes inline heights that override field-sizing. */}
-            <div className="relative flex flex-col">
+            <MessageField dictation={dictation} size="text-sm">
               <ComposerPrimitive.Input
                 asChild
                 ref={taRef}
@@ -632,17 +639,11 @@ export function Composer(props: Props) {
                   addFiles(files);
                 }}
                 autoFocus={!isMobile}
-                className={[
-                  "field-sizing-content min-h-[56px] max-h-[200px] resize-none bg-transparent",
-                  "px-4 pt-3 pb-1 text-sm leading-6 text-text-primary",
-                  "placeholder:text-text-dim focus:outline-none",
-                  dictation.busy ? "text-transparent!" : "",
-                ].join(" ")}
+                className={messageFieldClass(dictation.busy, "text-sm", "max-h-[200px]")}
               >
                 <textarea />
               </ComposerPrimitive.Input>
-              <DictationText dictation={dictation} className="px-4 pt-3 pb-1 text-sm leading-6 text-text-primary" />
-            </div>
+            </MessageField>
 
             <AttachmentChips
               attachments={attachments.supported}
@@ -804,8 +805,14 @@ export function Composer(props: Props) {
                 )}
                 {/* The agent can still be stopped while dictating. */}
                 {turnActive && <StopButton />}
-                {dictating && <DictationControls dictation={dictation} />}
-                {turnActive ? (
+                {dictating && (
+                  <DictationControls
+                    dictation={dictation}
+                    onSend={offForClear || scheduleSendBlocked ? undefined : sendDictated}
+                    sendLabel={recalledQueued ? STOP_AND_SAVE : undefined}
+                  />
+                )}
+                {dictation.busy ? null : turnActive ? (
                   <QueueSendButton
                     connected={connected}
                     waitingFor={props.waitingFor}

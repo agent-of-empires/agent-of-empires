@@ -19,7 +19,7 @@ import { appDirFor, resolveAoeBinary } from "../../helpers/aoeServe";
 const MANIFEST = `id = "acme.zeta-runner"
 name = "Zeta Runner"
 version = "1.0.0"
-api_version = 76
+api_version = 74
 
 [[agent_integrations]]
 tool = "zeta-runner"

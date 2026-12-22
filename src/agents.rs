@@ -1067,17 +1067,6 @@ static AGENTS: &[AgentDef<'static>] = &[
         ..agent("qwen", "qwen", "npm install -g @qwen-code/qwen-code")
     },
     AgentDef {
-        aliases: &["agy"],
-        yolo: Some(YoloMode::CliFlag("--dangerously-skip-permissions")),
-        detect_status: status_detection::detect_antigravity_status,
-        display_name: "Antigravity CLI",
-        ..agent(
-            "antigravity",
-            "agy",
-            "curl -fsSL https://antigravity.google/cli/install.sh | bash",
-        )
-    },
-    AgentDef {
         oneshot_flag: Some("-p"),
         aliases: &["kimi-code"],
         yolo: Some(YoloMode::CliFlag("--yolo")),
@@ -1730,16 +1719,22 @@ fn builtin_agents() -> &'static [AgentDef<'static>] {
     AGENTS
 }
 
-/// Every native definition, whether or not a plugin has taken it over. Bundled
-/// Claude leads so pickers and defaults keep their order; the other bundled
-/// fallbacks trail the table.
+/// Every native definition in implicit selection order, including taken-over fallbacks.
 pub fn native_agents() -> impl Iterator<Item = &'static AgentDef<'static>> {
     let mut bundled = crate::plugin::bundled_agents::definitions();
-    bundled
-        .next()
+    let claude = bundled.next();
+    let builtins = builtin_agents();
+    let kimi = builtins
+        .iter()
+        .position(|agent| agent.name == "kimi")
+        .unwrap_or(builtins.len());
+    let (before_kimi, remaining) = builtins.split_at(kimi);
+    claude
         .into_iter()
-        .chain(builtin_agents())
-        .chain(bundled)
+        .chain(before_kimi)
+        .chain(crate::plugin::bundled_agents::definition("antigravity"))
+        .chain(remaining)
+        .chain(bundled.filter(|agent| agent.name != "antigravity"))
 }
 
 /// Whether `agent` is a native definition, not one built from a plugin declaration.
@@ -2108,7 +2103,7 @@ fn word_token(text: String) -> Token {
 
 /// `shell_words::split`'s words, with each unquoted `&&`, `||`, `;`, `|` or `&` cut out as an
 /// operator, also when glued to a word. An `&` or `|` beside a redirection (`2>&1`, `&>`,
-/// `>|`) is not an operator, and nothing splits inside `( )`.
+/// `>|`) is not an operator, and nothing splits inside `( )`, `${ }` or backticks.
 fn command_tokens(cmd: &str) -> Option<Vec<Token>> {
     enum State {
         Delimiter,
@@ -2122,11 +2117,12 @@ fn command_tokens(cmd: &str) -> Option<Vec<Token>> {
     }
     use State::*;
     let (mut tokens, mut word, mut state) = (Vec::new(), String::new(), Delimiter);
-    // `redirect`: the last character added was an unquoted `>` or `<`.
-    let (mut depth, mut redirect) = (0usize, false);
+    // `prev`: the last character added, if it was unquoted. Inside `${ }` a `(` or `)` is text,
+    // as in `${X:-(}`; outside, each one opens or closes a group, whatever comes before it.
+    let (mut parens, mut braces, mut prev, mut backtick) = (0usize, 0usize, None, false);
     let mut chars = cmd.chars().peekable();
     loop {
-        let after_redirect = std::mem::take(&mut redirect);
+        let last = prev.take();
         state = match (state, chars.next()) {
             (Delimiter | Comment, None) => break,
             (Unquoted, None) => {
@@ -2143,7 +2139,7 @@ fn command_tokens(cmd: &str) -> Option<Vec<Token>> {
             (Delimiter | Unquoted, Some('"')) => Double,
             (Delimiter, Some('\\')) => Backslash,
             (Unquoted, Some('\\')) => {
-                redirect = after_redirect;
+                prev = last;
                 UnquotedBackslash
             }
             (Delimiter, Some(' ' | '\t' | '\n')) => Delimiter,
@@ -2154,7 +2150,7 @@ fn command_tokens(cmd: &str) -> Option<Vec<Token>> {
             (Delimiter, Some('#')) => Comment,
             (Backslash, Some('\n')) => Delimiter,
             (UnquotedBackslash, Some('\n')) => {
-                redirect = after_redirect;
+                prev = last;
                 Unquoted
             }
             (Backslash | UnquotedBackslash, Some(c)) => {
@@ -2162,8 +2158,10 @@ fn command_tokens(cmd: &str) -> Option<Vec<Token>> {
                 Unquoted
             }
             (current @ (Delimiter | Unquoted), Some(c @ (';' | '&' | '|')))
-                if depth == 0
-                    && !(c != ';' && after_redirect)
+                if parens == 0
+                    && braces == 0
+                    && !backtick
+                    && !(c != ';' && matches!(last, Some('>' | '<')))
                     && !(c == '&' && chars.peek() == Some(&'>')) =>
             {
                 if matches!(current, Unquoted) {
@@ -2185,11 +2183,14 @@ fn command_tokens(cmd: &str) -> Option<Vec<Token>> {
             }
             (Delimiter | Unquoted, Some(c)) => {
                 match c {
-                    '(' => depth += 1,
-                    ')' => depth = depth.saturating_sub(1),
-                    '>' | '<' => redirect = true,
+                    '{' if last == Some('$') => braces += 1,
+                    '}' if braces > 0 => braces -= 1,
+                    '(' if braces == 0 => parens += 1,
+                    ')' if braces == 0 => parens = parens.saturating_sub(1),
+                    '`' => backtick = !backtick,
                     _ => {}
                 }
+                prev = Some(c);
                 word.push(c);
                 Unquoted
             }
@@ -2329,6 +2330,18 @@ mod tests {
             let got = resolve_default_tool(configured.map(String::from), &available);
             assert_eq!(got.ok().as_deref(), expected);
         }
+    }
+
+    #[test]
+    fn antigravity_precedes_kimi_for_an_implicit_default() {
+        let available: Vec<_> = native_agents()
+            .filter(|agent| matches!(agent.binary, "agy" | "kimi"))
+            .map(|agent| agent.name.to_owned())
+            .collect();
+        assert_eq!(
+            resolve_default_tool(None, &available).unwrap(),
+            "antigravity"
+        );
     }
 
     /// Debug builds contain the Fake Agent, but only the e2e harness may see it.
@@ -2939,6 +2952,20 @@ mod tests {
             ("claude # note ; opencode", Some("claude")),
             (r"claude a\ #b ; opencode", Some("opencode")),
             ("claude $(x; opencode)", Some("claude")),
+            ("claude `echo; opencode`", Some("claude")),
+            (
+                "opencode --prompt ${PROMPT:-hello(}; claude",
+                Some("claude"),
+            ),
+            ("claude $(echo $((1)); opencode --version)", Some("claude")),
+            ("claude $(a=(x); opencode --version)", Some("claude")),
+            (
+                "claude --append-system-prompt ${PROMPT:-hello(foo|opencode|bar)}",
+                Some("claude"),
+            ),
+            ("claude @(foo|opencode|bar)", Some("claude")),
+            ("claude ${X:-a;b}", Some("claude")),
+            ("claude $(echo ${X:-)}; opencode)", Some("claude")),
             ("claude 2>\\\n&1 opencode", Some("claude")),
             ("claude path\u{00a0}#name ; opencode", Some("opencode")),
             ("claude # note\ntrue && opencode", Some("opencode")),

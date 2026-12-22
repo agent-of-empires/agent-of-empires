@@ -339,6 +339,7 @@ mod tests {
                 &aoe_plugin_api::PluginManifest::from_toml_str(&manifest).unwrap(),
             )
             .unwrap(),
+            takeover_policy: None,
             granted_at: crate::time::Timestamp::now(),
         };
         let entry = PluginConfig {

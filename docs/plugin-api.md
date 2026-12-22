@@ -8,10 +8,12 @@ A manifest carries two independent version axes.
 
 | Key | Meaning |
 |---|---|
-| `api_version` | The manifest *schema* version. The current schema is `76`. The host rejects a manifest whose `api_version` is newer than it supports. |
+| `api_version` | The manifest *schema* version. The current schema is `74`. The host rejects a manifest whose `api_version` is newer than it supports. |
 | `aoe_version` | A semver requirement on the *host app* version, e.g. `">=1.11.0, <2.0.0"`. The host refuses to install, and skips loading, a plugin whose requirement excludes the running version. Optional; requires `api_version >= 4`. |
 
 Each key below notes the `api_version` it needs. Target the newest schema your plugin uses, and set `aoe_version` to the host range you have tested.
+
+The schema version rises at most once per `aoe` release, so keys added for the same release share a number. Until that release ships, a nightly can support the number without having every key that will need it; it then rejects such a key as an unknown field, not the number as too new.
 
 Schema 44 adds the page input hints `input.touch`, `input.key`, and `input.focus`. A page loads them with the bridge script and does not have to raise `api_version` for that. Set `api_version` to 44 when the plugin requires a host that accepts those hints.
 
@@ -23,7 +25,7 @@ Schema 45 adds the page bridge method `openUrl`. The dashboard does not read the
 id = "dev.example.my-plugin"
 name = "My Plugin"
 version = "0.1.0"
-api_version = 76
+api_version = 74
 aoe_version = ">=1.11.0, <2.0.0"
 description = "What the plugin does."
 capabilities = ["runtime.worker"]
@@ -34,7 +36,7 @@ capabilities = ["runtime.worker"]
 | `id` | string | yes | Plugin id (see [Plugin id](#plugin-id)). Namespaces config, events, and action names. |
 | `name` | string | yes | Human-readable display name. |
 | `version` | string | yes | Semantic version of the plugin. |
-| `api_version` | integer | yes | Manifest schema version, `1` to `76`. |
+| `api_version` | integer | yes | Manifest schema version, `1` to `74`. |
 | `description` | string | no | Shown in plugin listings. Defaults to empty. |
 | `aoe_version` | string | no | Host-app semver requirement. Requires `api_version >= 4`. |
 | `capabilities` | array of string | no | Runtime grants the worker needs (see [Capabilities](#capabilities)). A manifest with `[runtime]` must declare `runtime.worker`. Static contributions need none; provider-native agent status and replies require `session.integration`. |
@@ -42,7 +44,7 @@ capabilities = ["runtime.worker"]
 | `screenshots` | array | no | Up to 8. Requires `api_version >= 5`. See [Screenshots](#screenshots). |
 | `suggestions` | table | no | Suggested-session sources the worker publishes. Requires `api_version >= 23` and `runtime.worker`. See [Suggested sessions](#suggested-sessions). |
 | `setting_defaults` | table | no | Overrides for core host settings, keyed by canonical path (e.g. `"theme.idle_decay_minutes"`). Resolution is user value, then plugin override, then core default. |
-| `agent_integrations` | array of tables | no | Agent tools may declare provider-native communication or optional launch metadata. Requires `api_version >= 19`; the launch, detection, and reply-fallback extensions require API 21, the session-id capture extension requires API 22, and the `hooks` and `trust` tables require API 28, the ready-markers extension requires API 31, `display_name` and `icon` require API 33, the extension-sidecar capture backend requires API 34, `profile` requires API 35, the blocked-markers extension requires API 36, the `acp` table requires API 37 and `acp.agent.provide`, `profile`'s `free_text_options` requires API 38, `detection.pane` requires API 39, and `acp.adapter_args` requires API 42, `extension` requires API 46, `launch.oneshot_flag_takes_prompt` requires API 48, `profile`'s `mcp_title_separator` requires API 49, and `launch.session_name_flag` and `launch.oneshot_cheap_model` require API 52, and a nonempty `launch.env` requires API 54, and `sandbox_mounts` requires API 55, and `profile`'s execution fields require API 57 and `acp`, and `json_named_groups` hooks, the `PreInvocation` and `PostInvocation` events and `root_conversation_id` require API 58, and `location = "home"` trust and list pointers require API 59, and `acp.profile.initial_mode` requires API 60, and `launch.capture.preassign` requires API 62, and `store` requires API 68, and `launch.resume_command` and `launch.managed_argv` require API 72, and `profile.tool_presentations` requires API 74, and `profile`'s `use_agent_wording`, `sign_in` and `startup_error_hints` require API 76, each with a host implementing them. Provider-native status and replies require `session.integration`. |
+| `agent_integrations` | array of tables | no | Agent tools may declare provider-native communication or optional launch metadata. Requires `api_version >= 19`; the launch, detection, and reply-fallback extensions require API 21, the session-id capture extension requires API 22, and the `hooks` and `trust` tables require API 28, the ready-markers extension requires API 31, `display_name` and `icon` require API 33, the extension-sidecar capture backend requires API 34, `profile` requires API 35, the blocked-markers extension requires API 36, the `acp` table requires API 37 and `acp.agent.provide`, `profile`'s `free_text_options` requires API 38, `detection.pane` requires API 39, and `acp.adapter_args` requires API 42, `extension` requires API 46, `launch.oneshot_flag_takes_prompt` requires API 48, `profile`'s `mcp_title_separator` requires API 49, and `launch.session_name_flag` and `launch.oneshot_cheap_model` require API 52, and a nonempty `launch.env` requires API 54, and `sandbox_mounts` requires API 55, and `profile`'s execution fields require API 57 and `acp`, and `json_named_groups` hooks, the `PreInvocation` and `PostInvocation` events and `root_conversation_id` require API 58, and `location = "home"` trust and list pointers require API 59, and `acp.profile.initial_mode` requires API 60, and `launch.capture.preassign` requires API 62, and `store` requires API 68, and `launch.resume_command` and `launch.managed_argv` require API 72, and `profile`'s `tool_presentations`, `use_agent_wording`, `sign_in` and `startup_error_hints` require API 74, each with a host implementing them. Provider-native status and replies require `session.integration`. |
 | `provider_calls` | array of tables | no | Worker methods the host can call on request. Requires `api_version >= 30`, a `[runtime]` and `runtime.worker`. See [Provider calls](#provider-calls-api_version--30). |
 
 ## Agent integrations
@@ -80,7 +82,9 @@ For status, a session's own integration takes precedence; an unowned tool may us
 
 ### Launch, detection, and reply-fallback declarations (API 21)
 
-These declarations require API 21 and a host that implements them. API 20 hosts reject them; API 20 agent integrations remain supported. Built-in agents and aliases retain precedence. Claude and OMP ship as bundled fallbacks. An approved, enabled launch declaration for `claude` or `omp` supersedes the bundled contract, including for existing sessions with no stored command, only when the plugin id is in a reserved namespace (`aoe.*` or `agent-of-empires.*`, which load only when featured or installed as a dev plugin) and the declaration has a `launch` table and a `command`; provider status and replies still require their capability and valid reports. If that declaration is absent, disabled, not approved, or from another namespace, the bundled launch and pane detection remain available. A session launched through such a declaration records it as its launch declaration (plugin id and declared command); for a session whose launch declaration matches an enabled declaration with pane rules, status follows the precedence under `detection.mode = "native_or_pane"` below (see [ADR 0008](adr/0008-agent-integrations-are-plugins.md)). Core captures nothing for OMP, so an OMP session gets no automatic conversation id without an approved, enabled identity-publishing plugin. A plugin-omp release declaring API 21 behavior is a separate prerequisite for the cutover.
+These declarations require API 21 and a host that implements them. API 20 hosts reject them; API 20 agent integrations remain supported. Built-in agents and aliases retain precedence. Claude, OMP and Antigravity ship as bundled fallbacks. An approved, enabled launch declaration for `claude`, `omp` or `antigravity` supersedes the bundled contract, including for existing sessions with no stored command, only when the plugin id is in a reserved namespace (`aoe.*` or `agent-of-empires.*`, which load only when featured or installed as a dev plugin) and the declaration has a `launch` table and a `command`; provider status and replies still require their capability and valid reports. If that declaration is absent, disabled, not approved, or from another namespace, the bundled launch and pane detection remain available. A session launched through such a declaration records it as its launch declaration (plugin id and declared command); for a session whose launch declaration matches an enabled declaration with pane rules, status follows the precedence under `detection.mode = "native_or_pane"` below (see [ADR 0008](adr/0008-agent-integrations-are-plugins.md)). Core captures nothing for OMP, so an OMP session gets no automatic conversation id without an approved, enabled identity-publishing plugin. A plugin-omp release declaring API 21 behavior is a separate prerequisite for the cutover.
+
+Approval covers effective Terminal and ACP takeovers and whether the Terminal takeover's sandbox mount rules apply. If a host upgrade newly enables one of these, the plugin pauses until approved again. This applies to the whole plugin, like a change to the inherited ACP environment. If the pause removes a previously approved MCP rewrite hook, sandboxed sessions receive no MCP servers until reapproval or explicit disablement of the plugin. Grants for unchanged behavior remain valid.
 
 Launch flags, instruction templates, environment values, install hints, ready markers, and literal reply keys reject control and Unicode format characters.
 
@@ -185,7 +189,7 @@ For reply-enabled integrations, the provider report's `reply_keys` must contain 
 The dashboard runs `memory_path_regex` only over a path of at most 1024 characters; a longer path is not matched. A built-in agent's regex has no such limit.
 
 - `mcp_title_separator` (API 49): the text between the server and the tool in the title the agent gives an MCP call, such as `": "` for Claude's `aoe: send`. A Client reads a call of kind `other` whose whole title is a valid MCP server name, the separator and an MCP tool name (letters, digits, `_`, `-` and `.`) as that server's tool, so it gets the MCP tool card. Unset, titles are not parsed and only `mcp_prefixes` names match. It is 1 to 4 printable characters, not all whitespace, with no letter, digit, `_`, `-` or `.`, so it can never split inside a name.
-- Help (API 76): `use_agent_wording`, `sign_in`, `startup_error_hints`. See [Help fields](#help-fields-api-76).
+- Help (API 74): `use_agent_wording`, `sign_in`, `startup_error_hints`. See [Help fields](#help-fields-api-74).
 - `free_text_options` (API 38): `{ selected, labels }`, the options that ask for typed text, sent to Clients on the agent profile so they can recognise one on screen. `selected` is the marker drawn before the highlighted option (1 to 4 printable characters, no whitespace); `labels` holds 1 to 8 unique, nonempty, printable strings of at most 128 bytes, with no leading or trailing whitespace, taken literally rather than as patterns. A Client matches an option by its text as drawn: it joins a wrapped option's rows, drops the `selected` marker or the indent, a leading `<digits>.` number with the spaces after it, and trailing spaces, and the option is a free-text one when that text starts with a label, compared exactly, case included. It takes the lowest highlighted option on screen and reads it within its option list, the rows between blank rows: rows bordered at both ends in the same columns are read without those borders when two or more line up or one meets a frame edge across them; a marked row that starts where another marked row in the list has its option number isn't a highlight, so a `2.` marker isn't taken for option `2.`; and a row indented to an option's text column continues that option, even when it starts with the marker's characters or a number; that column counts the marker in terminal cells and whitespace one column a character, so a row lines up with it only when indented with ASCII spaces. A label never matches later in an option, so `Type something` doesn't match `Skip, or Type something later`, and the number is never part of a label, since it shifts with the option count. A start match is what lets a label match an option the agent draws with a suffix, such as `No, and tell Claude what to do differently (esc)`.
 
 A custom agent the user configures with the same name as a plugin's tool shadows that tool, so the plugin's profile does not apply to it.
@@ -196,7 +200,7 @@ The presentation fields only change the payload the web dashboard and TUI receiv
 
 Lists hold at most 32 unique, nonempty, printable strings of at most 128 bytes; `memory_path_regex` is at most 256 bytes. The agent key, one-shot capture patterns, native config agent, MCP handling and fullscreen probe are daemon-only and not declarable.
 
-#### Help fields (API 76)
+#### Help fields (API 74)
 
 The web dashboard shows these when the agent hits a usage limit, needs a login or fails to start. Core's own profile for an agent carries the same data, so an agent without a plugin keeps it.
 
@@ -371,6 +375,7 @@ home_seed_files = [{ name = ".claude.json", seed = "claude_onboarding" }]
 - `config_dir_env_var` is a `launch.container_env` key whose value is `/root/<container_dir>`.
 - `copy_files` refresh from the host each launch. `copy_dirs` seed only while individually absent in the store. `preserve_files` is a subset of `copy_files` that is not overwritten once present. `native_state` holds guarded globs relative to the mount, where `*` is the only wildcard. `host_process_markers` and `follow_imports_in` (files whose imports are followed, such as `CLAUDE.md`) are plain names. A `copy_files` entry must not equal or sit under a `copy_dirs` entry. Each `follow_imports_in` file must be in `copy_files` and not in `preserve_files`. Every directory and name in a row is ASCII, so no name can fold onto a credential file on a case-folding filesystem. `retains_native_resume = true` on any row keeps native resume for the agent.
 - `home_seed_files` names a host-owned seed, `claude_onboarding` (`.claude.json`) or `github_credential_gitconfig` (`.sandbox-gitconfig`). `name` must be that seed's file name; the plugin never supplies content.
+- When the fallback seeds a private credential, a takeover can only narrow its `copy_files`, `copy_dirs`, `follow_imports_in` and `native_state` lists. AoE still seeds and preserves the credential itself.
 
 Current limits of a takeover's rows, which core does not yet apply:
 
@@ -1301,12 +1306,12 @@ After `speech.start`, `speech` pushes `{ "id", "state", "text", "settled", "sile
 
 - `state` goes from `opening` over `recording` and `finishing` to `done`, `cancelled` or `failed`. A recording also ends by itself, after five minutes for one, so follow the pushes, not your own calls.
 - `text` is everything heard so far and replaces the text of the push before. Only its first `settled` characters are unlikely to change; the dashboard's own fields draw the rest lighter. It is final with `done` and empty with `cancelled`, so take the draft out of your field there. `failed` keeps the draft.
-- `silent` is `true` while nothing at all has been heard for the first seconds: ask whether the right microphone is on.
-- With `failed`, `message` is the reason to show. While `retry` is `true` the dashboard still has the sound: offer Try again with `speech.retry`, and send `speech.cancel` once the user gives up. The next `speech.start` drops that sound too.
+- `silent` is `true` while nothing at all has been heard for the first seconds, or while the opening takes long: ask whether the right microphone is on.
+- With `failed`, `message` is the reason to show. While `retry` is `true`, offer Try again with `speech.retry`, called like `speech.start` right at the press: it asks again about the sound the dashboard still has, or records anew when the microphone gave none. Send `speech.cancel` once the user gives up. The next `speech.start` drops that sound too.
 
 `speechLevel` is `{ "id", "level" }`, how loud the last moment was, from 0 to 1. One bar for each, as tall as its `level`, gives the dashboard's own waveform.
 
-When the user maximizes the session in split view, the page is hidden: a recording stops as with `speech.stop`, so its words still arrive, and `speech.start` is refused with `failed` until the page shows again.
+When the user maximizes the session in split view, the page is hidden: a recording stops as with `speech.stop`, so its words still arrive, and `speech.start`, or a `speech.retry` that records anew, is refused with `failed` until the page shows again.
 
 Closing or reloading the page ends the recording. So does taking the permission away, by disabling the plugin or with an update that drops `speech.input`; an open page gets it back only after its `reload`. The user approves `speech.input` once, for all of the plugin's pages, and the approval says what it allows. The browser gives out the microphone only over https or on localhost.
 
@@ -1406,7 +1411,7 @@ With `api_version >= 20`, `ui.notify` takes an optional `link: { "page", "value"
 - With `"toast": false`, only the devices get the message: no toast in the dashboard or the TUI. It is sent while the user has aoe in front of them too, as a system notification. It needs a `push`, and over the cap the message is lost.
 - Session pushes follow the active-device rule in [Push notifications](push-notifications.md): they go to the foreground dashboard device when it has a subscription, and to every subscribed device otherwise. Page and dashboard pushes go to every subscribed device.
 
-The reply is `{ "seq", "push" }`, without `seq` for `"toast": false`, with `push` being `"queued"` or `"rate_limited"`. `"queued"` does not promise delivery: nothing is sent while the user has aoe in front of them (unless `toast` is `false`), when they turned notifications off or [silenced the plugin](push-notifications.md#plugins), or in CityHall mode. The plugin is not told which. A malformed `push` is `invalid_params`.
+The reply is `{ "seq", "push" }`, without `seq` for `"toast": false`, with `push` being `"queued"` or `"rate_limited"`. `"queued"` does not promise delivery: nothing is sent while the user has aoe in front of them (unless `toast` is `false`), when they turned notifications off or [silenced the plugin](push-notifications.md#plugins), in CityHall mode, or when `session_id` names a hidden session (even with `toast` `false`). Hide holds back only the push, so a toast still shows. The plugin is not told which. A malformed `push` is `invalid_params`.
 
 A host before API 51 ignores `push` and only shows the message, so a plugin that can live with that does not have to raise its `api_version`. The same goes for `toast`, which a host before API 56 ignores.
 

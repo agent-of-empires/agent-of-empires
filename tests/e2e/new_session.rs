@@ -3,6 +3,83 @@ use std::time::{Duration, Instant};
 
 use crate::harness::{app_dir_in, require_tmux, TuiTestHarness};
 
+#[test]
+#[parallel]
+fn active_profile_rename_requires_reselection() {
+    require_tmux!();
+    check_active_profile_reselection("rename");
+}
+
+#[test]
+#[parallel]
+fn active_profile_delete_requires_reselection() {
+    require_tmux!();
+    check_active_profile_reselection("delete");
+}
+
+fn check_active_profile_reselection(change: &str) {
+    let mut h = TuiTestHarness::new_in_tmp(change);
+    h.remove_env("AOE_CITYHALL_MODE");
+    h.stop_daemon_on_drop();
+    h.run_cli_ok(&["serve", "--core-only"]);
+    h.set_env("AOE_NO_AUTOSTART", "1");
+    h.run_cli_ok(&["profile", "create", "work"]);
+    h.run_cli_ok(&["profile", "create", "chosen"]);
+    h.spawn(&["-p", "work"]);
+    h.wait_for_runtime_ready();
+    h.wait_for("[work]");
+
+    let project = h.project_path();
+    let open_form = |title: &str| {
+        h.send_keys("n");
+        h.wait_for(" New Session ");
+        enter_path(&h, project.to_str().unwrap());
+        focus_title_row(&h);
+        h.type_text(title);
+        h.wait_for(&format!("Title: {title}"));
+    };
+    open_form("stale-draft");
+    match change {
+        "rename" => {
+            h.run_cli_ok(&["profile", "rename", "work", "renamed"]);
+        }
+        "delete" => {
+            let output = h.run_cli_with_stdin(&["profile", "delete", "work"], "y\n");
+            assert!(output.status.success(), "{output:?}");
+        }
+        _ => unreachable!(),
+    }
+
+    // The notice is drawn only after the TUI applies the changed profile catalogue.
+    h.wait_for("The active profile is no longer available.");
+    h.send_keys("Enter");
+    h.wait_for("Profile Unavailable");
+    h.send_keys("Enter");
+    h.assert_screen_contains("Title: stale-draft");
+    h.send_keys("Escape");
+    h.send_keys("n");
+    h.wait_for(" Profiles ");
+    h.assert_screen_not_contains(" New Session ");
+    h.wait_for_processed_mutations();
+    let sessions = || -> Vec<serde_json::Value> {
+        serde_json::from_str(&h.run_cli_ok(&["list", "--all", "--json"])).unwrap()
+    };
+    assert!(sessions().is_empty(), "refused draft reached the Daemon");
+
+    h.send_keys("Down");
+    h.wait_for("> chosen");
+    h.send_keys("Enter");
+    h.wait_for("[chosen]");
+    open_form("reselected-draft");
+    h.send_keys("Enter");
+    h.wait_for_absent(" New Session ", Duration::from_secs(10));
+    h.wait_for_processed_mutations();
+    let rows = sessions();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["title"], "reselected-draft");
+    assert_eq!(rows[0]["profile"], "chosen");
+}
+
 /// From the focused Path row, replace the Path with `path`.
 fn enter_path(h: &TuiTestHarness, path: &str) {
     h.send_keys("C-u");

@@ -11,7 +11,7 @@ export interface PageSpeech {
   text: string;
   /** So many characters of `text` will hardly change any more. */
   settled: number;
-  /** Nothing at all was heard for the first seconds. */
+  /** Nothing at all was heard for the first seconds, or the opening takes long. */
   silent?: boolean;
   /** Why it failed, and whether `speech.retry` can still help. */
   message?: string;
@@ -95,15 +95,18 @@ export function usePageSpeech({
       // Said here, since a start taken back at once leaves nothing to render.
       if (!ended) send.current({ id, state: "cancelled", text: "", settled: 0 });
     };
+    const mayRecord = () => {
+      if (unseen.current) throw new BridgeRefusal("failed", "The page is hidden.");
+      if (latest.current.setupOpen)
+        throw new BridgeRefusal("busy", "The dashboard's form for a Speech server is open.");
+      if ((run.current !== null && !failed.current) || latest.current.running() || microphoneInUse())
+        throw new BridgeRefusal("busy", "A recording is already running.");
+    };
     return {
       start: (words: string[]) => {
         // The bridge checks the installed plugin; this document may be an older one.
         if (!allowed.current) throw new BridgeRefusal("capability_denied", "Reload the page to dictate.");
-        if (unseen.current) throw new BridgeRefusal("failed", "The page is hidden.");
-        if (latest.current.setupOpen)
-          throw new BridgeRefusal("busy", "The dashboard's form for a Speech server is open.");
-        if ((run.current !== null && !failed.current) || latest.current.running() || microphoneInUse())
-          throw new BridgeRefusal("busy", "A recording is already running.");
+        mayRecord();
         heard.current = "";
         run.current = lastId += 1;
         failed.current = null;
@@ -123,6 +126,7 @@ export function usePageSpeech({
         if (id !== run.current || latest.current.running() || !latest.current.problem?.retry) {
           throw new BridgeRefusal("failed", "There is no recording to try again.");
         }
+        if (latest.current.problem.anew) mayRecord();
         failed.current = null;
         latest.current.retry();
       },
@@ -146,7 +150,7 @@ export function usePageSpeech({
     const said = { id, text: heard.current, settled: Math.min(text?.settled ?? 0, heard.current.length) };
     if (phase !== "idle") {
       failed.current = null;
-      return send.current({ ...said, state: RUNNING[phase], ...(silent && phase === "listening" && { silent }) });
+      return send.current({ ...said, state: RUNNING[phase], ...(silent && phase !== "finishing" && { silent }) });
     }
     if (problem) {
       failed.current = { ...said, state: "failed", message: problem.text, retry: problem.retry };

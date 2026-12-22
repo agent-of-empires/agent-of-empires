@@ -2138,6 +2138,35 @@ fn migration_targets(app: &Path, roots: &[ContentRoot]) -> Result<Vec<PathBuf>> 
     Ok(targets)
 }
 
+fn report_changed_row(
+    app: &Path,
+    id: &str,
+    row: &Value,
+    home: &Path,
+    config: &crate::session::Config,
+) -> Result<()> {
+    if row
+        .pointer("/sandbox_info/enabled")
+        .and_then(Value::as_bool)
+        != Some(true)
+        || super::v027_isolate_sandbox_stores::row_is_parked(row)
+    {
+        return Ok(());
+    }
+    for tool in row_tools(row) {
+        let mut roots = row_roots(row, &tool, home, config)?;
+        container_config::expand_content_roles(&mut roots, home, &config.session)?;
+        if !roots.is_empty() && !roots_ready(app, id, &tool, &roots)? {
+            progress::sandbox_deferred(
+                id,
+                "session configuration changed during native history isolation",
+            );
+            break;
+        }
+    }
+    Ok(())
+}
+
 fn migrate_target(
     app: &Path,
     home: &Path,
@@ -2175,6 +2204,7 @@ fn migrate_target(
     let mut locked_roots = row_roots(&row, tool, home, &config)?;
     container_config::expand_content_roles(&mut locked_roots, home, &config.session)?;
     if locked_roots != roots || !row_tools(&row).contains(tool) {
+        report_changed_row(app, id, &row, home, &config)?;
         return Ok(false);
     }
     if row
@@ -2268,25 +2298,7 @@ fn migrate_target(
         || current.get("workspace_info") != receipt.retired_identity.get("workspace_info")
     {
         discard_stage(app, &mut receipt, &path)?;
-        if sandbox_enabled {
-            for pending_tool in row_tools(current) {
-                let mut pending_roots = row_roots(current, &pending_tool, home, &fresh_config)?;
-                container_config::expand_content_roles(
-                    &mut pending_roots,
-                    home,
-                    &fresh_config.session,
-                )?;
-                if !pending_roots.is_empty()
-                    && !roots_ready(app, id, &pending_tool, &pending_roots)?
-                {
-                    progress::sandbox_deferred(
-                        id,
-                        "session configuration changed during native history isolation",
-                    );
-                    break;
-                }
-            }
-        }
+        report_changed_row(app, id, current, home, &fresh_config)?;
         return Ok(false);
     }
     layout::refresh_liveness();
@@ -2758,6 +2770,79 @@ mod tests {
         assert_eq!(receipt.phase, Phase::Planned);
         assert!(identity(&receipt.roots[0].stage).unwrap().is_none());
     }
+    #[test]
+    #[serial_test::serial]
+    fn a_row_that_no_longer_names_the_tool_is_reported_pending_and_then_migrates() {
+        let temporary = tempfile::tempdir().unwrap();
+        let _environment = crate::session::test_support::isolate_app_dir_at(temporary.path());
+        let home = dirs::home_dir().unwrap();
+        let app = crate::session::get_app_dir().unwrap();
+        let project = temporary.path().join("project");
+        fs::create_dir_all(&project).unwrap();
+        let mut instance = crate::session::Instance::new("codex", project.to_str().unwrap());
+        instance.tool = "codex".into();
+        let config = crate::session::Config::default();
+        let roots = container_config::sandbox_content_roots(
+            "codex",
+            None,
+            &config.session,
+            &home,
+            &instance.id,
+        )
+        .unwrap();
+        fs::create_dir_all(roots[0].path.join("sessions")).unwrap();
+        fs::write(roots[0].path.join("sessions/a.jsonl"), b"PRIVATE_NATIVE").unwrap();
+        let mut row = serde_json::to_value(&instance).unwrap();
+        row["sandbox_info"] = serde_json::json!({
+            "enabled": true,
+            "image": "img",
+            "container_name": "aoe-sandbox-fixture",
+        });
+        let registry = app.join("sessions.json");
+        let write_row = |archived: bool| {
+            let mut row = row.clone();
+            if archived {
+                row["archived_at"] = "2026-09-05T00:00:00Z".into();
+            }
+            fs::write(&registry, serde_json::to_vec(&vec![row]).unwrap()).unwrap();
+        };
+        write_row(false);
+
+        let attempt = |tool: &str| {
+            let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let sink = events.clone();
+            let _reporter = progress::install(Some(std::sync::Arc::new(move |event| {
+                sink.lock().unwrap().push(event);
+            })));
+            let moved = migrate_target(
+                &app,
+                &home,
+                (registry.as_path(), instance.id.as_str(), tool),
+                &|_| Ok(false),
+                &|_| Ok(true),
+                &|_| Ok(Vec::new()),
+            )
+            .unwrap();
+            let deferred = events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|event| matches!(event, progress::Event::SandboxDeferred { .. }))
+                .count();
+            (moved, deferred)
+        };
+
+        assert_eq!(attempt("gemini"), (false, 1));
+        write_row(true);
+        assert_eq!(
+            attempt("gemini"),
+            (false, 0),
+            "a parked row is not reported"
+        );
+        write_row(false);
+        assert_eq!(attempt("codex"), (true, 0));
+    }
+
     struct SyncFailureGuard;
 
     impl Drop for SyncFailureGuard {

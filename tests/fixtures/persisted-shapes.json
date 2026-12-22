@@ -175,11 +175,13 @@
             "capabilities": [
               "string"
             ],
+            "env_policy": "string",
             "granted_at": "string",
             "manifest_hash": "string",
             "run_files": {
               "bin/worker": "string"
-            }
+            },
+            "takeover_policy": "string"
           },
           "settings": {
             "key": "string"

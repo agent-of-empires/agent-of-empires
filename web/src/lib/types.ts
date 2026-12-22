@@ -107,7 +107,7 @@ export interface SessionResponse {
   ignored_at?: string | null;
   /** When the Session itself was hidden. */
   hidden_at?: string | null;
-  /** Listed in the Hidden section, by `hidden_at` or by `hidden_group`. Placement only. */
+  /** Listed in the Hidden section, by `hidden_at` or by `hidden_group`; such a Session needs you nowhere and stays quiet. */
   hidden?: boolean;
   /** The topmost hidden Group above the Session, which hides it with the Group. */
   hidden_group?: string | null;
@@ -512,8 +512,8 @@ export interface ProjectInfo {
 }
 
 export interface DockerStatusResponse {
-  /** The runtime's command answers; absent when the Daemon could not be asked. */
-  installed?: boolean;
+  /** Whether the runtime's command is there; null when the check could not tell, absent from an older Daemon. */
+  installed?: boolean | null;
   available: boolean;
   runtime: string | null;
   /** The configured runtime's display name ("Apple Container"), also when it is down. */

@@ -1184,6 +1184,7 @@ fn ui_notify(
         };
         PhonePush {
             toast,
+            session_id: session_id.clone(),
             ..PhonePush::new(&ctx.plugin_id, tag, &title, body.as_deref(), target)
         }
     });
@@ -2285,6 +2286,7 @@ method = "{tool}.session_id"
                         capabilities: vec!["runtime.worker".into()],
                         env_policy: None,
                         run_files: Default::default(),
+                        takeover_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..Default::default()

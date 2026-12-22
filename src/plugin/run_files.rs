@@ -244,6 +244,7 @@ mod tests {
             capabilities: vec!["runtime.worker".into()],
             env_policy: None,
             run_files: read(&dir, &PluginManifest::from_toml_str(&toml).unwrap()).unwrap(),
+            takeover_policy: None,
             granted_at: crate::time::Timestamp::now(),
         };
         let entry = PluginConfig {
@@ -264,9 +265,10 @@ mod tests {
         let shown = reapprove_consent(id).unwrap();
         assert_eq!(shown.changed_files, ["bin/worker"]);
         edit("edited again");
-        assert!(approve_installed(&shown).is_err());
+        assert!(approve_installed(id, &shown.fingerprint).is_err());
         assert!(!active());
-        approve_installed(&reapprove_consent(id).unwrap()).unwrap();
+        let shown = reapprove_consent(id).unwrap();
+        approve_installed(id, &shown.fingerprint).unwrap();
         assert!(active());
         check_approved(id).unwrap();
     }

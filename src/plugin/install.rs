@@ -114,6 +114,8 @@ pub(super) fn log_recovery<T>(result: &Result<T>) {
 pub(crate) const OPERATION_LOCK: &str = ".plugin-operation.lock";
 pub(crate) const STAGING_MARKER: &str = ".plugin-staging-active";
 pub(crate) const RECOVERY_MARKER: &str = ".plugin-recovery-required";
+/// How to lift the fence that [`RECOVERY_MARKER`] keeps.
+pub(crate) const RECOVERY_STEPS: &str = "stop the Daemon, check that no plugin command or worker still runs, check that the installed plugins, config.toml and plugins.lock agree or restore them, detach any mounted staging image, delete .plugin-recovery-required from its app folder, then start it again. Details, and what to check before deleting any other recovery file: https://www.agent-of-empires.com/docs/plugins/";
 static LIVE_STAGING: parking_lot::Mutex<BTreeSet<PathBuf>> =
     parking_lot::Mutex::new(BTreeSet::new());
 
@@ -557,20 +559,34 @@ pub(crate) fn recover_stale_staging() -> Result<()> {
     recover_staging(&root)
 }
 
+/// A plugin change refused by the fence of an earlier command.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}; {steps}", steps = RECOVERY_STEPS)]
+struct RecoveryPending(String);
+
+/// Whether `error` leaves plugin changes fenced until someone clears the recovery evidence.
+pub fn is_fenced(error: &anyhow::Error) -> bool {
+    error.is::<super::execution::RecoveryRequired>() || error.is::<RecoveryPending>()
+}
+
 pub fn check_recovery_evidence() -> Result<()> {
     recover_stale_staging()?;
     check_recovery_evidence_inner(true)
 }
 
+fn check_not_fenced_by_this_process(root: &Path) -> Result<()> {
+    let state = RECOVERY_STATE.lock();
+    if state.unknown_root || state.roots.contains(root) {
+        return Err(
+            RecoveryPending("plugin recovery is required in this Daemon process".into()).into(),
+        );
+    }
+    Ok(())
+}
+
 fn check_recovery_evidence_inner(allow_live_staging: bool) -> Result<()> {
     let root = crate::session::get_app_dir()?;
-    let required = {
-        let state = RECOVERY_STATE.lock();
-        state.unknown_root || state.roots.contains(&root)
-    };
-    if required {
-        bail!("plugin recovery is required in this Daemon process; stop the Daemon, verify owned commands have exited and restore the installation before restarting");
-    }
+    check_not_fenced_by_this_process(&root)?;
     let live = LIVE_STAGING.lock();
     for name in [RECOVERY_MARKER, STAGING_MARKER, publication::MARKER] {
         let evidence = root.join(name);
@@ -578,7 +594,13 @@ fn check_recovery_evidence_inner(allow_live_staging: bool) -> Result<()> {
             continue;
         }
         match std::fs::symlink_metadata(&evidence) {
-            Ok(_) => bail!("plugin recovery evidence exists at {}; stop the Daemon, verify owned commands have exited and restore the installation before removing this file, then restart the Daemon", evidence.display()),
+            Ok(_) => {
+                return Err(RecoveryPending(format!(
+                    "plugin recovery evidence exists at {}",
+                    evidence.display()
+                ))
+                .into())
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error).context("checking plugin recovery evidence"),
         }
@@ -618,15 +640,22 @@ pub fn begin_operation() -> Result<Arc<StorageFlock>> {
     fetch::test_gate::reach(&root, "operation-admission");
     let lock = crate::session::try_acquire_storage_flock(&root, OPERATION_LOCK)
         .context("acquiring plugin operation lock")?
-        .map(Arc::new)
-        .ok_or_else(|| {
-            anyhow!("another plugin operation is running; inspect its outcome before retrying")
-        })?;
-    publication::recover(&root).context("recovering interrupted plugin publication")?;
+        .map(Arc::new);
+    // An operation that ended in recovery keeps the lock, so it must not read as a running one.
+    check_not_fenced_by_this_process(&root)?;
+    let Some(lock) = lock else {
+        // Another process can hold the lock for the same reason.
+        if std::fs::symlink_metadata(root.join(RECOVERY_MARKER)).is_ok() {
+            return Err(RecoveryPending("plugin recovery is required".into()).into());
+        }
+        bail!("another plugin operation is running; inspect its outcome before retrying");
+    };
+    let pending = |marker| RecoveryPending(format!("cannot recover from {marker}"));
+    publication::recover(&root).map_err(|error| error.context(pending(publication::MARKER)))?;
     if !LIVE_STAGING.lock().contains(&root.join(STAGING_MARKER))
         && std::fs::symlink_metadata(root.join(STAGING_MARKER)).is_ok()
     {
-        recover_staging(&root).context("recovering abandoned plugin staging")?;
+        recover_staging(&root).map_err(|error| error.context(pending(STAGING_MARKER)))?;
     }
     check_recovery_evidence_inner(false)?;
     Ok(lock)
@@ -926,6 +955,7 @@ struct PreparedInstall {
     capabilities: Vec<String>,
     manifest_hash: String,
     env_policy: Option<String>,
+    takeover_policy: Option<String>,
     fingerprint: String,
     validation: ValidationState,
 }
@@ -978,11 +1008,14 @@ async fn prepare_install(
             &id,
             &fetched.manifest.agent_integrations,
         );
+        let takeover_policy =
+            super::agent_integration::TakeoverPolicy::for_manifest(&fetched.manifest).digest();
         let fingerprint = fingerprint(
             &fetched.tree_hash,
             fetched.asset_sha256.as_deref(),
             trust,
             env_policy.as_deref(),
+            takeover_policy.as_deref(),
         );
         let persisted_source = persisted_source(&resolved.source, input);
         let validation = install_validation(featured_verified, dev, &persisted_source);
@@ -998,6 +1031,7 @@ async fn prepare_install(
             capabilities,
             manifest_hash,
             env_policy,
+            takeover_policy,
             fingerprint,
             validation,
         })
@@ -1141,10 +1175,14 @@ fn settle_install(
         persist_install(
             &p.persisted_source,
             &p.id,
-            &p.capabilities,
-            &p.manifest_hash,
-            p.env_policy.clone(),
-            super::run_files::read(final_dir, &p.fetched.manifest)?,
+            CapabilityGrant {
+                manifest_hash: p.manifest_hash.clone(),
+                capabilities: p.capabilities.clone(),
+                env_policy: p.env_policy.clone(),
+                run_files: super::run_files::read(final_dir, &p.fetched.manifest)?,
+                takeover_policy: p.takeover_policy.clone(),
+                granted_at: crate::time::Timestamp::now(),
+            },
             p.dev,
         )?;
         write_lock(
@@ -1308,6 +1346,7 @@ struct Prepared {
     capabilities: Vec<String>,
     manifest_hash: String,
     env_policy: Option<String>,
+    takeover_policy: Option<String>,
     fingerprint: String,
     prior_fingerprint: Option<String>,
     prior_requested_ref: Option<String>,
@@ -1398,18 +1437,24 @@ fn escape_acp(acp: &mut AcpDeclaration) {
     acp.profile.initial_mode = acp.profile.initial_mode.as_deref().map(esc);
 }
 
-/// Binds a confirmation to the package and to the inherited env policy it was shown with.
+/// Binds a confirmation to the package and the effective host policy shown with it.
 fn fingerprint(
     tree_hash: &str,
     asset_sha256: Option<&str>,
     trust: &str,
     env_policy: Option<&str>,
+    takeover_policy: Option<&str>,
 ) -> String {
-    format!(
+    let mut value = format!(
         "{tree_hash}|{}|{trust}|{}",
         asset_sha256.unwrap_or(""),
         env_policy.unwrap_or("")
-    )
+    );
+    if let Some(policy) = takeover_policy {
+        value.push('|');
+        value.push_str(policy);
+    }
+    value
 }
 
 pub(super) fn installed_manifest(id: &str) -> Option<(PluginManifest, String)> {
@@ -1524,6 +1569,11 @@ async fn prepare_update(
             id,
             &fetched.manifest.agent_integrations,
         );
+        let takeover_policy =
+            super::agent_integration::TakeoverPolicy::for_manifest(&fetched.manifest).digest();
+        let prior_takeover_policy = installed.as_ref().and_then(|(manifest, _)| {
+            super::agent_integration::TakeoverPolicy::for_manifest(manifest).digest()
+        });
         let prior_fingerprint = prior_locked.map(|l| {
             let prior_policy = installed.as_ref().and_then(|(manifest, _)| {
                 super::agent_integration::inherited_env_policy(id, &manifest.agent_integrations)
@@ -1533,6 +1583,7 @@ async fn prepare_update(
                 l.asset_sha256.as_deref(),
                 &l.trust,
                 prior_policy.as_deref(),
+                prior_takeover_policy.as_deref(),
             )
         });
         let mut fingerprint = fingerprint(
@@ -1540,6 +1591,7 @@ async fn prepare_update(
             fetched.asset_sha256.as_deref(),
             trust,
             env_policy.as_deref(),
+            takeover_policy.as_deref(),
         );
         // An edit after the preview needs a new one, which names the files it would discard.
         if !replaced_files.is_empty() {
@@ -1618,6 +1670,7 @@ async fn prepare_update(
             capabilities,
             manifest_hash,
             env_policy,
+            takeover_policy,
             fingerprint,
             prior_fingerprint,
             prior_requested_ref,
@@ -1769,6 +1822,7 @@ async fn update_with_consent(id: &str, mode: ConsentMode) -> Result<UpdateOutcom
                     capabilities: prepared.capabilities.clone(),
                     env_policy: prepared.env_policy.clone(),
                     run_files: Default::default(),
+                    takeover_policy: prepared.takeover_policy.clone(),
                     granted_at: crate::time::Timestamp::now(),
                 })
             } else {
@@ -1780,6 +1834,7 @@ async fn update_with_consent(id: &str, mode: ConsentMode) -> Result<UpdateOutcom
                 capabilities: vec![],
                 env_policy: prepared.env_policy.clone(),
                 run_files: Default::default(),
+                takeover_policy: prepared.takeover_policy.clone(),
                 granted_at: crate::time::Timestamp::now(),
             })
         } else {
@@ -1788,6 +1843,7 @@ async fn update_with_consent(id: &str, mode: ConsentMode) -> Result<UpdateOutcom
                 capabilities: g.capabilities,
                 env_policy: prepared.env_policy.clone(),
                 run_files: Default::default(),
+                takeover_policy: prepared.takeover_policy.clone(),
                 granted_at: g.granted_at,
             })
         })
@@ -1948,6 +2004,7 @@ pub async fn apply_update(
         capabilities: prepared.capabilities.clone(),
         env_policy: prepared.env_policy.clone(),
         run_files: Default::default(),
+        takeover_policy: prepared.takeover_policy.clone(),
         granted_at: crate::time::Timestamp::now(),
     });
     let node_env = apply_node_env(&prepared.fetched.manifest).await;
@@ -1976,32 +2033,22 @@ pub struct ReapproveConsent {
     pub capabilities: Vec<String>,
     pub ui: Vec<UiView>,
     pub agent_integrations: Vec<AgentIntegrationContribution>,
-    pub manifest_hash: String,
-    pub run_files: super::run_files::RunFiles,
+    pub fingerprint: String,
     /// Files the plugin runs that differ from the last approval.
     pub changed_files: Vec<String>,
 }
 
 pub fn reapprove_consent(id: &str) -> Result<ReapproveConsent> {
+    reapproval(id).map(|(consent, _)| consent)
+}
+
+fn reapproval(id: &str) -> Result<(ReapproveConsent, CapabilityGrant)> {
     let registry = super::registry();
     let plugin = registry
         .get(id)
         .ok_or_else(|| anyhow!("unknown plugin {id:?}; see `aoe plugin list`"))?;
     if plugin.builtin() {
         bail!("{id} is a builtin plugin; it is always granted");
-    }
-    let unknown: Vec<&str> = plugin
-        .manifest
-        .capabilities
-        .iter()
-        .filter(|c| !c.is_known())
-        .map(|c| c.as_str())
-        .collect();
-    if !unknown.is_empty() {
-        bail!(
-            "plugin requests capabilities this host does not support: {}; upgrade aoe",
-            unknown.join(", ")
-        );
     }
     let run_files = match &plugin.dir {
         Some(dir) => super::run_files::read(dir, &plugin.manifest)
@@ -2014,36 +2061,46 @@ pub fn reapprove_consent(id: &str) -> Result<ReapproveConsent> {
         .and_then(|p| Some(p.grant.as_ref()?.run_files.clone()))
         .unwrap_or_default();
     let changed_files = super::run_files::changed(&approved, &run_files);
-    Ok(ReapproveConsent {
+    let grant = CapabilityGrant {
+        manifest_hash: plugin.manifest_hash.clone(),
+        capabilities: capability_strings(&plugin.manifest)?,
+        env_policy: super::agent_integration::inherited_env_policy(
+            id,
+            &plugin.manifest.agent_integrations,
+        ),
+        run_files,
+        takeover_policy: super::agent_integration::TakeoverPolicy::for_manifest(&plugin.manifest)
+            .digest(),
+        granted_at: crate::time::Timestamp::now(),
+    };
+    let policy = fingerprint(
+        &grant.manifest_hash,
+        None,
+        plugin.validation.as_str(),
+        grant.env_policy.as_deref(),
+        grant.takeover_policy.as_deref(),
+    );
+    let files = PluginManifest::hash_bytes(format!("{:?}", grant.run_files).as_bytes());
+    let consent = ReapproveConsent {
         id: id.to_string(),
         version: plugin.manifest.version.clone(),
         validation: plugin.validation.as_str().to_string(),
-        capabilities: plugin
-            .manifest
-            .capabilities
-            .iter()
-            .map(|c| c.as_str().to_string())
-            .collect(),
+        capabilities: grant.capabilities.clone(),
         ui: ui_views(&plugin.manifest.ui),
         agent_integrations: disclosure_integrations(id, &plugin.manifest.agent_integrations),
-        manifest_hash: plugin.manifest_hash.clone(),
-        run_files,
+        fingerprint: format!("{policy}|{files}"),
         changed_files,
-    })
+    };
+    Ok((consent, grant))
 }
 
-/// Approves what `shown` disclosed, unless the plugin changed since.
-pub fn approve_installed(shown: &ReapproveConsent) -> Result<()> {
-    let id = shown.id.as_str();
+pub fn approve_installed(id: &str, expected_fingerprint: &str) -> Result<()> {
     let _operation = begin_operation()?;
     super::reload_registry();
-    let consent = reapprove_consent(id)?;
-    if consent.manifest_hash != shown.manifest_hash || consent.run_files != shown.run_files {
-        bail!("{id} changed on disk since its disclosure was shown; review it again");
+    let (consent, grant) = reapproval(id)?;
+    if consent.fingerprint != expected_fingerprint {
+        bail!("{id} or its effective approval policy changed since disclosure; review it again");
     }
-    let env_policy = super::registry().get(id).and_then(|plugin| {
-        super::agent_integration::inherited_env_policy(id, &plugin.manifest.agent_integrations)
-    });
     update_config(|config| {
         let Some(entry) = config.plugins.get_mut(id) else {
             bail!("{id} is not an installed external plugin");
@@ -2051,13 +2108,7 @@ pub fn approve_installed(shown: &ReapproveConsent) -> Result<()> {
         if entry.source.is_none() {
             bail!("{id} is not an installed external plugin");
         }
-        entry.grant = Some(CapabilityGrant {
-            manifest_hash: consent.manifest_hash.clone(),
-            capabilities: consent.capabilities.clone(),
-            env_policy: env_policy.clone(),
-            run_files: consent.run_files.clone(),
-            granted_at: crate::time::Timestamp::now(),
-        });
+        entry.grant = Some(grant);
         Ok(())
     })??;
     super::reload_registry();
@@ -3106,15 +3157,7 @@ fn persisted_source(source: &PluginSource, input: &str) -> String {
     }
 }
 
-fn persist_install(
-    source: &str,
-    id: &str,
-    capabilities: &[String],
-    manifest_hash: &str,
-    env_policy: Option<String>,
-    run_files: super::run_files::RunFiles,
-    dev: bool,
-) -> Result<()> {
+fn persist_install(source: &str, id: &str, grant: CapabilityGrant, dev: bool) -> Result<()> {
     update_config(|config| {
         let entry = config
             .plugins
@@ -3122,13 +3165,7 @@ fn persist_install(
             .or_insert_with(PluginConfig::default);
         entry.source = Some(source.to_string());
         entry.dev = dev;
-        entry.grant = Some(CapabilityGrant {
-            manifest_hash: manifest_hash.to_string(),
-            capabilities: capabilities.to_vec(),
-            env_policy,
-            run_files,
-            granted_at: crate::time::Timestamp::now(),
-        });
+        entry.grant = Some(grant);
     })
 }
 
@@ -3215,6 +3252,7 @@ pub mod publication_crash {
                     capabilities: Vec::new(),
                     manifest_hash,
                     env_policy: None,
+                    takeover_policy: None,
                     fingerprint: String::new(),
                     validation: install_validation(false, false, PUBLICATION_SOURCE),
                 };
@@ -3225,10 +3263,14 @@ pub mod publication_crash {
                 persist_install(
                     PUBLICATION_SOURCE,
                     PUBLICATION_ID,
-                    &[],
-                    "old",
-                    None,
-                    Default::default(),
+                    CapabilityGrant {
+                        manifest_hash: "old".into(),
+                        capabilities: Vec::new(),
+                        env_policy: None,
+                        run_files: Default::default(),
+                        takeover_policy: None,
+                        granted_at: crate::time::Timestamp::now(),
+                    },
                     false,
                 )
                 .unwrap();
@@ -4715,6 +4757,7 @@ mod tests {
             capabilities: approved.capabilities.clone(),
             env_policy: approved.env_policy.clone(),
             run_files: Default::default(),
+            takeover_policy: approved.takeover_policy.clone(),
             granted_at: crate::time::Timestamp::now(),
         };
         finish_update(approved, Some(grant), operation, provision)
@@ -4850,6 +4893,126 @@ mod tests {
     }
 
     #[test]
+    #[serial]
+    fn terminal_takeover_requires_reapproval_after_host_upgrade() {
+        const ID: &str = "aoe.antigravity-fallback";
+        let _reload = super::super::ReloadRegistryOnDrop;
+        let _home = isolate_app_dir();
+        let source = include_str!("../../assets/agents/antigravity.toml")
+            .replace("command = \"agy\"", "command = \"agy-next\"");
+        let hash = PluginManifest::hash_bytes(source.as_bytes());
+        let dir = super::super::plugins_dir().unwrap().join(ID);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("aoe-plugin.toml"), &source).unwrap();
+
+        let mut launch_only = PluginManifest::from_toml_str(&source).unwrap();
+        launch_only.agent_integrations[0].sandbox_mounts.clear();
+        let launch_policy =
+            super::super::agent_integration::TakeoverPolicy::for_manifest(&launch_only)
+                .digest()
+                .unwrap();
+        let selected = || {
+            super::super::agent_integration::declared_agent(
+                super::super::registry(),
+                "antigravity",
+                std::iter::empty(),
+            )
+        };
+        for takeover_policy in [None, Some(launch_policy.clone())] {
+            persist_install(
+                "local",
+                ID,
+                CapabilityGrant {
+                    manifest_hash: hash.clone(),
+                    capabilities: vec![],
+                    env_policy: None,
+                    run_files: Default::default(),
+                    takeover_policy,
+                    granted_at: crate::time::Timestamp::now(),
+                },
+                true,
+            )
+            .unwrap();
+            super::super::reload_registry();
+            assert!(super::super::registry().get(ID).unwrap().needs_reapproval());
+            assert!(selected().is_none());
+            assert_eq!(
+                crate::agents::get_agent("antigravity").unwrap().binary,
+                "agy"
+            );
+        }
+        let consent = reapprove_consent(ID).unwrap();
+        assert!(!consent.agent_integrations[0].sandbox_mounts.is_empty());
+        let stale = fingerprint(&hash, None, &consent.validation, None, Some(&launch_policy));
+        assert!(approve_installed(ID, &stale).is_err());
+        approve_installed(ID, &consent.fingerprint).unwrap();
+        super::super::reload_registry();
+        assert_eq!(
+            selected().unwrap().contribution().command.as_deref(),
+            Some("agy-next")
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn acp_only_takeover_requires_reapproval_after_host_upgrade() {
+        const ID: &str = "aoe.antigravity-acp";
+        let _reload = super::super::ReloadRegistryOnDrop;
+        let _home = isolate_app_dir();
+        let source = r#"
+id = "aoe.antigravity-acp"
+name = "Antigravity ACP test"
+version = "1.0.0"
+api_version = 37
+capabilities = ["acp.agent.provide"]
+[[agent_integrations]]
+tool = "antigravity"
+[agent_integrations.acp]
+id = "antigravity"
+display_name = "Antigravity ACP test"
+failure_policy = "refuse"
+[agent_integrations.acp.proxy]
+command = "bin/proxy"
+protocol_version = 2
+primitive_schema_version = 3
+"#;
+        let dir = super::super::plugins_dir().unwrap().join(ID);
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        std::fs::write(dir.join("bin/proxy"), "").unwrap();
+        std::fs::write(dir.join("aoe-plugin.toml"), source).unwrap();
+        persist_install(
+            "local",
+            ID,
+            CapabilityGrant {
+                manifest_hash: PluginManifest::hash_bytes(source.as_bytes()),
+                capabilities: vec!["acp.agent.provide".into()],
+                env_policy: None,
+                run_files: super::super::run_files::read(
+                    &dir,
+                    &PluginManifest::from_toml_str(source).unwrap(),
+                )
+                .unwrap(),
+                takeover_policy: None,
+                granted_at: crate::time::Timestamp::now(),
+            },
+            true,
+        )
+        .unwrap();
+        let available = || {
+            crate::acp::AgentRegistry::with_snapshot(&super::super::registry())
+                .get("antigravity")
+                .is_some()
+        };
+        super::super::reload_registry();
+        assert!(!available());
+        // Not an edit, so it does not refuse the bundled agent's sessions.
+        assert_eq!(super::super::registry().edited().count(), 0);
+        let consent = reapprove_consent(ID).unwrap();
+        approve_installed(ID, &consent.fingerprint).unwrap();
+        assert!(available());
+    }
+
+    #[test]
     fn grant_is_bound_to_the_inherited_env_of_a_takeover() {
         use super::super::agent_integration::{inherited_env_digest, inherited_env_policy};
         let mut inheriting = acp_integration();
@@ -4867,6 +5030,7 @@ mod tests {
             capabilities: vec![],
             env_policy,
             run_files: Default::default(),
+            takeover_policy: None,
             granted_at: crate::time::Timestamp::now(),
         };
         let covers = |g: &CapabilityGrant, m: &PluginManifest| {
@@ -4899,8 +5063,8 @@ mod tests {
     #[serial]
     async fn confirmation_is_bound_to_the_previewed_env_policy() {
         assert_ne!(
-            fingerprint("t", None, "dev", None),
-            fingerprint("t", None, "dev", Some("sha256:a"))
+            fingerprint("t", None, "dev", None, None),
+            fingerprint("t", None, "dev", Some("sha256:a"), None)
         );
 
         let _reload = super::super::ReloadRegistryOnDrop;
@@ -5026,6 +5190,41 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn removing_a_takeover_is_a_safe_update() {
+        let _reload = super::super::ReloadRegistryOnDrop;
+        let _home = isolate_app_dir();
+        let path = tempfile::tempdir().unwrap();
+        let manifest_path = path.path().join("aoe-plugin.toml");
+        let source = include_str!("../../assets/agents/antigravity.toml");
+        std::fs::write(&manifest_path, source).unwrap();
+        install(path.path().to_str().unwrap(), true, true)
+            .await
+            .unwrap();
+        let (header, _) = source.split_once("[[agent_integrations]]").unwrap();
+        std::fs::write(&manifest_path, header.replace("1.0.0", "1.1.0")).unwrap();
+
+        assert!(matches!(
+            preview_update("aoe.antigravity-fallback", true)
+                .await
+                .unwrap(),
+            UpdatePreview::SafeUpdate { .. }
+        ));
+        apply_update(
+            "aoe.antigravity-fallback",
+            None,
+            true,
+            OperationLog::Inherit,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            crate::agents::get_agent("antigravity").unwrap().binary,
+            "agy"
+        );
     }
 
     #[test]
@@ -5266,6 +5465,12 @@ mod tests {
                 .to_string()
                 .contains("another plugin operation is running"));
         }
+        // The holder can be another process whose operation ended in recovery.
+        let marker = crate::session::get_app_dir().unwrap().join(RECOVERY_MARKER);
+        std::fs::write(marker, "unproven").unwrap();
+        assert!(is_fenced(
+            &preview_install("/missing", false).await.unwrap_err()
+        ));
     }
 
     #[tokio::test]

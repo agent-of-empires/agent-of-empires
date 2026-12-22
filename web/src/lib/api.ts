@@ -3878,7 +3878,7 @@ export async function setSessionIgnored(id: string, ignored: boolean): Promise<S
   }
 }
 
-/** Hide or unhide a Session in the Hidden section. Placement only: it still runs, notifies and takes sends. */
+/** Hide or unhide a Session in the Hidden section. It still runs and takes sends, but goes quiet (CONTEXT.md **Hidden**). */
 export async function setSessionHidden(id: string, hidden: boolean): Promise<SessionResponse | null> {
   try {
     return await sessionUpdate(id, "hidden", jsonInit("PATCH", { hidden }));

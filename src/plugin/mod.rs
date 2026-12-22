@@ -352,6 +352,7 @@ command = {command}
                     capabilities: capabilities.iter().map(|c| c.to_string()).collect(),
                     env_policy: None,
                     run_files: run_files.clone(),
+                    takeover_policy: None,
                     granted_at: crate::time::Timestamp::now(),
                 }),
                 ..PluginConfig::default()

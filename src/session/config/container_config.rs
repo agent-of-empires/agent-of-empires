@@ -163,15 +163,48 @@ struct CredentialResidue {
     /// Keychain credentials seed the existing shared OAuth-token mount.
     keychain_credential: Option<(&'static str, &'static str)>,
     shared_credential_files: &'static [&'static str],
+    private_seed_files: &'static [&'static str],
     login: Option<&'static AgentLogin>,
 }
 
-const CREDENTIAL_RESIDUE: &[CredentialResidue] = &[CredentialResidue {
-    tool_name: "claude",
-    keychain_credential: Some(("Claude Code-credentials", ".credentials.json")),
-    shared_credential_files: &[".credentials.json"],
-    login: Some(&claude::LOGIN),
-}];
+impl CredentialResidue {
+    fn for_tool(tool: &str) -> Option<&'static Self> {
+        CREDENTIAL_RESIDUE.iter().find(|row| row.tool_name == tool)
+    }
+
+    fn apply(&self, mount: &mut AgentConfigMount) {
+        mount.keychain_credential = self.keychain_credential;
+        mount.shared_credential_files = self.shared_credential_files;
+        mount.login = self.login;
+        mount.copy_files.extend(
+            self.private_seed_files
+                .iter()
+                .map(|file| (*file).to_owned()),
+        );
+        mount.preserve_files.extend(
+            self.private_seed_files
+                .iter()
+                .map(|file| (*file).to_owned()),
+        );
+    }
+}
+
+const CREDENTIAL_RESIDUE: &[CredentialResidue] = &[
+    CredentialResidue {
+        tool_name: "claude",
+        keychain_credential: Some(("Claude Code-credentials", ".credentials.json")),
+        shared_credential_files: &[".credentials.json"],
+        private_seed_files: &[],
+        login: Some(&claude::LOGIN),
+    },
+    CredentialResidue {
+        tool_name: "antigravity",
+        keychain_credential: None,
+        shared_credential_files: &[],
+        private_seed_files: &["antigravity-oauth-token"],
+        login: None,
+    },
+];
 
 static MOUNT_REGISTRY: LazyLock<Vec<AgentConfigMount>> = LazyLock::new(|| {
     let mut rows: Vec<AgentConfigMount> = crate::plugin::bundled_agents::sandbox_mounts()
@@ -179,13 +212,8 @@ static MOUNT_REGISTRY: LazyLock<Vec<AgentConfigMount>> = LazyLock::new(|| {
         .chain(BUILTIN_MOUNTS.iter().map(AgentConfigMount::from))
         .collect();
     for row in &mut rows {
-        if let Some(residue) = CREDENTIAL_RESIDUE
-            .iter()
-            .find(|residue| residue.tool_name == row.tool_name)
-        {
-            row.keychain_credential = residue.keychain_credential;
-            row.shared_credential_files = residue.shared_credential_files;
-            row.login = residue.login;
+        if let Some(residue) = CredentialResidue::for_tool(row.tool_name) {
+            residue.apply(row);
         }
     }
     rows
@@ -245,9 +273,24 @@ fn pinned_declared_rows(entry: &Declaration) -> Option<Vec<AgentConfigMount>> {
         {
             return None;
         }
+        let residue = CredentialResidue::for_tool(pinned.tool_name);
+        // Keep private credential seed sources and native-state exclusions host-owned.
+        if residue.is_some_and(|row| !row.private_seed_files.is_empty())
+            && [
+                (&row.copy_files, &pinned.copy_files),
+                (&row.copy_dirs, &pinned.copy_dirs),
+                (&row.follow_imports_in, &pinned.follow_imports_in),
+                (&row.native_state, &pinned.native_state_paths),
+            ]
+            .into_iter()
+            .any(|(declared, allowed)| declared.iter().any(|name| !allowed.contains(name)))
+        {
+            return None;
+        }
         let owned_name = |name: &str| {
             let is = |owned: &str| owned.eq_ignore_ascii_case(name);
-            pinned.shared_credential_files.iter().any(|f| is(f))
+            residue.is_some_and(|row| row.private_seed_files.iter().any(|file| is(file)))
+                || pinned.shared_credential_files.iter().any(|f| is(f))
                 || pinned.keychain_credential.is_some_and(|(_, file)| is(file))
                 || pinned.credential_pairs.iter().any(|(a, b)| is(a) || is(b))
                 || pinned.sqlite_seed_files.iter().any(|f| is(f))
@@ -273,10 +316,10 @@ fn pinned_declared_rows(entry: &Declaration) -> Option<Vec<AgentConfigMount>> {
                 mount.host_process_markers.push(marker.clone());
             }
         }
+        if let Some(residue) = residue {
+            residue.apply(&mut mount);
+        }
         declared_rows.push(AgentConfigMount {
-            keychain_credential: pinned.keychain_credential,
-            shared_credential_files: pinned.shared_credential_files,
-            login: pinned.login,
             seed_files: pinned.seed_files,
             credential_pairs: pinned.credential_pairs,
             sqlite_seed_files: pinned.sqlite_seed_files,
@@ -661,41 +704,6 @@ const BUILTIN_MOUNTS: &[BuiltinMount] = &[
         credential_pairs: &[],
         sqlite_seed_files: &[],
         native_state_paths: &["sessions", "tmp", "cache", "history"],
-        host_process_markers: &[],
-        follow_imports_in: &[],
-        retains_native_resume: false,
-    },
-    BuiltinMount {
-        tool_name: "antigravity",
-        host_rel: ".gemini/antigravity-cli",
-        container_suffix: ".gemini/antigravity-cli",
-        config_dir_env_var: None,
-        copy_files: &[
-            "antigravity-oauth-token",
-            "settings.json",
-            "keybindings.json",
-            "hooks.json",
-            "mcp_config.json",
-            "skills.json",
-            "plugins.json",
-        ],
-        seed_files: &[],
-        copy_dirs: &["plugins"],
-        preserve_files: &["antigravity-oauth-token"],
-        credential_pairs: &[],
-        sqlite_seed_files: &[],
-        native_state_paths: &[
-            "conversation_summaries.db*",
-            "jetbox_summaries.pb",
-            "jetbox_summaries_proto.pb",
-            "jetski_state.pbtxt",
-            "history.jsonl",
-            "conversations",
-            "cascade",
-            "brain",
-            "cache",
-            "logs",
-        ],
         host_process_markers: &[],
         follow_imports_in: &[],
         retains_native_resume: false,
@@ -1839,10 +1847,21 @@ fn seed_sandbox_dir_from(
         }
     }
 
-    for &(filename, content) in &mount.home_seed_files {
-        let path = sandbox_dir.join(filename);
-        if !path.exists() {
-            std::fs::write(&path, content)?;
+    if !mount.home_seed_files.is_empty() {
+        let output = crate::session::anchored_fs::AnchoredDir::open(&sandbox_dir)?;
+        for &(filename, content) in &mount.home_seed_files {
+            use std::os::unix::fs::PermissionsExt;
+            let path = Path::new(filename);
+            if output.entry_stat(path)?.is_some() {
+                continue;
+            }
+            output.publish_file(
+                path,
+                &mut content.as_bytes(),
+                std::fs::Permissions::from_mode(0o600),
+                false,
+                None,
+            )?;
         }
     }
 
@@ -3522,6 +3541,15 @@ pub(crate) fn planned_workspace_mounts(
     Ok((planned, working_dir))
 }
 
+fn home_seed_mountable(
+    store: &crate::session::anchored_fs::AnchoredDir,
+    filename: &str,
+) -> Result<bool> {
+    Ok(store
+        .entry_stat(Path::new(filename))?
+        .is_some_and(|stat| stat.st_mode & libc::S_IFMT == libc::S_IFREG && stat.st_nlink == 1))
+}
+
 /// Build a sandboxed container config with the selected profile's overrides.
 /// An empty profile uses the configured default.
 pub(crate) fn build_container_config(
@@ -3797,11 +3825,13 @@ pub(crate) fn build_container_config(
             read_only: false,
         });
 
-        // Home-level seed files are mounted as individual files at the container
-        // home directory (already written by prepare_sandbox_dir).
-        for &(filename, _) in &mount.home_seed_files {
-            let file_path = sandbox_dir.join(filename);
-            if file_path.exists() {
+        if !mount.home_seed_files.is_empty() {
+            let store = crate::session::anchored_fs::AnchoredDir::open(&sandbox_dir)?;
+            for &(filename, _) in &mount.home_seed_files {
+                if !home_seed_mountable(&store, filename)? {
+                    continue;
+                }
+                let file_path = sandbox_dir.join(filename);
                 volumes.push(VolumeMount {
                     host_path: file_path.to_string_lossy().to_string(),
                     container_path: format!("{}/{}", CONTAINER_HOME, filename),
@@ -7588,6 +7618,7 @@ sandbox = "pane_scoped"
                         capabilities: vec!["session.integration".into()],
                         env_policy: None,
                         run_files: Default::default(),
+                        takeover_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..crate::session::PluginConfig::default()
@@ -7709,6 +7740,53 @@ sandbox = "pane_scoped"
                 applies,
                 "{name}"
             );
+        }
+    }
+
+    #[test]
+    fn home_seed_mount_requires_a_private_regular_file() {
+        let temp = TempDir::new().unwrap();
+        let store = crate::session::anchored_fs::AnchoredDir::open(temp.path()).unwrap();
+        fs::write(temp.path().join("seed"), b"seed").unwrap();
+        assert!(home_seed_mountable(&store, "seed").unwrap());
+        std::os::unix::fs::symlink("seed", temp.path().join("alias")).unwrap();
+        assert!(!home_seed_mountable(&store, "alias").unwrap());
+        fs::hard_link(temp.path().join("seed"), temp.path().join("hard")).unwrap();
+        assert!(!home_seed_mountable(&store, "seed").unwrap());
+    }
+
+    #[test]
+    fn antigravity_takeover_keeps_the_private_credential_seed() {
+        let manifest = aoe_plugin_api::PluginManifest::from_toml_str(include_str!(
+            "../../../assets/agents/antigravity.toml"
+        ))
+        .unwrap();
+        let mut entry = manifest.agent_integrations.into_iter().next().unwrap();
+        let token = "antigravity-oauth-token".to_owned();
+        entry.sandbox_mounts[0].copy_files = vec!["settings.json".to_owned()];
+        assert!(sandbox_mounts_apply(&entry));
+        for declaration in [None, Some(&entry)] {
+            let mounts = launch_config_mounts(declaration);
+            let row = mounts
+                .iter()
+                .find(|row| row.tool_name == "antigravity")
+                .unwrap();
+            assert!(row.copy_files.contains(&token));
+            assert!(row.preserve_files.contains(&token));
+            assert!(!row.shared_credential_files.contains(&token.as_str()));
+        }
+
+        for rejected in [token.as_str(), "antigravity-*"] {
+            entry.sandbox_mounts[0]
+                .native_state
+                .push(rejected.to_owned());
+            assert!(!sandbox_mounts_apply(&entry));
+            entry.sandbox_mounts[0].native_state.pop();
+        }
+        for rejected in [token, "unlisted.json".to_owned()] {
+            entry.sandbox_mounts[0].copy_files.push(rejected);
+            assert!(!sandbox_mounts_apply(&entry));
+            entry.sandbox_mounts[0].copy_files.pop();
         }
     }
 

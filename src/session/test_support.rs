@@ -694,7 +694,11 @@ pub fn install_agent_plugin(id: &str, manifest: &str) {
     let dir = crate::plugin::plugins_dir().unwrap().join(id);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("aoe-plugin.toml"), manifest).unwrap();
-    let (capabilities, run_files) = aoe_plugin_api::PluginManifest::from_toml_str(manifest)
+    let parsed = aoe_plugin_api::PluginManifest::from_toml_str(manifest).ok();
+    let takeover_policy = parsed
+        .as_ref()
+        .and_then(crate::plugin::agent_integration::fixture_takeover_policy);
+    let (capabilities, run_files) = parsed
         .map(|parsed| {
             let capabilities = parsed.capabilities.iter();
             (
@@ -717,6 +721,7 @@ pub fn install_agent_plugin(id: &str, manifest: &str) {
                     capabilities,
                     env_policy: None,
                     run_files,
+                    takeover_policy,
                     granted_at: crate::time::Timestamp::now(),
                 }),
                 ..crate::session::PluginConfig::default()
