@@ -235,20 +235,24 @@ impl Instance {
             };
             // A plugin's absence report for the last launch's minted id; commit clears it.
             // It covers only that launch's store, so an unverifiable destination keeps resume, and
-            // a declaration that no longer preassigns resumes the id with its only flag.
-            let reported_unwritten = self.unwritten_pin.as_ref().is_some_and(|pin| {
-                pin.session_id == stored
-                    && self.active_execution.as_ref().is_some_and(|reported| {
-                        reported.launch_id == pin.launch_id
-                            && execution.is_some_and(|execution| {
-                                Self::execution_identity_matches(
-                                    &reported.binding,
-                                    &execution.binding,
-                                )
-                            })
-                    })
-                    && crate::plugin::agent_integration::declares_preassign(self)
+            // the launch's own declaration must still preassign, else the id resumes with its only flag.
+            let preassigns = execution.is_some_and(|execution| {
+                matches!(&execution.agent, super::execution::NativeAgent::Declared(declared)
+                    if declared.preassigns())
             });
+            let reported_unwritten = preassigns
+                && self.unwritten_pin.as_ref().is_some_and(|pin| {
+                    pin.session_id == stored
+                        && self.active_execution.as_ref().is_some_and(|reported| {
+                            reported.launch_id == pin.launch_id
+                                && execution.is_some_and(|execution| {
+                                    Self::execution_identity_matches(
+                                        &reported.binding,
+                                        &execution.binding,
+                                    )
+                                })
+                        })
+                });
             // An unwritten Claude pin can be created under the same ID. Uncertain reads preserve resume;
             // a container's store counts only when it is a host directory.
             let absent = backend == Some(crate::agents::SessionCaptureBackend::Claude)

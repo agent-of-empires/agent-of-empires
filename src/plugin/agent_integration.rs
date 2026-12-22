@@ -514,6 +514,15 @@ pub struct DeclaredAgent {
 }
 
 impl DeclaredAgent {
+    /// Whether the declaration mints the conversation id itself on a fresh launch.
+    pub(crate) fn preassigns(&self) -> bool {
+        self.contribution()
+            .launch
+            .as_ref()
+            .and_then(|launch| launch.capture.as_ref())
+            .is_some_and(|capture| capture.preassign)
+    }
+
     pub fn contribution(&self) -> &aoe_plugin_api::agent_integration::AgentIntegrationContribution {
         &self.registry.all()[self.plugin_index]
             .manifest
@@ -761,14 +770,9 @@ pub(crate) fn owns_capture(instance: &Instance, plugin: &str) -> bool {
 /// Whether the row's declared agent has the host mint its conversation id
 /// (`launch.capture.preassign`).
 pub(crate) fn declares_preassign(instance: &Instance) -> bool {
-    instance.declared_agent().is_some_and(|agent| {
-        agent
-            .contribution()
-            .launch
-            .as_ref()
-            .and_then(|launch| launch.capture.as_ref())
-            .is_some_and(|capture| capture.preassign)
-    })
+    instance
+        .declared_agent()
+        .is_some_and(|agent| agent.preassigns())
 }
 
 /// Whether `tool` can be launched, or only a featured plugin that is not installed provides it.
