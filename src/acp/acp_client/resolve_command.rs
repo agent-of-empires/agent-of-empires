@@ -134,6 +134,9 @@ pub fn derived_agent_cli_env(
 /// Every new process runs the adapter its plugin declares now, under the approval in force
 /// now; a running one keeps its lease.
 pub fn revalidate_plugin_adapter(config: &mut super::SpawnConfig) {
+    if config.spec.plugin_adapter.is_none() {
+        return;
+    }
     let registry = crate::acp::agent_registry::AgentRegistry::with_defaults();
     let Some(current) = registry.refresh_plugin_adapter(&mut config.spec) else {
         return;
