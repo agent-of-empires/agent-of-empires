@@ -51,17 +51,22 @@ export function PaneApprovals({ sessionId, approvals, readOnly, focusFallback }:
   };
 
   // A card leaves under the user twice: their own answer, or a row poll that stops
-  // publishing it. Removing the card that held focus drops focus to the body, which
-  // is the one case to continue from; a user who moved on keeps where they went.
+  // publishing it. Its focused button also goes when the card turns into Retry.
+  // Focus only continues from the body; a user who moved on keeps where they went.
   useEffect(() => {
     const tracked = focused.current;
-    if (!tracked || cards.current.has(tracked)) return;
-    focused.current = null;
+    if (!tracked) return;
     const active = document.activeElement;
     if (active && active !== document.body) return;
+    const card = cards.current.get(tracked);
+    if (card) {
+      card.querySelector<HTMLElement>("button:not([disabled])")?.focus();
+      return;
+    }
+    focused.current = null;
     const next = container.current?.querySelector<HTMLElement>("button:not([disabled])");
     (next ?? focusFallback?.current)?.focus();
-  }, [approvals, answered, focusFallback]);
+  }, [approvals, answered, accepted, inflight, focusFallback]);
 
   if (pending.length === 0) return null;
 

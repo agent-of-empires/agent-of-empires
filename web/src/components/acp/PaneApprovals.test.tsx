@@ -55,6 +55,38 @@ describe("PaneApprovals", () => {
     expect(screen.queryByTestId("pane-approval")).toBeNull();
   });
 
+  it("moves focus from the answer button to Retry after the broker accepts it", async () => {
+    fetchMock.mockResolvedValue(jsonResponse(204));
+    render(<PaneApprovals sessionId="s-1" approvals={[makeApproval()]} />);
+
+    const allow = screen.getByRole("button", { name: /Allow/ });
+    allow.focus();
+    fireEvent.click(allow);
+
+    const retry = await screen.findByRole("button", { name: /Retry Allow/ });
+    expect(document.activeElement).toBe(retry);
+  });
+
+  it("keeps focus elsewhere when the accepted card turns into Retry", async () => {
+    let release!: () => void;
+    fetchMock.mockReturnValue(
+      new Promise<Response>((resolve) => {
+        release = () => resolve(jsonResponse(204));
+      }),
+    );
+    render(<PaneApprovals sessionId="s-1" approvals={[makeApproval()]} />);
+
+    fireEvent.click(screen.getByRole("button", { name: /Allow/ }));
+    const elsewhere = document.createElement("button");
+    document.body.appendChild(elsewhere);
+    elsewhere.focus();
+    release();
+
+    await screen.findByRole("button", { name: /Retry Allow/ });
+    expect(document.activeElement).toBe(elsewhere);
+    elsewhere.remove();
+  });
+
   it("sends Deny and leaves the other pending card alone", async () => {
     fetchMock.mockResolvedValue(jsonResponse(204));
     render(
