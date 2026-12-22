@@ -95,15 +95,18 @@ export function usePageSpeech({
       // Said here, since a start taken back at once leaves nothing to render.
       if (!ended) send.current({ id, state: "cancelled", text: "", settled: 0 });
     };
+    const mayRecord = () => {
+      if (unseen.current) throw new BridgeRefusal("failed", "The page is hidden.");
+      if (latest.current.setupOpen)
+        throw new BridgeRefusal("busy", "The dashboard's form for a Speech server is open.");
+      if ((run.current !== null && !failed.current) || latest.current.running() || microphoneInUse())
+        throw new BridgeRefusal("busy", "A recording is already running.");
+    };
     return {
       start: (words: string[]) => {
         // The bridge checks the installed plugin; this document may be an older one.
         if (!allowed.current) throw new BridgeRefusal("capability_denied", "Reload the page to dictate.");
-        if (unseen.current) throw new BridgeRefusal("failed", "The page is hidden.");
-        if (latest.current.setupOpen)
-          throw new BridgeRefusal("busy", "The dashboard's form for a Speech server is open.");
-        if ((run.current !== null && !failed.current) || latest.current.running() || microphoneInUse())
-          throw new BridgeRefusal("busy", "A recording is already running.");
+        mayRecord();
         heard.current = "";
         run.current = lastId += 1;
         failed.current = null;
@@ -123,6 +126,7 @@ export function usePageSpeech({
         if (id !== run.current || latest.current.running() || !latest.current.problem?.retry) {
           throw new BridgeRefusal("failed", "There is no recording to try again.");
         }
+        if (latest.current.problem.anew) mayRecord();
         failed.current = null;
         latest.current.retry();
       },
