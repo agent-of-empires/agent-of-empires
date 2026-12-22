@@ -147,6 +147,24 @@ fn a_shift_press_a_drag_and_a_moved_selection_do_not_focus() {
 
 #[test]
 #[serial]
+fn a_click_does_not_drop_a_message_waiting_for_its_pane() {
+    let (mut env, _cache) = running_split(ViewMode::Structured);
+    let view = &mut env.view;
+    let _sent = view.session_feed.capture_request_driver_for_test();
+    let id = view.selected_session.clone().unwrap();
+    view.prepare_send_target(&id, LiveSendTarget::Agent, "hello".into(), None)
+        .unwrap();
+    for lower in [false, true] {
+        let cell = cell_in(view, lower);
+        assert!(!press(view, KeyModifiers::NONE, cell));
+        assert!(!view.focus_pressed_pane(cell.0, cell.1));
+    }
+    assert!(view.send_drafts.is_empty());
+    assert!(view.pending_native_attachment.is_some());
+}
+
+#[test]
+#[serial]
 fn input_typed_before_the_clicked_pane_is_ready_is_only_for_that_pane() {
     let clicked = || {
         let (mut env, cache) = running_split(ViewMode::Structured);

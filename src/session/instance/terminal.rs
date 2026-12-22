@@ -137,6 +137,15 @@ pub struct ToolLaunchUnavailable(pub String);
 #[error("The program in this pane has ended; nothing was started")]
 pub struct PaneNotRunning;
 
+/// Why a click may not have this pane. A tmux that did not answer is no proof that it ended.
+fn refuse_start(session_name: &str) -> anyhow::Error {
+    if crate::tmux::utils::pane_ended(session_name) {
+        PaneNotRunning.into()
+    } else {
+        anyhow::anyhow!("tmux did not answer")
+    }
+}
+
 impl Instance {
     pub fn acquire_auxiliary_locks_in(
         &mut self,
@@ -327,7 +336,7 @@ impl Instance {
         let session = self.terminal_tmux_session_indexed(index)?;
         let exists = session.exists_live();
         let is_new = !exists || session.is_pane_dead();
-        anyhow::ensure!(!(is_new && only_if_running), PaneNotRunning);
+        anyhow::ensure!(!(is_new && only_if_running), refuse_start(session.name()));
         if is_new {
             if exists {
                 session.kill()?;
@@ -432,7 +441,7 @@ impl Instance {
         if session.exists_live() && !session.is_pane_dead() {
             return Ok((session, false));
         }
-        anyhow::ensure!(!only_if_running, PaneNotRunning);
+        anyhow::ensure!(!only_if_running, refuse_start(session.name()));
         let generation =
             self.acquire_lifecycle_reservation(store, LifecycleOperation::Launch, None)?;
         let result = (|| {

@@ -5,6 +5,7 @@ use ratatui::layout::Position;
 
 use super::input::mouse_target;
 use super::live_send::{self, LiveSendTarget};
+use super::panes::PaneIntent;
 use super::plugin_pages::{PageIntent, PageKey};
 use super::{HomeView, ViewMode};
 use crate::plugin::ui_state::TerminalPageState;
@@ -35,6 +36,7 @@ impl HomeView {
             || self.suggestions_pane_shown()
             || !self.preview_outer_area.contains(cell)
             || !self.session_feed.native_interaction_available()
+            || self.sending_or_attaching()
         {
             return None;
         }
@@ -91,6 +93,19 @@ impl HomeView {
         let takes_input =
             cursor.is_none_or(|cursor| mouse_target(&cursor, view, col, row).is_some());
         (!focused && takes_input).then_some(target)
+    }
+
+    /// Whether a message or an attach waits for its pane. A click's own preparation would drop it.
+    fn sending_or_attaching(&self) -> bool {
+        self.pending_native_attachment
+            .as_ref()
+            .is_some_and(|pending| {
+                matches!(pending.intent, PaneIntent::Send { .. } | PaneIntent::Attach)
+            })
+            || self
+                .pending_plugin_page
+                .as_ref()
+                .is_some_and(|pending| pending.intent == PageIntent::Attach)
     }
 
     /// Follow the left button until its release. True for a press that may focus a pane, which
