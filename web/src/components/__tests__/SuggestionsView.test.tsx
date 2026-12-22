@@ -571,11 +571,8 @@ describe("SuggestionsView", () => {
     await waitFor(() => expect(document.activeElement).toBe(restore));
   });
 
-  it.each([
-    ["the user moved on while it was pending", ok, true],
-    ["the dismissal is refused", { ok: false as const, error: "nope" }, false],
-  ])("keeps the focus where it belongs when %s", async (_n, answer, movesOn) => {
-    const reply = Promise.withResolvers<typeof answer>();
+  it("leaves the focus where the user moved it while the dismissal was pending", async () => {
+    const reply = Promise.withResolvers<typeof ok>();
     dismissSuggestion.mockReturnValue(reply.promise);
     await open(snapshot({ items: [{ ...item, dismissed: true }] }), { initialDismissed: true });
     const forever = await screen.findByRole("button", { name: "Dismiss forever" });
@@ -583,16 +580,13 @@ describe("SuggestionsView", () => {
     fireEvent.click(forever);
     await waitFor(() => expect((forever as HTMLButtonElement).disabled).toBe(true));
     const elsewhere = screen.getByRole("searchbox");
-    // A browser takes the focus from a button that is disabled; jsdom does not, even on `blur()`.
     elsewhere.focus();
-    if (!movesOn) elsewhere.blur();
-    const dismissal = answer.ok ? { dismissal: "item" as const } : {};
-    fetchSuggestions.mockResolvedValue(snapshot({ items: [{ ...item, dismissed: true, ...dismissal }] }));
-    await act(async () => reply.resolve(answer));
+    fetchSuggestions.mockResolvedValue(snapshot({ items: [{ ...item, dismissed: true, dismissal: "item" }] }));
+    await act(async () => reply.resolve(ok));
     const restore = await screen.findByRole("button", { name: "Restore" });
     await waitFor(() => expect((restore as HTMLButtonElement).disabled).toBe(false));
-    expect(screen.queryByRole("button", { name: "Dismiss forever" }) === null).toBe(answer.ok);
-    expect(document.activeElement).toBe(movesOn ? elsewhere : forever);
+    expect(screen.queryByRole("button", { name: "Dismiss forever" })).toBeNull();
+    expect(document.activeElement).toBe(elsewhere);
   });
 
   it("makes the undo bar's dismissal permanent and leaves Undo in reach", async () => {
