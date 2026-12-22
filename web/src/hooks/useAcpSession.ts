@@ -93,7 +93,8 @@ export type PromptSendOutcome =
       message: string | null;
       reason: string;
     }
-  /** Its row is labelled unconfirmed: the Daemon may still run it, and a resend would be a new prompt. */
+  /** The Daemon may still run it, and a resend would be a new prompt: its row is labelled unconfirmed, or its removal
+   *  has no answer yet. */
   | { kind: "uncertain"; rowId: string; message: string | null };
 
 /** How a prompt's attachments show on its transcript row before the server's row replaces it. */
@@ -535,7 +536,8 @@ function postQueuedInOrder<T>(sessionId: string, task: (entry: QueuePosts) => Pr
 // Ids of the rows whose last enqueue got no usable answer.
 const failedPostIds = new Set<string>();
 
-type QueuePostResult = "confirmed" | "post_failed" | "edit_failed" | "deferred" | "cleared";
+/** "unresolved": it was removed while its POST was out, and nothing says yet whether it will still be sent. */
+type QueuePostResult = "confirmed" | "post_failed" | "edit_failed" | "deferred" | "cleared" | "unresolved";
 
 async function postQueuedRow(
   sessionId: string,
@@ -575,18 +577,20 @@ async function postQueuedRow(
     };
     const answer = await beforeDeadline(settled, REMOVAL_AFTER_POST_WAIT_MS);
     if (answer === undefined) {
-      // Not known yet: the removal goes on, and the sends behind this one no longer wait for it.
+      // The removal goes on, and the sends behind this one no longer wait for it.
       void settled.then((late) => {
         if (late !== "removed") return;
         drop();
         notifyQueueDrop(sessionId, [row.id]);
       });
-      return "confirmed";
+      return "unresolved";
     }
-    // With no row, a POST without an answer never landed or was removed; one that landed was delivered.
-    if (answer !== "removed" && (posted || answer !== "gone")) return "confirmed";
-    drop();
-    return "cleared";
+    if (answer === "removed") {
+      drop();
+      return "cleared";
+    }
+    // A POST that landed left its row queued when the removal failed; of one without an answer nothing is known.
+    return answer === "gone" || (posted && answer !== "unknown") ? "confirmed" : "unresolved";
   };
   if (saved === "unconfirmed" && entry.removed.has(row.id) && !posting.retired) return removeLate(false);
   if (saved === "refused" || saved === "unconfirmed") {
@@ -803,11 +807,12 @@ const REMOVAL_AFTER_POST_WAIT_MS = 2 * WRITE_RECEIPT_DEADLINE_MS;
 /**
  * The removal the user asked for while the POST was out. It is never withdrawn: one that got no
  * answer may still run, and without it the row would be delivered. It is sent again under the same token,
- * which repeats the answer of one that ran, until one takes the row or all have failed. After a refusal none
- * is sent, but one still open may take the row. The first stays open for a late answer; each later one ends when
- * the next is sent.
+ * which repeats the answer of one that ran, until one takes the row or all have failed with an answer. After a
+ * refusal none is sent; without an answer to the ones before it, that settles nothing. The first stays open for a
+ * late answer; each later one ends when the next is sent. "gone": the row was delivered. "unknown": it is not
+ * queued, and the Daemon cannot say why.
  */
-async function removeAfterPost(sessionId: string, id: string): Promise<RemovalAnswer> {
+async function removeAfterPost(sessionId: string, id: string): Promise<RemovalAnswer | "unknown"> {
   const removal = newRandomId();
   const requests: Promise<RemovalAnswer>[] = [];
   let open = 0;
@@ -823,8 +828,8 @@ async function removeAfterPost(sessionId: string, id: string): Promise<RemovalAn
     open -= 1;
     unanswered ||= answer === "unanswered";
     refused ||= answer === "refused";
-    // One without an answer may still run, so the others failing settles nothing while more can be sent.
-    if (tookRow(answer) || (open === 0 && (refused || !unanswered))) settle(answer);
+    // One without an answer may still run, so the others failing settles nothing.
+    if (tookRow(answer) || (open === 0 && !unanswered)) settle(answer);
   };
   let last: AbortController | undefined;
   for (let attempt = 0; ; attempt++) {
@@ -837,17 +842,19 @@ async function removeAfterPost(sessionId: string, id: string): Promise<RemovalAn
     const answer = (await beforeDeadline(settled, wait)) ?? (refused ? await settled : undefined);
     if (answer === undefined) continue;
     last?.abort();
-    if (answer === "gone" && attempt > 0) {
-      // A Daemon that does not know tokens says so when the first DELETE took the row.
-      return (await beforeDeadline(requests[0]!, WRITE_RECEIPT_DEADLINE_MS)) === "removed" ? "removed" : "gone";
-    }
-    return answer;
+    if (answer !== "gone") return answer;
+    // Delivered, or removed by an earlier DELETE or another tab: keep knows. The row is not queued, so nothing is withdrawn.
+    const kept = await withdrawRemovals(sessionId, id, [removal], new AbortController().signal);
+    if (kept && kept !== "unsupported" && !kept.queued) return kept.cleared ? "removed" : "gone";
+    const first = await beforeDeadline(requests[0]!, WRITE_RECEIPT_DEADLINE_MS);
+    return first === "removed" ? "removed" : "unknown";
   }
 }
 
 /**
  * Settles unanswered DELETEs by their own late answer or by keep, whichever is definite first.
- * "failed": the Daemon has no keep, and all of them ended without its word that one took the row.
+ * "failed": the Daemon has no keep, and it answered all of them without taking the row. With no keep, one that ended
+ * without an answer never settles: it may still run, and nothing can say that it did not.
  */
 async function settleUnanswered(
   sessionId: string,
@@ -860,7 +867,10 @@ async function settleUnanswered(
   const answered = requests.map((request) => request.then((answer) => (tookRow(answer) ? answer : never)));
   const kept = withdrawRemovals(sessionId, id, removals, stop.signal).then(async (row) => {
     if (row === undefined) return never;
-    if (row === "unsupported") return (await Promise.all(requests)).some(tookRow) ? never : "failed";
+    if (row === "unsupported") {
+      const answers = await Promise.all(requests);
+      return answers.some((answer) => tookRow(answer) || answer === "unanswered") ? never : "failed";
+    }
     return row.queued ? "kept" : row.cleared ? "removed" : "gone";
   });
   try {
@@ -1177,6 +1187,11 @@ export function useAcpSession(
             outcome = { kind: "refused", message: "This message was removed before it was sent." };
             return;
           }
+          if (queued === "unresolved") {
+            const message = "Could not confirm that this message was removed. It may still be sent.";
+            outcome = { kind: "uncertain", rowId: promptId, message };
+            return;
+          }
           outcome = { kind: "accepted", promptId, queued: true };
           return;
         }
@@ -1371,18 +1386,11 @@ export function useAcpSession(
           // Withdraw every DELETE sent, so none can remove an edit made once this settles.
           const late = async () => {
             let outcome = await settleUnanswered(sessionId, id, removals, requests);
-            if (outcome === "failed") {
-              // With no keep to ask, a first DELETE that fails late still gets its second one.
-              let answer = await (requests.length === 1 ? removeServerQueuedPrompt(sessionId, id) : requests.at(-1)!);
-              if (tookRow(answer)) outcome = answer;
-              // One that lost its answer may be waiting its turn at the Daemon. A DELETE of no row waits behind it
-              // and, sent this late, takes no edit made elsewhere.
-              for (let attempt = 0; answer === "unanswered"; attempt++) {
-                const wait = QUEUE_LIST_RETRY_MS[Math.min(attempt, QUEUE_LIST_RETRY_MS.length - 1)];
-                await new Promise((resolve) => setTimeout(resolve, wait));
-                answer = await removeServerQueuedPrompt(sessionId, newRandomId());
-                if (answer !== "unanswered") refreshQueue();
-              }
+            // With no keep to ask, a first DELETE that fails late still gets its second one.
+            if (outcome === "failed" && requests.length === 1) {
+              const second = await removeServerQueuedPrompt(sessionId, id);
+              if (second === "unanswered") await new Promise<never>(() => {});
+              if (tookRow(second)) outcome = second;
             }
             if (!tookRow(outcome)) return;
             bumpQueueMutations();

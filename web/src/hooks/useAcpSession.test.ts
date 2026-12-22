@@ -3852,8 +3852,25 @@ describe("server queue", () => {
     hook.unmount();
   });
 
+  it("without a keep route, keeps the hold when the second DELETE after a late failure has no answer", async () => {
+    vi.useFakeTimers();
+    serverQueue.set("q1", row("q1", "first"));
+    const hook = await openSession("sess-remove-no-keep-second-lost");
+    noKeepRoute = true;
+    const release = Promise.withResolvers<void>();
+    queueRemovalHeld = release.promise;
+    queueRemovalReplies = [500, "network"];
+    await act(async () => hook.result.current.removeQueuedPrompt("q1"));
+    await act(() => vi.advanceTimersByTimeAsync(WRITE_RECEIPT_DEADLINE_MS + 5000));
+    await act(async () => release.resolve());
+    await flushAsync();
+    expect(calls.filter((c) => c.method === "DELETE")).toHaveLength(2);
+    expect(hook.result.current.state.unresolvedRemovals).toEqual(["q1"]);
+    hook.unmount();
+  });
+
   /** A send whose two removals failed while its POST was out; the POST then lands. */
-  async function removedDuringPost(sessionId: string, after: () => void) {
+  async function removedDuringPost(sessionId: string, after: (id: string) => void) {
     vi.useFakeTimers();
     const post = Promise.withResolvers<void>();
     queuePostHeld = post.promise;
@@ -3866,7 +3883,7 @@ describe("server queue", () => {
     queueRemovalReplies = [500, 500];
     await act(async () => hook.result.current.removeQueuedPrompt(id));
     await flushAsync();
-    after();
+    after(id);
     await act(async () => post.resolve());
     await flushAsync();
     queuePostHeld = null;
@@ -3943,7 +3960,7 @@ describe("server queue", () => {
   it.each([
     ["sends it again after a lost connection", "network", 4, false],
     ["sends it again after a proxy gave up", 504, 4, false],
-    ["leaves the row when a retry is refused", 403, 4, true],
+    ["holds the row when a retry is refused and the first has no answer", 403, 4, true],
   ] as const)("after a late POST, %s", async (_, second, deletesLeft, queued) => {
     const { hook, id, deletes, keeps } = await removedDuringPost(`sess-after-post-again-${second}`, () => {
       queueRemovalReplies = second === 403 ? ["network", second] : [second];
@@ -3953,7 +3970,7 @@ describe("server queue", () => {
     expect(serverQueue.has(id)).toBe(queued);
     expect(deletes()).toHaveLength(deletesLeft);
     expect(keeps()).toEqual([]);
-    expect(hook.result.current.state.unresolvedRemovals).toEqual([]);
+    expect(hook.result.current.state.unresolvedRemovals).toEqual(queued ? [id] : []);
     hook.unmount();
   });
 
@@ -3981,28 +3998,30 @@ describe("server queue", () => {
   });
 
   it.each([
-    ["took nothing, and another device edited the row", false],
-    ["took the row", true],
-  ])("without a keep route, holds a row until the Daemon answers past DELETEs whose loss %s", async (_, taken) => {
+    ["both", ["network", "network"]],
+    ["the first of its two", ["network", 500]],
+    ["the second of its two", [500, "network"]],
+    ["one of its two, the other refused,", ["network", 403]],
+  ] as const)("without a keep route, holds a row whose removal lost the answer to %s DELETEs", async (_, replies) => {
     vi.useFakeTimers();
     serverQueue.set("q1", row("q1", "first"));
-    const hook = await openSession(`sess-remove-no-keep-network-${taken}`);
+    const hook = await openSession(`sess-remove-no-keep-lost-${replies.join("-")}`);
     noKeepRoute = true;
-    queueRemovalOffline = true;
+    queueRemovalReplies = [...replies];
     await act(async () => hook.result.current.removeQueuedPrompt("q1"));
-    await act(() => vi.advanceTimersByTimeAsync(3_000));
+    await act(() => vi.advanceTimersByTimeAsync(20_000));
     await flushAsync();
+    // One of them may still run, and nothing else is sent that could take the row.
+    expect(calls.filter((c) => c.method === "DELETE")).toHaveLength(2);
     expect(hook.result.current.state.unresolvedRemovals).toEqual(["q1"]);
-    expect(hook.result.current.state.queuedPrompts.map((q) => q.id)).toEqual(["q1"]);
+    let saved: boolean | undefined;
+    await act(async () => void (saved = await hook.result.current.editQueuedPrompt("q1", "edited")));
+    expect(saved).toBe(false);
 
-    if (taken) serverQueue.delete("q1");
-    else serverQueue.get("q1")!.text = "edited on the phone";
-    queueRemovalOffline = false;
-    await act(() => vi.advanceTimersByTimeAsync(5_000));
+    // It can still be removed.
+    await act(async () => hook.result.current.removeQueuedPrompt("q1"));
     await flushAsync();
-    expect(hook.result.current.state.unresolvedRemovals).toEqual([]);
-    expect(hook.result.current.state.queuedPrompts.map((q) => q.text)).toEqual(taken ? [] : ["edited on the phone"]);
-    expect(serverQueue.has("q1")).toBe(!taken);
+    expect(hook.result.current.state.queuedPrompts).toEqual([]);
     hook.unmount();
   });
 
@@ -4042,6 +4061,87 @@ describe("server queue", () => {
     expect(await sending).toEqual(REMOVED);
     expect(serverQueue.has(id)).toBe(false);
     expect(hook.result.current.state.queuedPrompts).toEqual([]);
+    hook.unmount();
+  });
+
+  it.each([
+    ["removed", true],
+    ["delivered", false],
+  ])(
+    "reports an uncertain send while its cleanup is open, until the Daemon says the row was %s",
+    async (_, cleared) => {
+      vi.useFakeTimers();
+      const post = Promise.withResolvers<void>();
+      queuePostUncommitted = post.promise;
+      dropQueuePostReply = true;
+      workerDown = true;
+      const hook = await openSession(`sess-outage-long-${cleared}`);
+      const dropped: string[] = [];
+      const stop = subscribeQueueDrops(`sess-outage-long-${cleared}`, (ids) => dropped.push(...ids));
+      let sending!: Promise<PromptSendOutcome>;
+      act(() => void (sending = hook.result.current.sendPrompt("run the tests")));
+      await flushAsync();
+      const id = hook.result.current.state.queuedPrompts[0]!.id;
+      queueRemovalOffline = true;
+      queueKeepHeld = new Promise<void>(() => {});
+      await act(async () => hook.result.current.removeQueuedPrompt(id));
+      await act(async () => post.resolve());
+      await flushAsync();
+      // Another tab clears the row, or the worker takes it, while this one has no connection.
+      serverQueue.delete(id);
+      if (cleared) clearedIds.add(id);
+      await act(() => vi.advanceTimersByTimeAsync(2 * WRITE_RECEIPT_DEADLINE_MS));
+      await flushAsync();
+      expect(await sending).toMatchObject({ kind: "uncertain", message: expect.stringContaining("may still be sent") });
+      expect(dropped).toEqual([]);
+
+      queueRemovalOffline = false;
+      queueKeepHeld = null;
+      await act(() => vi.advanceTimersByTimeAsync(2 * WRITE_RECEIPT_DEADLINE_MS));
+      await flushAsync();
+      // Once from the user's own removal, once from the one after the POST.
+      expect(dropped).toEqual(cleared ? [id, id] : []);
+      expect(hook.result.current.state.unresolvedRemovals).toEqual([]);
+      stop();
+      hook.unmount();
+    },
+  );
+
+  it.each([
+    ["another tab removed it", { cleared: true, keep: true }, "refused"],
+    ["it was delivered", { cleared: false, keep: true }, "accepted"],
+    ["a Daemon without keep cannot say", { cleared: true, keep: false }, "uncertain"],
+  ] as const)("asks why the row is gone after a late POST: %s", async (_, { cleared, keep }, kind) => {
+    const { hook, sending, deletes } = await removedDuringPost(`sess-after-post-gone-${kind}`, (id) => {
+      noKeepRoute = !keep;
+      if (cleared) clearedIds.add(id);
+      serverQueue.delete(id);
+    });
+    await act(() => vi.advanceTimersByTimeAsync(WRITE_RECEIPT_DEADLINE_MS));
+    await flushAsync();
+    expect((await sending).kind).toBe(kind);
+    expect(deletes()).toHaveLength(3);
+    expect(hook.result.current.state.unresolvedRemovals).toEqual([]);
+    hook.unmount();
+  });
+
+  it("reports an uncertain send when neither its POST nor its removal is known to have run", async () => {
+    vi.useFakeTimers();
+    const post = Promise.withResolvers<void>();
+    queuePostUncommitted = post.promise;
+    dropQueuePostReply = true;
+    workerDown = true;
+    const hook = await openSession("sess-post-lost-remove-fails");
+    let sending!: Promise<PromptSendOutcome>;
+    act(() => void (sending = hook.result.current.sendPrompt("run the tests")));
+    await flushAsync();
+    const id = hook.result.current.state.queuedPrompts[0]!.id;
+    queueRemovalReplies = [500, 500, 500];
+    await act(async () => hook.result.current.removeQueuedPrompt(id));
+    await act(async () => post.resolve());
+    await act(() => vi.advanceTimersByTimeAsync(WRITE_RECEIPT_DEADLINE_MS));
+    await flushAsync();
+    expect((await sending).kind).toBe("uncertain");
     hook.unmount();
   });
 
@@ -4090,7 +4190,7 @@ describe("server queue", () => {
     await act(() => vi.advanceTimersByTimeAsync(WRITE_RECEIPT_DEADLINE_MS));
     await act(async () => failing.resolve());
     await flushAsync();
-    expect((await sending).kind).not.toBe("refused");
+    expect((await sending).kind).toBe("accepted");
     expect(hook.result.current.state.unresolvedRemovals).toEqual([]);
     await act(async () => void hook.result.current.sendPrompt("and the lint"));
     await flushAsync();

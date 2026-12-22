@@ -6426,7 +6426,7 @@
         "web/src/hooks/useAcpSession.ts",
         "web/src/lib/api.ts"
       ],
-      "notes": "A removal with no answer by its deadline holds edits of its row until its own late answer or the Daemon's keep settles it: keep withdraws the DELETE, so an edit made afterwards is safe. Against a Daemon without keep, the hold ends when every DELETE has answered; after a lost connection it ends when the Daemon answers a DELETE of no row, which waits behind the lost one. The removal that follows a late POST is never withdrawn; it is sent again under the same token until one takes the row or all have failed with an answer, a refusal ends the retries but not the hold while an earlier one is open, and later sends wait for it 30 seconds at most."
+      "notes": "A removal with no answer by its deadline holds edits of its row until its own late answer or the Daemon's keep settles it: keep withdraws the DELETE, so an edit made afterwards is safe. Against a Daemon without keep, the hold ends when every DELETE has answered; one that ended without an answer keeps it, since it may still run. The removal that follows a late POST is never withdrawn; it is sent again under the same token until one takes the row or all have failed with an answer. A refusal ends the retries, but not the hold while an earlier one has no answer. When the row is gone, keep says whether it was removed or delivered. Later sends wait 30 seconds at most, after which its own send reports an uncertain outcome."
     },
     {
       "id": "acp.story.queue-clear-reconcile",
