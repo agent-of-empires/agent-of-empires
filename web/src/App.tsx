@@ -1810,6 +1810,12 @@ function AppContent({
       const seq = beginSwitchView();
       let session = readSessions().find((s) => s.id === sessionId);
       if (!session) return;
+      // A Worker never serves a terminal, so switching a known Worker to the terminal is always a
+      // conversion. Skip the read and let the switch dialog run its terminal precheck.
+      if (target === "terminal" && sessionRuntime(session) === "structured") {
+        setSwitchViewTarget({ sessionId, toStructured: false, preferenceAtOpen: readSurfacePreference() });
+        return;
+      }
       let capability = readSurfaceCapability();
       let identity = sessionSurfaceIdentity(session);
       let surfaces: SessionSurfaces | null = null;

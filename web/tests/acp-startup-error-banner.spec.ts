@@ -34,6 +34,8 @@ async function openFailedSession(page: Page) {
       },
     }),
   );
+  // A known Worker's way to the terminal must not depend on a surfaces read.
+  await page.route("**/api/sessions/*/surfaces", (r) => r.fulfill({ status: 500 }));
   await openStructuredSession(page, mock);
   const banner = page.getByTestId("startup-error-banner");
   await expect(banner.getByRole("heading", { name: "Claude couldn't start in Structured view" })).toBeVisible();

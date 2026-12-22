@@ -1,0 +1,99 @@
+// Session surface switching: the phone header menu on CityHall, and a surfaces read that fails or
+// disagrees with a stale row never falls through to the runtime-conversion dialog.
+
+import type { Page } from "@playwright/test";
+import { test, expect } from "./helpers/mockedTest";
+import { iPhone13 } from "./helpers/viewports";
+import { mockAcpSession, openStructuredSession } from "./helpers/acpMock";
+import { installSidebarMocks, type MockSessionInput } from "./helpers/sidebarMocks";
+
+const ROW = "[data-testid='sidebar-session-row']";
+const MENU = "[data-testid='sidebar-context-menu']";
+const SWITCH = "[data-testid='sidebar-context-menu-switch-view']";
+const rows = (page: Page) => page.locator(ROW);
+
+const terminalSession = (id: string, title: string): MockSessionInput => ({
+  id,
+  title,
+  project_path: "/tmp/repo",
+  branch: null,
+  fields: {
+    acp_agent: "claude",
+    view: "terminal",
+    acp_capable: true,
+    keeps_context: true,
+    smart_rename: "inactive",
+    default_name: false,
+  },
+});
+
+const WORKER_SURFACES = {
+  runtime: "worker",
+  terminal: null,
+  structured: { transcript: "worker", prompt: "worker", plan: "worker", approvals: "control", keys: false },
+};
+
+async function openSwitchItem(page: Page, title: string) {
+  await rows(page).filter({ hasText: title }).first().click({ button: "right" });
+  await expect(page.locator(MENU)).toBeVisible();
+  const item = page.locator(SWITCH);
+  await expect(item).toContainText("Switch to structured view…");
+  await item.click();
+}
+
+test.describe("CityHall header menu", () => {
+  test.use(iPhone13);
+
+  test("a writable CityHall client with a Worker gets no Terminal conversion item", async ({ page }) => {
+    const mock = await mockAcpSession(page, {
+      title: "cityhall-worker",
+      about: { cityhall_mode: true, read_only: false },
+    });
+    await openStructuredSession(page, mock);
+
+    await page.locator("header").getByRole("button", { name: "More options" }).click();
+    const menu = page.getByRole("menu");
+    await expect(menu).toBeVisible();
+    await expect(menu.getByRole("menuitem", { name: "Move to Trash" })).toBeVisible();
+    await expect(menu.getByRole("menuitem", { name: /switch to terminal/i })).toHaveCount(0);
+    await expect(menu.getByRole("menuitem", { name: /terminal/i })).toHaveCount(0);
+  });
+});
+
+test("a stale row after a cross-device conversion retries and reports a recoverable error", async ({ page }) => {
+  await installSidebarMocks(page, { sessions: [terminalSession("sess-stale", "Stale row")] });
+  let reads = 0;
+  await page.route("**/api/sessions/sess-stale/surfaces", (r) => {
+    reads += 1;
+    return r.fulfill({ json: WORKER_SURFACES });
+  });
+  const posted: string[] = [];
+  await page.route("**/api/sessions/*/acp/*", (r) => {
+    posted.push(r.request().url());
+    return r.fulfill({ status: 500 });
+  });
+
+  await page.goto("/");
+  await openSwitchItem(page, "Stale row");
+
+  await expect(page.getByTestId("error-line")).toContainText("Couldn't read this Session's view options");
+  await expect(page.locator("[data-testid='switch-view-dialog']")).toHaveCount(0);
+  expect(reads).toBeGreaterThanOrEqual(2);
+  expect(posted).toEqual([]);
+});
+
+test("a failed surfaces read reports an error instead of opening the conversion dialog", async ({ page }) => {
+  await installSidebarMocks(page, { sessions: [terminalSession("sess-fail", "Failed read")] });
+  let reads = 0;
+  await page.route("**/api/sessions/sess-fail/surfaces", (r) => {
+    reads += 1;
+    return r.fulfill({ status: 500 });
+  });
+
+  await page.goto("/");
+  await openSwitchItem(page, "Failed read");
+
+  await expect(page.getByTestId("error-line")).toContainText("Couldn't read this Session's view options");
+  await expect(page.locator("[data-testid='switch-view-dialog']")).toHaveCount(0);
+  expect(reads).toBeGreaterThanOrEqual(2);
+});

@@ -292,6 +292,23 @@ export async function mockAcpSession(page: Page, opts: AcpSessionMockOptions = {
       },
     });
   });
+  // A structured mock Session is a Worker (no terminal); a terminal one is a pane.
+  await page.route("**/api/sessions/*/surfaces", (r) =>
+    r.fulfill({
+      json:
+        opts.sessionFields?.view === "terminal"
+          ? {
+              runtime: "pane",
+              terminal: { keys: true, live_send: "single", attachment: "many" },
+              structured: { transcript: "plugin", prompt: "none", plan: "none", approvals: "none", keys: false },
+            }
+          : {
+              runtime: "worker",
+              terminal: null,
+              structured: { transcript: "worker", prompt: "worker", plan: "worker", approvals: "control", keys: false },
+            },
+    }),
+  );
   await page.route("**/api/sessions/*/ensure", (r) => r.fulfill({ json: { ok: true } }));
   // Registered first: later, more specific routes win.
   await page.route("**/api/sessions/*/acp/**", (r) => r.fulfill({ json: {} }));

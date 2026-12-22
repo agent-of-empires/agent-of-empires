@@ -11,7 +11,8 @@
         "src/hooks/__tests__/useDeviceSurface.test.tsx",
         "src/components/__tests__/MobileMainPane.test.tsx",
         "src/components/acp/__tests__/StructuredView.feedOnly.test.tsx",
-        "tests/mobile-keyboard.spec.ts"
+        "tests/mobile-keyboard.spec.ts",
+        "tests/session-surface-switch.spec.ts"
       ],
       "components": [
         "web/src/components/MobileMainPane.tsx",

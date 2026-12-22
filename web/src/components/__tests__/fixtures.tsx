@@ -91,14 +91,26 @@ export function jsonResponse(body: unknown, status = 200) {
   });
 }
 
-/** Stubs `fetch` with a spy answering `{ id: "s1" }`; call from `beforeEach` and unstub globals after. */
+/** A pane that serves no structured surface; the menu reads this on open. */
+export const PANE_SURFACES = {
+  runtime: "pane",
+  terminal: { keys: true, live_send: "single", attachment: "many" },
+  structured: { transcript: "none", prompt: "none", plan: "none", approvals: "none", keys: false },
+};
+
+/** Stubs `fetch` with a spy answering `{ id: "s1" }`; call from `beforeEach` and unstub globals after.
+ *  An on-open surfaces read answers directly and is kept out of the spy, which tracks writes. */
 export function stubFetch() {
   const spy = vi.fn<typeof fetch>(async (url, init) => {
     const session = makeSession(init?.body ? JSON.parse(init.body as string) : {});
     const typedEdit = /\/api\/sessions\/[^/]+(?:\/worktree-name)?$/.test(String(url));
     return jsonResponse(typedEdit ? { ...session, outcome: { warnings: [] } } : session);
   });
-  vi.stubGlobal("fetch", spy);
+  vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) =>
+    /\/api\/sessions\/[^/]+\/surfaces$/.test(String(input))
+      ? Promise.resolve(jsonResponse(PANE_SURFACES))
+      : spy(input, init),
+  );
   return spy;
 }
 

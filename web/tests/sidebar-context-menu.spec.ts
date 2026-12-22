@@ -188,6 +188,16 @@ test.describe("Sidebar Switch view (#2252)", () => {
         },
       }),
     );
+    // A plain terminal has no transcript feed, so the default mock must not offer cards for it.
+    await page.route("**/api/sessions/sess-3/surfaces", (r) =>
+      r.fulfill({
+        json: {
+          runtime: "pane",
+          terminal: { keys: true, live_send: "single", attachment: "many" },
+          structured: { transcript: "none", prompt: "none", plan: "none", approvals: "none", keys: false },
+        },
+      }),
+    );
     const posted: string[] = [];
     await page.route("**/api/sessions/*/acp/*", (r) => {
       const m = r
