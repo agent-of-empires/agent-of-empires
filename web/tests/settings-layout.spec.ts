@@ -46,19 +46,35 @@ async function open(page: Page, tab: string, first: string) {
 
 const box = async (l: Locator) => (await l.boundingBox())!;
 const row = (page: Page, key: string) => page.locator(`[data-settings-field="${key}"]`);
-const card = (page: Page, section: string) => page.locator(`[data-settings-section="${section}"] > div`).first();
 test.use({ viewport: { width: 1440, height: 960 } });
 
-test("untitled rows keep 760px, and a titled section is a 240px heading column beside 640px rows", async ({ page }) => {
-  await open(page, "defaults", "Start in Yolo mode");
-  const title = await box(page.getByRole("heading", { name: "Defaults", level: 2 }));
-  const session = await box(card(page, "session"));
-  expect(Math.round(session.x - title.x)).toBe(0);
-  expect(Math.round(session.width)).toBe(760);
-  const heading = await box(page.getByRole("heading", { name: "Structured view" }));
-  const acp = await box(card(page, "acp"));
-  expect(Math.round(acp.x - heading.x)).toBe(280);
-  expect(Math.round(acp.width)).toBe(640);
+test("every section is a 240px heading column beside 640px rows, and every card ends at one x", async ({ page }) => {
+  const row = (section: string, field: string, label: string, advanced = false) => ({
+    ...SCHEMA[0]!,
+    ...{ section, field, label, advanced, web_tab: "idle-and-sleep", widget: { kind: "toggle" } },
+  });
+  const schema = [
+    row("session", "auto_stop_idle_secs", "Stop Idle Terminal view Sessions after"),
+    row("session", "prevent_sleep_when_active", "Keep the computer awake"),
+    row("session", "prevent_sleep_idle_grace_minutes", "Let the computer sleep after", true),
+  ];
+  await page.route("**/api/passkeys", (r) => r.fulfill({ json: [] }));
+  await mockSettingsApis(page, { schema, settings: () => ({ session: {} }) });
+  await page.goto("/settings/idle-and-sleep");
+  await page.getByRole("button", { name: /^Show 1 more setting/ }).click();
+  const title = await box(page.getByRole("heading", { name: "Idle & sleep", level: 2 }));
+  const sections = page.locator("[data-testid=settings-page] section");
+  await expect(sections).toHaveCount(3);
+  const rights = new Set<number>();
+  for (const section of await sections.all()) {
+    const heading = await box(section.getByRole("heading", { level: 3 }));
+    const rows = await box(section.locator(".rounded-xl").first());
+    expect(Math.round(heading.x - title.x)).toBe(0);
+    expect(Math.round(rows.x - heading.x)).toBe(280);
+    expect(Math.round(rows.width)).toBe(640);
+    rights.add(Math.round(rows.x + rows.width));
+  }
+  expect(rights.size).toBe(1);
 });
 
 test("with a mouse the key sits after a long label's tag, adding no line before the summary", async ({ page }) => {

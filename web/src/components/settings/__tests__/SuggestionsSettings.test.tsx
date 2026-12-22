@@ -2,6 +2,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { SuggestionsSettings } from "../SuggestionsSettings";
+import { SettingsFolds } from "../SettingsFolds";
 import type { PresetFocus } from "../SuggestionPresetEditor";
 import { useSuggestionsSnapshot } from "../useSuggestionsSnapshot";
 import type { SettingsFieldDescriptor, SuggestionPreset, SuggestionsSnapshot } from "../../../lib/types";
@@ -109,14 +110,16 @@ function Harness({
 }) {
   const { snapshot, failed, reload } = useSuggestionsSnapshot();
   return (
-    <SuggestionsSettings
-      snapshot={snapshot}
-      failed={failed}
-      reload={reload}
-      readOnly={readOnly}
-      onOpenSuggestions={onOpenSuggestions}
-      presetFocus={presetFocus}
-    />
+    <SettingsFolds>
+      <SuggestionsSettings
+        snapshot={snapshot}
+        failed={failed}
+        reload={reload}
+        readOnly={readOnly}
+        onOpenSuggestions={onOpenSuggestions}
+        presetFocus={presetFocus}
+      />
+    </SettingsFolds>
   );
 }
 
@@ -516,18 +519,20 @@ describe("provider source settings", () => {
     const { snapshot, failed, reload } = useSuggestionsSnapshot();
     const { settings } = useProfileSettings("main");
     return (
-      <SuggestionsSettings
-        snapshot={snapshot}
-        failed={failed}
-        reload={reload}
-        readOnly={readOnly}
-        pluginSettings={{
-          schema: SCHEMA,
-          settings,
-          onSaveField: (section, f, value) =>
-            saveField("main", section, f, value, () => api.updateSettings({ [section]: { [f]: value } }, "main")),
-        }}
-      />
+      <SettingsFolds>
+        <SuggestionsSettings
+          snapshot={snapshot}
+          failed={failed}
+          reload={reload}
+          readOnly={readOnly}
+          pluginSettings={{
+            schema: SCHEMA,
+            settings,
+            onSaveField: (section, f, value) =>
+              saveField("main", section, f, value, () => api.updateSettings({ [section]: { [f]: value } }, "main")),
+          }}
+        />
+      </SettingsFolds>
     );
   }
 

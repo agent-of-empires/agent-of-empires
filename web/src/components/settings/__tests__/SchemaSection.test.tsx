@@ -4,6 +4,8 @@ import { describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen } from "@testing-library/react";
 import { NumberField } from "../FormFields";
 import { SchemaSection } from "../SchemaSection";
+import { SettingsFolds } from "../SettingsFolds";
+import { ProfilePageContext } from "../../../lib/settingRow";
 import type { SettingsFieldDescriptor } from "../../../lib/types";
 
 function descriptor(
@@ -53,7 +55,16 @@ const SCHEMA: SettingsFieldDescriptor[] = [
 function mount(schema: SettingsFieldDescriptor[], values: Record<string, unknown> = {}, extra = {}) {
   const onSaveField = vi.fn(() => true);
   const { container } = render(
-    <SchemaSection section={schema[0]!.section} schema={schema} values={values} onSaveField={onSaveField} {...extra} />,
+    <SchemaSection
+      title="Block"
+      description="Its note."
+      section={schema[0]!.section}
+      schema={schema}
+      values={values}
+      onSaveField={onSaveField}
+      {...extra}
+    />,
+    { wrapper: SettingsFolds },
   );
   return { onSaveField, container };
 }
@@ -67,9 +78,64 @@ describe("SchemaSection", () => {
     expect(onSaveField).toHaveBeenCalledWith("sandbox", "enabled_by_default", true);
     fireEvent.change(container.querySelector("select")!, { target: { value: "container" } });
     expect(onSaveField).toHaveBeenCalledWith("sandbox", "default_terminal_mode", "container");
-    expect(screen.queryByText("Extra volumes")).toBeNull();
-    fireEvent.click(screen.getByText("Advanced"));
-    expect(screen.getByText("Extra volumes")).toBeTruthy();
+    const folded = () => container.ownerDocument.querySelector('[data-settings-field="sandbox.extra_volumes"]');
+    expect(folded()).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Show 1 more setting Extra volumes" }));
+    expect(folded()).toBeTruthy();
+  });
+
+  it("puts every block's folded rows in one Advanced section, in page order, each with its own tags", () => {
+    const row = (section: string, field: string, over = {}) =>
+      descriptor({ section, field, label: field, widget: { kind: "toggle" }, ...over });
+    // Each heading carries the tag its folded row needs, so a folded row that took its heading's would lose it.
+    const schema = [
+      row("a", "a_open", { profile_overridable: false }),
+      row("a", "a_late", { advanced: true, profile_overridable: false }),
+      row("b", "b_open", { restart: true }),
+      row("b", "b_folded", { advanced: true, restart: true }),
+    ];
+    const block = (section: string) => (
+      <SchemaSection
+        title={section}
+        description=""
+        section={section}
+        schema={schema}
+        values={{}}
+        onSaveField={() => true}
+      />
+    );
+    // Block a mounts after b, as a section that waits on /api/about does, but sits above it.
+    const page = (withA: boolean) => (
+      <ProfilePageContext.Provider value>
+        <SettingsFolds>
+          {withA && block("a")}
+          {block("b")}
+        </SettingsFolds>
+      </ProfilePageContext.Provider>
+    );
+    const { rerender } = render(page(false));
+    rerender(page(true));
+    fireEvent.click(screen.getByRole("button", { name: "Show 2 more settings" }));
+    const folded = screen.getByTestId("settings-fold-advanced").querySelectorAll("[data-settings-field]");
+    expect(
+      [...folded].map((el) => [el.getAttribute("data-settings-field"), el.textContent?.includes("Needs restart")]),
+    ).toEqual([
+      ["a.a_late", false],
+      ["b.b_folded", true],
+    ]);
+    expect(folded[0]!.textContent).toContain("Same for every Profile");
+  });
+
+  it.each([
+    ["one terminal app row stays open with its tag", 1, false],
+    ["two fold into the Terminal app section", 2, true],
+  ])("%s", (_name, count, folded) => {
+    const rows = Array.from({ length: count }, (_, i) =>
+      descriptor({ field: `tui_${i}`, label: `Terminal row ${i}`, widget: { kind: "toggle" }, tui_only: true }),
+    );
+    mount([SCHEMA[0]!, ...rows]);
+    expect(screen.queryByText("Terminal row 0") === null).toBe(folded);
+    expect(screen.queryByRole("button", { name: "Show terminal app settings" }) !== null).toBe(folded);
   });
 
   it.each([
@@ -121,12 +187,14 @@ describe("SchemaSection", () => {
   it("an untouched focused text field's note follows a newer saved value", () => {
     const schema = [descriptor({ field: "path", label: "Path", widget: { kind: "text" } })];
     const props = {
+      title: "Block",
+      description: "",
       section: schema[0]!.section,
       schema,
       onSaveField: () => true,
       notes: { path: (t: string) => `goes to ${t}` },
     };
-    const { rerender } = render(<SchemaSection {...props} values={{ path: "a" }} />);
+    const { rerender } = render(<SchemaSection {...props} values={{ path: "a" }} />, { wrapper: SettingsFolds });
     const input = screen.getByRole("textbox");
     fireEvent.focus(input);
     rerender(<SchemaSection {...props} values={{ path: "b" }} />);

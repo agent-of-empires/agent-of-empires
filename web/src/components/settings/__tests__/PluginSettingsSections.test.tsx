@@ -12,6 +12,7 @@ import { fetchSettings, updateSettings } from "../../../lib/api";
 import type { SaveOutcome } from "../../../lib/api";
 import { loadSettings, resetSettingsStore, saveField, useProfileSettings } from "../../../lib/settingsStore";
 import { PluginSettingsSection } from "../PluginSettingsSections";
+import { SettingsFolds } from "../SettingsFolds";
 import type { SettingsFieldDescriptor } from "../../../lib/types";
 
 beforeEach(() => {
@@ -91,6 +92,7 @@ describe("PluginSettingsSection", () => {
         settings={{ plugins: {} }}
         onSaveField={async () => true}
       />,
+      { wrapper: SettingsFolds },
     );
     expect(screen.queryByText("Idle Decay")).toBeNull();
     expect(screen.getByDisplayValue("3")).toBeTruthy();
@@ -137,7 +139,7 @@ describe("plugin list editing through the settings store", () => {
     await act(async () => {
       await loadSettings("main");
     });
-    const view = render(<Harness />);
+    const view = render(<Harness />, { wrapper: SettingsFolds });
     await waitFor(() => expect(screen.getByText(tags[0]!)).toBeTruthy());
     return view;
   }

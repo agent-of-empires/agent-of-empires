@@ -1146,7 +1146,8 @@
       "kind": "vitest",
       "risk": "low",
       "specs": ["src/components/settings/__tests__/SchemaSection.test.tsx"],
-      "components": ["web/src/components/settings/SchemaSection.tsx"]
+      "components": ["web/src/components/settings/SchemaSection.tsx", "web/src/components/settings/SettingsFolds.tsx"],
+      "notes": "A page's terminal-app-only rows collect into one Terminal app section at its end, behind a Show terminal app settings line; a page with only one such row keeps it open in its block with its Terminal app only tag."
     },
     {
       "id": "settings.header-branches",
@@ -1364,7 +1365,7 @@
       "risk": "medium",
       "specs": ["tests/live/settings-persistence.spec.ts"],
       "components": ["web/src/components/SettingsView.tsx", "web/src/components/settings/SchemaSection.tsx"],
-      "notes": "The Terminal UI fold's Shortcut bar and Show Structured view badge switches default on, save off, and stay off after reload and restart. Shortcut bar is global-only: it saves machine-wide and a profile override is refused. Show Structured view badge is profile-overridable: the switch writes a profile override while the machine layer keeps the default."
+      "notes": "The Terminal app section's Shortcut bar and Show Structured view badge switches default on, save off, and stay off after reload and restart. Shortcut bar is global-only: it saves machine-wide and a profile override is refused. Show Structured view badge is profile-overridable: the switch writes a profile override while the machine layer keeps the default."
     },
     {
       "id": "settings.tmux-persistence",
@@ -1572,11 +1573,16 @@
       "id": "settings.advanced-fold",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/components/__tests__/SettingsView.folds.test.tsx"],
+      "specs": [
+        "src/components/__tests__/SettingsView.folds.test.tsx",
+        "src/components/__tests__/SettingsView.sections.test.tsx"
+      ],
       "components": [
         "web/src/components/SettingsView.tsx",
         "web/src/components/settings/FormFields.tsx",
-        "web/src/components/settings/SchemaSection.tsx"
+        "web/src/components/settings/SchemaSection.tsx",
+        "web/src/components/settings/SettingsFolds.tsx",
+        "web/src/components/settings/foldsContext.ts"
       ],
       "notes": "The Updates tab shows the Daemon port (`serve.port`) under a Daemon heading; editing it saves `{ serve: { port } }` through the normal settings path. Global only; a new value applies after a stop and start. The same block renders the Funnel port select (`serve.funnel_port`) from the schema with no web code of its own. Folder-ignore entries (`sandbox.volume_ignores`) are checked client-side from the schema's `volume_ignore_list` rule: an absolute path, a `:` or a `..` segment is rejected inline and not saved, while a relative entry such as node_modules saves as `{ sandbox: { volume_ignores } }`. Port mappings (`sandbox.port_mappings`) reject a port above 65535 on either side inline and keep the draft, while `65535:65535` saves as `{ sandbox: { port_mappings } }`."
     },
@@ -1636,7 +1642,7 @@
         "web/src/components/settings/FormFields.tsx",
         "src/session/config/mod.rs"
       ],
-      "notes": "The breakpoint is a number control in the Terminal UI group with the 0 to 1000 range the TUI accepts, patching { session: { narrow_breakpoint } } sparsely like its neighbours, so a config holding a value below the 50-column floor still saves."
+      "notes": "The breakpoint is a number control in the Terminal app section with the 0 to 1000 range the TUI accepts, patching { session: { narrow_breakpoint } } sparsely like its neighbours, so a config holding a value below the 50-column floor still saves."
     },
     {
       "id": "settings.schema-renderer",
@@ -5845,7 +5851,7 @@
       "risk": "medium",
       "specs": ["src/components/settings/__tests__/SchemaFieldPatches.test.tsx"],
       "components": ["web/src/components/settings/SchemaSection.tsx", "web/src/components/settings/FormFields.tsx"],
-      "notes": "Terminal UI sizing controls, labelled Paired terminal share of the split (%), Split only when at least this wide and Split only when at least this tall, expose bounds and global scope and save sparse numeric patches."
+      "notes": "Terminal app sizing controls, labelled Paired terminal share of the split (%), Split only when at least this wide and Split only when at least this tall, expose bounds and global scope and save sparse numeric patches."
     },
     {
       "id": "story.settings-tmux-select",
