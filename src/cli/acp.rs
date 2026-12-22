@@ -24,8 +24,8 @@ pub enum AcpCommands {
         /// pick others with --adapter.
         #[arg(long)]
         fix: bool,
-        /// Agent id or adapter binary to fix (repeatable). Defaults to every
-        /// declared adapter.
+        /// Agent id, adapter binary, or `<plugin_id>:<agent_id>` for one plugin's
+        /// agent (repeatable). Defaults to every declared adapter.
         #[arg(long, requires = "fix")]
         adapter: Vec<String>,
         /// Install every pinned adapter aoe bundles with --fix, whether or
@@ -465,6 +465,17 @@ fn fix_plan<'a>(
 ) -> Result<FixPlan, String> {
     use crate::acp::adapters;
     let everything = all || requested.is_empty();
+    let resolve = |n: &str| {
+        let plugin_row = n.split_once(':').and_then(|(plugin, agent)| {
+            rows.iter().copied().find(|r| {
+                r.spec
+                    .plugin_adapter
+                    .as_ref()
+                    .is_some_and(|a| a.plugin_id == plugin && a.agent_id == agent)
+            })
+        });
+        plugin_row.or_else(|| resolve(n))
+    };
     let find = |n: &str| resolve(n).or_else(|| rows.iter().copied().find(|r| r.spec.command == n));
     let unknown: Vec<String> = requested
         .iter()
@@ -1555,6 +1566,15 @@ mod tests {
         let resolve = |n: &str| Some(&clash).filter(|r| r.answers_to(n));
         let ambiguous = fix_plan(&[&clash], resolve, &["claude-agent-acp".into()], false);
         assert!(ambiguous.unwrap_err().contains("acme-acp-aoe-test-absent"));
+        let mut shadow = plugin.clone();
+        shadow.id = "claude-agent-acp".into();
+        shadow.spec.plugin_adapter.as_mut().unwrap().agent_id = shadow.id.clone();
+        let adapter = shadow.spec.adapter_ref().unwrap();
+        let command = adapter.install_command();
+        let selector = command.rsplit(' ').next().unwrap().to_string();
+        let resolve = |n: &str| Some(&shadow).filter(|r| r.answers_to(n));
+        let plan = fix_plan(&[&shadow], resolve, &[selector], false).unwrap();
+        assert_eq!(plan.install, [adapter]);
         assert_eq!(row_problems(&unavailable), ["cannot launch"]);
     }
 }
