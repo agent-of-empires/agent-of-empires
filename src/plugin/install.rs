@@ -115,7 +115,7 @@ pub(crate) const OPERATION_LOCK: &str = ".plugin-operation.lock";
 pub(crate) const STAGING_MARKER: &str = ".plugin-staging-active";
 pub(crate) const RECOVERY_MARKER: &str = ".plugin-recovery-required";
 /// How to lift the fence that [`RECOVERY_MARKER`] keeps.
-pub(crate) const RECOVERY_STEPS: &str = "stop the Daemon, check that no plugin command or worker still runs, restore the installed plugins if a change was cut short, detach any mounted staging image, delete .plugin-recovery-required from its app folder, then start it again; before deleting any other recovery file it names, follow https://www.agent-of-empires.com/docs/plugins/";
+pub(crate) const RECOVERY_STEPS: &str = "stop the Daemon, check that no plugin command or worker still runs, check that the installed plugins, config.toml and plugins.lock agree or restore them, detach any mounted staging image, delete .plugin-recovery-required from its app folder, then start it again. Details, and what to check before deleting any other recovery file: https://www.agent-of-empires.com/docs/plugins/";
 static LIVE_STAGING: parking_lot::Mutex<BTreeSet<PathBuf>> =
     parking_lot::Mutex::new(BTreeSet::new());
 
