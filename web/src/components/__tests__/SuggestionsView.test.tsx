@@ -571,6 +571,24 @@ describe("SuggestionsView", () => {
     await waitFor(() => expect(document.activeElement).toBe(restore));
   });
 
+  it("leaves the focus where the user moved it while the dismissal was pending", async () => {
+    const reply = Promise.withResolvers<typeof ok>();
+    dismissSuggestion.mockReturnValue(reply.promise);
+    await open(snapshot({ items: [{ ...item, dismissed: true }] }), { initialDismissed: true });
+    const forever = await screen.findByRole("button", { name: "Dismiss forever" });
+    forever.focus();
+    fireEvent.click(forever);
+    await waitFor(() => expect((forever as HTMLButtonElement).disabled).toBe(true));
+    const elsewhere = screen.getByRole("searchbox");
+    elsewhere.focus();
+    fetchSuggestions.mockResolvedValue(snapshot({ items: [{ ...item, dismissed: true, dismissal: "item" }] }));
+    await act(async () => reply.resolve(ok));
+    const restore = await screen.findByRole("button", { name: "Restore" });
+    await waitFor(() => expect((restore as HTMLButtonElement).disabled).toBe(false));
+    expect(screen.queryByRole("button", { name: "Dismiss forever" })).toBeNull();
+    expect(document.activeElement).toBe(elsewhere);
+  });
+
   it("makes the undo bar's dismissal permanent and leaves Undo in reach", async () => {
     dismissSuggestion.mockResolvedValue(ok);
     restoreSuggestion.mockResolvedValue(ok);

@@ -8,7 +8,7 @@ A manifest carries two independent version axes.
 
 | Key | Meaning |
 |---|---|
-| `api_version` | The manifest *schema* version. The current schema is `74`. The host rejects a manifest whose `api_version` is newer than it supports. |
+| `api_version` | The manifest *schema* version. The current schema is `76`. The host rejects a manifest whose `api_version` is newer than it supports. |
 | `aoe_version` | A semver requirement on the *host app* version, e.g. `">=1.11.0, <2.0.0"`. The host refuses to install, and skips loading, a plugin whose requirement excludes the running version. Optional; requires `api_version >= 4`. |
 
 Each key below notes the `api_version` it needs. Target the newest schema your plugin uses, and set `aoe_version` to the host range you have tested.
@@ -23,7 +23,7 @@ Schema 45 adds the page bridge method `openUrl`. The dashboard does not read the
 id = "dev.example.my-plugin"
 name = "My Plugin"
 version = "0.1.0"
-api_version = 72
+api_version = 76
 aoe_version = ">=1.11.0, <2.0.0"
 description = "What the plugin does."
 capabilities = ["runtime.worker"]
@@ -34,7 +34,7 @@ capabilities = ["runtime.worker"]
 | `id` | string | yes | Plugin id (see [Plugin id](#plugin-id)). Namespaces config, events, and action names. |
 | `name` | string | yes | Human-readable display name. |
 | `version` | string | yes | Semantic version of the plugin. |
-| `api_version` | integer | yes | Manifest schema version, `1` to `74`. |
+| `api_version` | integer | yes | Manifest schema version, `1` to `76`. |
 | `description` | string | no | Shown in plugin listings. Defaults to empty. |
 | `aoe_version` | string | no | Host-app semver requirement. Requires `api_version >= 4`. |
 | `capabilities` | array of string | no | Runtime grants the worker needs (see [Capabilities](#capabilities)). A manifest with `[runtime]` must declare `runtime.worker`. Static contributions need none; provider-native agent status and replies require `session.integration`. |
@@ -42,7 +42,7 @@ capabilities = ["runtime.worker"]
 | `screenshots` | array | no | Up to 8. Requires `api_version >= 5`. See [Screenshots](#screenshots). |
 | `suggestions` | table | no | Suggested-session sources the worker publishes. Requires `api_version >= 23` and `runtime.worker`. See [Suggested sessions](#suggested-sessions). |
 | `setting_defaults` | table | no | Overrides for core host settings, keyed by canonical path (e.g. `"theme.idle_decay_minutes"`). Resolution is user value, then plugin override, then core default. |
-| `agent_integrations` | array of tables | no | Agent tools may declare provider-native communication or optional launch metadata. Requires `api_version >= 19`; the launch, detection, and reply-fallback extensions require API 21, the session-id capture extension requires API 22, and the `hooks` and `trust` tables require API 28, the ready-markers extension requires API 31, `display_name` and `icon` require API 33, the extension-sidecar capture backend requires API 34, `profile` requires API 35, the blocked-markers extension requires API 36, the `acp` table requires API 37 and `acp.agent.provide`, `profile`'s `free_text_options` requires API 38, `detection.pane` requires API 39, and `acp.adapter_args` requires API 42, `extension` requires API 46, `launch.oneshot_flag_takes_prompt` requires API 48, `profile`'s `mcp_title_separator` requires API 49, and `launch.session_name_flag` and `launch.oneshot_cheap_model` require API 52, and a nonempty `launch.env` requires API 54, and `sandbox_mounts` requires API 55, and `profile`'s execution fields require API 57 and `acp`, and `json_named_groups` hooks, the `PreInvocation` and `PostInvocation` events and `root_conversation_id` require API 58, and `location = "home"` trust and list pointers require API 59, and `acp.profile.initial_mode` requires API 60, and `launch.capture.preassign` requires API 62, and `store` requires API 68, and `launch.resume_command` and `launch.managed_argv` require API 72, and `profile.tool_presentations` requires API 74, each with a host implementing them. Provider-native status and replies require `session.integration`. |
+| `agent_integrations` | array of tables | no | Agent tools may declare provider-native communication or optional launch metadata. Requires `api_version >= 19`; the launch, detection, and reply-fallback extensions require API 21, the session-id capture extension requires API 22, and the `hooks` and `trust` tables require API 28, the ready-markers extension requires API 31, `display_name` and `icon` require API 33, the extension-sidecar capture backend requires API 34, `profile` requires API 35, the blocked-markers extension requires API 36, the `acp` table requires API 37 and `acp.agent.provide`, `profile`'s `free_text_options` requires API 38, `detection.pane` requires API 39, and `acp.adapter_args` requires API 42, `extension` requires API 46, `launch.oneshot_flag_takes_prompt` requires API 48, `profile`'s `mcp_title_separator` requires API 49, and `launch.session_name_flag` and `launch.oneshot_cheap_model` require API 52, and a nonempty `launch.env` requires API 54, and `sandbox_mounts` requires API 55, and `profile`'s execution fields require API 57 and `acp`, and `json_named_groups` hooks, the `PreInvocation` and `PostInvocation` events and `root_conversation_id` require API 58, and `location = "home"` trust and list pointers require API 59, and `acp.profile.initial_mode` requires API 60, and `launch.capture.preassign` requires API 62, and `store` requires API 68, and `launch.resume_command` and `launch.managed_argv` require API 72, and `profile.tool_presentations` requires API 74, and `profile`'s `use_agent_wording`, `sign_in` and `startup_error_hints` require API 76, each with a host implementing them. Provider-native status and replies require `session.integration`. |
 | `provider_calls` | array of tables | no | Worker methods the host can call on request. Requires `api_version >= 30`, a `[runtime]` and `runtime.worker`. See [Provider calls](#provider-calls-api_version--30). |
 
 ## Agent integrations
@@ -185,6 +185,7 @@ For reply-enabled integrations, the provider report's `reply_keys` must contain 
 The dashboard runs `memory_path_regex` only over a path of at most 1024 characters; a longer path is not matched. A built-in agent's regex has no such limit.
 
 - `mcp_title_separator` (API 49): the text between the server and the tool in the title the agent gives an MCP call, such as `": "` for Claude's `aoe: send`. A Client reads a call of kind `other` whose whole title is a valid MCP server name, the separator and an MCP tool name (letters, digits, `_`, `-` and `.`) as that server's tool, so it gets the MCP tool card. Unset, titles are not parsed and only `mcp_prefixes` names match. It is 1 to 4 printable characters, not all whitespace, with no letter, digit, `_`, `-` or `.`, so it can never split inside a name.
+- Help (API 76): `use_agent_wording`, `sign_in`, `startup_error_hints`. See [Help fields](#help-fields-api-76).
 - `free_text_options` (API 38): `{ selected, labels }`, the options that ask for typed text, sent to Clients on the agent profile so they can recognise one on screen. `selected` is the marker drawn before the highlighted option (1 to 4 printable characters, no whitespace); `labels` holds 1 to 8 unique, nonempty, printable strings of at most 128 bytes, with no leading or trailing whitespace, taken literally rather than as patterns. A Client matches an option by its text as drawn: it joins a wrapped option's rows, drops the `selected` marker or the indent, a leading `<digits>.` number with the spaces after it, and trailing spaces, and the option is a free-text one when that text starts with a label, compared exactly, case included. It takes the lowest highlighted option on screen and reads it within its option list, the rows between blank rows: rows bordered at both ends in the same columns are read without those borders when two or more line up or one meets a frame edge across them; a marked row that starts where another marked row in the list has its option number isn't a highlight, so a `2.` marker isn't taken for option `2.`; and a row indented to an option's text column continues that option, even when it starts with the marker's characters or a number; that column counts the marker in terminal cells and whitespace one column a character, so a row lines up with it only when indented with ASCII spaces. A label never matches later in an option, so `Type something` doesn't match `Skip, or Type something later`, and the number is never part of a label, since it shifts with the option count. A start match is what lets a label match an option the agent draws with a suffix, such as `No, and tell Claude what to do differently (esc)`.
 
 A custom agent the user configures with the same name as a plugin's tool shadows that tool, so the plugin's profile does not apply to it.
@@ -194,6 +195,14 @@ The declaration sets the client profile's presentation fields. One it omits take
 The presentation fields only change the payload the web dashboard and TUI receive, and a profile never makes an agent reviewed.
 
 Lists hold at most 32 unique, nonempty, printable strings of at most 128 bytes; `memory_path_regex` is at most 256 bytes. The agent key, one-shot capture patterns, native config agent, MCP handling and fullscreen probe are daemon-only and not declarable.
+
+#### Help fields (API 76)
+
+The web dashboard shows these when the agent hits a usage limit, needs a login or fails to start. Core's own profile for an agent carries the same data, so an agent without a plugin keeps it.
+
+- `use_agent_wording`: when a usage limit has no reset time, the banner quotes the agent's own status text. Omitted means on; Claude's profile turns it off.
+- `sign_in = { command, api_key_env, sandbox_command }`: the command a user runs in a terminal where the agent runs, such as `claude auth login`, and the environment variable of the API key alternative, such as `ANTHROPIC_API_KEY`. `sandbox_command` replaces `command` in a sandboxed session, for an agent whose browser sign-in calls back to localhost. Commands are 1 to 256 printable bytes; `api_key_env` is an environment variable name. The approval preview lists the commands.
+- `startup_error_hints = [{ match, title, body, docs_url }]`: at most 8 hints. A startup error whose message contains `match`, ignoring case, shows the hint's `title` and plain-text `body`, with a link to `docs_url` when set. `match` is 4 to 128 printable bytes (trimmed, so spaces do not count), `title` 1 to 128, `body` 1 to 1024, and `docs_url` an `https://` URL of at most 256 bytes.
 
 #### Execution fields (API 57)
 

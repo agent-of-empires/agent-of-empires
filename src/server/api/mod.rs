@@ -35,7 +35,6 @@ pub(crate) mod suggestions_tests;
 pub(crate) mod system;
 mod telemetry;
 
-pub(crate) use acp::structured_spawn_error_message;
 pub use acp::{
     acp_attachment, acp_cancel, acp_cancel_subagent, acp_cancel_turn, acp_context_primer,
     acp_disable, acp_enable, acp_files, acp_force_end_turn, acp_prompt, acp_prompt_diff_comments,
@@ -48,6 +47,7 @@ pub(crate) use acp::{
     publish_startup_error_if_current, publish_startup_error_with_cause_if_current,
     recover_pending_terminal_handoffs, HandoffRecovery,
 };
+pub(crate) use acp::{structured_spawn_error_message, MAX_ATTACHMENTS, MAX_TOTAL_ATTACHMENT_BYTES};
 
 pub use queue::{queue_clear, queue_edit, queue_enqueue, queue_list, queue_remove};
 pub(crate) use scheduled_prompts::{scheduled_prompts_list, scheduled_prompts_update};
