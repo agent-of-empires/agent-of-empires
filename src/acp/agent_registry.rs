@@ -342,8 +342,11 @@ impl AgentRegistry {
                     if acp_declaration_applies(plugin, entry)
                         && collision(&acp.id, &acp.aliases, &replaced).is_none()
                     {
-                        let error = "a file it runs changed since it was approved";
-                        self.refuse_takeover(plugin, &entry.tool, acp, error);
+                        let error = format!(
+                            "a file it runs changed since it was approved; `aoe plugin update {}` reinstalls it",
+                            plugin.id()
+                        );
+                        self.refuse_takeover(plugin, &entry.tool, acp, &error);
                     }
                 }
             }
