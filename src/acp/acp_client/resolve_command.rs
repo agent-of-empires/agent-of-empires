@@ -128,15 +128,16 @@ pub fn derived_agent_cli_env(
 }
 
 /// Every new process runs the adapter its plugin declares now, under the approval in force
-/// now; a running one keeps its lease. A gone row keeps the captured adapter without a
-/// grant, so nothing installs or runs it.
-pub fn revalidate_plugin_adapter(spec: &mut crate::acp::AgentSpec) {
-    let Some(adapter) = spec.plugin_adapter.as_mut() else {
+/// now; a running one keeps its lease.
+pub fn revalidate_plugin_adapter(config: &mut super::SpawnConfig) {
+    let registry = crate::acp::agent_registry::AgentRegistry::with_defaults();
+    let Some(current) = registry.refresh_plugin_adapter(&mut config.spec) else {
         return;
     };
-    match crate::acp::agent_registry::AgentRegistry::with_defaults().current_adapter(adapter) {
-        Some(current) => *adapter = current,
-        None => adapter.granted_digest = None,
+    config.adapter_compat.clone_from(&current.adapter);
+    if let Some(proxy) = config.proxy.as_mut() {
+        proxy.adapter.clone_from(&current.adapter);
+        proxy.compat.clone_from(&current.compat);
     }
 }
 

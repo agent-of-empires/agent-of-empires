@@ -409,22 +409,34 @@ impl AgentRegistry {
         self.get(base).map(|_| base.clone())
     }
 
-    /// The adapter `adapter`'s agent declares now, with its current grant; `None` once that
-    /// agent is gone, disabled or names another binary. A captured spec may predate an update
-    /// or a withdrawal.
-    pub fn current_adapter(
+    /// Move a captured plugin adapter launch to what its agent declares now: the adapter, its
+    /// arguments and its grant together, keeping arguments a command override put first.
+    /// Returns the row's proxy, whose compat the launch takes too. A row that is gone,
+    /// disabled or names another binary keeps the capture without a grant, so nothing
+    /// installs or runs it.
+    pub fn refresh_plugin_adapter(
         &self,
-        adapter: &crate::acp::adapters::PluginAdapter,
-    ) -> Option<crate::acp::adapters::PluginAdapter> {
-        self.agents
-            .values()
-            .filter_map(|agent| agent.spec.plugin_adapter.as_ref())
-            .find(|row| {
-                row.plugin_id == adapter.plugin_id
-                    && row.agent_id == adapter.agent_id
-                    && row.binary == adapter.binary
-            })
-            .cloned()
+        spec: &mut AgentSpec,
+    ) -> Option<&crate::acp::acp_client::ProxySpec> {
+        let captured = spec.plugin_adapter.as_mut()?;
+        let current = self.agents.values().find_map(|agent| {
+            let row = agent.spec.plugin_adapter.as_ref()?;
+            (row.plugin_id == captured.plugin_id
+                && row.agent_id == captured.agent_id
+                && row.binary == captured.binary)
+                .then_some((row, agent.proxy.as_ref()?))
+        });
+        let refreshed = current.and_then(|(row, proxy)| {
+            let prefix = spec.args.strip_suffix(captured.args.as_slice())?;
+            Some(([prefix, row.args.as_slice()].concat(), row, proxy))
+        });
+        let Some((args, row, proxy)) = refreshed else {
+            captured.granted_digest = None;
+            return None;
+        };
+        spec.args = args;
+        *captured = row.clone();
+        Some(proxy)
     }
 
     /// The registry row whose adapter a spawn of `name` runs, by the precedence of
@@ -686,11 +698,11 @@ mod tests {
 
     /// The row carries the digest the user approved, never one re-read from disk, so a
     /// lock changed after approval no longer matches what the install checks. A spec captured
-    /// earlier launches the adapter and approval in force now.
+    /// earlier launches the adapter, arguments, compat and approval in force now.
     #[test]
     fn plugin_adapter_carries_the_approved_digest_not_the_disk_one() {
         use crate::acp::adapter_lock::{inputs_digest, read_inputs};
-        use aoe_plugin_api::agent_integration::AcpAdapter;
+        use aoe_plugin_api::agent_integration::{AcpAdapter, AcpCompat};
         let temp = tempfile::tempdir().unwrap();
         let dir = plugin_dir(temp.path(), "acme");
         std::fs::create_dir_all(dir.join("adapter")).unwrap();
@@ -698,13 +710,16 @@ mod tests {
         std::fs::write(dir.join("adapter/package-lock.json"), "{}").unwrap();
         let approved = inputs_digest(&read_inputs(&dir, "adapter").unwrap());
         std::fs::write(dir.join("adapter/package-lock.json"), "{\"changed\":1}").unwrap();
-        let updated = |grant: Option<&str>, pin: &str, package_dir: &str| {
+        let updated = |grant: Option<&str>, pin: &str, package_dir: &str, args: &[&str]| {
             let mut loaded = acp_plugin("acme.zeta", "zzzeta", "zeta-acp", &[], &dir);
-            loaded.manifest.agent_integrations[0]
-                .acp
-                .as_mut()
-                .unwrap()
-                .adapter = Some(AcpAdapter {
+            let acp = loaded.manifest.agent_integrations[0].acp.as_mut().unwrap();
+            acp.adapter_args = args.iter().map(|arg| arg.to_string()).collect();
+            acp.compat = Some(AcpCompat {
+                expected_agent_name: None,
+                min_version: Some(pin.into()),
+                capability_min_versions: Default::default(),
+            });
+            acp.adapter = Some(AcpAdapter {
                 upstream_package: "@acme/zeta-acp".into(),
                 upstream_pin: pin.into(),
                 package_dir: package_dir.into(),
@@ -718,26 +733,38 @@ mod tests {
             }
             AgentRegistry::with_snapshot(&plugins)
         };
-        let registry = |grant: Option<&str>| updated(grant, "2.1.0", "adapter");
-        let adapter = |grant: Option<&str>| {
-            let agent = registry(grant).resolved("zeta-acp").cloned().unwrap();
-            agent.spec.plugin_adapter.unwrap()
-        };
+        let registry = |grant: Option<&str>| updated(grant, "2.1.0", "adapter", &["--acp"]);
+        let spec =
+            |grant: Option<&str>| registry(grant).resolved("zeta-acp").cloned().unwrap().spec;
         let on_disk = inputs_digest(&read_inputs(&dir, "adapter").unwrap());
         assert_ne!(approved, on_disk);
-        assert_eq!(adapter(None).granted_digest, None);
-        let captured = adapter(Some(&approved));
-        assert_eq!(captured.granted_digest, Some(approved));
-        let update = updated(Some("update"), "2.2.0", "adapter-v2")
-            .current_adapter(&captured)
+        assert_eq!(spec(None).plugin_adapter.unwrap().granted_digest, None);
+        let mut captured = spec(Some(&approved));
+        assert_eq!(
+            captured.plugin_adapter.as_ref().unwrap().granted_digest,
+            Some(approved)
+        );
+        // A command override's arguments come before the declared ones and stay.
+        captured.args.insert(0, "--override".into());
+        let mut launch = captured.clone();
+        let proxy = updated(Some("update"), "2.2.0", "adapter-v2", &["--acp", "--v2"])
+            .refresh_plugin_adapter(&mut launch)
+            .cloned()
             .unwrap();
+        let update = launch.plugin_adapter.unwrap();
         assert_eq!(update.granted_digest.as_deref(), Some("update"));
         assert_eq!(
             (update.upstream_pin.as_str(), update.package_dir.as_str()),
             ("2.2.0", "adapter-v2")
         );
-        let withdrawn = registry(None).current_adapter(&captured).unwrap();
-        assert_eq!(withdrawn.granted_digest, None);
+        assert_eq!(launch.args, ["--override", "--acp", "--v2"]);
+        let floor = proxy.adapter.and_then(|compat| compat.min_version);
+        assert_eq!(floor, Some(semver::Version::new(2, 2, 0)));
+        let mut withdrawn = captured;
+        assert!(registry(None)
+            .refresh_plugin_adapter(&mut withdrawn)
+            .is_some());
+        assert_eq!(withdrawn.plugin_adapter.unwrap().granted_digest, None);
     }
 
     #[test]

@@ -1335,7 +1335,7 @@ pub(super) async fn set_up_adapter(
     cancellation: &CancellationToken,
     mut publish: impl FnMut(&Event),
 ) -> AdapterSetup {
-    crate::acp::acp_client::revalidate_plugin_adapter(&mut config.spec);
+    crate::acp::acp_client::revalidate_plugin_adapter(config);
     let Some(installer) = installer else {
         return AdapterSetup::Ready;
     };

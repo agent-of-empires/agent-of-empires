@@ -167,6 +167,7 @@ impl ResolvedAcpAgent {
             plugin_dir: dir.to_path_buf(),
             agent_id: acp.id.clone(),
             binary: command.clone(),
+            args: args.clone(),
             upstream_package: adapter.upstream_package.clone(),
             upstream_pin: adapter.upstream_pin.clone(),
             package_dir: adapter.package_dir.clone(),

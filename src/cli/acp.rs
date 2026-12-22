@@ -1511,6 +1511,7 @@ mod tests {
             plugin_dir: "/nonexistent".into(),
             agent_id: "acme".into(),
             binary: plugin.spec.command.clone(),
+            args: Vec::new(),
             upstream_package: "@acme/acme-acp".into(),
             upstream_pin: "1.2.3".into(),
             package_dir: "adapter".into(),

@@ -707,7 +707,7 @@ impl AcpClient {
         if let Some(path) = config.additional_dirs.iter().find(|dir| !dir.exists()) {
             return Err(AcpError::ProjectPathMissing { path: path.clone() });
         }
-        revalidate_plugin_adapter(&mut config.spec);
+        revalidate_plugin_adapter(&mut config);
         inject_agent_cli_env(&mut config)?;
         let state = Arc::<SessionState>::default();
         state.pin_presentations(config.execution.as_ref());

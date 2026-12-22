@@ -40,6 +40,9 @@ pub struct PluginAdapter {
     /// The declaring ACP agent, so two agents of one plugin never share versions.
     pub agent_id: String,
     pub binary: String,
+    /// The arguments the declaration passes `binary`, after any a command override adds.
+    #[serde(default)]
+    pub args: Vec<String>,
     pub upstream_package: String,
     pub upstream_pin: String,
     pub package_dir: String,
@@ -1309,6 +1312,7 @@ mod tests {
             plugin_dir: app.join("plugin"),
             agent_id: "acme-agent".into(),
             binary: binary.into(),
+            args: Vec::new(),
             upstream_package: package.into(),
             upstream_pin: "1.0.0".into(),
             package_dir: "adapter".into(),
@@ -1366,6 +1370,7 @@ mod tests {
             plugin_dir: plugin_dir.clone(),
             agent_id: "acme-agent".into(),
             binary: "up".into(),
+            args: Vec::new(),
             upstream_package: "up".into(),
             upstream_pin: "1.0.0".into(),
             package_dir: "adapter".into(),
@@ -1515,6 +1520,7 @@ mod tests {
             plugin_dir: plugin_dir.clone(),
             agent_id: "acme-agent".into(),
             binary: "up".into(),
+            args: Vec::new(),
             upstream_package: "up".into(),
             upstream_pin: "1.0.0".into(),
             package_dir: "adapter".into(),
