@@ -37,7 +37,7 @@ export function PluginRow({
 }: Props) {
   const repo = githubUrl(plugin.source);
   const menu: OverflowItem[] = [
-    { label: "Uninstall", onClick: onUninstall },
+    ...(plugin.source ? [{ label: "Uninstall", onClick: onUninstall }] : []),
     ...(repo ? [{ label: "View on GitHub", onClick: () => void window.open(repo, "_blank", "noopener") }] : []),
   ];
   const updateButton = !readOnly && update?.needs_update && (
@@ -106,7 +106,13 @@ export function PluginRow({
             disabled={toggleBusy}
             onChange={onToggle}
           />
-          {!plugin.builtin && <OverflowMenu items={menu} label={`More for ${plugin.name}`} />}
+          {/* A row with nothing in its menu keeps the ⋯ slot, so the switches stay in line. */}
+          {!plugin.builtin &&
+            (menu.length > 0 ? (
+              <OverflowMenu items={menu} label={`More for ${plugin.name}`} />
+            ) : (
+              <span aria-hidden className="w-8 shrink-0" />
+            ))}
         </div>
       )}
       <ChevronRight className="size-4 shrink-0 text-text-dim" strokeWidth={1.75} aria-hidden />

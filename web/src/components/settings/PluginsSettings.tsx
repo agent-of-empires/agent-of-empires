@@ -61,6 +61,12 @@ export function PluginsSettings({
   );
   const [detail, setDetail] = useState<DetailTarget | null>(null);
   const [confirmUninstall, setConfirmUninstall] = useState<PluginView | null>(null);
+  const marketplaceTabRef = useRef<HTMLButtonElement>(null);
+  // The link goes away with the empty list, so focus moves to the tab it opened.
+  const openMarketplace = () => {
+    setTab("marketplace");
+    marketplaceTabRef.current?.focus();
+  };
   const uninstallDialogRef = useRef<HTMLDivElement | null>(null);
   const [confirmWebOff, setConfirmWebOff] = useState<PluginView | null>(null);
   const [job, setJob] = useState<PluginJobRef | null>(null);
@@ -215,6 +221,7 @@ export function PluginsSettings({
             {(["installed", "marketplace"] as const).map((t) => (
               <button
                 key={t}
+                ref={t === "marketplace" ? marketplaceTabRef : undefined}
                 type="button"
                 role="tab"
                 aria-selected={tab === t}
@@ -239,7 +246,7 @@ export function PluginsSettings({
               <button
                 type="button"
                 className={BUTTON_INLINE}
-                disabled={updates.checking}
+                disabled={updates.checking || !data}
                 onClick={() => void updates.check(data?.plugins ?? [])}
                 data-testid="plugins-check-updates"
               >
@@ -282,7 +289,7 @@ export function PluginsSettings({
                   <PanelMessage className="px-1" testId="plugins-empty">
                     No plugins of your own yet.{" "}
                     {!readOnly && (
-                      <button type="button" className={BUTTON_INLINE} onClick={() => setTab("marketplace")}>
+                      <button type="button" className={BUTTON_INLINE} onClick={openMarketplace}>
                         Browse the Marketplace
                       </button>
                     )}
@@ -365,6 +372,8 @@ export function PluginsSettings({
                 type="button"
                 className={BUTTON_GHOST}
                 onClick={() => setConfirmUninstall(null)}
+                // Opened from a row's ⋯, whose item is gone; Cancel is the safe place to land.
+                autoFocus
                 data-testid="plugin-uninstall-cancel"
               >
                 Cancel

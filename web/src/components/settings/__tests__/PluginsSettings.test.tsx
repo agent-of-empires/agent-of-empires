@@ -143,7 +143,7 @@ const onPluginsChanged = vi.fn();
 const onClosePlugin = vi.fn();
 
 /** The Plugins page as Settings hosts it, with the open plugin in state in place of the URL. */
-function Host({ initial, settings }: { initial: string | null; settings?: string }) {
+function Host({ initial, settings, readOnly }: { initial: string | null; settings?: string; readOnly?: boolean }) {
   const [open, setOpen] = useState(initial);
   return (
     <PluginsSettings
@@ -155,14 +155,15 @@ function Host({ initial, settings }: { initial: string | null; settings?: string
         setOpen(null);
       }}
       onPluginsChanged={onPluginsChanged}
+      readOnly={readOnly}
       renderSettings={(id) => (settings ? <p>{`${settings} of ${id}`}</p> : null)}
     />
   );
 }
 
-function renderWith(plugins?: PluginView[], open: string | null = null, settings?: string) {
+function renderWith(plugins?: PluginView[], open: string | null = null, settings?: string, readOnly = false) {
   if (plugins) api.fetchPlugins.mockResolvedValue(list(plugins));
-  return render(<Host initial={open} settings={settings} />);
+  return render(<Host initial={open} settings={settings} readOnly={readOnly} />);
 }
 
 describe("installed plugins", () => {
@@ -177,9 +178,20 @@ describe("installed plugins", () => {
   it("a list that failed to load can be read again", async () => {
     api.fetchPlugins.mockResolvedValueOnce(null);
     renderWith();
-    fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
+    const retry = await screen.findByRole("button", { name: "Retry" });
+    // A check needs the list to know which version each result is for.
+    expect((screen.getByTestId("plugins-check-updates") as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(retry);
     await screen.findByTestId("plugin-aoe.status");
     expect(screen.queryByText("Failed to load plugins.")).toBeNull();
+  });
+
+  it("read-only (CityHall) offers no Check for updates, Marketplace or ⋯", async () => {
+    renderWith(undefined, null, undefined, true);
+    await screen.findByTestId("plugin-example.plugin");
+    expect(screen.queryByTestId("plugins-check-updates")).toBeNull();
+    expect(screen.queryByRole("tab")).toBeNull();
+    expect(screen.queryByRole("button", { name: "More for Example" })).toBeNull();
   });
 
   it("a read still on its way when a toggle lands does not bring back the old list", async () => {
@@ -542,15 +554,18 @@ describe("uninstall and job progress", () => {
 
   it("a row's ⋯ offers Uninstall, with the same confirm, and the plugin's GitHub page", async () => {
     const open = vi.spyOn(window, "open").mockReturnValue(null);
-    renderWith();
+    // Without a recorded source the Daemon can't uninstall it and there is no page to open, so it has no ⋯.
+    renderWith([STATUS, EXAMPLE, { ...EXAMPLE, id: "local.plugin", name: "Local", source: null }]);
     fireEvent.click(await screen.findByRole("button", { name: "More for Example" }));
     fireEvent.click(screen.getByRole("menuitem", { name: "View on GitHub" }));
     expect(open).toHaveBeenCalledWith("https://github.com/example/plugin", "_blank", "noopener");
     fireEvent.click(screen.getByRole("button", { name: "More for Example" }));
     fireEvent.click(screen.getByRole("menuitem", { name: "Uninstall" }));
+    expect(document.activeElement).toBe(screen.getByTestId("plugin-uninstall-cancel"));
     await click("plugin-uninstall-confirm-button");
     await waitFor(() => expect(api.startPluginUninstall).toHaveBeenCalledWith("example.plugin"));
     expect(screen.queryByRole("button", { name: "More for Agent Status Detection" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "More for Local" })).toBeNull();
     open.mockRestore();
   });
 

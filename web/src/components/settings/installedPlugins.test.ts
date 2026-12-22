@@ -3,7 +3,8 @@ import { describe, expect, it } from "vitest";
 import type { PluginView } from "../../lib/api";
 import { githubUrl, splitInstalled, type CheckedUpdate } from "./installedPlugins";
 
-const plugin = (id: string, builtin = false): PluginView => ({ id, builtin, version: "1.0.0" }) as PluginView;
+const plugin = (id: string, builtin = false): PluginView =>
+  ({ id, builtin, version: "1.0.0", source: `gh:acme/${id}` }) as PluginView;
 const update = (id: string, over: Partial<CheckedUpdate> = {}): CheckedUpdate => ({
   id,
   source: `gh:acme/${id}`,
@@ -21,6 +22,7 @@ describe("splitInstalled", () => {
     ["no check yet", {}, 0],
     ["an update for one of yours", { a: update("a") }, 1],
     ["a result from before the plugin changed version", { a: update("a", { installed: "0.9.0" }) }, 0],
+    ["a result for the same version from another source", { a: update("a", { source: "gh:other/a" }) }, 0],
     ["a failed check", { a: update("a", { needs_update: false, available: null, error: "offline" }) }, 0],
     ["two up to date, one not", { a: update("a"), b: update("b", { needs_update: false }) }, 1],
   ])("%s", (_label, updates, count) => {

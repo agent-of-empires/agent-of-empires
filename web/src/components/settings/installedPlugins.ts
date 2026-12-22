@@ -2,7 +2,7 @@ import type { PluginUpdateStatus, PluginView } from "../../lib/api";
 import { safeGetItem, safeSetItem } from "../../lib/safeStorage";
 
 /** An update check's result for one plugin, with the version installed when it ran. */
-export type CheckedUpdate = PluginUpdateStatus & { installed?: string };
+export type CheckedUpdate = PluginUpdateStatus & { installed: string };
 
 export interface UpdateCheck {
   at: number;
@@ -25,9 +25,9 @@ export function saveUpdateCheck(check: UpdateCheck): void {
   safeSetItem(LAST_CHECK_KEY, JSON.stringify(check));
 }
 
-/** The check's result for this plugin, unless the plugin changed version since it ran. */
+/** The check's result for this plugin, unless it was reinstalled or changed version since the check ran. */
 export function updateFor(plugin: PluginView, update: CheckedUpdate | undefined): CheckedUpdate | undefined {
-  return update && (update.installed === undefined || update.installed === plugin.version) ? update : undefined;
+  return update?.installed === plugin.version && update.source === plugin.source ? update : undefined;
 }
 
 /** Splits the installed plugins into the user's own and AoE's built-in ones, and counts the updates for the user's. */

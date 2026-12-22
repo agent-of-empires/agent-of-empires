@@ -65,7 +65,9 @@ test("with nothing of your own, Yours says so and leads to the Marketplace", asy
   await openInstalled(page, [WEB]);
   await expect(page.getByRole("region", { name: "Yours" })).toContainText("No plugins of your own yet.");
   await page.getByRole("button", { name: "Browse the Marketplace" }).click();
-  await expect(page.getByRole("tab", { name: /marketplace/i })).toHaveAttribute("aria-selected", "true");
+  const marketplace = page.getByRole("tab", { name: /marketplace/i });
+  await expect(marketplace).toHaveAttribute("aria-selected", "true");
+  await expect(marketplace).toBeFocused();
 });
 
 test.describe("on a phone", () => {
