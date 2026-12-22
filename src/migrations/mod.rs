@@ -133,7 +133,7 @@ use anyhow::{Context, Result};
 use std::fs;
 use tracing::{debug, info};
 
-const CURRENT_VERSION: u32 = 86;
+const CURRENT_VERSION: u32 = 87;
 const VERSION_FILE: &str = ".schema_version";
 
 /// Version, log name, and the one-time transformation to run.
@@ -834,6 +834,43 @@ mod tests {
         .unwrap();
         assert_eq!(journal["version"], 3);
         assert_eq!(journal["owners"], serde_json::json!([]));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn schema_86_upgrade_adds_the_retained_option_to_auto_start_switches() {
+        let temp = tempfile::tempdir().unwrap();
+        let _guard = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let app = crate::session::get_app_dir().unwrap();
+        fs::create_dir_all(&app).unwrap();
+        fs::write(app.join(VERSION_FILE), "86").unwrap();
+        let db = app.join(crate::plugin::host_api::EVENTS_DB);
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE suggestion_auto_start (
+                     profile TEXT NOT NULL,
+                     provider_id TEXT NOT NULL,
+                     criterion TEXT NOT NULL,
+                     cap INTEGER NOT NULL,
+                     in_flight INTEGER NOT NULL DEFAULT 3,
+                     PRIMARY KEY (profile, provider_id, criterion)
+                 );
+                 INSERT INTO suggestion_auto_start (profile, provider_id, criterion, cap, in_flight)
+                 VALUES ('default', 'acme.github', 'assigned', 5, 2);",
+            )
+            .unwrap();
+
+        run_migrations().unwrap();
+
+        assert_eq!(get_current_version(), CURRENT_VERSION);
+        let retained: i64 = rusqlite::Connection::open(&db)
+            .unwrap()
+            .query_row("SELECT retained FROM suggestion_auto_start", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(retained, 0);
     }
 
     #[test]
