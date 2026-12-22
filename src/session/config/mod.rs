@@ -3882,6 +3882,11 @@ pub fn enforce_sandbox(sandboxed: bool) -> Result<()> {
     Ok(())
 }
 
+/// Whether `sandbox.required` is on. A config [`enforce_sandbox`] cannot read counts as on.
+pub fn sandbox_required() -> bool {
+    enforce_sandbox(false).is_err()
+}
+
 impl SandboxConfig {
     /// Whether a new session that names no choice is sandboxed.
     pub fn on_by_default(&self) -> bool {

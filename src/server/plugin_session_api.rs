@@ -559,10 +559,9 @@ async fn admit_and_create(
         worktree_branch: None,
         create_new_branch: false,
         base_branch: None,
-        // The plugin opts into sandboxing; the host resolves the image from its
-        // own config (a plugin cannot pick an image). Sandboxing only contains
-        // the agent, so it rides on session.create.
-        sandbox: req.sandbox,
+        // The plugin opts into sandboxing, or `sandbox.required` does, since a plugin cannot leave
+        // the choice open. The host resolves the image (a plugin cannot pick one).
+        sandbox: req.sandbox || crate::session::config::sandbox_required(),
         sandbox_image: None,
         pull_latest_image: false,
         yolo_mode: false,
@@ -685,6 +684,13 @@ fn map_create_error(e: anyhow::Error) -> DispatchError {
         return DispatchError::with_kind(
             codes::FAILED_PRECONDITION,
             "create_outcome_unknown",
+            e.to_string(),
+        );
+    }
+    if e.is::<crate::session::config::SandboxRequired>() {
+        return DispatchError::with_kind(
+            codes::FAILED_PRECONDITION,
+            "sandbox_required",
             e.to_string(),
         );
     }
@@ -1954,6 +1960,25 @@ mod tests {
         .expect_err("unattended without the grant must be refused");
         assert_eq!(err.code, codes::POLICY_DENIED);
         assert_eq!(kind(&err), "unattended_grant_required");
+    }
+
+    /// A plugin cannot ask for no sandbox, so `sandbox.required` sandboxes its session: this
+    /// one gets as far as finding no container runtime.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn sandbox_required_sandboxes_a_plugin_session() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let root = tempfile::tempdir().unwrap();
+        let _runtime = crate::session::test_support::unavailable_container_runtime(root.path());
+        crate::session::update_config(|config| config.sandbox.required = true).unwrap();
+        crate::session::Storage::new_unwatched("test").unwrap();
+        let (deps, _state, _dir) = test_deps(Vec::new());
+        let create = serde_json::json!({"agent_id": "claude", "project_path": "/tmp"});
+        let ctx = ctx_with(&["session.create"]);
+        let err = dispatch(&deps, &ctx, "sessions.create", &create)
+            .await
+            .expect_err("no container runtime");
+        assert!(err.message.contains("runtime is not installed"), "{err:?}");
     }
 
     /// A payload smuggling an unknown field (a would-be bypass flag) is

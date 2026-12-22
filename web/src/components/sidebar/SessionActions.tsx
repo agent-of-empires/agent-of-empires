@@ -299,6 +299,8 @@ function buildRowActions(
         view: "structured",
         profile: s.profile || undefined,
         fork_from: s.acp_session_id!,
+        // A fork follows its source, as on the CLI, so `sandbox.required` refuses only a host one.
+        sandbox: s.is_sandboxed,
       });
       if (result.ok && result.session) requestOpenSession(result.session.id);
       else reportError(result.error ?? "Could not fork this session. Please try again.");

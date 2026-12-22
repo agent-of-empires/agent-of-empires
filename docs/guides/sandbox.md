@@ -75,7 +75,7 @@ AoE creates containers with `--init`, so PID 1 is a small init that cleans up or
 required = true
 ```
 
-With `required` on in the global `config.toml`, the Daemon refuses to create or start a session outside a sandbox, whether the request comes from the CLI, the TUI, the web dashboard, MCP or a plugin. No profile, project or repository can turn it off. A new session that names no choice is sandboxed, and without a working container runtime it fails instead of falling back to the host. Two requests still have to ask for one: `POST /api/sessions` needs `"sandbox": true`, and `aoe add --fork-from` follows its source session, so forking a host session is refused.
+With `required` on in the global `config.toml`, the Daemon refuses to create or start a session outside a sandbox, whether the request comes from the CLI, the TUI, the web dashboard, MCP or a plugin. No profile, project or repository can turn it off. A new session that names no choice is sandboxed, and without a working container runtime it fails instead of falling back to the host. Two requests still have to ask for one: `POST /api/sessions` needs `"sandbox": true`, and a fork, from `aoe add --fork-from` or the dashboard, follows its source session, so forking a host session is refused. A plugin's `sessions.create` and a suggestion's Start are always sandboxed, including from a preset saved with the sandbox off.
 
 Only `required` itself is read for this, so a mistake elsewhere in `config.toml` does not block host sessions. A `config.toml` that cannot be parsed, or a `required` that is not `true` or `false`, refuses them, since it may hold the requirement.
 
