@@ -2948,7 +2948,7 @@ impl<'a> ContainerAgentSelection<'a> {
             home,
             crate::containers::get_container_runtime().supports_read_only_volumes(),
         );
-        let binding = provider_binding(effective, &mounts);
+        let binding = provider_binding(&providers, sandbox_info.provider.as_deref());
         ProviderGrant {
             providers,
             mounts,
@@ -2976,38 +2976,26 @@ pub(crate) fn container_provider_binding(
         .binding)
 }
 
-/// What a container takes from the provider in effect: `none` without one, else a digest
-/// of the provider's id, the routing flags a pick writes, its forwarded keys and the
-/// `mounts` it grants. A container built with other grants, such as for the agent a switch
-/// never handed over to or before a plugin update changed them, is then not reused. The
+/// What a container may take from its agent's providers: `none` without any, else a digest
+/// of each provider's declared id, routing flags, forwarded keys and mounts, and the session
+/// pick. A container built with other grants, such as for the agent a switch never handed
+/// over to or before a plugin update changed them, is then not reused. Nothing read from the
+/// host goes in, so a daemon restarted under another environment keeps the container. The
 /// agent's name is left out: an alias reaches the same grants under another name.
 fn provider_binding(
-    provider: Option<(&aoe_plugin_api::agent_integration::AgentProvider, bool)>,
-    mounts: &[VolumeMount],
+    providers: &[aoe_plugin_api::agent_integration::AgentProvider],
+    pick: Option<&str>,
 ) -> String {
     use sha2::{Digest, Sha256};
-    let Some((provider, picked)) = provider else {
+    if providers.is_empty() {
         return "none".to_string();
-    };
-    let routing = provider.env.iter().filter(|_| picked);
-    let values = [provider.id.as_str()]
-        .into_iter()
-        .chain(routing.flat_map(|(key, value)| [key.as_str(), value.as_str()]))
-        .chain([""])
-        .chain(provider.forward.iter().map(String::as_str))
-        .chain([""])
-        .chain(
-            mounts
-                .iter()
-                .flat_map(|mount| [mount.host_path.as_str(), mount.container_path.as_str()]),
-        );
-    let mut digest = Sha256::new();
-    for value in values {
-        digest.update((value.len() as u64).to_le_bytes());
-        digest.update(value.as_bytes());
     }
-    digest
-        .finalize()
+    let declared: Vec<_> = providers
+        .iter()
+        .map(|p| (&p.id, &p.env, &p.forward, &p.mounts))
+        .collect();
+    let declared = serde_json::to_vec(&(declared, pick)).expect("provider fields serialize");
+    Sha256::digest(declared)
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
@@ -8654,6 +8642,8 @@ volume_ignores = ["target", "node_modules"]
             (None, Some("vertex"), "opencode", true, false, false),
         ];
 
+        // The binding a reuse compares follows the declarations, never the host's variables.
+        let mut bindings = std::collections::HashMap::new();
         for &(flag, provider, tool, write_default, write_custom, mounted) in cases {
             let label = format!("flag={flag:?} provider={provider:?} tool={tool}");
             let temp_home = TempDir::new().unwrap();
@@ -8676,6 +8666,10 @@ volume_ignores = ["target", "node_modules"]
 
             let project_dir = TempDir::new().unwrap();
             let config = run_build_for_vertex_test(tool, None, provider, project_dir.path());
+            let binding = bindings
+                .entry((provider, tool))
+                .or_insert(config.provider_binding.clone());
+            assert_eq!(*binding, config.provider_binding, "{label}");
             let mount = config.volumes.iter().find(|v| v.container_path == TARGET);
             assert_eq!(mount.is_some(), mounted, "{label}");
             if let Some(mount) = mount {
@@ -8712,15 +8706,11 @@ volume_ignores = ["target", "node_modules"]
         }
 
         // An update that withdraws a provider's mount changes the binding a reuse compares.
-        let vertex = vertex.unwrap();
-        let mounts = provider_mounts(Some(vertex), temp_home.path(), true);
-        let bound = provider_binding(Some((vertex, true)), &mounts);
-        let mut withdrawn = vertex.clone();
-        withdrawn.mounts.clear();
-        let unmounted = provider_mounts(Some(&withdrawn), temp_home.path(), true);
+        let mut withdrawn = providers.to_vec();
+        withdrawn.iter_mut().for_each(|p| p.mounts.clear());
         assert_ne!(
-            bound,
-            provider_binding(Some((&withdrawn, true)), &unmounted)
+            provider_binding(providers, Some("vertex")),
+            provider_binding(&withdrawn, Some("vertex"))
         );
     }
 
