@@ -195,6 +195,22 @@ describe("MobileTerminalToolbar Ctrl latch", () => {
   });
 });
 
+describe("MobileTerminalToolbar hold", () => {
+  it("a keyboard or assistive click during a hold sends once and leaves the hold's own click suppressed", () => {
+    vi.useFakeTimers();
+    const { sendData } = renderToolbar({ keys: ["backspace"] });
+    const back = screen.getByRole("button", { name: "Backspace" });
+    fireEvent.pointerDown(back);
+    act(() => vi.advanceTimersByTime(HOLD_REPEAT_DELAY_MS));
+    expect(sendData).toHaveBeenCalledTimes(1);
+    fireEvent.click(back, { detail: 0 });
+    expect(sendData).toHaveBeenCalledTimes(2);
+    fireEvent.pointerUp(back);
+    fireEvent.click(back, { detail: 1 });
+    expect(sendData).toHaveBeenCalledTimes(2);
+  });
+});
+
 describe("MobileTerminalToolbar before the socket opens", () => {
   it("while disabled no key sends, pastes, composes, latches Ctrl or repeats, and each acts once enabled", async () => {
     vi.useFakeTimers();

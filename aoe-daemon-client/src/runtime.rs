@@ -163,6 +163,9 @@ pub struct RuntimeInfo {
     /// Supports Terminal start with selection fencing and physical pane admission.
     #[serde(default)]
     pub cli_terminal_start: bool,
+    /// Supports the Daemon-owned Terminal restart batch.
+    #[serde(default)]
+    pub cli_terminal_restart_all: bool,
     pub epoch: String,
     pub namespace: String,
     pub tmux_socket: Option<String>,

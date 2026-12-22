@@ -35,7 +35,6 @@ pub(crate) mod suggestions_tests;
 pub(crate) mod system;
 mod telemetry;
 
-pub(crate) use acp::structured_spawn_error_message;
 pub use acp::{
     acp_attachment, acp_cancel, acp_cancel_subagent, acp_cancel_turn, acp_context_primer,
     acp_disable, acp_enable, acp_files, acp_force_end_turn, acp_prompt, acp_prompt_diff_comments,
@@ -48,6 +47,7 @@ pub(crate) use acp::{
     publish_startup_error_if_current, publish_startup_error_with_cause_if_current,
     recover_pending_terminal_handoffs, HandoffRecovery,
 };
+pub(crate) use acp::{structured_spawn_error_message, MAX_ATTACHMENTS, MAX_TOTAL_ATTACHMENT_BYTES};
 
 pub use queue::{queue_clear, queue_edit, queue_enqueue, queue_list, queue_remove};
 pub(crate) use scheduled_prompts::{scheduled_prompts_list, scheduled_prompts_update};
@@ -98,12 +98,12 @@ pub use sessions::{
     ensure_tool, force_smart_rename, get_recent_projects, kill_terminal, list_session_dir,
     list_sessions, move_session_entry, paste_image, preview_volume_ignores_globs, read_output,
     reclaim_session_ownership, recreate_container, remove_session_link, rename_session,
-    resolve_access_request, resolve_plugin_prompt, restart_session, restore_session,
-    review_creation_trust, save_session_file, search_sessions, select_session_diff_base,
-    send_message, serve_session_artifact, session_account_targets, session_diff_file,
-    session_diff_file_raw, session_diff_files, session_file, session_file_raw, session_surfaces,
-    set_session_diff_base, set_worktree_name, start_session, stop_auxiliary, stop_session,
-    stop_terminal_session, summarize_session, touch_session_access, trash_session,
+    resolve_access_request, resolve_plugin_prompt, restart_all_sessions, restart_session,
+    restore_session, review_creation_trust, save_session_file, search_sessions,
+    select_session_diff_base, send_message, serve_session_artifact, session_account_targets,
+    session_diff_file, session_diff_file_raw, session_diff_files, session_file, session_file_raw,
+    session_surfaces, set_session_diff_base, set_worktree_name, start_session, stop_auxiliary,
+    stop_session, stop_terminal_session, summarize_session, touch_session_access, trash_session,
     update_session_archive, update_session_diff_base, update_session_group, update_session_hidden,
     update_session_ignored, update_session_mcp_access, update_session_notifications,
     update_session_pin, update_session_snooze, update_session_unread, update_sidebar_view,
@@ -540,6 +540,11 @@ mod tests {
                 "delete_workspace",
                 "empty_trash",
             ],
+        ),
+        (
+            "sessions/restart_all.rs",
+            include_str!("sessions/restart_all.rs"),
+            &["restart_all_sessions"],
         ),
         (
             "sessions/rename.rs",
@@ -2124,6 +2129,7 @@ mod tests {
             (Method::POST, "/api/sessions/missing/trash"),
             (Method::POST, "/api/plugins/commands/missing/invoke"),
             (Method::POST, "/api/sessions/empty-trash"),
+            (Method::POST, "/api/sessions/restart-all"),
             (Method::POST, "/api/groups"),
             (Method::PATCH, "/api/groups"),
             (Method::DELETE, "/api/groups"),

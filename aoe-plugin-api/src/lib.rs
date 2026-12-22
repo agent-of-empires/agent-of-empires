@@ -33,7 +33,7 @@ pub use mcp::{
 };
 
 /// Rises at most once per release: see "Plugin API version" in CONTRIBUTING.md.
-pub const API_VERSION: u32 = 74;
+pub const API_VERSION: u32 = 76;
 
 /// The last release's `API_VERSION`. `release-plz.yml` rewrites this line in the release PR.
 ///

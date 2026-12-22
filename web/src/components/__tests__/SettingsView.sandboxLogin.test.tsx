@@ -21,6 +21,7 @@ const SCHEMA = [
 ];
 
 vi.mock("../../lib/api", () => ({
+  fetchDockerStatus: vi.fn(() => Promise.resolve({ available: false, runtime: null, runtime_name: null })),
   fetchDevices: vi.fn(() => Promise.resolve(null)),
   fetchThemes: vi.fn(() => Promise.resolve([])),
   fetchPlugins: vi.fn(() => Promise.resolve(null)),

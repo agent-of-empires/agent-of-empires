@@ -18,6 +18,13 @@ export function sessionActivityMs(s: SessionResponse): number {
   );
 }
 
+/** The session used last; on a tie, the first one. */
+export function latestSession(sessions: readonly SessionResponse[]): SessionResponse | undefined {
+  let latest = sessions[0];
+  for (const s of sessions) if (latest && sessionActivityMs(s) > sessionActivityMs(latest)) latest = s;
+  return latest;
+}
+
 /** Added per tier to a session's time, so a higher tier outranks every lower one under Last activity. */
 const TIER_LIFT_MS = 1e14;
 

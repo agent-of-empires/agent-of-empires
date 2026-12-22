@@ -2640,7 +2640,7 @@ pub struct WebConfig {
         widget = "toggle",
         restart,
         global_only,
-        summary = "Off stops notifications in every browser and hides the Turn on button. Applies to every Profile."
+        summary = "Off stops notifications in every browser and hides the Turn on button."
     )]
     pub notifications_enabled: bool,
 
@@ -3233,7 +3233,7 @@ pub struct UpdatesConfig {
         label = "Update plugins automatically",
         widget = "toggle",
         global_only,
-        summary = "When the Daemon starts. Installs plugin updates that don't ask for anything new. Updates that need new permissions still wait for you. Applies to every Profile."
+        summary = "When the Daemon starts. Installs plugin updates that don't ask for anything new. Updates that need new permissions still wait for you."
     )]
     pub auto_update_plugins: bool,
 }
@@ -3466,6 +3466,18 @@ pub struct SandboxConfig {
     )]
     pub enabled_by_default: bool,
 
+    /// Container runtime for sandboxing.
+    #[serde(default)]
+    #[setting(
+        label = "Container runtime",
+        widget = "select",
+        options = "docker:Docker,podman:Podman,apple_container:Apple Container",
+        web = "elevation:sandbox config affects host isolation",
+        global_only,
+        summary = "The program that runs the containers."
+    )]
+    pub container_runtime: ContainerRuntimeName,
+
     /// Container image to use for sandboxes. Unset uses the aoe-sandbox image
     /// tagged with this AoE version.
     // Unset is never written back, so a save cannot pin today's tag.
@@ -3473,6 +3485,7 @@ pub struct SandboxConfig {
     #[setting(
         label = "Image",
         widget = "optional_text",
+        mono,
         web = "elevation:sandbox config affects host isolation",
         repo = "deny",
         summary = "The container image Sessions start from."
@@ -3533,7 +3546,7 @@ pub struct SandboxConfig {
         web = "local_only:pulls images on the host as the daemon user",
         global_only,
         advanced,
-        summary = "Lets the Web dashboard and the TUI download a newer image through the Daemon. Applies to every Profile. Off shows the command to run instead."
+        summary = "Lets the Web dashboard and the TUI download a newer image through the Daemon. Off shows the command to run instead."
     )]
     pub allow_image_pull: bool,
 
@@ -3593,12 +3606,23 @@ pub struct SandboxConfig {
     )]
     pub network: Option<String>,
 
+    /// Mount ~/.ssh into sandbox containers (for git SSH access).
+    #[serde(default)]
+    #[setting(
+        label = "Share your SSH keys",
+        widget = "toggle",
+        web = "elevation:sandbox config affects host isolation",
+        repo = "deny",
+        summary = "Shares your ~/.ssh folder read-only with the container, so the Agent can push and pull over SSH with those key files."
+    )]
+    pub mount_ssh: bool,
+
     /// Default terminal for sandboxed sessions (toggle with 'c' key).
     #[serde(default)]
     #[setting(
         label = "Terminal opens in",
         widget = "select",
-        options = "host:Host,container:Container",
+        options = "host:Your computer,container:Container",
         web = "elevation:sandbox config affects host isolation",
         summary = "Where the paired terminal starts: Your computer or Container."
     )]
@@ -3629,17 +3653,6 @@ pub struct SandboxConfig {
         summary = "Standard works on Linux. On a Mac, if left-out folders still show up in the container, switch to Named volumes."
     )]
     pub volume_ignores_strategy: VolumeIgnoresStrategy,
-
-    /// Mount ~/.ssh into sandbox containers (for git SSH access).
-    #[serde(default)]
-    #[setting(
-        label = "Share your SSH keys",
-        widget = "toggle",
-        web = "elevation:sandbox config affects host isolation",
-        repo = "deny",
-        summary = "Shares your ~/.ssh folder read-only with the container, so the Agent can push and pull over SSH with those key files."
-    )]
-    pub mount_ssh: bool,
 
     /// Append the :z SELinux relabel flag to sandbox bind mounts (needed on
     /// Fedora/RHEL; relabels host paths). Off by default; only emitted for
@@ -3770,21 +3783,10 @@ pub struct SandboxConfig {
         options = "host_seed:Seed from host login,separate_login:Separate sandbox login",
         web = "elevation:sandbox credential handling affects host login isolation",
         repo = "deny",
-        global_only
+        global_only,
+        advanced
     )]
     pub shared_credential: SharedCredentialMode,
-
-    /// Container runtime for sandboxing.
-    #[serde(default)]
-    #[setting(
-        label = "Container runtime",
-        widget = "select",
-        options = "docker:Docker,podman:Podman,apple_container:Apple Container",
-        web = "elevation:sandbox config affects host isolation",
-        global_only,
-        summary = "Docker, Podman or Apple Container. Applies to every Profile."
-    )]
-    pub container_runtime: ContainerRuntimeName,
 }
 
 /// Container runtime options for sandboxing

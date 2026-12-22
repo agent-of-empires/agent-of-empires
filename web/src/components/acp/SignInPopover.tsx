@@ -7,14 +7,13 @@ import { dispatchFocusTerminal } from "../../lib/terminalFocus";
 import type { ShellMode } from "../PairedTerminal";
 import { Spinner } from "../Dialog";
 import { useOutsideDismiss } from "../useOutsideDismiss";
+import { useAgentProfile } from "../../lib/agentProfileContext";
 import { signInSteps } from "./signInSteps";
 import { useCopy } from "./useCopy";
 
 /** What the sign-in popover needs from the Structured view it sits in. */
 export interface SignInContext {
   sessionId: string;
-  /** Registry key of the Agent; picks its steps. */
-  agent: string | null | undefined;
   agentName: string;
   sandboxed: boolean;
   /** Omitted where the paired terminal can't be used. */
@@ -152,7 +151,7 @@ function SignInPanel({
   const headingId = useId();
   const name = signIn?.agentName ?? "The Agent";
   const sandboxed = signIn?.sandboxed ?? false;
-  const steps = signInSteps(signIn?.agent, name, sandboxed);
+  const steps = signInSteps(useAgentProfile().sign_in, name, sandboxed);
   const [copied, copy] = useCopy();
   const [restart, setRestart] = useState<{ state: "idle" | "restarting" | "failed"; message?: string }>({
     state: "idle",

@@ -28,7 +28,8 @@ function speakInPieces() {
 const useProvider = (page: Page, provider: string, held?: Promise<void>) =>
   page.route("**/api/speech", async (r) => {
     await held;
-    const connection = { provider, address: "http://localhost:8090", model: "asr", signed_in: false };
+    const live_drafts = provider === "own";
+    const connection = { provider, address: "http://localhost:8090", model: "asr", signed_in: false, live_drafts };
     return r.fulfill({ json: { connection, local_server: null, cloud_providers: [] } });
   });
 

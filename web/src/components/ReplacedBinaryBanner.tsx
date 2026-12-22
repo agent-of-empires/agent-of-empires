@@ -88,11 +88,11 @@ export function ReplacedBinaryBanner({
     <div
       role="status"
       aria-label="Out of date: the aoe binary was replaced"
-      className="bg-status-waiting/10 border-b border-status-waiting/30 py-2 px-4 sm:px-12 flex justify-center text-xs md:text-meta text-text-primary animate-fade-in"
+      className="bg-status-warning/10 border-b border-status-warning/30 py-2 px-4 sm:px-12 flex justify-center text-xs md:text-meta text-text-primary animate-fade-in"
     >
       <div className="flex min-w-0 gap-3 max-sm:w-full">
         <span className="flex h-8 shrink-0 items-center" aria-hidden="true">
-          <span className="w-1.5 h-1.5 rounded-full bg-status-waiting" />
+          <span className="w-1.5 h-1.5 rounded-full bg-status-warning" />
         </span>
         <div className="min-w-0 flex flex-col gap-1.5">
           <div data-banner-line className={lineClass}>
