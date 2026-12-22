@@ -2523,10 +2523,11 @@ export async function removeServerQueuedPrompt(
   sessionId: string,
   promptId: string,
   removal?: string,
+  signal?: AbortSignal,
 ): Promise<"removed" | "gone" | "withdrawn" | "failed"> {
   const query = removal === undefined ? "" : `?removal=${encodeURIComponent(removal)}`;
   try {
-    const response = await fetch(`${queuePath(sessionId, promptId)}${query}`, { method: "DELETE" });
+    const response = await fetch(`${queuePath(sessionId, promptId)}${query}`, { method: "DELETE", signal });
     if (response.ok) return "removed";
     if (response.status === 409 && response.headers.get("AoE-Error-Code") === "queue_removal_withdrawn") {
       return "withdrawn";
@@ -2540,20 +2541,24 @@ export async function removeServerQueuedPrompt(
 /**
  * Withdraw unanswered removals of one row (POST /queue/{id}/keep). Once it answers, none of
  * them can change anything; `cleared` says a removal took the row out of the queue.
+ * "unsupported": the Daemon has no such route.
  */
 export async function keepServerQueuedPrompt(
   sessionId: string,
   promptId: string,
   removals: readonly string[],
-): Promise<{ queued: boolean; cleared: boolean } | "failed"> {
+  signal?: AbortSignal,
+): Promise<{ queued: boolean; cleared: boolean } | "unsupported" | "failed"> {
   try {
-    const response = await fetch(`${queuePath(sessionId, promptId)}/keep`, jsonInit("POST", { removals }));
+    const init = { ...jsonInit("POST", { removals }), signal };
+    const response = await fetch(`${queuePath(sessionId, promptId)}/keep`, init);
+    if (response.status === 404 || response.status === 405) return "unsupported";
     if (!response.ok) return "failed";
     const { queued, cleared } = (await response.json()) as { queued?: unknown; cleared?: unknown };
-    // A Daemon without this route answers something else.
-    return typeof queued === "boolean" ? { queued, cleared: cleared === true } : "failed";
-  } catch {
-    return "failed";
+    return typeof queued === "boolean" ? { queued, cleared: cleared === true } : "unsupported";
+  } catch (error) {
+    // The dashboard's page in place of an answer.
+    return error instanceof SyntaxError ? "unsupported" : "failed";
   }
 }
 

@@ -6420,8 +6420,13 @@
       "id": "acp.story.queue-delete-message",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/hooks/useAcpSession.test.ts"],
-      "components": ["web/src/components/acp/StructuredView.tsx"]
+      "specs": ["src/hooks/useAcpSession.test.ts", "src/lib/api.test.ts"],
+      "components": [
+        "web/src/components/acp/StructuredView.tsx",
+        "web/src/hooks/useAcpSession.ts",
+        "web/src/lib/api.ts"
+      ],
+      "notes": "A removal with no answer by its deadline holds edits of its row until its own late answer or the Daemon's keep settles it: keep withdraws the DELETE, so an edit made afterwards is safe. Against a Daemon without keep, the hold ends when every DELETE has answered. The removal that follows a late POST is never withdrawn; it is sent again under the same token until it takes the row."
     },
     {
       "id": "acp.story.queue-clear-reconcile",

@@ -1071,8 +1071,9 @@ describe("removeServerQueuedPrompt", () => {
     expect(await remove()).toBe("withdrawn");
   });
 
-  it("reads keep's answer, and anything else as a failure", async () => {
-    const keep = () => api.keepServerQueuedPrompt("s1", "q1", ["t1"]);
+  it("reads keep's answer, a Daemon without the route, and a failure", async () => {
+    const signal = new AbortController().signal;
+    const keep = () => api.keepServerQueuedPrompt("s1", "q1", ["t1"], signal);
     fetchSpy.mockResolvedValueOnce(json({ queued: false, cleared: true }));
     expect(await keep()).toEqual({ queued: false, cleared: true });
     for (const response of [
@@ -1082,10 +1083,13 @@ describe("removeServerQueuedPrompt", () => {
       json({}),
     ]) {
       fetchSpy.mockResolvedValueOnce(response);
-      expect(await keep()).toBe("failed");
+      expect(await keep()).toBe("unsupported");
     }
+    fetchSpy.mockResolvedValueOnce(new Response("busy", { status: 503 }));
+    expect(await keep()).toBe("failed");
     fetchSpy.mockRejectedValueOnce(new TypeError("offline"));
     expect(await keep()).toBe("failed");
+    expect(fetchSpy.mock.lastCall?.[1]?.signal).toBe(signal);
   });
 });
 

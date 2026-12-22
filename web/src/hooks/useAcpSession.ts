@@ -750,15 +750,26 @@ function holdEditsDuring(sessionId: string, id: string, removal: Promise<unknown
 
 type RemovalAnswer = Awaited<ReturnType<typeof removeServerQueuedPrompt>>;
 
-/** Asks until the Daemon says what became of the row; then none of `removals` can change it. */
+const tookRow = (answer: string): answer is "removed" | "gone" => answer === "removed" || answer === "gone";
+
+/**
+ * Asks until the Daemon says what became of the row, then none of `removals` can change it, or
+ * until `stop`. Each request ends at its deadline, so only one is open at a time.
+ */
 async function withdrawRemovals(
   sessionId: string,
   id: string,
   removals: readonly string[],
-  stopped: () => boolean,
-): Promise<{ queued: boolean; cleared: boolean } | undefined> {
-  for (let attempt = 0; !stopped(); attempt++) {
-    const kept = await beforeDeadline(keepServerQueuedPrompt(sessionId, id, removals), WRITE_RECEIPT_DEADLINE_MS);
+  stop: AbortSignal,
+): Promise<{ queued: boolean; cleared: boolean } | "unsupported" | undefined> {
+  for (let attempt = 0; !stop.aborted; attempt++) {
+    const request = new AbortController();
+    const cancel = () => request.abort();
+    stop.addEventListener("abort", cancel);
+    const asked = keepServerQueuedPrompt(sessionId, id, removals, request.signal);
+    const kept = await beforeDeadline(asked, WRITE_RECEIPT_DEADLINE_MS);
+    cancel();
+    stop.removeEventListener("abort", cancel);
     if (kept && kept !== "failed") return kept;
     const wait = QUEUE_LIST_RETRY_MS[Math.min(attempt, QUEUE_LIST_RETRY_MS.length - 1)];
     await new Promise((resolve) => setTimeout(resolve, wait));
@@ -766,38 +777,59 @@ async function withdrawRemovals(
   return undefined;
 }
 
-/** The removal the user asked for while the POST was out: one keep withdrew is sent again. */
-async function removeAfterPost(sessionId: string, id: string): Promise<RemovalAnswer | "kept"> {
+/**
+ * The removal the user asked for while the POST was out. It is not withdrawn: the row could be
+ * delivered before the next one. It is sent again under the same token, which repeats the answer
+ * of one that ran, until one takes the row or all have failed. The first stays open for a late
+ * answer; each later one ends when the next is sent.
+ */
+async function removeAfterPost(sessionId: string, id: string): Promise<RemovalAnswer> {
+  const removal = newRandomId();
+  let open = 0;
+  let settle!: (answer: RemovalAnswer) => void;
+  const settled = new Promise<RemovalAnswer>((resolve) => (settle = resolve));
+  const send = async (signal?: AbortSignal) => {
+    open += 1;
+    const answer = await removeServerQueuedPrompt(sessionId, id, removal, signal);
+    open -= 1;
+    if (tookRow(answer) || open === 0) settle(answer);
+  };
+  let last: AbortController | undefined;
   for (let attempt = 0; ; attempt++) {
-    const removal = newRandomId();
-    const request = removeServerQueuedPrompt(sessionId, id, removal);
-    const answer = await beforeDeadline(request, WRITE_RECEIPT_DEADLINE_MS);
-    const outcome = answer ?? (await settleUnanswered(sessionId, id, [removal], [request]));
-    if (outcome !== "kept") return outcome;
-    const wait = QUEUE_LIST_RETRY_MS[Math.min(attempt, QUEUE_LIST_RETRY_MS.length - 1)];
-    await new Promise((resolve) => setTimeout(resolve, wait));
+    const next = attempt > 0 ? new AbortController() : undefined;
+    void send(next?.signal);
+    last?.abort();
+    last = next;
+    const wait = QUEUE_LIST_RETRY_MS[Math.min(attempt, QUEUE_LIST_RETRY_MS.length - 1)]!;
+    const answer = await beforeDeadline(settled, WRITE_RECEIPT_DEADLINE_MS + wait);
+    if (answer === undefined) continue;
+    last?.abort();
+    return answer;
   }
 }
 
-/** Settles unanswered DELETEs by their own late answer or by keep, whichever is definite first. */
+/**
+ * Settles unanswered DELETEs by their own late answer or by keep, whichever is definite first.
+ * "failed": the Daemon has no keep, and all of them answered without taking the row.
+ */
 async function settleUnanswered(
   sessionId: string,
   id: string,
   removals: readonly string[],
   requests: readonly Promise<RemovalAnswer>[],
-): Promise<"removed" | "gone" | "kept"> {
-  let settled = false;
+): Promise<"removed" | "gone" | "kept" | "failed"> {
+  const stop = new AbortController();
   const never = new Promise<never>(() => {});
-  const answered = requests.map((request) =>
-    request.then((answer) => (answer === "removed" || answer === "gone" ? answer : never)),
-  );
-  const kept = withdrawRemovals(sessionId, id, removals, () => settled).then((row) =>
-    row === undefined ? never : row.queued ? "kept" : row.cleared ? "removed" : "gone",
-  );
+  const answered = requests.map((request) => request.then((answer) => (tookRow(answer) ? answer : never)));
+  const kept = withdrawRemovals(sessionId, id, removals, stop.signal).then(async (row) => {
+    if (row === undefined) return never;
+    if (row === "unsupported") return (await Promise.all(requests)).some(tookRow) ? never : "failed";
+    return row.queued ? "kept" : row.cleared ? "removed" : "gone";
+  });
   try {
     return await Promise.race([kept, ...answered]);
   } finally {
-    settled = true;
+    stop.abort();
   }
 }
 
@@ -1295,13 +1327,19 @@ export function useAcpSession(
         const owner = `remove:${id}:${++queueRemovals}`;
         if (result === undefined) {
           // Withdraw every DELETE sent, so none can remove an edit made once this settles.
-          const settled = settleUnanswered(sessionId, id, removals, requests).then((outcome) => {
-            if (outcome === "kept") return;
+          const late = async () => {
+            let outcome = await settleUnanswered(sessionId, id, removals, requests);
+            // With no keep to ask, a first DELETE that fails late still gets its second one.
+            if (outcome === "failed" && requests.length === 1) {
+              const second = await removeServerQueuedPrompt(sessionId, id);
+              if (tookRow(second)) outcome = second;
+            }
+            if (!tookRow(outcome)) return;
             bumpQueueMutations();
             settle(outcome);
             dispatchQueueAction(sessionId, { kind: "clear_error", owner });
-          });
-          holdEditsDuring(sessionId, id, settled);
+          };
+          holdEditsDuring(sessionId, id, late());
         }
         if (row && !held) showServerQueued(sessionId, id, row.text, row.attachments);
         dispatchQueueAction(sessionId, { kind: "error", message: QUEUE_REMOVE_FAILED, owner });
