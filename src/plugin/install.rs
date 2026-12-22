@@ -924,8 +924,12 @@ pub struct PluginAlreadyInstalled {
 pub enum ReservedNamespaceRefusal {
     #[error("plugin id {id:?} uses a reserved namespace (aoe.* / agent-of-empires.*); only a featured-verified plugin may claim one")]
     Unlisted { id: String },
-    #[error("plugin {id:?} release {version} is not pinned in this build's featured index; upgrade aoe before installing it")]
-    UnpinnedVersion { id: String, version: String },
+    #[error("plugin {id:?} release {version} is not pinned in this build's featured index; {pinned_hint}")]
+    UnpinnedVersion {
+        id: String,
+        version: String,
+        pinned_hint: String,
+    },
     #[error("plugin {id:?} release {version} does not hash to its pinned featured tree; the release may have been replaced")]
     TreeHashMismatch { id: String, version: String },
 }
@@ -2263,6 +2267,7 @@ fn reject_reserved_or_builtin(
         FeaturedGate::Unpinned => ReservedNamespaceRefusal::UnpinnedVersion {
             id: id.to_string(),
             version: manifest.version.clone(),
+            pinned_hint: pinned_hint(id),
         }
         .into(),
         FeaturedGate::TreeHashMismatch => ReservedNamespaceRefusal::TreeHashMismatch {
@@ -2271,6 +2276,24 @@ fn reject_reserved_or_builtin(
         }
         .into(),
     })
+}
+
+/// What to do about an unpinned release: install the newest pinned one, or upgrade aoe.
+fn pinned_hint(id: &str) -> String {
+    let newest = FeaturedIndex::load().ok().and_then(|index| {
+        let entry = index.get(id)?;
+        let version = entry
+            .versions
+            .keys()
+            .max_by_key(|v| semver::Version::parse(v).ok())?;
+        Some((entry.source.clone(), version.clone()))
+    });
+    match newest {
+        Some((source, version)) => format!(
+            "this build pins {version} as the newest; install it with `aoe plugin install gh:{source}@v{version}`, or upgrade aoe for a newer release"
+        ),
+        None => "upgrade aoe before installing it".to_string(),
+    }
 }
 
 fn reject_incompatible_host(manifest: &PluginManifest) -> Result<()> {
@@ -3217,6 +3240,26 @@ mod tests {
     use crate::session::test_support::isolate_app_dir;
     use aoe_plugin_api::UiSlot;
     use serial_test::serial;
+
+    #[test]
+    fn unpinned_hint_names_the_newest_pinned_release() {
+        let index = FeaturedIndex::load().unwrap();
+        let entry = index.get("agent-of-empires.github").unwrap();
+        let newest = entry
+            .versions
+            .keys()
+            .max_by_key(|v| semver::Version::parse(v).unwrap())
+            .unwrap();
+        let hint = pinned_hint("agent-of-empires.github");
+        assert!(
+            hint.contains(&format!("aoe plugin install gh:{}@v{newest}", entry.source)),
+            "{hint}"
+        );
+        assert_eq!(
+            pinned_hint("acme.unlisted"),
+            "upgrade aoe before installing it"
+        );
+    }
 
     #[test]
     #[ignore = "subprocess fixture for staging crash recovery"]
