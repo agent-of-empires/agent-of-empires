@@ -64,7 +64,7 @@ fn a_click_focuses_a_running_pane_and_starts_nothing_else() {
         ("starting", &agent, false, true, |view, id| {
             set(view, id, |i| i.status = Status::Starting)
         }),
-        ("error", &agent, false, false, |view, id| {
+        ("error, still running", &agent, false, true, |view, id| {
             set(view, id, |i| i.status = Status::Error)
         }),
         ("stopped", &agent, false, false, |view, id| {

@@ -64,11 +64,11 @@ impl HomeView {
                     ViewMode::Structured | ViewMode::Terminal => self.paired_terminal_target(inst),
                     ViewMode::Tool(name) => LiveSendTarget::Tool(name.clone()),
                 };
-                // An agent still coming up already has its pane.
+                // An agent still coming up, or one that reported an error, can have a running pane.
                 let runs = if target == LiveSendTarget::Agent {
                     !inst.is_structured()
                         && inst.agent_pane.state == PanePresence::Alive
-                        && !matches!(inst.status, Status::Stopped | Status::Error)
+                        && inst.status != Status::Stopped
                 } else {
                     self.target_pane_is_warm(id, &target)
                 };
