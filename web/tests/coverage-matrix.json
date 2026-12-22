@@ -5130,7 +5130,7 @@
       "risk": "low",
       "specs": ["src/components/acp/ToolCards.render.test.tsx"],
       "components": ["web/src/components/acp/NamedToolCards.tsx", "web/src/components/acp/ToolCards.tsx"],
-      "notes": "In jsdom, a tool named advisor renders the Advisor card with its visible reply or the redacted placeholder, plus its input with aoe bookkeeping keys stripped, and an explicit workflow role outranks it. No browser spec."
+      "notes": "In jsdom, a tool named advisor renders the Advisor card with the reply text as given, plus its input with aoe bookkeeping keys stripped; an explicit workflow role or a declared card alias outranks it. No browser spec."
     },
     {
       "id": "acp.approval-hold-browser",
