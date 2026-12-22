@@ -4494,7 +4494,7 @@ impl HomeView {
     /// Walks the frame buffer rather than re-rendering, so the preview keeps its existing
     /// styles. Cells outside the buffer are skipped: a resize mid-drag can leave a stale
     /// extent off-screen for a frame.
-    fn paint_preview_selection(&mut self, frame: &mut Frame, theme: &Theme) {
+    fn paint_preview_selection(&self, frame: &mut Frame, theme: &Theme) {
         let Some(sel) = self.preview_selection else {
             return;
         };
@@ -4503,14 +4503,6 @@ impl HomeView {
         // Screen rects for the visible slice: a selection scrolled partly off screen
         // paints only the rows still in view, while the copy spans the full range.
         let segments = sel.screen_flow_rects(view);
-        // Capture the selected text only on the first render after a finalized drag;
-        // later renders just keep painting. The copy comes from the parsed scrollback
-        // cache, so it includes lines that scrolled out of view.
-        let capture = self.preview_copy_pending;
-        if capture {
-            self.preview_copy_pending = false;
-            self.preview_copy_text = self.extract_preview_selection_text();
-        }
         if segments.is_empty() {
             return;
         }

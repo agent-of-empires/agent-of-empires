@@ -1131,7 +1131,6 @@ impl HomeView {
             if drag_is_preview {
                 self.drag_state = None;
                 self.preview_selection = None;
-                self.preview_copy_pending = false;
                 self.preview_copy_text = None;
             } else {
                 self.handle_drag_end();
@@ -1352,9 +1351,7 @@ impl HomeView {
             }
             DragKind::PreviewSelect => {
                 // A bare click collapses anchor == extent; treat it as no selection so a
-                // stray click doesn't paint a 1x1 highlight or copy one character. A real
-                // drag is finalized, and the next render captures the cells so the app
-                // loop can write them to the clipboard.
+                // stray click doesn't paint a 1x1 highlight or copy one character.
                 if let Some(sel) = self.preview_selection {
                     if sel.anchor == sel.extent {
                         if self.preview_click_seed == Some(self.preview_scroll_offset) {
@@ -1363,7 +1360,7 @@ impl HomeView {
                         self.preview_selection = None;
                     } else if let Some(s) = self.preview_selection.as_mut() {
                         s.finalized = true;
-                        self.preview_copy_pending = true;
+                        self.preview_copy_text = self.extract_preview_selection_text();
                     }
                 }
                 self.preview_click_seed = None;
@@ -1382,7 +1379,7 @@ impl HomeView {
     }
 
     /// Join the text under the current preview selection into a tmux-style flow string,
-    /// called from `paint_preview_selection` on the render after `handle_drag_end`.
+    /// captured when `handle_drag_end` accepts the release.
     ///
     /// The selection is anchored to absolute scrollback lines, so this reads the active
     /// cache's parsed `Text` rather than the visible frame buffer: the buffer holds only
@@ -1453,8 +1450,7 @@ impl HomeView {
         Some(out)
     }
 
-    /// Drain the text captured on the last render that painted a finalized preview
-    /// selection. `Some` exactly once per finalized drag; `App` calls it after the draw.
+    /// Take the finalized selection before another frame can replace its source.
     pub fn take_preview_copy_text(&mut self) -> Option<String> {
         if !self.presentation_ready {
             return None;
@@ -1473,7 +1469,6 @@ impl HomeView {
         self.drag_state = None;
         self.preview_drag_pos = None;
         self.preview_autoscroll_at = None;
-        self.preview_copy_pending = false;
         self.preview_copy_text = None;
     }
 
@@ -1488,9 +1483,6 @@ impl HomeView {
             }
             self.preview_drag_pos = None;
             self.preview_autoscroll_at = None;
-            // A pending capture from an earlier finalized drag is moot once the selection
-            // is gone.
-            self.preview_copy_pending = false;
             self.preview_copy_text = None;
             true
         } else {
@@ -5743,9 +5735,11 @@ impl HomeView {
             MouseEventKind::Drag(b) if self.mouse_forward_btn == Some(base(b)) => {
                 (base(b), false, true)
             }
-            MouseEventKind::Up(b) if self.mouse_forward_btn == Some(base(b)) => {
-                (base(b), true, false)
-            }
+            // Legacy and rxvt releases decode as Left without a button identity.
+            MouseEventKind::Up(b) => match self.mouse_forward_btn {
+                Some(held) if b == MouseButton::Left || held == base(b) => (held, true, false),
+                _ => return false,
+            },
             _ => return false,
         };
         // The single mouse-forwarding gate shared by press/drag/release: a press over a

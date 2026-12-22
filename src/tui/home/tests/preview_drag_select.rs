@@ -65,7 +65,7 @@ fn stage_live_send(env: &mut TestEnv) {
 
 #[test]
 #[serial]
-fn drag_end_finalizes_multi_cell_selection_and_arms_copy() {
+fn drag_end_finalizes_multi_cell_selection_and_captures_copy() {
     let mut env = create_test_env_empty();
     stage_pane(&mut env, Rect::new(40, 0, 60, 20), 0, 100);
     stage_live_send(&mut env);
@@ -73,22 +73,15 @@ fn drag_end_finalizes_multi_cell_selection_and_arms_copy() {
     env.view.handle_drag_start(50, 10);
     assert!(env.view.handle_drag_end());
     assert!(env.view.preview_selection.is_none());
-    assert!(!env.view.preview_copy_pending);
+    assert!(env.view.preview_copy_text.is_none());
 
-    env.view.handle_drag_start(50, 10);
-    env.view.handle_drag_move(55, 10);
+    env.view.handle_drag_start(40, 10);
+    env.view.handle_drag_move(45, 10);
     assert!(env.view.handle_drag_end());
     let sel = env.view.preview_selection.expect("finalized stays");
     assert!(sel.finalized);
-    // The render that paints the finalized highlight is what
-    // captures the text; handle_drag_end just arms the pending flag.
-    assert!(env.view.preview_copy_pending);
-    assert!(env.view.preview_copy_text.is_none());
-
-    // Dismissing the highlight before the render fires drops the pending capture so it
-    // doesn't leak into the next drag.
+    assert_eq!(env.view.preview_copy_text.as_deref(), Some("line00"));
     env.view.clear_preview_selection();
-    assert!(!env.view.preview_copy_pending);
     assert!(env.view.preview_copy_text.is_none());
 }
 
@@ -139,7 +132,7 @@ fn extract_stays_locked_to_lines_when_capture_window_grows() {
 /// Finalizing a rendered selection copies the chosen text with the sidebar on either side.
 #[test]
 #[serial]
-fn full_render_pipeline_captures_copy_text_after_finalize() {
+fn finalized_selection_can_be_copied_before_a_blocked_redraw() {
     use crate::tui::styles::load_theme;
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
@@ -212,26 +205,10 @@ fn full_render_pipeline_captures_copy_text_after_finalize() {
         assert!(env.view.handle_drag_start(start_col, row));
         assert!(env.view.handle_drag_move(end_col, row));
         assert!(env.view.handle_drag_end());
-        assert!(
-            env.view.preview_copy_pending,
-            "drag_end should arm a pending capture"
-        );
-
-        terminal
-            .draw(|f| {
-                let area = f.area();
-                env.view.render(f, area, &theme, None);
-            })
-            .unwrap();
-
-        assert!(
-            !env.view.preview_copy_pending,
-            "render should consume the pending flag"
-        );
-        let copied = env
-            .view
-            .take_preview_copy_text()
-            .expect("render should have captured selection text");
-        assert_eq!(copied, "alpha");
+        let copied = env.view.take_preview_copy_text();
+        env.view.invalidate_presentation();
+        assert_eq!(copied.as_deref(), Some("alpha"));
+        assert!(env.view.take_preview_copy_text().is_none());
+        env.view.presentation_ready = true;
     }
 }

@@ -179,8 +179,11 @@ fn wheel_over_preview_forwards_only_for_alternate_screen() {
 #[serial]
 fn forward_mouse_to_preview_tracks_press_through_release() {
     use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-    // (label, passive preview, drag/release point)
-    for (label, passive, (x, y)) in [("live", false, (1, 1)), ("passive", true, (55, 12))] {
+    for (passive, (x, y), button, tracked) in [
+        (false, (1, 1), MouseButton::Left, 0),
+        (true, (55, 12), MouseButton::Middle, 1),
+        (true, (55, 12), MouseButton::Right, 2),
+    ] {
         let cursor = alt_screen_cursor(true, true, true);
         let (mut env, _native_driver) = if passive {
             passive_env_with_cursor(cursor)
@@ -188,16 +191,16 @@ fn forward_mouse_to_preview_tracks_press_through_release() {
             live_env_with_cursor(cursor)
         };
         let steps = [
-            (MouseEventKind::Down(MouseButton::Left), (50, 10), Some(0)),
-            (MouseEventKind::Drag(MouseButton::Left), (x, y), Some(0)),
+            (MouseEventKind::Down(button), (50, 10), Some(tracked)),
+            (MouseEventKind::Drag(button), (x, y), Some(tracked)),
         ];
         for (kind, (col, row), held) in steps {
             assert!(
                 env.view
                     .forward_mouse_to_preview(kind, KeyModifiers::NONE, col, row),
-                "{label}: {kind:?}"
+                "{button:?}: {kind:?}"
             );
-            assert_eq!(env.view.mouse_forward_btn, held, "{label}: {kind:?}");
+            assert_eq!(env.view.mouse_forward_btn, held, "{button:?}: {kind:?}");
         }
         env.view.invalidate_presentation();
         let event = |kind| MouseEvent {
@@ -209,19 +212,21 @@ fn forward_mouse_to_preview_tracks_press_through_release() {
         assert!(!env
             .view
             .finish_preview_mouse_release(event(MouseEventKind::Down(MouseButton::Left))));
+        let unrelated = if button == MouseButton::Right {
+            MouseButton::Middle
+        } else {
+            MouseButton::Right
+        };
         assert!(!env
             .view
-            .finish_preview_mouse_release(event(MouseEventKind::Up(MouseButton::Right))));
-        assert_eq!(env.view.mouse_forward_btn, Some(0), "{label}");
+            .finish_preview_mouse_release(event(MouseEventKind::Up(unrelated))));
+        assert_eq!(env.view.mouse_forward_btn, Some(tracked));
         let release = event(MouseEventKind::Up(MouseButton::Left));
-        assert!(env.view.finish_preview_mouse_release(release), "{label}");
-        assert_eq!(env.view.mouse_forward_btn, None, "{label}");
-        assert!(
-            !env.view.finish_preview_mouse_release(release),
-            "{label}: repeated release"
-        );
-        assert!(env.view.drag_state.is_none(), "{label}");
-        assert!(env.view.preview_selection.is_none(), "{label}");
+        assert!(env.view.finish_preview_mouse_release(release), "{button:?}");
+        assert_eq!(env.view.mouse_forward_btn, None);
+        assert!(!env.view.finish_preview_mouse_release(release));
+        assert!(env.view.drag_state.is_none());
+        assert!(env.view.preview_selection.is_none());
     }
 }
 

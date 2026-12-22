@@ -1081,13 +1081,9 @@ impl App {
                                             "paste-burst: routed {} chars via handle_paste (chars={:?})",
                                             paste_text.len(), paste_text
                                         );
-                                        self.route_pasted_text(&paste_text).await;
                                     }
-                                    if let Some(enter) = trailing_enter {
-                                        if !self.should_quit {
-                                            self.handle_key(enter, terminal).await?;
-                                        }
-                                    }
+                                    self.route_paste_burst(&paste_text, trailing_enter, terminal)
+                                        .await?;
                                 } else {
                                     for k in burst_keys {
                                         self.handle_key(k, terminal).await?;
@@ -1402,11 +1398,7 @@ impl App {
                                 MouseEventKind::Drag(MouseButton::Left) => {
                                     self.home.handle_drag_move(mouse.column, mouse.row)
                                 }
-                                MouseEventKind::Up(MouseButton::Left) => {
-                                    // Clipboard write waits for the next draw, which
-                                    // captures the cell text.
-                                    self.home.handle_drag_end()
-                                }
+                                MouseEventKind::Up(MouseButton::Left) => self.home.handle_drag_end(),
                                 MouseEventKind::Down(MouseButton::Right) if hit_list => {
                                     self.home.handle_right_click(mouse.column, mouse.row)
                                 }
@@ -1432,10 +1424,11 @@ impl App {
                                 }
                                 _ => false,
                             };
+                            let copy = self.home.take_preview_copy_text();
                             if handled {
                                 self.draw(terminal)?;
                             }
-                            if let Some(text) = self.home.take_preview_copy_text() {
+                            if let Some(text) = copy {
                                 let message = crate::tui::clipboard::copy_to_clipboard(&text);
                                 self.home.flash_status(message);
                             }
@@ -2859,6 +2852,31 @@ impl App {
         }
     }
 
+    async fn route_paste_burst(
+        &mut self,
+        text: &str,
+        trailing_enter: Option<KeyEvent>,
+        terminal: &mut Terminal<TuiBackend>,
+    ) -> Result<()> {
+        let present_burst = trailing_enter.is_some()
+            && self.home.presentation_ready
+            && self
+                .home
+                .structured_preview
+                .as_ref()
+                .is_some_and(|view| view.is_active());
+        if !text.is_empty() {
+            self.route_pasted_text(text).await;
+            if present_burst {
+                self.draw(terminal)?;
+            }
+        }
+        if let Some(enter) = trailing_enter.filter(|_| !self.should_quit) {
+            self.handle_key(enter, terminal).await?;
+        }
+        Ok(())
+    }
+
     /// Where pasted text goes: the active view, else the row Enter is still
     /// connecting, else Home. Every paste path (bracketed paste and a Mosh-stripped
     /// burst replayed as keys) routes through here.
@@ -3743,9 +3761,6 @@ impl App {
     }
 
     fn attach_session(&mut self, session_id: &str) -> Result<()> {
-        let Some(suspension) = self.admit_terminal_handoff()? else {
-            return Ok(());
-        };
         let instance = match self.home.get_instance(session_id) {
             Some(inst) => inst.clone(),
             None => return Ok(()),
@@ -3838,21 +3853,20 @@ impl App {
             return Ok(());
         }
 
-        self.attach_live_session(session_id, suspension)
+        self.attach_live_session(session_id)
     }
 
     /// Attach to `session_id`'s running tmux pane and settle the row on return.
-    fn attach_live_session(
-        &mut self,
-        session_id: &str,
-        suspension: super::terminal_output::Suspension,
-    ) -> Result<()> {
+    fn attach_live_session(&mut self, session_id: &str) -> Result<()> {
         if !self.home.session_feed.native_interaction_available() {
             return Ok(());
         }
         let tmux_session = match self.home.get_instance(session_id) {
             Some(inst) => inst.tmux_session()?,
             None => return Ok(()),
+        };
+        let Some(suspension) = self.admit_terminal_handoff()? else {
+            return Ok(());
         };
         // Undo manual preview sizing so the attaching client gets the full
         // terminal, and re-assert preview geometry afterwards.
@@ -4616,15 +4630,6 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o755)).unwrap();
         let _editor = crate::session::test_support::EnvGuard::set(&[("EDITOR", editor)]);
-        let row =
-            crate::session::Instance::new("control backpressure", home.path().to_str().unwrap());
-        crate::session::Storage::new_unwatched("test")
-            .unwrap()
-            .update(|rows, _| {
-                *rows = vec![row.clone()];
-                Ok(())
-            })
-            .unwrap();
         let mut app = App::new(
             "test",
             AvailableTools::with_tools(&[]),
@@ -4643,20 +4648,16 @@ mod tests {
         block_terminal(&mut control);
         // No OSC owner and no pending frame: suspend admission succeeds; the
         // following real control transaction, not its mutex, is backpressured.
-        for action in [
-            Action::AttachSession(row.id),
-            Action::EditFile(home.path().join("file.rs")),
-        ] {
-            app.execute_action(action, &mut terminal).unwrap();
-            assert!(!app.should_quit);
-            assert_eq!(app.home.pending_paste.as_deref(), Some("unsubmitted input"));
-            assert_eq!(app.event_stream.is_some(), stream_before);
-            assert_eq!(
-                crossterm::terminal::is_raw_mode_enabled().unwrap(),
-                raw_before
-            );
-            assert!(!marker.exists());
-        }
+        app.execute_action(Action::EditFile(home.path().join("file.rs")), &mut terminal)
+            .unwrap();
+        assert!(!app.should_quit);
+        assert_eq!(app.home.pending_paste.as_deref(), Some("unsubmitted input"));
+        assert_eq!(app.event_stream.is_some(), stream_before);
+        assert_eq!(
+            crossterm::terminal::is_raw_mode_enabled().unwrap(),
+            raw_before
+        );
+        assert!(!marker.exists());
         resume_terminal(&control);
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         let mut emitted = Vec::new();
@@ -4695,8 +4696,12 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial]
-    async fn clipboard_output_safely_refuses_attach_and_editor_without_consuming_input() {
+    async fn busy_clipboard_allows_native_start_and_restart_but_refuses_editor() {
+        use crate::daemon::SessionMutation;
+        use crate::session::{Instance, Status, View};
         use crate::test_pty::{drain_terminal, private_terminal};
+        use crate::tui::home::tests::fixture_snapshot;
+        use crate::tui::session_feed::{SessionFeedResult, SessionRequest};
         use crate::tui::terminal_output::install_test_output;
         use std::os::unix::fs::PermissionsExt;
         let home = crate::session::test_support::isolate_app_dir();
@@ -4710,12 +4715,16 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o755)).unwrap();
         let _editor = crate::session::test_support::EnvGuard::set(&[("EDITOR", editor)]);
-        let inst = crate::session::Instance::new("live attachment", home.path().to_str().unwrap());
-        let id = inst.id.clone();
+        let mut stopped = Instance::new("stopped", home.path().to_str().unwrap());
+        stopped.view = View::Terminal;
+        stopped.status = Status::Stopped;
+        let mut missing = Instance::new("missing pane", home.path().to_str().unwrap());
+        missing.view = View::Terminal;
+        let ids = [stopped.id.clone(), missing.id.clone()];
         crate::session::Storage::new_unwatched("test")
             .unwrap()
             .update(|rows, _| {
-                *rows = vec![inst.clone()];
+                *rows = vec![stopped.clone(), missing.clone()];
                 Ok(())
             })
             .unwrap();
@@ -4727,6 +4736,11 @@ mod tests {
             crate::file_watch::FileWatchService::noop(),
         )
         .unwrap();
+        let feed = &mut app.home.session_feed;
+        let snapshot = std::sync::Arc::new(fixture_snapshot(vec![], "test", "test", 1));
+        feed.publish_for_test(SessionFeedResult::Snapshot(snapshot.clone()));
+        feed.mark_snapshot_applied(snapshot);
+        let mut capture = feed.capture_request_driver_for_test();
         app.home.pending_paste = Some("unsubmitted input".into());
         let (mut master, slave) = private_terminal();
         let (_output_guard, output) = install_test_output(slave);
@@ -4747,19 +4761,27 @@ mod tests {
             )
         });
         entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        for action in [
-            Action::AttachSession(id),
-            Action::EditFile(home.path().join("file.rs")),
-        ] {
-            app.execute_action(action, &mut terminal).unwrap();
-            assert!(!app.should_quit);
-            assert_eq!(app.home.pending_paste.as_deref(), Some("unsubmitted input"));
-            assert!(app.update_status.as_ref().unwrap().text.contains("retry"));
-            assert!(
-                !marker.exists(),
-                "editor must not launch before terminal admission"
-            );
+        for (index, id) in ids.into_iter().enumerate() {
+            app.execute_action(Action::AttachSession(id.clone()), &mut terminal)
+                .unwrap();
+            let request = capture().expect("a start or restart should not need terminal admission");
+            assert_eq!(request.id, id);
+            assert!(matches!(
+                (index, request.request),
+                (0, SessionRequest::StartAgent { .. })
+                    | (1, SessionRequest::Mutation(SessionMutation::Restart(_)))
+            ));
         }
+        assert!(capture().is_none());
+        app.execute_action(Action::EditFile(home.path().join("file.rs")), &mut terminal)
+            .unwrap();
+        assert!(!app.should_quit);
+        assert_eq!(app.home.pending_paste.as_deref(), Some("unsubmitted input"));
+        assert!(app.update_status.as_ref().unwrap().text.contains("retry"));
+        assert!(
+            !marker.exists(),
+            "editor must not launch before terminal admission"
+        );
         release.send(()).unwrap();
         clipboard.join().unwrap().unwrap();
         let mut emitted = Vec::new();
@@ -5709,6 +5731,82 @@ mod tests {
             app.home.send_message_dialog.is_some()
                 || app.home.pending_paste.as_deref() == Some("pasted after the click"),
             "the paste goes where Home's paste target is now"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn embedded_paste_burst_confirms_only_after_its_frame() {
+        use crate::test_pty::{drain_terminal, private_terminal};
+        use crate::tui::structured_view::embedded::EmbeddedView;
+        use crate::tui::terminal_output::{
+            install_test_output,
+            tests::{block_terminal, resume_terminal},
+        };
+        let (mut app, _guard, id) = app_on_a_structured_row();
+        let (mut master, slave) = private_terminal();
+        let mut control = slave.try_clone().unwrap();
+        let (_output_guard, _) = install_test_output(slave);
+        let mut terminal = output_test_terminal();
+        let mut emitted = Vec::new();
+        let enter = KeyEvent::from(KeyCode::Enter);
+
+        for (text, blocked, expected_draft, expected_sent) in [
+            ("ok", false, "", &["ok"][..]),
+            ("/com", false, "/compact ", &[][..]),
+            ("held", true, "held", &[][..]),
+        ] {
+            let mut view = EmbeddedView::for_test(&id, None);
+            view.offer_commands_for_test(&["compact"]);
+            view.accept_submits_for_test(1);
+            view.activate();
+            app.home.structured_preview = Some(view);
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                drain_terminal(&mut master, &mut emitted);
+                app.draw(&mut terminal).unwrap();
+                if app.home.presentation_ready {
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline);
+            }
+            if blocked {
+                block_terminal(&mut control);
+            }
+            let result = app
+                .route_paste_burst(text, Some(enter), &mut terminal)
+                .await;
+            if blocked {
+                resume_terminal(&control);
+            }
+            result.unwrap();
+            let view = app.home.structured_preview.as_ref().unwrap();
+            assert_eq!(view.submitted_prompts(), expected_sent, "{text}");
+            assert_eq!(view.composer_text(), expected_draft, "{text}");
+        }
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !app.home.presentation_ready {
+            drain_terminal(&mut master, &mut emitted);
+            app.draw(&mut terminal).unwrap();
+            assert!(std::time::Instant::now() < deadline);
+        }
+        assert!(app
+            .home
+            .structured_preview
+            .as_ref()
+            .unwrap()
+            .submitted_prompts()
+            .is_empty());
+        app.handle_key(enter, &mut terminal).await.unwrap();
+        assert_eq!(
+            app.home
+                .structured_preview
+                .as_ref()
+                .unwrap()
+                .submitted_prompts(),
+            ["held"]
         );
     }
 
@@ -7276,7 +7374,6 @@ mod tests {
                 })
                 .unwrap();
             assert!(app.home.preview_selection.is_none());
-            assert!(!app.home.preview_copy_pending);
             assert!(app.home.take_preview_copy_text().is_none());
             assert!(app.home.retained_reader_focused());
             assert_eq!(app.home.retained_scroll_offset, 7);
@@ -7336,7 +7433,6 @@ mod tests {
         .await
         .unwrap();
         assert!(app.home.preview_selection.is_none());
-        assert!(!app.home.preview_copy_pending);
         assert!(app.home.take_preview_copy_text().is_none());
         assert!(app.home.retained_reader_focused());
         assert_eq!(app.home.retained_scroll_offset, 7);
