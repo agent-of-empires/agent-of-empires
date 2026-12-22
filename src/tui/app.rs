@@ -1075,9 +1075,9 @@ impl App {
                             if !matches!(mouse.kind, MouseEventKind::Moved) {
                                 crate::session::write_tui_activity();
                             }
-                            if matches!(mouse.kind, MouseEventKind::Down(_))
-                                && self.home.end_hover_preview()
-                            {
+                            let ended_hover = matches!(mouse.kind, MouseEventKind::Down(_))
+                                && self.home.end_hover_preview();
+                            if ended_hover {
                                 self.draw(terminal)?;
                             }
                             // Only the wheel and clicks that enter or leave the
@@ -1219,6 +1219,11 @@ impl App {
                                 mouse.column,
                                 mouse.row,
                             );
+                            // Pressed on the hovered row's preview, not on the pane drawn since.
+                            if ended_hover {
+                                self.home.forget_pane_press();
+                                self.home.forget_preview_click();
+                            }
                             if !focusing
                                 && self.home.forward_mouse_to_preview(
                                     mouse.kind,

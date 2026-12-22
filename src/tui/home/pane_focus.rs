@@ -167,6 +167,11 @@ impl HomeView {
         }
     }
 
+    /// The press was not on the pane it would focus.
+    pub fn forget_pane_press(&mut self) {
+        self.pane_press = None;
+    }
+
     /// The left button came up: focus the pane it was pressed on. Returns whether to redraw.
     pub fn focus_pressed_pane(&mut self, col: u16, row: u16) -> bool {
         let Some(PanePress {
