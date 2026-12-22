@@ -1564,13 +1564,14 @@ impl Instance {
                 &resolved
             }
         };
-        let providers = crate::plugin::agent_integration::session_agent_providers(
+        let providers = crate::plugin::agent_integration::launch_agent_providers(
             structured_agent.unwrap_or(&self.tool),
             structured_agent
                 .is_none()
                 .then_some(self.command.as_str())
                 .filter(|command| !command.is_empty()),
             session,
+            &launch_config.profile.session,
         );
         let mut env = crate::session::environment::collect_environment(
             launch_config.sandbox(),
@@ -2214,8 +2215,8 @@ mod tests {
                 "{stored} -> {target}"
             );
         }
-        // A custom agent inherits Claude's mount through the profile's `agent_detect_as`,
-        // never through a repository's.
+        // A custom agent inherits Claude's mount and forwarded keys through the profile's
+        // `agent_detect_as`, never through a repository's, which still routes it.
         std::fs::create_dir_all(project.join(".agent-of-empires")).unwrap();
         std::fs::write(
             project.join(".agent-of-empires/config.toml"),
@@ -2228,17 +2229,39 @@ mod tests {
         inst.agent_name = Some("work-claude".to_string());
         inst.sandbox_info.as_mut().unwrap().provider = Some("vertex".to_string());
         let adc = format!("{}/{ADC}", container_config::CONTAINER_HOME);
-        let mounted = || {
+        std::env::set_var("ANTHROPIC_VERTEX_PROJECT_ID", "proj");
+        let name = inst.effective_profile();
+        let granted = || {
             let config = inst.build_container_config_for_test().unwrap();
-            config.volumes.iter().any(|v| v.container_path == adc)
+            let profile = crate::session::config::profile_config::resolve_config_or_warn(&name);
+            let merged = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
+                &name, &project,
+            );
+            let providers = crate::plugin::agent_integration::launch_agent_providers(
+                "work-claude",
+                None,
+                &merged.session,
+                &profile.session,
+            );
+            let sandbox = inst.sandbox_info.as_ref().unwrap();
+            let env = crate::session::environment::collect_environment(
+                &profile.sandbox,
+                sandbox,
+                &providers,
+            );
+            let has = |key: &str| env.iter().any(|e| e.key() == key);
+            assert!(has("CLAUDE_CODE_USE_VERTEX"), "{env:?}");
+            let mounted = config.volumes.iter().any(|v| v.container_path == adc);
+            (mounted, has("ANTHROPIC_VERTEX_PROJECT_ID"))
         };
-        assert!(!mounted(), "repository");
+        assert_eq!(granted(), (false, false), "repository");
         crate::session::config::update_config(|c| {
             let detect_as = &mut c.session.agent_detect_as;
             detect_as.insert("work-claude".to_string(), "claude".to_string())
         })
         .unwrap();
-        assert!(mounted(), "profile");
+        assert_eq!(granted(), (true, true), "profile");
+        std::env::remove_var("ANTHROPIC_VERTEX_PROJECT_ID");
     }
 
     fn sandboxed_instance(tool: &str) -> Instance {

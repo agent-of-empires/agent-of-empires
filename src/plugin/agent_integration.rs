@@ -1171,6 +1171,27 @@ pub fn session_agent_providers(
         .map_or(own, |native| agent_providers(native.name))
 }
 
+/// [`session_agent_providers`] from `session`, each forwarding only what the same provider
+/// forwards under `profile`: a repository's settings route a session but never pull host
+/// variables into its sandbox.
+pub fn launch_agent_providers(
+    agent: &str,
+    command: Option<&str>,
+    session: &crate::session::config::SessionConfig,
+    profile: &crate::session::config::SessionConfig,
+) -> Vec<AgentProvider> {
+    let granted = session_agent_providers(agent, command, profile);
+    let mut providers = session_agent_providers(agent, command, session);
+    for provider in &mut providers {
+        provider.forward = granted
+            .iter()
+            .find(|g| g.id == provider.id)
+            .map(|g| g.forward.clone())
+            .unwrap_or_default();
+    }
+    providers
+}
+
 /// The providers a structured session of `agent` in `profile` can switch between, from the
 /// config its launch resolves: `project`'s repository config over the profile's. Without a
 /// project, the profile's alone.

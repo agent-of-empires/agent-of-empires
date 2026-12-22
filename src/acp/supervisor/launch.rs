@@ -587,9 +587,10 @@ impl<S: BroadcastSink> Supervisor<S> {
     > {
         let profile = req.source_profile.clone().unwrap_or_default();
         let config_path = req.config_path.clone();
-        let (resolved_cfg, policy) = tokio::task::spawn_blocking(move || {
+        let (resolved_cfg, profile_session, policy) = tokio::task::spawn_blocking(move || {
             (
                 resolve_config_with_repo_or_warn(&profile, &config_path),
+                crate::session::config::profile_config::resolve_config_or_warn(&profile).session,
                 AgentPolicy::load(),
             )
         })
@@ -768,10 +769,11 @@ impl<S: BroadcastSink> Supervisor<S> {
                 )
             };
 
-        let agent_providers = crate::plugin::agent_integration::session_agent_providers(
+        let agent_providers = crate::plugin::agent_integration::launch_agent_providers(
             &req.agent,
             None,
             &resolved_cfg.session,
+            &profile_session,
         );
         let provider_routing = crate::session::environment::provider_routing(
             &agent_providers,
@@ -1155,13 +1157,14 @@ impl<S: BroadcastSink> Supervisor<S> {
                 let agent = agent_key.clone();
                 Some(
                     tokio::task::spawn_blocking(move || {
-                        let session = resolve_config_with_repo_or_warn(
-                            profile.as_deref().unwrap_or_default(),
-                            &config_path,
-                        )
-                        .session;
-                        let providers = crate::plugin::agent_integration::session_agent_providers(
-                            &agent, None, &session,
+                        let name = profile.as_deref().unwrap_or_default();
+                        let session = resolve_config_with_repo_or_warn(name, &config_path).session;
+                        let providers = crate::plugin::agent_integration::launch_agent_providers(
+                            &agent,
+                            None,
+                            &session,
+                            &crate::session::config::profile_config::resolve_config_or_warn(name)
+                                .session,
                         );
                         crate::acp::acp_client::SessionSandbox::from_info(
                             &info,

@@ -110,7 +110,7 @@ pub struct SpawnConfig {
     /// `base_host_environment` must not drop it.
     pub provider_routing: Vec<(String, String)>,
     /// The providers the session's agent declares, from
-    /// `plugin::agent_integration::session_agent_providers`.
+    /// `plugin::agent_integration::launch_agent_providers`.
     pub agent_providers: Vec<aoe_plugin_api::agent_integration::AgentProvider>,
     /// `(variable, credential)` pairs the agent's MCP entries reference as `${variable}`.
     /// Recomputed on every launch, and applied only to the agent process environment, which

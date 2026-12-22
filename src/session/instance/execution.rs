@@ -1551,10 +1551,11 @@ impl Instance {
         let mut environment = crate::session::environment::docker_exec_environment(
             sandbox,
             &config.sandbox,
-            &crate::plugin::agent_integration::session_agent_providers(
+            &crate::plugin::agent_integration::launch_agent_providers(
                 &self.tool,
                 Some(&self.get_tool_command()),
                 &config.session,
+                &crate::session::config::profile_config::resolve_config_or_warn(profile).session,
             ),
             managed_codex_home.as_deref(),
         );
