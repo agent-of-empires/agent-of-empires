@@ -47,6 +47,7 @@ import tempfile
 import tomllib
 import urllib.parse
 from pathlib import Path
+from unittest.mock import patch
 
 INDEX = "plugins/featured.toml"
 MANIFEST = "aoe-plugin.toml"
@@ -444,13 +445,19 @@ def publish(main_text, local_text, closed_text, carried, closes, open_pr):
         return bool(git("ls-remote", "origin")), "pr create" in (d / "calls").read_text(), step.returncode
 
 
+def own_git():
+    """The environment in which git reads no setting of the machine, such as one that signs commits."""
+    return {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "PATH": os.environ["PATH"],
+            **{f"GIT_{who}_{what}": "t" for who in ("AUTHOR", "COMMITTER") for what in ("NAME", "EMAIL")}}
+
+
 def check_release(manifest, moved_to, attributes):
     """What `recompute` says about v1.1.0 with this manifest, when the tag moves to a tree with `moved_to` before the
     tool hashes it: (the hash of the manifest the tool saw, why it is held). None stands for no manifest."""
     source = "agent-of-empires/plugin-a"
     with tempfile.TemporaryDirectory() as d:
         remote, tool = Path(d, "remote"), Path(d, "tool")
-        git = lambda *args: subprocess.run(["git", "-C", d, *args], check=True, capture_output=True, text=True).stdout.strip()
+        git = lambda *args: subprocess.run(["git", "-C", d, *args], check=True, capture_output=True, text=True, env=own_git()).stdout.strip()
         git("init", "-q", str(remote))
         commits = []
         for text in (manifest, moved_to):
@@ -462,7 +469,7 @@ def check_release(manifest, moved_to, attributes):
             (remote / ".gitattributes").write_text(attributes)
             git("-C", str(remote), "add", ".gitattributes")
             attributes += "\n"
-            git("-C", str(remote), "-c", "user.name=t", "-c", "user.email=t", "commit", "-qm", "release", "--allow-empty")
+            git("-C", str(remote), "commit", "-qm", "release", "--allow-empty")
             commits.append(git("-C", str(remote), "rev-parse", "HEAD"))
         git("-C", str(remote), "tag", "v1.1.0", commits[0])
         # Hashes the manifest instead of the tree, from a clone by tag like aoe-featured-pins.
@@ -475,12 +482,8 @@ printf '[plugins."acme.a"]\\nversions = {{"1.1.0" = "%s"}}\\n' "$(sha256sum < '{
         tool.chmod(0o755)
         github = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": f"url.file://{remote}.insteadOf",
                   "GIT_CONFIG_VALUE_0": f"https://github.com/{source}.git"}
-        os.environ.update(github)
-        try:
+        with patch.dict(os.environ, {**own_git(), **github}):
             versions, held = recompute(tool, "", "acme.a", [], source, ["v1.1.0"])
-        finally:
-            for key in github:
-                del os.environ[key]
     return versions["1.1.0"], held.get("v1.1.0")
 
 
@@ -619,9 +622,7 @@ def self_test():
         if code != (0 if want.startswith("pins") else 1) or want not in why:
             bad.append(f"{name}: {code} {why}")
     with tempfile.TemporaryDirectory() as d:
-        env = {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "PATH": os.environ["PATH"],
-               **{f"GIT_{who}_{what}": "t" for who in ("AUTHOR", "COMMITTER") for what in ("NAME", "EMAIL")}}
-        git = lambda *args: subprocess.run(["git", "-C", d, *args], check=True, capture_output=True, env=env)
+        git = lambda *args: subprocess.run(["git", "-C", d, *args], check=True, capture_output=True, env=own_git())
         git("init", "-q")
         Path(d, "plugins").mkdir()
         here = os.getcwd()
@@ -632,11 +633,12 @@ def self_test():
                 git("commit", "-qm", "index")
                 if text == base and not Path(d, "job").exists():
                     git("clone", "-q", d, "job")
-            os.chdir(d)
-            past = [pinned_on_main("acme.a"), pinned_on_main("acme.b")]
-            main = git("rev-parse", "HEAD").stdout.decode().strip()
-            os.chdir(Path(d, "job"))
-            past += [pinned_on_main("acme.a"), pinned_on_main("acme.a", main)]
+            with patch.dict(os.environ, own_git()):
+                os.chdir(d)
+                past = [pinned_on_main("acme.a"), pinned_on_main("acme.b")]
+                main = git("rev-parse", "HEAD").stdout.decode().strip()
+                os.chdir(Path(d, "job"))
+                past += [pinned_on_main("acme.a"), pinned_on_main("acme.a", main)]
         finally:
             os.chdir(here)
     lists = [
