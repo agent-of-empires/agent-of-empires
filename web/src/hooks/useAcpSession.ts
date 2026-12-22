@@ -255,6 +255,17 @@ function notifyQueueClears(): void {
  *  follows. */
 const queueDropListeners = new Map<string, Set<(promptIds: ReadonlySet<string>) => void>>();
 
+/** A refused prompt's JSON `message`, else its body text. */
+function refusalText(body: string): string {
+  try {
+    const { message } = JSON.parse(body) as { message?: unknown };
+    if (typeof message === "string" && message) return message.slice(0, 200);
+  } catch {
+    // A plain-text body.
+  }
+  return body.slice(0, 200);
+}
+
 export function subscribeQueueDrops(sessionId: string, listener: (promptIds: ReadonlySet<string>) => void): () => void {
   const listeners = queueDropListeners.get(sessionId) ?? new Set<(promptIds: ReadonlySet<string>) => void>();
   queueDropListeners.set(sessionId, listeners.add(listener));
@@ -934,9 +945,10 @@ export function useAcpSession(
               : "settle_inflight_prompt";
           dispatchQueueAction(sessionId, { kind: settle, id: promptId });
           if (workerNotReady) return { kind: "worker_not_ready" };
-          const failure = `Could not send prompt (${res.status}). ${detail}`.trim();
+          const shown = refusalText(body);
+          const failure = `Could not send prompt (${res.status}). ${shown}`.trim();
           reportSendFailure(sessionId, rejected);
-          const said = detail.trim() ? `: ${detail.trim()}` : "";
+          const said = shown.trim() ? `: ${shown.trim()}` : "";
           return rejected
             ? { kind: "non_retryable_failure", message: failure, reason: `Refused (${res.status})${said}` }
             : { kind: "retryable_failure", message: failure, reason: `Error ${res.status}${said}` };
