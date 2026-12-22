@@ -1,6 +1,6 @@
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi, type Mock } from "vitest";
 import { transcribeSpeech, type SpeechText } from "../api";
-import { settledLength, startRecorder, type SpeechPolicy } from "../speechRecorder";
+import { microphoneInUse, NoSound, settledLength, startRecorder, type SpeechPolicy } from "../speechRecorder";
 
 vi.mock("../api");
 
@@ -12,29 +12,136 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-it("gives up on a sound input that never starts, and closes the microphone", async () => {
-  vi.useFakeTimers();
-  const track = { stop: vi.fn() };
-  const close = vi.fn(async () => {});
-  vi.stubGlobal("navigator", { mediaDevices: { getUserMedia: async () => ({ getTracks: () => [track] }) } });
-  vi.stubGlobal(
-    "AudioContext",
-    class {
-      audioWorklet = { addModule: async () => {} };
-      resume = () => new Promise(() => {});
-      close = close;
-    },
-  );
-  const started = expect(
-    startRecorder(
+describe("a microphone that is open but dead, as an iPhone's can be after its first permission or a time in the background", () => {
+  type Kind =
+    | "sound"
+    | "none"
+    | "one zero block"
+    | "one block"
+    | "zeros"
+    | "muted"
+    | "ended"
+    | "once resumed again"
+    | "one block, then zeros"
+    | "ends before a word";
+  /** How loud its blocks are; too quiet for a voice, where it is one block only. */
+  const LEVEL: Partial<Record<Kind, number>> = {
+    zeros: 0,
+    muted: 0,
+    "one zero block": 0,
+    "one block": 0.001,
+    "one block, then zeros": 0.001,
+    "ends before a word": 0.001,
+  };
+  /** The microphone opened first, second and so on is of these kinds. */
+  function phone(...kinds: Kind[]) {
+    vi.useFakeTimers();
+    const tracks: { stop: Mock }[] = [];
+    const getUserMedia = vi.fn(async () => {
+      const kind = kinds[tracks.length];
+      const track = {
+        stop: vi.fn(),
+        muted: kind === "muted",
+        readyState: kind === "ended" ? "ended" : "live",
+        onended: () => {},
+      };
+      if (kind === "ends before a word") setTimeout(() => track.onended(), 500);
+      tracks.push(track);
+      return { getTracks: () => [track], getAudioTracks: () => [track] };
+    });
+    vi.stubGlobal("navigator", { mediaDevices: { getUserMedia } });
+    const page = Object.assign(new EventTarget(), { hidden: false });
+    vi.stubGlobal("document", page);
+    const contexts: { close: Mock }[] = [];
+    vi.stubGlobal(
+      "AudioContext",
+      class {
+        sampleRate = 48_000;
+        audioWorklet = { addModule: async () => {} };
+        resumed = 0;
+        close = vi.fn(async () => {});
+        // An interrupted one never answers.
+        resume = () => (this.resumed++, new Promise<void>(() => {}));
+        constructor() {
+          contexts.push(this);
+        }
+        createMediaStreamSource = () => ({ connect: () => ({ connect: () => {} }) });
+      },
+    );
+    vi.stubGlobal(
+      "AudioWorkletNode",
+      class {
+        port = { onmessage: null as ((e: { data: Float32Array }) => void) | null };
+        constructor(context: { resumed: number }) {
+          const kind = kinds[tracks.length - 1];
+          const before = context.resumed;
+          let sent = 0;
+          setInterval(() => {
+            if (kind === "none" || (kind === "once resumed again" && context.resumed < before + 2)) return;
+            const first = !sent++;
+            if (!first && kind!.startsWith("one") && kind !== "one block, then zeros") return;
+            const level = !first && kind === "one block, then zeros" ? 0 : (LEVEL[kind!] ?? 0.2);
+            this.port.onmessage?.({ data: new Float32Array(2048).fill(level) });
+          }, 43);
+        }
+      },
+    );
+    const onNoSound = vi.fn();
+    const started = startRecorder(
       { hints: [], policy: async () => CLOUD, signal: new AbortController().signal },
-      { onDraft: () => {}, onEnded: () => {} },
-    ),
-  ).rejects.toThrow("The sound did not start.");
-  await vi.advanceTimersByTimeAsync(3000);
-  await started;
-  expect(track.stop).toHaveBeenCalledOnce();
-  expect(close).toHaveBeenCalledOnce();
+      { onDraft: () => {}, onEnded: () => {}, onNoSound },
+    );
+    const refused = started.then(() => null, onNoSound);
+    return { started, refused, tracks, contexts, page, onNoSound };
+  }
+
+  it.each<[Kind, number]>([
+    ["once resumed again", 1],
+    ["none", 2],
+    ["one zero block", 2],
+    ["one block", 2],
+    ["one block, then zeros", 2],
+    ["ends before a word", 2],
+    ["zeros", 2],
+    ["muted", 2],
+    ["ended", 2],
+  ])("%s: hears by itself, the microphone opened %i times", async (kind, opened) => {
+    const { started, tracks, contexts, onNoSound } = phone(kind, "sound");
+    await vi.advanceTimersByTimeAsync(4000);
+    const recorder = await started;
+    expect([tracks.length, contexts.length]).toEqual([opened, opened]);
+    if (opened === 2) {
+      expect(tracks[0]!.stop).toHaveBeenCalled();
+      expect(recorder.levels.at(-1)).toBeCloseTo(0.2);
+    }
+    expect(onNoSound).not.toHaveBeenCalled();
+    recorder.cancel();
+  });
+
+  it.each<Kind>(["none", "zeros", "muted"])("%s twice: says so, and lets go of the microphone", async (kind) => {
+    const { refused, tracks, contexts, onNoSound } = phone(kind, kind);
+    await vi.advanceTimersByTimeAsync(12_000);
+    await refused;
+    expect(onNoSound).toHaveBeenCalledExactlyOnceWith(expect.any(NoSound));
+    expect(onNoSound.mock.lastCall![0].message).toContain("close the app and open it again");
+    expect(tracks.map((track) => track.stop.mock.calls.length > 0)).toEqual([true, true]);
+    expect(contexts.every((context) => context.close.mock.calls.length > 0)).toBe(true);
+    expect(microphoneInUse()).toBe(false);
+  });
+
+  it("allowed while another app is in front: lets go, and opens anew once the page is back", async () => {
+    const { started, tracks, contexts, page } = phone("sound", "sound");
+    page.hidden = true;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(tracks).toHaveLength(1);
+    expect(tracks[0]!.stop).toHaveBeenCalled();
+    expect(contexts[0]!.close).toHaveBeenCalled();
+    page.hidden = false;
+    page.dispatchEvent(new Event("visibilitychange"));
+    await vi.advanceTimersByTimeAsync(100);
+    (await started).cancel();
+    expect(tracks).toHaveLength(2);
+  });
 });
 
 it("closes the microphone at once when cancelled while it opens", async () => {
@@ -90,6 +197,10 @@ function fakeMicrophone() {
     "AudioWorkletNode",
     class {
       port = port;
+      constructor() {
+        // One block of silence, since a recording begins with its first.
+        queueMicrotask(() => port.onmessage({ data: new Float32Array(2048) }));
+      }
     },
   );
   vi.stubGlobal(
@@ -217,7 +328,7 @@ it("sends nothing before it knows the provider, then each second once to a cloud
   await vi.waitFor(() => expect(transcribeSpeech).toHaveBeenCalledTimes(2));
   mic.answers[1]!.resolve({ ok: true, text: "now" });
   expect(await final).toEqual({ ok: true, text: "run clippy now" });
-  expect(mic.sizes).toEqual([27, 9]);
+  expect(mic.sizes).toEqual([28, 9]);
 });
 
 it("sends nothing at Stop when the provider stayed unknown; only Try again asks for it", async () => {

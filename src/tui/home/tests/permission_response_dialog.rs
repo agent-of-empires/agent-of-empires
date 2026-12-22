@@ -337,6 +337,18 @@ fn removed_integration_session_reports_response_not_sent() {
 }
 
 #[test]
+fn a_saved_reply_is_not_reported_as_unsent() {
+    let title = |error: anyhow::Error| {
+        crate::tui::home::input::reply_error_dialog(&error)
+            .title()
+            .to_string()
+    };
+    let not_woken = crate::plugin::agent_integration::ReplyNotWoken("refused".into());
+    assert_eq!(title(not_woken.into()), "Agent Not Woken");
+    assert_eq!(title(anyhow::anyhow!("no pane")), "Response Not Sent");
+}
+
+#[test]
 #[serial]
 fn declared_response_reports_missing_or_changed_session() {
     let manifest: aoe_plugin_api::PluginManifest = toml::from_str(

@@ -10,9 +10,10 @@ import { useEffect, useState, type ReactNode } from "react";
 import { PluginPageView } from "../PluginPageView";
 import { feedDrawerSwipe, useDrawerSwipe } from "../../../hooks/useDrawerSwipe";
 import { mayHaveSoftKeyboard } from "../../../lib/editingFocus";
-import { startRecorder } from "../../../lib/speechRecorder";
+import { NoSound, startRecorder } from "../../../lib/speechRecorder";
 import { useSplitPaneSession } from "../../../lib/splitPaneSession";
 import type { SessionMenuRequest } from "../PluginSessionMenu";
+import { READ_RETRY_PAUSE_MS } from "../../../lib/readRetry";
 
 const h = vi.hoisted(() => ({
   wide: true,
@@ -158,6 +159,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   act(() => setHeaderPageSlot(null));
   headerSlot.remove();
@@ -221,6 +223,24 @@ describe("PluginPageView", () => {
     await request({ aoeBridge: 1, id: 3, method: "sessions.list" });
     await waitFor(() => expect(port.postMessage).toHaveBeenCalledWith({ aoeBridge: 1, id: 3, result: [{ id: "s" }] }));
     expect(h.sessions.mock.calls).toEqual([["acme.kit"]]);
+  });
+
+  it("reads plugins.uiState once more after a pause when the Daemon was not reached", async () => {
+    // A returning phone's first read fails before its network is back; the call must answer, not fail.
+    h.uiState.mockResolvedValueOnce(null).mockResolvedValue({ entries: [], notifications: [], pages: [] });
+    const { port, request } = await readyFrame();
+    vi.useFakeTimers();
+    await request({ aoeBridge: 1, id: 7, method: "plugins.uiState" });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(READ_RETRY_PAUSE_MS);
+    });
+    expect(port.postMessage.mock.lastCall![0]).toStrictEqual({
+      aoeBridge: 1,
+      id: 7,
+      result: { entries: [], notifications: [], pages: [] },
+    });
+    const sent = port.postMessage.mock.calls.map(([m]) => m).filter((m) => m.id === 7);
+    expect(sent).toHaveLength(1);
   });
 
   it("keeps `hidden` on its own plugin's pages in plugins.uiState and off every other plugin's", async () => {
@@ -833,6 +853,26 @@ describe("PluginPageView", () => {
       fireEvent.click(screen.getByRole("button", { name: "Restore split" }));
       await ask("start");
       await waitFor(() => expect(last()).toMatchObject({ id: 2, state: "recording" }));
+    });
+
+    it("tells a microphone that sends no sound as a failure, and Try again records anew with the same hints", async () => {
+      h.pages = [granted];
+      vi.mocked(startRecorder).mockRejectedValueOnce(Object.assign(new NoSound(), { message: "No sound." }));
+      const { port, request } = await readyFrame();
+      const last = () => pushes(port, "speech").at(-1);
+      await request({ aoeBridge: 1, id: 1, method: "speech.start", params: { hints: ["Desks"] } });
+      await waitFor(() => expect(last()).toMatchObject({ id: 1, state: "failed", message: "No sound.", retry: true }));
+      vi.mocked(startRecorder).mockResolvedValueOnce({ levels: [], stop: () => null, cancel: () => {} });
+      // Not while the maximized session hides the page, and with it Stop.
+      vi.mocked(startRecorder).mockClear();
+      await request(openSession("s"));
+      fireEvent.click(screen.getByRole("button", { name: "Maximize session" }));
+      await request({ aoeBridge: 1, id: 2, method: "speech.retry", params: { id: 1 } });
+      expect(startRecorder).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole("button", { name: "Restore split" }));
+      await request({ aoeBridge: 1, id: 3, method: "speech.retry", params: { id: 1 } });
+      await waitFor(() => expect(last()).toMatchObject({ id: 1, state: "recording" }));
+      expect(vi.mocked(startRecorder).mock.lastCall![0].hints).toEqual(["Desks"]);
     });
 
     it("without a Speech server opens the form instead, and takes no further start while it is open", async () => {

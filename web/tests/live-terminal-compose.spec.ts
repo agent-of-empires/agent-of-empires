@@ -41,6 +41,38 @@ test.describe("Live terminal mobile controls", () => {
     expect(handle.liveInput.length).toBe(typedBefore);
   });
 
+  test("the message box frame marks the field's focus", async ({ page }) => {
+    await openLiveTerminal(page, { mobile: true });
+    await page.getByRole("button", { name: "Compose" }).tap();
+    const message = page.getByRole("textbox", { name: "Message" });
+    await expect(message).toBeFocused();
+    const frame = message.locator("xpath=../..");
+    const brand = await page.evaluate(() => {
+      const probe = document.body.appendChild(document.createElement("div"));
+      probe.style.borderColor = "var(--color-brand-600)";
+      const color = getComputedStyle(probe).borderTopColor;
+      probe.remove();
+      return color;
+    });
+    await expect(frame).toHaveCSS("border-top-color", brand);
+    await message.blur();
+    await expect(frame).not.toHaveCSS("border-top-color", brand);
+  });
+
+  test("a long draft grows the field to 40% of the screen's height, then scrolls", async ({ page }) => {
+    await openLiveTerminal(page, { mobile: true });
+    await page.getByRole("button", { name: "Compose" }).tap();
+    const message = page.getByRole("textbox", { name: "Message" });
+    await message.fill(Array.from({ length: 30 }, (_, i) => `line ${i + 1}`).join("\n"));
+    const field = await message.evaluate((el) => ({
+      height: el.getBoundingClientRect().height,
+      limit: innerHeight * 0.4,
+      scrolls: el.scrollHeight > el.clientHeight,
+    }));
+    expect(Math.abs(field.height - field.limit)).toBeLessThanOrEqual(1);
+    expect(field.scrolls).toBe(true);
+  });
+
   for (const chord of ["Control+Enter", "Meta+Enter"]) {
     test(`${chord} pastes once and hands focus to the terminal`, async ({ page }) => {
       const handle = await openLiveTerminal(page, { mobile: true });
