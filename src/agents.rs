@@ -2108,7 +2108,7 @@ fn word_token(text: String) -> Token {
 
 /// `shell_words::split`'s words, with each unquoted `&&`, `||`, `;`, `|` or `&` cut out as an
 /// operator, also when glued to a word. An `&` or `|` beside a redirection (`2>&1`, `&>`,
-/// `>|`) is not an operator, and nothing splits inside `( )`, `$( )` or backticks.
+/// `>|`) is not an operator, and nothing splits inside `( )`, `${ }` or backticks.
 fn command_tokens(cmd: &str) -> Option<Vec<Token>> {
     enum State {
         Delimiter,
@@ -2122,9 +2122,9 @@ fn command_tokens(cmd: &str) -> Option<Vec<Token>> {
     }
     use State::*;
     let (mut tokens, mut word, mut state) = (Vec::new(), String::new(), Delimiter);
-    // `prev`: the last character added, if it was unquoted. `parens`: one entry per open `(`,
-    // true where it opened a group or a substitution.
-    let (mut parens, mut prev, mut backtick) = (Vec::new(), None, false);
+    // `prev`: the last character added, if it was unquoted. Inside `${ }` a `(` or `)` is text,
+    // as in `${X:-(}`; outside, each one opens or closes a group, whatever comes before it.
+    let (mut parens, mut braces, mut prev, mut backtick) = (0usize, 0usize, None, false);
     let mut chars = cmd.chars().peekable();
     loop {
         let last = prev.take();
@@ -2163,7 +2163,8 @@ fn command_tokens(cmd: &str) -> Option<Vec<Token>> {
                 Unquoted
             }
             (current @ (Delimiter | Unquoted), Some(c @ (';' | '&' | '|')))
-                if !parens.contains(&true)
+                if parens == 0
+                    && braces == 0
                     && !backtick
                     && !(c != ';' && matches!(last, Some('>' | '<')))
                     && !(c == '&' && chars.peek() == Some(&'>')) =>
@@ -2185,16 +2186,12 @@ fn command_tokens(cmd: &str) -> Option<Vec<Token>> {
                 });
                 Delimiter
             }
-            (current @ (Delimiter | Unquoted), Some(c)) => {
+            (Delimiter | Unquoted, Some(c)) => {
                 match c {
-                    // Only one that opens a group or a substitution holds splits, not one inside
-                    // `${X:-(}`; each `)` closes the latest `(` either way.
-                    '(' => parens.push(
-                        matches!(current, Delimiter) || matches!(last, Some('$' | '<' | '>')),
-                    ),
-                    ')' => {
-                        parens.pop();
-                    }
+                    '{' if last == Some('$') => braces += 1,
+                    '}' if braces > 0 => braces -= 1,
+                    '(' if braces == 0 => parens += 1,
+                    ')' if braces == 0 => parens = parens.saturating_sub(1),
                     '`' => backtick = !backtick,
                     _ => {}
                 }
@@ -2955,6 +2952,13 @@ mod tests {
             ),
             ("claude $(echo $((1)); opencode --version)", Some("claude")),
             ("claude $(a=(x); opencode --version)", Some("claude")),
+            (
+                "claude --append-system-prompt ${PROMPT:-hello(foo|opencode|bar)}",
+                Some("claude"),
+            ),
+            ("claude @(foo|opencode|bar)", Some("claude")),
+            ("claude ${X:-a;b}", Some("claude")),
+            ("claude $(echo ${X:-)}; opencode)", Some("claude")),
             ("claude 2>\\\n&1 opencode", Some("claude")),
             ("claude path\u{00a0}#name ; opencode", Some("opencode")),
             ("claude # note\ntrue && opencode", Some("opencode")),
