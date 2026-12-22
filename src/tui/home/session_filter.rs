@@ -117,7 +117,8 @@ pub(super) fn sort_by_label(groups: &mut [(String, String, usize)]) {
 }
 
 /// Label each Repository path by its registered Project's name, else its folder, and add the
-/// parent folder when two paths would read alike, as the web sidebar's `projectLabeller` does.
+/// folders above it that differ when two paths would read alike, as the web sidebar's
+/// `projectLabeller` does.
 fn project_labels(
     groups: &[(String, String, usize)],
     registered: &[crate::session::Project],
@@ -134,21 +135,38 @@ fn project_labels(
         .enumerate()
         .map(|(at, (_, path, _))| {
             let label = &labels[at];
-            let collides = labels.iter().filter(|other| *other == label).count() > 1;
-            match (collides, parent_folder(path)) {
-                (true, Some(parent)) => format!("{label} ({parent})"),
-                _ => label.clone(),
+            let others: Vec<&str> = groups
+                .iter()
+                .zip(&labels)
+                .filter(|((_, other, _), named)| other != path && *named == label)
+                .map(|((_, other, _), _)| other.as_str())
+                .collect();
+            if others.is_empty() {
+                return label.clone();
             }
+            format!("{label} ({})", folders_above(path, &others))
         })
         .collect()
 }
 
-/// The folder above a path, for telling two same-named Repositories apart.
-fn parent_folder(path: &str) -> Option<String> {
-    Path::new(path.trim_end_matches('/'))
-        .parent()
-        .and_then(|p| p.file_name())
-        .map(|n| n.to_string_lossy().to_string())
+/// The fewest folders above `path` that tell it from `others`, else the whole path.
+fn folders_above(path: &str, others: &[&str]) -> String {
+    let above = |path: &str, count: usize| {
+        let folders: Vec<_> = Path::new(path)
+            .parent()
+            .into_iter()
+            .flat_map(Path::components)
+            .filter(|part| matches!(part, std::path::Component::Normal(_)))
+            .map(|part| part.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        folders[folders.len().saturating_sub(count)..].join("/")
+    };
+    (1..Path::new(path).components().count())
+        .map(|count| (above(path, count), count))
+        .find(|(own, count)| {
+            !own.is_empty() && others.iter().all(|other| above(other, *count) != *own)
+        })
+        .map_or_else(|| path.to_string(), |(own, _)| own)
 }
 
 /// The Agent's display name, else its `tool` as written.
@@ -229,6 +247,21 @@ impl HomeView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn same_named_repositories_are_told_apart_by_the_folders_that_differ() {
+        for (paths, expected) in [
+            (["/work/a/api", "/work/b/api"], ["api (a)", "api (b)"]),
+            (
+                ["/home/one/work/api", "/home/two/work/api"],
+                ["api (one/work)", "api (two/work)"],
+            ),
+            (["/work/a/api", "/work/a/web"], ["api", "web"]),
+        ] {
+            let groups = paths.map(|path| (String::new(), path.to_string(), 1));
+            assert_eq!(project_labels(&groups, &[]), expected);
+        }
+    }
 
     #[test]
     fn a_filter_section_keeps_every_row_while_empty_and_or_combines_picks() {

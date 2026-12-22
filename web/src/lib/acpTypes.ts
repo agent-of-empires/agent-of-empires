@@ -1195,6 +1195,8 @@ const handoffLabel = (failure: PromptHandoffFailure): Partial<ActivityRow> => ({
 
 /** Names a server prompt row's attempt, so a retry under the same id is another one. */
 export const handoffKey = (row: ActivityRow) => `${row.id}@${row.promptSeq}`;
+/** Kept with the dismissed labels: an attempt put back into the message box, whose row the transcript drops. */
+export const putBackKey = (row: ActivityRow) => `${handoffKey(row)}:put-back`;
 
 export const isLabelled = (r: ActivityRow) => r.notSent === true || r.outcomeUnknown === true;
 

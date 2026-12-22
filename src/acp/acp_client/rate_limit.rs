@@ -360,6 +360,51 @@ pub(super) fn record_rate_limit_report(
     false
 }
 
+/// Records a `_meta.aoe.rate_limit` window with the rules of [`record_rate_limit_report`].
+pub(super) fn record_primitive_rate_limit(
+    captures: &std::sync::Mutex<HashMap<String, i64>>,
+    report: &crate::acp::aoe_meta::RateLimit,
+) -> bool {
+    use crate::acp::aoe_meta::{OverageStatus, RateLimitStatus};
+    let window = report.window.clone().unwrap_or_default();
+    let mut captures = captures.lock().expect("rate-limit capture mutex poisoned");
+    let covered = report.overage == Some(OverageStatus::Allowed);
+    if report.status == RateLimitStatus::Rejected && !covered {
+        let Some(resets_at) = report
+            .resets_at
+            .as_deref()
+            .and_then(|at| crate::time::Timestamp::parse_rfc3339(at).ok())
+        else {
+            return false;
+        };
+        captures.insert(window, resets_at.as_unix_secs());
+        return true;
+    }
+    captures.remove(&window);
+    false
+}
+
+/// The limit a `turn_error` names, read with the captured window and no status prose.
+pub(super) fn turn_error_limit(
+    turn_error: &crate::acp::aoe_meta::TurnError,
+    error_message: &str,
+    captured: Option<&CapturedReset>,
+) -> Option<RateLimitInfo> {
+    use crate::acp::aoe_meta::TurnErrorKind;
+    let kind = match turn_error.kind {
+        TurnErrorKind::RateLimit => "rate_limit",
+        TurnErrorKind::Billing => "billing_error",
+        _ => return None,
+    };
+    let captured = captured.filter(|_| kind == "rate_limit");
+    let status = turn_error.message.as_deref().unwrap_or(error_message);
+    Some(RateLimitInfo {
+        status: super::errors::public_error_text(status, None),
+        resets_at: captured.map(|c| c.resets_at),
+        kind: captured.map_or_else(|| kind.to_string(), CapturedReset::kind),
+    })
+}
+
 /// The window with the latest future reset, since every rejected window must clear.
 fn latest_future_reset<'a>(
     captures: impl Iterator<Item = (&'a String, &'a i64)>,

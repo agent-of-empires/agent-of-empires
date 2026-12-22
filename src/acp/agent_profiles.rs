@@ -1,6 +1,9 @@
 //! Server-side per-agent capability and naming profiles.
 
-use aoe_daemon_client::{AgentProfileWire, FreeTextOptionsWire, SpecialTitlesWire, WIRE_VERSION};
+use aoe_daemon_client::{
+    AgentProfileWire, FreeTextOptionsWire, SignInWire, SpecialTitlesWire, StartupErrorHintWire,
+    WIRE_VERSION,
+};
 use aoe_plugin_api::agent_integration::{
     parse_tool_template, AgentToolPresentationDeclaration, AgentToolRole, ToolTemplateFormat,
     ToolTemplatePart, TOOL_PRESENTATION_CHIPS_MAX, TOOL_PRESENTATION_CHIP_MAX,
@@ -281,6 +284,10 @@ pub struct AgentProfile {
     pub mobile_monitor_only: bool,
     /// Options that ask for typed text, for Clients to recognise on screen.
     pub free_text_options: Option<FreeTextOptions>,
+    /// Without a reset time, the usage-limit banner quotes the agent's own status.
+    pub use_agent_wording: bool,
+    pub sign_in: Option<SignInWire>,
+    pub startup_error_hints: Vec<StartupErrorHintWire>,
     /// Daemon-side probe of the agent's fullscreen renderer setting. Never sent to clients.
     pub fullscreen_probe: Option<JsonProbe>,
     /// Case-insensitive regex the one-shot capture must match before banner lines are stripped.
@@ -390,6 +397,9 @@ pub fn to_wire(profile: &AgentProfile, fullscreen: bool) -> AgentProfileWire {
                 labels: options.labels.clone(),
             }),
         fullscreen,
+        use_agent_wording: profile.use_agent_wording,
+        sign_in: profile.sign_in.clone(),
+        startup_error_hints: profile.startup_error_hints.clone(),
     }
 }
 
@@ -457,6 +467,9 @@ impl AgentProfile {
             from_plugin: false,
             mobile_monitor_only: false,
             free_text_options: None,
+            use_agent_wording: true,
+            sign_in: None,
+            startup_error_hints: Vec::new(),
             fullscreen_probe: None,
             oneshot_gate: None,
             oneshot_strip_patterns: &[],
@@ -512,6 +525,22 @@ impl AgentProfile {
                     selected: options.selected.clone(),
                     labels: options.labels.clone(),
                 }),
+            use_agent_wording: decl.use_agent_wording.unwrap_or(true),
+            sign_in: decl.sign_in.as_ref().map(|sign_in| SignInWire {
+                command: sign_in.command.clone(),
+                api_key_env: sign_in.api_key_env.clone(),
+                sandbox_command: sign_in.sandbox_command.clone(),
+            }),
+            startup_error_hints: decl
+                .startup_error_hints
+                .iter()
+                .map(|hint| StartupErrorHintWire {
+                    pattern: hint.pattern.clone(),
+                    title: hint.title.clone(),
+                    body: hint.body.clone(),
+                    docs_url: hint.docs_url.clone(),
+                })
+                .collect(),
             ..Self::base()
         }
     }
@@ -644,11 +673,35 @@ pub static CLAUDE: CoreProfile = LazyLock::new(|| {
             pointer: "/tui",
             equals: "fullscreen",
         });
+        p.use_agent_wording = false;
+        p.sign_in = Some(SignInWire {
+            command: "claude auth login".into(),
+            api_key_env: "ANTHROPIC_API_KEY".into(),
+            sandbox_command: None,
+        });
+        p.startup_error_hints = ["native binary failed to launch", "exists but failed to launch"]
+            .map(|pattern| StartupErrorHintWire {
+                pattern: pattern.into(),
+                title: "Claude Code's native binary couldn't launch".into(),
+                body: NATIVE_BINARY_HINT.into(),
+                docs_url: Some(
+                    "https://agent-of-empires.com/docs/structured-view/troubleshooting/#native-binary-launch-failure"
+                        .into(),
+                ),
+            })
+            .into();
         p.oneshot_gate = Some("claude code");
         p.oneshot_strip_patterns = CLAUDE_BANNER_PATTERNS;
         p.taxonomy_reviewed = true;
     })
 });
+
+const NATIVE_BINARY_HINT: &str = "The adapter is installed but its bundled Claude Code native \
+sub-binary couldn't launch: the binary exists on disk and the kernel rejected the execve, so \
+reinstalling the adapter won't help. Likely causes: an architecture mismatch (an arm64 binary in an \
+amd64 sandbox container, or the reverse), a container image missing the dynamic loader or with a \
+glibc too old for the binary, or host node_modules bind-mounted into a container of a different \
+arch. Open the agent log below for the verbatim adapter error.";
 
 /// Line patterns of the Claude Code startup banner: a box whose borders and
 /// edges are box-drawing glyphs and whose logo is block elements, the notices
@@ -679,6 +732,12 @@ pub static CODEX: CoreProfile = LazyLock::new(|| {
         p.execution.clear_requires_driven_reset = true;
         p.execution.yolo_mode_id = Some("agent-full-access".into());
         p.native_config_agent = Some("codex");
+        // Codex's browser sign-in calls back to localhost, which a container can't receive.
+        p.sign_in = Some(SignInWire {
+            command: "codex login".into(),
+            api_key_env: "OPENAI_API_KEY".into(),
+            sandbox_command: Some("codex login --device-auth".into()),
+        });
         p.supports_subagents = true;
         p.card_aliases = CardAliases {
             execute: strs(&["shell", "bash"]),
@@ -1213,7 +1272,7 @@ mod tests {
 
     #[test]
     fn agent_profile_wire_shape_is_versioned() {
-        const KEYS: [&str; 24] = [
+        const KEYS: [&str; 27] = [
             "card_aliases",
             "clear_aliases",
             "clear_requires_driven_reset",
@@ -1229,13 +1288,16 @@ mod tests {
             "memory_path_regex",
             "mobile_monitor_only",
             "parent_meta_namespaces",
+            "sign_in",
             "skills",
             "special_titles",
+            "startup_error_hints",
             "subagent_tool_names",
             "supports_exit_plan_mode",
             "supports_subagents",
             "supports_wakeup_tools",
             "todos",
+            "use_agent_wording",
             "v",
             "yolo_mode_id",
         ];

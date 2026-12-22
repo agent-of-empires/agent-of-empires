@@ -15,6 +15,7 @@ import {
   useAuthLockout,
 } from "../../lib/connectionState";
 import { RESUME_DIAL_GRACE_MS, RESUME_HIDDEN_MIN_MS } from "../domEvents";
+import { READ_RETRY_PAUSE_MS } from "../../lib/readRetry";
 
 const GAP = 3000;
 const DEADLINE = 15000;
@@ -326,6 +327,29 @@ describe("useSessions polling", () => {
     stop();
   });
 
+  it("gives a returning phone a pause before a failed read marks the Daemon down", async () => {
+    // The page returns, its redial fails before the network is back, and the paused repeat answers.
+    vi.mocked(fetchSessions)
+      .mockResolvedValueOnce(envelope(["initial"], 1n))
+      .mockImplementationOnce(() => new Promise(() => {}))
+      .mockResolvedValueOnce(null)
+      .mockResolvedValue(envelope(["fresh"], 2n));
+    const { result } = renderHook(() => useSessions());
+    const downs: boolean[] = [];
+    const stop = onServerDownChange((down) => downs.push(down));
+    await settle();
+    await settle(GAP);
+    await settle(RESUME_DIAL_GRACE_MS);
+    act(() => window.dispatchEvent(new Event("pageshow")));
+    await settle();
+    expect(isServerDown()).toBe(false);
+    expect(ids(result)).toEqual(["initial"]);
+    await settle(READ_RETRY_PAUSE_MS);
+    expect(ids(result)).toEqual(["fresh"]);
+    expect(downs).toEqual([]);
+    stop();
+  });
+
   it("does not mark the Daemon down when a failed read was an auth rejection (401/429)", async () => {
     vi.mocked(fetchSessions).mockImplementation(async (signal) => {
       noteAuthRejection(signal);
@@ -419,6 +443,80 @@ describe("useSessions polling", () => {
     await settle();
     expect(ids(result)).toEqual(["fresh"]);
     expect(isServerDown()).toBe(false);
+  });
+
+  it("watchdog retries after a wall-clock jump with no visibilitychange", async () => {
+    vi.mocked(fetchSessions).mockResolvedValue(envelope(["initial"], 1n));
+    renderHook(() => useSessions());
+    await settle();
+    expect(fetchSessions).toHaveBeenCalledTimes(1);
+
+    vi.setSystemTime(Date.now() + 6000);
+    await settle(1000);
+    expect(fetchSessions).toHaveBeenCalledTimes(2);
+  });
+
+  it("watchdog leaves a hidden page's in-flight read alone, and its return redials", async () => {
+    const intervalSpy = vi.spyOn(globalThis, "setInterval");
+    vi.mocked(fetchSessions)
+      .mockResolvedValueOnce(envelope(["initial"], 1n))
+      .mockImplementationOnce(() => new Promise(() => {}))
+      .mockResolvedValue(envelope(["fresh"], 3n));
+    const { result } = renderHook(() => useSessions());
+    await settle();
+    await settle(GAP);
+    expect(fetchSessions).toHaveBeenCalledTimes(2);
+    const watchdog = intervalSpy.mock.calls.find((call) => call[1] === 1000)?.[0] as (() => void) | undefined;
+    expect(watchdog).toBeTypeOf("function");
+
+    // A throttled background tab's ticks arrive a minute apart; neither may drop the read in flight.
+    act(() => {
+      Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+      document.dispatchEvent(new Event("visibilitychange"));
+      vi.setSystemTime(Date.now() + 60_000);
+      watchdog?.();
+      watchdog?.();
+    });
+    expect(fetchSessions).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(fetchSessions).mock.calls[1]![0]!.aborted).toBe(false);
+    expect(isServerDown()).toBe(false);
+
+    act(() => {
+      Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    expect(fetchSessions).toHaveBeenCalledTimes(3);
+    expect(vi.mocked(fetchSessions).mock.calls[1]![0]!.aborted).toBe(true);
+    await settle();
+    expect(ids(result)).toEqual(["fresh"]);
+    intervalSpy.mockRestore();
+  });
+
+  it("watchdog retries when the poll loop goes silent for >10s while visible", async () => {
+    const intervalSpy = vi.spyOn(globalThis, "setInterval");
+    vi.mocked(fetchSessions).mockResolvedValue(envelope(["initial"], 1n));
+    renderHook(() => useSessions());
+    await settle();
+    const watchdog = intervalSpy.mock.calls.find((call) => call[1] === 1000)?.[0] as (() => void) | undefined;
+    expect(watchdog).toBeTypeOf("function");
+    vi.clearAllTimers();
+    const start = Date.now();
+    for (let second = 1; second <= 11; second++) {
+      vi.setSystemTime(start + second * 1000);
+      act(() => watchdog?.());
+    }
+    await settle();
+    expect(fetchSessions).toHaveBeenCalledTimes(2);
+    intervalSpy.mockRestore();
+  });
+
+  it("watchdog does not double-poll during normal 3s polling", async () => {
+    vi.mocked(fetchSessions).mockResolvedValue(envelope(["initial"], 1n));
+    renderHook(() => useSessions());
+    await settle();
+    expect(fetchSessions).toHaveBeenCalledTimes(1);
+    await settle(9000);
+    expect(fetchSessions).toHaveBeenCalledTimes(4);
   });
 });
 

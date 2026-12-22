@@ -268,6 +268,26 @@ test.describe("Plugin pages (#4460)", () => {
     await expect(page.getByTestId("sidebar-drawer-scrim")).toBeHidden();
   });
 
+  test("many pages leave the Sessions and the footer reachable in a short phone drawer", async ({ page }) => {
+    const pages = Array.from({ length: 8 }, (_, i) => ({ ...PAGE, id: `p${i}`, title: `Page ${i}` }));
+    await mockApis(page, pages);
+    await page.setViewportSize({ width: 390, height: 320 });
+    await page.goto("/session/sess-a");
+    await page.getByTestId("topbar-menu").click();
+    const settings = page.getByRole("button", { name: "Settings", exact: true });
+    const last = page.getByRole("navigation", { name: "Plugin pages" }).getByRole("button", { name: "Page 7" });
+    const session = page.getByRole("link", { name: /Ethiopians/ });
+    await expect(settings).toBeInViewport({ ratio: 1 });
+    expect((await last.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+    for (const target of [last, session]) {
+      await target.scrollIntoViewIfNeeded();
+      await expect(target).toBeInViewport({ ratio: 1 });
+      // Not covered by the footer: a real click would land on it.
+      await target.click({ trial: true });
+    }
+    await expect(settings).toBeInViewport({ ratio: 1 });
+  });
+
   test("a sidebar page is a sidebar row on a wide screen and a drawer row on a phone; a header page stays in the header", async ({
     page,
   }) => {
@@ -324,6 +344,16 @@ test.describe("Plugin pages (#4460)", () => {
     await expect(sidebarRow).toBeVisible();
     await expect(sidebarRow).toBeFocused();
     await expect(headerStats).toHaveCount(0);
+
+    // The same holds for a page that is not the open one.
+    await page.goto("/session/sess-a");
+    await sidebarRow.focus();
+    await page.keyboard.press("ControlOrMeta+b");
+    await expect(sidebarRow).toBeHidden();
+    await expect(headerStats).toBeFocused();
+    await page.keyboard.press("ControlOrMeta+b");
+    await sidebarRow.click();
+    await expect(page.getByTestId("plugin-page-frame")).toBeVisible();
 
     // An open sidebar becomes the phone's pushed drawer, and its scrim covers Show sessions.
     await banner.getByRole("button", { name: "Toggle sidebar" }).click();
@@ -483,6 +513,24 @@ test.describe("Plugin pages (#4460)", () => {
     await expect(page).toHaveURL("/");
   });
 
+  test("Back on a page an installed app reopened goes to the dashboard", async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await mockApis(page, [PAGE]);
+    await page.addInitScript(() => {
+      const orig = window.matchMedia.bind(window);
+      window.matchMedia = (query) => (query === "(display-mode: standalone)" ? orig("(min-width: 0px)") : orig(query));
+      // The page's sandboxed frame has no storage.
+      if (window === window.top) localStorage.setItem("aoe-last-session-id", "/plugins/acme.kit/board");
+    });
+    await page.goto("/");
+    await expect(page).toHaveURL("/plugins/acme.kit/board");
+    await expect(page.getByTestId("plugin-page-frame")).toBeVisible();
+    // The restore replaced the only history entry, so there is nothing to pop.
+    await page.getByRole("button", { name: "Back", exact: true }).click();
+    await expect(page).toHaveURL("/");
+    await expect.poll(() => page.evaluate(() => localStorage.getItem("aoe-last-session-id"))).toBeNull();
+  });
+
   test("focus on Back follows it across the breakpoint both ways, and stays put on anything else", async ({ page }) => {
     await mockApis(page, [PAGE]);
     await page.goto("/plugins/acme.kit/board");
@@ -581,6 +629,7 @@ test.describe("Plugin pages (#4460)", () => {
           headerTabs: true,
           inlineMedia: true,
           workerRequests: true,
+          speech: false,
         },
       },
       { aoeBridge: 1, event: "theme", data: { appearance: "light", cssVars: { "--color-surface-900": "#ffffff" } } },
@@ -1013,7 +1062,7 @@ test.describe("Plugin pages (#4460)", () => {
     await expect(page).toHaveURL("/plugins/acme.kit/board");
     await expect(page.getByTestId("plugin-page-split-session")).toHaveCount(0);
     expect(writes).toEqual([]);
-    expect(await page.evaluate(() => localStorage.getItem("aoe-last-session-id"))).toBeNull();
+    expect(await page.evaluate(() => localStorage.getItem("aoe-last-session-id"))).toBe("/plugins/acme.kit/board");
   });
 
   test("session.contextMenu opens the sidebar's session menu over the page", async ({ page }) => {

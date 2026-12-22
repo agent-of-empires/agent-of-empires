@@ -13,7 +13,7 @@ import { requestComposerPrefill } from "../../lib/composerPrefill";
 import type { PluginUiEntry, SpeechText } from "../../lib/api";
 import type { PromptAttachmentInput, QueuedPrompt } from "../../lib/acpTypes";
 import { buildSkillIndex, type SkillIndex } from "../../lib/skillProvenance";
-import { startRecorder } from "../../lib/speechRecorder";
+import { NoSound, startRecorder } from "../../lib/speechRecorder";
 import type { ComposerField } from "./composerField";
 import { Composer } from "./Composer";
 
@@ -189,6 +189,31 @@ describe("toolbar and send", () => {
     expect(enqueuePrompt).not.toHaveBeenCalled();
     fireEvent.click(stop);
     await waitFor(() => expect(enqueuePrompt).toHaveBeenCalledExactlyOnceWith("waiting draft", undefined));
+  });
+
+  it("says so when the microphone takes long to open", async () => {
+    vi.mocked(startRecorder).mockReturnValue(new Promise(() => {}));
+    mount();
+    fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+    act(() => vi.mocked(startRecorder).mock.lastCall![1].onSilent!(true));
+    expect(screen.getByRole("alert").textContent).toContain("No sound yet");
+    expect(screen.getByRole("button", { name: "Cancel dictation" })).toBeTruthy();
+  });
+
+  it("keeps a waiting draft when a dictation started during Clear got no sound and can be tried again", async () => {
+    vi.mocked(startRecorder).mockRejectedValue(Object.assign(new NoSound(), { message: "No sound." }));
+    const enqueuePrompt = vi.fn();
+    const { textarea, rerender } = mount({ enqueuePrompt, queueClearState: "pending" });
+    fireEvent.change(textarea(), { target: { value: "waiting draft" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+    await screen.findByRole("button", { name: "Try again" });
+    rerender(<Harness enqueuePrompt={enqueuePrompt} />);
+    await flush();
+    expect(enqueuePrompt).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Try again" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    expect(enqueuePrompt).toHaveBeenCalledExactlyOnceWith("waiting draft", undefined);
   });
 
   it("keeps a waiting draft when Clear settles while a selected file still loads", async () => {

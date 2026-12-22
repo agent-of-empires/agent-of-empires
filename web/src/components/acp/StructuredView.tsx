@@ -54,7 +54,7 @@ import { adapterFix } from "./adapterProtocol";
 import { focusAfterCard } from "./cardFocus";
 import { SystemNotices } from "./SystemNotices";
 import { TRANSCRIPT_COLUMN } from "./transcriptColumn";
-import { DismissLabelledPromptContext } from "./dismissLabelledPrompt";
+import { DismissLabelledPromptContext, PutBackLabelledPromptContext } from "./dismissLabelledPrompt";
 import { AssistantMessage, SendResultStatus, UserMessage } from "./ThreadMessages";
 import { NeedsYouBar } from "./NeedsYouBar";
 import { UsageLimitSection } from "./UsageLimitBanner";
@@ -80,6 +80,8 @@ interface Props {
   rateLimitAutoResume?: boolean;
   /** `SessionResponse.rate_limit_failover_to`: the account the daemon is moving this limited session to. */
   rateLimitFailoverTo?: string;
+  /** `SessionResponse.hidden`: a hidden session's requests do not chime. */
+  hidden?: boolean;
   /** `SessionResponse.rate_limit_pool_exhausted`: set while no other account is free. */
   rateLimitPoolExhausted?: PoolExhausted;
   /** `SessionResponse.access_request`: what the session asked its user for. */
@@ -345,6 +347,7 @@ function AcpChrome({
       <div>
         {view.selected !== false && (
           <AttentionChime
+            muted={view.hidden}
             sessionId={sessionId}
             approvals={state.pendingApprovals.length + (view.accessRequest ? 1 : 0) + (view.pluginPrompts?.length ?? 0)}
             elicitations={state.pendingElicitations.length}
@@ -447,7 +450,9 @@ function AcpChrome({
               )}
 
               <DismissLabelledPromptContext.Provider value={ctx.dismissLabelledPrompt}>
-                <ThreadPrimitive.Messages components={{ UserMessage, AssistantMessage }} />
+                <PutBackLabelledPromptContext.Provider value={ctx.putBackLabelledPrompt}>
+                  <ThreadPrimitive.Messages components={{ UserMessage, AssistantMessage }} />
+                </PutBackLabelledPromptContext.Provider>
               </DismissLabelledPromptContext.Provider>
               <SendResultStatus
                 rows={state.optimisticRows}
@@ -840,7 +845,6 @@ function ComposerDock({
           authStatus={state.authStatus}
           signIn={{
             sessionId,
-            agent: signInAgent,
             agentName: agentName(signInAgent),
             sandboxed: !!view.isSandboxed,
             onOpenTerminal: view.onOpenTerminal,
