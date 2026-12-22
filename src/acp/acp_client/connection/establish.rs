@@ -280,11 +280,13 @@ pub(super) async fn establish(
     } else {
         None
     };
+    let (mode, fork_children) = ctx.mode.log_summary();
     info!(
         target: "acp.protocol",
         session = %label,
         load_session_capable,
-        mode = ?ctx.mode,
+        mode,
+        fork_children,
         "initialize handshake complete"
     );
     // Ready now: session/load can replay a whole transcript and must stay

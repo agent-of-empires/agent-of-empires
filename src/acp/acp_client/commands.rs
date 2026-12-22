@@ -173,6 +173,16 @@ pub(super) enum ConnectMode {
     },
 }
 
+impl ConnectMode {
+    /// The mode's name and its fork child count, so logs carry no child records.
+    pub(super) fn log_summary(&self) -> (&'static str, usize) {
+        match self {
+            Self::Fresh { fork_children, .. } => ("fresh", fork_children.len()),
+            Self::Resume { fork, .. } => ("resume", fork.as_ref().map_or(0, |f| f.children.len())),
+        }
+    }
+}
+
 /// The parent's children a fork still has to publish, and what its log already holds.
 #[derive(Debug, Clone)]
 pub(crate) struct ForkRoster {
