@@ -237,6 +237,9 @@ enum WorkerKind {
     Stdio,
 }
 
+/// A fork's parent session id and the children it still owes.
+type AdoptedFork = Option<(String, Vec<crate::acp::state::SubagentRecord>)>;
+
 #[derive(Clone)]
 pub(super) struct PendingContextReset {
     pub(super) profile: String,
@@ -258,6 +261,8 @@ struct WorkerHandle {
     /// attach, so a plugin change cannot make prompts disagree with the running adapter.
     /// `None` only for test fixtures, which resolve live.
     pinned: Option<Classified>,
+    /// An adopted fork's parent and children, kept until its assignment so a reattach still owes them.
+    adopted_fork: AdoptedFork,
 }
 
 impl From<WorkerStart> for AcpWorkerStart {

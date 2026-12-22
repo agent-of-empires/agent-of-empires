@@ -309,6 +309,7 @@ impl<S: BroadcastSink> Drain<S> {
                 match event {
                     Event::AcpSessionAssigned { acp_session_id } => {
                         handle.native_session_id = Some(acp_session_id.clone());
+                        handle.adopted_fork = None;
                         if let WorkerKind::Runner { spawn_config } = &mut handle.kind {
                             spawn_config.stored_acp_session_id = Some(acp_session_id.clone());
                             spawn_config.seed_history_replay = false;
@@ -322,6 +323,7 @@ impl<S: BroadcastSink> Drain<S> {
                     }
                     Event::SessionContextReset { .. } => {
                         handle.native_session_id = None;
+                        handle.adopted_fork = None;
                         if let WorkerKind::Runner { spawn_config } = &mut handle.kind {
                             spawn_config.stored_acp_session_id = None;
                             spawn_config.fork_from = None;
@@ -948,12 +950,16 @@ impl<S: BroadcastSink> Drain<S> {
         let handle = workers
             .get(&self.session_id)
             .filter(|handle| handle.lease == *lease)?;
-        let WorkerKind::Runner { spawn_config } = &handle.kind else {
-            return None;
+        let (from, children) = match &handle.kind {
+            WorkerKind::Runner { spawn_config } => (
+                spawn_config.fork_from.clone()?,
+                spawn_config.fork_children.clone(),
+            ),
+            _ => handle.adopted_fork.clone()?,
         };
         Some(ForkRoster {
-            from: spawn_config.fork_from.clone()?,
-            children: spawn_config.fork_children.clone(),
+            from,
+            children,
             logged: self.sink.logged_subagent_ids(&self.session_id),
         })
     }
@@ -2893,6 +2899,48 @@ mod tests {
             Some("forked")
         );
         assert!(spawn_config.fork_from.is_none() && spawn_config.fork_children.is_empty());
+    }
+
+    /// Reports one stored child; the rest of the sink is `VecSink`.
+    struct StoresC1(Arc<VecSink>);
+
+    impl BroadcastSink for StoresC1 {
+        fn publish(&self, id: &str, seq: u64, event: &Event) {
+            self.0.publish(id, seq, event);
+        }
+        fn logged_subagent_ids(&self, _: &str) -> std::collections::HashSet<String> {
+            ["c1".to_string()].into()
+        }
+    }
+
+    /// An adopted fork keeps its roster across control losses until the assignment, minus stored children.
+    #[tokio::test]
+    async fn an_adopted_fork_keeps_its_roster_until_the_assignment() {
+        let id = "s-adopted-fork";
+        let sup = Supervisor::new(Arc::new(StoresC1(VecSink::new())));
+        let (client, _tx) = AcpClient::fake_for_test(AcpSessionId(id.into()));
+        let lease = sup
+            .test_install_handle(id, client, WorkerKind::Attached, None)
+            .await;
+        let child = |id: &str| {
+            serde_json::from_value(serde_json::json!({
+                "session_id": id, "parent_session_id": "parent", "state": "idle"
+            }))
+            .unwrap()
+        };
+        sup.workers.lock().await.get_mut(id).unwrap().adopted_fork =
+            Some(("parent".into(), vec![child("c1"), child("c2")]));
+        let drain = recovery_test_drain(&sup, id);
+        for _ in 0..2 {
+            let roster = drain.pending_fork_roster(&lease).await.unwrap();
+            assert_eq!(roster.children.len(), 2);
+            assert_eq!(roster.logged, ["c1".to_string()].into());
+        }
+        let mut assigned = Event::AcpSessionAssigned {
+            acp_session_id: "forked".into(),
+        };
+        let _ = drain.publish_owned(&lease, &mut assigned, false).await;
+        assert!(drain.pending_fork_roster(&lease).await.is_none());
     }
 
     /// A fork child that is not stored withholds the assignment, which would clear the fork's markers.

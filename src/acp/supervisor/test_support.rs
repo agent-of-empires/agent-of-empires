@@ -130,6 +130,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 lease: lease.clone(),
                 container: None,
                 pinned: None,
+                adopted_fork: None,
             },
         );
         drop(workers);
@@ -464,6 +465,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 lease: lease.clone(),
                 container,
                 pinned: None,
+                adopted_fork: None,
             },
         );
         lease

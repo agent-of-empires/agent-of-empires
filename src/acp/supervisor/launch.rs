@@ -555,7 +555,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 reservation,
                 client,
                 inbound,
-                (identity, context_reset, container, pinned, false),
+                (identity, context_reset, container, pinned, None),
                 kind,
             )
             .await?;
@@ -858,7 +858,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             Option<PendingContextReset>,
             Option<String>,
             super::Classified,
-            bool,
+            super::AdoptedFork,
         ),
         kind: WorkerKind,
     ) -> Result<Arc<AcpClient>, SupervisorError> {
@@ -929,7 +929,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         }) {
             self.publish_rate_limit_auto_resumed(session_id, resets_at, true);
         }
-        let fork_launch = owes_fork_children(&kind, adopted_fork);
+        let fork_launch = owes_fork_children(&kind, adopted_fork.is_some());
         let drain_task = self.start_drain_task(
             session_id.to_string(),
             lease.clone(),
@@ -951,6 +951,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 lease,
                 container,
                 pinned: Some(pinned),
+                adopted_fork,
             },
         );
         drop(workers);
@@ -1267,7 +1268,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         };
 
         // A fork adopted before its children were durable still owes them.
-        let adopted_fork = fork.is_some();
+        let adopted_fork = fork.clone();
         let fork = fork.map(|(from, children)| crate::acp::acp_client::ForkRoster {
             from,
             children,
