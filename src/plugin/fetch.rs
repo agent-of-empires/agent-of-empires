@@ -1934,7 +1934,7 @@ mod tests {
                 )
             });
             // A clone and a checkout, slow on a busy Mac.
-            tokio::time::timeout(Duration::from_secs(90), &mut gate.entered)
+            tokio::time::timeout(Duration::from_secs(30), &mut gate.entered)
                 .await
                 .unwrap()
                 .unwrap();
