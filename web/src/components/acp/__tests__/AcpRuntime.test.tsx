@@ -134,6 +134,8 @@ describe("AcpRuntime", () => {
       browserLabel?: number | null,
       onFree?: () => void,
     ) => "put" | "busy";
+    editPrompt: (id: string, onFree: () => void) => "put" | "busy";
+    resendPrompt: (id: string) => void;
   };
   function Panel({ ctx, field }: { ctx: Ctx; field?: ComposerField }) {
     const thread = useAui().thread;
@@ -167,6 +169,18 @@ describe("AcpRuntime", () => {
           }}
         >
           put back
+        </button>
+        <button
+          type="button"
+          onClick={(e) => {
+            const button = e.currentTarget;
+            button.dataset.result = ctx.editPrompt("row-1", () => (button.dataset.free = "yes"));
+          }}
+        >
+          edit
+        </button>
+        <button type="button" onClick={() => ctx.resendPrompt("row-1")}>
+          resend
         </button>
       </>
     );
@@ -548,6 +562,74 @@ describe("AcpRuntime", () => {
       expect(field.load).not.toHaveBeenCalled();
       expect(unsentRows.restoreUnsentPrompt).not.toHaveBeenCalled();
       expect(unsentRows.markPromptNotSent).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("a sent prompt from its menu", () => {
+    const sent = (...urls: string[]) => [
+      {
+        ...row("row-1", "user_prompt", "go"),
+        attachments: urls.map((url, i) => {
+          return { id: `a${i}`, kind: "image" as const, mimeType: "image/png", name: `f${i}.png`, size: 3, url };
+        }),
+      },
+    ];
+    const notes = { info: [] as string[], error: [] as string[] };
+    const serve = (...urls: string[]) => {
+      session.activity = sent(...urls);
+      session.optimistic = [];
+      notes.info = [];
+      notes.error = [];
+      toastBus.handler = {
+        push: () => {},
+        error: (m) => void notes.error.push(m),
+        info: (m) => void notes.info.push(m),
+        openLink: () => {},
+      };
+      // jsdom's FileReader reads only jsdom's Blob, not the one a Node Response gives.
+      vi.stubGlobal("fetch", async (url: string) => ({
+        ok: !url.includes("gone"),
+        blob: async () => new Blob(["png"]),
+      }));
+    };
+    afterEach(() => {
+      vi.unstubAllGlobals();
+      sendPrompt.mockClear();
+    });
+
+    it.each([
+      ["an empty message box takes its text and files, sending nothing", "", "put", "f0.png", 0],
+      ["a message box in use is left as it was", "newer", "busy", "", 0],
+      ["a file that can't be reloaded stays behind, and a toast says so", "", "put", "f0.png", 1],
+    ] as const)("Edit and send again: %s", async (_label, text, result, files, missing) => {
+      serve("/api/a", ...(missing ? ["/api/gone"] : []));
+      const field = { occupied: () => text !== "", load: vi.fn() };
+      const view = mount(`sess-edit-${result}-${missing}`, field);
+      await flush();
+      await click(view, "edit");
+      expect(view.getByText("edit").dataset.result).toBe(result);
+      await vi.waitFor(() => expect(names(view)).toBe(files));
+      if (result === "put") expect(field.load).toHaveBeenCalledWith("go", true);
+      else expect(field.load).not.toHaveBeenCalled();
+      expect(notes.info).toEqual(missing ? [expect.stringContaining("without one attachment")] : []);
+      expect(sendPrompt).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["sends its text and every file", "/api/b", ["f0.png", "f1.png"]],
+      ["refuses when a file can't be reloaded, as Retry does", "/api/gone", null],
+    ] as const)("Send again %s", async (_label, second, sentFiles) => {
+      serve("/api/a", second);
+      const view = mount(`sess-resend-${second}`);
+      await flush();
+      await click(view, "resend");
+      if (sentFiles) {
+        const files = sentFiles.map((name) => expect.objectContaining({ name }));
+        await vi.waitFor(() => expect(sendPrompt).toHaveBeenCalledWith("go", files));
+      } else {
+        await vi.waitFor(() => expect(notes.error).toEqual([expect.stringContaining("was not resent")]));
+        expect(sendPrompt).not.toHaveBeenCalled();
+      }
     });
   });
 });

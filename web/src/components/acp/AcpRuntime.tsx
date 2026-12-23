@@ -23,6 +23,7 @@ import { useHistoryWindow } from "../../hooks/useHistoryWindow";
 import {
   clearSentDraft,
   exclusiveRestore,
+  getDraft,
   getDraftAttachments,
   getScheduleAttempt,
   setDraft,
@@ -43,7 +44,8 @@ import type {
 import { useAcpPrefs } from "../../lib/acpPrefs";
 import { useAgentProfile } from "../../lib/agentProfileContext";
 import { canOfferEarlier, earlierAction } from "../../lib/historyScroll";
-import { reportInfo } from "../../lib/toastBus";
+import { loadStoredAttachment } from "../../lib/api";
+import { reportError, reportInfo } from "../../lib/toastBus";
 import { activityToThreadMessages, clearFoldGeneration } from "./activityMessages";
 import { withOptimisticRows, withoutDismissedLabels, withoutPutBack } from "./optimisticRows";
 import { useCancelEscalation } from "./useCancelEscalation";
@@ -116,6 +118,10 @@ export interface AcpContext {
     browserLabel?: number | null,
     onFree?: () => void,
   ) => "put" | "busy";
+  /** Loads a sent prompt's text and files into an empty composer, sending nothing; "busy" as Put back. */
+  editPrompt: (id: string, onFree: () => void) => "put" | "busy";
+  /** Sends a sent prompt again with its files, refusing when any can't be reloaded. */
+  resendPrompt: (id: string) => void;
   dismissModeSwitchFailed: () => void;
   dismissSessionNotice: (id: string) => void;
   setConfigOption: (configId: string, value: string) => Promise<void>;
@@ -290,6 +296,20 @@ export function AcpRuntime({
   useEffect(() => {
     for (const { check } of [...freeWatches.current.values()]) check();
   }, [pendingAttachments]);
+  // The box counts as emptied once its draft is saved empty.
+  const watchFree = useCallback(
+    (id: string, onFree: () => void) => {
+      const check = () => {
+        if (!composerAcceptingRestore(sessionId, "")) return;
+        stop();
+        freeWatches.current.delete(id);
+        onFree();
+      };
+      const stop = subscribeDrafts(check, new Set([sessionId]));
+      freeWatches.current.set(id, { check, stop });
+    },
+    [sessionId],
+  );
   const putBackLabelledPrompt = useCallback(
     (id: string, attempt: number | undefined, browserLabel?: number | null, onFree?: () => void) => {
       freeWatches.current.get(id)?.stop();
@@ -297,17 +317,7 @@ export function AcpRuntime({
       const row = displayActivity.find((r) => r.id === id && r.kind === "user_prompt");
       const owner = row && composerAcceptingRestore(sessionId, row.text);
       if (!row || !owner) {
-        // The box counts as emptied once its draft is saved empty.
-        if (onFree) {
-          const check = () => {
-            if (!composerAcceptingRestore(sessionId, "")) return;
-            stop();
-            freeWatches.current.delete(id);
-            onFree();
-          };
-          const stop = subscribeDrafts(check, new Set([sessionId]));
-          freeWatches.current.set(id, { check, stop });
-        }
+        if (onFree) watchFree(id, onFree);
         return "busy" as const;
       }
       // A landed server row the Daemon didn't label shows this browser's attempt, which may still hold the bytes. A
@@ -336,7 +346,55 @@ export function AcpRuntime({
         );
       return "put" as const;
     },
-    [displayActivity, acp.state.optimisticRows, sessionId, removeLabelledPrompt],
+    [displayActivity, acp.state.optimisticRows, sessionId, removeLabelledPrompt, watchFree],
+  );
+  const editPrompt = useCallback(
+    (id: string, onFree: () => void) => {
+      freeWatches.current.get(id)?.stop();
+      freeWatches.current.delete(id);
+      const row = displayActivity.find((r) => r.id === id && r.kind === "user_prompt");
+      const owner = row && composerAcceptingRestore(sessionId, row.text);
+      if (!row || !owner) {
+        watchFree(id, onFree);
+        return "busy" as const;
+      }
+      owner.field.current!.load(row.text, true);
+      setDraft(sessionId, row.text);
+      const stored = row.attachments ?? [];
+      const lost = row.attachmentsNotKept ?? 0;
+      void Promise.all(stored.map(loadStoredAttachment)).then((loaded) => {
+        const files = loaded.filter((a): a is PromptAttachmentInput => a !== null);
+        // Only into the box this filled: a send or an edit meanwhile has moved on from it.
+        const same = getDraft(sessionId) === row.text && owner.attachments.current.length === 0;
+        if (same && files.length > 0) void owner.setAttachments(files);
+        const missing = stored.length - (same ? files.length : 0) + lost;
+        if (missing > 0)
+          reportInfo(
+            missing === 1
+              ? "Loaded without one attachment, which couldn't be reloaded; add it again."
+              : `Loaded without ${missing} attachments, which couldn't be reloaded; add them again.`,
+          );
+      });
+      return "put" as const;
+    },
+    [displayActivity, sessionId, watchFree],
+  );
+  const resendPrompt = useCallback(
+    (id: string) => {
+      const row = displayActivity.find((r) => r.id === id && r.kind === "user_prompt");
+      if (!row) return;
+      const stored = row.attachments ?? [];
+      void Promise.all(stored.map(loadStoredAttachment)).then((loaded) => {
+        const files = loaded.filter((a): a is PromptAttachmentInput => a !== null);
+        // A partial resend would differ from what was sent, as Retry says.
+        if (files.length < stored.length || row.attachmentsNotKept)
+          return reportError(
+            "Could not reload this prompt's attachments, so it was not resent. Copy its text to send it without them.",
+          );
+        void sendPrompt(row.text, files.length > 0 ? files : undefined);
+      });
+    },
+    [displayActivity, sendPrompt],
   );
 
   const visiblyBusy = isVisiblyBusy(acp.state);
@@ -428,6 +486,8 @@ export function AcpRuntime({
         dismissRejectedPrompt: acp.dismissRejectedPrompt,
         dismissLabelledPrompt,
         putBackLabelledPrompt,
+        editPrompt,
+        resendPrompt,
         dismissModeSwitchFailed: acp.dismissModeSwitchFailed,
         dismissSessionNotice: acp.dismissSessionNotice,
         setConfigOption: acp.setConfigOption,

@@ -3887,6 +3887,23 @@
       "notes": "Summarized model thinking renders as a collapsed Thinking block in place among the reply's parts; adjacent chunks join, and a server-marked new thought or any other part splits them. Folding and grouping are covered by Rust transcript tests."
     },
     {
+      "id": "acp.message-menu",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": [
+        "src/components/acp/messageActions.test.ts",
+        "src/components/acp/__tests__/AcpRuntime.test.tsx",
+        "tests/acp-message-menu.spec.ts"
+      ],
+      "components": [
+        "web/src/components/acp/useMessageMenu.tsx",
+        "web/src/components/acp/messageActions.ts",
+        "web/src/components/acp/ThreadMessages.tsx",
+        "web/src/components/acp/AcpRuntime.tsx"
+      ],
+      "notes": "A long press on a phone or a right-click on a desktop opens a message's menu. The rows per kind of message are a pure table in Vitest; the runtime tests load a prompt into an empty or busy message box and send it again or refuse when a file can't be reloaded. The mocked spec opens the sheet on a prompt and a reply, opens nothing for a press that slides past the slop, copies a reply as shown rather than as markdown, lands Send again in the queued strip while a turn that can't steer runs, places the desktop menu at the pointer, and leaves a right-click on a selection to the browser."
+    },
+    {
       "id": "acp.copy-message-markdown",
       "kind": "mocked-playwright",
       "risk": "low",

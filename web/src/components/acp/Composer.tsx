@@ -425,7 +425,7 @@ export function Composer(props: Props) {
     if (!composerFieldRef) return;
     const field = {
       occupied: () => client.getState().text.trim() !== "" || recallRef.current !== null,
-      load: (text: string) => loadEdit(text, false),
+      load: (text: string, focus = false) => loadEdit(text, focus),
     };
     composerFieldRef.current = field;
     return () => {
