@@ -2,8 +2,10 @@
 //! `opencode serve`.
 
 use std::future::Future;
+use std::io::{BufRead, BufReader};
 use std::pin::Pin;
 use std::process::Stdio;
+use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -11,8 +13,8 @@ use uuid::Uuid;
 
 use crate::agents::AgentGeneration;
 
-/// Budget for the serve boot plus the request that follows it (boot measured at
-/// ~1.8s). Covers both the preassign and the fork.
+/// Bounds the wait for the serve address and then the readiness probe, each on
+/// its own (boot measured at ~1.8s).
 const OPENCODE_SERVE_DEADLINE: Duration = Duration::from_secs(6);
 
 const OPENCODE_SERVE_TERMINATION_GRACE: Duration = Duration::from_millis(150);
@@ -147,6 +149,16 @@ impl ServeClient {
     }
 }
 
+fn announced_port(line: &[u8]) -> Option<u16> {
+    std::str::from_utf8(line)
+        .ok()?
+        .trim()
+        .strip_prefix("server listening on http://127.0.0.1:")?
+        .parse()
+        .ok()
+        .filter(|port| *port != 0)
+}
+
 /// Uses the launch environment and stops the isolated server group before returning.
 fn with_serve<T: Send + 'static>(
     project_path: &str,
@@ -154,44 +166,51 @@ fn with_serve<T: Send + 'static>(
     grace: Duration,
     call: impl FnOnce(ServeClient) -> Pin<Box<dyn Future<Output = Result<T>> + Send>> + Send,
 ) -> Result<T> {
-    // The bind/drop/bind race is covered by the readiness deadline.
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .context("failed to reserve a loopback port for opencode serve")?
-        .local_addr()
-        .context("failed to read the reserved loopback port")?
-        .port();
     // Pinning the password keeps the server's own random one off AoE's stderr,
     // which stays discarded, and an inherited value cannot make the probe 401.
     let password = Uuid::new_v4().simple().to_string();
 
-    cmd.args([
-        "serve",
-        "--hostname",
-        "127.0.0.1",
-        "--port",
-        &port.to_string(),
-    ])
-    .env("OPENCODE_PASSWORD", &password)
-    .current_dir(project_path)
-    .stdin(Stdio::null())
-    .stdout(Stdio::null())
-    .stderr(Stdio::null());
-    let child = crate::process::spawn_process_group(&mut cmd)
+    cmd.args(["serve", "--hostname", "127.0.0.1", "--port", "0"])
+        .env("OPENCODE_PASSWORD", &password)
+        .current_dir(project_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = crate::process::spawn_process_group(&mut cmd)
         .context("failed to spawn `opencode serve`")?;
+    let stdout = child.stdout.take();
     let guard = ServeGuard {
         child: Some(child),
         grace,
     };
+    let stdout = stdout.context("`opencode serve` has no stdout pipe")?;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).split(b'\n').map_while(Result::ok) {
+            if let Some(port) = announced_port(&line) {
+                let _ = sender.send(port);
+            }
+        }
+    });
 
-    let base = format!("http://127.0.0.1:{port}");
     // The caller may already be inside a Tokio runtime, so the blocking runtime
     // runs on its own OS thread.
-    let run = || -> Result<T> {
+    let run = move || -> Result<T> {
+        let port = receiver
+            .recv_timeout(OPENCODE_SERVE_DEADLINE)
+            .map_err(|error| match error {
+                RecvTimeoutError::Disconnected => {
+                    anyhow::anyhow!("opencode serve exited before announcing its address")
+                }
+                RecvTimeoutError::Timeout => anyhow::anyhow!(
+                    "opencode serve did not announce its address within the deadline"
+                ),
+            })?;
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .context("failed to build the opencode serve runtime")?;
-        let client = ServeClient::new(base, &password)?;
+        let client = ServeClient::new(format!("http://127.0.0.1:{port}"), &password)?;
         rt.block_on(async {
             client.await_ready().await?;
             call(client).await
@@ -448,6 +467,27 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn serve_fails_when_the_server_exits_without_a_usable_address() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut command = std::process::Command::new("sh");
+        command.args([
+            "-c",
+            r#"echo "server listening on http://example.com:1"; echo "server listening on http://127.0.0.1:0"; exit 1"#,
+        ]);
+        let result = with_serve(
+            directory.path().to_str().unwrap(),
+            command,
+            OPENCODE_SERVE_TERMINATION_GRACE,
+            |_| -> Pin<Box<dyn Future<Output = Result<()>> + Send>> {
+                panic!("no request may be sent")
+            },
+        );
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(error.contains("exited before"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn serve_cleanup_waits_for_a_cooperative_descendant_on_every_return_path() {
         let Ok(python) = which::which("python3") else {
             crate::test_require::skip_or_fail("python3 not available");
@@ -459,6 +499,8 @@ mod tests {
             &script,
             r#"import os, signal, socket, sys
 os.dup2(os.open(os.environ['SHUTDOWN_STDERR'], os.O_WRONLY | os.O_CREAT | os.O_APPEND), 2)
+port = sys.argv[sys.argv.index('--port') + 1]
+if port != '0': sys.exit(f'expected --port 0, got {port}')
 if os.fork():
     os.wait()
     sys.exit(0)
@@ -471,9 +513,12 @@ def stopped(signum, frame):
     sys.exit(0)
 signal.signal(signal.SIGTERM, stopped)
 server = socket.socket()
-server.bind(('127.0.0.1', int(sys.argv[sys.argv.index('--port') + 1])))
+server.bind(('127.0.0.1', 0))
 server.listen()
 server.settimeout(15)
+print('warming up')
+print(f'server listening on http://127.0.0.1:{server.getsockname()[1]}', flush=True)
+print('x' * 200000, flush=True)
 while True:
     connection, _ = server.accept()
     with connection:
