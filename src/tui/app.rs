@@ -6036,6 +6036,16 @@ mod tests {
                 resume_terminal(&control);
             }
             result.unwrap();
+            if !blocked {
+                // A writable PTY can still take more than one draw to present a frame.
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                while app.pending_burst_enter.is_some() {
+                    assert!(std::time::Instant::now() < deadline, "{text}");
+                    drain_terminal(&mut master, &mut emitted);
+                    app.draw(&mut terminal).unwrap();
+                    app.finish_burst_enter(&mut terminal).await.unwrap();
+                }
+            }
             let view = app.home.structured_preview.as_ref().unwrap();
             assert_eq!(view.submitted_prompts(), expected_sent, "{text}");
             assert_eq!(view.composer_text(), expected_draft, "{text}");
