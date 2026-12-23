@@ -96,6 +96,7 @@ jobs:
       contents: read
     uses: ./.github/workflows/build-binaries.yml
     with:
+      self-hosted-mac: true
       # RELEASE_REF; `env` is not available to a reusable workflow call.
       ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || github.ref }}
 
