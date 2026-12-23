@@ -341,8 +341,10 @@ pub struct AppState {
     /// point and shared with `ChannelSink`. Prompt dispatch reads it instead
     /// of replaying the log on every POST; see `crate::acp::control_cache`.
     pub acp_control_cache: Arc<crate::acp::control_cache::ControlStateCache>,
-    /// One orphan teardown per exact runner identity until its cleanup completes.
-    pub(crate) acp_orphan_cleanups: std::sync::Mutex<std::collections::HashSet<(String, u32, u64)>>,
+    /// Excludes an exact stop and the orphan sweep for the same runner incarnation.
+    pub(crate) acp_worker_retirements: std::sync::Mutex<
+        std::collections::HashSet<(String, crate::acp::runner_lifecycle::RunnerIdentity)>,
+    >,
     /// Owns the per-session ACP agent subprocesses.
     pub acp_supervisor:
         Arc<crate::acp::supervisor::Supervisor<crate::acp::supervisor::ChannelSink>>,

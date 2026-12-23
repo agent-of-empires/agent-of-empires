@@ -48,8 +48,8 @@ pub(crate) use view::{
 };
 pub(in crate::server::api) use worker::rate_limit_resume_probe;
 pub use worker::{
-    get_option_catalog, list_acp_agents, restart_acp, shutdown_acp, spawn_acp, switch_acp_agent,
-    switch_acp_provider,
+    get_option_catalog, list_acp_agents, restart_acp, shutdown_acp, spawn_acp, stop_acp_worker,
+    switch_acp_agent, switch_acp_provider,
 };
 
 /// Startup-error banner text for a failed detached structured-view spawn.
