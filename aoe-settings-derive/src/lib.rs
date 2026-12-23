@@ -368,10 +368,23 @@ fn build_widget(field: &syn::Field, attrs: &FieldAttrs) -> syn::Result<proc_macr
 fn parse_options(field: &syn::Field, raw: &str) -> syn::Result<Vec<proc_macro2::TokenStream>> {
     let mut out = Vec::new();
     for entry in raw.split(',') {
-        let (value, label) = entry.split_once(':').ok_or_else(|| {
-            syn::Error::new_spanned(field, format!("option `{entry}` must be `value:Label`"))
-        })?;
-        out.push(quote!(SelectOption::new(#value, #label)));
+        let mut parts = entry.splitn(3, ':');
+        let (Some(value), Some(label)) = (parts.next(), parts.next()) else {
+            return Err(syn::Error::new_spanned(
+                field,
+                format!("option `{entry}` must be `value:Label` or `value:Label:Description`"),
+            ));
+        };
+        out.push(match parts.next() {
+            Some("") => {
+                return Err(syn::Error::new_spanned(
+                    field,
+                    format!("option `{entry}` has an empty description; drop the trailing `:`"),
+                ))
+            }
+            Some(description) => quote!(SelectOption::described(#value, #label, #description)),
+            None => quote!(SelectOption::new(#value, #label)),
+        });
     }
     Ok(out)
 }
