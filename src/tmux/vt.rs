@@ -5003,11 +5003,15 @@ mod tests {
             eprintln!("Skipping test: tmux lacks pane_pipe_pid");
             return;
         }
+        let receipt = session.observe_input_pane(&pane).expect("receipt");
+        let renamed = format!("{}_renamed", guard.name());
+        let _renamed_guard = crate::tmux::test_helpers::TmuxTestSession::from_name(renamed.clone());
         let rows = [
             ("live", false, true, false, "0"),
             ("replaced_alive", true, true, false, "1"),
             ("replaced_dead", true, false, false, "1"),
             ("pid_unset", false, true, true, "1"),
+            ("renamed", false, true, false, "0"),
         ];
         for (name, replace, alive, unset_pid, pane_pipe) in rows {
             let owner = format!("osc-{name}");
@@ -5046,7 +5050,7 @@ mod tests {
             let dir = tempfile::tempdir().expect("tempdir");
             let channel = Osc52Channel {
                 name: guard.name().to_string(),
-                receipt: None,
+                receipt: (name == "renamed").then(|| receipt.clone()),
                 owner_id: owner.clone(),
                 target: pane.clone(),
                 clipboard: Arc::new(Mutex::new(None)),
@@ -5059,6 +5063,14 @@ mod tests {
                 sock_path: dir.path().join("sock").join("s.sock"),
                 last_owner_hb: Mutex::new(Instant::now()),
             };
+            if name == "renamed" {
+                let output = crate::tmux::tmux_command()
+                    .args(["rename-session", "-t", &format!("={}:", guard.name())])
+                    .arg(&renamed)
+                    .output()
+                    .expect("tmux rename-session");
+                assert!(output.status.success());
+            }
             channel.shutdown_with_deadline(&deadline);
             assert_eq!(show("#{pane_pipe}"), pane_pipe, "{name}");
             if pane_pipe == "1" {
