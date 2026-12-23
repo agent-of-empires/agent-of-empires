@@ -302,28 +302,36 @@ impl<S: BroadcastSink> Supervisor<S> {
                 Ok(guard) => guard,
                 Err(()) => return Err(self.cancelled_spawn(&lease).await),
             };
-        let (mut config, context_reset, mcp_notices, resolved) = match await_resume_to_completion(
-            reservation.cancellation(),
-            self.spawn_config(&req, lease.epoch()),
-        )
-        .await
-        {
-            Ok(Ok(config)) => config,
-            Ok(Err(error)) => return Err(error),
-            Err(()) => {
-                drop(warmup_guard);
-                return Err(self.cancelled_spawn(&lease).await);
-            }
+        let (mut config, context_reset, mcp_notices, mut resolved) =
+            match await_resume_to_completion(
+                reservation.cancellation(),
+                self.spawn_config(&req, lease.epoch()),
+            )
+            .await
+            {
+                Ok(Ok(config)) => config,
+                Ok(Err(error)) => return Err(error),
+                Err(()) => {
+                    drop(warmup_guard);
+                    return Err(self.cancelled_spawn(&lease).await);
+                }
+            };
+        let publish = |event: &Event| {
+            self.publish_next(session_id, event);
         };
-        let setup = set_up_adapter(
-            self.adapter_installer.as_ref(),
-            &mut config,
-            reservation.cancellation(),
-            |event| {
-                self.publish_next(session_id, event);
-            },
-        )
-        .await;
+        let installer = self.adapter_installer.as_ref();
+        let mut setup =
+            set_up_adapter(installer, &mut config, reservation.cancellation(), publish).await;
+        // A launch runs one definition: a change re-prepares it once from the current one.
+        let mut readmitted = false;
+        if let AdapterSetup::Failed(error) = &setup {
+            if matches!(error, AcpError::AdapterDefinitionChanged { .. }) {
+                readmitted = true;
+                resolved = self.readmit(&req, &mut config).await?;
+                setup = set_up_adapter(installer, &mut config, reservation.cancellation(), publish)
+                    .await;
+            }
+        }
         match setup {
             AdapterSetup::Ready => {}
             AdapterSetup::Failed(error) => {
@@ -372,17 +380,20 @@ impl<S: BroadcastSink> Supervisor<S> {
         config.logged_subagents = self.sink.logged_subagent_ids(session_id);
         // The client observes the Lease cancellation during its handshake.
         // Retain its result so retirement can still delete adapter-side state.
-        let mut launched = launch_admitted(
-            &self.launcher,
-            self.adapter_installer.as_ref(),
-            &mut config,
-            session_id,
-            reservation.cancellation(),
-            |event| {
-                self.publish_next(session_id, event);
-            },
-        )
-        .await;
+        let mut launched =
+            (self.launcher)(config.clone(), AcpSessionId(session_id.to_string())).await;
+        if !readmitted && definition_changed(&launched) {
+            resolved = self.readmit(&req, &mut config).await?;
+            launched = set_up_and_launch(
+                &self.launcher,
+                installer,
+                &mut config,
+                session_id,
+                reservation.cancellation(),
+                publish,
+            )
+            .await;
+        }
         let mut degraded = None;
         if let Err(err) = &launched {
             if let Some(name) = neutral_boot_fallback(
@@ -565,19 +576,11 @@ impl<S: BroadcastSink> Supervisor<S> {
         Some(lock.lock_owned().await)
     }
 
-    async fn spawn_config(
+    /// The part of a launch the registry decides, from one snapshot, with the config it read.
+    async fn launch_definition(
         &self,
         req: &SpawnRequest,
-        generation: u64,
-    ) -> Result<
-        (
-            SpawnConfig,
-            Option<PendingContextReset>,
-            Vec<Event>,
-            crate::acp::agent_profiles::SessionProfile,
-        ),
-        SupervisorError,
-    > {
+    ) -> Result<(crate::session::Config, LaunchDefinition), SupervisorError> {
         let profile = req.source_profile.clone().unwrap_or_default();
         let config_path = req.config_path.clone();
         let (resolved_cfg, policy) = tokio::task::spawn_blocking(move || {
@@ -602,7 +605,6 @@ impl<S: BroadcastSink> Supervisor<S> {
             req.agent_command_override.as_ref(),
             &mut spec,
         )?;
-        let proxy = req.proxy.clone().or(registry_proxy);
         // Resolved here, before the worker is installed, so no await sits between the install
         // and `set_mode`, and pinned on the worker for its prompts.
         let resolved = crate::acp::agent_profiles::resolve_session(
@@ -617,6 +619,73 @@ impl<S: BroadcastSink> Supervisor<S> {
             spec_from_registry,
             &resolved_cfg.session.agent_detect_as,
         );
+        let definition = LaunchDefinition {
+            spec,
+            proxy: req.proxy.clone().or(registry_proxy),
+            command_override: req
+                .agent_command_override
+                .clone()
+                .filter(|_| spec_from_registry),
+            resolved,
+            wrapper_substitution,
+        };
+        Ok((resolved_cfg, definition))
+    }
+
+    /// Move a prepared launch whose plugin adapter definition changed to the current one.
+    /// The environment and MCP servers follow the wrapper substitution, so a change of it
+    /// refuses instead.
+    async fn readmit(
+        &self,
+        req: &SpawnRequest,
+        config: &mut SpawnConfig,
+    ) -> Result<crate::acp::agent_profiles::SessionProfile, SupervisorError> {
+        let (_, current) = self.launch_definition(req).await?;
+        if current.wrapper_substitution != config.wrapper_substitution {
+            let plugin_id = config
+                .spec
+                .plugin_adapter
+                .as_ref()
+                .map(|adapter| adapter.plugin_id.clone())
+                .unwrap_or_default();
+            return Err(SupervisorError::Acp(AcpError::AdapterDefinitionChanged {
+                plugin_id,
+            }));
+        }
+        config.adapter_compat = current
+            .proxy
+            .as_ref()
+            .and_then(|proxy| proxy.adapter.clone());
+        config.spec = current.spec;
+        config.proxy = current.proxy;
+        config.command_override = current.command_override;
+        config.execution = Some(current.resolved.execution.clone());
+        Ok(current.resolved)
+    }
+
+    async fn spawn_config(
+        &self,
+        req: &SpawnRequest,
+        generation: u64,
+    ) -> Result<
+        (
+            SpawnConfig,
+            Option<PendingContextReset>,
+            Vec<Event>,
+            crate::acp::agent_profiles::SessionProfile,
+        ),
+        SupervisorError,
+    > {
+        let (
+            resolved_cfg,
+            LaunchDefinition {
+                spec,
+                proxy,
+                command_override,
+                resolved,
+                wrapper_substitution,
+            },
+        ) = self.launch_definition(req).await?;
         if let Some((wrapper, base)) = &wrapper_substitution {
             log_wrapper_substitution(&req.session_id, &req.tool, wrapper, base);
         }
@@ -788,10 +857,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 artifact_dir: crate::session::artifacts::session_artifact_dir(&req.session_id).ok(),
                 adapter_compat: proxy.as_ref().and_then(|proxy| proxy.adapter.clone()),
                 proxy,
-                command_override: req
-                    .agent_command_override
-                    .clone()
-                    .filter(|_| spec_from_registry),
+                command_override,
                 degraded: None,
                 execution: Some(resolved.execution.clone()),
                 wrapper_substitution,
@@ -1327,6 +1393,15 @@ pub(super) async fn neutral_boot_fallback(
     Some(proxy.display_name.clone())
 }
 
+/// What one registry snapshot decides for a launch.
+struct LaunchDefinition {
+    spec: crate::acp::agent_registry::AgentSpec,
+    proxy: Option<crate::acp::acp_client::ProxySpec>,
+    command_override: Option<super::AgentCommandOverride>,
+    resolved: crate::acp::agent_profiles::SessionProfile,
+    wrapper_substitution: Option<(String, String)>,
+}
+
 pub(super) enum AdapterSetup {
     Ready,
     Failed(AcpError),
@@ -1339,16 +1414,18 @@ impl AdapterSetup {
     }
 }
 
-/// Take a plugin adapter as its registry row declares it now, then install the adapter
-/// `config` runs when it is missing or behind its pin and `acp.auto_install_adapters` is
-/// on, posting progress under one notice key.
+/// Check that the plugin adapter definition `config` was prepared from still stands, then
+/// install the adapter `config` runs when it is missing or behind its pin and
+/// `acp.auto_install_adapters` is on, posting progress under one notice key.
 pub(super) async fn set_up_adapter(
     installer: Option<&super::AdapterInstaller>,
     config: &mut SpawnConfig,
     cancellation: &CancellationToken,
     mut publish: impl FnMut(&Event),
 ) -> AdapterSetup {
-    crate::acp::acp_client::revalidate_plugin_adapter(config);
+    if let Err(error) = crate::acp::acp_client::check_admitted_plugin_adapter(config) {
+        return AdapterSetup::Failed(error);
+    }
     let Some(installer) = installer else {
         return AdapterSetup::Ready;
     };
@@ -1389,25 +1466,25 @@ pub(super) async fn set_up_adapter(
     }
 }
 
-/// Start `config`. A plugin adapter definition that changed after setup is set up again
-/// from the current one and started once more; a second change fails the launch.
-pub(super) async fn launch_admitted(
+/// Set up the adapter `config` runs, then start it.
+pub(super) async fn set_up_and_launch(
     launcher: &super::Launcher,
     installer: Option<&super::AdapterInstaller>,
     config: &mut SpawnConfig,
     session_id: &str,
     cancellation: &CancellationToken,
-    mut publish: impl FnMut(&Event),
+    publish: impl FnMut(&Event),
 ) -> Result<AcpClient, AcpError> {
-    let launched = launcher(config.clone(), AcpSessionId(session_id.to_string())).await;
-    if !matches!(launched, Err(AcpError::AdapterDefinitionChanged { .. })) {
-        return launched;
-    }
-    match set_up_adapter(installer, config, cancellation, &mut publish).await {
+    match set_up_adapter(installer, config, cancellation, publish).await {
         AdapterSetup::Ready => launcher(config.clone(), AcpSessionId(session_id.to_string())).await,
         AdapterSetup::Failed(error) => Err(error),
         AdapterSetup::Cancelled => Err(AdapterSetup::cancelled()),
     }
+}
+
+/// A launch refused because its plugin adapter definition changed after preparation.
+pub(super) fn definition_changed<T>(result: &Result<T, AcpError>) -> bool {
+    matches!(result, Err(AcpError::AdapterDefinitionChanged { .. }))
 }
 
 /// Drop the failed proxy. A takeover's neutral boot runs the bundled agent's spec under the
@@ -5970,5 +6047,58 @@ time.sleep(60)
         assert!(matches!(result, Err(SupervisorError::Acp(_))));
         assert_eq!(configs.len(), 1, "an unsettled runner blocks the relaunch");
         assert!(degraded_notices(&events).is_empty());
+    }
+
+    /// A plugin update between setup and startup prepares the launch again from the current
+    /// definition, once; a second update fails it before anything starts.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_definition_change_at_startup_prepares_the_launch_again_once() {
+        use crate::session::test_support::install_zeta_acp_plugin;
+        let adapter = |pin: &str| {
+            format!(
+                "[agent_integrations.acp.adapter]\nupstream_package = \"@acme/zeta\"\n\
+                 upstream_pin = \"{pin}\"\npackage_dir = \"adapter\"\n"
+            )
+        };
+        for (updates, starts) in [(vec!["2.0.0"], true), (vec!["2.0.0", "3.0.0"], false)] {
+            let _reload = crate::plugin::ReloadRegistryOnDrop;
+            let (_home, _temp) = isolate_home();
+            install_zeta_acp_plugin(&adapter("1.0.0"));
+            let updates = std::sync::Mutex::new(std::collections::VecDeque::from(updates));
+            let pins: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+            let seen = pins.clone();
+            let launcher: super::super::Launcher =
+                Arc::new(move |mut config: SpawnConfig, id: AcpSessionId| {
+                    if let Some(pin) = updates.lock().unwrap().pop_front() {
+                        install_zeta_acp_plugin(&adapter(pin));
+                    }
+                    let pin = &config.spec.plugin_adapter.as_ref().unwrap().upstream_pin;
+                    seen.lock().unwrap().push(pin.clone());
+                    let launched = crate::acp::acp_client::check_admitted_plugin_adapter(
+                        &mut config,
+                    )
+                    .map(|()| {
+                        save_record(&id.0, 4345, config.generation);
+                        AcpClient::fake_for_test(id).0.with_runner_pid(4345)
+                    });
+                    Box::pin(async move { launched })
+                });
+            let control = Arc::new(FakeProcessControl::default());
+            control.alive(4345);
+            let (sink, _store, _rx, _store_tmp) = channel_sink();
+            let sup = Supervisor::new(sink)
+                .with_process_control(control)
+                .with_launcher(launcher)
+                .without_adapter_installs();
+            let mut request = spawn_request("s-definition");
+            request.agent = "zeta".into();
+            request.tool = "zeta".into();
+            let explicit = crate::process::worker_registry::ResumeAuthority::Explicit;
+            let result = sup.spawn(request, explicit).await;
+            assert_eq!(result.is_ok(), starts, "{result:?}");
+            assert_eq!(*pins.lock().unwrap(), ["1.0.0", "2.0.0"]);
+            let _ = sup.shutdown("s-definition").await;
+        }
     }
 }

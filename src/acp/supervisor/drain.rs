@@ -1233,6 +1233,8 @@ impl<S: BroadcastSink> Drain<S> {
             log_wrapper_substitution(session_id, &config.tool, wrapper, base);
         }
         config.logged_subagents = self.sink.logged_subagent_ids(session_id);
+        // A respawn runs the plugin adapter definition in force now.
+        crate::acp::acp_client::revalidate_plugin_adapter(&mut config);
         match set_up_adapter(
             self.adapter_installer.as_ref(),
             &mut config,
@@ -1257,15 +1259,19 @@ impl<S: BroadcastSink> Drain<S> {
         }
         // Like spawn_inner, keep the cooperative handshake result so a
         // concurrent permanent stop can retire its adapter-side session.
-        let mut launched = super::launch::launch_admitted(
-            &self.launcher,
-            self.adapter_installer.as_ref(),
-            &mut config,
-            session_id,
-            reservation.cancellation(),
-            |event| self.publish(event.clone()),
-        )
-        .await;
+        let mut launched = (self.launcher)(config.clone(), AcpSessionId(session_id.clone())).await;
+        if super::launch::definition_changed(&launched) {
+            crate::acp::acp_client::revalidate_plugin_adapter(&mut config);
+            launched = super::launch::set_up_and_launch(
+                &self.launcher,
+                self.adapter_installer.as_ref(),
+                &mut config,
+                session_id,
+                reservation.cancellation(),
+                |event| self.publish(event.clone()),
+            )
+            .await;
+        }
         let mut degraded = None;
         if let Err(err) = &launched {
             if let Some(name) = neutral_boot_fallback(
