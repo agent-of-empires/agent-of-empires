@@ -202,7 +202,7 @@ impl Execution {
 
     /// This execution with each field `decl` sets replaced, where an empty alias list keeps the
     /// current one; `None` when a command would then both clear and compact.
-    fn merged(
+    pub(super) fn merged(
         &self,
         decl: &aoe_plugin_api::agent_integration::AgentProfileDeclaration,
     ) -> Option<Self> {
@@ -948,7 +948,7 @@ pub(crate) struct SessionProfile {
 }
 
 impl SessionProfile {
-    fn trusted(provenance: Provenance) -> bool {
+    pub(super) fn trusted(provenance: Provenance) -> bool {
         matches!(provenance, Provenance::Builtin | Provenance::Featured)
     }
 

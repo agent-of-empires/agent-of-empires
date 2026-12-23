@@ -193,9 +193,9 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
   // Only when the tint, weight and spoken hint carry it do the phone line and glyph leave it out.
   const statusWaiting = waiting && attention && model.status === "Waiting";
   const labelTone = model.showUnreadGlyph
-    ? "text-status-unread font-semibold"
+    ? "text-status-unread-text font-semibold"
     : waiting
-      ? "text-status-waiting"
+      ? "text-status-waiting-text"
       : isSessionActive({ status: model.status, idle_entered_at: model.idleEnteredAt }, idleDecayWindowMs)
         ? model.textClass
         : isActive

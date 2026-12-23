@@ -27,11 +27,11 @@ export async function classifyAuthError(res: Response): Promise<"login_required"
   }
   try {
     const data = JSON.parse(body) as { error?: unknown } | null;
-    if (data?.error === "login_required") return "login_required";
+    if (data?.error === "login_required" || data?.error === "unauthorized") return data.error;
   } catch {
-    // Not JSON: unauthorized.
+    // Not JSON: something in between answered, and the token may be fine.
   }
-  return "unauthorized";
+  return null;
 }
 
 /** A 401 from a login attempt means a wrong passphrase, not a stale token, so it must not fire `TOKEN_EXPIRED_EVENT`. */
@@ -58,7 +58,7 @@ const SELF_REPORTED = new Set([
 /** Actions whose every caller says itself what failed, so the general message would be a second one. A restart
  *  that stops the Daemon fails its own request, and the banner shows a refusal. */
 const SELF_REPORTED_ACTIONS =
-  /^\/api\/(sessions\/[^/]+\/(pin|snooze|stop|ignored|hidden|reclaim-ownership|acp\/prompt|queue\/[^/]+)|groups\/hide|daemon\/restart|speech(\/transcriptions)?)$/;
+  /^\/api\/(sessions\/[^/]+\/(pin|snooze|stop|ignored|hidden|reclaim-ownership|acp\/prompt|queue\/[^/]+(\/keep)?)|groups\/hide|daemon\/restart|speech(\/transcriptions)?)$/;
 
 /** Install a global fetch wrapper (idempotent) that attaches same-origin auth headers (iOS PWA relaunch drops `?token=`), adopts rotated `X-Aoe-Token`, routes 401/403 auth failures, and toasts 5xx and network failures. 4xx stays silent since many endpoints use it for validation. */
 export function installFetchErrorToasts(): void {
@@ -113,8 +113,8 @@ export function installFetchErrorToasts(): void {
       }
       if (isApi && res.ok) setAuthLockout(null);
       if (res.status === 401 && isApi) {
-        noteAuthRejection(signal);
         const authError = await classifyAuthError(res);
+        if (authError) noteAuthRejection(signal);
         if (authError === "login_required") {
           handleLoginRequired();
         } else if (authError === "unauthorized" && !isLoginAttemptPath(path) && !ownAuth && getToken() === sentToken) {

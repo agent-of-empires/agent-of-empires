@@ -177,6 +177,7 @@ impl Instance {
             native_birth_checkpoint: None,
             launch_executable: None,
             launch_declaration: None,
+            host_terminal_takeover_owner: None,
             pi_extension_launched: false,
             identity_publisher_launched: false,
             pi_session_path: None,
@@ -445,18 +446,33 @@ impl Instance {
         )
     }
 
-    /// The owner a launch through `declared` records: only a bundled tool's takeover has one.
+    /// The owner recorded by a bundled or host Terminal takeover.
     pub(crate) fn launch_owner(
         &self,
         declared: &crate::plugin::agent_integration::DeclaredAgent,
     ) -> Option<LaunchDeclaration> {
-        if !crate::plugin::bundled_agents::contains(&self.tool) {
+        if !crate::plugin::bundled_agents::contains(&self.tool)
+            && crate::plugin::bundled_agents::host_terminal_provider(&self.tool)
+                != Some(declared.plugin_id())
+        {
             return None;
         }
         Some(LaunchDeclaration {
             plugin: declared.plugin_id().to_string(),
             command: declared.contribution().command.clone()?,
         })
+    }
+
+    pub(super) fn record_launch_declaration(&mut self, declaration: Option<LaunchDeclaration>) {
+        if let Some(owner) = declaration.as_ref() {
+            let plugin = owner.plugin.as_str();
+            if crate::plugin::bundled_agents::host_terminal_provider(&self.tool) == Some(plugin)
+                && self.host_terminal_takeover_owner.as_deref() != Some(plugin)
+            {
+                self.host_terminal_takeover_owner = Some(owner.plugin.clone());
+            }
+        }
+        self.launch_declaration = declaration;
     }
 
     /// Whether the declaration that launched this session still stands and has its pane rules

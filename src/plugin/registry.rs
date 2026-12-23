@@ -84,6 +84,7 @@ pub fn is_builtin_id(id: &str) -> bool {
     })
 }
 
+#[derive(Clone)]
 pub struct LoadedPlugin {
     pub manifest: PluginManifest,
     pub enabled: bool,
@@ -158,6 +159,16 @@ impl LoadedPlugin {
     }
 }
 
+fn grant_covers_files(grant: &CapabilityGrant, manifest: &PluginManifest, dir: &Path) -> bool {
+    match super::run_files::read(dir, manifest) {
+        Ok(files) => files == grant.run_files,
+        Err(error) => {
+            tracing::warn!(target: "plugin", plugin = %manifest.id.as_str(), "cannot check the files it runs: {error:#}");
+            false
+        }
+    }
+}
+
 fn grant_covers_manifest(
     grant: &CapabilityGrant,
     manifest: &PluginManifest,
@@ -184,16 +195,22 @@ pub(super) fn grant_covers(
     grant: &CapabilityGrant,
     manifest: &PluginManifest,
     manifest_hash: &str,
+    plugin_dir: &Path,
 ) -> bool {
-    grant_covers_manifest(grant, manifest, manifest_hash) && grant_covers_takeover(grant, manifest)
+    grant_covers_manifest(grant, manifest, manifest_hash)
+        && grant_covers_takeover(grant, manifest)
+        && grant_covers_files(grant, manifest, plugin_dir)
 }
 
 type FolderListing = std::sync::OnceLock<Option<Arc<PageFolder>>>;
 
 pub struct PluginRegistry {
     plugins: Vec<LoadedPlugin>,
+    /// Approved plugins that are inactive only because a file they run changed. A featured one
+    /// may be here alone: the edit also cost it the pin its reserved name needs.
+    edited: Vec<LoadedPlugin>,
     load_errors: Vec<String>,
-    // Previously approved sandbox filters paused solely by the takeover policy.
+    // Previously approved sandbox filters paused by the takeover policy or an edited file they run.
     paused_sandbox_rewrites: Vec<(String, ValidationState)>,
     /// The hash of each page's file, by page URL.
     page_revisions: HashMap<String, String>,
@@ -220,6 +237,7 @@ impl PluginRegistry {
     pub fn from_test_plugins(plugins: Vec<LoadedPlugin>) -> Self {
         Self {
             plugins,
+            edited: Vec::new(),
             load_errors: Vec::new(),
             paused_sandbox_rewrites: Vec::new(),
             page_revisions: HashMap::new(),
@@ -263,7 +281,7 @@ impl PluginRegistry {
             FeaturedIndex::default()
         });
         let mut paused_sandbox_rewrites = Vec::new();
-        load_external(
+        let unpinned = load_external(
             config,
             &featured,
             &mut plugins,
@@ -271,7 +289,21 @@ impl PluginRegistry {
             &mut paused_sandbox_rewrites,
         );
 
+        let edited = plugins
+            .iter()
+            .chain(&unpinned)
+            .filter(|p| p.needs_reapproval())
+            .filter(|p| {
+                let grant = config.plugins.get(p.id()).and_then(|c| c.grant.as_ref());
+                grant.is_some_and(|g| {
+                    grant_covers_manifest(g, &p.manifest, &p.manifest_hash)
+                        && grant_covers_takeover(g, &p.manifest)
+                })
+            })
+            .cloned()
+            .collect();
         let mut registry = Self {
+            edited,
             page_revisions: page_revisions(&plugins),
             page_folders: Default::default(),
             plugins,
@@ -318,6 +350,14 @@ impl PluginRegistry {
         &self.plugins
     }
 
+    /// Enabled, approved plugins that only an edited file they run keeps inactive.
+    pub fn edited(&self) -> impl Iterator<Item = &LoadedPlugin> {
+        let held = super::remote_exposure();
+        self.edited
+            .iter()
+            .filter(move |p| p.enabled && !(held && p.validation == ValidationState::Dev))
+    }
+
     pub fn active(&self) -> impl Iterator<Item = &LoadedPlugin> {
         self.plugins.iter().filter(|p| p.active())
     }
@@ -330,8 +370,10 @@ impl PluginRegistry {
         let remote = super::remote_exposure();
         self.paused_sandbox_rewrites
             .iter()
-            .find(|(_, validation)| !remote || *validation != ValidationState::Dev)
+            .filter(|(_, validation)| !remote || *validation != ValidationState::Dev)
             .map(|(id, _)| id.as_str())
+            // A leftover copy of an active plugin pauses nothing.
+            .find(|id| !self.get(id).is_some_and(LoadedPlugin::active))
     }
 
     pub fn load_errors(&self) -> &[String] {
@@ -398,26 +440,28 @@ fn validation_for(
     }
 }
 
+/// Returns the plugins it skipped because their reserved name has no matching pin.
 fn load_external(
     config: &Config,
     featured: &FeaturedIndex,
     plugins: &mut Vec<LoadedPlugin>,
     load_errors: &mut Vec<String>,
     paused_sandbox_rewrites: &mut Vec<(String, ValidationState)>,
-) {
+) -> Vec<LoadedPlugin> {
+    let mut unpinned = Vec::new();
     let root = match super::plugins_dir() {
         Ok(root) => root,
         Err(e) => {
             load_errors.push(format!("cannot resolve plugins dir: {e}"));
-            return;
+            return unpinned;
         }
     };
     let entries = match std::fs::read_dir(&root) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return unpinned,
         Err(e) => {
             load_errors.push(format!("reading {}: {e}", root.display()));
-            return;
+            return unpinned;
         }
     };
 
@@ -467,16 +511,14 @@ fn load_external(
         let dev = plugin_config.is_some_and(|p| p.dev);
         let validation = validation_for(featured, &id, &dir, source.as_deref(), dev);
 
-        if manifest.id.is_reserved_namespace()
-            && !matches!(validation, ValidationState::Featured | ValidationState::Dev)
-        {
+        let skipped = manifest.id.is_reserved_namespace()
+            && !matches!(validation, ValidationState::Featured | ValidationState::Dev);
+        if skipped {
             load_errors.push(format!(
                 "plugin {id:?} at {} uses a reserved namespace and was skipped",
                 dir.display()
             ));
-            continue;
-        }
-        if is_builtin_id(&id) || plugins.iter().any(|p| p.id() == id) {
+        } else if is_builtin_id(&id) || plugins.iter().any(|p| p.id() == id) {
             load_errors.push(format!(
                 "plugin {id:?} at {} collides with an existing plugin id and was skipped",
                 dir.display()
@@ -489,7 +531,9 @@ fn load_external(
         let prior_grant = plugin_config
             .and_then(|p| p.grant.as_ref())
             .filter(|g| grant_covers_manifest(g, &manifest, &manifest_hash));
-        let granted = prior_grant.is_some_and(|g| grant_covers_takeover(g, &manifest));
+        let granted = prior_grant.is_some_and(|g| {
+            grant_covers_takeover(g, &manifest) && grant_covers_files(g, &manifest, &dir)
+        });
         if enabled
             && prior_grant.is_some()
             && !granted
@@ -498,7 +542,12 @@ fn load_external(
             paused_sandbox_rewrites.push((id, validation));
         }
 
-        plugins.push(LoadedPlugin {
+        let list = if skipped {
+            &mut unpinned
+        } else {
+            &mut *plugins
+        };
+        list.push(LoadedPlugin {
             manifest,
             enabled,
             trust: TrustLevel::Community,
@@ -509,6 +558,7 @@ fn load_external(
             granted,
         });
     }
+    unpinned
 }
 
 #[cfg(test)]
@@ -616,25 +666,27 @@ capabilities = ["net", "fs.read"]
             manifest_hash: hash.to_string(),
             capabilities: vec!["net".into(), "fs.read".into()],
             env_policy: None,
+            run_files: Default::default(),
             takeover_policy: None,
             granted_at: crate::time::Timestamp::now(),
         };
-        assert!(grant_covers(&full, &manifest, hash));
+        assert!(grant_covers(&full, &manifest, hash, Path::new(".")));
 
         let stale = CapabilityGrant {
             manifest_hash: "sha256:old".to_string(),
             env_policy: None,
             ..full.clone()
         };
-        assert!(!grant_covers(&stale, &manifest, hash));
+        assert!(!grant_covers(&stale, &manifest, hash, Path::new(".")));
 
         let partial = CapabilityGrant {
             manifest_hash: hash.to_string(),
             capabilities: vec!["net".into()],
             env_policy: None,
+            run_files: Default::default(),
             takeover_policy: None,
             granted_at: crate::time::Timestamp::now(),
         };
-        assert!(!grant_covers(&partial, &manifest, hash));
+        assert!(!grant_covers(&partial, &manifest, hash, Path::new(".")));
     }
 }

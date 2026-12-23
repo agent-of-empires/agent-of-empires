@@ -500,8 +500,12 @@ impl LiveSizing {
     }
 
     fn release(&self, session: &crate::tmux::Session, owner: &str) {
-        if self.route.is_some() {
-            session.release_size_owner_for_windows(owner, &self.resized_windows.lock().unwrap());
+        if let Some(route) = &self.route {
+            // A rename changes the name; a restart keeps it but changes the id.
+            let bound = crate::tmux::Session::from_name(&route.pane.identity.session_id);
+            let windows = self.resized_windows.lock().unwrap();
+            bound.release_size_owner_for_windows(owner, &windows);
+            session.release_size_owner_for_windows(owner, &windows);
         } else {
             session.release_size_owner(owner);
         }
@@ -1582,7 +1586,7 @@ async fn handle_live_ws_inner(
             // A leftover pipe refuses the guarded arm until the pane next writes.
             #[cfg(unix)]
             if observer_retry_due(
-                transport == LiveTransport::Snapshot,
+                observer_may_retry(transport, clipboard_forward, config.tmux.vt_live),
                 capture_vt.is_none() && capture_osc52.is_none(),
                 last_observer_try.elapsed(),
             ) {
@@ -2795,11 +2799,16 @@ fn capture_remains_dirty(
         || output.is_some_and(|rx| rx.has_changed().unwrap_or(true))
 }
 
-/// Whether a missing observer is due another arming attempt. Only snapshot
-/// viewers retry; a Grid viewer must not claim a lease the TUI just released.
+/// With `vt_live` on, a Grid viewer could claim a lease the TUI just released; off, the TUI arms
+/// nothing on the agent panes Grid serves.
 #[cfg(unix)]
-fn observer_retry_due(snapshot: bool, missing: bool, since_last: Duration) -> bool {
-    snapshot && missing && since_last >= OBSERVER_RETRY
+fn observer_may_retry(transport: LiveTransport, clipboard_forward: bool, vt_live: bool) -> bool {
+    transport == LiveTransport::Snapshot || (clipboard_forward && !vt_live)
+}
+
+#[cfg(unix)]
+fn observer_retry_due(may_retry: bool, missing: bool, since_last: Duration) -> bool {
+    may_retry && missing && since_last >= OBSERVER_RETRY
 }
 
 /// The observer pipes pane 0 only, so only a single-pane window is skippable.
@@ -3154,6 +3163,66 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn size_lock_release_survives_a_session_rename() -> anyhow::Result<()> {
+        if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return Ok(());
+        }
+        let _home = crate::session::test_support::isolate_app_dir();
+        let guard = crate::tmux::test_helpers::TmuxTestSession::new("web-size-rename");
+        let tmux = crate::tmux::Session::from_name(guard.name());
+        tmux.create("/tmp", Some("cat"), "default")?;
+        let mut row = crate::session::Instance::new("web size", "/tmp");
+        row.source_profile = "default".into();
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let route = Arc::new(LiveInputRoute::capture(row, guard.name())?);
+        let sizing = LiveSizing {
+            route: Some(route.clone()),
+            resized_windows: Default::default(),
+        };
+        let window_size = || {
+            crate::tmux::test_helpers::pane_field(&route.pane.identity.pane_id, "#{window-size}")
+        };
+        let owner = "web-size-rename";
+        assert!(tmux.claim_size_owner(owner, SIZE_OWNER_TTL));
+        assert!(sizing.resize(&tmux, owner, 73, 14));
+        assert_eq!(window_size(), "manual");
+
+        let new_name = format!("{}_renamed", guard.name());
+        let _renamed_guard =
+            crate::tmux::test_helpers::TmuxTestSession::from_name(new_name.clone());
+        tmux.rename(&new_name)?;
+        let renamed = crate::tmux::Session::from_name(&new_name);
+        assert_eq!(
+            renamed.size_owner().map(|lock| lock.0).as_deref(),
+            Some(owner)
+        );
+        sizing.release(&tmux, owner);
+
+        assert_eq!(renamed.size_owner(), None);
+        assert_eq!(window_size(), "latest");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn observer_retry_is_open_to_snapshot_and_unpiped_grid_viewers() {
+        for (transport, clipboard_forward, vt_live, may_retry) in [
+            (LiveTransport::Grid, true, false, true),
+            (LiveTransport::Grid, true, true, false),
+            (LiveTransport::Grid, false, false, false),
+            (LiveTransport::Snapshot, false, true, true),
+        ] {
+            assert_eq!(
+                observer_may_retry(transport, clipboard_forward, vt_live),
+                may_retry,
+                "{clipboard_forward} {vt_live}"
+            );
+        }
     }
 
     #[test]

@@ -754,13 +754,24 @@ pub async fn set_enabled_live(plugin_id: &str, enabled: bool) -> Result<LiveTogg
 pub enum LiveRestart {
     Daemon,
     NoDaemon,
-    DaemonStale { reason: String },
+    /// Runs no worker, but keeps the plugins it loaded when it started.
+    ReadOnlyDaemon,
+    DaemonStale {
+        reason: String,
+    },
 }
 
 pub async fn restart_worker_live(plugin_id: &str) -> LiveRestart {
     let Ok(endpoint) = crate::acp::client::discovery::discover_local() else {
         return LiveRestart::NoDaemon;
     };
+    restart_worker_at(endpoint, plugin_id).await
+}
+
+pub async fn restart_worker_at(
+    endpoint: crate::daemon::DaemonEndpoint,
+    plugin_id: &str,
+) -> LiveRestart {
     let result = async {
         let client = crate::acp::client::HttpClient::new(endpoint)?;
         client.restart_plugin_worker(plugin_id).await
@@ -768,7 +779,7 @@ pub async fn restart_worker_live(plugin_id: &str) -> LiveRestart {
     .await;
     match result {
         Ok(()) => LiveRestart::Daemon,
-        Err(crate::acp::client::HttpError::ReadOnly) => LiveRestart::NoDaemon,
+        Err(crate::acp::client::HttpError::ReadOnly) => LiveRestart::ReadOnlyDaemon,
         Err(e) => LiveRestart::DaemonStale {
             reason: format!("{e}"),
         },
@@ -886,6 +897,9 @@ pub struct UpdateConsent {
     pub sandbox_report_dir: String,
     pub runtime_change: Option<String>,
     pub trust_downgrade: bool,
+    /// Files the plugin runs that were edited since the last approval; the update discards the edits.
+    #[serde(default)]
+    pub replaced_files: Vec<String>,
     pub fingerprint: String,
     pub stays_active_if_declined: bool,
     pub changelog: UpdateChangelog,
@@ -924,8 +938,12 @@ pub struct PluginAlreadyInstalled {
 pub enum ReservedNamespaceRefusal {
     #[error("plugin id {id:?} uses a reserved namespace (aoe.* / agent-of-empires.*); only a featured-verified plugin may claim one")]
     Unlisted { id: String },
-    #[error("plugin {id:?} release {version} is not pinned in this build's featured index; upgrade aoe before installing it")]
-    UnpinnedVersion { id: String, version: String },
+    #[error("plugin {id:?} release {version} is not pinned in this build's featured index; {pinned_hint}")]
+    UnpinnedVersion {
+        id: String,
+        version: String,
+        pinned_hint: String,
+    },
     #[error("plugin {id:?} release {version} does not hash to its pinned featured tree; the release may have been replaced")]
     TreeHashMismatch { id: String, version: String },
 }
@@ -1165,6 +1183,7 @@ fn settle_install(
                 manifest_hash: p.manifest_hash.clone(),
                 capabilities: p.capabilities.clone(),
                 env_policy: p.env_policy.clone(),
+                run_files: super::run_files::read(final_dir, &p.fetched.manifest)?,
                 takeover_policy: p.takeover_policy.clone(),
                 granted_at: crate::time::Timestamp::now(),
             },
@@ -1347,6 +1366,7 @@ struct Prepared {
     agents_changed: bool,
     runtime_change: Option<String>,
     trust_downgrade: bool,
+    replaced_files: Vec<String>,
     needs_consent: bool,
     installed_matches_source: bool,
     stays_active_if_declined: bool,
@@ -1446,7 +1466,7 @@ fn fingerprint(
     value
 }
 
-fn installed_manifest(id: &str) -> Option<(PluginManifest, String)> {
+pub(super) fn installed_manifest(id: &str) -> Option<(PluginManifest, String)> {
     let bytes = std::fs::read(super::plugins_dir().ok()?.join(id).join("aoe-plugin.toml")).ok()?;
     let hash = PluginManifest::hash_bytes(&bytes);
     let manifest = PluginManifest::from_toml_str(std::str::from_utf8(&bytes).ok()?).ok()?;
@@ -1504,11 +1524,21 @@ async fn prepare_update(
 
         let manifest_hash = PluginManifest::hash_bytes(&fetched.manifest_bytes);
         let installed = prior_grant.as_ref().and_then(|_| installed_manifest(id));
+        let installed_dir = super::plugins_dir()?.join(id);
         let grant_valid = installed.as_ref().is_some_and(|(manifest, hash)| {
-            prior_grant
-                .as_ref()
-                .is_some_and(|grant| super::registry::grant_covers(grant, manifest, hash))
+            prior_grant.as_ref().is_some_and(|grant| {
+                super::registry::grant_covers(grant, manifest, hash, &installed_dir)
+            })
         });
+        let (replaced_files, replaced_digests) = prior_grant
+            .as_ref()
+            .map(|grant| {
+                let manifest = installed.as_ref().map(|(manifest, _)| manifest);
+                let now =
+                    super::run_files::read_replaced(&installed_dir, manifest, &grant.run_files);
+                (super::run_files::changed(&grant.run_files, &now), now)
+            })
+            .unwrap_or_default();
         let prior_grant = prior_grant.filter(|_| grant_valid);
         let installed_matches_source = grant_valid
             && installed
@@ -1565,13 +1595,20 @@ async fn prepare_update(
                 prior_takeover_policy.as_deref(),
             )
         });
-        let fingerprint = fingerprint(
+        let mut fingerprint = fingerprint(
             &fetched.tree_hash,
             fetched.asset_sha256.as_deref(),
             trust,
             env_policy.as_deref(),
             takeover_policy.as_deref(),
         );
+        // Any change to the files the preview names, or to their contents, needs a new one. With
+        // none there is no suffix, so the result still compares equal to `prior_fingerprint`.
+        if !replaced_files.is_empty() {
+            let edits = format!("{replaced_files:?}{replaced_digests:?}");
+            let edits = PluginManifest::hash_bytes(edits.as_bytes());
+            fingerprint = format!("{fingerprint}|{edits}");
+        }
 
         let prior_caps: BTreeSet<&str> = prior_grant
             .as_ref()
@@ -1660,6 +1697,7 @@ async fn prepare_update(
             agents_changed,
             runtime_change,
             trust_downgrade,
+            replaced_files,
             needs_consent,
             installed_matches_source,
             stays_active_if_declined,
@@ -1704,6 +1742,14 @@ fn apply_prepared(
         node_env,
         log,
         || {
+            // The build may have made or changed them.
+            let grant = match grant {
+                Some(grant) => Some(CapabilityGrant {
+                    run_files: super::run_files::read(&final_dir, &prepared.fetched.manifest)?,
+                    ..grant
+                }),
+                None => None,
+            };
             persist_update(id, &prepared.source_str, grant)?;
             write_lock(
                 id,
@@ -1786,6 +1832,7 @@ async fn update_with_consent(id: &str, mode: ConsentMode) -> Result<UpdateOutcom
                     manifest_hash: prepared.manifest_hash.clone(),
                     capabilities: prepared.capabilities.clone(),
                     env_policy: prepared.env_policy.clone(),
+                    run_files: Default::default(),
                     takeover_policy: prepared.takeover_policy.clone(),
                     granted_at: crate::time::Timestamp::now(),
                 })
@@ -1797,6 +1844,7 @@ async fn update_with_consent(id: &str, mode: ConsentMode) -> Result<UpdateOutcom
                 manifest_hash: prepared.manifest_hash.clone(),
                 capabilities: vec![],
                 env_policy: prepared.env_policy.clone(),
+                run_files: Default::default(),
                 takeover_policy: prepared.takeover_policy.clone(),
                 granted_at: crate::time::Timestamp::now(),
             })
@@ -1805,6 +1853,7 @@ async fn update_with_consent(id: &str, mode: ConsentMode) -> Result<UpdateOutcom
                 manifest_hash: prepared.manifest_hash.clone(),
                 capabilities: g.capabilities,
                 env_policy: prepared.env_policy.clone(),
+                run_files: Default::default(),
                 takeover_policy: prepared.takeover_policy.clone(),
                 granted_at: g.granted_at,
             })
@@ -1882,6 +1931,7 @@ fn consent_of(p: &Prepared, changelog: UpdateChangelog) -> UpdateConsent {
         sandbox_report_dir: crate::hooks::HOOK_STATUS_BASE_IN_CONTAINER.to_string(),
         runtime_change: p.runtime_change.clone(),
         trust_downgrade: p.trust_downgrade,
+        replaced_files: p.replaced_files.clone(),
         fingerprint: p.fingerprint.clone(),
         stays_active_if_declined: p.stays_active_if_declined,
         changelog,
@@ -1964,6 +2014,7 @@ pub async fn apply_update(
         manifest_hash: prepared.manifest_hash.clone(),
         capabilities: prepared.capabilities.clone(),
         env_policy: prepared.env_policy.clone(),
+        run_files: Default::default(),
         takeover_policy: prepared.takeover_policy.clone(),
         granted_at: crate::time::Timestamp::now(),
     });
@@ -1994,6 +2045,8 @@ pub struct ReapproveConsent {
     pub ui: Vec<UiView>,
     pub agent_integrations: Vec<AgentIntegrationContribution>,
     pub fingerprint: String,
+    /// Files the plugin runs that differ from the last approval.
+    pub changed_files: Vec<String>,
 }
 
 pub fn reapprove_consent(id: &str) -> Result<ReapproveConsent> {
@@ -2008,6 +2061,17 @@ fn reapproval(id: &str) -> Result<(ReapproveConsent, CapabilityGrant)> {
     if plugin.builtin() {
         bail!("{id} is a builtin plugin; it is always granted");
     }
+    let run_files = match &plugin.dir {
+        Some(dir) => super::run_files::read(dir, &plugin.manifest)
+            .with_context(|| format!("reading the files {id} runs"))?,
+        None => Default::default(),
+    };
+    let approved = Config::load()?
+        .plugins
+        .get(id)
+        .and_then(|p| Some(p.grant.as_ref()?.run_files.clone()))
+        .unwrap_or_default();
+    let changed_files = super::run_files::changed(&approved, &run_files);
     let grant = CapabilityGrant {
         manifest_hash: plugin.manifest_hash.clone(),
         capabilities: capability_strings(&plugin.manifest)?,
@@ -2015,10 +2079,19 @@ fn reapproval(id: &str) -> Result<(ReapproveConsent, CapabilityGrant)> {
             id,
             &plugin.manifest.agent_integrations,
         ),
+        run_files,
         takeover_policy: super::agent_integration::TakeoverPolicy::for_manifest(&plugin.manifest)
             .digest(),
         granted_at: crate::time::Timestamp::now(),
     };
+    let policy = fingerprint(
+        &grant.manifest_hash,
+        None,
+        plugin.validation.as_str(),
+        grant.env_policy.as_deref(),
+        grant.takeover_policy.as_deref(),
+    );
+    let files = PluginManifest::hash_bytes(format!("{:?}", grant.run_files).as_bytes());
     let consent = ReapproveConsent {
         id: id.to_string(),
         version: plugin.manifest.version.clone(),
@@ -2026,13 +2099,8 @@ fn reapproval(id: &str) -> Result<(ReapproveConsent, CapabilityGrant)> {
         capabilities: grant.capabilities.clone(),
         ui: ui_views(&plugin.manifest.ui),
         agent_integrations: disclosure_integrations(id, &plugin.manifest.agent_integrations),
-        fingerprint: fingerprint(
-            &grant.manifest_hash,
-            None,
-            plugin.validation.as_str(),
-            grant.env_policy.as_deref(),
-            grant.takeover_policy.as_deref(),
-        ),
+        fingerprint: format!("{policy}|{files}"),
+        changed_files,
     };
     Ok((consent, grant))
 }
@@ -2130,6 +2198,9 @@ fn skip_reason(prepared: &Prepared) -> String {
     }
     if prepared.trust_downgrade {
         parts.push("trust downgrade");
+    }
+    if !prepared.replaced_files.is_empty() {
+        parts.push("local file change");
     }
     if parts.is_empty() {
         "needs approval".to_string()
@@ -2292,6 +2363,7 @@ fn reject_reserved_or_builtin(
         FeaturedGate::Unpinned => ReservedNamespaceRefusal::UnpinnedVersion {
             id: id.to_string(),
             version: manifest.version.clone(),
+            pinned_hint: pinned_hint(id),
         }
         .into(),
         FeaturedGate::TreeHashMismatch => ReservedNamespaceRefusal::TreeHashMismatch {
@@ -2300,6 +2372,30 @@ fn reject_reserved_or_builtin(
         }
         .into(),
     })
+}
+
+/// What to do about an unpinned release: install the newest pinned one, or upgrade aoe.
+/// An installed plugin cannot be installed over, so it is only told to upgrade aoe.
+fn pinned_hint(id: &str) -> String {
+    let newest = FeaturedIndex::load().ok().and_then(|index| {
+        let entry = index.get(id)?;
+        let (_, version) = entry
+            .versions
+            .keys()
+            .filter_map(|v| Some((semver::Version::parse(v).ok()?, v)))
+            .max()?;
+        Some((entry.source.clone(), version.clone()))
+    });
+    let installed = super::plugins_dir().is_ok_and(|dir| dir.join(id).exists());
+    match newest {
+        Some((_, version)) if installed => {
+            format!("this build pins {version} as the newest; upgrade aoe for a newer release")
+        }
+        Some((source, version)) => format!(
+            "this build pins {version} as the newest; install it with `aoe plugin install {source}@v{version}`, or upgrade aoe for a newer release"
+        ),
+        None => "upgrade aoe before installing it".to_string(),
+    }
 }
 
 fn reject_incompatible_host(manifest: &PluginManifest) -> Result<()> {
@@ -2328,8 +2424,7 @@ async fn resolve_source(
             reference: Some(reference),
             ..
         } => {
-            let notice =
-                format!("installing the explicit ref {reference:?} (not an audited release)");
+            let notice = format!("installing the explicit ref {reference:?} (unverified)");
             Ok(ResolvedSource {
                 unverified: true,
                 notice,
@@ -2373,8 +2468,9 @@ fn confirm_unverified() -> Result<bool> {
         bail!("this is unverified, un-audited code; re-run with --yes to install it");
     }
     println!(
-        "This is unverified, un-audited code: it does not come from a vetted release and is\n\
-         not covered by the featured index. Install it only if you trust the source."
+        "This is unverified, un-audited code from an explicit ref or the default branch. Only a\n\
+         version marked featured matches a release pinned in this version of aoe, and a pin is\n\
+         not a code review. Install it only if you trust the source."
     );
     print!("Continue? [y/N] ");
     io::stdout().flush()?;
@@ -3207,6 +3303,7 @@ pub mod publication_crash {
                         manifest_hash: "old".into(),
                         capabilities: Vec::new(),
                         env_policy: None,
+                        run_files: Default::default(),
                         takeover_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     },
@@ -3246,6 +3343,37 @@ mod tests {
     use crate::session::test_support::isolate_app_dir;
     use aoe_plugin_api::UiSlot;
     use serial_test::serial;
+
+    #[test]
+    fn unpinned_hint_names_the_newest_pinned_release() {
+        let pins = tempfile::tempdir().unwrap();
+        let index = pins.path().join("featured.toml");
+        std::fs::write(
+            &index,
+            "[plugins.\"acme.board\"]\nsource = \"gh:acme/board\"\nversions = { \"1.9.0\" = \"sha256:a\", \"1.10.0\" = \"sha256:b\", \"not-a-version\" = \"sha256:c\" }\n",
+        )
+        .unwrap();
+        let _featured =
+            crate::session::test_support::EnvGuard::set(&[("AOE_FEATURED_INDEX_PATH", &index)]);
+        let _home = isolate_app_dir();
+        assert!(
+            pinned_hint("acme.board").contains("`aoe plugin install gh:acme/board@v1.10.0`"),
+            "{}",
+            pinned_hint("acme.board")
+        );
+        std::fs::create_dir_all(crate::plugin::plugins_dir().unwrap().join("acme.board")).unwrap();
+        let installed = pinned_hint("acme.board");
+        assert!(
+            installed.contains("1.10.0")
+                && installed.contains("upgrade aoe")
+                && !installed.contains("aoe plugin install"),
+            "{installed}"
+        );
+        assert_eq!(
+            pinned_hint("acme.unlisted"),
+            "upgrade aoe before installing it"
+        );
+    }
 
     #[test]
     #[ignore = "subprocess fixture for staging crash recovery"]
@@ -4553,7 +4681,7 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn a_terminal_view_outlives_an_update_but_not_turning_the_plugin_off() {
-        use crate::plugin::page_terminal::{open, stop_undeclared};
+        use crate::plugin::page_terminal::{open, stop_undeclared, OpenError};
         use crate::tmux::utils::{probe_pane, PaneProbe};
         use std::os::unix::fs::PermissionsExt;
         crate::tmux::test_helpers::require_tmux!();
@@ -4580,8 +4708,12 @@ mod tests {
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
         let input = source.path().to_str().unwrap().to_owned();
         install(&input, true, false).await.unwrap();
-        let (name, _) = open(id, "board", None, false).unwrap();
+        let refused = open(id, "board", None, false, true);
+        assert!(matches!(refused, Err(OpenError::NotRunning(_))));
+        let (name, created, _) = open(id, "board", None, false, false).unwrap();
+        assert!(created, "the refusal started nothing");
         let _session = crate::tmux::test_helpers::TmuxTestSession::from_name(&name);
+        assert!(!open(id, "board", None, false, true).unwrap().1);
 
         write_manifest("2.0.0");
         let fingerprint = match preview_update(id, true).await.unwrap() {
@@ -4695,6 +4827,7 @@ mod tests {
             manifest_hash: approved.manifest_hash.clone(),
             capabilities: approved.capabilities.clone(),
             env_policy: approved.env_policy.clone(),
+            run_files: Default::default(),
             takeover_policy: approved.takeover_policy.clone(),
             granted_at: crate::time::Timestamp::now(),
         };
@@ -4868,6 +5001,7 @@ mod tests {
                     manifest_hash: hash.clone(),
                     capabilities: vec![],
                     env_policy: None,
+                    run_files: Default::default(),
                     takeover_policy,
                     granted_at: crate::time::Timestamp::now(),
                 },
@@ -4928,6 +5062,11 @@ primitive_schema_version = 3
                 manifest_hash: PluginManifest::hash_bytes(source.as_bytes()),
                 capabilities: vec!["acp.agent.provide".into()],
                 env_policy: None,
+                run_files: super::super::run_files::read(
+                    &dir,
+                    &PluginManifest::from_toml_str(source).unwrap(),
+                )
+                .unwrap(),
                 takeover_policy: None,
                 granted_at: crate::time::Timestamp::now(),
             },
@@ -4941,6 +5080,8 @@ primitive_schema_version = 3
         };
         super::super::reload_registry();
         assert!(!available());
+        // Not an edit, so it does not refuse the bundled agent's sessions.
+        assert_eq!(super::super::registry().edited().count(), 0);
         let consent = reapprove_consent(ID).unwrap();
         approve_installed(ID, &consent.fingerprint).unwrap();
         assert!(available());
@@ -4963,11 +5104,12 @@ primitive_schema_version = 3
             manifest_hash: "sha256:abc".into(),
             capabilities: vec![],
             env_policy,
+            run_files: Default::default(),
             takeover_policy: None,
             granted_at: crate::time::Timestamp::now(),
         };
         let covers = |g: &CapabilityGrant, m: &PluginManifest| {
-            super::super::registry::grant_covers(g, m, "sha256:abc")
+            super::super::registry::grant_covers(g, m, "sha256:abc", Path::new("."))
         };
 
         let policy = inherited_env_policy("aoe.claude", &manifest.agent_integrations);

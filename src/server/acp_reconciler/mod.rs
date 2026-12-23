@@ -229,7 +229,9 @@ pub async fn reconcile_acp_workers(
     stop_notified: &mut HashSet<String>,
 ) {
     let supervisor = &state.acp_supervisor;
-    supervisor.retry_pending_teardowns().await;
+    supervisor
+        .retry_pending_teardowns_in(&state.runtime.work)
+        .await;
     crate::server::api::recover_pending_terminal_handoffs(
         state,
         crate::server::api::HandoffRecovery::Maintenance,
@@ -862,15 +864,34 @@ async fn readopt_orphan_runners(state: &Arc<AppState>, attempted: &mut HashSet<S
     }
 }
 
-struct OrphanCleanupClaim {
+pub(crate) struct WorkerRetirementClaim {
     state: Arc<AppState>,
-    identity: (String, u32, u64),
+    identity: (String, crate::acp::runner_lifecycle::RunnerIdentity),
 }
 
-impl Drop for OrphanCleanupClaim {
+impl WorkerRetirementClaim {
+    pub(crate) fn try_acquire(
+        state: &Arc<AppState>,
+        id: &str,
+        runner: crate::acp::runner_lifecycle::RunnerIdentity,
+    ) -> Option<Self> {
+        let identity = (id.to_owned(), runner);
+        state
+            .acp_worker_retirements
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(identity.clone())
+            .then(|| Self {
+                state: Arc::clone(state),
+                identity,
+            })
+    }
+}
+
+impl Drop for WorkerRetirementClaim {
     fn drop(&mut self) {
         self.state
-            .acp_orphan_cleanups
+            .acp_worker_retirements
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .remove(&self.identity);
@@ -891,25 +912,18 @@ async fn sweep_orphan_workers(state: &Arc<AppState>, live: &HashSet<&String>) {
         .map(|row| row.id.clone())
         .collect();
     for record in records {
-        if pending_handoffs.contains(&record.session_id)
-            || live.contains(&record.session_id)
-            || state.acp_supervisor.is_owned(&record.session_id).await
-        {
+        if pending_handoffs.contains(&record.session_id) || live.contains(&record.session_id) {
             continue;
         }
-        let identity = (record.session_id.clone(), record.pid, record.generation);
-        if !state
-            .acp_orphan_cleanups
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .insert(identity.clone())
-        {
+        let runner = crate::acp::runner_lifecycle::RunnerIdentity::from_record(&record);
+        let Some(claim) = WorkerRetirementClaim::try_acquire(state, &record.session_id, runner)
+        else {
+            continue;
+        };
+        if state.acp_supervisor.is_owned(&record.session_id).await {
             continue;
         }
-        let claim = Arc::new(OrphanCleanupClaim {
-            state: Arc::clone(state),
-            identity,
-        });
+        let claim = Arc::new(claim);
         tracing::info!(target: "acp.supervisor", session = %record.session_id, pid = record.pid,
             "orphan acp worker; settling owned native runtime");
         tokio::spawn(async move {

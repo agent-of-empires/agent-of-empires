@@ -113,7 +113,8 @@ pub use instance::{
 };
 pub use instance::{
     duplicate_session_error, is_duplicate_session, persist_session_with_storage,
-    HostHookApprovalRequired, PassiveStatusPatch, ResumeIntent, SidWrite, ToolLaunchUnavailable,
+    HostHookApprovalRequired, PaneNotRunning, PassiveStatusPatch, ResumeIntent, SidWrite,
+    ToolLaunchUnavailable,
 };
 pub use instance::{
     forget_before_start_resolution, BeforeStartHook, BeforeStartHookError, Releasing,

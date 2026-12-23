@@ -70,6 +70,24 @@ test("with nothing of your own, Yours says so and leads to the Marketplace", asy
   await expect(marketplace).toBeFocused();
 });
 
+test("dismissing the uninstall confirm puts focus back on what opened it", async ({ page }) => {
+  await openInstalled(page, [WEB, GITHUB]);
+  const more = page.getByRole("button", { name: "More for GitHub" });
+  await more.click();
+  await page.getByRole("menuitem", { name: "Uninstall" }).click();
+  await expect(page.getByTestId("plugin-uninstall-confirm")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("plugin-uninstall-confirm")).toHaveCount(0);
+  await expect(more).toBeFocused();
+
+  await page.getByTestId("plugin-open-acme.github").click();
+  const uninstall = page.getByRole("button", { name: "Uninstall GitHub" });
+  // A click that doesn't focus the button, as in Safari.
+  await uninstall.dispatchEvent("click");
+  await page.getByTestId("plugin-uninstall-cancel").click();
+  await expect(uninstall).toBeFocused();
+});
+
 test.describe("on a phone", () => {
   test.use(iPhone13);
 

@@ -92,6 +92,7 @@ export function TerminalComposeSheet({
     setRefused(null);
     grow();
   };
+  const dictating = !readOnly && !secretPrompt && active;
   const dictation = useDictation(
     {
       read: () => {
@@ -108,7 +109,7 @@ export function TerminalComposeSheet({
         ta.scrollTop = ta.scrollHeight;
       },
     },
-    { hints: [title], enabled: !readOnly && !secretPrompt && active },
+    { hints: [title], enabled: dictating },
   );
 
   // The terminal controls behind the sheet stay mounted, so Tab wraps instead of leaving.
@@ -238,13 +239,15 @@ export function TerminalComposeSheet({
                 {stored ? "Draft saved" : "Draft kept until you reload"}
               </span>
             )}
-            {!readOnly && !secretPrompt && <DictationControls dictation={dictation} />}
-            <SendButton
-              disabled={readOnly || dictation.busy || empty}
-              label="Send"
-              title="Send, Ctrl or Cmd+Enter"
-              onSend={() => deliver(false)}
-            />
+            {dictating && <DictationControls dictation={dictation} onSend={() => deliver(false)} />}
+            {!dictation.busy && (
+              <SendButton
+                disabled={readOnly || empty}
+                label="Send"
+                title="Send, Ctrl or Cmd+Enter"
+                onSend={() => deliver(false)}
+              />
+            )}
           </div>
         </div>
       </div>

@@ -1403,7 +1403,7 @@ pub async fn open_plugin_page_terminal(
     Json(body): Json<PluginPageTerminalBody>,
 ) -> Response {
     use crate::daemon::ApiErrorCode;
-    use plugin::page_terminal::{input_pane, open, OpenError};
+    use plugin::page_terminal::{open, OpenError};
     if state.read_only {
         return super::read_only_response();
     }
@@ -1419,10 +1419,7 @@ pub async fn open_plugin_page_terminal(
     let size = body.size.map(|s| (s.cols.get(), s.rows.get()));
     let plugin = id.clone();
     let opened = tokio::task::spawn_blocking(move || {
-        open(&id, &page_id, size, body.restart).map(|(name, created)| {
-            let pane = input_pane(&name);
-            (name, created, pane)
-        })
+        open(&id, &page_id, size, body.restart, body.only_if_running)
     });
     match opened.await {
         Ok(Ok((tmux_session, created, input_pane))) => Json(PluginPageTerminal {
@@ -1440,6 +1437,9 @@ pub async fn open_plugin_page_terminal(
         }
         Ok(Err(e @ OpenError::Inactive)) => {
             super::api_error_with_code_header(ApiErrorCode::PluginInactive, e.to_string())
+        }
+        Ok(Err(e @ OpenError::NotRunning(_))) => {
+            super::api_error_with_code_header(ApiErrorCode::SessionNotRunning, e.to_string())
         }
         Ok(Err(OpenError::Failed(e))) => {
             tracing::warn!(target: "plugin.host", %plugin, "plugin terminal view failed: {e:#}");
@@ -2647,6 +2647,7 @@ mod tests {
                 Json(PluginPageTerminalBody {
                     size: None,
                     restart: false,
+                    only_if_running: false,
                 }),
             )
             .await;
@@ -2991,6 +2992,7 @@ id = "voice"
                             manifest_hash: PluginManifest::hash_bytes(manifest.as_bytes()),
                             capabilities: Vec::new(),
                             env_policy: None,
+                            run_files: Default::default(),
                             takeover_policy: None,
                             granted_at: crate::time::Timestamp::now(),
                         }),
@@ -3170,6 +3172,7 @@ id = "voice"
                         manifest_hash: PluginManifest::hash_bytes(manifest.as_bytes()),
                         capabilities: Vec::new(),
                         env_policy: None,
+                        run_files: Default::default(),
                         takeover_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     }),
@@ -3236,6 +3239,7 @@ id = "voice"
                         manifest_hash: PluginManifest::hash_bytes(manifest.as_bytes()),
                         capabilities: vec!["browser_open".into()],
                         env_policy: None,
+                        run_files: Default::default(),
                         takeover_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     }),
@@ -3854,6 +3858,7 @@ id = "voice"
                         manifest_hash: PluginManifest::hash_bytes(manifest.as_bytes()),
                         capabilities: vec!["process.spawn".into()],
                         env_policy: None,
+                        run_files: Default::default(),
                         takeover_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     }),
@@ -4046,6 +4051,7 @@ id = "voice"
                     manifest_hash: reader_hash,
                     capabilities: reader_caps.iter().map(|cap| cap.to_string()).collect(),
                     env_policy: None,
+                    run_files: Default::default(),
                     takeover_policy: None,
                     granted_at: crate::time::Timestamp::now(),
                 }),
@@ -4059,6 +4065,7 @@ id = "voice"
                     manifest_hash: plain_hash,
                     capabilities: plain_caps.iter().map(|cap| cap.to_string()).collect(),
                     env_policy: None,
+                    run_files: Default::default(),
                     takeover_policy: None,
                     granted_at: crate::time::Timestamp::now(),
                 }),
@@ -4104,6 +4111,7 @@ id = "voice"
                         manifest_hash: hash,
                         capabilities: caps.iter().map(|cap| cap.to_string()).collect(),
                         env_policy: None,
+                        run_files: Default::default(),
                         takeover_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     }),
