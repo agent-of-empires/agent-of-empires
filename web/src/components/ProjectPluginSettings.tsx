@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { fetchMachineSettings, getSettingsSchema } from "../lib/api";
 import type { SettingsFieldDescriptor } from "../lib/types";
-import { SchemaSection } from "./settings/SchemaSection";
+import { SchemaField } from "./settings/SchemaSection";
 import { BUTTON_INLINE } from "../lib/surfaces";
 
 const PLUGIN_PREFIX = "plugin:";
@@ -91,13 +91,11 @@ export function ProjectPluginSettings({ stored, draft, onChange }: Props) {
                 const savedValue = stored?.[id]?.[d.field];
                 return (
                   <div key={d.field} data-testid={`project-plugin-setting-${id}.${d.field}`}>
-                    <SchemaSection
-                      section={d.section}
-                      schema={fields.map((f) => ({ ...f, profile_overridable: true }))}
+                    <SchemaField
+                      descriptor={{ ...d, profile_overridable: true }}
                       values={effective}
-                      onlyFields={[d.field]}
-                      onSaveField={(_section, field, value) => {
-                        setKey(id, field, value);
+                      onSave={(value) => {
+                        setKey(id, d.field, value);
                         return true;
                       }}
                     />

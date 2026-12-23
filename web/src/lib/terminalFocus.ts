@@ -32,11 +32,20 @@ export function focusIntentMatches(
   );
 }
 
-// A focus intent for a target that is not mounted yet, consumed when it mounts.
 let pendingFocus: FocusTerminalDetail | null = null;
 
+function clearPendingTerminalFocus() {
+  if (pendingFocus?.target === "agent") {
+    document.removeEventListener("focusin", clearPendingTerminalFocus, true);
+  }
+  pendingFocus = null;
+}
+
 export function setPendingTerminalFocus(target: TerminalFocusTarget, terminalIndex?: number, sessionId?: string) {
+  clearPendingTerminalFocus();
   pendingFocus = { target, terminalIndex, sessionId };
+  // An Agent still starting must not reclaim focus after another control takes it.
+  if (target === "agent") document.addEventListener("focusin", clearPendingTerminalFocus, true);
 }
 
 export function consumePendingTerminalFocus(
@@ -45,7 +54,7 @@ export function consumePendingTerminalFocus(
   sessionId?: string,
 ): boolean {
   if (focusIntentMatches(pendingFocus, target, terminalIndex, sessionId)) {
-    pendingFocus = null;
+    clearPendingTerminalFocus();
     return true;
   }
   return false;
