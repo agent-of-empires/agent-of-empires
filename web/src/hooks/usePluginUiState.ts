@@ -48,7 +48,7 @@ export function usePluginUiState() {
     let slowTimer: ReturnType<typeof setTimeout> | null = null;
     let inFlight = false;
     let boostUntil = 0;
-    let pollFailed = false;
+    let outage = false;
     let lastRevisions: Record<string, Record<string, number>> = {};
 
     const apply = (notifications: PluginUiNotification[]) => {
@@ -82,7 +82,7 @@ export function usePluginUiState() {
         const state = await fetchPluginUiState({ signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
         if (cancelled) return;
         if (state === null) {
-          pollFailed = true;
+          outage = true;
           return;
         }
         const nextRevisions = state.revisions ?? {};
@@ -90,8 +90,8 @@ export function usePluginUiState() {
         const wentBack = Object.entries(lastRevisions).some(([plugin, scopes]) =>
           Object.entries(scopes).some(([scope, rev]) => (nextRevisions[plugin]?.[scope] ?? -1) < rev),
         );
-        if (pollFailed || wentBack) setGeneration((g) => g + 1);
-        pollFailed = false;
+        if (outage || wentBack) setGeneration((g) => g + 1);
+        outage = false;
         lastRevisions = nextRevisions;
         setEntries((prev) => keepIfEqual(prev, state.entries));
         setRevisions((prev) => keepIfEqual(prev, nextRevisions));
@@ -116,17 +116,20 @@ export function usePluginUiState() {
       void tick();
     };
 
+    // A restart can fall between two polls, or a retried poll can hide it.
+    const offDaemonChanged = onDaemonChanged((restarted) => {
+      if (restarted) outage = true;
+    });
+
     void tick();
     return () => {
       cancelled = true;
+      offDaemonChanged();
       pokeRef.current = () => {};
       if (timer) clearTimeout(timer);
       if (slowTimer) clearTimeout(slowTimer);
     };
   }, []);
-
-  // A restart can fall between two polls, or a retried poll can hide it.
-  useEffect(() => onDaemonChanged(() => setGeneration((g) => g + 1)), []);
 
   const poke = useCallback(() => pokeRef.current(), []);
 

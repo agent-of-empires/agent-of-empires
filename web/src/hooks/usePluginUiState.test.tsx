@@ -2,13 +2,15 @@
 
 import { renderHook, act } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { PluginUiNotification, PluginUiState } from "../lib/api";
-import { fetchPluginUiState } from "../lib/api";
-import { noteDaemonChanged } from "../lib/connectionState";
+import type { PluginUiEntry, PluginUiNotification, PluginUiState } from "../lib/api";
+import { fetchPluginPane, fetchPluginUiState } from "../lib/api";
+import { noteDaemonChanged, setServerDown } from "../lib/connectionState";
+import { PluginUiProvider } from "../lib/pluginUiContext";
 import { reportError, reportInfo, reportOpenLink } from "../lib/toastBus";
+import { useLazyPane } from "./useLazyPane";
 import { usePluginUiState } from "./usePluginUiState";
 
-vi.mock("../lib/api", () => ({ fetchPluginUiState: vi.fn() }));
+vi.mock("../lib/api", () => ({ fetchPluginPane: vi.fn(), fetchPluginUiState: vi.fn() }));
 vi.mock("../lib/toastBus", () => ({ reportError: vi.fn(), reportInfo: vi.fn(), reportOpenLink: vi.fn() }));
 
 const fetchMock = vi.mocked(fetchPluginUiState);
@@ -139,11 +141,40 @@ describe("usePluginUiState generation", () => {
     expect(result.current.generation).toBe(1);
   });
 
-  it("moves when the Daemon changed, though no poll failed and the revisions are equal", async () => {
-    const { result } = mountPolling(revised({ "acme.kit": { s1: 1 } }));
+  it.each([
+    { name: "keeps an open pane when the same Daemon comes back", restarted: false, pollFails: false, extraLoads: 0 },
+    {
+      name: "loads an open pane again after a restart no poll noticed",
+      restarted: true,
+      pollFails: false,
+      extraLoads: 1,
+    },
+    {
+      name: "loads an open pane only once more when a poll failed too",
+      restarted: true,
+      pollFails: true,
+      extraLoads: 1,
+    },
+  ])("$name", async ({ restarted, pollFails, extraLoads }) => {
+    fetchMock.mockResolvedValue(revised({ "acme.kit": { s1: 1 } }));
+    const paneMock = vi.mocked(fetchPluginPane).mockResolvedValue({ title: "Pane" });
+    const entry = { plugin_id: "acme.kit", id: "p", session_id: "s1", slot: "pane", payload: {}, lazy: true };
+    const seen: (string | undefined)[] = [];
+    renderHook(() => seen.push(useLazyPane(entry as PluginUiEntry)?.status), { wrapper: PluginUiProvider });
     await tick(0);
-    act(() => noteDaemonChanged());
-    await tick(3000);
-    expect(result.current.generation).toBe(1);
+    expect(seen.at(-1)).toBe("ready");
+    seen.length = 0;
+    paneMock.mockClear();
+    if (pollFails) fetchMock.mockResolvedValueOnce(null);
+    act(() => setServerDown(true));
+    if (pollFails) await tick(3000);
+    act(() => {
+      setServerDown(false);
+      if (restarted) noteDaemonChanged();
+    });
+    for (let i = 0; i < 3; i++) await tick(3000);
+    expect(paneMock).toHaveBeenCalledTimes(extraLoads);
+    expect(seen.filter((status, i) => status === "loading" && seen[i - 1] !== "loading")).toHaveLength(extraLoads);
+    expect(seen.at(-1) ?? "ready").toBe("ready");
   });
 });
