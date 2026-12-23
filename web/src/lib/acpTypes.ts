@@ -650,6 +650,8 @@ export interface ReducedState {
     description?: string | null;
   }>;
   current_mode_id: string | null;
+  /** A cold field, absent while `unchanged` lists it. */
+  config_options?: ConfigOptionDescriptor[];
   auth_status?: AuthStatus | null;
   /** Absent means no loss. */
   integration_lost?: IntegrationLostReason | null;
@@ -2192,6 +2194,7 @@ export function applyReducedState(
     availableCommands: holds("available_commands") ? state.availableCommands : reduced.available_commands,
     availableModes: holds("available_modes") ? state.availableModes : reduced.available_modes,
     currentModeId: reduced.current_mode_id,
+    configOptions: reduced.config_options ?? state.configOptions,
     authStatus: reduced.auth_status ?? null,
     // The daemon is authoritative: a loss whose frame is outside the replay
     // window still shows, and a snapshot without the field clears a stale one.

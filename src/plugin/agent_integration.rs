@@ -607,7 +607,9 @@ impl DeclaredAgent {
         // switches, value options and refused subcommands; the bundled selector and
         // hook-disabling rules describe the binary, so declared ones only add to them.
         let grammar = definition.argv_grammar();
-        let argv_source = fallback.or_else(|| bundled_agent_for(grammar));
+        let argv_source = fallback
+            .filter(|agent| agent.argv_grammar() == grammar)
+            .or_else(|| bundled_agent_for(grammar));
         let bundled = argv_source.and_then(|agent| agent.managed_argv);
         let floor = selector_floor(argv_source);
         let merged = definition
@@ -1378,19 +1380,26 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
         }
         lines.extend(launch_env_line(launch));
         if let Some(argv) = &launch.managed_argv {
-            let fallback = fallback_agent(plugin_id, integration).or_else(|| {
-                let grammar = match launch.capture.as_ref()?.backend {
-                    aoe_plugin_api::agent_integration::AgentCaptureBackend::Omp => {
-                        crate::agents::SessionCaptureBackend::Omp
-                    }
-                    aoe_plugin_api::agent_integration::AgentCaptureBackend::ExtensionSidecar => {
-                        crate::agents::SessionCaptureBackend::ExtensionSidecar
-                    }
-                    _ => return None,
-                };
-                bundled_agent_for(Some(grammar))
-            });
-            lines.extend(managed_argv_consent_lines(argv, &selector_floor(fallback)));
+            let argv_source = if claims_host_terminal(plugin_id, integration) {
+                fallback_agent(plugin_id, integration)
+            } else {
+                let grammar = super::bundled_agents::definition(&integration.tool)
+                    .and_then(|bundled| bundled.argv_grammar())
+                    .or_else(|| match launch.capture.as_ref()?.backend {
+                        aoe_plugin_api::agent_integration::AgentCaptureBackend::Omp => {
+                            Some(crate::agents::SessionCaptureBackend::Omp)
+                        }
+                        aoe_plugin_api::agent_integration::AgentCaptureBackend::ExtensionSidecar => {
+                            Some(crate::agents::SessionCaptureBackend::ExtensionSidecar)
+                        }
+                        _ => None,
+                    });
+                bundled_agent_for(grammar)
+            };
+            lines.extend(managed_argv_consent_lines(
+                argv,
+                &selector_floor(argv_source),
+            ));
         }
         if let Some(resume) = &launch.resume {
             let resume = match resume {
@@ -5519,6 +5528,70 @@ api_version = 36
             })
             .collect();
         std::sync::Arc::new(super::super::PluginRegistry::from_test_plugins(loaded))
+    }
+
+    fn antigravity_with_omp_capture(managed_argv: &str) -> DeclaredAgent {
+        let manifest = bundled_manifest("aoe.x", 72, "antigravity", "launch command")
+            + r#"
+[agent_integrations.launch.resume]
+kind = "flag"
+flag = "--resume"
+[agent_integrations.launch.capture]
+backend = "omp"
+host = "pane_scoped"
+sandbox = "unsupported"
+"# + managed_argv;
+        let registry = test_registry(&[(manifest, true)]);
+        declared_agent(registry, "antigravity", std::iter::empty()).unwrap()
+    }
+
+    #[test]
+    fn antigravity_with_omp_capture_inherits_omp_argv() {
+        antigravity_with_omp_capture("")
+            .with_definition(|agent| {
+                let argv = agent.managed_argv_table();
+                assert!(argv.value_options.contains(&"--thinking"));
+                assert!(argv.switches.contains(&"--verbose"));
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn antigravity_with_omp_capture_keeps_omp_selectors_out_of_managed_options() {
+        let declared = antigravity_with_omp_capture(
+            r#"
+[agent_integrations.launch.managed_argv]
+value_options = ["--model", "--restore"]
+switches = ["--verbose", "--session"]
+"#,
+        );
+        declared
+            .with_definition(|agent| {
+                let argv = agent.managed_argv_table();
+                assert_eq!(argv.value_options, ["--model"]);
+                assert_eq!(argv.switches, ["--verbose"]);
+                for flag in crate::session::capture::OMP_RESUME_STYLE_FLAGS {
+                    assert!(argv.selector_flags.contains(&flag), "{flag}");
+                }
+            })
+            .unwrap();
+
+        let lines = consent_lines(declared.plugin_id(), declared.contribution());
+        for (prefix, expected) in [
+            (
+                "  managed value options:",
+                "  managed value options: --model",
+            ),
+            ("  managed switches:", "  managed switches: --verbose"),
+        ] {
+            assert_eq!(
+                lines
+                    .iter()
+                    .find(|line| line.starts_with(prefix))
+                    .map(String::as_str),
+                Some(expected)
+            );
+        }
     }
 
     #[test]
