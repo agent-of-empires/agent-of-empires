@@ -1674,6 +1674,17 @@ impl Instance {
             None
         };
 
+        // The route the login gate judged this launch on, with the hook environment the
+        // container is built with.
+        let admission = self.launch_admission.as_ref();
+        let auth = self.launch_auth(
+            config,
+            &self.effective_profile(),
+            None,
+            admission.and_then(|admission| admission.agent.as_deref()),
+            admission.map_or(&[], |admission| &admission.request_env),
+            sandbox.before_start_env.clone(),
+        );
         container_config::build_container_config(
             &self.project_path,
             sandbox,
@@ -1682,7 +1693,8 @@ impl Instance {
                 Some(&self.get_tool_command()),
             )
             .with_selected_agent(selected_agent.as_deref())
-            .with_credential_fold(fold),
+            .with_credential_fold(fold)
+            .with_launch_auth(&auth),
             container_config::SandboxYolo {
                 enabled: self.is_yolo_mode(),
             },

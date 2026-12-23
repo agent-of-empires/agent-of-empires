@@ -1036,12 +1036,14 @@ impl CredentialFold {
 /// survives. The file is written in place: a rename would leave every running
 /// container's bind mount on the old inode. An absent file is created
 /// empty-but-valid so the mount has a source; the agent's login fills it.
+/// `needs_shared` is whether the launch authenticates with this file.
 fn sync_shared_credential(
     mount: &AgentConfigMount,
     host_dir: &Path,
     sandbox_dir: &Path,
     name: &str,
     fold: CredentialFold,
+    needs_shared: bool,
 ) -> Result<Option<PathBuf>> {
     let Some(credential) = mount.credential else {
         return Ok(None);
@@ -1083,10 +1085,26 @@ fn sync_shared_credential(
                 winner = Some(candidate);
             }
         }
-        // A store copy over the cap may be the only login there is. Keep it,
-        // and refuse the come-up rather than mount an empty or stale file over it.
+        let write = match (existing.as_deref(), winner) {
+            (None, None) => Some("{}".to_owned()),
+            (_, None) => None,
+            (existing, Some(winner)) => {
+                let merged = credential.merge(existing, winner);
+                if merged.len() as u64 > STORE_FILE_READ_MAX {
+                    tracing::warn!(target: "session.profile", path = %shared.display(),
+                        max = STORE_FILE_READ_MAX, "Keeping the shared credential: the merge exceeds the cap");
+                    None
+                } else {
+                    Some(merged)
+                }
+            }
+        };
+        // A store copy over the cap may be the only login there is. Keep it, and
+        // refuse a come-up whose route needs the shared file while what the file
+        // keeps holds no usable credential.
         if fold == CredentialFold::Freshest
-            && !credential.usable(winner.or(existing.as_deref()))
+            && needs_shared
+            && !credential.usable(write.as_deref().or(existing.as_deref()))
             && matches!(
                 read_credential_file(sandbox_dir, name, SymlinkPolicy::Never),
                 Ok(CredentialRead::Oversized)
@@ -1094,19 +1112,9 @@ fn sync_shared_credential(
         {
             return Err(OversizedCredentialCopy(sandbox_dir.join(name)).into());
         }
-        match (existing.as_deref(), winner) {
-            (None, None) => write_credential_in_place(&shared, "{}"),
-            (_, None) => Ok(()),
-            (existing, Some(winner)) => {
-                let merged = credential.merge(existing, winner);
-                if merged.len() as u64 > STORE_FILE_READ_MAX {
-                    tracing::warn!(target: "session.profile", path = %shared.display(),
-                        max = STORE_FILE_READ_MAX, "Keeping the shared credential: the merge exceeds the cap");
-                    return Ok(());
-                }
-                write_credential_in_place(&shared, &merged)
-            }
-        }
+        write.map_or(Ok(()), |content| {
+            write_credential_in_place(&shared, &content)
+        })
     })?;
     Ok(Some(shared))
 }
@@ -1771,11 +1779,16 @@ fn seed_legacy_codex_auth(sandbox_dir: &Path, home: &Path) {
 
 /// Sync a single agent's host config into its sandbox directory.
 /// Handles config file sync, keychain credential extraction, and home-level seed files.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "sandbox preparation keeps the native host, store, credential and workspace context together"
+)]
 fn prepare_sandbox_dir(
     mount: &AgentConfigMount,
     home: &Path,
     instance_id: Option<&str>,
     fold: CredentialFold,
+    needs_shared: bool,
     auto_propagate: bool,
     session_config: &super::SessionConfig,
     workspace: &Path,
@@ -1788,6 +1801,7 @@ fn prepare_sandbox_dir(
         sandbox_dir,
         home,
         fold,
+        needs_shared,
         auto_propagate,
         session_config,
         workspace,
@@ -1804,6 +1818,7 @@ fn prepare_sandbox_dir_from(
     sandbox_dir: PathBuf,
     home: &Path,
     fold: CredentialFold,
+    needs_shared: bool,
     auto_propagate: bool,
     session_config: &super::SessionConfig,
     workspace: &Path,
@@ -1819,6 +1834,7 @@ fn prepare_sandbox_dir_from(
         sandbox_dir,
         home,
         fold,
+        needs_shared,
         auto_propagate,
         session_config,
         workspace,
@@ -1835,6 +1851,7 @@ fn seed_sandbox_dir_from(
     sandbox_dir: PathBuf,
     home: &Path,
     fold: CredentialFold,
+    needs_shared: bool,
     auto_propagate: bool,
     session_config: &super::SessionConfig,
     workspace: &Path,
@@ -1936,7 +1953,7 @@ fn seed_sandbox_dir_from(
 
     let mut refusal = None;
     if let Some(name) = mount.credential.map(Credential::file) {
-        match sync_shared_credential(mount, &host_dir, &sandbox_dir, name, fold) {
+        match sync_shared_credential(mount, &host_dir, &sandbox_dir, name, fold, needs_shared) {
             Err(e) if e.is::<OversizedCredentialCopy>() => refusal = Some(e),
             Err(e) => tracing::warn!(target: "session.profile",
                 "Failed to sync shared credential {} for {}: {}", name, mount.host_rel, e),
@@ -2597,6 +2614,7 @@ pub fn refresh_agent_configs_for_instance<'a>(
                 directory.join(SANDBOX_PRIVATE_SUBDIR).join(instance_id),
                 &home,
                 fold,
+                true,
                 auto_propagate,
                 &profile_config.session,
                 workspace,
@@ -2606,6 +2624,7 @@ pub fn refresh_agent_configs_for_instance<'a>(
                 &home,
                 Some(instance_id),
                 fold,
+                true,
                 auto_propagate,
                 &profile_config.session,
                 workspace,
@@ -2989,6 +3008,8 @@ pub(crate) struct ContainerAgentSelection<'a> {
     selected_agent: Option<&'a str>,
     /// How the launch treats the credential file the agent's sandboxes share.
     credential_fold: CredentialFold,
+    /// The launch's auth route; `None` counts as one that reads the shared credential.
+    launch_auth: Option<&'a LaunchAuth>,
 }
 
 impl<'a> ContainerAgentSelection<'a> {
@@ -2998,7 +3019,14 @@ impl<'a> ContainerAgentSelection<'a> {
             command,
             selected_agent: None,
             credential_fold: CredentialFold::Freshest,
+            launch_auth: None,
         }
+    }
+
+    /// Set the auth route the launch runs with (see [`Self::launch_auth`]).
+    pub(crate) fn with_launch_auth(mut self, auth: &'a LaunchAuth) -> Self {
+        self.launch_auth = Some(auth);
+        self
     }
 
     /// Set how the launch treats the shared credential file (see
@@ -3887,6 +3915,11 @@ pub(crate) fn build_container_config(
         .under(profile_config.sandbox.shared_credential);
     for mount in mounts.iter().filter(|m| m.tool_name == config_tool) {
         let container_path = agent_config_container_path(mount, CONTAINER_HOME, &environment);
+        let needs_shared = mount.credential.is_some_and(|credential| {
+            agent_selection
+                .launch_auth
+                .is_none_or(|auth| credential.needs(auth))
+        });
 
         let sandbox_dir = match declared_config_dir.as_ref() {
             Some(directory) => prepare_sandbox_dir_from(
@@ -3895,6 +3928,7 @@ pub(crate) fn build_container_config(
                 directory.join(SANDBOX_PRIVATE_SUBDIR).join(instance_id),
                 &home,
                 credential_fold,
+                needs_shared,
                 auto_propagate,
                 profile_session_config,
                 Path::new(&workspace_path),
@@ -3904,6 +3938,7 @@ pub(crate) fn build_container_config(
                 &home,
                 Some(instance_id),
                 credential_fold,
+                needs_shared,
                 auto_propagate,
                 profile_session_config,
                 Path::new(&workspace_path),
@@ -5077,7 +5112,9 @@ mod tests {
         workspace: &Path,
     ) -> Result<PathBuf> {
         certify_fixture_content(&sandbox, &mount.container_suffix)?;
-        super::prepare_sandbox_dir_from(mount, host, sandbox, home, fold, true, session, workspace)
+        super::prepare_sandbox_dir_from(
+            mount, host, sandbox, home, fold, true, true, session, workspace,
+        )
     }
     fn setup_host_dir(dir: &TempDir) -> std::path::PathBuf {
         let host = dir.path().join("host");
@@ -5260,6 +5297,7 @@ mod tests {
                 dir.path(),
                 None,
                 CredentialFold::Freshest,
+                true,
                 true,
                 &session,
                 dir.path(),
@@ -5688,36 +5726,69 @@ mod tests {
         assert_eq!(fs::read_to_string(&shared).unwrap(), oversized);
     }
 
-    /// A store copy over the cap is never replaced by an empty shared file:
-    /// the come-up names it and the cap, and keeps its bytes.
+    /// A store copy over the cap is never replaced by an empty shared file. A
+    /// come-up whose route reads the shared file, and whose file keeps no usable
+    /// credential once the cap applies, names the copy and the cap; another
+    /// route starts. Either way the copy keeps its bytes.
     #[test]
     #[serial_test::serial]
     fn an_oversized_store_copy_is_reported_not_shadowed() {
-        let (_hook_guard, _, _application) = BaseGuard::ready();
-        let home = TempDir::new().unwrap();
-        let host = home.path().join(".claude");
-        let root = host.join(SANDBOX_PRIVATE_SUBDIR);
-        let store = root.join("aaaaaaaaaaaaaaaa");
-        fs::create_dir_all(&store).unwrap();
-        let copy = store.join(".credentials.json");
-        let oversized =
-            serde_json::json!({ "mcpOAuth": "x".repeat(STORE_FILE_READ_MAX as usize) }).to_string();
-        fs::write(&copy, &oversized).unwrap();
-        let error = prepare_owned_fixture_from(
-            &claude_mount_without_keychain(),
-            host.clone(),
-            store.clone(),
-            home.path(),
-            CredentialFold::Freshest,
-            &crate::session::config::SessionConfig::default(),
-            home.path(),
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains(&copy.display().to_string()), "{error}");
-        assert!(error.contains(&STORE_FILE_READ_MAX.to_string()), "{error}");
-        assert!(!root.join(".credentials.json").exists());
-        assert_eq!(fs::read_to_string(&copy).unwrap(), oversized);
+        let half = (STORE_FILE_READ_MAX as usize / 2) + 1024;
+        let siblings = serde_json::json!({ "mcpOAuth": "x".repeat(half) }).to_string();
+        let mut login: serde_json::Value =
+            serde_json::from_str(&credential(now_ms() + 3_600_000)).unwrap();
+        login["claudeAiOauth"]["pad"] = "y".repeat(half).into();
+        let login = login.to_string();
+        // (route reads the shared file, shared file, host login, refused); the
+        // last merges over the cap, so the file keeps its unusable siblings.
+        for (needs_shared, kept, host_login, refused) in [
+            (true, None, None, true),
+            (false, None, None, false),
+            (true, Some(&siblings), Some(&login), true),
+        ] {
+            let (_hook_guard, _, _application) = BaseGuard::ready();
+            let home = TempDir::new().unwrap();
+            let host = home.path().join(".claude");
+            let root = host.join(SANDBOX_PRIVATE_SUBDIR);
+            let store = root.join("aaaaaaaaaaaaaaaa");
+            fs::create_dir_all(&store).unwrap();
+            let shared = root.join(".credentials.json");
+            for (path, content) in [
+                (shared.clone(), kept),
+                (host.join(".credentials.json"), host_login),
+            ] {
+                content
+                    .map_or(Ok(()), |content| fs::write(path, content))
+                    .unwrap();
+            }
+            let copy = store.join(".credentials.json");
+            let oversized =
+                serde_json::json!({ "mcpOAuth": "x".repeat(STORE_FILE_READ_MAX as usize) })
+                    .to_string();
+            fs::write(&copy, &oversized).unwrap();
+            certify_fixture_content(&store, ".claude").unwrap();
+            let result = super::prepare_sandbox_dir_from(
+                &claude_mount_without_keychain(),
+                host.clone(),
+                store.clone(),
+                home.path(),
+                CredentialFold::Freshest,
+                needs_shared,
+                true,
+                &crate::session::config::SessionConfig::default(),
+                home.path(),
+            );
+            if refused {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains(&copy.display().to_string()), "{error}");
+                assert!(error.contains(&STORE_FILE_READ_MAX.to_string()), "{error}");
+                assert_eq!(fs::read_to_string(&shared).ok().as_ref(), kept);
+            } else {
+                result.unwrap();
+                assert!(!shadowed_copy_is_folded(&root, &store, ".credentials.json"));
+            }
+            assert_eq!(fs::read_to_string(&copy).unwrap(), oversized);
+        }
     }
 
     #[test]
