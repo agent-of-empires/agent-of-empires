@@ -111,6 +111,9 @@ content. It is denser and quieter than the marketing site.
   against every surface its indicator can sit on. A surface-ramp step alone
   does not reach it, so the row uses the `session-active` token, which the
   projection lifts from the theme accent until it clears that floor.
+- Status hues used as text (counts, status words, plugin pills) use the
+  `-text` tokens, which the projection lifts to 4.5:1 on every surface and
+  tint they sit on; the raw hues are for fills, glyphs and borders.
 - Prefer instant state changes or `transition-colors`. Named motion is limited
   to existing fade, slide, and terminal-cursor behavior, and to the dictation
   waveform, which shows the microphone's level.
@@ -156,6 +159,18 @@ content. It is denser and quieter than the marketing site.
   a terminal icon, then the review panel's split button (panel icon toggles it,
   chevron opens a menu of its panes). An open toggle is tinted with the brand
   accent, not filled; tooltips name the action and its shortcut.
+
+### Settings pages
+
+Copy rules for Settings labels, options and descriptions. Boards:
+https://claude.ai/artifact/3Kep53fo4FFENNU5kS6VER
+
+1. Labels are short and positive, and don't repeat the section heading:
+   "Prefer Cloudflare", not "Skip Tailscale".
+2. A dropdown never shows raw config values, and option labels are the words
+   the description uses.
+3. Descriptions say what the setting does for you. No environment variables,
+   CLI flags or `config.toml` quoting; the docs keep them.
 
 If a visual change requires an exception, update this document with the new
 rule as part of the change.

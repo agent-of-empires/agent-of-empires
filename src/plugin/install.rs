@@ -4608,7 +4608,7 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn a_terminal_view_outlives_an_update_but_not_turning_the_plugin_off() {
-        use crate::plugin::page_terminal::{open, stop_undeclared};
+        use crate::plugin::page_terminal::{open, stop_undeclared, OpenError};
         use crate::tmux::utils::{probe_pane, PaneProbe};
         use std::os::unix::fs::PermissionsExt;
         crate::tmux::test_helpers::require_tmux!();
@@ -4635,8 +4635,12 @@ mod tests {
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
         let input = source.path().to_str().unwrap().to_owned();
         install(&input, true, false).await.unwrap();
-        let (name, _) = open(id, "board", None, false).unwrap();
+        let refused = open(id, "board", None, false, true);
+        assert!(matches!(refused, Err(OpenError::NotRunning(_))));
+        let (name, created, _) = open(id, "board", None, false, false).unwrap();
+        assert!(created, "the refusal started nothing");
         let _session = crate::tmux::test_helpers::TmuxTestSession::from_name(&name);
+        assert!(!open(id, "board", None, false, true).unwrap().1);
 
         write_manifest("2.0.0");
         let fingerprint = match preview_update(id, true).await.unwrap() {

@@ -30,7 +30,7 @@ A new section struct is not the one-edit case: add it to `build_schema` in `sett
 | `optional_text` | `Option<String>` | text input that clears to unset |
 | `number` | integer | number input (`min` / `max`) |
 | `slider` | integer | slider (`min` / `max` / `step`) |
-| `select` | string enum | dropdown (`options = "value:Label,..."`) |
+| `select` | string enum | dropdown (`options = "value:Label,..."`; `value:Label:Description` adds a per-option description, no commas) |
 | `list` | `Vec<String>` | add/remove list |
 | `custom:<id>` | anything | a bespoke control, see below |
 

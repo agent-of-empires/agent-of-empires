@@ -2758,7 +2758,7 @@ fn retained_serve_takeover_owns_keyboard_and_mouse_without_consuming_other_draft
     }
 }
 
-fn observed_legacy_tool(
+pub(super) fn observed_legacy_tool(
     identity: crate::session::LegacyToolIdentity,
 ) -> crate::session::LegacyToolObservation {
     crate::session::LegacyToolObservation {
