@@ -404,6 +404,24 @@ impl AgentRegistry {
         self.row_or_base(name, &session.agent_detect_as)
     }
 
+    /// Whether a spawn of `name` runs Claude's bundled adapter, through the row its launch
+    /// runs: a takeover that keeps that adapter behind its proxy does, one with its own
+    /// adapter or the user's `agent_acp_cmd` does not.
+    pub fn launches_claude_adapter(
+        &self,
+        name: &str,
+        session: &crate::session::config::SessionConfig,
+    ) -> bool {
+        let bundled = Self::builtin();
+        let (Some(row), Some(claude)) = (
+            self.launched_row(name, session),
+            bundled.builtin_row("claude"),
+        ) else {
+            return false;
+        };
+        row.spec.command == claude.spec.command && row.spec.args == claude.spec.args
+    }
+
     /// The row a spawn of `name` without its own command runs: its `agent_detect_as`
     /// base's when it inherits one, else its own.
     pub fn row_or_base(

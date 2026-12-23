@@ -6079,23 +6079,60 @@ api_version = 36
                 "{agent} {command}"
             );
         }
-        // A configured base routes through the row the launch runs, an empty one included.
-        // (registry, agent, base, expected)
-        for (plugins, agent, base, expected) in [
-            (&registry, "helper-acp", "claude", Some(claude.clone())),
-            (&registry, "helper-acp", "codex", Some(Vec::new())),
-            (&registry, "claude", "helper-acp", Some(claude.clone())),
+        // A configured base routes through the row the launch runs, an empty one included,
+        // and so does whether that row runs Claude's adapter.
+        // (registry, agent, base, expected, claude adapter)
+        for (plugins, agent, base, expected, claude_adapter) in [
+            (
+                &registry,
+                "helper-acp",
+                "claude",
+                Some(claude.clone()),
+                true,
+            ),
+            (&registry, "helper-acp", "codex", Some(Vec::new()), false),
+            (
+                &registry,
+                "claude",
+                "helper-acp",
+                Some(claude.clone()),
+                true,
+            ),
             (
                 &replaced,
                 "claude",
                 "helper-acp",
                 Some(vec!["cloud".to_string()]),
+                false,
             ),
-            (&replaced, "claude-code", "codex", Some(Vec::new())),
+            (&replaced, "claude-code", "codex", Some(Vec::new()), false),
         ] {
             let mut based = session.clone();
             based.agent_detect_as.insert(agent.into(), base.into());
             assert_eq!(lookup(plugins, agent, &based), expected, "{agent} {base}");
+            assert_eq!(
+                crate::acp::AgentRegistry::with_snapshot(plugins)
+                    .launches_claude_adapter(agent, &based),
+                claude_adapter,
+                "{agent} {base}"
+            );
+        }
+        // The takeover keeps the bundled adapter behind its proxy; the user's command does not.
+        let mut own = session.clone();
+        own.agent_acp_cmd
+            .insert("helper-acp".into(), "my-acp --stdio".into());
+        own.agent_detect_as
+            .insert("helper-acp".into(), "claude".into());
+        for (plugins, agent, session, claude_adapter) in [
+            (&replaced, "claude", &session, true),
+            (&registry, "helper-acp", &own, false),
+        ] {
+            assert_eq!(
+                crate::acp::AgentRegistry::with_snapshot(plugins)
+                    .launches_claude_adapter(agent, session),
+                claude_adapter,
+                "{agent}"
+            );
         }
         session
             .custom_agents

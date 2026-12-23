@@ -1407,12 +1407,16 @@ pub async fn switch_acp_agent(
 /// running provider's own default.
 const PROVIDER_DEFAULT_MODEL: &str = "default";
 
-/// The model a provider switch pins for `agent`. Claude's adapter re-applies a
-/// settings pin on load, so it gets its default entry explicitly; any other
-/// adapter may lack that entry, so its pick is cleared.
-fn provider_default_model(agent: &str) -> Option<&'static str> {
-    let native = crate::acp::agent_profiles::resolve(agent).native_config_agent;
-    (native.is_some() && native == crate::acp::agent_profiles::CLAUDE.native_config_agent)
+/// The model a provider switch pins for `agent` under `session`, by the adapter its
+/// launch runs. Claude's adapter re-applies a settings pin on load, so it gets its
+/// default entry explicitly; any other adapter may lack that entry, so its pick is cleared.
+fn provider_default_model(
+    agents: &crate::acp::AgentRegistry,
+    agent: &str,
+    session: &crate::session::config::SessionConfig,
+) -> Option<&'static str> {
+    agents
+        .launches_claude_adapter(agent, session)
         .then_some(PROVIDER_DEFAULT_MODEL)
 }
 
@@ -1546,11 +1550,13 @@ pub async fn switch_acp_provider(
         );
     }
     let agent = pick_agent(&state, &instance, instance.agent_name.as_deref()).await;
-    let providers = crate::plugin::agent_integration::project_agent_providers(
-        &agent,
+    let session = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
         &instance.source_profile,
-        Some(instance.repo_config_path()),
-    );
+        instance.repo_config_path(),
+    )
+    .session;
+    let providers =
+        crate::plugin::agent_integration::session_agent_providers(&agent, None, &session);
     if let Err(response) = check_declared_provider(&agent, &provider, &providers) {
         return response;
     }
@@ -1608,7 +1614,11 @@ pub async fn switch_acp_provider(
         );
     }
 
-    let model = provider_default_model(&agent);
+    let model = provider_default_model(
+        &crate::acp::AgentRegistry::with_defaults(),
+        &agent,
+        &session,
+    );
     let model_cleared = instance.agent_model.is_some() && instance.agent_model.as_deref() != model;
     let exclusion =
         match persist_provider_switch(native.clone(), &instance, &provider, model, exclusion).await
@@ -3320,7 +3330,11 @@ mod tests {
                 native,
                 &expected,
                 provider,
-                provider_default_model("claude"),
+                provider_default_model(
+                    &crate::acp::AgentRegistry::with_defaults(),
+                    "claude",
+                    &crate::session::config::SessionConfig::default(),
+                ),
                 exclusion,
             )
             .await
