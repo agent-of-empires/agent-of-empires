@@ -243,7 +243,8 @@ fn test_web_claim_moves_the_socket_onto_the_tuis_released_pipe() {
             !owner.is_empty() && owner != tui_pipe,
             "the Web socket's grid must hold the pipe, not the TUI ({tui_pipe}); got {owner:?}"
         );
+        // Keep the size owner alive until the TUI identifies it and renders the notice.
+        h.wait_for_timeout("Web dashboard took control", Duration::from_secs(10));
         let _ = ws.close(None).await;
     });
-    h.assert_screen_contains("Web dashboard took control");
 }
