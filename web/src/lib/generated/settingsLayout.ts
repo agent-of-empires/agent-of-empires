@@ -9,7 +9,6 @@ export const SETTINGS_GROUPS = [
         "label": "Theme",
         "blurb": "Colors for the Web dashboard and the terminal app.",
         "intro": "How the Web dashboard and the terminal app look.",
-        "everyProfile": true,
         "keywords": [
           "dark mode",
           "light mode",
@@ -24,6 +23,7 @@ export const SETTINGS_GROUPS = [
         "id": "layout",
         "label": "Layout",
         "blurb": "Which side panels show next to a Session, and how changes are shown.",
+        "intro": "Which panels open beside a Session, and how the sidebar and changes look.",
         "keywords": [
           "side panel",
           "panels",
@@ -44,6 +44,7 @@ export const SETTINGS_GROUPS = [
         "id": "notifications",
         "label": "Notifications",
         "blurb": "Which Session events alert you, and the sounds they play.",
+        "intro": "What alerts you when a Session needs you, and the sounds it plays.",
         "keywords": [
           "mute",
           "silence",
@@ -69,6 +70,7 @@ export const SETTINGS_GROUPS = [
         "id": "devices",
         "label": "Devices & passkeys",
         "blurb": "Browsers and phones signed in to the Web dashboard.",
+        "intro": "Browsers and phones signed in to this dashboard, and the passkeys they use.",
         "keywords": [
           "phone",
           "browser",
@@ -80,6 +82,7 @@ export const SETTINGS_GROUPS = [
         "id": "security",
         "label": "Security",
         "blurb": "How you sign in to the Web dashboard, and what it lets you do.",
+        "intro": "How you sign in to this dashboard, and from where.",
         "keywords": [
           "remote",
           "tunnel",
@@ -108,6 +111,7 @@ export const SETTINGS_GROUPS = [
         "id": "mcp-servers",
         "label": "MCP servers",
         "blurb": "Extra tools your Agents can use.",
+        "intro": "Extra tools your Agents can use, from MCP servers.",
         "keywords": [
           "tools",
           "mcp"
@@ -122,12 +126,14 @@ export const SETTINGS_GROUPS = [
       {
         "id": "skills",
         "label": "Skills",
-        "blurb": "Reusable instructions shared with your Agents."
+        "blurb": "Reusable instructions shared with your Agents.",
+        "intro": "Reusable instructions your Agents share, and where each one comes from."
       },
       {
         "id": "plugins",
         "label": "Plugins",
         "blurb": "Add features to AoE.",
+        "intro": "Plugins add features to AoE. Featured ones have releases pinned in AoE. A pin doesn't mean that someone reviewed the code.",
         "keywords": [
           "extensions",
           "marketplace"
@@ -137,6 +143,7 @@ export const SETTINGS_GROUPS = [
         "id": "speech",
         "label": "Speech",
         "blurb": "Who turns your speech into text.",
+        "intro": "Who turns your speech into text when you dictate.",
         "keywords": [
           "microphone",
           "voice",
@@ -148,7 +155,8 @@ export const SETTINGS_GROUPS = [
       {
         "id": "suggestions",
         "label": "Suggestions",
-        "blurb": "Sessions your suggestion plugins propose."
+        "blurb": "Sessions your suggestion plugins propose.",
+        "intro": "Sessions your suggestion plugins propose, and how they start."
       }
     ]
   },
@@ -159,6 +167,7 @@ export const SETTINGS_GROUPS = [
         "id": "defaults",
         "label": "Defaults",
         "blurb": "How new Sessions start and behave, Structured view included.",
+        "intro": "How new Sessions start, and the model, mode and thinking level each Agent starts with.",
         "keywords": [
           "session",
           "structured view",
@@ -177,6 +186,7 @@ export const SETTINGS_GROUPS = [
         "id": "worktrees",
         "label": "Worktrees",
         "blurb": "Give each Session its own copy of the branch.",
+        "intro": "Give each Session its own copy of the branch, so two Agents never overwrite each other's files.",
         "keywords": [
           "git",
           "branch",
@@ -212,7 +222,8 @@ export const SETTINGS_GROUPS = [
       {
         "id": "profiles",
         "label": "Profiles",
-        "blurb": "Separate sets of Sessions, Projects and settings."
+        "blurb": "Separate sets of Sessions, Projects and settings.",
+        "intro": "Separate sets of Sessions, Projects and settings."
       },
       {
         "id": "hooks",
@@ -223,6 +234,7 @@ export const SETTINGS_GROUPS = [
         "id": "idle-and-sleep",
         "label": "Idle & sleep",
         "blurb": "When idle Sessions stop, keeping the computer awake, and keeping Sessions running on Linux.",
+        "intro": "When Idle Sessions stop, and whether the computer stays awake while they work.",
         "keywords": [
           "idle",
           "sleep",
@@ -243,6 +255,7 @@ export const SETTINGS_GROUPS = [
         "id": "trash",
         "label": "Trash",
         "blurb": "Whether deleted Sessions go to the trash, and for how long.",
+        "intro": "Whether deleted Sessions go to the trash first, and for how long.",
         "keywords": [
           "delete",
           "restore"
@@ -257,6 +270,7 @@ export const SETTINGS_GROUPS = [
         "id": "web-terminal",
         "label": "Web terminal",
         "blurb": "How the terminal in the Web dashboard looks and types.",
+        "intro": "How the terminal in this dashboard looks and types.",
         "keywords": [
           "font",
           "terminal"
@@ -274,6 +288,7 @@ export const SETTINGS_GROUPS = [
         "id": "tmux",
         "label": "Tmux",
         "blurb": "How tmux behaves when you attach to a Session in a terminal.",
+        "intro": "How tmux behaves when you attach to a Session in a terminal.",
         "sections": [
           "tmux"
         ]
@@ -287,6 +302,7 @@ export const SETTINGS_GROUPS = [
         "id": "updates",
         "label": "Updates",
         "blurb": "When AoE checks for and installs updates.",
+        "intro": "When AoE checks for and installs updates, and how the Daemon is reached.",
         "keywords": [
           "version",
           "upgrade"
@@ -300,6 +316,7 @@ export const SETTINGS_GROUPS = [
         "id": "usage-data",
         "label": "Usage data",
         "blurb": "Share anonymous usage data, or don't.",
+        "intro": "Whether AoE shares anonymous usage data.",
         "keywords": [
           "telemetry",
           "analytics",
@@ -313,6 +330,7 @@ export const SETTINGS_GROUPS = [
         "id": "logs",
         "label": "Logs",
         "blurb": "How much AoE writes to its log files, and recent log output.",
+        "intro": "How much AoE writes to its log files, and what it wrote recently.",
         "keywords": [
           "log level",
           "debug",
@@ -328,7 +346,8 @@ export const SETTINGS_GROUPS = [
       {
         "id": "cityhall",
         "label": "CityHall",
-        "blurb": "Export your setup as one file that CityHall sets up each workspace from."
+        "blurb": "Export your setup as one file that CityHall sets up each workspace from.",
+        "intro": "Export your setup as one file that CityHall sets up each workspace from."
       }
     ]
   }

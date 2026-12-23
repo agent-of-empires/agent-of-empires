@@ -502,7 +502,7 @@ disclosures and fingerprints remain required, including update source notices.
 Generic preview failures return `502` with `AoE-Error-Code: preview_failed`.
 A reserved-namespace candidate the featured index will not vouch for names its
 reason instead, all `502`: `plugin_reserved_namespace` (the id is not in the
-index), `plugin_version_unpinned` (the version has no vetted tree in this build)
+index), `plugin_version_unpinned` (this build's index does not pin the version)
 and `plugin_tree_hash_mismatch` (the version is pinned at a different tree).
 While plugin changes are fenced for recovery, a preview returns `502` with
 `AoE-Error-Code: plugin_recovery_required`.
@@ -1452,7 +1452,7 @@ for preservation and inspection guidance.
 
 ## GET and PUT /api/sessions/{id}/file
 
-GET accepts `?path=<relative-or-absolute-path>` and returns `content`, `is_binary`, `truncated`, `version`, and `edit_disabled_reason`. Add `editing=true` to request a version and edit-eligibility checks. `version_only=true` requests those checks without the content payload or an atomic-exchange probe. Reads may include out-of-project files proven by the Session's transcript; that provenance never grants writes. `version_only` polls may be served from a short-lived server cache, while PUT always rechecks content and Sandbox policy.
+GET accepts `?path=<relative-or-absolute-path>` and returns `content`, `is_binary`, `truncated`, `version`, `edit_disabled_reason`, and `tree_path`: the file's path from the session root with symlinks resolved, as the [Files tree](#apisessionsidfiles) names it, or null outside that root. Add `editing=true` to request a version and edit-eligibility checks. `version_only=true` requests those checks without the content payload or an atomic-exchange probe. Reads may include out-of-project files proven by the Session's transcript; that provenance never grants writes. `version_only` polls may be served from a short-lived server cache, while PUT always rechecks content and Sandbox policy.
 
 PUT accepts `{ "path", "version", "content" }` for an existing project UTF-8 text file up to 5 MB. Send the opened GET version. A successful verified atomic exchange returns 204.
 
@@ -1471,7 +1471,7 @@ The dashboard's Files tree. Every path is relative to the session's project dire
 - `GET ?path=<folder>` lists one folder (`""` for the root) as `{ "entries": [{ "name", "kind": "dir" | "file" | "symlink" }], "truncated" }`, folders first and capped at 5,000 entries. Hidden and ignored entries are included; names that are not valid UTF-8 are left out.
 - `POST { "path", "kind": "file" | "dir" }` creates an empty file or folder and returns 201. An existing entry returns 409.
 - `POST /files/move { "from", "to" }` renames or moves an entry without replacing an existing target (409) and returns 204. Moving a folder into itself returns 400.
-- `DELETE ?path=<entry>` deletes a file, a symlink (not its target) or a folder with its contents, and returns 204. A folder delete can fail after removing part of the folder; its error message says so.
+- `DELETE ?path=<entry>&kind=dir|file|symlink` deletes a file, a symlink (not its target) or a folder with its contents, and returns 204. `kind` is the entry the user confirmed, as the listing reported it; when the entry is now of another kind, the delete returns 409 and keeps it. A folder delete can fail after removing part of the folder; its error message says so.
 
 An empty write path, which names the session root, returns 400. Writes return 403 for:
 
@@ -2058,6 +2058,24 @@ row reappears with `"held": true`.
 Remove held rows with `DELETE /api/sessions/{id}/queue/{promptId}` to let
 following prompts drain. An ID whose delivery is still unconfirmed replays
 as `delivery_unknown` after removal.
+
+A removal that gets no answer can be withdrawn. Name it with
+`?removal=<token>` (1 to 64 bytes) on the `DELETE`, then send
+`POST /api/sessions/{id}/queue/{promptId}/keep` with `{"removals": [token, ...]}`
+(1 to 16 tokens). A count or length outside these limits answers `422` on either
+route and changes nothing. Once `keep` answers `200` with `{"queued": bool, "cleared": bool}`,
+none of those removals can take the row while it is queued: one that arrives
+later answers `409` with `AoE-Error-Code: queue_removal_withdrawn`. A row takes at
+most 1,024 withdrawn tokens; more answer `503` with `outcome_unconfirmed` and change
+nothing. `queued` says whether the row is in
+the queue at that point; `cleared` says it is not because a removal cleared it.
+A prompt the Daemon has no record of is removed too, since its enqueue may still
+arrive, and counts as `cleared`. With both `false`, the row left the queue
+another way, such as delivery.
+A repeated `DELETE` whose token already removed its row answers `204` again and
+changes nothing. Beside the withdrawn tokens of queued rows, the Daemon remembers
+the last 4,096 tokens across Sessions. All are in memory until it restarts, each
+for the Session it was sent to.
 
 A queue replay returns `200` with the current row or with its ID and one of
 `delivered: true`, `cleared: true`, or `delivery_unknown: true`.

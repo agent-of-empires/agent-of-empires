@@ -1,5 +1,5 @@
 import { useWebSettings } from "../hooks/useWebSettings";
-import { CARD, CAPTION, ROWS } from "../lib/surfaces";
+import { CARD, ROWS } from "../lib/surfaces";
 import {
   MAX_PERSISTENT_TERMINALS,
   MIN_PERSISTENT_TERMINALS,
@@ -8,15 +8,14 @@ import {
 import { FontSizeControl } from "./settings/FontSizeControl";
 import { NumberRow, ToggleRow } from "./settings/FormFields";
 import { MobileKeysSettings } from "./settings/MobileKeysSettings";
+import { SettingsGroup } from "./settings/SettingsGroup";
 
 export function TerminalSettings() {
   const { settings, update } = useWebSettings();
   const maxPersistentTerminals = normalizePersistentTerminalLimit(settings.maxPersistentTerminals);
 
   return (
-    <div>
-      <h3 className={CAPTION}>This browser</h3>
-
+    <SettingsGroup title="This browser" description="Font sizes, the keyboard and the key row above it.">
       <div className={`${CARD} ${ROWS} overflow-hidden`}>
         <div className="py-3">
           <FontSizeControl
@@ -72,6 +71,6 @@ export function TerminalSettings() {
 
         <MobileKeysSettings />
       </div>
-    </div>
+    </SettingsGroup>
   );
 }

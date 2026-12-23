@@ -1224,6 +1224,85 @@ async fn sweep_notifies_then_respects_a_dismissal() {
     std::env::remove_var("AOE_GITHUB_CLONE_BASE");
 }
 
+/// Damage to an installed plugin must not hide an edit to a file it runs, nor hold up the repair.
+#[cfg(unix)]
+#[tokio::test]
+#[serial]
+async fn a_damaged_install_hides_no_later_edit() {
+    use std::os::unix::fs::PermissionsExt;
+    let id = "acme.scripts";
+    let manifest = |command: &str| {
+        format!(
+            "id = \"{id}\"\nname = \"Scripts\"\nversion = \"1.0.0\"\napi_version = 2\ncapabilities = [\"runtime.worker\"]\n\
+             [runtime]\nkind = \"command\"\nsystem = true\ncommand = {command}\n"
+        )
+    };
+    for damage in [
+        "unreadable file",
+        "broken manifest",
+        "manifest without a.sh",
+    ] {
+        let unreadable = damage == "unreadable file";
+        // Root reads every file.
+        if unreadable && nix::unistd::geteuid().is_root() {
+            continue;
+        }
+        let _home = isolate();
+        let source = tempfile::tempdir().unwrap();
+        let dir = write_plugin_dir(source.path(), &manifest("[\"sh\", \"a.sh\", \"z.sh\"]"));
+        for file in ["a.sh", "z.sh"] {
+            std::fs::write(dir.join(file), "original").unwrap();
+        }
+        install::install(dir.to_str().unwrap(), true, false)
+            .await
+            .unwrap();
+        let installed = agent_of_empires::plugin::plugins_dir().unwrap().join(id);
+        let toml = installed.join("aoe-plugin.toml");
+        match damage {
+            "broken manifest" => std::fs::write(toml, "[").unwrap(),
+            "manifest without a.sh" => {
+                std::fs::write(toml, manifest("[\"sh\", \"z.sh\"]")).unwrap()
+            }
+            _ => {
+                let mode = std::fs::Permissions::from_mode(0o000);
+                std::fs::set_permissions(installed.join("z.sh"), mode).unwrap();
+            }
+        }
+        let preview = || async {
+            match install::preview_update(id, true).await.unwrap() {
+                UpdatePreview::ConsentRequired { consent, .. } => {
+                    (consent.replaced_files, consent.fingerprint)
+                }
+                other => panic!("{damage}: repair needs explicit approval: {other:?}"),
+            }
+        };
+        let apply =
+            |token| install::apply_update(id, Some(token), true, install::OperationLog::Inherit);
+
+        let (shown, stale) = preview().await;
+        std::fs::write(installed.join("a.sh"), "edited").unwrap();
+        assert!(apply(stale).await.is_err(), "{damage}");
+        assert_eq!(shown.contains(&"z.sh".to_string()), unreadable, "{damage}");
+        assert_eq!(std::fs::read(installed.join("a.sh")).unwrap(), b"edited");
+
+        let (shown, token) = preview().await;
+        assert!(shown.contains(&"a.sh".to_string()), "{damage}: {shown:?}");
+
+        // A changed approval lists another file, with nothing changed on disk.
+        agent_of_empires::session::update_config(|config| {
+            let grant = config.plugins.get_mut(id).unwrap().grant.as_mut();
+            let files = &mut grant.unwrap().run_files;
+            files.insert("gone.sh".into(), "sha256:approved".into());
+        })
+        .unwrap();
+        assert!(apply(token).await.is_err(), "{damage}");
+        let (shown, token) = preview().await;
+        assert!(shown.contains(&"gone.sh".to_string()), "{damage}");
+        apply(token).await.unwrap();
+        assert!(load_registry().get(id).unwrap().active(), "{damage}");
+    }
+}
+
 #[tokio::test]
 #[serial]
 async fn unchanged_sources_repair_missing_or_stale_approval() {
@@ -1231,6 +1310,7 @@ async fn unchanged_sources_repair_missing_or_stale_approval() {
     enum Damage {
         MissingGrant,
         ModifiedManifest,
+        ModifiedWorker,
         PartialGrant,
     }
     for (index, (capabilities, damage)) in [
@@ -1238,18 +1318,25 @@ async fn unchanged_sources_repair_missing_or_stale_approval() {
         ("[]", Damage::MissingGrant),
         ("[\"net\"]", Damage::ModifiedManifest),
         ("[\"net\"]", Damage::PartialGrant),
+        ("[\"runtime.worker\"]", Damage::ModifiedWorker),
     ]
     .into_iter()
     .enumerate()
     {
         let id = format!("acme.repair{index}");
         let source = tempfile::tempdir().unwrap();
+        let runs_worker = matches!(damage, Damage::ModifiedWorker);
+        let runtime = if runs_worker {
+            "[runtime]\nkind = \"command\"\nsystem = true\ncommand = [\"node\", \"worker.js\"]\n"
+        } else {
+            ""
+        };
         let manifest = format!(
-            "id = \"{id}\"\nname = \"Repair\"\nversion = \"1.0.0\"\napi_version = 2\ncapabilities = {capabilities}\n"
+            "id = \"{id}\"\nname = \"Repair\"\nversion = \"1.0.0\"\napi_version = 2\ncapabilities = {capabilities}\n{runtime}"
         );
         let dir = write_plugin_dir(source.path(), &manifest);
         let worker = dir.join("worker.js");
-        if index == 0 {
+        if index == 0 || runs_worker {
             std::fs::write(&worker, b"original worker bytes").unwrap();
         }
         let dev = index == 0;
@@ -1303,6 +1390,9 @@ async fn unchanged_sources_repair_missing_or_stale_approval() {
             Damage::ModifiedManifest => {
                 std::fs::write(&installed, format!("{manifest}\n# changed locally\n")).unwrap();
             }
+            Damage::ModifiedWorker => {
+                std::fs::write(installed.with_file_name("worker.js"), "edited").unwrap();
+            }
         }
         assert!(load_registry().get(&id).unwrap().needs_reapproval());
         let before_manifest = std::fs::read(&installed).unwrap();
@@ -1311,6 +1401,7 @@ async fn unchanged_sources_repair_missing_or_stale_approval() {
             UpdatePreview::ConsentRequired { consent, .. } => {
                 assert!(!consent.stays_active_if_declined);
                 assert_eq!(consent.added_capabilities, consent.new_capabilities);
+                assert_eq!(consent.replaced_files == ["worker.js"], runs_worker);
                 consent.fingerprint
             }
             other => panic!("repair needs explicit approval: {other:?}"),
@@ -1319,9 +1410,11 @@ async fn unchanged_sources_repair_missing_or_stale_approval() {
             install::update_clean(&id).await.unwrap(),
             install::UpdateOutcome::Skipped { .. }
         ));
-        for fingerprint in [None, Some("stale".to_string())] {
+        // Everything but the edits: the token a preview gave before the worker was edited.
+        let before_edit = fingerprint.rsplit_once('|').unwrap().0.to_string();
+        for stale in [None, Some(before_edit)] {
             assert!(
-                install::apply_update(&id, fingerprint, true, install::OperationLog::Inherit,)
+                install::apply_update(&id, stale, true, install::OperationLog::Inherit,)
                     .await
                     .is_err()
             );
