@@ -30,7 +30,7 @@ export default defineConfig({
       name: "chromium",
       use: { browserName: "chromium" },
     },
-    // Opening a tab from a sandboxed frame, and a microphone's sound, are up to the engine. Elsewhere, set
+    // Opening a tab from a sandboxed frame, a microphone's sound, and what becomes of a tap are up to the engine. Elsewhere, set
     // PLAYWRIGHT_ALL_ENGINES=1.
     ...(process.env.CI || process.env.PLAYWRIGHT_ALL_ENGINES
       ? (["firefox", "webkit"] as const).map((browserName) => ({
@@ -38,7 +38,7 @@ export default defineConfig({
           use: { browserName },
           testMatch: [
             "**/plugin-page-links.spec.ts",
-            ...(browserName === "webkit" ? ["**/dictation-opening.spec.ts"] : []),
+            ...(browserName === "webkit" ? ["**/dictation-opening.spec.ts", "**/plugin-page-tap.spec.ts"] : []),
           ],
         }))
       : []),

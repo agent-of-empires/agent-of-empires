@@ -258,6 +258,8 @@ export function PluginPageView({
   const pushedModes = useRef<string | null>(null);
   // Rides the frame URL's fragment, which never reaches the server; `ready` must echo it, so a document the page navigates to cannot take its identity.
   const nonce = useRef<string | null>(null);
+  // Sent over the open port alone, so a speech call through the window with it comes from the document that has the port.
+  const tapNonce = useRef<string | null>(null);
 
   const wide = useIsWideViewport();
   const roomForBeside = useMediaQuery(BESIDE_MEDIA_QUERY, true);
@@ -513,8 +515,13 @@ export function PluginPageView({
     const onMessage = (event: MessageEvent) => {
       // `event.origin` is "null" for the sandboxed frame; only the window identifies it.
       const frame = frameRef.current?.contentWindow;
-      if (!frame || event.source !== frame || loads.current > 1 || port.current) return;
+      if (!frame || event.source !== frame || loads.current > 1) return;
       const req = parseRequest(event.data);
+      if (port.current) {
+        // The page script's way for a tap to reach getUserMedia, which must run before anything is awaited.
+        if (req?.method.startsWith("speech.") && event.data.tapNonce === tapNonce.current) serve(port.current)(event);
+        return;
+      }
       // Sent by the Daemon's 401 page, whose status the dashboard cannot read.
       if (req?.method === "signInFailed") {
         setMinted((m) => m && { ...m, refused: true });
@@ -530,8 +537,9 @@ export function PluginPageView({
       )
         return;
       port.current = channel;
+      tapNonce.current = newNonce();
       channel.onmessage = serve(channel);
-      channel.postMessage(bridgeReply(req.id, null));
+      channel.postMessage({ ...bridgeReply(req.id, null), tapNonce: tapNonce.current });
       pushedModes.current = null;
       pushChangedModes(port, pushedModes, {
         readOnly,

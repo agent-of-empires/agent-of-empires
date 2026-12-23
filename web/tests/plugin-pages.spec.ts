@@ -610,7 +610,7 @@ test.describe("Plugin pages (#4460)", () => {
     const latest = (kind: string) => latestReport(page, kind);
     await expect.poll(() => latest("results")).toBeTruthy();
     const results = (await latest("results")) as unknown as Record<string, Record<string, unknown>>;
-    expect(results.ready).toEqual({ aoeBridge: 1, id: 1, result: null });
+    expect(results.ready).toEqual({ aoeBridge: 1, id: 1, result: null, tapNonce: expect.any(String) });
     expect(results.pushes).toEqual([
       {
         aoeBridge: 1,
