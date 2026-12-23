@@ -1183,6 +1183,52 @@ pub(crate) async fn drain_unstored_session_changes(state: &Arc<AppState>, id: &s
         .contains_key(id)
 }
 
+/// Changes still kept for a row, for a Stop, Archive or Trash commit that advances their
+/// generation to apply to the row itself rather than drop.
+pub(crate) struct KeptSessionChanges {
+    generation: u64,
+    changes: Vec<AcpSessionChange>,
+}
+
+impl KeptSessionChanges {
+    /// What is kept for `id` in `profile`. The caller holds the session's instance lock.
+    pub(crate) fn of(state: &AppState, id: &str, profile: &str) -> Option<Self> {
+        let kept = state
+            .unstored_session_changes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = kept.get(id).filter(|entry| entry.profile == profile)?;
+        Some(Self {
+            generation: entry.generation,
+            changes: entry.changes.clone(),
+        })
+    }
+
+    /// Call inside the commit, before it advances the row's generation.
+    pub(crate) fn apply(&self, row: &mut Instance) {
+        if row.lifecycle_generation == self.generation {
+            let id = row.id.clone();
+            for change in &self.changes {
+                apply_acp_session_change(row, &id, Some(change), false, false);
+            }
+        }
+    }
+
+    /// Forget them, and the assignment queued behind them, once that commit landed.
+    pub(crate) fn landed(self, state: &AppState, id: &str) {
+        let mut kept = state
+            .unstored_session_changes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if kept
+            .get(id)
+            .is_some_and(|entry| entry.generation == self.generation)
+        {
+            kept.remove(id);
+        }
+    }
+}
+
 pub(super) async fn recover_missed_retry_assignment(state: &Arc<AppState>, id: &str) {
     use crate::acp::state::Event;
     use std::sync::atomic::Ordering;
@@ -3999,17 +4045,27 @@ mod tests {
         assert!(launch().await.is_ok());
     }
 
-    /// A kept clear lands before a step advances the generation it is bound to, so the
-    /// restart after it starts fresh.
+    /// A kept clear lands before a step advances the generation it is bound to, through the
+    /// step's own commit when its write still does not land, so the restart starts fresh.
     #[tokio::test]
     #[serial_test::serial]
     async fn a_kept_clear_lands_before_the_generation_advances() {
         use axum::response::IntoResponse;
-        for path in ["stop", "archive"] {
+        for (path, stuck) in [
+            ("stop", false),
+            ("archive", false),
+            ("stop", true),
+            ("archive", true),
+        ] {
             let _home = crate::session::test_support::isolate_app_dir();
             let (state, id, _) = refused_clear_behind_a_worker().await;
             let before = state.instances.read().await[0].lifecycle_generation;
             *state.canonical_health.write().await = crate::daemon::RuntimeHealth::Healthy;
+            if stuck {
+                // An earlier write that never lands refuses the drain's own write.
+                let mut kept = state.unstored_session_changes.lock().unwrap();
+                kept.get_mut(&id).unwrap().writing = true;
+            }
             let status = if path == "stop" {
                 let target = crate::server::api::sessions::StructuredStopTarget::Session {
                     turn: None,
@@ -4038,14 +4094,16 @@ mod tests {
                 .into_response()
                 .status()
             };
-            assert!(status.is_success(), "{path}: {status}");
+            assert!(status.is_success(), "{path} {stuck}: {status}");
+            assert!(state.unstored_session_changes.lock().unwrap().is_empty());
             // The restart's own drain.
             let launch =
                 crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &id, false);
-            assert!(launch.await.is_ok(), "{path}");
+            assert!(launch.await.is_ok(), "{path} {stuck}");
             let disk = test_support::load_instances_from_disk_for_test("default");
-            assert!(disk[0].lifecycle_generation > before, "{path}");
-            assert_eq!(disk[0].acp_session_id, None, "{path}");
+            assert!(disk[0].lifecycle_generation > before, "{path} {stuck}");
+            assert_eq!(disk[0].acp_session_id, None, "{path} {stuck}");
+            assert!(disk[0].fork_pending.is_none(), "{path} {stuck}");
         }
     }
 

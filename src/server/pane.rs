@@ -527,11 +527,8 @@ pub(super) async fn stop_native_auxiliary(
     let namespace = state.profile_namespace.read().await;
     let lock = state.instance_lock(id).await;
     let guard = lock.lock().await;
-    // The stop advances the generation a kept clear is bound to.
-    anyhow::ensure!(
-        super::acp_events::drain_unstored_session_changes(state, id).await,
-        super::acp_events::SessionChangesUnsaved
-    );
+    // What does not land here is written below under the stop's own flocks.
+    super::acp_events::drain_unstored_session_changes(state, id).await;
     let mut instance = state
         .instances
         .read()
@@ -600,6 +597,21 @@ pub(super) async fn stop_native_auxiliary(
         } else {
             None
         };
+        let kept = super::acp_events::KeptSessionChanges::of(
+            &worker_state,
+            &instance.id,
+            &instance.source_profile,
+        );
+        if let Some(kept) = kept {
+            // Before the generation advances, so the kept clear is not dropped as stale.
+            native.commit_metadata(&mut |rows, _| {
+                if let Some(row) = rows.iter_mut().find(|row| row.id == instance.id) {
+                    kept.apply(row);
+                }
+                Ok(())
+            })?;
+            kept.landed(&worker_state, &instance.id);
+        }
         if tool_only {
             instance.advance_auxiliary_generation_in(&native)?;
         } else {
