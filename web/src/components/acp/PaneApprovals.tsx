@@ -14,6 +14,8 @@ import { PaneApprovalError, resolvePaneApproval } from "../../lib/paneApproval";
 import type { PendingApprovalSummary } from "../../lib/types";
 import { PROMPT_CARD, PROMPT_CARD_HEADER, PROMPT_ERROR, PROMPT_PRIMARY, PROMPT_REFUSE } from "./promptCard";
 
+const ENABLED_BUTTON = 'button:not([disabled]):not([aria-disabled="true"])';
+
 interface Props {
   sessionId: string;
   approvals: PendingApprovalSummary[];
@@ -29,9 +31,9 @@ interface Props {
 export function PaneApprovals({ sessionId, approvals, readOnly, focusFallback }: Props) {
   const [inflight, setInflight] = useState<string | null>(null);
   const [failed, setFailed] = useState<{ nonce: string; message: string } | null>(null);
-  // The row keeps publishing until the plugin clears its prompt, so an answer hides
-  // its own card here rather than leaving it open for a second answer. Nonces include
-  // the snapshot revision, so a new prompt gets a new nonce and this list needs no pruning.
+  // Prompts the Daemon reports gone drop their card locally before a row poll
+  // removes them. Nonces include the snapshot revision, so a new prompt gets a new
+  // nonce and this list needs no pruning.
   const [answered, setAnswered] = useState<string[]>([]);
   // A wake failure is known before the next row poll carries its retry state, so
   // remember the accepted decision locally as well.
@@ -60,15 +62,19 @@ export function PaneApprovals({ sessionId, approvals, readOnly, focusFallback }:
     if (active && active !== document.body) return;
     const card = cards.current.get(tracked);
     if (card) {
-      card.querySelector<HTMLElement>("button:not([disabled])")?.focus();
+      card.querySelector<HTMLElement>(ENABLED_BUTTON)?.focus();
       return;
     }
     focused.current = null;
-    const next = container.current?.querySelector<HTMLElement>("button:not([disabled])");
+    const next = container.current?.querySelector<HTMLElement>(ENABLED_BUTTON);
     (next ?? focusFallback?.current)?.focus();
   }, [approvals, answered, accepted, inflight, focusFallback]);
 
   if (pending.length === 0) return null;
+
+  // `aria-disabled` keeps the chosen control focused while an answer is in flight, so a
+  // refusal returns focus to that choice; `answer` ignores further clicks meanwhile.
+  const blocked = readOnly || inflight !== null;
 
   const answer = async (nonce: string, decision: ApprovalDecision) => {
     if (readOnly || inflight) return;
@@ -128,7 +134,8 @@ export function PaneApprovals({ sessionId, approvals, readOnly, focusFallback }:
               {retry ? (
                 <button
                   type="button"
-                  disabled={readOnly || inflight !== null}
+                  disabled={readOnly}
+                  aria-disabled={blocked || undefined}
                   onClick={() => void answer(approval.nonce, retry)}
                   className={retry === "Deny" ? PROMPT_REFUSE : PROMPT_PRIMARY}
                 >
@@ -143,7 +150,8 @@ export function PaneApprovals({ sessionId, approvals, readOnly, focusFallback }:
                 <>
                   <button
                     type="button"
-                    disabled={readOnly || inflight !== null}
+                    disabled={readOnly}
+                    aria-disabled={blocked || undefined}
                     onClick={() => void answer(approval.nonce, "Allow")}
                     className={PROMPT_PRIMARY}
                   >
@@ -151,7 +159,8 @@ export function PaneApprovals({ sessionId, approvals, readOnly, focusFallback }:
                   </button>
                   <button
                     type="button"
-                    disabled={readOnly || inflight !== null}
+                    disabled={readOnly}
+                    aria-disabled={blocked || undefined}
                     onClick={() => void answer(approval.nonce, "Deny")}
                     className={PROMPT_REFUSE}
                   >

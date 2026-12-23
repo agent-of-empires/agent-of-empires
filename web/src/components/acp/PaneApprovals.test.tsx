@@ -117,6 +117,28 @@ describe("PaneApprovals", () => {
     expect((screen.getByRole("button", { name: /Allow/ }) as HTMLButtonElement).disabled).toBe(false);
   });
 
+  it("keeps focus on a refused Deny while the reply is pending and after it is refused", async () => {
+    let release!: () => void;
+    fetchMock.mockReturnValue(
+      new Promise<Response>((resolve) => {
+        release = () => resolve(jsonResponse(409, "that approval is no longer pending"));
+      }),
+    );
+    render(<PaneApprovals sessionId="s-1" approvals={[makeApproval()]} />);
+
+    const deny = screen.getByRole("button", { name: /Deny/ });
+    deny.focus();
+    fireEvent.click(deny);
+
+    expect(deny.getAttribute("aria-disabled")).toBe("true");
+    expect(document.activeElement).toBe(deny);
+
+    release();
+    expect((await screen.findByTestId("pane-approval-error")).textContent).toBe("that approval is no longer pending");
+    expect(deny.getAttribute("aria-disabled")).toBeNull();
+    expect(document.activeElement).toBe(deny);
+  });
+
   it("drops a card whose prompt the daemon no longer holds", async () => {
     fetchMock.mockResolvedValue(
       jsonResponse(404, '{"error":"not_found","message":"Session not found"}', {

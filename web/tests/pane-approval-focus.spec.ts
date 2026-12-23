@@ -29,6 +29,7 @@ async function openPaneCards(
   approvals: unknown[],
   hold?: Promise<void>,
   onRequest?: () => void,
+  refusal?: { status: number; body: string },
 ): Promise<AcpSessionMock> {
   await page.addInitScript(() => localStorage.setItem("aoe-web-surface-preference", "structured"));
   const mock = await mockAcpSession(page, {
@@ -40,7 +41,7 @@ async function openPaneCards(
   await page.route("**/api/sessions/*/acp/approvals/*", async (r) => {
     onRequest?.();
     await hold;
-    await r.fulfill({ status: 204 });
+    await r.fulfill(refusal ?? { status: 204 });
   });
   await openStructuredSession(page, mock);
   await expect(page.getByTestId("pane-approval")).toHaveCount(approvals.length);
@@ -113,4 +114,29 @@ test("focus moved elsewhere while the answer is in flight stays there", async ({
   mock.setSessionFields({ pending_approvals: [] });
   await expect(card).toHaveCount(0, { timeout: ROW_POLL_TIMEOUT });
   await expect(page.locator("#elsewhere")).toBeFocused();
+});
+
+test("a refused keyboard Deny keeps focus on Deny while pending and after the refusal", async ({ page }) => {
+  let release!: () => void;
+  const hold = new Promise<void>((resolve) => (release = resolve));
+  let requestStarted!: () => void;
+  const started = new Promise<void>((resolve) => (requestStarted = resolve));
+  await openPaneCards(page, [paneApproval("pane-refused", "Allow edit?")], hold, requestStarted, {
+    status: 409,
+    body: "that approval is no longer pending",
+  });
+
+  const card = page.getByTestId("pane-approval");
+  const deny = card.getByRole("button", { name: "Deny", exact: true });
+  await deny.focus();
+  await page.keyboard.press("Enter");
+  await started;
+
+  await expect(deny).toHaveAttribute("aria-disabled", "true");
+  await expect(deny).toBeFocused();
+
+  release();
+  await expect(card.getByTestId("pane-approval-error")).toContainText("no longer pending");
+  await expect(deny).not.toHaveAttribute("aria-disabled", "true");
+  await expect(deny).toBeFocused();
 });
