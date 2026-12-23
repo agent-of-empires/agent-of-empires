@@ -1052,7 +1052,7 @@ impl Instance {
             }
             self.resume_intent = ResumeIntent::Cleared;
         }
-        let preflight = if restart
+        let preflight_owned_fresh = restart
             && revival.is_some()
             && self.conversation_target().is_none()
             && self
@@ -1060,14 +1060,19 @@ impl Instance {
                 .as_deref()
                 .is_some_and(|owner| {
                     crate::plugin::bundled_agents::host_terminal_provider(&self.tool) == Some(owner)
-                }) {
+                });
+        let preflight = if preflight_owned_fresh {
             // An owned takeover can fail even without a conversation to attest.
             self.resolve_host_terminal_takeover().map(|_| ())
         } else {
             self.preflight_resume_launch()
         };
         if let Err(error) = preflight {
-            self.adopt_conversation_state(prior);
+            if preflight_owned_fresh && retired.is_none() {
+                self.restore_capture_after_refused_revival(storage, generation, prior);
+            } else {
+                self.adopt_conversation_state(prior);
+            }
             self.fail_reserved_launch(storage, generation, &error, None, None);
             return Err(error);
         }

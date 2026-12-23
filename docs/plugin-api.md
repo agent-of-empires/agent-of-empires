@@ -88,9 +88,9 @@ An approved, enabled `agent-of-empires.prime-agent` replaces the built-in launch
 
 A Prime session that has never been launched by the plugin stays native. An owned session retains its restart owner across a native launch without marking that pane plugin-owned. Ordinary restarts use Prime's native `--resume` for the bound conversation and use the recorded plugin only while its takeover grant remains valid. An explicit [conversation pin](guides/session-resume.md#pinning-or-resetting-a-conversation) remains sticky and uses the native route while armed.
 
-AoE validates saved arguments against native Prime rules. Requests for `--no-session` or `--mode rpc`, `--mode daemon`, or `--mode acp` remain native.
+AoE validates saved arguments against native Prime rules. Requests for `--no-session` or `--mode rpc`, `--mode daemon`, or `--mode acp` remain native. AoE checks approval again at pane creation. If approval no longer applies, it launches the same native command once without assigning plugin ownership.
 
-Approval covers effective Terminal and ACP takeovers and whether the Terminal takeover's sandbox mount rules apply. If a host upgrade newly enables one of these, the plugin pauses until approved again. This applies to the whole plugin, like a change to the inherited ACP environment. If the pause removes a previously approved MCP rewrite hook, sandboxed sessions receive no MCP servers until reapproval or explicit disablement of the plugin. Grants for unchanged behavior remain valid.
+Approval covers effective Terminal and ACP takeovers and whether the Terminal takeover's sandbox mount rules apply. If a host upgrade newly enables one of these, the plugin pauses until approved again. This applies to the whole plugin, like a change to the inherited ACP environment. If the pause removes a previously approved MCP rewrite hook, sandboxed sessions receive no MCP servers until reapproval or explicit disablement of the plugin. Grants for unchanged behavior remain valid, including when a host upgrade only removes the Prime Terminal takeover from an otherwise unchanged manifest.
 
 Launch flags, instruction templates, environment values, install hints, ready markers, and literal reply keys reject control and Unicode format characters.
 

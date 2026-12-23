@@ -578,7 +578,7 @@ impl DeclaredAgent {
     ) -> Option<R> {
         let entry = self.contribution();
         if self.is_host_terminal_takeover() {
-            return crate::agents::get_agent(&entry.tool).map(use_agent);
+            return crate::agents::native_definition(&entry.tool).map(use_agent);
         }
         let data = super::agent_definition::DefinitionData::new(entry);
         let status = self.reports_status();
@@ -623,19 +623,20 @@ impl DeclaredAgent {
 
     pub(crate) fn dispatch_with_host_terminal_grant<T>(
         &self,
-        dispatch: impl FnOnce() -> Result<T>,
+        dispatch: impl FnOnce(bool) -> Result<T>,
     ) -> Result<T> {
         if !self.is_host_terminal_takeover() {
-            return dispatch();
+            return dispatch(true);
         }
+        let prepared = &self.registry.all()[self.plugin_index];
         let current = super::REGISTRY.read_safe();
-        ensure!(
-            current
-                .as_ref()
-                .is_some_and(|registry| std::sync::Arc::ptr_eq(registry, &self.registry)),
-            "Prime host Terminal approval changed before launch; retry to resolve the current launch"
-        );
-        let result = dispatch();
+        let approved = current.as_ref().is_some_and(|registry| {
+            registry.active().any(|plugin| {
+                plugin.id() == prepared.id() && plugin.manifest_hash == prepared.manifest_hash
+            })
+        });
+        // Both routes now run the same native command. Only ownership changes before spawn.
+        let result = dispatch(approved);
         drop(current);
         result
     }
@@ -927,7 +928,7 @@ pub fn declared_agent<'a>(
 
 fn claims_host_terminal(plugin_id: &str, entry: &AgentIntegrationContribution) -> bool {
     super::bundled_agents::host_terminal_provider(&entry.tool) == Some(plugin_id)
-        && crate::agents::get_agent(&entry.tool)
+        && crate::agents::native_definition(&entry.tool)
             .is_some_and(|agent| entry.command.as_deref() == Some(agent.binary))
         && entry
             .launch
@@ -1051,14 +1052,20 @@ enum TakeoverEffect {
     HostTerminal,
 }
 
-pub(super) struct TakeoverPolicy<'a>(Option<Vec<(&'a str, TakeoverEffect)>>);
+pub(super) struct TakeoverPolicy<'a> {
+    effects: Option<Vec<(&'a str, TakeoverEffect)>>,
+    removed_host_terminal: Option<&'a str>,
+}
 
 impl<'a> TakeoverPolicy<'a> {
     pub(super) fn for_manifest(manifest: &'a aoe_plugin_api::PluginManifest) -> Self {
+        let mut policy = Self {
+            effects: None,
+            removed_host_terminal: None,
+        };
         if !manifest.id.is_reserved_namespace() {
-            return Self(None);
+            return policy;
         }
-        let mut effects = None;
         for entry in &manifest.agent_integrations {
             let terminal =
                 manifest.api_version >= 21 && entry.command.is_some() && entry.launch.is_some();
@@ -1066,9 +1073,19 @@ impl<'a> TakeoverPolicy<'a> {
                 continue;
             }
             // An empty policy records that none of the declarations took over.
-            let effects = effects.get_or_insert_with(Vec::new);
+            let effects = policy.effects.get_or_insert_with(Vec::new);
             if terminal && claims_host_terminal(manifest.id.as_str(), entry) {
                 effects.push((entry.tool.as_str(), TakeoverEffect::HostTerminal));
+            } else if terminal
+                && super::bundled_agents::host_terminal_provider(&entry.tool)
+                    == Some(manifest.id.as_str())
+                && entry
+                    .launch
+                    .as_ref()
+                    .is_some_and(|launch| launch.capture.is_none())
+                && entry.store.is_none()
+            {
+                policy.removed_host_terminal = Some(&entry.tool);
             }
             if !matches_bundled_store(entry) {
                 continue;
@@ -1086,23 +1103,38 @@ impl<'a> TakeoverPolicy<'a> {
                 effects.push((entry.tool.as_str(), TakeoverEffect::Acp));
             }
         }
-        Self(effects)
+        policy
     }
 
     pub(super) fn digest(self) -> Option<String> {
-        let mut effects = self.0?;
+        self.effects
+            .map(|mut effects| Self::digest_effects(&mut effects))
+    }
+
+    fn digest_effects(effects: &mut [(&str, TakeoverEffect)]) -> String {
         effects.sort_unstable();
         let bytes = serde_json::to_vec(&effects).expect("takeover policy serializes");
-        Some(aoe_plugin_api::PluginManifest::hash_bytes(&bytes))
+        aoe_plugin_api::PluginManifest::hash_bytes(&bytes)
     }
 
     pub(super) fn covered_by(self, approved: Option<&str>) -> bool {
         if let Some(approved) = approved {
-            return self.digest().as_deref() == Some(approved);
+            return self.effects.is_some_and(|mut effects| {
+                if Self::digest_effects(&mut effects) == approved {
+                    return true;
+                }
+                let Some(tool) = self.removed_host_terminal else {
+                    return false;
+                };
+                // On an unchanged manifest, removing only the old launch effect cannot
+                // widen the grant or pause its other approved behavior.
+                effects.push((tool, TakeoverEffect::HostTerminal));
+                Self::digest_effects(&mut effects) == approved
+            });
         }
         // Before grants recorded this policy, Claude and OMP could take over,
         // but only Claude could replace sandbox mounts.
-        self.0.into_iter().flatten().all(|effect| {
+        self.effects.into_iter().flatten().all(|effect| {
             matches!(
                 effect,
                 ("claude", _)

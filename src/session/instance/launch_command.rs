@@ -3838,21 +3838,21 @@ command = "prime-agent"
             .unwrap();
         assert_eq!(next.launch_declaration.as_ref(), Some(&owner));
 
-        crate::session::update_config(|config| config.plugins.get_mut(ID).unwrap().enabled = false)
-            .unwrap();
-        crate::plugin::reload_registry();
         let super::super::execution::NativeAgent::Declared(prepared_agent) =
             next.execution.unwrap().agent
         else {
             panic!("owned restart should prepare a declared launch");
         };
-        let refused = prepared_agent.dispatch_with_host_terminal_grant::<()>(|| {
-            panic!("a disabled takeover must not create a pane")
-        });
-        assert!(refused
-            .unwrap_err()
-            .to_string()
-            .contains("approval changed"));
+        crate::plugin::reload_registry();
+        assert!(prepared_agent
+            .dispatch_with_host_terminal_grant(Ok)
+            .unwrap());
+        crate::session::update_config(|config| config.plugins.get_mut(ID).unwrap().enabled = false)
+            .unwrap();
+        crate::plugin::reload_registry();
+        assert!(!prepared_agent
+            .dispatch_with_host_terminal_grant(Ok)
+            .unwrap());
         let disabled = plugin_row
             .prepare_launch_command(plugin_row.conversation_state())
             .unwrap();
@@ -3925,6 +3925,18 @@ command = "prime-agent"
             install_agent_plugin(ID, &ineligible);
             assert!(prepare().unwrap().launch_declaration.is_none());
         }
+        let wrapper = manifest.replace("command = \"prime-agent\"", "command = \"prime-wrapper\"");
+        install_agent_plugin(ID, &wrapper);
+        crate::session::update_config(|config| {
+            let grant = config.plugins.get_mut(ID).unwrap().grant.as_mut().unwrap();
+            grant.takeover_policy = Some(aoe_plugin_api::PluginManifest::hash_bytes(
+                br#"[["prime-agent","HostTerminal"]]"#,
+            ));
+        })
+        .unwrap();
+        let upgraded = crate::plugin::reload_registry();
+        assert!(upgraded.active().any(|plugin| plugin.id() == ID));
+        assert!(prepare().unwrap().launch_declaration.is_none());
         let status_claim = with_metadata.replace(
             "api_version = 72",
             "api_version = 72\ncapabilities = [\"session.integration\"]",

@@ -563,8 +563,16 @@ impl Session {
         profile: &str,
         extra_env: &[PaneEnvMutation],
     ) -> Result<()> {
-        self.create_with_size_env_inner(working_dir, command, size, profile, extra_env, &[], None)
-            .map(|_| ())
+        self.create_with_size_env_and_container_env(
+            working_dir,
+            command,
+            size,
+            profile,
+            extra_env,
+            &[],
+            None,
+        )
+        .map(|_| ())
     }
 
     /// Create a pane whose container runtime reads target environment values
@@ -581,7 +589,7 @@ impl Session {
         container_env: &[(String, String)],
         scope: Option<&crate::process::systemd::ScopePrefix>,
     ) -> Result<Option<crate::session::LegacyToolObservation>> {
-        self.create_with_size_env_inner(
+        self.create_with_pane_dispatch(
             working_dir,
             command,
             size,
@@ -589,12 +597,13 @@ impl Session {
             extra_env,
             container_env,
             scope,
+            |command| Ok(crate::tmux::run_new_session(command)?),
         )
     }
 
     /// The scope is frozen and durably recorded by the caller before physical pane birth.
     #[allow(clippy::too_many_arguments)]
-    fn create_with_size_env_inner(
+    pub(crate) fn create_with_pane_dispatch(
         &self,
         working_dir: &str,
         command: Option<&str>,
@@ -603,6 +612,7 @@ impl Session {
         extra_env: &[PaneEnvMutation],
         container_env: &[(String, String)],
         scope: Option<&crate::process::systemd::ScopePrefix>,
+        dispatch: impl FnOnce(&mut std::process::Command) -> Result<std::process::Output>,
     ) -> Result<Option<crate::session::LegacyToolObservation>> {
         if self.exists_live() {
             return Ok(None);
@@ -700,8 +710,7 @@ impl Session {
             ]);
         }
 
-        let output =
-            crate::tmux::run_new_session(crate::tmux::tmux_command().arg("-u").args(&args))?;
+        let output = dispatch(crate::tmux::tmux_command().arg("-u").args(&args))?;
 
         // Never log argv: the pane command can contain legacy credentials.
         tracing::debug!(
