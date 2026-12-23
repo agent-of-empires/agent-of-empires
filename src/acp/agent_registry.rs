@@ -1,6 +1,7 @@
 //! Named agent registry: maps an agent name (e.g. `claude`, `pi`) to a spawn command.
 
 use super::acp_client::ProxySpec;
+use super::agent_profiles::{resolve, SessionProfile};
 use super::resolved_agent::{AcpAgentSource, Provenance, ResolvedAcpAgent};
 
 /// The bundled adapter retired in v086. Existing sessions and commands that
@@ -348,6 +349,14 @@ impl AgentRegistry {
             }
             agent.provenance = Provenance::of_plugin(plugin.validation);
             agent.declared_profile = profile.cloned();
+            if profile.is_some_and(|declared| {
+                SessionProfile::trusted(agent.provenance)
+                    && resolve(&agent.id).execution.merged(declared).is_none()
+            }) && first_warning(plugin.id(), &agent.id, "overlapping-aliases")
+            {
+                tracing::warn!(target: "plugin.agents", plugin = plugin.id(), agent = %agent.id,
+                    "plugin ACP agent's declared aliases overlap the clear and compact commands; ignoring its execution settings");
+            }
             for id in replaced {
                 self.agents.remove(&id);
             }
