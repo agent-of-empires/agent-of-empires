@@ -2280,6 +2280,14 @@ fn run_reader_with_wait(
     ctx.notify_viewers();
 }
 
+/// By id when known: a rename changes the session name, not its id.
+fn release_session(
+    receipt: Option<&crate::session::LegacyToolObservation>,
+    name: &str,
+) -> crate::tmux::Session {
+    crate::tmux::Session::from_name(receipt.map_or(name, |r| &r.identity.session_id))
+}
+
 /// One shared vt100 grid fed by a `pipe-pane` output stream.
 pub struct VtChannel {
     /// tmux session name; the registry key.
@@ -3405,7 +3413,7 @@ impl VtChannel {
         if self.stop.swap(true, Ordering::Relaxed) {
             return;
         }
-        crate::tmux::Session::from_name(&self.name).release_vt_pipe_owner_with_deadline(
+        release_session(self.physical.as_ref(), &self.name).release_vt_pipe_owner_with_deadline(
             &self.owner_id,
             &self.target,
             deadline,
@@ -3682,7 +3690,7 @@ impl Osc52Channel {
         if self.stop.swap(true, Ordering::Relaxed) {
             return;
         }
-        let session = crate::tmux::Session::from_name(&self.name);
+        let session = release_session(self.receipt.as_ref(), &self.name);
         session.release_vt_pipe_owner_with_deadline(&self.owner_id, &self.target, deadline);
         let _ = UnixStream::connect(&self.sock_path);
         if let Some(reader) = self.reader.lock().unwrap().take() {

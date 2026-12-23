@@ -500,8 +500,9 @@ impl LiveSizing {
     }
 
     fn release(&self, session: &crate::tmux::Session, owner: &str) {
-        if self.route.is_some() {
-            session.release_size_owner_for_windows(owner, &self.resized_windows.lock().unwrap());
+        if let Some(route) = &self.route {
+            crate::tmux::Session::from_name(&route.pane.identity.session_id)
+                .release_size_owner_for_windows(owner, &self.resized_windows.lock().unwrap());
         } else {
             session.release_size_owner(owner);
         }
@@ -2795,16 +2796,15 @@ fn capture_remains_dirty(
         || output.is_some_and(|rx| rx.has_changed().unwrap_or(true))
 }
 
+/// With `vt_live` on, a Grid viewer could claim a lease the TUI just released; off, the TUI arms none.
 #[cfg(unix)]
-fn observer_may_retry(transport: LiveTransport, _clipboard_forward: bool, _vt_live: bool) -> bool {
-    transport == LiveTransport::Snapshot
+fn observer_may_retry(transport: LiveTransport, clipboard_forward: bool, vt_live: bool) -> bool {
+    transport == LiveTransport::Snapshot || (clipboard_forward && !vt_live)
 }
 
-/// Whether a missing observer is due another arming attempt. Only snapshot
-/// viewers retry; a Grid viewer must not claim a lease the TUI just released.
 #[cfg(unix)]
-fn observer_retry_due(snapshot: bool, missing: bool, since_last: Duration) -> bool {
-    snapshot && missing && since_last >= OBSERVER_RETRY
+fn observer_retry_due(may_retry: bool, missing: bool, since_last: Duration) -> bool {
+    may_retry && missing && since_last >= OBSERVER_RETRY
 }
 
 /// The observer pipes pane 0 only, so only a single-pane window is skippable.
