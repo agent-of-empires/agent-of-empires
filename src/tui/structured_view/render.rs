@@ -2741,6 +2741,12 @@ fn note_line(kind: NoteKind, text: &str) -> Line<'static> {
     ))
 }
 
+const WITHHELD_REPLY: &str = "Reply withheld by the agent";
+
+fn is_reply_withheld(tool: &crate::acp::state::ToolCall) -> bool {
+    tool.output_redacted == Some(true)
+}
+
 fn retained_tool_lines(
     start: &TranscriptRow,
     completion: Option<&TranscriptRow>,
@@ -2771,16 +2777,13 @@ fn retained_tool_lines(
             }
         }
     }
-    let withheld = start
-        .tool
-        .as_ref()
-        .is_some_and(|tool| tool.output_redacted == Some(true));
+    let withheld = start.tool.as_ref().is_some_and(is_reply_withheld);
     if let Some(completion) = completion {
         if completion.async_subagent {
             lines.push(Line::from("runs in background"));
         } else if withheld && completion.kind != TranscriptRowKind::ToolError {
             lines.push(Line::styled(
-                "Reply withheld by the agent",
+                WITHHELD_REPLY,
                 Style::default().add_modifier(Modifier::DIM),
             ));
         } else if completion.output.is_empty() {
@@ -2813,7 +2816,7 @@ fn tool_card_from_rows(
         .tool_call_id
         .as_deref()
         .and_then(|id| completions.get(id))
-        .map(|term| tool_completion_from_row(term));
+        .map(|term| tool_completion_from_row(term, tool.is_some_and(is_reply_withheld)));
     ToolCallRow {
         name: tool
             .map(|t| t.name.clone())
@@ -2827,9 +2830,11 @@ fn tool_card_from_rows(
 }
 
 /// Only `tool_complete` is ok. An async sub-agent launch hides its internal id.
-fn tool_completion_from_row(term: &TranscriptRow) -> ToolCompletion {
+fn tool_completion_from_row(term: &TranscriptRow, withheld: bool) -> ToolCompletion {
     let content = if term.async_subagent {
         "runs in background".to_string()
+    } else if withheld && term.kind != TranscriptRowKind::ToolError {
+        WITHHELD_REPLY.to_string()
     } else if term.output.is_empty() {
         term.text.clone()
     } else {
@@ -4243,6 +4248,7 @@ mod tests {
         for (kind, redacted, withheld) in [
             (TranscriptRowKind::ToolComplete, Some(true), true),
             (TranscriptRowKind::ToolComplete, Some(false), false),
+            (TranscriptRowKind::ToolStopped, Some(true), true),
             (TranscriptRowKind::ToolError, Some(true), false),
         ] {
             let mut rows = edit_call(0, "a\n", "b\n", true);
@@ -4257,6 +4263,9 @@ mod tests {
                 "{out}"
             );
             assert_eq!(out.contains("placeholder"), !withheld, "{out}");
+            let done = HashMap::from([("tc-0", &rows[1])]);
+            let card = tool_card_from_rows(&rows[0], &done).completed.unwrap();
+            assert_eq!(card.content.contains("placeholder"), !withheld);
         }
     }
 

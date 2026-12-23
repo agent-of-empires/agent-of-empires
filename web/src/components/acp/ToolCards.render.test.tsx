@@ -350,8 +350,7 @@ describe("ToolCard withheld reply", () => {
   ])("%s", (_name, fields, failed) => {
     const tool = makeToolCall({ output_redacted: true, ...fields });
     const done = failed ? makeError({ text: "boom" }) : makeCompletion({ text: "placeholder text" });
-    const { text, toggle } = renderCard(tool, done);
-    toggle();
+    const { text } = renderCard(tool, done);
     expect(text().includes("Reply withheld by the agent")).toBe(!failed);
     expect(text().includes("placeholder text")).toBe(false);
     expect(text().includes("boom")).toBe(failed);
