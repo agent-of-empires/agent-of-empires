@@ -443,6 +443,23 @@ describe("Rename group", () => {
     expect(renames()).toEqual([]);
   });
 
+  it("keeps the field open on Escape while the rename is being written", async () => {
+    const answer = fetchSpy.getMockImplementation()!;
+    let finish = (_: Response) => {};
+    fetchSpy.mockImplementation(async (url, init) =>
+      init?.method === "PATCH" ? new Promise<Response>((done) => (finish = done)) : answer(url, init),
+    );
+    renderSidebar([ws("a", { group_path: "web" })]);
+    const field = openRename("web");
+    fireEvent.change(field, { target: { value: "app" } });
+    fireEvent.keyDown(field, { key: "Enter" });
+    await waitFor(() => expect(renames()).toHaveLength(1));
+    fireEvent.keyDown(field, { key: "Escape" });
+    expect(screen.getByRole("textbox", { name: "Group name" })).toBe(field);
+    finish(new Response(null, { status: 409 }));
+    expect((await screen.findByRole("alert")).textContent).toBe(TAKEN);
+  });
+
   it("gives the header back when Rename is taken away mid-edit", () => {
     const workspaces = [ws("a", { group_path: "web" })];
     const { rerender } = render(sidebar(workspaces, sidebarProps(workspaces)));

@@ -69,7 +69,8 @@ export function GroupRenameField({ path, onRename, onClose, onLeave }: Props) {
               if (!busy) void save();
             } else if (e.key === "Escape") {
               e.preventDefault();
-              onClose();
+              // Closing mid-write wouldn't stop the write, and its refusal would have nowhere to show.
+              if (!busy) onClose();
             }
           }}
           onBlur={() => !busy && value.trim() === leaf && onLeave()}
