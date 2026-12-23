@@ -1,6 +1,7 @@
 //! Bringing a worker up: admission, spawn, attach, and the launch environment.
 
 use std::future::Future;
+use std::ops::AsyncFnOnce;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -417,23 +418,73 @@ impl<S: BroadcastSink> Supervisor<S> {
             .await;
         }
         let mut degraded = None;
-        if let Err(err) = &launched {
-            if let Some(name) = neutral_boot_fallback(
-                &self.lifecycle,
-                &*self.process_control,
-                &lease,
-                &config,
-                err,
-            )
-            .await
-            {
-                degraded = Some(name.clone());
-                // The adapter runs without the plugin's proxy, so it runs core's fields.
-                let core = |resolved: &crate::acp::agent_profiles::SessionProfile| {
-                    Some(crate::acp::agent_profiles::Execution {
-                        own_command: resolved.execution.own_command,
-                        ..resolved.profile.execution.clone()
-                    })
+        let retry = !readmitted;
+        let mut refused = None;
+        let replace = async |config: &mut SpawnConfig| -> Result<(), AcpError> {
+            readmitted = true;
+            match redefine(config, req.source_profile.clone(), req.proxy.clone()).await {
+                Ok(current) => resolved = current,
+                Err(error) => {
+                    let failure = AcpError::Spawn(error.to_string());
+                    refused = Some(error);
+                    return Err(failure);
+                }
+            }
+            Ok(())
+        };
+        let fallback = fall_back_after_failure(
+            &self.lifecycle,
+            &*self.process_control,
+            &self.launcher,
+            installer,
+            &mut config,
+            &mut launched,
+            retry.then_some(replace),
+            reservation.cancellation(),
+            publish,
+        )
+        .await;
+        if let Some(error) = refused {
+            drop(warmup_guard);
+            return Err(self.refused_readmission(&lease, error).await);
+        }
+        if let Some(name) = fallback {
+            degraded = Some(name.clone());
+            // The adapter runs without the plugin's proxy, so it runs core's fields.
+            let core = |resolved: &crate::acp::agent_profiles::SessionProfile| {
+                Some(crate::acp::agent_profiles::Execution {
+                    own_command: resolved.execution.own_command,
+                    ..resolved.profile.execution.clone()
+                })
+            };
+            launched = match boot_neutral(&mut config, &name) {
+                Ok(()) => {
+                    config.execution = core(&resolved);
+                    set_up_and_launch(
+                        &self.launcher,
+                        installer,
+                        &mut config,
+                        session_id,
+                        reservation.cancellation(),
+                        publish,
+                    )
+                    .await
+                }
+                Err(error) => Err(error),
+            };
+            if !readmitted && definition_changed(&launched) {
+                resolved = match redefine(
+                    &mut config,
+                    req.source_profile.clone(),
+                    req.proxy.clone(),
+                )
+                .await
+                {
+                    Ok(current) => current,
+                    Err(error) => {
+                        drop(warmup_guard);
+                        return Err(self.refused_readmission(&lease, error).await);
+                    }
                 };
                 launched = match boot_neutral(&mut config, &name) {
                     Ok(()) => {
@@ -450,33 +501,6 @@ impl<S: BroadcastSink> Supervisor<S> {
                     }
                     Err(error) => Err(error),
                 };
-                if !readmitted && definition_changed(&launched) {
-                    resolved =
-                        match redefine(&mut config, req.source_profile.clone(), req.proxy.clone())
-                            .await
-                        {
-                            Ok(current) => current,
-                            Err(error) => {
-                                drop(warmup_guard);
-                                return Err(self.refused_readmission(&lease, error).await);
-                            }
-                        };
-                    launched = match boot_neutral(&mut config, &name) {
-                        Ok(()) => {
-                            config.execution = core(&resolved);
-                            set_up_and_launch(
-                                &self.launcher,
-                                installer,
-                                &mut config,
-                                session_id,
-                                reservation.cancellation(),
-                                publish,
-                            )
-                            .await
-                        }
-                        Err(error) => Err(error),
-                    };
-                }
             }
         }
         let mut client = match launched {
@@ -1359,26 +1383,20 @@ pub(super) fn blames_adapter_binary(err: &AcpError) -> bool {
 
 /// Retire a `neutral_boot` proxy's failed runner so the launch can run once more without
 /// it. `Some` names the dropped proxy; `None` leaves the failure to the ordinary path.
-pub(super) async fn neutral_boot_fallback(
+async fn neutral_boot_fallback(
     lifecycle: &std::sync::Mutex<LifecycleTable>,
     process_control: &dyn ProcessControl,
     lease: &Lease,
     config: &SpawnConfig,
     err: &AcpError,
 ) -> Option<String> {
-    let proxy = config
-        .proxy
-        .as_ref()
-        .filter(|proxy| proxy.failure_policy == ProxyFailurePolicy::NeutralBoot)?;
-    if !is_proxy_failure(err) || lock_recover(lifecycle).cancel_requested(lease).is_some() {
-        return None;
-    }
+    let proxy = neutral_boot_proxy(lifecycle, lease, config, err)?;
     warn!(
         target: "acp.supervisor",
         session = %lease.session_id(),
         plugin = %proxy.plugin_id,
         error = %err,
-        "plugin proxy failed before a valid hello; relaunching without it"
+        "plugin proxy failed before a valid hello; relaunching"
     );
     let settled = super::teardown::tear_down_lease(process_control, lease, false).await;
     if settled != crate::acp::runner_lifecycle::Settlement::Proven {
@@ -1386,6 +1404,74 @@ pub(super) async fn neutral_boot_fallback(
     }
     lease.release_torn_down_runner();
     Some(proxy.display_name.clone())
+}
+
+/// The `neutral_boot` proxy whose failure `err` a launch may run once more without.
+fn neutral_boot_proxy<'a>(
+    lifecycle: &std::sync::Mutex<LifecycleTable>,
+    lease: &Lease,
+    config: &'a SpawnConfig,
+    err: &AcpError,
+) -> Option<&'a crate::acp::acp_client::ProxySpec> {
+    let proxy = config
+        .proxy
+        .as_ref()
+        .filter(|proxy| proxy.failure_policy == ProxyFailurePolicy::NeutralBoot)?;
+    (is_proxy_failure(err) && lock_recover(lifecycle).cancel_requested(lease).is_none())
+        .then_some(proxy)
+}
+
+/// After `launched` failed, give a newer declaration of its plugin row, which `redefine` moves
+/// `config` to, one start of its own before a neutral boot. `Some` names the proxy to boot
+/// neutral without; `None` leaves `launched` as the outcome.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn fall_back_after_failure(
+    lifecycle: &std::sync::Mutex<LifecycleTable>,
+    process_control: &dyn ProcessControl,
+    launcher: &super::Launcher,
+    installer: Option<&super::AdapterInstaller>,
+    config: &mut SpawnConfig,
+    launched: &mut Result<AcpClient, AcpError>,
+    redefine: Option<impl AsyncFnOnce(&mut SpawnConfig) -> Result<(), AcpError>>,
+    cancellation: &CancellationToken,
+    publish: impl FnMut(&Event),
+) -> Option<String> {
+    let lease = config.launch_lease.clone()?;
+    let Err(err) = &*launched else {
+        return None;
+    };
+    let name = neutral_boot_fallback(lifecycle, process_control, &lease, config, err).await?;
+    let replaced = crate::acp::acp_client::check_admitted_plugin_adapter(config).is_err();
+    let Some(redefine) = redefine.filter(|_| replaced) else {
+        return Some(name);
+    };
+    if let Err(error) = redefine(config).await {
+        *launched = Err(error);
+        return None;
+    }
+    match set_up_adapter(installer, config, cancellation, publish).await {
+        AdapterSetup::Ready => {}
+        AdapterSetup::Failed(error @ AcpError::AdapterDefinitionChanged { .. }) => {
+            *launched = Err(error);
+            return None;
+        }
+        // A setup that fails starts nothing, so the earlier proxy failure decides.
+        AdapterSetup::Failed(error) => {
+            let proxy = neutral_boot_proxy(lifecycle, &lease, config, err);
+            let name = proxy.map(|proxy| proxy.display_name.clone());
+            *launched = Err(error);
+            return name;
+        }
+        AdapterSetup::Cancelled => {
+            *launched = Err(AdapterSetup::cancelled());
+            return None;
+        }
+    }
+    *launched = launcher(config.clone(), AcpSessionId(lease.session_id().to_string())).await;
+    let Err(err) = &*launched else {
+        return None;
+    };
+    neutral_boot_fallback(lifecycle, process_control, &lease, config, err).await
 }
 
 /// The part of a launch the registry decides, from one snapshot, with the config it read.
@@ -6241,6 +6327,76 @@ time.sleep(60)
             assert_eq!(result.is_ok(), starts, "{result:?}");
             assert_eq!(*launches.lock().unwrap(), expected);
             let _ = sup.shutdown("s-definition").await;
+        }
+    }
+
+    /// A plugin update that lands while its proxy fails gets a start of its own; only its
+    /// failure boots neutral, once.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_failed_proxy_start_tries_the_updated_plugin_before_a_neutral_boot() {
+        use crate::session::test_support::install_zeta_acp_plugin;
+        let version = |pin: &str| {
+            format!(
+                "[agent_integrations.acp.adapter]\nupstream_package = \"@acme/zeta\"\n\
+                 upstream_pin = \"{pin}\"\npackage_dir = \"adapter\"\n"
+            )
+        };
+        let replaced = [("1.0.0", true), ("2.0.0", true)];
+        let neutral = [("1.0.0", true), ("2.0.0", true), ("2.0.0", false)];
+        for (outcomes, expected, notices) in [
+            (vec![false, true], &replaced[..], 0),
+            (vec![false, false, true], &neutral[..], 1),
+        ] {
+            let _reload = crate::plugin::ReloadRegistryOnDrop;
+            let (_home, _temp) = isolate_home();
+            install_zeta_acp_plugin(&version("1.0.0"));
+            let outcomes = std::sync::Mutex::new(std::collections::VecDeque::from(outcomes));
+            let launches: Arc<std::sync::Mutex<Vec<(String, bool)>>> = Default::default();
+            let (seen, control) = (launches.clone(), Arc::new(FakeProcessControl::default()));
+            let failed = control.clone();
+            let launcher: super::super::Launcher = Arc::new(
+                move |config: SpawnConfig, id: AcpSessionId| {
+                    let mut seen = seen.lock().unwrap();
+                    let pin = &config.spec.plugin_adapter.as_ref().unwrap().upstream_pin;
+                    seen.push((pin.clone(), config.proxy.is_some()));
+                    if seen.len() == 1 {
+                        install_zeta_acp_plugin(&version("2.0.0"));
+                    }
+                    let pid = 4400 + seen.len() as u32;
+                    let launched = if outcomes.lock().unwrap().pop_front().unwrap() {
+                        save_record(&id.0, 4345, config.generation);
+                        Ok(AcpClient::fake_for_test(id).0.with_runner_pid(4345))
+                    } else {
+                        let lease = config.launch_lease.as_ref().unwrap();
+                        lease.record_scope(worker_registry::ScopeOwnership::Unscoped);
+                        assert!(lease.record_runner(attested_test_identity(pid, config.generation)));
+                        save_attested_test_record(&id.0, pid, config.generation);
+                        failed.alive(pid);
+                        Err(bad_hello())
+                    };
+                    Box::pin(async move { launched })
+                },
+            );
+            control.alive(4345);
+            let (sink, store, _rx, _store_tmp) = channel_sink();
+            let sup = Supervisor::new(sink)
+                .with_process_control(control)
+                .with_launcher(launcher)
+                .without_adapter_installs();
+            let mut request = spawn_request("s-replaced");
+            (request.agent, request.tool) = ("zeta".into(), "zeta".into());
+            let explicit = crate::process::worker_registry::ResumeAuthority::Explicit;
+            sup.spawn(request, explicit)
+                .await
+                .expect("a start succeeds");
+            let launches = launches.lock().unwrap().clone();
+            let launches: Vec<_> = launches.iter().map(|(pin, p)| (pin.as_str(), *p)).collect();
+            assert_eq!(launches, expected);
+            let events: Vec<_> = store.replay_from("s-replaced", 0);
+            let events: Vec<_> = events.into_iter().map(|(_, event)| event).collect();
+            assert_eq!(degraded_notices(&events).len(), notices);
+            let _ = sup.shutdown("s-replaced").await;
         }
     }
 }

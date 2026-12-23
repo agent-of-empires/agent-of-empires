@@ -12,7 +12,7 @@ use tracing::{debug, info, warn};
 use super::agents::{launch_keys, log_wrapper_substitution};
 use super::launch::{
     admit_stored_row, apply_claude_store_pin, apply_declared_config_dir,
-    await_resume_to_completion, before_session_env, discovery_key, neutral_boot_fallback,
+    await_resume_to_completion, before_session_env, discovery_key, fall_back_after_failure,
     overlay_env, proxy_degraded_notice, publish_rejection, refresh_spawn_model_effort,
     resolve_mcp_servers, set_up_adapter, AdapterSetup, McpAgent, McpHostEnv, McpPaths,
     McpSandboxScope,
@@ -1293,29 +1293,36 @@ impl<S: BroadcastSink> Drain<S> {
             };
         }
         let mut degraded = None;
-        if let Err(err) = &launched {
-            if let Some(name) = neutral_boot_fallback(
-                &self.lifecycle,
-                &*self.process_control,
-                &respawn_lease,
-                &config,
-                err,
-            )
-            .await
-            {
-                degraded = Some(name.clone());
-                launched = self
-                    .boot_neutral(&mut config, &name, reservation.cancellation())
-                    .await;
-                if !redefined && super::launch::definition_changed(&launched) {
-                    launched = match Self::redefine(&mut config).await {
-                        Ok(()) => {
-                            self.boot_neutral(&mut config, &name, reservation.cancellation())
-                                .await
-                        }
-                        Err(error) => Err(error),
-                    };
-                }
+        let retry = !redefined;
+        let replace = async |config: &mut SpawnConfig| -> Result<(), AcpError> {
+            redefined = true;
+            Self::redefine(config).await
+        };
+        if let Some(name) = fall_back_after_failure(
+            &self.lifecycle,
+            &*self.process_control,
+            &self.launcher,
+            self.adapter_installer.as_ref(),
+            &mut config,
+            &mut launched,
+            retry.then_some(replace),
+            reservation.cancellation(),
+            |event| self.publish(event.clone()),
+        )
+        .await
+        {
+            degraded = Some(name.clone());
+            launched = self
+                .boot_neutral(&mut config, &name, reservation.cancellation())
+                .await;
+            if !redefined && super::launch::definition_changed(&launched) {
+                launched = match Self::redefine(&mut config).await {
+                    Ok(()) => {
+                        self.boot_neutral(&mut config, &name, reservation.cancellation())
+                            .await
+                    }
+                    Err(error) => Err(error),
+                };
             }
         }
         let mut client = match launched {
@@ -5358,6 +5365,15 @@ exit 0
         Plain,
         Cancelled,
         StuckRunner,
+        /// The first failed launch installs zeta 2.0.0.
+        Updated,
+    }
+
+    fn zeta_adapter(pin: &str) -> String {
+        format!(
+            "[agent_integrations.acp.adapter]\nupstream_package = \"@acme/zeta\"\n\
+             upstream_pin = \"{pin}\"\npackage_dir = \"adapter\"\n"
+        )
     }
 
     struct ProxyRespawnRun {
@@ -5433,6 +5449,11 @@ exit 0
                             );
                             save_attested_test_record(&session_id.0, pid, config.generation);
                             control.alive(pid);
+                            if case == ProxyRespawn::Updated && launch == 1 {
+                                crate::session::test_support::install_zeta_acp_plugin(
+                                    &zeta_adapter("2.0.0"),
+                                );
+                            }
                             if case == ProxyRespawn::Cancelled {
                                 lock_recover(&lifecycle).begin_stop(
                                     &session_id.0,
@@ -5542,5 +5563,34 @@ exit 0
             let allowlist = spec.env_allowlist.clone().unwrap().join(",");
             assert_eq!([pin.as_str(), region, &allowlist], update);
         }
+    }
+
+    /// A plugin update that lands while the respawn's proxy fails gets a start of its own,
+    /// which runs without a neutral boot.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_failed_respawn_starts_the_updated_plugin_before_a_neutral_boot() {
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let outcomes = vec![Err(bad_proxy_hello()), Ok(())];
+        let run = respawn_runner("s-replaced", outcomes, ProxyRespawn::Updated, |config| {
+            crate::session::test_support::install_zeta_acp_plugin(&zeta_adapter("1.0.0"));
+            let registry = crate::acp::AgentRegistry::with_defaults();
+            let row = registry.resolved("zeta").cloned().unwrap();
+            (config.agent_key, config.tool) = ("zeta".into(), "zeta".into());
+            (config.spec, config.proxy) = (row.spec.clone(), row.proxy.clone());
+            config.admitted = Some(Box::new(row));
+        })
+        .await;
+        assert!(run.replacement);
+        let launches: Vec<_> = run
+            .configs
+            .iter()
+            .map(|config| {
+                let adapter = config.spec.plugin_adapter.as_ref().unwrap();
+                (adapter.upstream_pin.as_str(), config.proxy.is_some())
+            })
+            .collect();
+        assert_eq!(launches, [("1.0.0", true), ("2.0.0", true)]);
+        assert!(run.notices.is_empty(), "{:?}", run.notices);
     }
 }
