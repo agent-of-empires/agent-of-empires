@@ -1011,8 +1011,7 @@ impl App {
                                 if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
                                 #[cfg(debug_assertions)]
                                 if key.code == KeyCode::F(12) && std::env::var_os("AOE_E2E_INPUT_BARRIER").is_some() {
-                                    e2e_render_ack(false)?;
-                                    self.draw(terminal)?;
+                                    self.acknowledge_e2e_input(terminal)?;
                                     continue;
                                 }
                                 if self.handle_runtime_gate_key(key) {
@@ -2583,6 +2582,16 @@ pub(crate) fn e2e_render_ack(initial: bool) -> Result<()> {
 }
 
 impl App {
+    #[cfg(debug_assertions)]
+    fn acknowledge_e2e_input(&mut self, terminal: &mut Terminal<TuiBackend>) -> Result<()> {
+        // Clear stale readiness before the harness can observe the render marker.
+        if !self.home.runtime_settled() {
+            e2e_report_runtime(false);
+        }
+        e2e_render_ack(false)?;
+        self.draw(terminal)
+    }
+
     async fn handle_key(
         &mut self,
         key: KeyEvent,
@@ -2590,9 +2599,7 @@ impl App {
     ) -> Result<()> {
         #[cfg(debug_assertions)]
         if key.code == KeyCode::F(12) && std::env::var_os("AOE_E2E_INPUT_BARRIER").is_some() {
-            e2e_render_ack(false)?;
-            self.draw(terminal)?;
-            return Ok(());
+            return self.acknowledge_e2e_input(terminal);
         }
         // Some keys never reach Home, which ends it too.
         self.home.end_hover_preview();
