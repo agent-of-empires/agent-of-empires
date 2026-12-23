@@ -593,6 +593,7 @@ pub(super) const CITYHALL_MUTATION_DENY: &[(&str, &str)] = &[
     ("POST", "/api/sessions/{id}/acp/mode"),
     ("POST", "/api/sessions/{id}/acp/spawn"),
     ("POST", "/api/sessions/{id}/acp/restart"),
+    ("POST", "/api/sessions/{id}/acp/stop-worker"),
     ("POST", "/api/sessions/{id}/acp/switch-agent"),
     ("POST", "/api/sessions/{id}/acp/switch-provider"),
     // Global settings / ops / shared workspace ordering.
@@ -2006,6 +2007,7 @@ mod tests {
         ("POST", "/api/sessions/{id}/acp/prompt", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/acp/prompt/diff-comments", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/acp/restart", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/{id}/acp/stop-worker", Elevation::NotElevated, r#"{"timeout_secs":0}"#),
         (
             "POST",
             "/api/sessions/{id}/acp/scheduled-prompts",
