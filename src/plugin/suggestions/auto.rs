@@ -92,16 +92,6 @@ pub fn claim_auto_attempt(
     Ok((inserted > 0).then(|| conn.last_insert_rowid()))
 }
 
-/// Records the attempt before the create. `false` when the item was attempted before.
-pub fn claim_auto(
-    conn: &Connection,
-    profile: &str,
-    provider_id: &str,
-    item_id: &str,
-) -> rusqlite::Result<bool> {
-    Ok(claim_auto_attempt(conn, profile, provider_id, item_id)?.is_some())
-}
-
 /// Claims the attempt for `selected`, the suggestion the sweep saw, only while
 /// the store still holds that exact item and it is still a candidate. `None`
 /// when the occurrence changed, was dismissed or linked, or was attempted.
@@ -130,38 +120,6 @@ pub fn claim_auto_occurrence(
     let attempt = claim_auto_attempt(&tx, profile, &provider.id, &selected.id)?;
     tx.commit()?;
     Ok(attempt)
-}
-
-/// Keeps the ledger row and records why the create failed.
-pub fn fail_auto(
-    conn: &Connection,
-    profile: &str,
-    provider_id: &str,
-    item_id: &str,
-    reason: &str,
-) -> rusqlite::Result<()> {
-    conn.execute(
-        "UPDATE suggestion_auto_started SET failure = ?4
-         WHERE profile = ?1 AND provider_id = ?2 AND item_id = ?3",
-        params![profile, provider_id, item_id, reason],
-    )?;
-    Ok(())
-}
-
-/// Frees the attempt of an item no Session was made for, so a later pass may
-/// admit it again.
-pub fn release_auto(
-    conn: &Connection,
-    profile: &str,
-    provider_id: &str,
-    item_id: &str,
-) -> rusqlite::Result<()> {
-    conn.execute(
-        "DELETE FROM suggestion_auto_started
-         WHERE profile = ?1 AND provider_id = ?2 AND item_id = ?3",
-        params![profile, provider_id, item_id],
-    )?;
-    Ok(())
 }
 
 /// Keeps the attempt row and records why its create failed, by attempt id.
@@ -408,8 +366,12 @@ mod tests {
                 stale,
             ],
         );
-        assert!(claim_auto(&conn, "p", P, "tried").unwrap());
-        assert!(!claim_auto(&conn, "p", P, "tried").unwrap());
+        assert!(claim_auto_attempt(&conn, "p", P, "tried")
+            .unwrap()
+            .is_some());
+        assert!(claim_auto_attempt(&conn, "p", P, "tried")
+            .unwrap()
+            .is_none());
         conn.execute(
             "INSERT INTO suggestion_dismissals (profile, provider_id, item_id) VALUES ('p', ?1, 'dismissed')",
             [P],
@@ -471,7 +433,7 @@ mod tests {
         link("other-kind", "s-quiet", Some("quiet"));
         // A failure keeps its attempt, and the Session the user then starts by
         // hand is no auto start of this kind.
-        claim_auto(&conn, "p", P, "by-hand").unwrap();
+        claim_auto_attempt(&conn, "p", P, "by-hand").unwrap();
         link("by-hand", "s-hand", None);
         let sessions = auto_counted(&conn, "assigned");
         assert_eq!(sessions, ["s-auto".to_string()]);

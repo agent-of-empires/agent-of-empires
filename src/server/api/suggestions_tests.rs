@@ -1357,6 +1357,7 @@ async fn an_auto_start_holds_its_project_until_its_first_turn_begins() {
     for id in ["a", "b"] {
         f.seed_item(id, Some("acme/web"), "42");
     }
+    f.seed_item("being-created", Some("acme/web"), "43");
     let repo = f.repo.to_string_lossy().into_owned();
     f.call(
         Method::PUT,
@@ -1546,6 +1547,7 @@ async fn auto_start_keeps_attribution_while_the_session_inventory_is_degraded() 
     use crate::plugin::suggestions as store;
     let f = fixture();
     f.seed_item("a", Some("acme/web"), "42");
+    f.seed_item("started-before-the-reload", Some("acme/web"), "43");
     let repo = f.repo.to_string_lossy().into_owned();
     f.call(
         Method::PUT,

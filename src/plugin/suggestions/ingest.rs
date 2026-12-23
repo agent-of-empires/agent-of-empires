@@ -737,8 +737,8 @@ mod tests {
         let mut old = item("old", "assigned");
         old.source_url = "https://example.com/old-url".into();
         publish(&conn, "p", &[old.clone()]);
-        assert!(claim_auto(&conn, "p", P, "old").unwrap());
-        fail_auto(&conn, "p", P, "old", "boom").unwrap();
+        let attempt = claim_auto_attempt(&conn, "p", P, "old").unwrap().unwrap();
+        fail_auto_attempt(&conn, "p", P, attempt, "boom").unwrap();
         set_auto_skips(&conn, "p", P, &[("old".into(), "skip note".into())], true).unwrap();
         let origin = AutoOrigin {
             criterion: "assigned".into(),
@@ -806,7 +806,7 @@ mod tests {
             .as_deref(),
             Some("boom")
         );
-        assert!(!claim_auto(&conn, "p", P, "new").unwrap());
+        assert!(claim_auto_attempt(&conn, "p", P, "new").unwrap().is_none());
         assert_eq!(
             scalar::<String>(
                 &conn,
@@ -833,10 +833,14 @@ mod tests {
         let conn = store();
         let p = provider();
         publish(&conn, "p", &[item("old", "assigned")]);
-        assert!(claim_auto(&conn, "p", &p.id, "old").unwrap());
+        assert!(claim_auto_attempt(&conn, "p", &p.id, "old")
+            .unwrap()
+            .is_some());
 
         publish(&conn, "p", &[renamed("new", &["old"])]);
-        assert!(!claim_auto(&conn, "p", &p.id, "new").unwrap());
+        assert!(claim_auto_attempt(&conn, "p", &p.id, "new")
+            .unwrap()
+            .is_none());
         let candidates: Vec<_> = auto_candidates(&conn, "p", &p, "assigned")
             .unwrap()
             .into_iter()
@@ -851,11 +855,15 @@ mod tests {
         let p = provider();
         publish(&conn, "p", &[item("a", "assigned")]);
         assert!(set_dismissed(&conn, "p", &p, "a", true, DismissScope::Item, None).unwrap());
-        assert!(claim_auto(&conn, "p", &p.id, "a").unwrap());
+        assert!(claim_auto_attempt(&conn, "p", &p.id, "a")
+            .unwrap()
+            .is_some());
 
         publish(&conn, "p", &[item("a", "assigned")]);
         assert_eq!(snap(&conn, "p")["items"][0]["dismissed"], true);
-        assert!(!claim_auto(&conn, "p", &p.id, "a").unwrap());
+        assert!(claim_auto_attempt(&conn, "p", &p.id, "a")
+            .unwrap()
+            .is_none());
     }
 
     #[test]
@@ -892,9 +900,13 @@ mod tests {
         let conn = store();
         let p = provider();
         publish(&conn, "p", &[item("old", "assigned")]);
-        assert!(claim_auto(&conn, "p", &p.id, "old").unwrap());
+        assert!(claim_auto_attempt(&conn, "p", &p.id, "old")
+            .unwrap()
+            .is_some());
         publish(&conn, "p", &[]);
-        assert!(!claim_auto(&conn, "p", &p.id, "old").unwrap());
+        assert!(claim_auto_attempt(&conn, "p", &p.id, "old")
+            .unwrap()
+            .is_none());
 
         publish(&conn, "p", &[renamed("new", &["old"])]);
         assert!(auto_candidates(&conn, "p", &p, "assigned")
@@ -903,107 +915,58 @@ mod tests {
     }
 
     #[test]
-    fn occupied_destination_keeps_its_row_and_drops_the_previous_one() {
-        let conn = store();
-        let p = provider();
-        const P: &str = "acme.github";
-        publish(&conn, "p", &[item("a", "assigned"), item("b", "assigned")]);
-        assert!(set_dismissed(&conn, "p", &p, "a", true, DismissScope::Item, None).unwrap());
-        assert!(set_dismissed(&conn, "p", &p, "b", true, DismissScope::Item, None).unwrap());
-        assert!(claim_auto(&conn, "p", P, "a").unwrap());
-        assert!(claim_auto(&conn, "p", P, "b").unwrap());
-
-        publish(&conn, "p", &[renamed("b", &["a"])]);
-        assert_eq!(snap(&conn, "p")["items"][0]["dismissed"], true);
-        assert_eq!(
-            scalar::<i64>(
-                &conn,
-                "SELECT COUNT(*) FROM suggestion_dismissals WHERE item_id = 'b'"
-            ),
-            1
-        );
-        for id in ["a", "b"] {
+    fn a_rename_keeps_the_destination_row_and_moves_the_old_one_in_each_single_row_table() {
+        for (table, column) in [
+            ("suggestion_auto_started", "failure"),
+            ("suggestion_auto_skips", "note"),
+            ("suggestion_stale", "since"),
+        ] {
+            let conn = store();
+            let tx = conn.unchecked_transaction().unwrap();
+            let insert = |id: &str, value: &str| {
+                tx.execute(
+                    &format!(
+                        "INSERT INTO {table} (profile, provider_id, item_id, {column})
+                         VALUES ('p', 'acme.github', ?1, ?2)"
+                    ),
+                    params![id, value],
+                )
+                .unwrap();
+            };
+            let rows = || -> Vec<(String, String)> {
+                tx.prepare(&format!(
+                    "SELECT item_id, {column} FROM {table} ORDER BY item_id"
+                ))
+                .unwrap()
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+            };
+            let rename = |old: &str, new: &str| {
+                apply_item_renames(
+                    &tx,
+                    "p",
+                    "acme.github",
+                    &[(old.into(), new.into())],
+                    &HashMap::new(),
+                )
+                .unwrap();
+            };
+            insert("old", "old");
+            insert("new", "new");
+            rename("old", "new");
+            assert_eq!(rows(), [("new".to_string(), "new".to_string())], "{table}");
+            // A fresh row at the reused id is dropped, and later renames keep moving the row.
+            insert("old", "fresh");
+            rename("old", "new");
+            rename("new", "newer");
             assert_eq!(
-                scalar::<i64>(
-                    &conn,
-                    &format!("SELECT COUNT(*) FROM suggestion_dismissals WHERE item_id = '{id}'")
-                ),
-                i64::from(id == "b")
-            );
-            assert_eq!(
-                scalar::<i64>(
-                    &conn,
-                    &format!("SELECT COUNT(*) FROM suggestion_auto_started WHERE item_id = '{id}'")
-                ),
-                i64::from(id == "b")
+                rows(),
+                [("newer".to_string(), "new".to_string())],
+                "{table}"
             );
         }
-    }
-
-    #[test]
-    fn repeated_id_transitions_move_state_each_time() {
-        let conn = store();
-        const P: &str = "acme.github";
-        publish(&conn, "p", &[item("a", "assigned")]);
-        assert!(claim_auto(&conn, "p", P, "a").unwrap());
-
-        publish(&conn, "p", &[renamed("b", &["a"])]);
-        publish(&conn, "p", &[renamed("a", &["b"])]);
-        publish(&conn, "p", &[renamed("b", &["a"])]);
-        assert_eq!(
-            scalar::<String>(
-                &conn,
-                "SELECT item_id FROM suggestion_auto_started WHERE profile = 'p'"
-            ),
-            "b"
-        );
-        assert!(auto_candidates(&conn, "p", &provider(), "assigned")
-            .unwrap()
-            .is_empty());
-    }
-
-    #[test]
-    fn occupied_destination_still_moves_its_unrelated_attempt() {
-        let conn = store();
-        let p = provider();
-        const P: &str = "acme.github";
-        publish(&conn, "p", &[item("a", "assigned"), item("b", "assigned")]);
-        assert!(claim_auto(&conn, "p", P, "a").unwrap());
-        set_auto_skips(
-            &conn,
-            "p",
-            P,
-            &[("b".into(), "reached the cap".into())],
-            true,
-        )
-        .unwrap();
-
-        publish(&conn, "p", &[renamed("b", &["a"])]);
-        assert_eq!(
-            scalar::<i64>(
-                &conn,
-                "SELECT COUNT(*) FROM suggestion_auto_started WHERE item_id = 'a'"
-            ),
-            0
-        );
-        assert_eq!(
-            scalar::<i64>(
-                &conn,
-                "SELECT COUNT(*) FROM suggestion_auto_started WHERE item_id = 'b'"
-            ),
-            1
-        );
-        assert_eq!(
-            scalar::<i64>(
-                &conn,
-                "SELECT COUNT(*) FROM suggestion_auto_skips WHERE item_id = 'b'"
-            ),
-            1
-        );
-        assert!(auto_candidates(&conn, "p", &p, "assigned")
-            .unwrap()
-            .iter()
-            .all(|item| item.id != "b"));
     }
 
     #[test]
@@ -1012,7 +975,9 @@ mod tests {
         let p = provider();
         publish(&conn, "p", &[item("old", "assigned")]);
         assert!(set_dismissed(&conn, "p", &p, "old", true, DismissScope::Item, None).unwrap());
-        assert!(claim_auto(&conn, "p", &p.id, "old").unwrap());
+        assert!(claim_auto_attempt(&conn, "p", &p.id, "old")
+            .unwrap()
+            .is_some());
         set_source(&conn, "p", &p.id, "assigned", false).unwrap();
 
         assert_eq!(
@@ -1049,7 +1014,7 @@ mod tests {
         publish(&conn, "p", &[item("a", "assigned"), item("b", "assigned")]);
         for id in ["a", "b"] {
             assert!(set_dismissed(&conn, "p", &p, id, true, DismissScope::Item, None).unwrap());
-            assert!(claim_auto(&conn, "p", &p.id, id).unwrap());
+            assert!(claim_auto_attempt(&conn, "p", &p.id, id).unwrap().is_some());
         }
 
         publish(&conn, "p", &[renamed("c", &["a", "b"])]);
@@ -1085,32 +1050,6 @@ mod tests {
     }
 
     #[test]
-    fn applied_rename_does_not_move_state_of_a_reused_id() {
-        let conn = store();
-        let p = provider();
-        publish(&conn, "p", &[item("a", "assigned")]);
-        publish(&conn, "p", &[renamed("b", &["a"])]);
-        publish(&conn, "p", &[item("b", "assigned"), item("a", "assigned")]);
-        assert!(set_dismissed(&conn, "p", &p, "a", true, DismissScope::Item, None).unwrap());
-
-        publish(&conn, "p", &[renamed("b", &["a"]), item("a", "assigned")]);
-        assert_eq!(
-            scalar::<i64>(
-                &conn,
-                "SELECT COUNT(*) FROM suggestion_dismissals WHERE item_id = 'a'"
-            ),
-            1
-        );
-        assert_eq!(
-            scalar::<i64>(
-                &conn,
-                "SELECT COUNT(*) FROM suggestion_dismissals WHERE item_id = 'b'"
-            ),
-            0
-        );
-    }
-
-    #[test]
     fn a_previous_id_that_is_still_published_is_skipped() {
         let conn = store();
         let p = provider();
@@ -1139,11 +1078,11 @@ mod tests {
         let conn = store();
         const P: &str = "acme.github";
         publish(&conn, "p", &[item("a", "assigned"), item("b", "assigned")]);
-        assert!(claim_auto(&conn, "p", P, "b").unwrap());
+        assert!(claim_auto_attempt(&conn, "p", P, "b").unwrap().is_some());
 
         publish(&conn, "p", &[renamed("a", &["b"]), renamed("b", &["a"])]);
-        assert!(!claim_auto(&conn, "p", P, "b").unwrap());
-        assert!(claim_auto(&conn, "p", P, "a").unwrap());
+        assert!(claim_auto_attempt(&conn, "p", P, "b").unwrap().is_none());
+        assert!(claim_auto_attempt(&conn, "p", P, "a").unwrap().is_some());
     }
 
     #[test]
@@ -1315,7 +1254,7 @@ mod tests {
         let conn = store();
         const P: &str = "acme.github";
         publish(&conn, "p", &[item("a", "assigned"), item("b", "assigned")]);
-        assert!(claim_auto(&conn, "p", P, "a").unwrap());
+        assert!(claim_auto_attempt(&conn, "p", P, "a").unwrap().is_some());
         publish(&conn, "p", &[renamed("b", &["a"])]);
         assert_eq!(
             scalar::<i64>(
@@ -1327,7 +1266,7 @@ mod tests {
 
         // A fresh item reuses a and starts; repeating the rename keeps b's row
         // and drops the one at a.
-        assert!(claim_auto(&conn, "p", P, "a").unwrap());
+        assert!(claim_auto_attempt(&conn, "p", P, "a").unwrap().is_some());
         publish(&conn, "p", &[renamed("b", &["a"])]);
         assert_eq!(
             scalar::<i64>(
