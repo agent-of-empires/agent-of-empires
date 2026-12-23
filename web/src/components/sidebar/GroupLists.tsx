@@ -78,6 +78,7 @@ export function GroupHeader({
   dragHandle,
   rows,
   hiddenIn,
+  scope = "",
 }: {
   ctx: ListContext;
   full: SidebarGroup;
@@ -89,7 +90,11 @@ export function GroupHeader({
   dragHandle?: DragHandleProps;
   /** Id of the `GroupRows` this header controls. */
   rows: string;
+  /** The Repository a nested Group header sits under; empty in Groups. */
+  scope?: string;
 }) {
+  // The compact rail can't fit the name field beside its parent, so Rename waits for the wider sidebar.
+  const compact = useSidebarCompact();
   const expanded = ctx.hasFilter || !full.collapsed;
   const locked = ctx.readOnly || ctx.offline;
   const hidden = hiddenIn !== undefined;
@@ -115,7 +120,10 @@ export function GroupHeader({
       onToggleHidden={
         locked || !path ? undefined : () => ctx.onHideGroup(path, hiddenIn ?? profilesToHide(full), !hidden)
       }
-      onRename={locked || !path || hidden || !ctx.onRenameGroup ? undefined : (to) => ctx.onRenameGroup!(path, to)}
+      onRename={
+        locked || compact || !path || hidden || !ctx.onRenameGroup ? undefined : (to) => ctx.onRenameGroup!(path, to)
+      }
+      scope={scope}
       onClick={() => !ctx.hasFilter && onToggle()}
       onArchiveAll={locked ? undefined : () => ctx.onArchiveGroup(group)}
       onPin={locked || !pinnable ? undefined : ctx.onPinProject}
@@ -375,6 +383,7 @@ export function NestedGroupList({
                             onToggle={() => onToggleSubgroup(repo.id, groupPath)}
                             dragHandle={drag.groupHeadersDisabled ? undefined : handle}
                             rows={rows}
+                            scope={repo.id}
                           />
                           <GroupRows id={rows}>
                             {(ctx.hasFilter || !sg.collapsed) && <SortableRows ctx={ctx} group={sg} drag={drag} />}

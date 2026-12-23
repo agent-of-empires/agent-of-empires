@@ -44,51 +44,81 @@ export interface GroupFlagMove {
   clearNew: boolean;
 }
 
-/** Whether a profile has the Group `path` among these Sessions' Groups and their parents. */
-export function groupPathTaken(sessions: readonly SessionResponse[]): (profile: string, path: string) => boolean {
+/** Whether a profile has the Group `path` among these Sessions' Groups, its hidden Groups (empty ones too), and their
+ *  parents. */
+export function groupPathTaken(
+  sessions: readonly SessionResponse[],
+  hiddenGroups: Readonly<Record<string, readonly string[]>> = {},
+): (profile: string, path: string) => boolean {
   const taken = new Set<string>();
-  for (const s of sessions) {
-    const parts = normalizeGroupPath(s.group_path).split("/");
-    for (let i = 1; i <= parts.length; i++) taken.add(`${s.profile}\n${parts.slice(0, i).join("/")}`);
-  }
+  const add = (profile: string, path: string) => {
+    const parts = path.split("/");
+    for (let i = 1; i <= parts.length; i++) taken.add(`${profile}\n${parts.slice(0, i).join("/")}`);
+  };
+  for (const s of sessions) add(s.profile, normalizeGroupPath(s.group_path));
+  for (const [profile, paths] of Object.entries(hiddenGroups)) for (const path of paths) add(profile, path);
   return (profile, path) => taken.has(`${profile}\n${path}`);
 }
 
+/** A rename's outcome: `refusal` keeps the field open when nothing moved; `notice` reports a rename that moved, or may
+ *  have moved, only some profiles, which the sidebar shows after the field is gone. */
+export interface RenameOutcome {
+  refusal: string | null;
+  notice: string | null;
+  moved: boolean;
+}
+
+const inProfiles = (names: readonly string[]) =>
+  `the ${names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names.at(-1)} profiles` : `${names[0]} profile`}`;
+
+/** Whether a profile's write moved its Sessions, read back from the Daemon: each at its moved path, each where it
+ *  was, or neither (missing, elsewhere, mixed, or no list in time). */
+async function readBack(ids: Map<string, string>, from: string, to: string): Promise<"moved" | "stayed" | "unknown"> {
+  const now = await fetchSessions(AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS));
+  if (!now) return "unknown";
+  const at = new Map(now.sessions.map((s) => [s.id, normalizeGroupPath(s.group_path)]));
+  const where = [...ids].map(([id, was]) => ({ was, now: at.get(id) }));
+  if (where.every((w) => w.now === movedPath(w.was, from, to))) return "moved";
+  return where.every((w) => w.now === w.was) ? "stayed" : "unknown";
+}
+
 /**
- * Renames `from` to `to` in each profile in turn: `refusal` is null once every one has, and `moved` says whether any
- * did. A name the sidebar already shows in any of them is refused before anything is sent, so the Group isn't left
- * split; a later refusal names which profiles were renamed, not renamed and not tried.
+ * Renames `from` to `to` in each profile with a Session in it or under it, in turn. A name the sidebar already shows
+ * in any of them is refused before anything is sent, so the Group isn't left split. A write with no answer or a server
+ * error is read back by its Sessions' ids before going on.
  */
 export async function renameGroupInProfiles(
   from: string,
   to: string,
-  profiles: readonly string[],
+  sessions: readonly SessionResponse[],
   taken: (profile: string, path: string) => boolean,
-): Promise<{ refusal: string | null; moved: boolean }> {
-  const order = [...new Set(profiles)].sort();
-  if (order.some((profile) => taken(profile, to))) return { refusal: NAME_TAKEN, moved: false };
+): Promise<RenameOutcome> {
+  const ids = new Map<string, Map<string, string>>();
+  for (const s of sessions) {
+    const was = normalizeGroupPath(s.group_path);
+    if (movedPath(was, from, to) === null) continue;
+    if (!ids.has(s.profile)) ids.set(s.profile, new Map());
+    ids.get(s.profile)!.set(s.id, was);
+  }
+  const order = [...ids.keys()].sort();
+  if (order.some((profile) => taken(profile, to))) return { refusal: NAME_TAKEN, notice: null, moved: false };
   for (const [i, profile] of order.entries()) {
     const result = await renameGroup(profile, from, to);
     if (result.ok) continue;
+    // With no answer or a server error the Daemon may have committed, so the Sessions say whether this profile moved.
+    const back = result.status === 0 || result.status >= 500 ? await readBack(ids.get(profile)!, from, to) : "stayed";
+    if (back === "moved") continue;
     const done = order.slice(0, i);
-    let failed = [profile];
-    // With no answer or a server error the Daemon may have committed, so its paths say whether this profile moved.
-    // A list that doesn't come in time counts as not renamed.
-    if (result.status === 0 || result.status >= 500) {
-      const now = await fetchSessions(AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS));
-      if (now && !profilesUnder(now.sessions, from).includes(profile)) {
-        done.push(profile);
-        failed = [];
-      }
-    }
     const rest = order.slice(i + 1);
-    if (failed.length === 0 && rest.length === 0) return { refusal: null, moved: true };
     const reason = renameRefusal(result);
-    if (done.length === 0) return { refusal: reason, moved: false };
-    const parts = [`Renamed in ${done.join(", ")}`];
-    if (failed.length) parts.push(`not in ${failed.join(", ")}`);
-    if (rest.length) parts.push(`not tried in ${rest.join(", ")}`);
-    return { refusal: `${parts.join(", ")}. ${reason}`, moved: true };
+    if (done.length === 0 && back === "stayed") return { refusal: reason, notice: null, moved: false };
+    const said = [done.length ? `${from} was renamed to ${to} only in part.` : `${from} may not be renamed to ${to}.`];
+    if (done.length) said.push(`Renamed in ${inProfiles(done)}.`);
+    if (back === "stayed") said.push(`Not renamed in ${inProfiles([profile])}: ${reason}`);
+    else said.push(`Couldn't confirm the rename in ${inProfiles([profile])}; check its Groups there.`);
+    if (rest.length) said.push(`Not tried in ${inProfiles(rest)}.`);
+    if (back === "stayed" || rest.length) said.push(`Rename ${from} again to finish.`);
+    return { refusal: null, notice: said.join(" "), moved: done.length > 0 };
   }
-  return { refusal: null, moved: true };
+  return { refusal: null, notice: null, moved: true };
 }
