@@ -1627,6 +1627,7 @@ pub fn prepend_transcript_rows(rows: &mut Vec<TranscriptRow>, older: Vec<Transcr
             prev_tool.tool_presentation.as_ref(),
             start.tool_presentation.as_ref(),
         );
+        merged.output_redacted = prev_tool.output_redacted;
         let mut row = prev.clone();
         row.text = merged.name.clone();
         row.at = merged.started_at;
@@ -1664,11 +1665,15 @@ fn merge_into(prev: &TranscriptRow, incoming: TranscriptRow) -> TranscriptRow {
         if let (Some(prev_tool), Some(inc_tool)) = (prev.tool.as_ref(), incoming.tool.as_ref()) {
             // A synthesized start has neither the name nor the start time.
             let mut inc_tool = inc_tool.clone();
-            if inc_tool.name == PLACEHOLDER_TOOL_NAME {
+            let placeholder = inc_tool.name == PLACEHOLDER_TOOL_NAME;
+            if placeholder {
                 inc_tool.name.clear();
                 inc_tool.started_at = prev_tool.started_at;
             }
-            let merged = merge_tool_start(prev_tool, &inc_tool);
+            let mut merged = merge_tool_start(prev_tool, &inc_tool);
+            if placeholder {
+                merged.output_redacted = prev_tool.output_redacted;
+            }
             let mut row = prev.clone();
             row.text = merged.name.clone();
             row.at = merged.started_at;
@@ -3227,6 +3232,11 @@ mod tests {
         let mut rows = page([(3, completed("t", false, "out"))]);
         assert_eq!(tool_of_rows(&rows, "start-t").name, "tool call");
         assert!(tool_of_rows(&rows, "start-t").started_at > at(100));
+        rows.iter_mut()
+            .find(|r| r.id == "start-t")
+            .and_then(|r| r.tool.as_mut())
+            .unwrap()
+            .output_redacted = true;
 
         prepend_transcript_rows(&mut rows, older);
 
@@ -3237,6 +3247,7 @@ mod tests {
             ("Bash", r#"{"command":"ls"}"#)
         );
         assert_eq!(card.started_at, at(100), "the real start time wins");
+        assert!(card.output_redacted, "the newer start's marker wins");
         assert_eq!(rows[1].at, at(100));
     }
 

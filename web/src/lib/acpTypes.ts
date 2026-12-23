@@ -1223,10 +1223,7 @@ export function labelFailedHandoff(rows: ActivityRow[], { row_id, failure }: Fai
 
 export function transcriptRowToActivity(row: TranscriptRow, sessionId: string): ActivityRow {
   const tool: ToolCall | undefined = row.tool
-    ? {
-        ...row.tool,
-        raw_name: row.tool.raw_name ?? row.tool.name,
-      }
+    ? { ...row.tool, raw_name: row.tool.raw_name ?? row.tool.name }
     : undefined;
   const attachments =
     row.attachments && row.attachments.length > 0
@@ -2335,6 +2332,8 @@ export function mergePrependedActivity(olderRows: ActivityRow[], tailRows: Activ
     const existing = tail[idx];
     if (existing && existing.kind === "tool_start" && existing.tool && row.tool) {
       const merged = mergeToolStart(existing.tool, row.tool);
+      // The tail is the newer start; the older page's must not clear its marker.
+      merged.output_redacted = existing.tool.output_redacted;
       // The placeholder carried the completion time, which would zero the duration.
       if (row.tool.started_at) merged.started_at = row.tool.started_at;
       tail = tail.slice();
