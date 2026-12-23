@@ -992,7 +992,8 @@ pub(crate) struct UnstoredSessionChange {
     profile: String,
     generation: u64,
     changes: Vec<AcpSessionChange>,
-    /// An assignment observed behind `changes`, observed again in full once they land.
+    /// An assignment observed behind `changes`, observed again in full once they land and
+    /// kept until its own write lands or proves superseded.
     assignment: Option<QueuedAssignment>,
 }
 
@@ -1122,15 +1123,20 @@ pub(crate) async fn drain_unstored_session_changes(state: &Arc<AppState>, id: &s
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         match kept.get(id) {
-            Some(entry) if entry.changes.is_empty() => {
-                kept.remove(id).and_then(|entry| entry.assignment)
-            }
+            Some(entry) if entry.changes.is_empty() => kept.remove(id),
             _ => None,
         }
     };
-    if let Some((frame, assigned_id, from_replay)) = queued {
+    if let Some(UnstoredSessionChange {
+        profile,
+        generation,
+        assignment: Some((frame, assigned_id, from_replay)),
+        ..
+    }) = queued
+    {
+        let behind = Some((profile, generation));
         if let Some((profile, at)) =
-            persist_assigned_held(state, &frame, assigned_id, from_replay).await
+            persist_assignment(state, &frame, assigned_id, from_replay, behind).await
         {
             persist_last_idle_at(state.file_watch.clone(), id.to_owned(), profile, at).await;
         }
@@ -1284,6 +1290,24 @@ async fn persist_assigned_held(
     assigned_id: String,
     from_replay: bool,
 ) -> Option<(String, crate::time::Timestamp)> {
+    let behind = state
+        .unstored_session_changes
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&frame.session_id)
+        .map(|entry| (entry.profile.clone(), entry.generation));
+    persist_assignment(state, frame, assigned_id, from_replay, behind).await
+}
+
+/// Behind a change kept for the row's `(profile, generation)`, a write the store refuses
+/// queues the assignment again; one proven superseded is dropped.
+async fn persist_assignment(
+    state: &Arc<AppState>,
+    frame: &crate::acp::protocol::AcpBroadcastFrame,
+    assigned_id: String,
+    from_replay: bool,
+    behind: Option<(String, u64)>,
+) -> Option<(String, crate::time::Timestamp)> {
     use crate::session::SessionStore;
 
     if frame.worker_generation.is_some_and(|issued| {
@@ -1302,15 +1326,28 @@ async fn persist_assigned_held(
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = kept.get_mut(&frame.session_id) {
+            if entry
+                .assignment
+                .as_ref()
+                .is_some_and(|(queued, ..)| queued.seq > frame.seq)
+            {
+                // A stale replay never replaces a newer observation.
+                return None;
+            }
             if !entry.changes.is_empty() {
                 // The retry observes it again in full once they land.
                 entry.assignment = Some((frame.clone(), assigned_id, from_replay));
                 return None;
             }
-            // This later observation supersedes the queued one.
             kept.remove(&frame.session_id);
         }
     }
+    let requeue = behind.map(|(profile, generation)| UnstoredSessionChange {
+        profile,
+        generation,
+        changes: Vec::new(),
+        assignment: Some((frame.clone(), assigned_id.clone(), from_replay)),
+    });
     let (profile, generation, conversation, previous_id, cached_status) = {
         let rows = state.instances.read().await;
         let row = rows.iter().find(|row| row.id == frame.session_id)?;
@@ -1506,19 +1543,28 @@ async fn persist_assigned_held(
         },
     )
     .await;
-    match saved {
-        Ok(Ok(idle)) => idle,
-        Ok(Err(error)) => {
-            tracing::warn!(target: "acp.event_listener",
-                session = %frame.session_id, "save after acp_session_id update: {error}");
-            None
+    let error = match saved {
+        Ok(Ok(idle)) => return idle,
+        Ok(Err(error))
+            if error.is::<crate::session::LifecycleReservationError>()
+                || error.is::<crate::session::SessionGone>() =>
+        {
+            return None;
         }
-        Err(error) => {
-            tracing::warn!(target: "acp.event_listener",
-                session = %frame.session_id, "spawn_blocking join error during acp_session_id save: {error}");
-            None
-        }
+        Ok(Err(error)) => error,
+        Err(error) => error.into(),
+    };
+    tracing::warn!(target: "acp.event_listener",
+        session = %frame.session_id, queued = requeue.is_some(), "save after acp_session_id update: {error:#}");
+    if let Some(requeue) = requeue {
+        state
+            .unstored_session_changes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(frame.session_id.clone())
+            .or_insert(requeue);
     }
+    None
 }
 
 /// Tally a resolved approval for the opt-in telemetry snapshot.
@@ -3680,6 +3726,75 @@ mod tests {
         }
     }
 
+    /// A Starting fork row on a live worker whose clear the store refused while canonical
+    /// health is degraded, with the worker's epoch.
+    async fn refused_clear_behind_a_worker() -> (Arc<AppState>, String, u64) {
+        let mut row = Instance::new("fork", "/tmp");
+        row.view = crate::session::View::Structured;
+        row.status = Status::Starting;
+        row.acp_session_id = Some("old".into());
+        row.fork_pending = Some("parent".into());
+        let (id, generation) = (row.id.clone(), row.lifecycle_generation);
+        let state = test_support::build_native_test_app_state(vec![row]).await;
+        let supervisor = &state.acp_supervisor;
+        let epoch = supervisor
+            .test_insert_worker_with_native_handoff(&id, "new", None)
+            .await;
+        let expected = state.instances.read().await[0].clone();
+        let (store, ()) = crate::server::session_store::NativeSessionStore::open_for_launch(
+            state.clone(),
+            &expected,
+            (),
+        )
+        .await
+        .unwrap();
+        supervisor.current_lease(&id).unwrap().set_admission(Some(
+            crate::acp::supervisor::LaunchAdmission {
+                store,
+                generation,
+                namespace: Some(state.profile_namespace.clone()),
+            },
+        ));
+        let attempt = RetryAttempt {
+            attempt: 1,
+            watermark: 0,
+            epoch: Some(epoch),
+            origin: RetryOrigin::Error,
+            rolled_back: false,
+        };
+        state
+            .retry_starting
+            .lock()
+            .unwrap()
+            .insert(id.clone(), attempt);
+        *state.canonical_health.write().await = crate::daemon::RuntimeHealth::Degraded {
+            code: crate::daemon::ReloadFailureCode::ProfileData,
+            profiles: vec!["default".into()],
+        };
+        let (owner, wanted) = (state.clone(), id.clone());
+        let refused = tokio::task::spawn_blocking(move || {
+            let cleared = Some(AcpSessionChange::Cleared);
+            persist_or_keep(&owner, "default".into(), &wanted, generation, cleared)
+        })
+        .await
+        .unwrap();
+        assert!(refused.is_err());
+        (state, id, epoch)
+    }
+
+    fn assigned(id: &str, seq: u64, acp: &str, epoch: u64) -> AcpBroadcastFrame {
+        AcpBroadcastFrame {
+            session_id: id.to_owned(),
+            seq,
+            event: Arc::new(crate::acp::state::Event::AcpSessionAssigned {
+                acp_session_id: acp.into(),
+            }),
+            worker_generation: Some(epoch),
+            sidebar_status: Some(Status::Idle),
+            recorded_at: None,
+        }
+    }
+
     /// A clear the store refuses is kept and lands on the reconciler's retry; an assignment
     /// observed while it waited then commits in full, unless its worker was replaced.
     #[tokio::test]
@@ -3687,66 +3802,9 @@ mod tests {
     async fn a_refused_clear_lands_on_the_retry() {
         for superseded in [false, true] {
             let _home = crate::session::test_support::isolate_app_dir();
-            let mut row = Instance::new("fork", "/tmp");
-            row.view = crate::session::View::Structured;
-            row.status = Status::Starting;
-            row.acp_session_id = Some("old".into());
-            row.fork_pending = Some("parent".into());
-            let (id, generation) = (row.id.clone(), row.lifecycle_generation);
-            let state = test_support::build_native_test_app_state(vec![row]).await;
+            let (state, id, epoch) = refused_clear_behind_a_worker().await;
             let supervisor = &state.acp_supervisor;
-            let epoch = supervisor
-                .test_insert_worker_with_native_handoff(&id, "new", None)
-                .await;
-            let expected = state.instances.read().await[0].clone();
-            let (store, ()) = crate::server::session_store::NativeSessionStore::open_for_launch(
-                state.clone(),
-                &expected,
-                (),
-            )
-            .await
-            .unwrap();
-            supervisor.current_lease(&id).unwrap().set_admission(Some(
-                crate::acp::supervisor::LaunchAdmission {
-                    store,
-                    generation,
-                    namespace: Some(state.profile_namespace.clone()),
-                },
-            ));
-            let attempt = RetryAttempt {
-                attempt: 1,
-                watermark: 0,
-                epoch: Some(epoch),
-                origin: RetryOrigin::Error,
-                rolled_back: false,
-            };
-            state
-                .retry_starting
-                .lock()
-                .unwrap()
-                .insert(id.clone(), attempt);
-            *state.canonical_health.write().await = crate::daemon::RuntimeHealth::Degraded {
-                code: crate::daemon::ReloadFailureCode::ProfileData,
-                profiles: vec!["default".into()],
-            };
-            let (owner, wanted) = (state.clone(), id.clone());
-            let refused = tokio::task::spawn_blocking(move || {
-                let cleared = Some(AcpSessionChange::Cleared);
-                persist_or_keep(&owner, "default".into(), &wanted, generation, cleared)
-            })
-            .await
-            .unwrap();
-            assert!(refused.is_err());
-            let frame = AcpBroadcastFrame {
-                session_id: id.clone(),
-                seq: 1,
-                event: Arc::new(crate::acp::state::Event::AcpSessionAssigned {
-                    acp_session_id: "new".into(),
-                }),
-                worker_generation: Some(epoch),
-                sidebar_status: Some(Status::Idle),
-                recorded_at: None,
-            };
+            let frame = assigned(&id, 1, "new", epoch);
             persist_assigned_observation(&state, &frame, "new".into(), false).await;
             assert_eq!(state.instances.read().await[0].status, Status::Starting);
             if superseded {
@@ -3771,6 +3829,41 @@ mod tests {
             );
             assert!(state.unstored_session_changes.lock().unwrap().is_empty());
         }
+    }
+
+    /// A queued assignment survives its own refused write after the clear lands, a stale
+    /// replay never replaces it, and the next retry applies it.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_queued_assignment_outlives_its_refused_write() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let (state, id, epoch) = refused_clear_behind_a_worker().await;
+        let observe = |seq, acp: &'static str, from_replay| {
+            let (state, frame) = (state.clone(), assigned(&id, seq, acp, epoch));
+            async move { persist_assigned_observation(&state, &frame, acp.into(), from_replay).await }
+        };
+        let queued = || {
+            let kept = state.unstored_session_changes.lock().unwrap();
+            let entry = kept.get(&id)?;
+            let (frame, acp, _) = entry.assignment.as_ref()?;
+            Some((frame.seq, acp.clone(), entry.changes.len()))
+        };
+        observe(2, "new", false).await;
+        observe(1, "stale", true).await;
+        assert_eq!(queued(), Some((2, "new".into(), 1)));
+
+        let degraded = state.canonical_health.read().await.clone();
+        *state.canonical_health.write().await = crate::daemon::RuntimeHealth::Healthy;
+        assert!(!flush_unstored_session_changes(&state, &id).await);
+        *state.canonical_health.write().await = degraded;
+        assert!(!drain_unstored_session_changes(&state, &id).await);
+        assert_eq!(queued(), Some((2, "new".into(), 0)));
+
+        *state.canonical_health.write().await = crate::daemon::RuntimeHealth::Healthy;
+        retry_unstored_session_changes(&state).await;
+        let disk = test_support::load_instances_from_disk_for_test("default");
+        assert_eq!(disk[0].acp_session_id.as_deref(), Some("new"));
+        assert!(state.unstored_session_changes.lock().unwrap().is_empty());
     }
 
     // Applying Cleared must null the stored id and force a clean restart by
