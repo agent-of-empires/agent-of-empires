@@ -649,6 +649,7 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
                     rows: std::num::NonZeroU16::new(rows)?,
                 })
             }),
+            ..Default::default()
         };
         Some(await_launch(
             async { Ok(client.ensure_agent(&row.id, &request, &epoch).await?) },

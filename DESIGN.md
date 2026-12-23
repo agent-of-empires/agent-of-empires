@@ -157,5 +157,17 @@ content. It is denser and quieter than the marketing site.
   chevron opens a menu of its panes). An open toggle is tinted with the brand
   accent, not filled; tooltips name the action and its shortcut.
 
+### Settings pages
+
+Copy rules for Settings labels, options and descriptions. Boards:
+https://claude.ai/artifact/3Kep53fo4FFENNU5kS6VER
+
+1. Labels are short and positive, and don't repeat the section heading:
+   "Prefer Cloudflare", not "Skip Tailscale".
+2. A dropdown never shows raw config values, and option labels are the words
+   the description uses.
+3. Descriptions say what the setting does for you. No environment variables,
+   CLI flags or `config.toml` quoting; the docs keep them.
+
 If a visual change requires an exception, update this document with the new
 rule as part of the change.

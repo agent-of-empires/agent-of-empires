@@ -1957,7 +1957,7 @@ impl RunnerProcessGuard {
         };
         if !root_attested && anchor.is_none() {
             anyhow::ensure!(
-                !runner_group_executing(self.pid)?,
+                !runner_group_has_survivor(self.pid)?,
                 "runner group ownership is unattested; retain evidence until external settlement"
             );
             return Ok(());
@@ -3207,6 +3207,19 @@ pub(crate) mod tree_stop_test_hook {
         fn drop(&mut self) {
             *HOOK.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
+    }
+}
+
+/// Whether the group has a member that is not already exiting.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn runner_group_has_survivor(pid: u32) -> anyhow::Result<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::runner_group_executing(pid)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::runner_group_has_survivor(pid)
     }
 }
 
