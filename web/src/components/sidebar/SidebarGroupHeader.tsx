@@ -235,7 +235,7 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
                     className={`shrink-0 rounded-full px-1.5 text-[11px] md:text-meta tabular-nums ${
                       waitingCount > 0
                         ? "bg-status-waiting/15 text-status-waiting-text"
-                        : "bg-status-unread/15 text-status-unread-text"
+                        : "bg-status-unread/10 text-status-unread-text"
                     } ${
                       compact
                         ? "min-w-[1.25rem] font-semibold leading-[1.25rem] text-center"
