@@ -1455,7 +1455,9 @@ pub async fn apply_cityhall_bundle(
         }
     };
     if bundle.plugins.is_empty() {
+        let writing = state.acp_supervisor.mcp_write();
         let applied = tokio::task::spawn_blocking(move || {
+            let _writing = writing;
             crate::session::cityhall_bundle::apply_base(&bundle)
         })
         .await;
