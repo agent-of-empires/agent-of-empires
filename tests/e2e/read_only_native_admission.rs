@@ -136,6 +136,8 @@ done
     wait_for_receipt(expected);
     tmux(&h, &["detach-client", "-s", &session]);
     h.wait_for_terminal_resume(resume);
+    // Regaining the terminal does not confirm the daemon's access write.
+    h.wait_for_processed_mutations();
     assert!(clients(&h).is_empty());
     assert_eq!(panes(&h), before);
 
