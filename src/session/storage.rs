@@ -322,6 +322,16 @@ fn create_anchored_temp(
     content: &[u8],
     mode: nix::sys::stat::Mode,
 ) -> Result<(String, fs::File)> {
+    create_anchored_temp_from(dir, file_name, &mut &content[..], mode)
+}
+
+/// [`create_anchored_temp`] filled from `content`, streamed.
+fn create_anchored_temp_from(
+    dir: &std::os::fd::OwnedFd,
+    file_name: &std::ffi::OsStr,
+    content: &mut dyn std::io::Read,
+    mode: nix::sys::stat::Mode,
+) -> Result<(String, fs::File)> {
     use nix::fcntl::{openat, OFlag};
     use nix::sys::stat::fchmod;
     use nix::unistd::{unlinkat, UnlinkatFlags};
@@ -339,7 +349,7 @@ fn create_anchored_temp(
     )?;
     let mut file = fs::File::from(tmp);
     let written = (|| -> Result<()> {
-        file.write_all(content)?;
+        std::io::copy(content, &mut file)?;
         fchmod(&file, mode)?;
         file.sync_all()?;
         Ok(())
@@ -496,11 +506,11 @@ fn edit_file_no_follow_with(
     // names it with those bytes.
     let mut publish = |dir: &std::os::fd::OwnedFd,
                        name: &std::ffi::OsString,
-                       content: Vec<u8>,
+                       content: &mut dyn Read,
                        mode: Mode,
                        expected: &Held|
-     -> Result<Option<Held>> {
-        let (tmp_name, tmp) = create_anchored_temp(dir, name, &content, mode)?;
+     -> Result<Option<fs::File>> {
+        let (tmp_name, tmp) = create_anchored_temp_from(dir, name, content, mode)?;
         let named = fstatat(dir, name.as_os_str(), AtFlags::AT_SYMLINK_NOFOLLOW)
             .is_ok_and(|stat| stat.st_dev == expected.device && stat.st_ino == expected.inode);
         if !named || !unchanged(expected) {
@@ -512,13 +522,7 @@ fn edit_file_no_follow_with(
             let _ = unlinkat(dir, tmp_name.as_str(), UnlinkatFlags::NoRemoveDir);
             return Err(e.into());
         }
-        let stat = fstat(&tmp)?;
-        Ok(Some(Held {
-            file: tmp,
-            device: stat.st_dev,
-            inode: stat.st_ino,
-            bytes: content,
-        }))
+        Ok(Some(tmp))
     };
 
     let Some((mut dir, name, mut source)) = open()? else {
@@ -529,11 +533,10 @@ fn edit_file_no_follow_with(
     for _ in 0..EDIT_ATTEMPTS {
         let stale = occupant.is_some();
         if source.bytes.len() as u64 > max {
-            return Ok(if stale {
-                Edited::Contended
-            } else {
-                Edited::Oversized
-            });
+            if stale {
+                break;
+            }
+            return Ok(Edited::Oversized);
         }
         let content = match edit(&source.bytes) {
             Ok(Some(content)) => content,
@@ -544,10 +547,10 @@ fn edit_file_no_follow_with(
             Err(e) => return Err(e),
         };
         let mode = Mode::from_bits_truncate((source.file.metadata()?.mode() & 0o777) as _);
-        let Some(published) = publish(
+        let Some(tmp) = publish(
             &dir,
             &name,
-            content,
+            &mut &content[..],
             mode,
             occupant.as_ref().unwrap_or(&source),
         )?
@@ -557,6 +560,13 @@ fn edit_file_no_follow_with(
             };
             (dir, source, occupant) = (reopened_dir, reopened, None);
             continue;
+        };
+        let stat = fstat(&tmp)?;
+        let published = Held {
+            file: tmp,
+            device: stat.st_dev,
+            inode: stat.st_ino,
+            bytes: content,
         };
         // The file just replaced first, then the source when that was a stale publish.
         let changed = match occupant.take() {
@@ -571,11 +581,13 @@ fn edit_file_no_follow_with(
         (source, occupant) = (changed, Some(published));
     }
     // The last publish is stale: the file it replaced held newer bytes. Put
-    // them back unedited, so the update survives and a later seed edits it
-    // again; when even that file changed, the active one is newer still.
+    // them back unedited, streamed whatever their size, so the update survives
+    // and a later seed edits it again; when even that file changed, the active
+    // one is newer still.
     if let Some(stale) = occupant {
         let mode = Mode::from_bits_truncate((source.file.metadata()?.mode() & 0o777) as _);
-        publish(&dir, &name, source.bytes.clone(), mode, &stale)?;
+        source.file.seek(std::io::SeekFrom::Start(0))?;
+        publish(&dir, &name, &mut &source.file, mode, &stale)?;
     }
     Ok(Edited::Contended)
 }
@@ -5512,6 +5524,48 @@ mod tests {
         .unwrap();
         assert_eq!(edited, Edited::Contended);
         assert_eq!(fs::read_to_string(&path).unwrap(), last);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn edit_file_no_follow_keeps_an_oversized_write_whole() {
+        for oversized_attempt in [2, 3] {
+            let tmp = tempdir().unwrap();
+            let path = tmp.path().join("x.json");
+            fs::write(&path, r#"{"path":"/host/a"}"#).unwrap();
+            let big = format!(r#"{{"path":"/host/a","pad":"{}"}}"#, "x".repeat(2000));
+            let mut attempt = 0;
+            let edited = edit_file_no_follow_with(
+                tmp.path(),
+                Path::new("x.json"),
+                1024,
+                |bytes| {
+                    Ok(Some(
+                        std::str::from_utf8(bytes)?
+                            .replace("/host", "/root")
+                            .into_bytes(),
+                    ))
+                },
+                || {
+                    attempt += 1;
+                    let update = if attempt == oversized_attempt {
+                        &big
+                    } else {
+                        r#"{"path":"/host/a","n":1}"#
+                    };
+                    if attempt <= oversized_attempt {
+                        fs::write(&path, update).unwrap();
+                    }
+                },
+            )
+            .unwrap();
+            assert_eq!(edited, Edited::Contended, "attempt {oversized_attempt}");
+            assert_eq!(
+                fs::read_to_string(&path).unwrap(),
+                big,
+                "attempt {oversized_attempt}"
+            );
+        }
     }
 
     #[cfg(target_os = "linux")]
