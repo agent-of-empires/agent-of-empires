@@ -528,6 +528,11 @@ mod tests {
     // Write handlers and their existing rejection/extractor boundaries.
     const MUTATING_HANDLERS: &[(&str, &str, &[&str])] = &[
         (
+            "../orphan_session_cleanup.rs",
+            include_str!("../orphan_session_cleanup.rs"),
+            &["super::orphan_session_cleanup::apply_orphan_session_plan"],
+        ),
+        (
             "sessions/create.rs",
             include_str!("sessions/create.rs"),
             &["cancel_creation", "create_session", "review_creation_trust"],
@@ -878,6 +883,12 @@ mod tests {
     // Exact exceptions to the read-only handler audit. Authentication and
     // transport-only requests retain their own policy instead of a write guard.
     const MUTATION_AUDIT_EXEMPTIONS: &[(&str, &str, &str, &str)] = &[
+        (
+            "POST",
+            "/api/sessions/orphan-cleanup/plan",
+            "super::orphan_session_cleanup::plan_orphan_sessions",
+            "Preview reads Session rows; read-only Daemons cannot issue an applicable plan.",
+        ),
         (
             "POST",
             "/api/presence",
@@ -2138,6 +2149,7 @@ mod tests {
             (Method::POST, "/api/sessions/missing/trash"),
             (Method::POST, "/api/plugins/commands/missing/invoke"),
             (Method::POST, "/api/sessions/empty-trash"),
+            (Method::POST, "/api/sessions/orphan-cleanup/apply"),
             (Method::POST, "/api/sessions/restart-all"),
             (Method::POST, "/api/groups"),
             (Method::PATCH, "/api/groups"),

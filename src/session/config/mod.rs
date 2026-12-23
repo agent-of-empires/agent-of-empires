@@ -3994,13 +3994,18 @@ pub struct TmuxConfig {
     /// `set-clipboard on` and `allow-passthrough on` so OSC 52 from the wrapped
     /// agent reaches the terminal, and (unless Off) live-send's own copy
     /// forwarding to the host clipboard. Auto steps aside only when your own
-    /// tmux config sets one of those two options.
+    /// tmux config sets one of those two options. The Web dashboard's browser
+    /// clipboard forwarding does not check your tmux config: it forwards in
+    /// every mode but Off, and reads the mode once when the browser connects,
+    /// so Off reaches an open Web terminal after the browser reconnects.
+    /// It reads the global config, not a Profile's: a Profile can save this
+    /// setting, but its Off does not stop Web terminal forwarding.
     #[serde(default)]
     #[setting(
         label = "Let Agents copy to your clipboard",
         widget = "select",
         options = "auto:Auto:On unless your tmux config handles copying,enabled:On:Always on,disabled:Off:Stop AoE from copying",
-        summary = "What an Agent copies reaches your clipboard, even over SSH. Auto turns it on unless your tmux config handles copying. Off also stops copying from the Web dashboard's terminal."
+        summary = "What an Agent copies reaches your clipboard, even over SSH. Auto turns it on unless your tmux config handles copying. The Web dashboard's terminal ignores your tmux setup here and copies to the browser unless this is Off. Off takes effect there after the browser reconnects. It follows the global setting, not a Profile's."
     )]
     pub clipboard: TmuxSettingMode,
 
