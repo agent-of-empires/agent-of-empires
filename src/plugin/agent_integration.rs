@@ -1269,7 +1269,7 @@ pub fn launch_agent_providers(
 }
 
 /// [`launch_agent_providers`] for an ACP launch of `agent` in a session of `tool`, granted
-/// through [`crate::acp::agent_registry::granting_acp_agent_name`].
+/// through `crate::acp::agent_registry::granting_acp_agent_name`.
 pub fn acp_launch_providers(
     registry: &crate::acp::AgentRegistry,
     agent: &str,
