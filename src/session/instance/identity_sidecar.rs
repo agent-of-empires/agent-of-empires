@@ -300,7 +300,7 @@ impl Instance {
                 observation.source().is_none(),
                 |binding| {
                     binding.session_id == observation.sid
-                        && binding.execution.as_ref() == observation.source()
+                        && Self::same_execution(binding.execution.as_ref(), observation.source())
                 },
             )
             && !self.is_capture_excluded(&observation.sid, observation.source())
@@ -308,10 +308,9 @@ impl Instance {
                 ResumeIntent::Fork { .. } | ResumeIntent::Cleared => false,
                 ResumeIntent::Use(pinned) => {
                     pinned == &observation.sid
-                        && self
-                            .resume_binding
-                            .as_ref()
-                            .is_none_or(|target| target.execution.as_ref() == observation.source())
+                        && self.resume_binding.as_ref().is_none_or(|target| {
+                            Self::same_execution(target.execution.as_ref(), observation.source())
+                        })
                 }
                 ResumeIntent::Default => true,
             }
