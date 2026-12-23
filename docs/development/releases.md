@@ -50,6 +50,19 @@ A tag that predates the smoke script skips the smoke test with a notice. The bui
 
 Rebuilding an already published tag re-drafts that release (a step before `Create Release` runs `gh release edit --draft`) until `promote` succeeds. The rebuild keeps the tag's latest status: it stays `/releases/latest` only if it was already, and an older tag never takes it over. The CI-green gate also applies to rebuilds and runs from the workflow's own commit, so a tag whose `tests.yml` or `ci.yml` runs are older than GitHub's retention fails the gate. A missing or cancelled run (for example a commit the merge queue landed mid-batch, which has only `merge_group` runs) is fixed with `gh workflow run tests.yml --ref vX.Y.Z` and `gh workflow run ci.yml --ref vX.Y.Z`, then rerunning the gate job. Both workflows have a `workflow_dispatch` trigger since the gate was added; a tag created before that has none on its ref, so it cannot be re-dispatched and needs its `tests.yml` and `ci.yml` runs to exist already.
 
+## macOS builds on the self-hosted Mac
+
+`release.yml` builds both macOS binaries on the self-hosted `aoe-mini` runner; nightlies use GitHub's `macos-latest`. The runner takes one job at a time, so the two builds run one after the other and wait behind any test job.
+
+Same-repo PR code runs on that Mac as the same user. A release build therefore starts with an empty workspace, a new home directory (so its own rustup, Cargo and npm data) and a fresh Node download. The workspace and the home directory are removed at the end; Node stays in the runner's tool cache. The build stops if a folder above the workspace holds a `.cargo/config.toml`, which cargo would read. It still shares the user account, the runner program and its settings, and Homebrew (`tmux`, `python3`, and `bash` if installed there). PR code that changed those, or left a process running, could change a release binary; that risk is accepted.
+
+If the Mac is offline or stuck, a job waits up to 24 hours for it. To build on GitHub instead:
+
+1. Confirm that `Deny advisories` passed in the tag's run. The new run skips it, so if it failed, handle the advisory first.
+2. Set the repository variable `AOE_MINI_DISABLED` to `true`. This also moves the macOS tests.
+3. Cancel the run. A new run for the same tag waits until the old one ends.
+4. [Dispatch the tag again](#rebuilding-an-existing-tag). GitHub does not document whether a rerun reads a changed variable, so use a new run.
+
 ## Bad release
 
 A release is published only after its binaries start and its checksums match, but a bad one can still ship. To pull it back:
