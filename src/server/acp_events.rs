@@ -3999,6 +3999,56 @@ mod tests {
         assert!(launch().await.is_ok());
     }
 
+    /// A kept clear lands before a step advances the generation it is bound to, so the
+    /// restart after it starts fresh.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_kept_clear_lands_before_the_generation_advances() {
+        use axum::response::IntoResponse;
+        for path in ["stop"] {
+            let _home = crate::session::test_support::isolate_app_dir();
+            let (state, id, _) = refused_clear_behind_a_worker().await;
+            let before = state.instances.read().await[0].lifecycle_generation;
+            *state.canonical_health.write().await = crate::daemon::RuntimeHealth::Healthy;
+            let status = if path == "stop" {
+                let target = crate::server::api::sessions::StructuredStopTarget::Session {
+                    turn: None,
+                    highest_seq: None,
+                };
+                crate::server::api::sessions::stop_structured_with_commit(
+                    &state,
+                    "default".into(),
+                    &id,
+                    target,
+                    None,
+                )
+                .await
+                .map_or_else(|refused| refused.status(), |()| axum::http::StatusCode::OK)
+            } else {
+                let body = crate::daemon::UpdateArchiveBody {
+                    archived: true,
+                    kill_pane: false,
+                };
+                crate::server::api::sessions::update_session_archive(
+                    axum::extract::State(state.clone()),
+                    axum::extract::Path(id.clone()),
+                    Ok(axum::Json(body)),
+                )
+                .await
+                .into_response()
+                .status()
+            };
+            assert!(status.is_success(), "{path}: {status}");
+            // The restart's own drain.
+            let launch =
+                crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &id, false);
+            assert!(launch.await.is_ok(), "{path}");
+            let disk = test_support::load_instances_from_disk_for_test("default");
+            assert!(disk[0].lifecycle_generation > before, "{path}");
+            assert_eq!(disk[0].acp_session_id, None, "{path}");
+        }
+    }
+
     // Applying Cleared must null the stored id and force a clean restart by
     // dropping the paired fork/import markers too: a /clear issued before a
     // pending fork/import resolves must still restart as session/new, not

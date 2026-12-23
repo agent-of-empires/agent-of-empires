@@ -1947,6 +1947,10 @@ pub(crate) async fn stop_structured_with_commit(
     selected: StructuredStopTarget,
     initiator: Option<String>,
 ) -> Result<(), axum::response::Response> {
+    // The stop advances the generation a kept clear is bound to, which would drop the clear.
+    if !crate::server::acp_events::drain_unstored_session_changes(state, id).await {
+        return Err(crate::server::api::acp::session_changes_unsaved_response());
+    }
     let worker_state = state.clone();
     let stop_id = id.to_owned();
     let exact = matches!(selected, StructuredStopTarget::Worker { .. });
