@@ -1135,6 +1135,9 @@ impl Instance {
     /// routing that keep it on the store its conversation was verified in. An
     /// admitted sandbox has neither: its container already routes to its store.
     fn resolve_launch_routing(&self) -> Result<LaunchRouting> {
+        if let Some(execution) = self.resolve_host_terminal_takeover()? {
+            return Ok((Some(execution), None));
+        }
         let target = self.conversation_target();
         let mut resolved = self.resolve_native_execution(target);
         if let (Err(error), Some((sid, binding, false))) = (&resolved, target) {
@@ -1231,10 +1234,7 @@ impl Instance {
                         ResumeIntent::Use(_) | ResumeIntent::Fork { .. }
                     ));
             let mut handoff_prior = None;
-            let (execution, unpinned) = match self.resolve_host_terminal_takeover()? {
-                Some(execution) => (Some(execution), None),
-                None => self.resolve_launch_routing()?,
-            };
+            let (execution, unpinned) = self.resolve_launch_routing()?;
             if let Some(execution) = execution.as_ref() {
                 handoff_prior = self.hand_off_prime_fork_parent(execution)?;
                 if validate_target {
@@ -3745,11 +3745,11 @@ command = "prime-fixture --offline"
         let command = no_session.command.unwrap();
         assert!(command.contains("prime-agent") && command.contains("--no-session"));
 
-        let store_args = "--session-dir native-session-dir";
+        let store_args = "--session-dir .prime/agent/native-session-dir";
         let custom_store = prepare_with(store_args).unwrap().execution.unwrap().binding;
         assert_eq!(
             custom_store.stores,
-            [temp.path().join("native-session-dir")]
+            [temp.path().join(".prime/agent/native-session-dir")]
         );
 
         let mut previously_native = make_row("");
@@ -3800,14 +3800,23 @@ command = "prime-fixture --offline"
             }),
             None,
         );
-        let continued = plugin_row
-            .prepare_launch_command(plugin_row.conversation_state())
-            .unwrap();
-        assert_eq!(continued.launch_declaration.as_ref(), Some(&owner));
-        assert_eq!(
-            continued.execution.unwrap().target_session_id.as_deref(),
-            Some(sid)
-        );
+        let bin = temp.path().join("bin");
+        let native = bin.join("prime-agent");
+        let parked = bin.join("prime-agent.parked");
+        std::fs::rename(&native, &parked).unwrap();
+        {
+            let _path = crate::session::test_support::EnvGuard::set(&[("PATH", bin)]);
+            plugin_row.preflight_resume_launch().unwrap();
+            let continued = plugin_row
+                .prepare_launch_command(plugin_row.conversation_state())
+                .unwrap();
+            assert_eq!(continued.launch_declaration.as_ref(), Some(&owner));
+            assert!(continued
+                .command
+                .unwrap()
+                .contains(&format!("--resume {sid}")));
+        }
+        std::fs::rename(parked, native).unwrap();
 
         crate::session::update_config(|config| config.plugins.get_mut(ID).unwrap().enabled = false)
             .unwrap();

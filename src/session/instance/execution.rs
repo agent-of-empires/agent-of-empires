@@ -2249,7 +2249,9 @@ impl Instance {
         let parsed =
             super::launch_command::parse_launch_command(&self.tool_command_from(selected_command))
                 .context("native program is missing")?;
-        if selected_command.is_some() {
+        if selected_command.is_some()
+            && agent.argv_grammar() == Some(crate::agents::SessionCaptureBackend::PrimeAgent)
+        {
             super::prime_capture::validate_prime_takeover_namespace(&parsed, agent.launch_env)?;
         }
         inputs.environment.extend(parsed.assignments);
@@ -4729,7 +4731,7 @@ sandbox = "pane_scoped"
 
     /// Installs an OMP-backed declaration for `example-helper` in the isolated
     /// app directory, so the global registry resolves it.
-    fn install_declared_omp_plugin() {
+    fn install_declared_omp_plugin(command: &str) {
         let manifest = r#"
 id = "acme.capture"
 name = "Capture"
@@ -4745,10 +4747,14 @@ flag = "--continue"
 backend = "omp"
 host = "pane_scoped"
 sandbox = "unsupported"
-"#;
+"#
+        .replace(
+            r#"command = "example-helper""#,
+            &format!("command = {command:?}"),
+        );
         let dir = crate::plugin::plugins_dir().unwrap().join("acme.capture");
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("aoe-plugin.toml"), manifest).unwrap();
+        std::fs::write(dir.join("aoe-plugin.toml"), &manifest).unwrap();
         crate::session::update_config(|config| {
             config.plugins.insert(
                 "acme.capture".into(),
@@ -4792,8 +4798,6 @@ sandbox = "unsupported"
             state.has_acknowledged_agent_hooks = true;
         })
         .unwrap();
-        install_declared_omp_plugin();
-
         let project = temp.path().join("project");
         std::fs::create_dir_all(&project).unwrap();
         let sid = "11111111-2222-4333-8444-555555555555";
@@ -4805,11 +4809,11 @@ sandbox = "unsupported"
 
         let mut instance = Instance::new("declared-recovery", project.to_str().unwrap());
         instance.tool = "example-helper".into();
-        instance.command = "example-helper".into();
-        instance.extra_args = format!(
-            "--session-dir {}",
+        instance.command = format!(
+            "example-helper --session-dir {}",
             crate::session::environment::shell_escape(store.to_str().unwrap())
         );
+        install_declared_omp_plugin(&instance.command);
 
         let binding = instance
             .asserted_resume_binding(sid, Some(&transcript))

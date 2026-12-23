@@ -590,6 +590,16 @@ impl DeclaredAgent {
             definition.fork_host_only = fallback.fork_host_only;
             definition.native_store = fallback.native_store;
             definition.argv_grammar = fallback.argv_grammar();
+            if claims_host_terminal(self.plugin_id(), entry) && definition.session_support.is_none()
+            {
+                definition.session_support =
+                    fallback
+                        .session_support
+                        .map(|support| crate::agents::SessionSupport {
+                            capture: None,
+                            ..support
+                        });
+            }
         } else {
             definition.native_store = None;
         }
