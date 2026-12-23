@@ -6,11 +6,22 @@ export type CheckedUpdate = PluginUpdateStatus & { installed: string };
 
 export interface UpdateCheck {
   at: number;
+  /** Which check this was, counted across this browser's tabs. Absent in a result saved before the count. */
+  seq?: number;
   updates: Record<string, CheckedUpdate>;
 }
 
 // This browser's last check, so the list shows it on the next visit. Not synced: each browser checks for itself.
 const LAST_CHECK_KEY = "aoe-plugin-update-check";
+const CHECKS_STARTED_KEY = "aoe-plugin-update-checks-started";
+let checksStarted = 0;
+
+/** Numbers a new check, counting across this browser's tabs, so results are ordered without trusting the clock. */
+export function startUpdateCheck(): number {
+  checksStarted = Math.max(checksStarted, Number(safeGetItem(CHECKS_STARTED_KEY)) || 0) + 1;
+  safeSetItem(CHECKS_STARTED_KEY, String(checksStarted));
+  return checksStarted;
+}
 
 export function loadUpdateCheck(): UpdateCheck | null {
   try {
