@@ -962,6 +962,7 @@ describe("AdvisorToolCard", () => {
         <ToolCard tool={advisor} result={makeCompletion({ text: "Check the migration order first." })} />
       </AgentProfileProvider>,
     );
+    expect(container.textContent).toContain("bash");
     expect(container.textContent).not.toContain("Advisor");
   });
 
