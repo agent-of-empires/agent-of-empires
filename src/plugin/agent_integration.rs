@@ -1179,6 +1179,24 @@ pub(crate) fn inherited_env_policy(
     inherited_env_digest(inherited)
 }
 
+/// Digest of each declared ACP adapter's install inputs, by ACP agent id.
+/// Only reads the files; the install validates the lock. An adapter whose inputs
+/// cannot be read is left out, so no grant covers it and it refuses to install.
+pub(crate) fn adapter_digests(
+    plugin_dir: &std::path::Path,
+    integrations: &[AgentIntegrationContribution],
+) -> std::collections::BTreeMap<String, String> {
+    use crate::acp::adapter_lock::{inputs_digest, read_inputs};
+    integrations
+        .iter()
+        .filter_map(|i| i.acp.as_ref())
+        .filter_map(|acp| {
+            let inputs = read_inputs(plugin_dir, &acp.adapter.as_ref()?.package_dir).ok()?;
+            Some((acp.id.clone(), inputs_digest(&inputs)))
+        })
+        .collect()
+}
+
 /// `sha256:<hex>` over the tool-sorted envs, with each env's lists sorted.
 pub(super) fn inherited_env_digest(mut inherited: Vec<(String, AcpEnv)>) -> Option<String> {
     if inherited.is_empty() {
@@ -1702,9 +1720,17 @@ fn acp_consent_lines(acp: &AcpDeclaration, inherited: Option<AcpEnv>) -> Vec<Str
             display_command(&adapter.upstream_pin)
         ));
         lines.push(format!(
-            "    ACP adapter directory: {}",
+            "    ACP adapter directory: {}; its package.json and package-lock.json are part of this approval",
             display_command(&adapter.package_dir)
         ));
+        if let Some(cli) = &adapter.agent_cli {
+            lines.push(format!(
+                "    ACP agent CLI: {} ({}), passed to the adapter in {}",
+                display_command(&cli.binary),
+                display_command(cli.display_name.as_deref().unwrap_or(&acp.display_name)),
+                display_command(&cli.env)
+            ));
+        }
         if let Some(binary) = &adapter.binary {
             lines.push(format!(
                 "    ACP adapter binaries: {}; digests from {}",
@@ -3611,6 +3637,7 @@ send_keys_enter_delay_ms = {delay_ms}
                         env_policy: None,
                         run_files: Default::default(),
                         takeover_policy,
+                        adapter_digests: Default::default(),
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..PluginConfig::default()
@@ -3660,6 +3687,7 @@ oneshot_flag = "-p"
                         env_policy: None,
                         run_files: Default::default(),
                         takeover_policy: None,
+                        adapter_digests: Default::default(),
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..Default::default()
@@ -3748,6 +3776,7 @@ oneshot_flag = "-p"
                             env_policy: None,
                             run_files: Default::default(),
                             takeover_policy: None,
+                            adapter_digests: Default::default(),
                             granted_at: crate::time::Timestamp::now(),
                         }),
                         ..Default::default()
@@ -3922,6 +3951,7 @@ mode = "native_only"
                         env_policy: None,
                         run_files: Default::default(),
                         takeover_policy: None,
+                        adapter_digests: Default::default(),
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..Default::default()
@@ -5013,6 +5043,7 @@ api_version = 36
                     upstream_pin: "2.1.0".into(),
                     package_dir: "adapter".into(),
                     binary: None,
+                    agent_cli: None,
                 }),
                 adapter_args: vec!["--stdio".into(), "a\u{1b}b".into(), "c d".into()],
                 env: AcpEnv {
