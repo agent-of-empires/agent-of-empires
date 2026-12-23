@@ -1459,12 +1459,11 @@ pub(super) async fn redefine(
     )
     .await?;
     let admitted = config.admitted.as_deref();
-    let same_row = admitted.is_none_or(|admitted| {
-        current
-            .admitted
-            .as_deref()
-            .is_some_and(|row| row.same_plugin_row(admitted))
-    });
+    let same_row = match (admitted, current.admitted.as_deref()) {
+        (Some(admitted), Some(row)) => row.same_plugin_row(admitted),
+        (None, None) => true,
+        _ => false,
+    };
     if !same_row || current.wrapper_substitution != config.wrapper_substitution {
         return Err(SupervisorError::Acp(definition_changed_error(admitted)));
     }
@@ -6167,7 +6166,8 @@ time.sleep(60)
 
     /// A plugin update between setup and startup, of its env alone too, prepares the launch
     /// again from the current definition, once, so the adapter starts with the env that
-    /// version declares; a second update fails it before anything starts.
+    /// version declares; a second update fails it before anything starts, and so does the
+    /// plugin's removal, which nothing replaces (`None`).
     #[tokio::test]
     #[serial_test::serial]
     async fn a_definition_change_at_startup_prepares_the_launch_again_once() {
@@ -6182,25 +6182,34 @@ time.sleep(60)
         };
         let first = ["1.0.0", "us", "ZZ_KEY"];
         for (updates, starts) in [
-            (vec![["2.0.0", "eu", "ZZ_KEY"]], true),
-            (vec![["1.0.0", "eu", "ZZ_KEY"]], true),
-            (vec![["1.0.0", "us", "ZZ_OTHER"]], true),
+            (vec![Some(["2.0.0", "eu", "ZZ_KEY"])], true),
+            (vec![Some(["1.0.0", "eu", "ZZ_KEY"])], true),
+            (vec![Some(["1.0.0", "us", "ZZ_OTHER"])], true),
             (
-                vec![["2.0.0", "eu", "ZZ_KEY"], ["3.0.0", "eu", "ZZ_KEY"]],
+                vec![
+                    Some(["2.0.0", "eu", "ZZ_KEY"]),
+                    Some(["3.0.0", "eu", "ZZ_KEY"]),
+                ],
                 false,
             ),
+            (vec![None], false),
         ] {
             let _reload = crate::plugin::ReloadRegistryOnDrop;
             let (_home, _temp) = isolate_home();
             install_zeta_acp_plugin(&version(first));
-            let expected = [first, updates[0]];
+            let expected: Vec<_> = std::iter::once(first).chain(updates[0]).collect();
             let updates = std::sync::Mutex::new(std::collections::VecDeque::from(updates));
             let launches: Arc<std::sync::Mutex<Vec<[String; 3]>>> = Default::default();
             let seen = launches.clone();
-            let launcher: super::super::Launcher =
-                Arc::new(move |mut config: SpawnConfig, id: AcpSessionId| {
-                    if let Some(update) = updates.lock().unwrap().pop_front() {
-                        install_zeta_acp_plugin(&version(update));
+            let launcher: super::super::Launcher = Arc::new(
+                move |mut config: SpawnConfig, id: AcpSessionId| {
+                    match updates.lock().unwrap().pop_front() {
+                        Some(Some(update)) => install_zeta_acp_plugin(&version(update)),
+                        Some(None) => crate::session::test_support::install_agent_plugin(
+                            "aoe.zeta",
+                            "id = \"aoe.zeta\"\nname = \"Zeta\"\nversion = \"1.0.0\"\napi_version = 37\n",
+                        ),
+                        None => {}
                     }
                     let pin = &config.spec.plugin_adapter.as_ref().unwrap().upstream_pin;
                     let env = config.spec.plugin_env.as_ref().unwrap();
@@ -6215,7 +6224,8 @@ time.sleep(60)
                         AcpClient::fake_for_test(id).0.with_runner_pid(4345)
                     });
                     Box::pin(async move { launched })
-                });
+                },
+            );
             let control = Arc::new(FakeProcessControl::default());
             control.alive(4345);
             let (sink, _store, _rx, _store_tmp) = channel_sink();

@@ -132,29 +132,23 @@ pub fn derived_agent_cli_env(
 }
 
 /// The final check before a process starts: it runs the plugin row its setup admitted,
-/// every field of it, or none. A row that is gone refuses: a plugin adapter loses its grant,
-/// so nothing installs or runs it.
+/// every field of it, or none. A plugin adapter that no row admitted, or whose row is gone,
+/// refuses, so a removed or disabled plugin's command never starts.
 pub fn check_admitted_plugin_adapter(
     config: &mut super::SpawnConfig,
 ) -> Result<(), super::AcpError> {
     let Some(admitted) = config.admitted.as_deref() else {
-        // No row admitted this adapter, so nothing approves it.
-        if let Some(adapter) = config.spec.plugin_adapter.as_mut() {
-            adapter.granted_digest = None;
-        }
-        return Ok(());
+        return match config.spec.plugin_adapter.as_ref() {
+            Some(adapter) => Err(super::AcpError::AdapterDefinitionChanged {
+                plugin_id: adapter.plugin_id.clone(),
+            }),
+            None => Ok(()),
+        };
     };
     let registry = crate::acp::agent_registry::AgentRegistry::with_defaults();
     match registry.current_row(admitted) {
         Some(current) if current == admitted => Ok(()),
-        Some(_) => Err(admitted.definition_changed()),
-        None => match config.spec.plugin_adapter.as_mut() {
-            Some(adapter) => {
-                adapter.granted_digest = None;
-                Ok(())
-            }
-            None => Err(admitted.definition_changed()),
-        },
+        _ => Err(admitted.definition_changed()),
     }
 }
 
