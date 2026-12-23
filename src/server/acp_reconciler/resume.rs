@@ -987,7 +987,7 @@ mod tests {
                 "default".into(),
                 &id,
                 generation,
-                Some((AcpSessionChange::Cleared, false)),
+                Some(AcpSessionChange::Cleared),
             )
         })
         .await
