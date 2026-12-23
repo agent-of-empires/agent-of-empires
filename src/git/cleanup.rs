@@ -553,7 +553,14 @@ pub(crate) fn remove_managed_worktree(
             errors.push(format!("Worktree: {}", e));
         }
     } else {
-        match git_wt.remove_worktree(worktree_path, force) {
+        // Emptying the trash can delete many large checkouts in a row. A failed create, which also
+        // ends here, has someone waiting.
+        let removed = if instance.is_trashed() {
+            git_wt.remove_worktree_in_background(worktree_path, force)
+        } else {
+            git_wt.remove_worktree(worktree_path, force)
+        };
+        match removed {
             Ok(()) => {
                 worktree_removed = true;
             }
