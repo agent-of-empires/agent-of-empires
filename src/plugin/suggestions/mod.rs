@@ -217,6 +217,10 @@ pub(crate) fn init(conn: &Connection) -> rusqlite::Result<()> {
              pending     INTEGER NOT NULL,
              started_via TEXT NOT NULL DEFAULT 'wizard',
              started_prompt TEXT,
+             displaced_holder TEXT,
+             displaced_pending INTEGER,
+             displaced_started_via TEXT,
+             displaced_started_prompt TEXT,
              PRIMARY KEY (profile, provider_id, item_id)
          );
          CREATE TABLE IF NOT EXISTS suggestion_auto_sessions (
@@ -429,7 +433,9 @@ mod tests {
             "INSERT INTO suggestion_dismissals (profile, provider_id, item_id) VALUES ('p', 'acme.github', 'a');
              INSERT INTO suggestion_presets VALUES ('p', 'acme.github', 'assigned', '{}');
              INSERT INTO suggestion_mappings VALUES ('p', 'acme.github', 'k', '[]');
-             INSERT INTO suggestion_links VALUES ('p', 'acme.github', 'a', 'h', 0, 'wizard', NULL);",
+             INSERT INTO suggestion_links
+                 (profile, provider_id, item_id, holder, pending, started_via)
+             VALUES ('p', 'acme.github', 'a', 'h', 0, 'wizard');",
         )
         .unwrap();
         init(&conn).unwrap();

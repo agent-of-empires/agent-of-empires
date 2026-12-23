@@ -184,7 +184,9 @@ pub fn claim_link(
         // A Session that was persisted but whose claim never settled: it is the
         // primary, whatever happened to the process that created it.
         tx.execute(
-            "UPDATE suggestion_links SET pending = 0
+            "UPDATE suggestion_links SET pending = 0, displaced_holder = NULL,
+                    displaced_pending = NULL, displaced_started_via = NULL,
+                    displaced_started_prompt = NULL
              WHERE profile = ?1 AND provider_id = ?2 AND item_id = ?3",
             params![profile, provider_id, item_id],
         )?;
@@ -300,7 +302,9 @@ pub fn settle_link(
     session_id: &str,
 ) -> rusqlite::Result<()> {
     conn.execute(
-        "UPDATE suggestion_links SET pending = 0
+        "UPDATE suggestion_links SET pending = 0, displaced_holder = NULL,
+                displaced_pending = NULL, displaced_started_via = NULL,
+                displaced_started_prompt = NULL
          WHERE profile = ?1 AND provider_id = ?2 AND holder = ?3",
         params![profile, provider_id, session_id],
     )?;
@@ -312,6 +316,7 @@ pub fn settle_link(
 }
 
 /// Frees the claim of `session_id` after its start failed, so Try again can take it.
+/// A destination link the claim displaced on rename becomes primary again.
 pub fn release_link(
     conn: &Connection,
     profile: &str,
@@ -320,7 +325,18 @@ pub fn release_link(
 ) -> rusqlite::Result<()> {
     conn.execute(
         "DELETE FROM suggestion_links
-         WHERE profile = ?1 AND provider_id = ?2 AND holder = ?3",
+         WHERE profile = ?1 AND provider_id = ?2 AND holder = ?3
+           AND displaced_holder IS NULL",
+        params![profile, provider_id, session_id],
+    )?;
+    conn.execute(
+        "UPDATE suggestion_links
+         SET holder = displaced_holder, pending = displaced_pending,
+             started_via = displaced_started_via, started_prompt = displaced_started_prompt,
+             displaced_holder = NULL, displaced_pending = NULL,
+             displaced_started_via = NULL, displaced_started_prompt = NULL
+         WHERE profile = ?1 AND provider_id = ?2 AND holder = ?3
+           AND displaced_holder IS NOT NULL",
         params![profile, provider_id, session_id],
     )?;
     conn.execute(
@@ -691,6 +707,63 @@ mod tests {
             .query_row("SELECT pending FROM suggestion_links", [], |r| r.get(0))
             .unwrap();
         assert!(!pending, "the renamed claim still settles by its Session");
+        drop(starting);
+    }
+
+    #[test]
+    fn a_failed_renamed_claim_restores_the_displaced_destination_link() {
+        let conn = store();
+        publish(&conn, "p", &[item("a", "assigned"), item("b", "assigned")]);
+        let none = |_: &str| false;
+        claim_link(
+            &conn,
+            "p",
+            "acme.github",
+            "b",
+            Start {
+                session_id: "held",
+                via: StartedVia::Start(Some("old prompt".into())),
+                auto_start: None,
+            },
+            &none,
+        )
+        .unwrap();
+        settle_link(&conn, "p", "acme.github", "held").unwrap();
+        let starting = mark_starting("incoming");
+        assert_eq!(
+            claim_link(
+                &conn,
+                "p",
+                "acme.github",
+                "a",
+                Start {
+                    session_id: "incoming",
+                    via: StartedVia::Wizard,
+                    auto_start: None,
+                },
+                &none,
+            )
+            .unwrap(),
+            Claim::Won
+        );
+        let mut moved = item("b", "assigned");
+        moved.previous_ids = vec!["a".into()];
+        publish(&conn, "p", &[moved]);
+        release_link(&conn, "p", "acme.github", "incoming").unwrap();
+        let rows = links(&conn, "p").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0].item_id.as_str(), rows[0].session_id.as_str()),
+            ("b", "held")
+        );
+        assert_eq!(
+            rows[0].started_via,
+            StartedVia::Start(Some("old prompt".into()))
+        );
+        let pending: bool = conn
+            .query_row("SELECT pending FROM suggestion_links", [], |r| r.get(0))
+            .unwrap();
+        assert!(!pending);
         drop(starting);
     }
 }

@@ -98,6 +98,7 @@ mod v083_acp_waits;
 mod v084_fixed_session_opening;
 mod v085_runtime_filter_core_target;
 mod v086_retire_bundled_acp_agent;
+mod v087_suggestion_link_displaced;
 
 /// Fixtures shared by migrations that rewrite agent hook files.
 #[cfg(test)]
@@ -132,7 +133,7 @@ use anyhow::{Context, Result};
 use std::fs;
 use tracing::{debug, info};
 
-const CURRENT_VERSION: u32 = 86;
+const CURRENT_VERSION: u32 = 87;
 const VERSION_FILE: &str = ".schema_version";
 
 /// Version, log name, and the one-time transformation to run.
@@ -404,6 +405,11 @@ const MIGRATIONS: &[Migration] = &[
         86,
         "retire_bundled_acp_agent",
         v086_retire_bundled_acp_agent::run,
+    ),
+    (
+        87,
+        "suggestion_link_displaced",
+        v087_suggestion_link_displaced::run,
     ),
 ];
 

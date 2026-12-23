@@ -203,7 +203,9 @@ fn apply_item_renames(
 
 /// Moves the primary link of `old` to `new`. An occupied destination keeps its
 /// row, unless only the source claim is still in flight: a rename must not drop
-/// the holder of a create that is provisioning this item.
+/// the holder of a create that is provisioning this item. That displaced
+/// destination is kept until the incoming claim settles, so a failed create
+/// leaves it as the primary again.
 fn move_link_row(
     tx: &rusqlite::Transaction<'_>,
     profile: &str,
@@ -211,23 +213,23 @@ fn move_link_row(
     old: &str,
     new: &str,
 ) -> rusqlite::Result<()> {
-    let link = |id: &str| -> rusqlite::Result<Option<(String, bool)>> {
+    let link = |id: &str| -> rusqlite::Result<Option<(String, bool, String, Option<String>)>> {
         tx.query_row(
-            "SELECT holder, pending FROM suggestion_links
+            "SELECT holder, pending, started_via, started_prompt FROM suggestion_links
              WHERE profile = ?1 AND provider_id = ?2 AND item_id = ?3",
             params![profile, provider_id, id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()
     };
-    let Some((holder, pending)) = link(old)? else {
+    let Some((holder, pending, _, _)) = link(old)? else {
         return Ok(());
     };
     let destination = link(new)?;
     let in_flight = pending && is_starting(&holder);
     let destination_in_flight = destination
         .as_ref()
-        .is_some_and(|(holder, pending)| *pending && is_starting(holder));
+        .is_some_and(|(holder, pending, _, _)| *pending && is_starting(holder));
     if destination.is_some() && !(in_flight && !destination_in_flight) {
         tx.execute(
             "DELETE FROM suggestion_links
@@ -236,7 +238,22 @@ fn move_link_row(
         )?;
         return Ok(());
     }
-    if destination.is_some() {
+    if let Some((displaced_holder, displaced_pending, started_via, started_prompt)) = destination {
+        tx.execute(
+            "UPDATE suggestion_links
+             SET displaced_holder = ?4, displaced_pending = ?5,
+                 displaced_started_via = ?6, displaced_started_prompt = ?7
+             WHERE profile = ?1 AND provider_id = ?2 AND item_id = ?3",
+            params![
+                profile,
+                provider_id,
+                old,
+                displaced_holder,
+                displaced_pending,
+                started_via,
+                started_prompt
+            ],
+        )?;
         tx.execute(
             "DELETE FROM suggestion_links
              WHERE profile = ?1 AND provider_id = ?2 AND item_id = ?3",
