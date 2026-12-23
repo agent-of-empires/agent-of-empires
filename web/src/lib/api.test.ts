@@ -1090,13 +1090,10 @@ describe("removeServerQueuedPrompt", () => {
     ["the read-only Daemon's 403", forbidden("read_only"), "refused"],
     ["CityHall's 403", forbidden("cityhall_mode"), "refused"],
     ["the host gate's 403", forbidden("access_policy_denied"), "refused"],
-    ["the sign-in wall's 401", json({ error: "login_required", message: "Sign in" }, 401), "refused"],
-    ["the token gate's 401", json({ error: "unauthorized" }, 401), "refused"],
+    ["the sign-in wall's 401", json({ error: "login_required", message: "Sign in" }, 401), "unanswered"],
+    ["the token gate's 401", json({ error: "unauthorized" }, 401), "unanswered"],
     ["a 403 with another code", forbidden("proxy_denied"), "unanswered"],
-    ["a 401 with the word in another field", json({ message: "x", hint: "login_required" }, 401), "unanswered"],
-    ["a 401 with the word inside its error", json({ error: { code: "unauthorized" } }, 401), "unanswered"],
-    ["a 401 that is no JSON", new Response('<p title="login_required">', { status: 401 }), "unanswered"],
-  ])("takes %s as the Daemon's refusal only by its own mark", async (_, response, answer) => {
+  ])("takes %s as a lasting refusal only by the Daemon's own mark", async (_, response, answer) => {
     fetchSpy.mockResolvedValueOnce(response);
     expect(await api.removeServerQueuedPrompt("s1", "q1")).toBe(answer);
   });

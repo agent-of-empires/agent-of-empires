@@ -2527,7 +2527,8 @@ const refusesQueueChange = (response: Response) =>
 /**
  * Remove one queued prompt (DELETE /queue/{id}); `removal` names it for `keepServerQueuedPrompt`.
  * "refused": this dashboard may not remove rows, now or on a retry.
- * "unanswered": anything else, as a status alone can come from a proxy while the request still runs.
+ * "unanswered": anything else, as a status alone can come from a proxy while the request still runs, and a 401
+ * lasts only until the next sign-in.
  */
 export async function removeServerQueuedPrompt(
   sessionId: string,
@@ -2544,11 +2545,6 @@ export async function removeServerQueuedPrompt(
       return "withdrawn";
     }
     if (refusesQueueChange(response)) return "refused";
-    // The sign-in wall names its refusal only in the body.
-    if (response.status === 401) {
-      const body = (await response.json()) as { error?: unknown } | null;
-      return body?.error === "login_required" || body?.error === "unauthorized" ? "refused" : "unanswered";
-    }
     return removalNotSaved(response) ? "failed" : "unanswered";
   } catch {
     return "unanswered";

@@ -1772,6 +1772,7 @@ describe("server queue", () => {
               if (typeof reply === "number") {
                 const code = { 403: "read_only", 500: "queue_clear_not_saved" }[reply];
                 const headers = code ? { "AoE-Error-Code": code } : undefined;
+                if (reply === 401) return json({ error: "login_required" }, 401);
                 return new Response(reply === 404 ? "queued prompt not found" : "no", { status: reply, headers });
               }
               if (!queue.delete(decodeURIComponent(item))) {
@@ -4057,12 +4058,13 @@ describe("server queue", () => {
   });
 
   it.each([
-    ["sends it again after a lost connection", "network", 4, false],
-    ["sends it again after a proxy gave up", "proxy 504", 4, false],
-    ["holds the row when a retry is refused and the first has no answer", 403, 4, true],
-  ] as const)("after a late POST, %s", async (_, second, deletesLeft, queued) => {
-    const { hook, id, deletes, keeps } = await removedDuringPost(`sess-after-post-again-${second}`, () => {
-      queueRemovalReplies = second === 403 ? ["network", second] : [second];
+    ["sends it again after a lost connection", ["network"], 4, false],
+    ["sends it again after a proxy gave up", ["proxy 504"], 4, false],
+    ["sends it again after a retry that asked for a sign-in", ["network", 401], 5, false],
+    ["holds the row when a retry is refused and the first has no answer", ["network", 403], 4, true],
+  ] as const)("after a late POST, %s", async (_, replies, deletesLeft, queued) => {
+    const { hook, id, deletes, keeps } = await removedDuringPost(`sess-after-post-again-${replies.join("-")}`, () => {
+      queueRemovalReplies = [...replies];
     });
     await act(() => vi.advanceTimersByTimeAsync(10 * WRITE_RECEIPT_DEADLINE_MS));
     await flushAsync();
