@@ -133,7 +133,7 @@ export const SETTINGS_GROUPS = [
         "id": "plugins",
         "label": "Plugins",
         "blurb": "Add features to AoE.",
-        "intro": "Plugins add features to AoE. Featured ones are reviewed by the maintainers; others aren't.",
+        "intro": "Plugins add features to AoE. Featured ones have releases pinned in AoE. A pin doesn't mean that someone reviewed the code.",
         "keywords": [
           "extensions",
           "marketplace"

@@ -1656,7 +1656,7 @@ impl PluginManagerDialog {
         )));
         if consent.unverified {
             lines.push(Line::from(Span::styled(
-                "Unverified source: not an audited release (explicit ref or default branch).",
+                "Unverified source: an explicit ref or the default branch.",
                 Style::default().fg(theme.waiting),
             )));
         }

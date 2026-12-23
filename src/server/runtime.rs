@@ -31,6 +31,7 @@ pub(crate) struct NativeRuntime {
     namespace: String,
     tmux_socket: Option<String>,
     pub(crate) restart_batch: Mutex<()>,
+    pub(super) orphan_session_plans: super::orphan_session_cleanup::Plans,
     snapshots: watch::Sender<Option<Arc<PublishedSnapshot>>>,
     /// Latest advisory creation progress. Only local-owner streams are sent
     /// it, so it stays a `watch` full-state value rather than a log.
@@ -167,6 +168,7 @@ impl NativeRuntime {
             namespace,
             tmux_socket,
             restart_batch: Mutex::new(()),
+            orphan_session_plans: Default::default(),
             snapshots: watch::channel(None).0,
             creation_progress: watch::channel(Arc::new(Vec::new())).0,
             sandbox_progress: watch::channel(Vec::new()).0,
@@ -511,6 +513,7 @@ impl NativeRuntime {
             cli_terminal_stop: true,
             cli_terminal_start: true,
             cli_terminal_restart_all: true,
+            cli_orphan_session_cleanup: true,
             epoch: self.epoch.clone(),
             namespace: self.namespace.clone(),
             tmux_socket: self.tmux_socket.clone(),
