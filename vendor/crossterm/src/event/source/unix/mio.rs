@@ -526,6 +526,7 @@ impl Iterator for Parser {
 mod tests {
     use std::{io::Write, os::unix::net::UnixStream};
 
+    use super::super::owned_test_fd;
     use super::*;
     use crate::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -548,8 +549,7 @@ mod tests {
     fn check_co_ready_order(first_token: Token) {
         let (mut sender, receiver) = UnixStream::pair().unwrap();
         let mut source =
-            UnixInternalEventSource::from_file_descriptor(FileDesc::Owned(receiver.into()))
-                .unwrap();
+            UnixInternalEventSource::from_file_descriptor(owned_test_fd(receiver.into())).unwrap();
         source.first_test_token = Some(first_token);
         source.waker().wake().unwrap();
         sender.write_all(b"x").unwrap();
@@ -580,8 +580,7 @@ mod tests {
     fn decoded_cursor_reply_precedes_saved_control_readiness() {
         let (mut sender, receiver) = UnixStream::pair().unwrap();
         let mut source =
-            UnixInternalEventSource::from_file_descriptor(FileDesc::Owned(receiver.into()))
-                .unwrap();
+            UnixInternalEventSource::from_file_descriptor(owned_test_fd(receiver.into())).unwrap();
         source.waker().wake().unwrap();
         source
             .poll
@@ -621,7 +620,7 @@ mod tests {
         rustix::io::ioctl_fionbio(&slave, true).unwrap();
         let mut master = File::from(master);
         let mut source =
-            UnixInternalEventSource::from_file_descriptor(FileDesc::Owned(slave.into())).unwrap();
+            UnixInternalEventSource::from_file_descriptor(owned_test_fd(slave.into())).unwrap();
 
         let paste = b"\x1b[200~x\ny\x1b[201~\n";
         master.write_all(b"\x04").unwrap();
@@ -644,8 +643,7 @@ mod tests {
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
         let mut source =
-            UnixInternalEventSource::from_file_descriptor(FileDesc::Owned(receiver.into()))
-                .unwrap();
+            UnixInternalEventSource::from_file_descriptor(owned_test_fd(receiver.into())).unwrap();
         sender.write_all(b"\x1b[").unwrap();
 
         let start = std::time::Instant::now();
@@ -672,8 +670,7 @@ mod tests {
     fn hangup_does_not_hide_the_tail_of_a_full_read() {
         let (mut sender, receiver) = UnixStream::pair().unwrap();
         let mut source =
-            UnixInternalEventSource::from_file_descriptor(FileDesc::Owned(receiver.into()))
-                .unwrap();
+            UnixInternalEventSource::from_file_descriptor(owned_test_fd(receiver.into())).unwrap();
         let mut input = [b'x'; TTY_BUFFER_SIZE + 1];
         input[TTY_BUFFER_SIZE] = b'y';
         sender.write_all(&input).unwrap();
@@ -704,8 +701,7 @@ mod tests {
 
         let (mut sender, receiver) = UnixStream::pair().unwrap();
         let mut source =
-            UnixInternalEventSource::from_file_descriptor(FileDesc::Owned(receiver.into()))
-                .unwrap();
+            UnixInternalEventSource::from_file_descriptor(owned_test_fd(receiver.into())).unwrap();
         sender.write_all(b"x").unwrap();
         assert!(source.try_read(Some(Duration::ZERO)).unwrap().is_some());
         source.waker().wake().unwrap();
@@ -744,8 +740,7 @@ mod tests {
     fn zero_timeout_reads_a_complete_queued_paste() {
         let (mut sender, receiver) = UnixStream::pair().unwrap();
         let mut source =
-            UnixInternalEventSource::from_file_descriptor(FileDesc::Owned(receiver.into()))
-                .unwrap();
+            UnixInternalEventSource::from_file_descriptor(owned_test_fd(receiver.into())).unwrap();
         let text = "x".repeat(TTY_BUFFER_SIZE);
         write!(sender, "\x1b[200~{text}\x1b[201~").unwrap();
         assert_eq!(

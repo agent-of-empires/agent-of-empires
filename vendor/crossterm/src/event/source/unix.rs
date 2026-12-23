@@ -10,6 +10,21 @@ pub(crate) use self::tty::UnixInternalEventSource;
 #[cfg(not(feature = "use-dev-tty"))]
 pub(crate) use self::mio::UnixInternalEventSource;
 
+#[cfg(all(test, target_os = "linux"))]
+fn owned_test_fd(
+    fd: std::os::fd::OwnedFd,
+) -> crate::terminal::sys::file_descriptor::FileDesc<'static> {
+    use crate::terminal::sys::file_descriptor::FileDesc;
+
+    #[cfg(feature = "libc")]
+    {
+        use std::os::fd::IntoRawFd;
+        FileDesc::new(fd.into_raw_fd(), true)
+    }
+    #[cfg(not(feature = "libc"))]
+    FileDesc::Owned(fd)
+}
+
 #[cfg(target_os = "linux")]
 mod hangup {
     use std::io;
@@ -70,6 +85,7 @@ mod hangup {
 
     #[cfg(test)]
     mod tests {
+        use super::super::owned_test_fd;
         use super::*;
         use crate::event::{source::EventSource, Event, InternalEvent, KeyCode};
         use rustix::fd::OwnedFd;
@@ -86,20 +102,10 @@ mod hangup {
             Ok((master, slave))
         }
 
-        fn file_desc(fd: OwnedFd) -> FileDesc<'static> {
-            #[cfg(feature = "libc")]
-            {
-                use std::os::fd::IntoRawFd;
-                FileDesc::new(fd.into_raw_fd(), true)
-            }
-            #[cfg(not(feature = "libc"))]
-            FileDesc::Owned(fd)
-        }
-
         #[test]
         fn only_a_hung_up_slave_turns_eio_into_eof() -> io::Result<()> {
             let (master, slave) = pty()?;
-            let slave = file_desc(slave);
+            let slave = owned_test_fd(slave);
             let eio = || io::Error::from(Errno::IO);
             assert_eq!(
                 input_error(&slave, eio(), false).raw_os_error(),
@@ -117,7 +123,7 @@ mod hangup {
                 io::ErrorKind::PermissionDenied
             );
             let (master, slave) = pty()?;
-            let master = file_desc(master);
+            let master = owned_test_fd(master);
             drop(slave);
             assert_eq!(
                 input_error(&master, eio(), true).raw_os_error(),
@@ -131,7 +137,7 @@ mod hangup {
             let (master, slave) = pty()?;
             let reopened_from = master.try_clone()?;
             let mut source =
-                super::super::UnixInternalEventSource::from_file_descriptor(file_desc(master))?;
+                super::super::UnixInternalEventSource::from_file_descriptor(owned_test_fd(master))?;
             drop(slave);
             let deadline = Some(Duration::from_secs(1));
             assert_eq!(
