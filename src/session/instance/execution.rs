@@ -3116,13 +3116,13 @@ fn resume_contract(
     builtin.map_or((false, None), contract)
 }
 
-fn name_refused_selector(error: anyhow::Error, word: &str) -> anyhow::Error {
-    match ManagedResumeCause::session_selector(word) {
-        Some(selector) => error.context(ManagedResumeCause::UnsupportedManagedArguments(Some(
-            selector,
-        ))),
-        None => error,
-    }
+fn name_refused_selector(agent: &AgentDef<'_>, error: anyhow::Error, word: &str) -> anyhow::Error {
+    let resumes_by_subcommand = agent.session_support.as_ref().is_some_and(|support| {
+        matches!(support.resume, crate::agents::ResumeStrategy::Subcommand(_))
+    });
+    let selector = ManagedResumeCause::session_selector(word)
+        .filter(|selector| selector.starts_with('-') || resumes_by_subcommand);
+    error.context(ManagedResumeCause::UnsupportedManagedArguments(selector))
 }
 
 pub(super) fn validate_managed_arguments(
@@ -3228,6 +3228,7 @@ pub(super) fn validate_managed_arguments(
         {
             if argv.forbidden_subcommands.contains(&word.as_str()) {
                 return Err(name_refused_selector(
+                    agent,
                     anyhow::anyhow!(
                         "native subcommand {word} is not supported for a managed conversation"
                     ),
@@ -3236,6 +3237,7 @@ pub(super) fn validate_managed_arguments(
             }
         } else {
             return Err(name_refused_selector(
+                agent,
                 anyhow::anyhow!("argument {key} is not supported for a managed {} conversation; remove native selectors and unsupported context overrides", agent.name),
                 key,
             ));
@@ -4393,7 +4395,7 @@ preassign = true
 
     /// Installs a sidecar-backed declaration for `tool`. A bundled fallback such
     /// as `omp` is only replaced by a reserved-namespace id.
-    fn install_declared_sidecar_plugin(id: &str, tool: &str) {
+    fn install_declared_sidecar_plugin(id: &str, tool: &str, flag: &str) {
         install_declared_manifest(
             id,
             &format!(
@@ -4407,7 +4409,7 @@ tool = "{tool}"
 command = "{tool}"
 [agent_integrations.launch.resume]
 kind = "flag"
-flag = "--continue"
+flag = "{flag}"
 [agent_integrations.launch.capture]
 backend = "extension_sidecar"
 host = "pane_scoped"
@@ -4465,7 +4467,7 @@ sandbox = "pane_scoped"
             "example-helper",
             "#!/bin/sh\nexit 0\n",
         );
-        install_declared_sidecar_plugin("acme.sidecar", "example-helper");
+        install_declared_sidecar_plugin("acme.sidecar", "example-helper", "--continue");
 
         let project = temp.path().join("project");
         std::fs::create_dir_all(&project).unwrap();
@@ -4548,7 +4550,7 @@ sandbox = "pane_scoped"
         )
         .unwrap();
 
-        install_declared_sidecar_plugin("aoe.sidecar", "omp");
+        install_declared_sidecar_plugin("aoe.sidecar", "omp", "--continue");
         assert!(crate::agents::get_agent("omp").is_none());
 
         instance.agent_session_id = Some(sid.into());
@@ -5291,6 +5293,9 @@ sandbox = "unsupported"
             ("claude", "claude --continue", "", Some("--continue")),
             ("codex", "codex", "resume", Some("resume")),
             ("codex", "codex", "resume secret-token", Some("resume")),
+            ("omp", "omp", "--fork secret-token", Some("--fork")),
+            ("codex", "codex", "fork secret-token", Some("fork")),
+            ("claude", "claude", "resume secret-token prompt", None),
             ("claude", "claude", "--settings secret-token", None),
             ("codex", "codex", "-c secret-token=1", None),
             ("claude", "claude", "--model $(secret-token)", None),
@@ -5332,25 +5337,7 @@ sandbox = "unsupported"
             "omp",
             "#!/bin/sh\nexit 0\n",
         );
-        install_declared_manifest(
-            "aoe.sidecar",
-            r#"
-id = "aoe.sidecar"
-name = "Sidecar"
-version = "1.0.0"
-api_version = 34
-[[agent_integrations]]
-tool = "omp"
-command = "omp"
-[agent_integrations.launch.resume]
-kind = "flag"
-flag = "--resume"
-[agent_integrations.launch.capture]
-backend = "extension_sidecar"
-host = "pane_scoped"
-sandbox = "pane_scoped"
-"#,
-        );
+        install_declared_sidecar_plugin("aoe.sidecar", "omp", "--resume");
         let sid = "44444444-5555-4666-8777-888888888888";
         let mut instance = Instance::new("omp-restart", temp.path().to_str().unwrap());
         instance.tool = "omp".into();

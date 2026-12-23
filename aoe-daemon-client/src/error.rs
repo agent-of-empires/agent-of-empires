@@ -1,6 +1,9 @@
 //! Fixed error discriminators shared by native clients and daemon handlers.
 
-use reqwest::{header::HeaderMap, StatusCode};
+use reqwest::{
+    header::{HeaderMap, HeaderValue},
+    StatusCode,
+};
 use serde::{Deserialize, Serialize};
 
 pub const ERROR_CODE_HEADER: &str = "aoe-error-code";
@@ -649,11 +652,14 @@ fn managed_resume_cause(headers: &HeaderMap) -> ManagedResumeCause {
 }
 
 fn managed_resume_selector(headers: &HeaderMap) -> Option<&'static str> {
-    let mut values = headers.get_all(MANAGED_RESUME_ARGUMENT_HEADER).iter();
-    match (values.next(), values.next()) {
-        (Some(value), None) => ManagedResumeCause::session_selector(value.to_str().ok()?),
-        _ => None,
-    }
+    let value = single_header(headers, MANAGED_RESUME_ARGUMENT_HEADER)?;
+    ManagedResumeCause::session_selector(value.to_str().ok()?)
+}
+
+pub(crate) fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a HeaderValue> {
+    let mut values = headers.get_all(name).iter();
+    let value = values.next()?;
+    values.next().is_none().then_some(value)
 }
 
 macro_rules! fresh_recovery_footer {
@@ -741,7 +747,9 @@ session_selectors!(
     "--session",
     "--session-id",
     "--restore",
-    "resume"
+    "--fork",
+    "resume",
+    "fork"
 );
 
 /// Finite reasons safe to present without exposing native diagnostics.

@@ -1698,15 +1698,10 @@ fn mutation_cursor(
     headers: &reqwest::header::HeaderMap,
     expected_epoch: &str,
 ) -> Result<RuntimeCursor, DaemonClientError> {
-    fn single<'a>(headers: &'a reqwest::header::HeaderMap, name: &str) -> Option<&'a HeaderValue> {
-        let mut values = headers.get_all(name).iter();
-        let value = values.next()?;
-        values.next().is_none().then_some(value)
-    }
-    single(headers, RUNTIME_EPOCH_HEADER)
+    error::single_header(headers, RUNTIME_EPOCH_HEADER)
         .filter(|value| !expected_epoch.is_empty() && value.as_bytes() == expected_epoch.as_bytes())
         .ok_or(DaemonClientError::InvalidMutationReceipt)?;
-    let revision = single(headers, RUNTIME_REVISION_HEADER)
+    let revision = error::single_header(headers, RUNTIME_REVISION_HEADER)
         .and_then(|value| value.to_str().ok())
         .filter(|value| value.bytes().all(|byte| byte.is_ascii_digit()))
         .and_then(|value| value.parse::<u64>().ok())
