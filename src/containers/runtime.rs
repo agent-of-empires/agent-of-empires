@@ -820,11 +820,15 @@ impl ContainerRuntime {
     }
 
     /// A container without the label predates it and matches.
-    pub fn provider_binding_matches(&self, name: &str, expected: &str) -> Result<Option<bool>> {
+    pub fn provider_binding_matches(
+        &self,
+        name: &str,
+        accepted: &[String],
+    ) -> Result<Option<bool>> {
         self.label_matches(
             name,
             crate::containers::container_interface::PROVIDER_BINDING_LABEL,
-            |value| value.is_none_or(|value| value == expected),
+            |value| value.is_none_or(|value| accepted.iter().any(|label| label == value)),
         )
     }
 

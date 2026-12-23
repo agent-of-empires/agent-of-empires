@@ -738,7 +738,8 @@ impl Instance {
                 // mounts only the store, whose copy the come-up no longer
                 // refreshes; or with other provider grants.
                 recreate = container.shared_credential_mounts_match(&config)? == Some(false)
-                    || container.provider_binding_matches(&config.provider_binding)? == Some(false);
+                    || container.provider_binding_matches(&config.provider_binding.accepted)?
+                        == Some(false);
                 if recreate {
                     if acp_workspace_guard {
                         self.ensure_config_mounts_project(&config)?;
@@ -966,7 +967,7 @@ impl Instance {
             sandbox,
             &config.profile.session,
         )?;
-        Ok(container.provider_binding_matches(&binding)? == Some(false))
+        Ok(container.provider_binding_matches(&binding.accepted)? == Some(false))
     }
 
     fn container_agent_identity(&self) -> Result<String> {
@@ -2281,8 +2282,9 @@ mod tests {
             // A launch of the outgoing agent refuses the container built for the target.
             inst.forget_switch_admission(target);
             let outgoing = inst.build_container_config_for_test().unwrap();
-            assert_ne!(
-                outgoing.provider_binding, config.provider_binding,
+            let accepted = &outgoing.provider_binding.accepted;
+            assert!(
+                !accepted.contains(&config.provider_binding.label),
                 "{stored} -> {target}"
             );
         }

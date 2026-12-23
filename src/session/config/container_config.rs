@@ -2931,16 +2931,14 @@ impl<'a> ContainerAgentSelection<'a> {
                 session,
             ),
         };
-        let effective = crate::session::environment::effective_provider(
-            &providers,
-            sandbox_info.provider.as_deref(),
-        );
+        let pick = sandbox_info.provider.as_deref();
+        let effective = crate::session::environment::effective_provider(&providers, pick);
         let mounts = provider_mounts(
             effective.map(|(provider, _)| provider),
             home,
             crate::containers::get_container_runtime().supports_read_only_volumes(),
         );
-        let binding = provider_binding(&providers, sandbox_info.provider.as_deref());
+        let binding = provider_binding(&providers, pick);
         ProviderGrant {
             providers,
             mounts,
@@ -2952,45 +2950,57 @@ impl<'a> ContainerAgentSelection<'a> {
 struct ProviderGrant {
     providers: Vec<aoe_plugin_api::agent_integration::AgentProvider>,
     mounts: Vec<VolumeMount>,
-    binding: String,
+    binding: crate::containers::container_interface::ProviderBinding,
 }
 
-/// The provider binding [`build_container_config`] labels a container of `agent_selection`
-/// with, which a container must carry to be reused.
+/// The provider binding [`build_container_config`] gives a container of `agent_selection`.
 pub(crate) fn container_provider_binding(
     agent_selection: &ContainerAgentSelection<'_>,
     sandbox_info: &SandboxInfo,
     session: &super::SessionConfig,
-) -> Result<String> {
+) -> Result<crate::containers::container_interface::ProviderBinding> {
     let home = dirs::home_dir().ok_or_else(|| anyhow::anyhow!("Could not find home directory"))?;
     Ok(agent_selection
         .provider_grant(sandbox_info, session, &home)
         .binding)
 }
 
-/// What a container may take from its agent's providers: `none` without any, else a digest
-/// of each provider's declared id, routing flags, activation key, forwarded keys and mounts,
-/// and the session pick. A container built with other grants, such as for the agent a switch never handed
-/// over to or before a plugin update changed them, is then not reused. Nothing read from the
-/// host goes in, so a daemon restarted under another environment keeps the container. The
+/// What a container takes from its agent's providers: `none` when no provider is in effect,
+/// else a digest of the one in effect, its declared id, routing flags when picked,
+/// activation key name, forwarded keys and mounts. A container is reused with any label the
+/// selection could get under any host environment: the picked provider's alone, else `none`
+/// or that of a provider a host variable activates. So a container granted nothing serves
+/// any agent without a pick, a daemon restarted under another environment keeps its
+/// container, and one built for another agent, pick or plugin update is replaced. The
 /// agent's name is left out: an alias reaches the same grants under another name.
 fn provider_binding(
     providers: &[aoe_plugin_api::agent_integration::AgentProvider],
     pick: Option<&str>,
-) -> String {
+) -> crate::containers::container_interface::ProviderBinding {
     use sha2::{Digest, Sha256};
-    if providers.is_empty() {
-        return "none".to_string();
-    }
-    let declared: Vec<_> = providers
-        .iter()
-        .map(|p| (&p.id, &p.env, &p.active_when, &p.forward, &p.mounts))
-        .collect();
-    let declared = serde_json::to_vec(&(declared, pick)).expect("provider fields serialize");
-    Sha256::digest(declared)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    let digest = |p: &aoe_plugin_api::agent_integration::AgentProvider, picked: bool| -> String {
+        let routing = picked.then_some(&p.env);
+        let declared = (&p.id, routing, &p.active_when, &p.forward, &p.mounts);
+        let declared = serde_json::to_vec(&declared).expect("provider fields serialize");
+        Sha256::digest(declared)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    };
+    let label = crate::session::environment::effective_provider(providers, pick)
+        .map_or_else(|| "none".to_string(), |(p, picked)| digest(p, picked));
+    let accepted = match pick.and_then(|pick| providers.iter().find(|p| p.id == pick)) {
+        Some(picked) => vec![digest(picked, true)],
+        None => std::iter::once("none".to_string())
+            .chain(
+                providers
+                    .iter()
+                    .filter(|p| p.active_when.is_some())
+                    .map(|p| digest(p, false)),
+            )
+            .collect(),
+    };
+    crate::containers::container_interface::ProviderBinding { label, accepted }
 }
 
 /// A `volume_ignores` entry containing glob metacharacters is expanded against the
@@ -8630,7 +8640,7 @@ volume_ignores = ["target", "node_modules"]
             (None, Some("vertex"), "opencode", true, false, false),
         ];
 
-        // The binding a reuse compares follows the declarations, never the host's variables.
+        // The labels a reuse accepts follow the declarations, never the host's variables.
         let mut bindings = std::collections::HashMap::new();
         for &(flag, provider, tool, write_default, write_custom, mounted) in cases {
             let label = format!("flag={flag:?} provider={provider:?} tool={tool}");
@@ -8654,10 +8664,11 @@ volume_ignores = ["target", "node_modules"]
 
             let project_dir = TempDir::new().unwrap();
             let config = run_build_for_vertex_test(tool, None, provider, project_dir.path());
-            let binding = bindings
+            let accepted = bindings
                 .entry((provider, tool))
-                .or_insert(config.provider_binding.clone());
-            assert_eq!(*binding, config.provider_binding, "{label}");
+                .or_insert(config.provider_binding.accepted.clone());
+            assert_eq!(*accepted, config.provider_binding.accepted, "{label}");
+            assert!(accepted.contains(&config.provider_binding.label), "{label}");
             let mount = config.volumes.iter().find(|v| v.container_path == TARGET);
             assert_eq!(mount.is_some(), mounted, "{label}");
             if let Some(mount) = mount {
@@ -8694,18 +8705,33 @@ volume_ignores = ["target", "node_modules"]
             assert_eq!(mount.read_only, read_only_volumes);
         }
 
-        // An update that withdraws a provider's mount or changes only its activation key
-        // changes the binding a reuse compares.
+        // A container granted nothing serves Claude and Codex alike without a pick; one
+        // holding a grant serves only a selection that can get it, under the same plugin.
+        let nothing = provider_binding(providers, None);
+        assert_eq!(nothing.label, "none");
+        assert!(provider_binding(&[], None)
+            .accepted
+            .contains(&nothing.label));
+        std::env::set_var("CLAUDE_CODE_USE_VERTEX", "1");
+        let activated = provider_binding(providers, None).label;
+        std::env::remove_var("CLAUDE_CODE_USE_VERTEX");
+        let picked = provider_binding(providers, Some("vertex")).label;
+        assert!(nothing.accepted.contains(&activated));
+        // A grant change replaces the container either way: Claude's Vertex grant to Codex,
+        // and Codex's empty grant to Claude picking Vertex.
+        assert!(!provider_binding(&[], None).accepted.contains(&activated));
+        let vertex_pick = provider_binding(providers, Some("vertex")).accepted;
+        assert!(!vertex_pick.contains(&nothing.label));
+        assert!(!nothing.accepted.contains(&picked));
         let mut withdrawn = providers.to_vec();
         withdrawn.iter_mut().for_each(|p| p.mounts.clear());
         let mut rekeyed = providers.to_vec();
         let vertex = rekeyed.iter_mut().find(|p| p.id == "vertex").unwrap();
         vertex.active_when = Some("OTHER_USE_VERTEX".to_string());
         for updated in [withdrawn, rekeyed] {
-            assert_ne!(
-                provider_binding(providers, None),
-                provider_binding(&updated, None)
-            );
+            assert!(!provider_binding(&updated, None)
+                .accepted
+                .contains(&activated));
         }
     }
 

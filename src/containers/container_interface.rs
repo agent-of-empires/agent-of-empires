@@ -186,6 +186,14 @@ pub struct RunPolicy {
     pub extra_run_args: Vec<String>,
 }
 
+/// The provider grant a container is labelled with, and the labels a container of the same
+/// selection may carry to be reused.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProviderBinding {
+    pub label: String,
+    pub accepted: Vec<String>,
+}
+
 #[derive(Default)]
 pub struct ContainerConfig {
     pub working_dir: String,
@@ -209,7 +217,7 @@ pub struct ContainerConfig {
     pub agent_tool: String,
     /// Labelled at create, when not empty, so a container built with other provider
     /// grants is not reused.
-    pub provider_binding: String,
+    pub provider_binding: ProviderBinding,
     /// Labelled at create so the container carries the root it was built against
     /// through an interrupted publication and any later adoption.
     pub workspace_root_identity: Option<crate::session::DirectoryIdentity>,

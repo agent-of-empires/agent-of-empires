@@ -260,8 +260,8 @@ impl DockerContainer {
         self.runtime.agent_tool_matches(&self.name, identity)
     }
 
-    pub fn provider_binding_matches(&self, expected: &str) -> Result<Option<bool>> {
-        self.runtime.provider_binding_matches(&self.name, expected)
+    pub fn provider_binding_matches(&self, accepted: &[String]) -> Result<Option<bool>> {
+        self.runtime.provider_binding_matches(&self.name, accepted)
     }
 
     pub fn mount_fingerprint_matches(&self, config: &ContainerConfig) -> Result<Option<bool>> {
