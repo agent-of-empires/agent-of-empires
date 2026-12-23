@@ -395,6 +395,14 @@ describe("subagents", () => {
     });
   });
 
+  it.each([
+    ["is carried when the call is marked", true, true],
+    ["is absent when the call is not marked", undefined, undefined],
+  ])("output_redacted %s", (_label, flag, expected) => {
+    const [part] = toolParts([toolStart("t1", { output_redacted: flag })]);
+    expect(payload(part!)._aoe_output_redacted).toBe(expected);
+  });
+
   it("threads stopped onto top-level results and through subagent payloads", () => {
     const stopped = (id: string) => row(`stopped-${id}-9`, "tool_stopped", "", { toolCallId: id });
     const [top] = toolParts([toolStart("t1"), stopped("t1")]);

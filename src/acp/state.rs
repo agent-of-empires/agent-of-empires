@@ -1641,7 +1641,6 @@ impl AcpState {
                 diffs,
                 parent_tool_call_id,
                 tool_presentation,
-                ..
             } => {
                 if let Some(tool) = self
                     .in_flight_tool

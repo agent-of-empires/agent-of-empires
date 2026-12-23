@@ -74,9 +74,6 @@ pub struct TranscriptRow {
     /// `at` is when it was loaded, not when it was sent.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub imported: bool,
-    /// A `tool_start` row whose call's real output the client never received.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub output_redacted: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1084,7 +1081,6 @@ impl TranscriptModel {
         let merged = merge_tool_start(row.tool.as_ref().unwrap_or(tool_call), tool_call);
         row.text = merged.name.clone();
         row.at = merged.started_at;
-        row.output_redacted = merged.output_redacted;
         row.tool = Some(merged);
         vec![patch(row)]
     }
@@ -1414,7 +1410,6 @@ impl TranscriptRow {
             message_start: false,
             unprompted_turn: None,
             imported: false,
-            output_redacted: false,
         }
     }
 }
@@ -1441,7 +1436,6 @@ fn tool_start_row(tool: ToolCall) -> TranscriptRow {
     );
     row.at = tool.started_at;
     row.tool_call_id = Some(tool.id.clone());
-    row.output_redacted = tool.output_redacted;
     row.tool = Some(tool);
     row
 }
@@ -1678,7 +1672,6 @@ fn merge_into(prev: &TranscriptRow, incoming: TranscriptRow) -> TranscriptRow {
             let mut row = prev.clone();
             row.text = merged.name.clone();
             row.at = merged.started_at;
-            row.output_redacted = merged.output_redacted;
             row.tool = Some(merged);
             return row;
         }
@@ -1931,6 +1924,7 @@ mod tests {
             m.rows()
                 .iter()
                 .find(|r| r.id == "start-t")
+                .and_then(|r| r.tool.as_ref())
                 .unwrap()
                 .output_redacted
         };

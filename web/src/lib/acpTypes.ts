@@ -1165,8 +1165,6 @@ export interface TranscriptRow {
   message_start?: boolean;
   unprompted_turn?: number;
   imported?: boolean;
-  /** On a `tool_start` row: the call's real output never reached the client. */
-  output_redacted?: boolean;
 }
 
 export type TranscriptDelta =
@@ -1228,7 +1226,6 @@ export function transcriptRowToActivity(row: TranscriptRow, sessionId: string): 
     ? {
         ...row.tool,
         raw_name: row.tool.raw_name ?? row.tool.name,
-        ...(row.output_redacted && { output_redacted: true }),
       }
     : undefined;
   const attachments =
@@ -2310,6 +2307,8 @@ function mergeToolStart(prev: ToolCall, incoming: ToolCall): ToolCall {
     parent_tool_call_id: incoming.parent_tool_call_id ?? prev.parent_tool_call_id,
     memory_recall: incoming.memory_recall ?? prev.memory_recall,
     tool_presentation: mergeToolPresentation(incoming.tool_presentation, prev.tool_presentation),
+    // The key is absent when false, so a repeated start without it clears the marker.
+    output_redacted: incoming.output_redacted,
   };
 }
 
