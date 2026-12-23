@@ -107,9 +107,25 @@ async fn cleanup_session_records(profile: &str, force: bool, offset: usize) -> R
         );
         println!("    Missing checkout: {}", terminal_text(&row.missing_path));
     }
+    if !plan.unchecked.is_empty() {
+        println!("Sessions whose checkout could not be verified (not eligible for cleanup):");
+        for row in &plan.unchecked {
+            println!(
+                "  {} ({})",
+                terminal_text(&row.title),
+                terminal_text(&row.id)
+            );
+        }
+        if plan.more_unchecked > 0 {
+            println!(
+                "  {} more Sessions could not be verified.",
+                plan.more_unchecked
+            );
+        }
+    }
     if plan.sessions.is_empty() {
         println!(
-            "No orphaned Sessions at this offset ({} total).",
+            "No verified orphaned Sessions at this offset ({} total).",
             plan.total_candidates
         );
         return Ok(());

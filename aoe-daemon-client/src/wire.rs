@@ -671,6 +671,16 @@ pub struct OrphanSessionPlan {
     pub sessions: Vec<OrphanSessionCandidate>,
     pub plan_id: Option<String>,
     pub total_candidates: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unchecked: Vec<UncheckedOrphanSession>,
+    #[serde(default)]
+    pub more_unchecked: usize,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct UncheckedOrphanSession {
+    pub id: String,
+    pub title: String,
 }
 
 #[derive(Debug, Deserialize, Serialize)]

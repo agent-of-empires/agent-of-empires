@@ -44,7 +44,8 @@ fn orphan_cleanup_cli_previews_declines_and_applies() {
     let mut h = TuiTestHarness::new_in_tmp("orphan-cleanup-cli");
     h.remove_env("AOE_CITYHALL_MODE");
     h.stop_daemon_on_drop();
-    let rows = seed_orphan_cleanup(&h, &["orphan"]);
+    std::fs::write(h.home_path().join("blocked"), b"not a directory").unwrap();
+    let rows = seed_orphan_cleanup(&h, &["blocked/checkout", "orphan"]);
     let before = std::fs::read(&rows).unwrap();
     let offline = h.run_cli(&[
         "--no-autostart",
@@ -67,6 +68,16 @@ fn orphan_cleanup_cli_previews_declines_and_applies() {
     let worktree = ["worktree", "cleanup", "--sessions-only"];
     let preview = h.run_cli_ok(&worktree);
     assert!(preview.contains("orphan") && preview.contains("Dry-run"));
+    assert!(preview.contains("could not be verified") && preview.contains("blocked/checkout"));
+    let offset = h.run_cli_ok(&[
+        "worktree",
+        "cleanup",
+        "--sessions-only",
+        "--offset",
+        "1",
+        "--force",
+    ]);
+    assert!(offset.contains("blocked/checkout") && !offset.contains("Remove these"));
     assert_eq!(std::fs::read(&rows).unwrap(), before);
     assert_eq!(entries(), before_entries);
 
@@ -83,9 +94,61 @@ fn orphan_cleanup_cli_previews_declines_and_applies() {
         String::from_utf8_lossy(&done.stderr)
     );
     assert!(String::from_utf8_lossy(&done.stdout).contains("Removed Session"));
-    let rows: Vec<serde_json::Value> =
+    let rows: Vec<agent_of_empires::session::Instance> =
         serde_json::from_slice(&std::fs::read(rows).unwrap()).unwrap();
-    assert!(rows.is_empty());
+    assert_eq!(
+        rows.iter()
+            .map(|row| row.title.as_str())
+            .collect::<Vec<_>>(),
+        ["blocked/checkout"]
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[parallel]
+async fn orphan_cleanup_apply_refuses_unchecked_checkout_without_writing() {
+    use agent_of_empires::daemon::{
+        local_unix_client, ApiErrorCode, DaemonClientError, OrphanSessionApplyBody,
+        OrphanSessionPlanBody,
+    };
+
+    require_tmux!();
+    let mut h = TuiTestHarness::new_in_tmp("orphan-cleanup-unchecked");
+    h.remove_env("AOE_CITYHALL_MODE");
+    h.stop_daemon_on_drop();
+    let rows = seed_orphan_cleanup(&h, &["orphan", "blocked/checkout"]);
+    h.run_cli_ok(&["serve", "--core-only"]);
+    let sdk = local_unix_client(app_dir_in(h.home_path()).join("daemon/api.sock")).unwrap();
+    let (info, _) = sdk.runtime_info_with_cursor().await.unwrap();
+    let plan = sdk
+        .plan_orphan_sessions(
+            &OrphanSessionPlanBody {
+                profile: None,
+                prepare_apply: true,
+                offset: 0,
+            },
+            &info.epoch,
+        )
+        .await
+        .unwrap()
+        .outcome;
+    assert_eq!(plan.sessions.len(), 2);
+
+    let before = std::fs::read(&rows).unwrap();
+    std::fs::write(h.home_path().join("blocked"), b"not a directory").unwrap();
+    let apply = OrphanSessionApplyBody {
+        plan_id: plan.plan_id.unwrap(),
+        discard: false,
+    };
+    assert!(matches!(
+        sdk.apply_orphan_session_plan(&apply, &info.epoch).await,
+        Err(DaemonClientError::Status {
+            code: Some(ApiErrorCode::CleanupInventoryUnavailable),
+            ..
+        })
+    ));
+    assert_eq!(std::fs::read(&rows).unwrap(), before);
 }
 
 #[cfg(unix)]
@@ -216,12 +279,15 @@ fn orphan_cleanup_progresses_in_confirmed_batches() {
     h.remove_env("AOE_CITYHALL_MODE");
     h.stop_daemon_on_drop();
     let names: Vec<_> = (0..513).map(|index| format!("orphan-{index:03}")).collect();
-    let names: Vec<_> = names.iter().map(String::as_str).collect();
+    let mut names: Vec<_> = names.iter().map(String::as_str).collect();
+    std::fs::write(h.home_path().join("blocked"), b"not a directory").unwrap();
+    names.push("blocked/checkout");
     seed_orphan_cleanup(&h, &names);
     h.run_cli_ok(&["serve", "--core-only"]);
 
     let preview = h.run_cli_ok(&["worktree", "cleanup", "--sessions-only"]);
     assert!(preview.contains("Showing 512 of 513 orphaned Sessions"));
+    assert!(preview.contains("blocked/checkout"));
     assert!(!preview.contains("orphan-512"));
     let later = h.run_cli_ok(&["worktree", "cleanup", "--sessions-only", "--offset", "512"]);
     assert!(later.contains("orphan-512"));

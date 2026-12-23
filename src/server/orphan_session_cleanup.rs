@@ -23,7 +23,7 @@ use crate::{
     daemon::{
         ApiErrorCode, KeptOrphanSession, OrphanSessionApplyBody, OrphanSessionCandidate,
         OrphanSessionKeepReason as Keep, OrphanSessionOutcome, OrphanSessionPlan,
-        OrphanSessionPlanBody, RuntimeHealth, RUNTIME_EPOCH_HEADER,
+        OrphanSessionPlanBody, RuntimeHealth, UncheckedOrphanSession, RUNTIME_EPOCH_HEADER,
     },
     session::{orphans::checked_orphaned_session, Instance, SessionStore, Storage},
     time::Timestamp,
@@ -116,6 +116,8 @@ struct Candidates {
     rows: BTreeMap<String, RowIdentity>,
     display: Vec<OrphanSessionCandidate>,
     total: usize,
+    unchecked: Vec<UncheckedOrphanSession>,
+    more_unchecked: usize,
 }
 
 fn select_candidates(inventory: &[Instance], offset: usize) -> anyhow::Result<Candidates> {
@@ -124,8 +126,20 @@ fn select_candidates(inventory: &[Instance], offset: usize) -> anyhow::Result<Ca
     let now = Timestamp::now();
     for row in inventory {
         anyhow::ensure!(seen.insert(row.id.as_str()), "duplicate Session ID");
-        if !checked_orphaned_session(row, now)? {
-            continue;
+        match checked_orphaned_session(row, now) {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(_) => {
+                if candidates.unchecked.len() < MAX_CANDIDATES {
+                    candidates.unchecked.push(UncheckedOrphanSession {
+                        id: row.id.clone(),
+                        title: row.title.clone(),
+                    });
+                } else {
+                    candidates.more_unchecked += 1;
+                }
+                continue;
+            }
         }
         candidates.total += 1;
         if candidates.total <= offset || candidates.rows.len() == MAX_CANDIDATES {
@@ -246,6 +260,8 @@ pub(super) async fn plan_orphan_sessions(
             rows,
             display: sessions,
             total: total_candidates,
+            unchecked,
+            more_unchecked,
         },
     ))) = result
     else {
@@ -278,6 +294,8 @@ pub(super) async fn plan_orphan_sessions(
             sessions,
             plan_id,
             total_candidates,
+            unchecked,
+            more_unchecked,
         }),
     )
 }
