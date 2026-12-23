@@ -1,6 +1,6 @@
 // Renaming a sidebar Group, in every profile it spans as Hide does.
 
-import { fetchSessions, renameGroup, type GroupWriteResult } from "./api";
+import { fetchSessions, renameGroup, WRITE_RECEIPT_DEADLINE_MS, type GroupWriteResult } from "./api";
 import { normalizeGroupPath } from "./sidebarGroups";
 import type { SessionResponse } from "./types";
 
@@ -73,8 +73,9 @@ export async function renameGroupInProfiles(
     const done = order.slice(0, i);
     let failed = [profile];
     // With no answer or a server error the Daemon may have committed, so its paths say whether this profile moved.
+    // A list that doesn't come in time counts as not renamed.
     if (result.status === 0 || result.status >= 500) {
-      const now = await fetchSessions();
+      const now = await fetchSessions(AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS));
       if (now && !profilesUnder(now.sessions, from).includes(profile)) {
         done.push(profile);
         failed = [];

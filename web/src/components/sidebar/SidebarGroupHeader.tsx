@@ -77,11 +77,12 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
   const [renaming, setRenaming] = useState(false);
   // Offline or read-only takes Rename away; the header comes back rather than the field.
   if (renaming && !props.onRename) setRenaming(false);
+  // On each refresh, so a header already at the new path takes focus as well as one the refresh mounts.
   useEffect(() => {
     if (!group.groupPath || focusOnMount !== group.groupPath) return;
     focusOnMount = null;
     if (!document.activeElement || document.activeElement === document.body) buttonRef.current?.focus();
-  }, [group.groupPath]);
+  }, [group]);
   const { menu, menuRef, openMenu, closeMenu } = useContextMenu<{ x: number; y: number }>(openedAtRef);
   // iOS Safari fires no contextmenu on a hold, so a hold opens the menu, as on a Session row.
   const longPress = useLongPress(hasMenu, (x, y) => {
