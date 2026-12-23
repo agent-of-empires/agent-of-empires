@@ -6679,7 +6679,7 @@ mod tests {
                         sent,
                         Err(crate::server::api::sessions::SendKeysError::InputLineBusy)
                     ),
-                    "{case}: {}",
+                    "{case}: {sent:?}: {}",
                     screen(&pinned)
                 );
                 assert!(
@@ -6725,14 +6725,31 @@ mod tests {
             ClearOnDraft,
             ClearOnDraftHeldPastDeadline,
             Leave,
+            StopServerOnDraft,
         }
-        for (name, tool, budget_ms, then, want) in [
+        struct ResumeOnDrop(nix::unistd::Pid);
+        impl Drop for ResumeOnDrop {
+            fn drop(&mut self) {
+                let _ = nix::sys::signal::kill(self.0, nix::sys::signal::Signal::SIGCONT);
+            }
+        }
+        use crate::tmux::InputLineWait::{Busy, Cleared, Unreadable};
+        for (name, tool, budget_ms, then, dialog_checks, want) in [
             (
                 "capture-fails-after-draft",
                 "claude",
                 3_000,
                 Then::KillOnDraft,
                 false,
+                Busy,
+            ),
+            (
+                "capture-fails-after-draft-with-checks",
+                "claude",
+                3_000,
+                Then::KillOnDraft,
+                true,
+                Unreadable,
             ),
             (
                 "cleared-after-deadline",
@@ -6740,13 +6757,15 @@ mod tests {
                 150,
                 Then::ClearOnDraft,
                 false,
+                Busy,
             ),
             (
                 "cleared-in-budget",
                 "claude",
                 3_000,
                 Then::ClearOnDraft,
-                true,
+                false,
+                Cleared,
             ),
             (
                 "empty-after-deadline",
@@ -6754,13 +6773,51 @@ mod tests {
                 1_000,
                 Then::ClearOnDraftHeldPastDeadline,
                 false,
+                Busy,
             ),
-            ("no-rule", "opencode", 3_000, Then::Leave, true),
-            ("unknown-first", "claude", 3_000, Then::KillFirst, true),
-            ("initial-empty", "claude", 0, Then::ClearFirst, true),
-            ("initial-unknown", "claude", 0, Then::KillFirst, true),
+            ("no-rule", "opencode", 3_000, Then::Leave, false, Cleared),
+            (
+                "unknown-first",
+                "claude",
+                3_000,
+                Then::KillFirst,
+                false,
+                Cleared,
+            ),
+            (
+                "initial-empty",
+                "claude",
+                0,
+                Then::ClearFirst,
+                false,
+                Cleared,
+            ),
+            (
+                "initial-unknown",
+                "claude",
+                0,
+                Then::KillFirst,
+                false,
+                Cleared,
+            ),
+            (
+                "initial-unknown-with-checks",
+                "claude",
+                0,
+                Then::KillFirst,
+                true,
+                Unreadable,
+            ),
             // A zero budget still reads once, so a draft refuses rather than reading as unknown.
-            ("zero-budget-draft", "claude", 0, Then::Leave, false),
+            ("zero-budget-draft", "claude", 0, Then::Leave, false, Busy),
+            (
+                "capture-cut-off-after-draft",
+                "claude",
+                1_000,
+                Then::StopServerOnDraft,
+                true,
+                Busy,
+            ),
         ] {
             let mut inst = terminal_turn_instance(&format!("sess-wait-{name}"), name, "unused");
             inst.tool = tool.into();
@@ -6794,6 +6851,7 @@ mod tests {
                     }
                 }
             };
+            let mut stopped = None;
             match then {
                 Then::KillFirst => kill(),
                 Then::Leave => {}
@@ -6821,18 +6879,31 @@ mod tests {
                         });
                     });
                 }
+                Then::StopServerOnDraft => {
+                    let out = crate::tmux::tmux_command()
+                        .args(["display-message", "-p", "#{pid}"])
+                        .output()
+                        .unwrap();
+                    let pid = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
+                    let server = nix::unistd::Pid::from_raw(pid);
+                    stopped = Some(ResumeOnDrop(server));
+                    crate::tmux::test_helpers::on_draft_seen(&pane_id, move || {
+                        nix::sys::signal::kill(server, nix::sys::signal::Signal::SIGSTOP).unwrap();
+                    });
+                }
             }
             // A first read loads the detection manifest; the budget measures only the wait.
             let _ =
                 inst.input_line_in(&session, &pane_id, &crate::tmux::TmuxCommandDeadline::new());
-            let no_blockers: Option<fn(&str) -> Option<()>> = None;
+            let blocked = dialog_checks.then_some(|_: &str| None::<()>);
             let got = inst.wait_for_input_line_unless(
                 &session,
                 &pane_id,
                 std::time::Duration::from_millis(budget_ms),
-                no_blockers,
+                blocked,
             );
-            assert_eq!(got == crate::tmux::InputLineWait::Cleared, want, "{name}");
+            drop(stopped);
+            assert_eq!(got, want, "{name}");
             let waited = drafts.try_recv().is_ok();
             assert_eq!(
                 waited,
@@ -6881,7 +6952,7 @@ mod tests {
                 refused,
                 Some(crate::server::api::sessions::SendKeysError::InputLineBusy)
             ),
-            "{}",
+            "{refused:?}: {}",
             pane_text(&pane)
         );
         let screen = crate::tmux::utils::strip_ansi(&pane_text(&pane));
