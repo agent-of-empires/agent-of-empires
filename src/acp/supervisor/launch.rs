@@ -397,6 +397,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         let mut launched =
             (self.launcher)(config.clone(), AcpSessionId(session_id.to_string())).await;
         if !readmitted && definition_changed(&launched) {
+            readmitted = true;
             resolved =
                 match redefine(&mut config, req.source_profile.clone(), req.proxy.clone()).await {
                     Ok(current) => current,
@@ -426,32 +427,54 @@ impl<S: BroadcastSink> Supervisor<S> {
             )
             .await
             {
-                if let Err(error) = drop_failed_proxy(&mut config) {
-                    launched = Err(error);
-                } else {
-                    config.degraded = Some(name.clone());
-                    // The adapter runs without the plugin's proxy, so it runs core's fields.
-                    config.execution = Some(crate::acp::agent_profiles::Execution {
+                degraded = Some(name.clone());
+                // The adapter runs without the plugin's proxy, so it runs core's fields.
+                let core = |resolved: &crate::acp::agent_profiles::SessionProfile| {
+                    Some(crate::acp::agent_profiles::Execution {
                         own_command: resolved.execution.own_command,
                         ..resolved.profile.execution.clone()
-                    });
-                    degraded = Some(name);
-                    launched = match set_up_adapter(
-                        self.adapter_installer.as_ref(),
-                        &mut config,
-                        reservation.cancellation(),
-                        |event| {
-                            self.publish_next(session_id, event);
-                        },
-                    )
-                    .await
-                    {
-                        AdapterSetup::Ready => {
-                            (self.launcher)(config.clone(), AcpSessionId(session_id.to_string()))
-                                .await
+                    })
+                };
+                launched = match boot_neutral(&mut config, &name) {
+                    Ok(()) => {
+                        config.execution = core(&resolved);
+                        set_up_and_launch(
+                            &self.launcher,
+                            installer,
+                            &mut config,
+                            session_id,
+                            reservation.cancellation(),
+                            publish,
+                        )
+                        .await
+                    }
+                    Err(error) => Err(error),
+                };
+                if !readmitted && definition_changed(&launched) {
+                    resolved =
+                        match redefine(&mut config, req.source_profile.clone(), req.proxy.clone())
+                            .await
+                        {
+                            Ok(current) => current,
+                            Err(error) => {
+                                drop(warmup_guard);
+                                return Err(self.refused_readmission(&lease, error).await);
+                            }
+                        };
+                    launched = match boot_neutral(&mut config, &name) {
+                        Ok(()) => {
+                            config.execution = core(&resolved);
+                            set_up_and_launch(
+                                &self.launcher,
+                                installer,
+                                &mut config,
+                                session_id,
+                                reservation.cancellation(),
+                                publish,
+                            )
+                            .await
                         }
-                        AdapterSetup::Failed(error) => Err(error),
-                        AdapterSetup::Cancelled => Err(AdapterSetup::cancelled()),
+                        Err(error) => Err(error),
                     };
                 }
             }
@@ -1436,15 +1459,13 @@ pub(super) async fn redefine(
     .await?;
     let admitted = config.admitted.as_deref();
     let same_row = admitted.is_none_or(|admitted| {
-        (current.admitted.as_deref()).is_some_and(|row| row.same_plugin_row(admitted))
+        current
+            .admitted
+            .as_deref()
+            .is_some_and(|row| row.same_plugin_row(admitted))
     });
     if !same_row || current.wrapper_substitution != config.wrapper_substitution {
-        return Err(SupervisorError::Acp(admitted.map_or(
-            AcpError::AdapterDefinitionChanged {
-                plugin_id: String::new(),
-            },
-            ResolvedAcpAgent::definition_changed,
-        )));
+        return Err(SupervisorError::Acp(definition_changed_error(admitted)));
     }
     config.adapter_compat = current
         .proxy
@@ -1553,6 +1574,31 @@ pub(super) async fn set_up_and_launch(
 /// A launch refused because its plugin adapter definition changed after preparation.
 pub(super) fn definition_changed<T>(result: &Result<T, AcpError>) -> bool {
     matches!(result, Err(AcpError::AdapterDefinitionChanged { .. }))
+}
+
+/// Drop the proxy that failed for a neutral boot, which the launch definition must allow; a
+/// definition changed to refuse refuses instead.
+pub(super) fn boot_neutral(config: &mut SpawnConfig, name: &str) -> Result<(), AcpError> {
+    let allowed = config
+        .proxy
+        .as_ref()
+        .is_some_and(|proxy| proxy.failure_policy == ProxyFailurePolicy::NeutralBoot);
+    if !allowed {
+        return Err(definition_changed_error(config.admitted.as_deref()));
+    }
+    drop_failed_proxy(config)?;
+    config.degraded = Some(name.to_string());
+    Ok(())
+}
+
+/// The refusal of a launch whose plugin row no longer stands behind it.
+fn definition_changed_error(admitted: Option<&ResolvedAcpAgent>) -> AcpError {
+    admitted.map_or(
+        AcpError::AdapterDefinitionChanged {
+            plugin_id: String::new(),
+        },
+        ResolvedAcpAgent::definition_changed,
+    )
 }
 
 /// Drop the failed proxy. A takeover's neutral boot runs the bundled agent's spec under the

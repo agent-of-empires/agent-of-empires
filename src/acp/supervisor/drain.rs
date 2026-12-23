@@ -1276,6 +1276,7 @@ impl<S: BroadcastSink> Drain<S> {
         // concurrent permanent stop can retire its adapter-side session.
         let mut launched = (self.launcher)(config.clone(), AcpSessionId(session_id.clone())).await;
         if !redefined && super::launch::definition_changed(&launched) {
+            redefined = true;
             launched = match Self::redefine(&mut config).await {
                 Ok(()) => {
                     super::launch::set_up_and_launch(
@@ -1302,42 +1303,17 @@ impl<S: BroadcastSink> Drain<S> {
             )
             .await
             {
-                if let Err(error) = super::launch::drop_failed_proxy(&mut config) {
-                    launched = Err(error);
-                } else {
-                    config.degraded = Some(name.clone());
-                    // The adapter runs without the plugin's proxy, so it runs core's fields.
-                    let (agent, profile, project) = (
-                        config.agent_key.clone(),
-                        config.source_profile.clone(),
-                        config.config_path.clone(),
-                    );
-                    if let Ok(mut core) = tokio::task::spawn_blocking(move || {
-                        super::launch::core_execution(&agent, profile.as_deref(), &project)
-                    })
-                    .await
-                    {
-                        // The relaunch runs the same command as before.
-                        core.own_command = config
-                            .execution
-                            .as_ref()
-                            .is_some_and(|execution| execution.own_command);
-                        config.execution = Some(core);
-                    }
-                    degraded = Some(name);
-                    launched = match set_up_adapter(
-                        self.adapter_installer.as_ref(),
-                        &mut config,
-                        reservation.cancellation(),
-                        |event| self.publish(event.clone()),
-                    )
-                    .await
-                    {
-                        AdapterSetup::Ready => {
-                            (self.launcher)(config.clone(), AcpSessionId(session_id.clone())).await
+                degraded = Some(name.clone());
+                launched = self
+                    .boot_neutral(&mut config, &name, reservation.cancellation())
+                    .await;
+                if !redefined && super::launch::definition_changed(&launched) {
+                    launched = match Self::redefine(&mut config).await {
+                        Ok(()) => {
+                            self.boot_neutral(&mut config, &name, reservation.cancellation())
+                                .await
                         }
-                        AdapterSetup::Failed(error) => Err(error),
-                        AdapterSetup::Cancelled => Err(AdapterSetup::cancelled()),
+                        Err(error) => Err(error),
                     };
                 }
             }
@@ -1498,6 +1474,43 @@ impl<S: BroadcastSink> Drain<S> {
             self.publish(proxy_degraded_notice(name));
         }
         Some((respawn_lease, inbound))
+    }
+
+    /// Relaunch without the proxy that failed, under core's execution.
+    async fn boot_neutral(
+        &self,
+        config: &mut SpawnConfig,
+        name: &str,
+        cancellation: &tokio_util::sync::CancellationToken,
+    ) -> Result<AcpClient, AcpError> {
+        super::launch::boot_neutral(config, name)?;
+        // The adapter runs without the plugin's proxy, so it runs core's fields.
+        let (agent, profile, project) = (
+            config.agent_key.clone(),
+            config.source_profile.clone(),
+            config.config_path.clone(),
+        );
+        if let Ok(mut core) = tokio::task::spawn_blocking(move || {
+            super::launch::core_execution(&agent, profile.as_deref(), &project)
+        })
+        .await
+        {
+            // The relaunch runs the same command as before.
+            core.own_command = config
+                .execution
+                .as_ref()
+                .is_some_and(|execution| execution.own_command);
+            config.execution = Some(core);
+        }
+        super::launch::set_up_and_launch(
+            &self.launcher,
+            self.adapter_installer.as_ref(),
+            config,
+            &self.session_id,
+            cancellation,
+            |event| self.publish(event.clone()),
+        )
+        .await
     }
 
     /// [`super::launch::redefine`] for a respawn, from the inputs its config kept.
