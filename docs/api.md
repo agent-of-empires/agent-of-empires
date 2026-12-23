@@ -1729,6 +1729,10 @@ explicit user submission. Readiness itself remains unconfirmed.
 
 `409 managed_resume_refused` preserves the managed conversation. Its finite
 `aoe-managed-resume-cause` header supplies an application-owned recovery reason.
+When `unsupported_managed_arguments` comes from a native session selector, the
+`aoe-managed-resume-argument` header names it, never its value, and the recovery
+message says to remove it. A missing, unknown, or repeated argument header keeps
+the general message for that cause.
 The `omp_transcript_binding_required` cause identifies an absent OMP conversation
 binding or exact transcript path. `pi_transcript_binding_required` identifies
 the refusal when a matching Pi binding lacks the required transcript path

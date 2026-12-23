@@ -4341,6 +4341,24 @@ struct GuardedStart {
     local_owner: bool,
 }
 
+fn managed_resume_refusal(cause: crate::session::ManagedResumeCause) -> axum::response::Response {
+    let mut response = crate::server::api::api_error_with_code_header(
+        crate::daemon::ApiErrorCode::ManagedResumeRefused(cause),
+        cause.message(),
+    );
+    response.headers_mut().insert(
+        crate::daemon::MANAGED_RESUME_CAUSE_HEADER,
+        axum::http::HeaderValue::from_static(cause.as_str()),
+    );
+    if let crate::session::ManagedResumeCause::UnsupportedManagedArguments(Some(selector)) = cause {
+        response.headers_mut().insert(
+            crate::daemon::MANAGED_RESUME_ARGUMENT_HEADER,
+            axum::http::HeaderValue::from_static(selector),
+        );
+    }
+    response
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn prepare_agent_session_inner(
     state: Arc<AppState>,
@@ -5482,15 +5500,7 @@ async fn prepare_agent_session_inner(
             } else if let Some(refusal) =
                 error.downcast_ref::<crate::session::ManagedResumeRefused>()
             {
-                let mut response = crate::server::api::api_error_with_code_header(
-                    crate::daemon::ApiErrorCode::ManagedResumeRefused(refusal.0),
-                    refusal.0.message(),
-                );
-                response.headers_mut().insert(
-                    crate::daemon::MANAGED_RESUME_CAUSE_HEADER,
-                    axum::http::HeaderValue::from_static(refusal.0.as_str()),
-                );
-                response
+                managed_resume_refusal(refusal.0)
             } else if let Some(failure) =
                 error.downcast_ref::<crate::migrations::SandboxMigrationError>()
             {
@@ -5761,6 +5771,17 @@ pub(super) async fn sandbox_migration_response(
 #[cfg(test)]
 mod restart_reason_tests {
     use super::*;
+
+    #[test]
+    fn a_refused_selector_reaches_clients_in_the_response_headers() {
+        let cause =
+            crate::session::ManagedResumeCause::UnsupportedManagedArguments(Some("--resume"));
+        let response = managed_resume_refusal(cause);
+        assert_eq!(
+            crate::daemon::ApiErrorCode::from_headers(response.status(), response.headers(), false),
+            Some(crate::daemon::ApiErrorCode::ManagedResumeRefused(cause))
+        );
+    }
 
     #[test]
     #[serial_test::serial]
