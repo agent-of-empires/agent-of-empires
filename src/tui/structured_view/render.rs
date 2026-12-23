@@ -4335,6 +4335,7 @@ mod tests {
             message_start: false,
             unprompted_turn: None,
             imported: false,
+            output_redacted: false,
         }
     }
 

@@ -4,7 +4,7 @@ use agent_of_empires::acp::aoe_meta::{schema_json, Envelope};
 use serde_json::json;
 
 #[test]
-fn schema_and_runtime_agree_on_v4_fields_by_version() {
+fn schema_and_runtime_agree_on_fields_by_version() {
     let root: serde_json::Value = serde_json::from_str(&schema_json()).unwrap();
     let envelope = json!({"$defs": root["$defs"], "$ref": "#/$defs/Envelope"});
     let schema = jsonschema::options()
@@ -20,6 +20,8 @@ fn schema_and_runtime_agree_on_v4_fields_by_version() {
         (3, "rate_limit", json!({"status": "allowed"}), false),
         (3, "turn_error", json!({"kind": "other"}), false),
         (4, "turn_error", json!({"kind": "other"}), true),
+        (4, "output_redacted", json!(true), false),
+        (5, "output_redacted", json!(true), true),
     ] {
         let frame = json!({"v": v, "key": "k", field: value});
         let meta = json!({"aoe": frame}).as_object().cloned().unwrap();

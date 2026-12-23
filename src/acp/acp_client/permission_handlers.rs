@@ -254,6 +254,7 @@ pub(super) async fn handle_permission_request(
             diffs: None,
             parent_tool_call_id,
             tool_presentation,
+            output_redacted: false,
         })
     } else {
         Some(Event::ToolCallStarted {

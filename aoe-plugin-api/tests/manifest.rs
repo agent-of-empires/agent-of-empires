@@ -1607,6 +1607,11 @@ fn tool_presentations_are_validated() {
             74,
             "tool_presentations require acp",
         ),
+        (
+            table("Wake", "output_format = \"markdown\""),
+            74,
+            "output_format requires api_version >= 75",
+        ),
         (format!("{PROFILE}{titles}"), 74, "at most 32 tools"),
         (table(&"x".repeat(65), ""), 74, "at most 64 bytes"),
         (table("Wake", "icon = \"Bad_Icon\""), 74, ".icon"),
@@ -1711,6 +1716,7 @@ fn tool_presentations_are_validated() {
         ),
     );
     parse(74, &ok);
+    parse(75, &table("Wake", "output_format = \"markdown\""));
     for (body, api, want) in cases {
         let errors = invalid(api, &body);
         assert!(

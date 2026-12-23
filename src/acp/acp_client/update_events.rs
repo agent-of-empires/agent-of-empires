@@ -683,11 +683,14 @@ pub(super) fn map_update_to_events(
                 .and_then(|(title, raw)| {
                     agent_profiles::tool_presentation(presentations, title, Some(raw))
                 });
+            let output_redacted = aoe_meta::envelope_of(&update.meta)
+                .is_some_and(|e| e.output_redacted == Some(true));
             let mut events: Vec<Event> = Vec::new();
             if new_title.is_some()
                 || new_args_preview.is_some()
                 || in_progress
                 || new_diffs.is_some()
+                || output_redacted
             {
                 events.push(Event::ToolCallUpdated {
                     tool_call_id: id.clone(),
@@ -698,6 +701,7 @@ pub(super) fn map_update_to_events(
                     diffs: new_diffs,
                     parent_tool_call_id: None,
                     tool_presentation: new_presentation,
+                    output_redacted,
                 });
             }
             if completed {
