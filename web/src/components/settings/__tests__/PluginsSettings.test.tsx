@@ -321,6 +321,7 @@ describe("updates", () => {
           agent_integrations: [{ tool: "session-agent", command: "TOKEN=local agent --flag" }],
           runtime_change: null,
           trust_downgrade: false,
+          replaced_files: [],
           fingerprint: "treeB||community",
           stays_active_if_declined: true,
           changelog: changelog({
@@ -374,7 +375,7 @@ describe("updates", () => {
     );
   });
 
-  it("renders removed caps, runtime change, trust downgrade, and an empty changelog", async () => {
+  it("renders removed caps, runtime change, trust downgrade, edited files, and an empty changelog", async () => {
     await openReview(
       consentPreview({
         added_capabilities: [],
@@ -383,11 +384,13 @@ describe("updates", () => {
         build_steps: [],
         runtime_change: "the worker is now a downloaded release binary",
         trust_downgrade: true,
+        replaced_files: ["bin/worker"],
         changelog: changelog(),
       }),
     );
     expect((await screen.findByTestId("plugin-update-runtime-change")).textContent).toContain("release binary");
     await screen.findByTestId("plugin-update-trust-downgrade");
+    expect((await screen.findByTestId("plugin-update-replaced-files")).textContent).toContain("bin/worker");
     await screen.findByTestId("plugin-update-changelog-empty");
   });
 
@@ -562,6 +565,10 @@ describe("uninstall and job progress", () => {
     fireEvent.click(screen.getByRole("button", { name: "More for Example" }));
     fireEvent.click(screen.getByRole("menuitem", { name: "Uninstall" }));
     expect(document.activeElement).toBe(screen.getByTestId("plugin-uninstall-cancel"));
+    fireEvent.click(screen.getByTestId("plugin-uninstall-cancel"));
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "More for Example" }));
+    fireEvent.click(screen.getByRole("button", { name: "More for Example" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Uninstall" }));
     await click("plugin-uninstall-confirm-button");
     await waitFor(() => expect(api.startPluginUninstall).toHaveBeenCalledWith("example.plugin"));
     expect(screen.queryByRole("button", { name: "More for Agent Status Detection" })).toBeNull();

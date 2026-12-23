@@ -698,13 +698,13 @@ pub fn install_agent_plugin(id: &str, manifest: &str) {
     let takeover_policy = parsed
         .as_ref()
         .and_then(crate::plugin::agent_integration::fixture_takeover_policy);
-    let capabilities: Vec<String> = parsed
+    let (capabilities, run_files) = parsed
         .map(|parsed| {
-            parsed
-                .capabilities
-                .iter()
-                .map(|c| c.as_str().to_owned())
-                .collect()
+            let capabilities = parsed.capabilities.iter();
+            (
+                capabilities.map(|c| c.as_str().to_owned()).collect(),
+                crate::plugin::run_files::read(&dir, &parsed).unwrap(),
+            )
         })
         .unwrap_or_default();
     let reserved = aoe_plugin_api::PluginId::new(id.to_owned())
@@ -720,6 +720,7 @@ pub fn install_agent_plugin(id: &str, manifest: &str) {
                     manifest_hash: aoe_plugin_api::PluginManifest::hash_bytes(manifest.as_bytes()),
                     capabilities,
                     env_policy: None,
+                    run_files,
                     takeover_policy,
                     adapter_digests: Default::default(),
                     granted_at: crate::time::Timestamp::now(),

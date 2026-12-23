@@ -644,7 +644,7 @@ fn tool_admission_rejects_reserved_rows_and_uses_fresh_configuration() {
     let mut reserved = env.view.get_instance(&id).cloned().expect("instance");
     assert!(
         reserved
-            .start_tool_with_size_in("probe", None, &storage, None, None)
+            .start_tool_with_size_in("probe", None, &storage, None, None, false)
             .is_err(),
         "a reserved purge admitted a tool"
     );
@@ -657,7 +657,7 @@ fn tool_admission_rejects_reserved_rows_and_uses_fresh_configuration() {
         .unwrap();
     let mut released = env.view.get_instance(&id).cloned().expect("instance");
     released
-        .start_tool_with_size_in("probe", None, &storage, None, None)
+        .start_tool_with_size_in("probe", None, &storage, None, None, false)
         .unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while !fresh_marker.exists() {

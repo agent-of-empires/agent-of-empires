@@ -754,13 +754,24 @@ pub async fn set_enabled_live(plugin_id: &str, enabled: bool) -> Result<LiveTogg
 pub enum LiveRestart {
     Daemon,
     NoDaemon,
-    DaemonStale { reason: String },
+    /// Runs no worker, but keeps the plugins it loaded when it started.
+    ReadOnlyDaemon,
+    DaemonStale {
+        reason: String,
+    },
 }
 
 pub async fn restart_worker_live(plugin_id: &str) -> LiveRestart {
     let Ok(endpoint) = crate::acp::client::discovery::discover_local() else {
         return LiveRestart::NoDaemon;
     };
+    restart_worker_at(endpoint, plugin_id).await
+}
+
+pub async fn restart_worker_at(
+    endpoint: crate::daemon::DaemonEndpoint,
+    plugin_id: &str,
+) -> LiveRestart {
     let result = async {
         let client = crate::acp::client::HttpClient::new(endpoint)?;
         client.restart_plugin_worker(plugin_id).await
@@ -768,7 +779,7 @@ pub async fn restart_worker_live(plugin_id: &str) -> LiveRestart {
     .await;
     match result {
         Ok(()) => LiveRestart::Daemon,
-        Err(crate::acp::client::HttpError::ReadOnly) => LiveRestart::NoDaemon,
+        Err(crate::acp::client::HttpError::ReadOnly) => LiveRestart::ReadOnlyDaemon,
         Err(e) => LiveRestart::DaemonStale {
             reason: format!("{e}"),
         },
@@ -886,6 +897,9 @@ pub struct UpdateConsent {
     pub sandbox_report_dir: String,
     pub runtime_change: Option<String>,
     pub trust_downgrade: bool,
+    /// Files the plugin runs that were edited since the last approval; the update discards the edits.
+    #[serde(default)]
+    pub replaced_files: Vec<String>,
     pub fingerprint: String,
     pub stays_active_if_declined: bool,
     pub changelog: UpdateChangelog,
@@ -1178,6 +1192,7 @@ fn settle_install(
                 manifest_hash: p.manifest_hash.clone(),
                 capabilities: p.capabilities.clone(),
                 env_policy: p.env_policy.clone(),
+                run_files: super::run_files::read(final_dir, &p.fetched.manifest)?,
                 takeover_policy: p.takeover_policy.clone(),
                 adapter_digests: p.adapter_digests.clone(),
                 granted_at: crate::time::Timestamp::now(),
@@ -1362,6 +1377,7 @@ struct Prepared {
     agents_changed: bool,
     runtime_change: Option<String>,
     trust_downgrade: bool,
+    replaced_files: Vec<String>,
     needs_consent: bool,
     installed_matches_source: bool,
     stays_active_if_declined: bool,
@@ -1456,7 +1472,7 @@ fn fingerprint(
     value
 }
 
-fn installed_manifest(id: &str) -> Option<(PluginManifest, String)> {
+pub(super) fn installed_manifest(id: &str) -> Option<(PluginManifest, String)> {
     let bytes = std::fs::read(super::plugins_dir().ok()?.join(id).join("aoe-plugin.toml")).ok()?;
     let hash = PluginManifest::hash_bytes(&bytes);
     let manifest = PluginManifest::from_toml_str(std::str::from_utf8(&bytes).ok()?).ok()?;
@@ -1513,13 +1529,22 @@ async fn prepare_update(
         let featured_verified = !dev && gate == FeaturedGate::Verified;
 
         let manifest_hash = PluginManifest::hash_bytes(&fetched.manifest_bytes);
-        let installed_dir = super::plugins_dir()?.join(id);
         let installed = prior_grant.as_ref().and_then(|_| installed_manifest(id));
+        let installed_dir = super::plugins_dir()?.join(id);
         let grant_valid = installed.as_ref().is_some_and(|(manifest, hash)| {
             prior_grant.as_ref().is_some_and(|grant| {
                 super::registry::grant_covers(grant, manifest, hash, &installed_dir)
             })
         });
+        let (replaced_files, replaced_digests) = prior_grant
+            .as_ref()
+            .map(|grant| {
+                let manifest = installed.as_ref().map(|(manifest, _)| manifest);
+                let now =
+                    super::run_files::read_replaced(&installed_dir, manifest, &grant.run_files);
+                (super::run_files::changed(&grant.run_files, &now), now)
+            })
+            .unwrap_or_default();
         let prior_grant = prior_grant.filter(|_| grant_valid);
         let installed_matches_source = grant_valid
             && installed
@@ -1580,13 +1605,20 @@ async fn prepare_update(
                 prior_takeover_policy.as_deref(),
             )
         });
-        let fingerprint = fingerprint(
+        let mut fingerprint = fingerprint(
             &fetched.tree_hash,
             fetched.asset_sha256.as_deref(),
             trust,
             env_policy.as_deref(),
             takeover_policy.as_deref(),
         );
+        // Any change to the files the preview names, or to their contents, needs a new one. With
+        // none there is no suffix, so the result still compares equal to `prior_fingerprint`.
+        if !replaced_files.is_empty() {
+            let edits = format!("{replaced_files:?}{replaced_digests:?}");
+            let edits = PluginManifest::hash_bytes(edits.as_bytes());
+            fingerprint = format!("{fingerprint}|{edits}");
+        }
 
         let prior_caps: BTreeSet<&str> = prior_grant
             .as_ref()
@@ -1680,6 +1712,7 @@ async fn prepare_update(
             agents_changed,
             runtime_change,
             trust_downgrade,
+            replaced_files,
             needs_consent,
             installed_matches_source,
             stays_active_if_declined,
@@ -1730,6 +1763,14 @@ fn apply_prepared(
                 &prepared.fetched.manifest,
                 &prepared.adapter_digests,
             )?;
+            // The build may have made or changed them.
+            let grant = match grant {
+                Some(grant) => Some(CapabilityGrant {
+                    run_files: super::run_files::read(&final_dir, &prepared.fetched.manifest)?,
+                    ..grant
+                }),
+                None => None,
+            };
             persist_update(id, &prepared.source_str, grant)?;
             write_lock(
                 id,
@@ -1812,6 +1853,7 @@ async fn update_with_consent(id: &str, mode: ConsentMode) -> Result<UpdateOutcom
                     manifest_hash: prepared.manifest_hash.clone(),
                     capabilities: prepared.capabilities.clone(),
                     env_policy: prepared.env_policy.clone(),
+                    run_files: Default::default(),
                     takeover_policy: prepared.takeover_policy.clone(),
                     adapter_digests: prepared.adapter_digests.clone(),
                     granted_at: crate::time::Timestamp::now(),
@@ -1824,6 +1866,7 @@ async fn update_with_consent(id: &str, mode: ConsentMode) -> Result<UpdateOutcom
                 manifest_hash: prepared.manifest_hash.clone(),
                 capabilities: vec![],
                 env_policy: prepared.env_policy.clone(),
+                run_files: Default::default(),
                 takeover_policy: prepared.takeover_policy.clone(),
                 adapter_digests: prepared.adapter_digests.clone(),
                 granted_at: crate::time::Timestamp::now(),
@@ -1833,6 +1876,7 @@ async fn update_with_consent(id: &str, mode: ConsentMode) -> Result<UpdateOutcom
                 manifest_hash: prepared.manifest_hash.clone(),
                 capabilities: g.capabilities,
                 env_policy: prepared.env_policy.clone(),
+                run_files: Default::default(),
                 takeover_policy: prepared.takeover_policy.clone(),
                 adapter_digests: prepared.adapter_digests.clone(),
                 granted_at: g.granted_at,
@@ -1911,6 +1955,7 @@ fn consent_of(p: &Prepared, changelog: UpdateChangelog) -> UpdateConsent {
         sandbox_report_dir: crate::hooks::HOOK_STATUS_BASE_IN_CONTAINER.to_string(),
         runtime_change: p.runtime_change.clone(),
         trust_downgrade: p.trust_downgrade,
+        replaced_files: p.replaced_files.clone(),
         fingerprint: p.fingerprint.clone(),
         stays_active_if_declined: p.stays_active_if_declined,
         changelog,
@@ -1993,6 +2038,7 @@ pub async fn apply_update(
         manifest_hash: prepared.manifest_hash.clone(),
         capabilities: prepared.capabilities.clone(),
         env_policy: prepared.env_policy.clone(),
+        run_files: Default::default(),
         takeover_policy: prepared.takeover_policy.clone(),
         adapter_digests: prepared.adapter_digests.clone(),
         granted_at: crate::time::Timestamp::now(),
@@ -2026,6 +2072,8 @@ pub struct ReapproveConsent {
     pub fingerprint: String,
     /// The adapter input digests this approval grants.
     pub adapter_digests: BTreeMap<String, String>,
+    /// Files the plugin runs that differ from the last approval.
+    pub changed_files: Vec<String>,
 }
 
 pub fn reapprove_consent(id: &str) -> Result<ReapproveConsent> {
@@ -2047,6 +2095,17 @@ fn reapproval(id: &str) -> Result<(ReapproveConsent, CapabilityGrant)> {
             super::agent_integration::adapter_digests(dir, &plugin.manifest.agent_integrations)
         })
         .unwrap_or_default();
+    let run_files = match &plugin.dir {
+        Some(dir) => super::run_files::read(dir, &plugin.manifest)
+            .with_context(|| format!("reading the files {id} runs"))?,
+        None => Default::default(),
+    };
+    let approved = Config::load()?
+        .plugins
+        .get(id)
+        .and_then(|p| Some(p.grant.as_ref()?.run_files.clone()))
+        .unwrap_or_default();
+    let changed_files = super::run_files::changed(&approved, &run_files);
     let grant = CapabilityGrant {
         manifest_hash: plugin.manifest_hash.clone(),
         capabilities: capability_strings(&plugin.manifest)?,
@@ -2054,11 +2113,20 @@ fn reapproval(id: &str) -> Result<(ReapproveConsent, CapabilityGrant)> {
             id,
             &plugin.manifest.agent_integrations,
         ),
+        run_files,
         takeover_policy: super::agent_integration::TakeoverPolicy::for_manifest(&plugin.manifest)
             .digest(),
         adapter_digests,
         granted_at: crate::time::Timestamp::now(),
     };
+    let policy = fingerprint(
+        &grant.manifest_hash,
+        None,
+        plugin.validation.as_str(),
+        grant.env_policy.as_deref(),
+        grant.takeover_policy.as_deref(),
+    );
+    let files = PluginManifest::hash_bytes(format!("{:?}", grant.run_files).as_bytes());
     let consent = ReapproveConsent {
         id: id.to_string(),
         version: plugin.manifest.version.clone(),
@@ -2066,14 +2134,9 @@ fn reapproval(id: &str) -> Result<(ReapproveConsent, CapabilityGrant)> {
         capabilities: grant.capabilities.clone(),
         ui: ui_views(&plugin.manifest.ui),
         agent_integrations: disclosure_integrations(id, &plugin.manifest.agent_integrations),
-        fingerprint: fingerprint(
-            &grant.manifest_hash,
-            None,
-            plugin.validation.as_str(),
-            grant.env_policy.as_deref(),
-            grant.takeover_policy.as_deref(),
-        ),
+        fingerprint: format!("{policy}|{files}"),
         adapter_digests: grant.adapter_digests.clone(),
+        changed_files,
     };
     Ok((consent, grant))
 }
@@ -2177,6 +2240,9 @@ fn skip_reason(prepared: &Prepared) -> String {
     }
     if prepared.trust_downgrade {
         parts.push("trust downgrade");
+    }
+    if !prepared.replaced_files.is_empty() {
+        parts.push("local file change");
     }
     if parts.is_empty() {
         "needs approval".to_string()
@@ -3304,6 +3370,7 @@ pub mod publication_crash {
                         manifest_hash: "old".into(),
                         capabilities: Vec::new(),
                         env_policy: None,
+                        run_files: Default::default(),
                         takeover_policy: None,
                         adapter_digests: BTreeMap::new(),
                         granted_at: crate::time::Timestamp::now(),
@@ -4682,7 +4749,7 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn a_terminal_view_outlives_an_update_but_not_turning_the_plugin_off() {
-        use crate::plugin::page_terminal::{open, stop_undeclared};
+        use crate::plugin::page_terminal::{open, stop_undeclared, OpenError};
         use crate::tmux::utils::{probe_pane, PaneProbe};
         use std::os::unix::fs::PermissionsExt;
         crate::tmux::test_helpers::require_tmux!();
@@ -4709,8 +4776,12 @@ mod tests {
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
         let input = source.path().to_str().unwrap().to_owned();
         install(&input, true, false).await.unwrap();
-        let (name, _) = open(id, "board", None, false).unwrap();
+        let refused = open(id, "board", None, false, true);
+        assert!(matches!(refused, Err(OpenError::NotRunning(_))));
+        let (name, created, _) = open(id, "board", None, false, false).unwrap();
+        assert!(created, "the refusal started nothing");
         let _session = crate::tmux::test_helpers::TmuxTestSession::from_name(&name);
+        assert!(!open(id, "board", None, false, true).unwrap().1);
 
         write_manifest("2.0.0");
         let fingerprint = match preview_update(id, true).await.unwrap() {
@@ -4824,6 +4895,7 @@ mod tests {
             manifest_hash: approved.manifest_hash.clone(),
             capabilities: approved.capabilities.clone(),
             env_policy: approved.env_policy.clone(),
+            run_files: Default::default(),
             takeover_policy: approved.takeover_policy.clone(),
             adapter_digests: approved.adapter_digests.clone(),
             granted_at: crate::time::Timestamp::now(),
@@ -4995,6 +5067,7 @@ mod tests {
                     manifest_hash: hash.clone(),
                     capabilities: vec![],
                     env_policy: None,
+                    run_files: Default::default(),
                     takeover_policy,
                     adapter_digests: BTreeMap::new(),
                     granted_at: crate::time::Timestamp::now(),
@@ -5056,6 +5129,11 @@ primitive_schema_version = 3
                 manifest_hash: PluginManifest::hash_bytes(source.as_bytes()),
                 capabilities: vec!["acp.agent.provide".into()],
                 env_policy: None,
+                run_files: super::super::run_files::read(
+                    &dir,
+                    &PluginManifest::from_toml_str(source).unwrap(),
+                )
+                .unwrap(),
                 takeover_policy: None,
                 adapter_digests: BTreeMap::new(),
                 granted_at: crate::time::Timestamp::now(),
@@ -5070,6 +5148,8 @@ primitive_schema_version = 3
         };
         super::super::reload_registry();
         assert!(!available());
+        // Not an edit, so it does not refuse the bundled agent's sessions.
+        assert_eq!(super::super::registry().edited().count(), 0);
         let consent = reapprove_consent(ID).unwrap();
         approve_installed(ID, &consent.fingerprint, &consent.adapter_digests).unwrap();
         assert!(available());
@@ -5092,12 +5172,13 @@ primitive_schema_version = 3
             manifest_hash: "sha256:abc".into(),
             capabilities: vec![],
             env_policy,
+            run_files: Default::default(),
             takeover_policy: None,
             adapter_digests: BTreeMap::new(),
             granted_at: crate::time::Timestamp::now(),
         };
         let covers = |g: &CapabilityGrant, m: &PluginManifest| {
-            super::super::registry::grant_covers(g, m, "sha256:abc", std::path::Path::new("."))
+            super::super::registry::grant_covers(g, m, "sha256:abc", Path::new("."))
         };
 
         let policy = inherited_env_policy("aoe.claude", &manifest.agent_integrations);

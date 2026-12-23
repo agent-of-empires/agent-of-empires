@@ -432,6 +432,7 @@ pub(super) const CITYHALL_MUTATION_ALLOW: &[(&str, &str)] = &[
     ("PATCH", "/api/sessions/{id}/queue"),
     ("PATCH", "/api/sessions/{id}/queue/{promptId}"),
     ("DELETE", "/api/sessions/{id}/queue/{promptId}"),
+    ("POST", "/api/sessions/{id}/queue/{promptId}/keep"),
     // Curated settings surfaces (the handlers field-filter / strip color-mode).
     ("PATCH", "/api/profiles/{name}/settings"),
     ("PATCH", "/api/theme"),
@@ -593,6 +594,7 @@ pub(super) const CITYHALL_MUTATION_DENY: &[(&str, &str)] = &[
     ("POST", "/api/sessions/{id}/acp/mode"),
     ("POST", "/api/sessions/{id}/acp/spawn"),
     ("POST", "/api/sessions/{id}/acp/restart"),
+    ("POST", "/api/sessions/{id}/acp/stop-worker"),
     ("POST", "/api/sessions/{id}/acp/switch-agent"),
     ("POST", "/api/sessions/{id}/acp/switch-provider"),
     // Global settings / ops / shared workspace ordering.
@@ -2006,6 +2008,7 @@ mod tests {
         ("POST", "/api/sessions/{id}/acp/prompt", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/acp/prompt/diff-comments", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/acp/restart", Elevation::NotElevated, "{}"),
+        ("POST", "/api/sessions/{id}/acp/stop-worker", Elevation::NotElevated, r#"{"timeout_secs":0}"#),
         (
             "POST",
             "/api/sessions/{id}/acp/scheduled-prompts",
@@ -2053,6 +2056,12 @@ mod tests {
         ("POST", "/api/sessions/{id}/queue", Elevation::NotElevated, "{}"),
         ("DELETE", "/api/sessions/{id}/queue/{promptId}", Elevation::NotElevated, "{}"),
         ("PATCH", "/api/sessions/{id}/queue/{promptId}", Elevation::NotElevated, "{}"),
+        (
+            "POST",
+            "/api/sessions/{id}/queue/{promptId}/keep",
+            Elevation::NotElevated,
+            r#"{"removals":["t"]}"#,
+        ),
         ("POST", "/api/sessions/{id}/reclaim-ownership", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/recreate-container", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/restart", Elevation::NotElevated, "{}"),
