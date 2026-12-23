@@ -432,6 +432,19 @@ fn launch_config_mounts(
     merged.into()
 }
 
+/// The rows a launch of `tool` running `command` seeds. A launch with no
+/// stored command runs its declaration's own, so only a declaration that names
+/// one is selected then.
+fn launch_rows(
+    tool: &str,
+    command: Option<&str>,
+    session: &super::SessionConfig,
+) -> std::borrow::Cow<'static, [AgentConfigMount]> {
+    let declared = declared_sandbox_agent(tool, command, session)
+        .filter(|agent| agent.contribution().command.is_some());
+    launch_config_mounts(declared.as_ref().map(|agent| agent.contribution()))
+}
+
 /// MCP servers reach sandboxed agents only through ACP forwarding, so Claude's host
 /// `.claude.json` is never copied. Other agents' MCP-bearing config files below are
 /// still copied verbatim, a known gap.
@@ -1483,6 +1496,7 @@ enum ContentSeedMode {
 }
 
 pub(crate) fn seed_content_stage(
+    selection: ContainerAgentSelection<'_>,
     input: &crate::migrations::v033_isolate_sandbox_content::ContentSeed<'_>,
     root: &crate::migrations::v033_isolate_sandbox_content::ContentRoot,
     destination: &Path,
@@ -1491,6 +1505,7 @@ pub(crate) fn seed_content_stage(
     workspace: &Path,
 ) -> Result<BTreeSet<String>> {
     seed_content_roles(
+        selection,
         input.path(),
         root,
         destination,
@@ -1504,12 +1519,16 @@ pub(crate) fn seed_content_stage(
 /// Add only absent configuration for newly required roles. This does not
 /// construct a fresh-stage capability or replace an owned native store.
 pub(crate) fn extend_owned_content(
+    selection: ContainerAgentSelection<'_>,
     root: &crate::migrations::v033_isolate_sandbox_content::ContentRoot,
     home: &Path,
     session: &super::SessionConfig,
     workspace: &Path,
 ) -> Result<()> {
-    seed_content_roles(&root.host, root, &root.path, home, session, workspace, None).map(|_| ())
+    seed_content_roles(
+        selection, &root.host, root, &root.path, home, session, workspace, None,
+    )
+    .map(|_| ())
 }
 
 /// The bytes to publish when a JSON seed default meets a file carried forward
@@ -1538,50 +1557,15 @@ fn merged_json_seed(
     ))?))
 }
 
-/// Seed `root`'s roles with the rows a launch selects, so a takeover's lists
-/// and rewrite apply before the first launch finds the store already seeded.
-fn seed_content_roles(
-    source: &Path,
-    root: &crate::migrations::v033_isolate_sandbox_content::ContentRoot,
-    destination: &Path,
-    home: &Path,
-    session: &super::SessionConfig,
-    workspace: &Path,
-    input: Option<&crate::migrations::v033_isolate_sandbox_content::ContentSeed<'_>>,
-) -> Result<BTreeSet<String>> {
-    let mounts: Vec<AgentConfigMount> = agent_config_mounts()
-        .iter()
-        .filter(|mount| root.roles.contains(&mount.container_suffix))
-        .map(|bundled| {
-            let declared = declared_sandbox_agent(bundled.tool_name, None, session);
-            launch_config_mounts(declared.as_ref().map(|agent| agent.contribution()))
-                .iter()
-                .find(|row| {
-                    row.tool_name == bundled.tool_name
-                        && row.container_suffix == bundled.container_suffix
-                })
-                .unwrap_or(bundled)
-                .clone()
-        })
-        .collect();
-    seed_content_roles_with(
-        &mounts,
-        source,
-        root,
-        destination,
-        home,
-        session,
-        workspace,
-        input,
-    )
-}
-
+/// Seed `root`'s roles with the rows the launch `selection` selects, so a
+/// takeover's lists and rewrite apply before that launch finds the store
+/// already seeded. Roles of other tools sharing the root keep their bundled rows.
 #[expect(
     clippy::too_many_arguments,
-    reason = "seeding keeps the selected rows with the store and session context"
+    reason = "seeding keeps the launch selection with the store and session context"
 )]
-fn seed_content_roles_with(
-    mounts: &[AgentConfigMount],
+fn seed_content_roles(
+    selection: ContainerAgentSelection<'_>,
     source: &Path,
     root: &crate::migrations::v033_isolate_sandbox_content::ContentRoot,
     destination: &Path,
@@ -1591,6 +1575,10 @@ fn seed_content_roles_with(
     input: Option<&crate::migrations::v033_isolate_sandbox_content::ContentSeed<'_>>,
 ) -> Result<BTreeSet<String>> {
     use std::os::unix::fs::PermissionsExt;
+    let rows = launch_rows(selection.tool, selection.command, session);
+    let mounts = rows
+        .iter()
+        .filter(|mount| root.roles.contains(&mount.container_suffix));
     let mode = match input {
         Some(input) if input.is_stopped_original() => ContentSeedMode::StoppedOriginal,
         Some(_) => ContentSeedMode::Fresh,
@@ -2558,8 +2546,7 @@ pub fn refresh_agent_configs_for_instance<'a>(
     };
     let declared = profile_config.session.agent_config_dir_for(tool, &home);
     let fold = fold.under(profile_config.sandbox.shared_credential);
-    let plugin_agent = declared_sandbox_agent(tool, command, &profile_config.session);
-    let mounts = launch_config_mounts(plugin_agent.as_ref().map(|agent| agent.contribution()));
+    let mounts = launch_rows(tool, command, &profile_config.session);
     for mount in mounts.iter().filter(|mount| mount.tool_name == agent.name) {
         let result = match declared.as_ref() {
             Some(directory) => prepare_sandbox_dir_from(
@@ -8107,59 +8094,54 @@ sandbox = "pane_scoped"
         assert_eq!(read("CLAUDE.md"), "", "an undeclared file is never copied");
     }
 
-    /// A fresh store seeds a takeover's directory with its own rewrite: the
-    /// launch finds the directory already seeded and never copies it again.
+    /// A fresh store seeds with the rows its launch selects: a takeover's own
+    /// rewrite when the stored command selects it, the fallback's otherwise.
     #[test]
     #[serial_test::serial]
-    fn a_fresh_store_seeds_with_the_takeovers_rewrite() {
+    fn a_fresh_store_seeds_with_the_launchs_selection() {
         use crate::migrations::v033_isolate_sandbox_content::{ContentRoot, ContentSeed};
         let (home, stages) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
         let _app = crate::session::test_support::isolate_app_dir_at(home.path());
         let host = home.path().join(".claude");
         let installed = "plugins/installed_plugins.json";
         fs::create_dir_all(host.join("plugins")).unwrap();
         let at = |rest: &str| format!("{}/{rest}", home.path().display());
-        let body = serde_json::json!({ "installPath": at("a"), "pluginRoot": at("b") });
+        let body = serde_json::json!({ "pluginRoot": at("b") });
         fs::write(host.join(installed), body.to_string()).unwrap();
-        let manifest =
-            aoe_plugin_api::PluginManifest::from_toml_str(&claude_takeover(55, ".claude", ""))
-                .unwrap();
-        let mut entry = manifest.agent_integrations.into_iter().next().unwrap();
-        entry.sandbox_mounts[0].copy_dirs = vec!["plugins".into()];
-        entry.sandbox_mounts[0].rewrite_home_paths =
-            Some(aoe_plugin_api::agent_integration::AgentRewriteHomePaths {
-                files: vec![installed.into()],
-                keys: vec!["pluginRoot".into()],
-            });
-        let rows: Vec<_> = launch_config_mounts(Some(&entry))
-            .iter()
-            .filter(|row| row.tool_name == "claude")
-            .cloned()
-            .collect();
-        let stage = stages.path().join("stage");
-        fs::create_dir_all(&stage).unwrap();
-        let root = ContentRoot {
-            path: stage.clone(),
-            host: host.clone(),
-            roles: vec![".claude".into()],
-        };
-        let seed = ContentSeed::fresh_for_test(&host);
+        let manifest = claude_takeover(74, ".claude", "capabilities = [\"session.integration\"]\n")
+            + &format!("copy_dirs = [\"plugins\"]\n[agent_integrations.sandbox_mounts.rewrite_home_paths]\nfiles = [\"{installed}\"]\nkeys = [\"pluginRoot\"]\n");
+        crate::session::test_support::install_agent_plugin("aoe.claude", &manifest);
         let session = super::super::SessionConfig::default();
-        seed_content_roles_with(
-            &rows,
-            &host,
-            &root,
-            &stage,
-            home.path(),
-            &session,
-            stages.path(),
-            Some(&seed),
-        )
-        .unwrap();
-        let seeded: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(stage.join(installed)).unwrap()).unwrap();
-        assert_eq!(seeded["pluginRoot"], "/root/b");
-        assert_eq!(seeded["installPath"], at("a"));
+        let seed = ContentSeed::fresh_for_test(&host);
+        for (command, rewritten) in [
+            (None, true),
+            (Some("claude-next"), true),
+            (Some("claude"), false),
+        ] {
+            let stage = stages.path().join(command.unwrap_or("default"));
+            fs::create_dir_all(&stage).unwrap();
+            let root = ContentRoot {
+                path: stage.clone(),
+                host: host.clone(),
+                roles: vec![".claude".into()],
+            };
+            let selection = ContainerAgentSelection::new("claude", command);
+            seed_content_stage(
+                selection,
+                &seed,
+                &root,
+                &stage,
+                home.path(),
+                &session,
+                stages.path(),
+            )
+            .unwrap();
+            let seeded = fs::read_to_string(stage.join(installed)).unwrap();
+            let expected = if rewritten { "/root/b".into() } else { at("b") };
+            let seeded: serde_json::Value = serde_json::from_str(&seeded).unwrap();
+            assert_eq!(seeded["pluginRoot"], expected, "{command:?}");
+        }
     }
 
     /// A takeover's container env var is enforced when its row names it, and

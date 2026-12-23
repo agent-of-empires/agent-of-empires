@@ -1618,10 +1618,9 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
             format!(" ({})", parts.join("; "))
         };
         lines.push(format!(
-            "  sandbox mount: copies ~/{} into the sandbox at /root/{}{detail}; new stores are also seeded from the bundled {} defaults",
+            "  sandbox mount: copies ~/{} into the sandbox at /root/{}{detail}",
             display_command(&mount.host_dir),
             display_command(&mount.container_dir),
-            display_command(&integration.tool)
         ));
     }
     if let Some(acp) = &integration.acp {
@@ -4862,7 +4861,7 @@ api_version = 36
         let applied = shown("aoe.claude", &integration("claude", ".claude"));
         assert!(
             applied.contains(
-                "  sandbox mount: copies ~/.claude into the sandbox at /root/.claude (refreshed each launch: a\\u{1b}b, CLAUDE.md; seeded when absent: skills; kept once present: settings.json; imports followed in: CLAUDE.md; home files: .claude.json; home paths rewritten in: plugins/known_marketplaces.json, plugins/installed_plugins.json, plugins/marketplaces/known_marketplaces.json, plugins/marketplaces/installed_plugins.json); new stores are also seeded from the bundled claude defaults"
+                "  sandbox mount: copies ~/.claude into the sandbox at /root/.claude (refreshed each launch: a\\u{1b}b, CLAUDE.md; seeded when absent: skills; kept once present: settings.json; imports followed in: CLAUDE.md; home files: .claude.json; home paths rewritten in: plugins/known_marketplaces.json, plugins/installed_plugins.json, plugins/marketplaces/known_marketplaces.json, plugins/marketplaces/installed_plugins.json)"
             ),
             "{applied}"
         );

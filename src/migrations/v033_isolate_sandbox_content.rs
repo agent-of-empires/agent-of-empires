@@ -1008,20 +1008,28 @@ fn row_roots(
         .get("id")
         .and_then(Value::as_str)
         .context("sandbox row has no id")?;
-    let current = row.get("tool").and_then(Value::as_str) == Some(tool);
-    let command = if current {
+    // A row stored without a command keeps the identity its tool's own contract
+    // names, which an approved takeover does not move.
+    let command = stored_command(row, tool, config)
+        .or_else(|| crate::agents::native_definition(tool).map(|agent| agent.binary))
+        .unwrap_or("bash");
+    container_config::sandbox_content_roots(tool, Some(command), &config.session, home, id)
+}
+
+/// The command `row` stores for `tool`: its own when `tool` is the row's
+/// tool, else the configured custom agent's.
+fn stored_command<'a>(
+    row: &'a Value,
+    tool: &str,
+    config: &'a crate::session::Config,
+) -> Option<&'a str> {
+    if row.get("tool").and_then(Value::as_str) == Some(tool) {
         row.get("command")
             .and_then(Value::as_str)
             .filter(|command| !command.is_empty())
     } else {
         config.session.custom_agents.get(tool).map(String::as_str)
-    };
-    // A row stored without a command keeps the identity its tool's own contract
-    // names, which an approved takeover does not move.
-    let command = command
-        .or_else(|| crate::agents::native_definition(tool).map(|agent| agent.binary))
-        .unwrap_or("bash");
-    container_config::sandbox_content_roots(tool, Some(command), &config.session, home, id)
+    }
 }
 
 /// Whether the same-kernel inode proof can authenticate a running container's
@@ -1544,6 +1552,9 @@ fn stage_receipt(
             .and_then(Value::as_str),
         workspace_info.as_ref(),
     );
+    let tool = receipt.tool.clone();
+    let command = stored_command(&receipt.retired_identity, &tool, config).map(str::to_owned);
+    let selection = container_config::ContainerAgentSelection::new(&tool, command.as_deref());
     for part in &mut receipt.roots {
         if let Some(published) = &part.published {
             let certificate = owned_root(app, &receipt.instance, &part.root.path)?.context(
@@ -1557,7 +1568,13 @@ fn stage_receipt(
                 .roles
                 .retain(|role| !certificate.root.roles.contains(role));
             if !missing.roles.is_empty() {
-                container_config::extend_owned_content(&missing, home, &config.session, workspace)?;
+                container_config::extend_owned_content(
+                    selection,
+                    &missing,
+                    home,
+                    &config.session,
+                    workspace,
+                )?;
                 if identity(&part.root.path)?.as_ref() != Some(published) {
                     bail!("owned native content changed during role preparation");
                 }
@@ -1591,6 +1608,7 @@ fn stage_receipt(
             anchor.remove_staged_dir(leaf)?;
             let stage = anchor.create_child(leaf)?;
             let carried = container_config::seed_content_stage(
+                selection,
                 &capability,
                 &part.root,
                 stage.path(),
