@@ -3845,10 +3845,53 @@ command = "prime-agent"
         };
         crate::plugin::reload_registry();
         assert!(prepared_agent.dispatch_with_host_terminal_grant(std::convert::identity));
+        let mut pending = make_row("");
+        let mut prepared = pending
+            .prepare_launch_command(pending.conversation_state())
+            .unwrap();
+        assert_eq!(prepared.launch_declaration.as_ref(), Some(&owner));
         crate::session::update_config(|config| config.plugins.get_mut(ID).unwrap().enabled = false)
             .unwrap();
         crate::plugin::reload_registry();
-        assert!(!prepared_agent.dispatch_with_host_terminal_grant(std::convert::identity));
+        if crate::tmux::is_tmux_available() {
+            use crate::tmux::test_helpers::{only_pane_id, wait_for_pane_command, TmuxTestSession};
+
+            let storage = crate::session::Storage::new_unwatched("prime-revoked-dispatch").unwrap();
+            pending.source_profile = storage.profile().to_owned();
+            storage
+                .update(|rows, _| {
+                    rows.push(pending.clone());
+                    Ok(())
+                })
+                .unwrap();
+            let generation = pending
+                .acquire_lifecycle_reservation(
+                    &storage,
+                    LifecycleOperation::Launch,
+                    Some(Status::Starting),
+                )
+                .unwrap();
+            let name = pending.tmux_session().unwrap().name().to_owned();
+            let _pane = TmuxTestSession::from_name(&name);
+            let dispatches = temp.path().join("revoked-dispatches");
+            // Keep the spawned pane alive without requiring a real Prime daemon in this fixture.
+            prepared.command = Some(format!(
+                "echo spawned >> '{}'; exec sleep 60",
+                dispatches.display()
+            ));
+            pending
+                .spawn_prepared_launch(None, &storage, prepared)
+                .unwrap_or_else(|failure| panic!("{:#}", failure.error));
+            wait_for_pane_command(&only_pane_id(&name), "sleep");
+            pending
+                .commit_lifecycle_launch(&storage, generation, false, None)
+                .unwrap();
+            let (rows, _) = storage.load().unwrap();
+            let stored = rows.iter().find(|row| row.id == pending.id).unwrap();
+            assert!(stored.launch_declaration.is_none());
+            assert!(stored.host_terminal_takeover_owner.is_none());
+            assert_eq!(std::fs::read_to_string(dispatches).unwrap(), "spawned\n");
+        }
         let disabled = plugin_row
             .prepare_launch_command(plugin_row.conversation_state())
             .unwrap();
