@@ -579,6 +579,33 @@ describe("Rename group", () => {
     await act(async () => finish(new Response(null, { status: 204 })));
   });
 
+  it("hands focus to the second of two pending renames when the first finishes while its field has focus", async () => {
+    const answer = fetchSpy.getMockImplementation()!;
+    const writes: ((r: Response) => void)[] = [];
+    fetchSpy.mockImplementation(async (url, init) =>
+      init?.method === "PATCH" ? new Promise<Response>((done) => writes.push(done)) : answer(url, init),
+    );
+    const before = [ws("a", { group_path: "alpha" }), ws("b", { group_path: "beta" })];
+    const { rerender } = render(sidebar(before, sidebarProps(before)));
+    const first = openRename("alpha");
+    fireEvent.change(first, { target: { value: "one" } });
+    fireEvent.keyDown(first, { key: "Enter" });
+    await waitFor(() => expect(writes).toHaveLength(1));
+    fireEvent.contextMenu(header("beta"));
+    fireEvent.click(screen.getByTestId("sidebar-group-context-menu-rename"));
+    const second = within(header("beta")).getByRole("textbox", { name: "Group name" });
+    fireEvent.change(second, { target: { value: "two" } });
+    fireEvent.keyDown(second, { key: "Enter" });
+    await waitFor(() => expect(writes).toHaveLength(2));
+    expect(document.activeElement).toBe(second);
+    await act(async () => writes[0](new Response(null, { status: 204 })));
+    await act(async () => writes[1](new Response(null, { status: 204 })));
+    const after = [ws("a", { group_path: "one" }), ws("b", { group_path: "two" })];
+    rerender(sidebar(after, sidebarProps(after)));
+    const renamed = within(header("two")).getByRole("button", { expanded: true });
+    await waitFor(() => expect(document.activeElement).toBe(renamed));
+  });
+
   it("refuses a name an empty hidden Group has in a later profile, before sending anything", async () => {
     const workspaces = [ws("a", { group_path: "web" }), ws("b", { group_path: "web", profile: "work" })];
     renderSidebar(workspaces, { hiddenGroups: { work: ["app"] } });

@@ -288,13 +288,14 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
               // Focus comes back only from the field, not from wherever the user went while it saved.
               const active = document.activeElement;
               const ours = !active || active === document.body || !!rowRef.current?.contains(active);
-              if (!ours || !renamedTo) handoff = null;
+              // The slot is shared: another header's pending rename may hold it.
+              if (handoff?.from === buttonRef.current && (!ours || !renamedTo)) handoff = null;
               // Shows the button again before handing it focus back.
               flushSync(() => setRenaming(false));
               if (ours) buttonRef.current?.focus();
             }}
             onLeave={() => {
-              handoff = null;
+              if (handoff?.from === buttonRef.current) handoff = null;
               setRenaming(false);
             }}
           />
