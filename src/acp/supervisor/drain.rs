@@ -5432,20 +5432,11 @@ exit 0
             outcomes,
         )));
         let sink = VecSink::new();
-        let mut base = Supervisor::new(sink.clone())
+        let base = Supervisor::new(sink.clone())
             .with_process_control(control.clone())
             .without_adapter_installs();
-        if case == ProxyRespawn::UpdatedAtSetup {
-            let updated = std::sync::Once::new();
-            base = base.with_adapter_installer(Arc::new(move |_| {
-                updated.call_once(|| {
-                    crate::session::test_support::install_zeta_acp_plugin(&zeta_adapter("2.0.0"));
-                });
-                Box::pin(async { Ok(()) })
-            }));
-        }
         let lifecycle = Arc::clone(&base.lifecycle);
-        let sup =
+        let mut sup =
             base.with_launcher(Arc::new({
                 let (seen, control) = (seen.clone(), control.clone());
                 move |config: SpawnConfig, session_id| {
@@ -5489,6 +5480,16 @@ exit 0
                     })
                 }
             }));
+        // After `with_launcher`, which drops the installer.
+        if case == ProxyRespawn::UpdatedAtSetup {
+            let updated = std::sync::Once::new();
+            sup = sup.with_adapter_installer(Arc::new(move |_| {
+                updated.call_once(|| {
+                    crate::session::test_support::install_zeta_acp_plugin(&zeta_adapter("2.0.0"));
+                });
+                Box::pin(async { Ok(()) })
+            }));
+        }
         let mut config = runner_config(worker_registry::socket_path_for(id).unwrap());
         prepare(&mut config);
         save_attested_test_record(id, 4343, 0);
