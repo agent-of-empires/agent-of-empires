@@ -1713,7 +1713,7 @@ the mutation or rerunning creation hooks.
 Cancelling an attachment or input continuation does not revoke daemon authority.
 A confirmed mutation still settles behind its receipt, but no cancelled input or
 attachment is delivered. Genuine authority loss or an unknown outcome remains
-blocked until reconciled.
+blocked until reconciled, except that the TUI drops a lost last-used or read stamp.
 
 A failed launch can still commit a lifecycle generation. The finite
 `aoe-error-code` values `start_failed`, `resume_failed`, `launch_indeterminate`, and
