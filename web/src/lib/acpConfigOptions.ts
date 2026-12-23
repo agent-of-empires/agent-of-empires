@@ -25,8 +25,9 @@ export function isModelConfigToggle(option: ConfigOptionDescriptor): boolean {
 }
 
 /** Reuses the config-option dropdown shape so the provider pick gets placement,
- *  keyboard handling and pending state for free. While unpinned the list leads
- *  with a non-selectable entry naming that state. */
+ *  keyboard handling and pending state for free. While unpinned, or pinned to an id
+ *  the agent no longer declares (the Daemon then routes as the host does), the list
+ *  leads with a non-selectable entry naming that state. */
 export function providerDescriptor(
   provider: string | null | undefined,
   providers: AgentProviderInfo[],
@@ -36,12 +37,13 @@ export function providerDescriptor(
     name: p.label,
     description: p.description,
   }));
+  const current = providers.some((p) => p.id === provider) ? provider : null;
   return {
     id: PROVIDER_OPTION_ID,
     name: "Provider",
     category: "provider",
-    current_value: provider ?? "",
-    options: provider
+    current_value: current ?? "",
+    options: current
       ? choices
       : [{ value: "", name: "Host default", description: "Set by the host environment" }, ...choices],
   };
