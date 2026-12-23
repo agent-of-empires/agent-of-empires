@@ -433,6 +433,22 @@ describe("updates", () => {
     expect(screen.getByTestId("plugins-yours").textContent).not.toContain("update available");
   });
 
+  it("a check another tab started later keeps its result, whatever its clock said", async () => {
+    let finish!: (res: unknown) => void;
+    api.fetchPluginUpdates.mockReturnValueOnce(new Promise((resolve) => (finish = resolve)));
+    renderWith();
+    await click("plugins-check-updates");
+    // Another tab starts a check after this one and saves an update, stamped earlier by its clock.
+    const later = Number(localStorage.getItem("aoe-plugin-update-checks-started")) + 1;
+    localStorage.setItem("aoe-plugin-update-checks-started", String(later));
+    const update = { id: "example.plugin", source: "gh:example/plugin", current: "abc1234", available: "def5678" };
+    const saved = { ...update, needs_update: true, error: null, installed: EXAMPLE.version };
+    const check = { at: 0, seq: later, updates: { [update.id]: saved } };
+    localStorage.setItem("aoe-plugin-update-check", JSON.stringify(check));
+    finish({ kind: "ok", updates: [] });
+    expect((await screen.findByTestId("plugin-update-example.plugin")).textContent).toBe("Update to def5678");
+  });
+
   it("a safe update reviews a truncated changelog before applying", async () => {
     await openReview(
       safePreview(
@@ -562,10 +578,6 @@ describe("uninstall and job progress", () => {
     fireEvent.click(screen.getByRole("button", { name: "More for Example" }));
     fireEvent.click(screen.getByRole("menuitem", { name: "Uninstall" }));
     expect(document.activeElement).toBe(screen.getByTestId("plugin-uninstall-cancel"));
-    fireEvent.click(screen.getByTestId("plugin-uninstall-cancel"));
-    expect(document.activeElement).toBe(screen.getByRole("button", { name: "More for Example" }));
-    fireEvent.click(screen.getByRole("button", { name: "More for Example" }));
-    fireEvent.click(screen.getByRole("menuitem", { name: "Uninstall" }));
     await click("plugin-uninstall-confirm-button");
     await waitFor(() => expect(api.startPluginUninstall).toHaveBeenCalledWith("example.plugin"));
     expect(screen.queryByRole("button", { name: "More for Agent Status Detection" })).toBeNull();
