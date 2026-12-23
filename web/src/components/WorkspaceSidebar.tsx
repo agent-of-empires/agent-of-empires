@@ -253,6 +253,10 @@ export function WorkspaceSidebar(props: Props) {
   const pathTaken = useMemo(() => groupPathTaken(everySession, hiddenGroups), [everySession, hiddenGroups]);
   // A partial rename's result, kept here because the header that started it can go with the refresh.
   const [renameNotice, setRenameNotice] = useState<string | null>(null);
+  // With the header gone and nothing focused, focus goes to the notice rather than the page.
+  const noticeDismissRef = useCallback((button: HTMLButtonElement | null) => {
+    if (button && (!document.activeElement || document.activeElement === document.body)) button.focus();
+  }, []);
   const onRenameGroup = useCallback(
     async (from: string, to: string) => {
       const clearNew = profilesUnder(everySession, to).length === 0;
@@ -590,10 +594,11 @@ export function WorkspaceSidebar(props: Props) {
               >
                 <p className="min-w-0 flex-1">{renameNotice}</p>
                 <button
+                  ref={noticeDismissRef}
                   type="button"
                   onClick={() => setRenameNotice(null)}
                   aria-label="Dismiss"
-                  className="shrink-0 px-2 text-base leading-none text-text-subtle hover:text-text-primary cursor-pointer"
+                  className="-my-1 size-7 max-md:size-11 shrink-0 inline-flex items-center justify-center rounded-md text-base leading-none text-text-subtle hover:text-text-primary cursor-pointer"
                 >
                   &times;
                 </button>

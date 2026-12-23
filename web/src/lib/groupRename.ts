@@ -61,7 +61,8 @@ export function groupPathTaken(
 }
 
 /** A rename's outcome: `refusal` keeps the field open when nothing moved; `notice` reports a rename that moved, or may
- *  have moved, only some profiles, which the sidebar shows after the field is gone. */
+ *  have moved, only some profiles, which the sidebar shows after the field is gone; `moved` says Sessions may now be
+ *  at the new path. */
 export interface RenameOutcome {
   refusal: string | null;
   notice: string | null;
@@ -71,15 +72,13 @@ export interface RenameOutcome {
 const inProfiles = (names: readonly string[]) =>
   `the ${names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names.at(-1)} profiles` : `${names[0]} profile`}`;
 
-/** Whether a profile's write moved its Sessions, read back from the Daemon: each at its moved path, each where it
- *  was, or neither (missing, elsewhere, mixed, or no list in time). */
-async function readBack(ids: Map<string, string>, from: string, to: string): Promise<"moved" | "stayed" | "unknown"> {
+/** Whether a profile's write moved its Sessions, read back from the Daemon: only each at its moved path settles it. A
+ *  list still showing the old paths may have been published before the write, so it says nothing. */
+async function readBack(ids: Map<string, string>, from: string, to: string): Promise<"moved" | "unknown"> {
   const now = await fetchSessions(AbortSignal.timeout(WRITE_RECEIPT_DEADLINE_MS));
   if (!now) return "unknown";
   const at = new Map(now.sessions.map((s) => [s.id, normalizeGroupPath(s.group_path)]));
-  const where = [...ids].map(([id, was]) => ({ was, now: at.get(id) }));
-  if (where.every((w) => w.now === movedPath(w.was, from, to))) return "moved";
-  return where.every((w) => w.now === w.was) ? "stayed" : "unknown";
+  return [...ids].every(([id, was]) => at.get(id) === movedPath(was, from, to)) ? "moved" : "unknown";
 }
 
 /**
@@ -118,7 +117,7 @@ export async function renameGroupInProfiles(
     else said.push(`Couldn't confirm the rename in ${inProfiles([profile])}; check its Groups there.`);
     if (rest.length) said.push(`Not tried in ${inProfiles(rest)}.`);
     if (back === "stayed" || rest.length) said.push(`Rename ${from} again to finish.`);
-    return { refusal: null, notice: said.join(" "), moved: done.length > 0 };
+    return { refusal: null, notice: said.join(" "), moved: done.length > 0 || back === "unknown" };
   }
   return { refusal: null, notice: null, moved: true };
 }

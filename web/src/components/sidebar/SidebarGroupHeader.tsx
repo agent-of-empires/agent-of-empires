@@ -281,16 +281,22 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
           <GroupRenameField
             path={group.groupPath}
             onRename={props.onRename}
+            onSaving={(to) => {
+              if (buttonRef.current) handoff = { path: to, scope, from: buttonRef.current };
+            }}
             onClose={(renamedTo) => {
               // Focus comes back only from the field, not from wherever the user went while it saved.
               const active = document.activeElement;
               const ours = !active || active === document.body || !!rowRef.current?.contains(active);
-              if (ours && renamedTo && buttonRef.current) handoff = { path: renamedTo, scope, from: buttonRef.current };
+              if (!ours || !renamedTo) handoff = null;
               // Shows the button again before handing it focus back.
               flushSync(() => setRenaming(false));
               if (ours) buttonRef.current?.focus();
             }}
-            onLeave={() => setRenaming(false)}
+            onLeave={() => {
+              handoff = null;
+              setRenaming(false);
+            }}
           />
         )}
         {!compact && !renaming && (

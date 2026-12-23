@@ -6,6 +6,8 @@ interface Props {
   path: string;
   /** Resolves to the refusal to show, or null once renamed. */
   onRename: (path: string) => Promise<string | null>;
+  /** Given the new path as its write starts. */
+  onSaving: (to: string) => void;
   /** Given the new path after a rename. */
   onClose: (renamedTo?: string) => void;
   /** Focus moved on from an unchanged name: hide the field, leaving focus where it went. */
@@ -14,7 +16,7 @@ interface Props {
 
 /** A Group's name edited in place, its parent fixed: Enter saves, Escape or leaving it unchanged cancels, and a
  *  refusal keeps it open with the reason. */
-export function GroupRenameField({ path, onRename, onClose, onLeave }: Props) {
+export function GroupRenameField({ path, onRename, onSaving, onClose, onLeave }: Props) {
   const at = path.lastIndexOf("/");
   const parent = path.slice(0, Math.max(at, 0));
   const leaf = path.slice(at + 1);
@@ -32,6 +34,7 @@ export function GroupRenameField({ path, onRename, onClose, onLeave }: Props) {
     if (name.includes("/")) return setError("A group name can't contain /. Its parent stays as it is.");
     const to = parent ? `${parent}/${name}` : name;
     setBusy(true);
+    onSaving(to);
     const refusal = await onRename(to);
     setBusy(false);
     if (refusal === null) onClose(to);
@@ -53,6 +56,7 @@ export function GroupRenameField({ path, onRename, onClose, onLeave }: Props) {
           value={value}
           readOnly={busy}
           aria-label="Group name"
+          data-owns-escape="open"
           aria-invalid={error !== null}
           aria-describedby={error ? errorId : undefined}
           data-testid="sidebar-group-rename-input"

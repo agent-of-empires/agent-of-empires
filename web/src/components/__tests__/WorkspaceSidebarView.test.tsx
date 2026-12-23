@@ -459,6 +459,7 @@ describe("Rename group", () => {
     fireEvent.change(field, { target: { value: "app" } });
     fireEvent.keyDown(field, { key: "Enter" });
     await waitFor(() => expect(renames()).toHaveLength(1));
+    expect(field.dataset.ownsEscape).toBe("open");
     fireEvent.keyDown(field, { key: "Escape" });
     expect(screen.getByRole("textbox", { name: "Group name" })).toBe(field);
     finish(new Response(null, { status: 409 }));
@@ -481,12 +482,8 @@ describe("Rename group", () => {
   it.each<[string, number[], string | null, string | null]>([
     ["a later profile refusing", [204, 409], "web", `${PART} Not renamed in the mid profile: ${TAKEN} ${LEFT}`],
     ["a 500 after the move", [204, 500, 204], "app", null],
-    [
-      "a 500 before it",
-      [204, 500],
-      "web",
-      `${PART} Not renamed in the mid profile: Couldn't rename the group. ${LEFT}`,
-    ],
+    // The list may have been published before the write committed.
+    ["a 500 with the old paths still listed", [204, 500], "web", `${PART} ${UNSURE} ${LEFT}`],
     ["a 500 with the Sessions elsewhere", [204, 500], "other", `${PART} ${UNSURE} ${LEFT}`],
     ["a 500 and no list in time", [204, 500], null, `${PART} ${UNSURE} ${LEFT}`],
   ])("reports %s in the sidebar, by the Sessions' paths", async (_n, statuses, midNow, said) => {
@@ -538,6 +535,48 @@ describe("Rename group", () => {
     expect(notice.textContent).toContain(`Not renamed in the work profile: ${TAKEN}`);
     fireEvent.click(within(notice).getByRole("button", { name: "Dismiss" }));
     expect(screen.queryByTestId("sidebar-rename-notice")).toBeNull();
+  });
+
+  it("moves the folds, keeping the old ones, when the first write can't be confirmed", async () => {
+    const answer = fetchSpy.getMockImplementation()!;
+    const before = ["default", "work"].map((profile) => ws(profile, { group_path: "web", profile }));
+    // The list still shows the old paths, as one published before the write committed would.
+    fetchSpy.mockImplementation(async (url, init) => {
+      if (init?.method === "PATCH") return new Response(null, { status: 500 });
+      if (!String(url).startsWith("/api/sessions?")) return answer(url, init);
+      const headers = { "aoe-runtime-epoch": "boot", "aoe-runtime-revision": "2" };
+      return Response.json({ sessions: before.flatMap((w) => w.sessions), workspace_ordering: [] }, { headers });
+    });
+    const onGroupRenamed = vi.fn();
+    renderSidebar(before, { onGroupRenamed });
+    const field = openRename("web");
+    fireEvent.change(field, { target: { value: "app" } });
+    fireEvent.keyDown(field, { key: "Enter" });
+    expect((await screen.findByTestId("sidebar-rename-notice")).textContent).toContain("Couldn't confirm");
+    expect(onGroupRenamed).toHaveBeenCalledWith("web", "app", { keepOld: true, clearNew: true });
+    expect(renames()).toHaveLength(1);
+  });
+
+  it("focuses the renamed header when a refresh removes the old one before the last write", async () => {
+    const answer = fetchSpy.getMockImplementation()!;
+    let finish = (_: Response) => {};
+    let patches = 0;
+    fetchSpy.mockImplementation(async (url, init) => {
+      if (init?.method !== "PATCH") return answer(url, init);
+      return patches++ === 0 ? new Response(null, { status: 204 }) : new Promise<Response>((done) => (finish = done));
+    });
+    const before = [ws("a", { group_path: "team" }), ws("b", { group_path: "team/child", profile: "work" })];
+    const { rerender } = render(sidebar(before, sidebarProps(before)));
+    const field = openRename("team");
+    fireEvent.change(field, { target: { value: "crew" } });
+    fireEvent.keyDown(field, { key: "Enter" });
+    await waitFor(() => expect(renames()).toHaveLength(2));
+    // The first profile's move is published while the second is still being written.
+    const mid = [ws("a", { group_path: "crew" }), ws("b", { group_path: "team/child", profile: "work" })];
+    rerender(sidebar(mid, sidebarProps(mid)));
+    const renamed = within(header("crew")).getByRole("button", { expanded: true });
+    await waitFor(() => expect(document.activeElement).toBe(renamed));
+    await act(async () => finish(new Response(null, { status: 204 })));
   });
 
   it("refuses a name an empty hidden Group has in a later profile, before sending anything", async () => {
