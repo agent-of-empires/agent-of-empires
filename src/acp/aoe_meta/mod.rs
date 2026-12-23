@@ -518,8 +518,8 @@ pub struct Envelope {
     pub rate_limit: Option<RateLimit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_error: Option<TurnError>,
-    /// Read on `tool_call_update`: the client never received the tool's real output, so its
-    /// content is a placeholder.
+    /// Read on `tool_call`: the call's output will not reach the client, so its content is a
+    /// placeholder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_redacted: Option<bool>,
 }

@@ -252,7 +252,7 @@
           ]
         },
         "output_redacted": {
-          "description": "Read on `tool_call_update`: the client never received the tool's real output, so its\ncontent is a placeholder.",
+          "description": "Read on `tool_call`: the call's output will not reach the client, so its content is a\nplaceholder.",
           "type": [
             "boolean",
             "null"

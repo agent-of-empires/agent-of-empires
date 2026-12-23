@@ -55,7 +55,7 @@ A profile's declared header may also set `output_format = "markdown"` (plugin AP
 
 ## Redacted output
 
-`output_redacted: true` (new in v5, a v4 frame with it is malformed) is read on a `tool_call_update` and says the client never received the tool's real output: the call's content is a placeholder. A proxy sends it on a frame of its own after the adapter's completing frame, and core carries it as `ToolCallUpdated.output_redacted` and on the call's `tool_start` transcript row, which clients show as a withheld reply instead of the placeholder text. It is a hint like `tool_presentation`, not a primitive a proxy claims in `handles`.
+`output_redacted: true` (new in v5, a v4 frame with it is malformed) is read on a `tool_call`, like `tool_presentation`, and says this call's output will not reach the client: its content is a placeholder. A proxy re-emits the call's `tool_call` (same id, merged into the one card) with the key, anchored with `after_adapter_sequence` as the proxy SDK stamps it. Core carries it as `ToolCall.output_redacted` and on the call's `tool_start` transcript row, which clients show as a withheld reply instead of the placeholder text. A repeated `tool_call` for the same id replaces it, and a marker on a later update is ignored. It is a hint like `tool_presentation`, not a primitive a proxy claims in `handles`.
 
 ## Option previews
 
