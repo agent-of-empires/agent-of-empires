@@ -18,6 +18,8 @@ pub use remote::{
 };
 pub(crate) use worktree::AttachmentRepair;
 pub(crate) use worktree::WorktreeCreation;
+#[cfg(test)]
+pub(crate) use worktree::REMOVED_IN_BACKGROUND;
 pub use worktree::{GitWorktree, PurgeClaim, WorktreeEntry};
 
 /// Open the repository at `path` without searching parents, so an unrelated

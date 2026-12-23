@@ -1811,7 +1811,7 @@ fn stage_teardown_worktrees(
             request,
             repos,
             &preserved_worktree_paths,
-            root_cleanup_allowed,
+            cleanup_options(request, root_cleanup_allowed),
             protection,
             errors,
             messages,
@@ -1848,7 +1848,7 @@ fn stage_teardown_worktrees(
             request,
             repos,
             &preserved_worktree_paths,
-            root_cleanup_allowed,
+            cleanup_options(request, root_cleanup_allowed),
             protection,
             errors,
             messages,
@@ -1968,7 +1968,11 @@ fn remove_moved_worktree(
         moved,
         &[],
         &std::collections::HashSet::new(),
-        true,
+        WorktreeCleanupOptions {
+            // The locks are free here. A failed create, which is not in the trash, has someone waiting.
+            in_background: moved.instance.is_trashed(),
+            ..cleanup_options(moved, true)
+        },
         protection,
         errors,
         messages,
@@ -2226,22 +2230,26 @@ fn stage_collect_preserved_worktrees(
     preserved_worktree_paths
 }
 
+fn cleanup_options(request: &DeletionRequest, allow_root_cleanup: bool) -> WorktreeCleanupOptions {
+    WorktreeCleanupOptions {
+        force: request.force_delete,
+        allow_container_removal: request.delete_sandbox,
+        allow_root_cleanup,
+        in_background: false,
+    }
+}
+
 fn stage_remove_worktrees_and_branches(
     request: &DeletionRequest,
     repos: &[super::WorkspaceRepo],
     preserved_worktree_paths: &std::collections::HashSet<PathBuf>,
-    root_cleanup_allowed: bool,
+    cleanup: WorktreeCleanupOptions,
     protection: &[&CleanupProtection],
     errors: &mut Vec<String>,
     messages: &mut Vec<String>,
 ) {
     // Worktree removal must precede deleting its checked-out branch.
     tracing::debug!(target: "session.delete", session_id = %request.session_id, stage = "worktree_remove", "perform_deletion: stage");
-    let cleanup = WorktreeCleanupOptions {
-        force: request.force_delete,
-        allow_container_removal: request.delete_sandbox,
-        allow_root_cleanup: root_cleanup_allowed,
-    };
     let branch_to_delete = if request.delete_branch {
         request
             .instance
@@ -2339,7 +2347,7 @@ fn stage_remove_worktrees_and_branches(
         }
 
         if let Some(ws_info) = &request.instance.workspace_info {
-            if ws_info.cleanup_on_delete && root_cleanup_allowed {
+            if ws_info.cleanup_on_delete && cleanup.allow_root_cleanup {
                 let ws_path = PathBuf::from(&ws_info.workspace_dir);
                 // A record whose shape is not aoe-owned should never occur: it means workspace_dir
                 // was mis-written (e.g. set to the user's own checkout).
@@ -2390,7 +2398,7 @@ fn stage_remove_worktrees_and_branches(
                 }
                 Ok(true) => {
                     if ws_info.cleanup_on_delete
-                        && !root_cleanup_allowed
+                        && !cleanup.allow_root_cleanup
                         && !preserved_worktree_paths.is_empty()
                     {
                         messages.push(kept_workspace_message(
@@ -5302,6 +5310,54 @@ mod tests {
             match PurgeTransaction::reserve(source, request, None).unwrap() {
                 Ok(transaction) => transaction.complete(),
                 Err(_) => panic!("purge rejected"),
+            }
+        }
+
+        /// Low priority can take minutes on a busy Mac, so only the removal from the trash that runs
+        /// after the store locks are released has it.
+        #[test]
+        #[serial_test::serial]
+        fn only_a_trashed_checkout_moved_aside_is_removed_in_the_background() {
+            use crate::git::REMOVED_IN_BACKGROUND;
+            let _home = crate::session::test_support::isolate_app_dir();
+            crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap())
+                .unwrap();
+            crate::session::purge_owners::initialize(&crate::session::get_app_dir().unwrap())
+                .unwrap();
+            for (case, want) in [
+                ("trashed", vec![true]),
+                ("not trashed", vec![false]),
+                ("trashed, not moved", vec![false]),
+                ("trashed workspace", vec![false, false]),
+            ] {
+                let (tmp, _main, _worktree, mut owner) = test_worktree_fixture("feature/slow");
+                if case == "trashed workspace" {
+                    let (workspace, repos) = workspace_with_worktrees(tmp.path(), &["one", "two"]);
+                    owner = Instance::new("owner", workspace.to_str().unwrap());
+                    owner.workspace_info = Some(crate::session::WorkspaceInfo {
+                        branch: "work".into(),
+                        workspace_dir: workspace.to_string_lossy().into_owned(),
+                        repos,
+                        created_at: Timestamp::now(),
+                        cleanup_on_delete: true,
+                    });
+                }
+                owner.source_profile = "priority".into();
+                if case != "not trashed" {
+                    owner.trash();
+                }
+                FAIL_HIDE_FOR_PURGE.with(|fail| fail.set(case == "trashed, not moved"));
+                Storage::new_unwatched("priority")
+                    .unwrap()
+                    .update(|rows, _| {
+                        rows.push(owner.clone());
+                        Ok(())
+                    })
+                    .unwrap();
+                REMOVED_IN_BACKGROUND.take();
+                let result = purge_session("priority", owner);
+                assert!(result.success, "{case}: {:?}", result.errors);
+                assert_eq!(REMOVED_IN_BACKGROUND.take(), want, "{case}");
             }
         }
 
