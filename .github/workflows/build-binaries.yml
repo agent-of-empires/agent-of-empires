@@ -81,12 +81,28 @@ jobs:
       - name: Start clean (self-hosted Mac)
         if: runner.environment == 'self-hosted'
         run: |
+          # Cargo reads .cargo/config.toml from every folder above the
+          # workspace, the old home directory included.
+          dir="$(dirname "$GITHUB_WORKSPACE")"
+          while :; do
+            for f in "${dir%/}/.cargo/config.toml" "${dir%/}/.cargo/config"; do
+              if [ -e "$f" ]; then
+                echo "::error::cargo would read $f, which PR code can write"
+                exit 1
+              fi
+            done
+            [ "$dir" != / ] || break
+            dir="$(dirname "$dir")"
+          done
           find "$GITHUB_WORKSPACE" -mindepth 1 -delete
           rm -rf "${RUNNER_TOOL_CACHE:?}/node" "$RUNNER_TEMP/release-home"
           mkdir "$RUNNER_TEMP/release-home"
           {
             echo "HOME=$RUNNER_TEMP/release-home"
-            # Homebrew is writable, so it comes last: only for tmux and python3.
+            # The runner's own settings may already set these two.
+            echo "CARGO_HOME=$RUNNER_TEMP/release-home/.cargo"
+            echo "RUSTUP_HOME=$RUNNER_TEMP/release-home/.rustup"
+            # Homebrew is writable, so the system's own tools come first.
             echo "PATH=/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin"
             # The Mac has 14 cores and is in use by a person.
             echo "CARGO_BUILD_JOBS=8"
