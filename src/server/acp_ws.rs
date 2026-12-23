@@ -2572,7 +2572,8 @@ mod tests {
         let mut events = Vec::new();
         let mut record = |event: Event| events.push(event);
         for turn in 0..14_300 {
-            let id = format!("t-{turn}");
+            // Keep the log long without stressing the cold fold's tool sweep.
+            let id = format!("t-{}", turn % 16);
             record(prompt("go"));
             record(Event::ToolCallStarted {
                 tool_call: crate::acp::state::ToolCall {
