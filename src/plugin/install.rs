@@ -2323,8 +2323,7 @@ async fn resolve_source(
             reference: Some(reference),
             ..
         } => {
-            let notice =
-                format!("installing the explicit ref {reference:?} (not an audited release)");
+            let notice = format!("installing the explicit ref {reference:?} (unverified)");
             Ok(ResolvedSource {
                 unverified: true,
                 notice,
@@ -2368,8 +2367,9 @@ fn confirm_unverified() -> Result<bool> {
         bail!("this is unverified, un-audited code; re-run with --yes to install it");
     }
     println!(
-        "This is unverified, un-audited code: it does not come from a vetted release and is\n\
-         not covered by the featured index. Install it only if you trust the source."
+        "This is unverified, un-audited code from an explicit ref or the default branch. Only a\n\
+         version marked featured matches a release pinned in this version of aoe, and a pin is\n\
+         not a code review. Install it only if you trust the source."
     );
     print!("Continue? [y/N] ");
     io::stdout().flush()?;

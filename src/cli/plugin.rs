@@ -353,7 +353,7 @@ async fn run_install(source: &str, yes: bool, dev: bool) -> Result<()> {
     let consent = client.preview_plugin_install(&preview).await?;
     eprintln!("{}", consent.notice);
     if consent.unverified {
-        println!("This is unverified, un-audited code, not covered by the featured index.");
+        println!("This is unverified, un-audited code from an explicit ref or the default branch.");
         if !yes && !confirm("Continue?")? {
             bail!("install cancelled; the unverified source was not approved");
         }

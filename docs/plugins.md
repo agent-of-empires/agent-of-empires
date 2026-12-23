@@ -53,10 +53,10 @@ Featured plugins are first-party plugins whose release hashes are pinned in `plu
 
 ## Installing external plugins
 
-External plugins are community code you install at your own risk.
+External plugins are community code you install at your own risk. A version shows as `featured` when this build's featured index pins it and its source tree matches that pin. A pin is not a code review: see [Featured plugin pins](development/releases.md#featured-plugin-pins) for what gets a release pinned.
 
 ```sh
-aoe plugin install gh:owner/repo          # latest release (the audited default)
+aoe plugin install gh:owner/repo          # latest release (the default)
 aoe plugin install gh:owner/repo@v1.2.3   # an explicit tag, branch, or commit
 aoe plugin install ./path/to/plugin       # a local directory
 ```

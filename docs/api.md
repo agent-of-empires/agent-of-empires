@@ -499,7 +499,7 @@ disclosures and fingerprints remain required, including update source notices.
 Generic preview failures return `502` with `AoE-Error-Code: preview_failed`.
 A reserved-namespace candidate the featured index will not vouch for names its
 reason instead, all `502`: `plugin_reserved_namespace` (the id is not in the
-index), `plugin_version_unpinned` (the version has no vetted tree in this build)
+index), `plugin_version_unpinned` (this build's index does not pin the version)
 and `plugin_tree_hash_mismatch` (the version is pinned at a different tree).
 While plugin changes are fenced for recovery, a preview returns `502` with
 `AoE-Error-Code: plugin_recovery_required`.
