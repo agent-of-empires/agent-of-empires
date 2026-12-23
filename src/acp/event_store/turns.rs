@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use rusqlite::{params, Connection, OptionalExtension, Row};
+use rusqlite::{params, Connection, OptionalExtension};
 
 use super::{
     decode_logged, logged, query_strings, EventStore, NON_SUBSTANTIVE_EVENT_DISCRIMINANTS,
@@ -44,14 +44,30 @@ const IN_FLIGHT_BACKGROUND_AGENT_SQL: &str = "SELECT COUNT(*) FROM (
 fn task_launches(
     conn: &Connection,
     sql: &str,
+    monitor: bool,
     session_id: &str,
-    launch: impl FnMut(&Row) -> rusqlite::Result<BackgroundTaskLaunch>,
 ) -> Vec<BackgroundTaskLaunch> {
     let what = "unresolved_background_task_launches";
     let Some(mut statement) = logged(conn.prepare_cached(sql), what, session_id) else {
         return Vec::new();
     };
-    let rows = statement.query_map(params![session_id], launch);
+    let rows = statement.query_map(params![session_id], |row| {
+        let monitor = monitor
+            .then(|| row.get::<_, Option<i64>>(3))
+            .transpose()?
+            .map(|ms| MonitorTask {
+                timeout_ms: ms.and_then(|ms| ms.try_into().ok()),
+            });
+        Ok(BackgroundTaskLaunch {
+            task_id: row.get(0)?,
+            tool_call_id: row.get(1)?,
+            workflow: row
+                .get::<_, Option<String>>(2)?
+                .and_then(|json| serde_json::from_str(&json).ok()),
+            workflow_agents: WorkflowAgents::default(),
+            monitor,
+        })
+    });
     logged(rows, what, session_id)
         .map(|rows| {
             rows.filter_map(|row| logged(row, what, session_id))
@@ -144,15 +160,14 @@ const UNRESOLVED_BACKGROUND_TASKS_SQL: &str =
 const ARMED_MONITOR_TASKS_SQL: &str =
     "SELECT json_extract(started.event_json, '$.MonitorTaskStarted.task_id'),
             json_extract(started.event_json, '$.MonitorTaskStarted.tool_call_id'),
-            json_extract(started.event_json, '$.MonitorTaskStarted.timeout_ms')
+            NULL,
+            wait.timeout_ms
      FROM acp_events AS started
+     JOIN acp_waits AS wait
+       ON wait.session_id = started.session_id
+      AND wait.owner = json_extract(started.event_json, '$.MonitorTaskStarted.task_id')
      WHERE started.session_id = ?1
        AND started.discriminant = 'MonitorTaskStarted'
-       AND EXISTS (
-           SELECT 1 FROM acp_waits AS wait
-           WHERE wait.session_id = ?1
-             AND wait.owner = json_extract(started.event_json, '$.MonitorTaskStarted.task_id')
-       )
      ORDER BY started.seq ASC";
 
 const UNRESOLVED_WORKFLOW_RUNS_SQL: &str =
@@ -743,35 +758,12 @@ impl EventStore {
         session_id: &str,
     ) -> Vec<BackgroundTaskLaunch> {
         let conn = self.conn();
-        let mut launches =
-            task_launches(&conn, UNRESOLVED_BACKGROUND_TASKS_SQL, session_id, |row| {
-                Ok(BackgroundTaskLaunch {
-                    task_id: row.get(0)?,
-                    tool_call_id: row.get(1)?,
-                    workflow: row
-                        .get::<_, Option<String>>(2)?
-                        .and_then(|json| serde_json::from_str(&json).ok()),
-                    workflow_agents: WorkflowAgents::default(),
-                    monitor: None,
-                })
-            });
+        let mut launches = task_launches(&conn, UNRESOLVED_BACKGROUND_TASKS_SQL, false, session_id);
         launches.extend(task_launches(
             &conn,
             ARMED_MONITOR_TASKS_SQL,
+            true,
             session_id,
-            |row| {
-                Ok(BackgroundTaskLaunch {
-                    task_id: row.get(0)?,
-                    tool_call_id: row.get(1)?,
-                    workflow: None,
-                    workflow_agents: WorkflowAgents::default(),
-                    monitor: Some(MonitorTask {
-                        timeout_ms: row
-                            .get::<_, Option<i64>>(2)?
-                            .and_then(|ms| ms.try_into().ok()),
-                    }),
-                })
-            },
         ));
         for launch in &mut launches {
             if let Some(workflow) = &launch.workflow {

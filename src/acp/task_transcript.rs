@@ -313,16 +313,10 @@ impl TaskTailer {
                 tokio::spawn(journal.run(ended.clone(), owner.cancellation.clone()))
             });
             // Claude Code reports a timed-out monitor without a status, so nothing else ends this.
-            let timeout = self.monitor.and_then(|monitor| monitor.timeout_ms);
-            let follow = async {
-                match timeout {
-                    Some(ms) => tokio::time::timeout(Duration::from_millis(ms), self.follow())
-                        .await
-                        .ok()
-                        .flatten(),
-                    None => self.follow().await,
-                }
-            };
+            let limit = self
+                .monitor
+                .and_then(|monitor| monitor.timeout_ms)
+                .map_or(Duration::MAX, Duration::from_millis);
             let end = tokio::select! {
                 () = owner.cancellation.cancelled() => return,
                 () = owner.stop.cancelled() => Some(TaskEnd {
@@ -330,7 +324,7 @@ impl TaskTailer {
                     exit_code: None,
                     ended_at: Timestamp::now(),
                 }),
-                end = follow => end,
+                end = tokio::time::timeout(limit, self.follow()) => end.ok().flatten(),
             };
             ended.cancel();
             if let Some(journal) = journal {
