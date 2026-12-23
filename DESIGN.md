@@ -115,9 +115,10 @@ content. It is denser and quieter than the marketing site.
   which the projection lifts to 4.5:1 on the page, cards and sidebar and on
   its hue's 10% and 15% tints over the page and sidebar, unread and waiting
   titles also on the session row fills they sit on, and a group header's
-  counts on its backdrop at rest and hovered. In a custom theme where no
-  colour reaches 4.5:1 on all of them, it takes the one with the best worst
-  case. Running has no `-text` token; the raw hues are for fills, glyphs and
+  counts on its backdrop at rest and hovered. It steps toward black or
+  white, whichever reads better on the page; in a custom theme where no step
+  reaches 4.5:1 on all of them, it takes the step with the best worst case.
+  Running has no `-text` token; the raw hues are for fills, glyphs and
   borders.
 - Prefer instant state changes or `transition-colors`. Named motion is limited
   to existing fade, slide, and terminal-cursor behavior, and to the dictation
