@@ -14,13 +14,8 @@ describe("showsEveryProfile", () => {
     ...over,
   });
   it.each([
-    ["an opted-in page whose fields are all global", [global("theme.name"), global("theme.color_mode")], "theme", true],
-    [
-      "an opted-in page with a per-Profile field",
-      [global("theme.name"), field("theme.idle_decay_minutes")],
-      "theme",
-      false,
-    ],
+    ["a page whose fields are all global", [global("theme.name"), global("theme.color_mode")], "theme", true],
+    ["a page with a per-Profile field", [global("theme.name"), field("theme.idle_decay_minutes")], "theme", false],
     [
       "a per-Profile field that moved off the page",
       [global("theme.name"), { ...field("theme.idle_decay_minutes"), web_tab: "layout" }],
@@ -33,8 +28,8 @@ describe("showsEveryProfile", () => {
       "theme",
       true,
     ],
-    ["an opted-in page with no fields yet", [], "theme", false],
-    ["a page that hasn't opted in, though its fields are all global", [global("logging.default_level")], "logs", false],
+    ["a page with no fields", [], "theme", false],
+    ["a page whose fields are only plugins'", [global("plugin:acme.depth")], "plugins", false],
   ] as const)("%s", (_, schema, tab, shown) => {
     expect(showsEveryProfile([...schema], tab)).toBe(shown);
   });

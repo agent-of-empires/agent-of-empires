@@ -27,8 +27,6 @@ pub struct SettingsPage {
     pub blurb: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub intro: Option<&'static str>,
-    #[serde(skip_serializing_if = "is_false")]
-    pub every_profile: bool,
     #[serde(skip_serializing_if = "is_empty")]
     pub keywords: &'static [&'static str],
     #[serde(skip_serializing_if = "is_empty")]
@@ -57,7 +55,6 @@ const fn page(id: &'static str, label: &'static str) -> SettingsPage {
         label,
         blurb: None,
         intro: None,
-        every_profile: false,
         keywords: &[],
         replaces: &[],
         unavailable: false,
@@ -86,7 +83,6 @@ pub static SETTINGS_GROUPS: &[SettingsGroup] = &[
             SettingsPage {
                 blurb: Some("Colors for the Web dashboard and the terminal app."),
                 intro: Some("How the Web dashboard and the terminal app look."),
-                every_profile: true,
                 keywords: &["dark mode", "light mode", "colour", "appearance"],
                 sections: &["theme"],
                 web_notice: Some("Dashboard fonts must be set in the Web dashboard."),
@@ -94,6 +90,9 @@ pub static SETTINGS_GROUPS: &[SettingsGroup] = &[
             },
             SettingsPage {
                 blurb: Some("Which side panels show next to a Session, and how changes are shown."),
+                intro: Some(
+                    "Which panels open beside a Session, and how the sidebar and changes look.",
+                ),
                 keywords: &["side panel", "panels", "diff", "changes"],
                 replaces: &["panels", "diff"],
                 tui_sections: &["diff"],
@@ -108,6 +107,7 @@ pub static SETTINGS_GROUPS: &[SettingsGroup] = &[
         label: "Notifications",
         pages: &[SettingsPage {
             blurb: Some("Which Session events alert you, and the sounds they play."),
+            intro: Some("What alerts you when a Session needs you, and the sounds it plays."),
             keywords: &["mute", "silence", "push", "alerts", "sound", "audio"],
             replaces: &["sound"],
             sections: &["sound", "web"],
@@ -122,12 +122,16 @@ pub static SETTINGS_GROUPS: &[SettingsGroup] = &[
         pages: &[
             SettingsPage {
                 blurb: Some("Browsers and phones signed in to the Web dashboard."),
+                intro: Some(
+                    "Browsers and phones signed in to this dashboard, and the passkeys they use.",
+                ),
                 keywords: &["phone", "browser", "sign out", "passkey"],
                 tui: false,
                 ..page("devices", "Devices & passkeys")
             },
             SettingsPage {
                 blurb: Some("How you sign in to the Web dashboard, and what it lets you do."),
+                intro: Some("How you sign in to this dashboard, and from where."),
                 keywords: &["remote", "tunnel", "password", "passphrase", "token", "auth"],
                 tui_sections: &["auth"],
                 web_notice: Some(
@@ -152,6 +156,7 @@ pub static SETTINGS_GROUPS: &[SettingsGroup] = &[
             },
             SettingsPage {
                 blurb: Some("Extra tools your Agents can use."),
+                intro: Some("Extra tools your Agents can use, from MCP servers."),
                 keywords: &["tools", "mcp"],
                 replaces: &["mcp"],
                 sections: &["mcp"],
@@ -162,6 +167,9 @@ pub static SETTINGS_GROUPS: &[SettingsGroup] = &[
             },
             SettingsPage {
                 blurb: Some("Reusable instructions shared with your Agents."),
+                intro: Some(
+                    "Reusable instructions your Agents share, and where each one comes from.",
+                ),
                 tui_sections: &["skills"],
                 web_notice: Some(
                     "Add, edit, adopt and sync skills with `aoe skill`, or in the Web dashboard.",
@@ -170,17 +178,22 @@ pub static SETTINGS_GROUPS: &[SettingsGroup] = &[
             },
             SettingsPage {
                 blurb: Some("Add features to AoE."),
+                intro: Some(
+                    "Plugins add features to AoE. Featured ones are reviewed by the maintainers; others aren't.",
+                ),
                 keywords: &["extensions", "marketplace"],
                 ..page("plugins", "Plugins")
             },
             SettingsPage {
                 blurb: Some("Who turns your speech into text."),
+                intro: Some("Who turns your speech into text when you dictate."),
                 keywords: &["microphone", "voice", "dictation", "transcribe", "whisper"],
                 tui: false,
                 ..page("speech", "Speech")
             },
             SettingsPage {
                 blurb: Some("Sessions your suggestion plugins propose."),
+                intro: Some("Sessions your suggestion plugins propose, and how they start."),
                 tui: false,
                 ..page("suggestions", "Suggestions")
             },
@@ -191,6 +204,9 @@ pub static SETTINGS_GROUPS: &[SettingsGroup] = &[
         pages: &[
             SettingsPage {
                 blurb: Some("How new Sessions start and behave, Structured view included."),
+                intro: Some(
+                    "How new Sessions start, and the model, mode and thinking level each Agent starts with.",
+                ),
                 keywords: &["session", "structured view", "acp"],
                 replaces: &["session", "structured-view"],
                 sections: &["session", "acp"],
@@ -198,6 +214,9 @@ pub static SETTINGS_GROUPS: &[SettingsGroup] = &[
             },
             SettingsPage {
                 blurb: Some("Give each Session its own copy of the branch."),
+                intro: Some(
+                    "Give each Session its own copy of the branch, so two Agents never overwrite each other's files.",
+                ),
                 keywords: &["git", "branch", "worktree"],
                 replaces: &["worktree"],
                 sections: &["worktree"],
@@ -219,6 +238,7 @@ pub static SETTINGS_GROUPS: &[SettingsGroup] = &[
         pages: &[
             SettingsPage {
                 blurb: Some("Separate sets of Sessions, Projects and settings."),
+                intro: Some("Separate sets of Sessions, Projects and settings."),
                 web_notice: Some(
                     "Create or delete a Profile in the Profiles picker (P), rename one with `aoe profile rename`, or use the Web dashboard. Its description can be edited here.",
                 ),
@@ -231,6 +251,9 @@ pub static SETTINGS_GROUPS: &[SettingsGroup] = &[
             },
             SettingsPage {
                 blurb: Some("When idle Sessions stop, keeping the computer awake, and keeping Sessions running on Linux."),
+                intro: Some(
+                    "When Idle Sessions stop, and whether the computer stays awake while they work.",
+                ),
                 keywords: &["idle", "sleep", "awake", "auto-stop"],
                 replaces: &["systemd"],
                 linux_only_sections: &["systemd"],
@@ -239,6 +262,7 @@ pub static SETTINGS_GROUPS: &[SettingsGroup] = &[
             },
             SettingsPage {
                 blurb: Some("Whether deleted Sessions go to the trash, and for how long."),
+                intro: Some("Whether deleted Sessions go to the trash first, and for how long."),
                 keywords: &["delete", "restore"],
                 ..page("trash", "Trash")
             },
@@ -249,6 +273,7 @@ pub static SETTINGS_GROUPS: &[SettingsGroup] = &[
         pages: &[
             SettingsPage {
                 blurb: Some("How the terminal in the Web dashboard looks and types."),
+                intro: Some("How the terminal in this dashboard looks and types."),
                 keywords: &["font", "terminal"],
                 replaces: &["terminal"],
                 web_notice: Some(
@@ -262,6 +287,7 @@ pub static SETTINGS_GROUPS: &[SettingsGroup] = &[
             },
             SettingsPage {
                 blurb: Some("How tmux behaves when you attach to a Session in a terminal."),
+                intro: Some("How tmux behaves when you attach to a Session in a terminal."),
                 sections: &["tmux"],
                 ..page("tmux", "Tmux")
             },
@@ -272,12 +298,16 @@ pub static SETTINGS_GROUPS: &[SettingsGroup] = &[
         pages: &[
             SettingsPage {
                 blurb: Some("When AoE checks for and installs updates."),
+                intro: Some(
+                    "When AoE checks for and installs updates, and how the Daemon is reached.",
+                ),
                 keywords: &["version", "upgrade"],
                 sections: &["updates", "serve"],
                 ..page("updates", "Updates")
             },
             SettingsPage {
                 blurb: Some("Share anonymous usage data, or don't."),
+                intro: Some("Whether AoE shares anonymous usage data."),
                 keywords: &["telemetry", "analytics", "privacy"],
                 replaces: &["telemetry"],
                 tui_sections: &["telemetry"],
@@ -285,6 +315,7 @@ pub static SETTINGS_GROUPS: &[SettingsGroup] = &[
             },
             SettingsPage {
                 blurb: Some("How much AoE writes to its log files, and recent log output."),
+                intro: Some("How much AoE writes to its log files, and what it wrote recently."),
                 keywords: &["log level", "debug", "logging"],
                 replaces: &["logging"],
                 sections: &["logging"],
@@ -293,6 +324,9 @@ pub static SETTINGS_GROUPS: &[SettingsGroup] = &[
             },
             SettingsPage {
                 blurb: Some("Export your setup as one file that CityHall sets up each workspace from."),
+                intro: Some(
+                    "Export your setup as one file that CityHall sets up each workspace from.",
+                ),
                 tui: false,
                 ..page("cityhall", "CityHall")
             },
@@ -375,6 +409,13 @@ mod tests {
                     assert_eq!(resolve_page_id(old), Some(page.id));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn every_shown_page_has_an_intro() {
+        for page in SETTINGS_GROUPS.iter().flat_map(|group| group.pages) {
+            assert!(page.unavailable || page.intro.is_some(), "{}", page.id);
         }
     }
 

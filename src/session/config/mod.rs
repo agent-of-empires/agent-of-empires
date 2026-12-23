@@ -1809,7 +1809,8 @@ pub struct SessionConfig {
         widget = "toggle",
         global_only,
         web_tab = "idle-and-sleep",
-        summary = "While a Session is working or waiting on you, and for a grace time after it goes Idle, the computer won't go to sleep on its own. Needs the Daemon running; macOS and Linux only."
+        platforms = "macos,linux",
+        summary = "While a Session is working or waiting on you, and for a grace time after it goes Idle, the computer won't go to sleep on its own. Needs the Daemon running."
     )]
     pub prevent_sleep_when_active: bool,
 
@@ -1827,6 +1828,7 @@ pub struct SessionConfig {
         global_only,
         advanced,
         web_tab = "idle-and-sleep",
+        platforms = "macos,linux",
         summary = "How long after the last Session goes Idle."
     )]
     pub prevent_sleep_idle_grace_minutes: u32,

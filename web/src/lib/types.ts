@@ -732,6 +732,8 @@ export type SettingsValidation =
       max_items?: number;
     };
 
+export type Platform = "macos" | "linux";
+
 /** The dotted `${section}.${field}` is its stable id. */
 export interface SettingsFieldDescriptor {
   section: string;
@@ -753,6 +755,8 @@ export interface SettingsFieldDescriptor {
   web_only?: boolean;
   /** Read once when an AoE process starts; sent only when set. */
   restart?: boolean;
+  /** The OSes it works on; sent only when it doesn't work on all. */
+  platforms?: Platform[];
   /** Dashboard tab id overriding the section's tab; sent only when set. */
   web_tab?: string;
   /** The value when unset: the manifest default for plugin fields, the `Default` value for core fields. */
