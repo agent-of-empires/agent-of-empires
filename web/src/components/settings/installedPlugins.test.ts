@@ -4,7 +4,7 @@ import type { PluginView } from "../../lib/api";
 import { githubUrl, splitInstalled, type CheckedUpdate } from "./installedPlugins";
 
 const plugin = (id: string, builtin = false): PluginView =>
-  ({ id, builtin, version: "1.0.0", source: `gh:acme/${id}` }) as PluginView;
+  ({ id, builtin, version: "1.0.0", revision: "commitA", source: `gh:acme/${id}` }) as PluginView;
 const update = (id: string, over: Partial<CheckedUpdate> = {}): CheckedUpdate => ({
   id,
   source: `gh:acme/${id}`,
@@ -12,7 +12,7 @@ const update = (id: string, over: Partial<CheckedUpdate> = {}): CheckedUpdate =>
   available: "1.1.0",
   needs_update: true,
   error: null,
-  installed: "1.0.0",
+  installed: "commitA",
   ...over,
 });
 
@@ -21,8 +21,8 @@ describe("splitInstalled", () => {
   it.each([
     ["no check yet", {}, 0],
     ["an update for one of yours", { a: update("a") }, 1],
-    ["a result from before the plugin changed version", { a: update("a", { installed: "0.9.0" }) }, 0],
-    ["a result for the same version from another source", { a: update("a", { source: "gh:other/a" }) }, 0],
+    ["a result from before a reinstall of the same version", { a: update("a", { installed: "commit0" }) }, 0],
+    ["a result for the same revision from another source", { a: update("a", { source: "gh:other/a" }) }, 0],
     ["a failed check", { a: update("a", { needs_update: false, available: null, error: "offline" }) }, 0],
     ["two up to date, one not", { a: update("a"), b: update("b", { needs_update: false }) }, 1],
   ])("%s", (_label, updates, count) => {

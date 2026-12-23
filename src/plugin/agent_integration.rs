@@ -514,6 +514,22 @@ pub struct DeclaredAgent {
 }
 
 impl DeclaredAgent {
+    /// Whether `plugin` provides this agent and declares `session_id` for it.
+    pub(crate) fn owns_capture(&self, plugin: &str) -> bool {
+        self.plugin_id() == plugin && self.contribution().session_id.is_some()
+    }
+
+    /// Whether the declaration mints the conversation id itself on a fresh launch in this context.
+    pub(crate) fn preassigns_in(&self, sandboxed: bool) -> bool {
+        self.with_definition(|definition| {
+            definition
+                .session_support
+                .and_then(|support| support.capture)
+                .is_some_and(|capture| capture.preassigns_in(sandboxed))
+        })
+        .unwrap_or(false)
+    }
+
     pub fn contribution(&self) -> &aoe_plugin_api::agent_integration::AgentIntegrationContribution {
         &self.registry.all()[self.plugin_index]
             .manifest
@@ -776,8 +792,7 @@ pub fn transcript_provider(instance: &Instance) -> Option<DeclaredAgent> {
 pub(crate) fn owns_capture(instance: &Instance, plugin: &str) -> bool {
     instance
         .declared_agent()
-        .filter(|agent| agent.plugin_id() == plugin)
-        .is_some_and(|agent| agent.contribution().session_id.is_some())
+        .is_some_and(|agent| agent.owns_capture(plugin))
 }
 
 /// Whether `tool` can be launched, or only a featured plugin that is not installed provides it.
@@ -2196,7 +2211,7 @@ pub fn snapshot(instance: &Instance) -> Option<AgentIntegrationSnapshot> {
 /// without an execution, such as a declared command it runs as a wrapper, mints
 /// an id into `sandbox_launch` and exports the same id as `AOE_SESSION_SOURCE`,
 /// so its reports bind to it rather than to the freshness bound alone.
-fn active_launch(instance: &Instance) -> Option<&str> {
+pub(crate) fn active_launch(instance: &Instance) -> Option<&str> {
     instance
         .active_execution
         .as_ref()
