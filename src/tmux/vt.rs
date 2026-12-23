@@ -2280,6 +2280,14 @@ fn run_reader_with_wait(
     ctx.notify_viewers();
 }
 
+/// By id when known: a rename changes the session name, not its id.
+fn release_session(
+    receipt: Option<&crate::session::LegacyToolObservation>,
+    name: &str,
+) -> crate::tmux::Session {
+    crate::tmux::Session::from_name(receipt.map_or(name, |r| &r.identity.session_id))
+}
+
 /// One shared vt100 grid fed by a `pipe-pane` output stream.
 pub struct VtChannel {
     /// tmux session name; the registry key.
@@ -3405,7 +3413,7 @@ impl VtChannel {
         if self.stop.swap(true, Ordering::Relaxed) {
             return;
         }
-        crate::tmux::Session::from_name(&self.name).release_vt_pipe_owner_with_deadline(
+        release_session(self.physical.as_ref(), &self.name).release_vt_pipe_owner_with_deadline(
             &self.owner_id,
             &self.target,
             deadline,
@@ -3682,7 +3690,7 @@ impl Osc52Channel {
         if self.stop.swap(true, Ordering::Relaxed) {
             return;
         }
-        let session = crate::tmux::Session::from_name(&self.name);
+        let session = release_session(self.receipt.as_ref(), &self.name);
         session.release_vt_pipe_owner_with_deadline(&self.owner_id, &self.target, deadline);
         let _ = UnixStream::connect(&self.sock_path);
         if let Some(reader) = self.reader.lock().unwrap().take() {
@@ -4301,6 +4309,32 @@ mod tests {
             Arc::ptr_eq(&before, &after),
             "the original pane did not change"
         );
+        Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn grid_shutdown_frees_its_lease_after_a_rename() -> anyhow::Result<()> {
+        if !crate::tmux::test_helpers::tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return Ok(());
+        }
+        let guard = crate::tmux::test_helpers::TmuxTestSession::new("aoe_test_vt_renamed");
+        let session = crate::tmux::Session::from_name(guard.name());
+        session.create("/tmp", Some("cat"), "default")?;
+        let dir = tempfile::tempdir()?;
+        let grid = register_live_for_test(guard.name(), dir.path(), false);
+        assert!(session.claim_vt_owner(&grid.owner_id, crate::tmux::VT_OWNER_TTL));
+        let renamed = crate::tmux::test_helpers::TmuxTestSession::from_name(format!(
+            "{}_renamed",
+            guard.name()
+        ));
+        session.rename(renamed.name())?;
+
+        grid.shutdown_with_deadline(&crate::tmux::TmuxCommandDeadline::new());
+
+        let owner = crate::tmux::test_helpers::pane_field(&grid.target, "#{@aoe_vt_owner}");
+        assert_eq!(owner, "");
         Ok(())
     }
 
@@ -5003,11 +5037,15 @@ mod tests {
             eprintln!("Skipping test: tmux lacks pane_pipe_pid");
             return;
         }
+        let receipt = session.observe_input_pane(&pane).expect("receipt");
+        let renamed = format!("{}_renamed", guard.name());
+        let _renamed_guard = crate::tmux::test_helpers::TmuxTestSession::from_name(renamed.clone());
         let rows = [
             ("live", false, true, false, "0"),
             ("replaced_alive", true, true, false, "1"),
             ("replaced_dead", true, false, false, "1"),
             ("pid_unset", false, true, true, "1"),
+            ("renamed", false, true, false, "0"),
         ];
         for (name, replace, alive, unset_pid, pane_pipe) in rows {
             let owner = format!("osc-{name}");
@@ -5046,7 +5084,7 @@ mod tests {
             let dir = tempfile::tempdir().expect("tempdir");
             let channel = Osc52Channel {
                 name: guard.name().to_string(),
-                receipt: None,
+                receipt: (name == "renamed").then(|| receipt.clone()),
                 owner_id: owner.clone(),
                 target: pane.clone(),
                 clipboard: Arc::new(Mutex::new(None)),
@@ -5059,6 +5097,9 @@ mod tests {
                 sock_path: dir.path().join("sock").join("s.sock"),
                 last_owner_hb: Mutex::new(Instant::now()),
             };
+            if name == "renamed" {
+                session.rename(&renamed).expect("rename");
+            }
             channel.shutdown_with_deadline(&deadline);
             assert_eq!(show("#{pane_pipe}"), pane_pipe, "{name}");
             if pane_pipe == "1" {
