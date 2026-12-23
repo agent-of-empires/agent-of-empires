@@ -260,6 +260,8 @@ To seed from a new host login, stop every Claude sandbox, delete only `sandbox-v
 
 AoE reads at most 1 MiB of the shared file, the host `.credentials.json` and the Keychain entry. A host file or Keychain entry over that cap is never seeded. A shared file over the cap is kept as it is: AoE neither seeds nor merges into it. With `separate_login` a launch then waits with "sandbox login required" and `aoe sandbox login` refuses the file. To start over, stop every Claude sandbox, delete `sandbox-v2/.credentials.json`, then start one (`host_seed`) or log in again (`separate_login`).
 
+A session's own copy from an earlier layout (`sandbox-v2/<instance-id>/.credentials.json`) over the cap is never folded in. With `host_seed`, while the shared file holds no usable credential, that session refuses to start with an error that names the copy and the cap, and AoE leaves the copy as it is. Delete the copy to seed from the host login, or switch to `separate_login` and run `aoe sandbox login`.
+
 #### Separate sandbox login
 
 By default the shared file starts from the host's own token, so the first side to refresh logs the other out once. With `shared_credential = "separate_login"` under `[sandbox]` the sandboxes hold a login of their own. A host refresh or logout never touches it, and a sandbox refresh or logout never touches the host. AoE never reads the host file or the Keychain for it, and only creates the shared file empty when it is absent. The setting applies to every agent that declares a sandbox login; today that is Claude.

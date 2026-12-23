@@ -1069,6 +1069,17 @@ fn sync_shared_credential(
                 winner = Some(candidate);
             }
         }
+        // A store copy over the cap may be the only login there is. Keep it,
+        // and refuse the come-up rather than mount an empty or stale file over it.
+        if fold == CredentialFold::Freshest
+            && !credential.usable(winner.or(existing.as_deref()))
+            && matches!(
+                read_credential_file(sandbox_dir, name, SymlinkPolicy::Never),
+                Ok(CredentialRead::Oversized)
+            )
+        {
+            return Err(OversizedCredentialCopy(sandbox_dir.join(name)).into());
+        }
         match (existing.as_deref(), winner) {
             (None, None) => write_credential_in_place(&shared, "{}"),
             (_, None) => Ok(()),
@@ -1085,6 +1096,17 @@ fn sync_shared_credential(
     })?;
     Ok(Some(shared))
 }
+
+/// A store's own credential copy over the read cap while the shared file holds
+/// no usable credential.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "{} is over the {STORE_FILE_READ_MAX} byte cap and cannot seed the shared credential; \
+     delete it to seed from the host login, or log in with `aoe sandbox login` under \
+     sandbox.shared_credential = \"separate_login\"",
+    .0.display()
+)]
+struct OversizedCredentialCopy(PathBuf);
 
 /// Each candidate `fold` lets [`sync_shared_credential`] read, with whether it
 /// is a sandbox chain of its own.
@@ -1898,10 +1920,13 @@ fn seed_sandbox_dir_from(
         std::fs::create_dir_all(&sandbox_dir)?;
     }
 
+    let mut refusal = None;
     if let Some(name) = mount.credential.map(Credential::file) {
-        if let Err(e) = sync_shared_credential(mount, &host_dir, &sandbox_dir, name, fold) {
-            tracing::warn!(target: "session.profile",
-                "Failed to sync shared credential {} for {}: {}", name, mount.host_rel, e);
+        match sync_shared_credential(mount, &host_dir, &sandbox_dir, name, fold) {
+            Err(e) if e.is::<OversizedCredentialCopy>() => refusal = Some(e),
+            Err(e) => tracing::warn!(target: "session.profile",
+                "Failed to sync shared credential {} for {}: {}", name, mount.host_rel, e),
+            Ok(_) => {}
         }
     }
 
@@ -1928,7 +1953,10 @@ fn seed_sandbox_dir_from(
         sync_managed_skills_into_sandbox(mount, &sandbox_dir, &app_dir, auto_propagate);
     }
 
-    Ok(sandbox_dir)
+    match refusal {
+        Some(refusal) => Err(refusal),
+        None => Ok(sandbox_dir),
+    }
 }
 
 /// Reconcile managed skills on every launch; `copy_dirs` imports user skills only once.
@@ -3867,7 +3895,17 @@ pub(crate) fn build_container_config(
                 Path::new(&workspace_path),
             ),
         }
-        .with_context(|| format!("preparing isolated {} configuration", mount.host_rel))?;
+        .map_err(|error| {
+            // Its message is the recovery, so no context may hide it.
+            if error.is::<OversizedCredentialCopy>() {
+                error
+            } else {
+                error.context(format!(
+                    "preparing isolated {} configuration",
+                    mount.host_rel
+                ))
+            }
+        })?;
         active_sandbox_config = Some((mount, sandbox_dir.clone()));
 
         tracing::debug!(target: "session.profile",
@@ -5634,6 +5672,38 @@ mod tests {
         prepare();
         ensure_shared_credential_file(&shared).unwrap();
         assert_eq!(fs::read_to_string(&shared).unwrap(), oversized);
+    }
+
+    /// A store copy over the cap is never replaced by an empty shared file:
+    /// the come-up names it and the cap, and keeps its bytes.
+    #[test]
+    #[serial_test::serial]
+    fn an_oversized_store_copy_is_reported_not_shadowed() {
+        let (_hook_guard, _, _application) = BaseGuard::ready();
+        let home = TempDir::new().unwrap();
+        let host = home.path().join(".claude");
+        let root = host.join(SANDBOX_PRIVATE_SUBDIR);
+        let store = root.join("aaaaaaaaaaaaaaaa");
+        fs::create_dir_all(&store).unwrap();
+        let copy = store.join(".credentials.json");
+        let oversized =
+            serde_json::json!({ "mcpOAuth": "x".repeat(STORE_FILE_READ_MAX as usize) }).to_string();
+        fs::write(&copy, &oversized).unwrap();
+        let error = prepare_owned_fixture_from(
+            &claude_mount_without_keychain(),
+            host.clone(),
+            store.clone(),
+            home.path(),
+            CredentialFold::Freshest,
+            &crate::session::config::SessionConfig::default(),
+            home.path(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains(&copy.display().to_string()), "{error}");
+        assert!(error.contains(&STORE_FILE_READ_MAX.to_string()), "{error}");
+        assert!(!root.join(".credentials.json").exists());
+        assert_eq!(fs::read_to_string(&copy).unwrap(), oversized);
     }
 
     #[test]
