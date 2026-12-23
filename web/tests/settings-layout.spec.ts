@@ -201,6 +201,12 @@ test("on a phone stacked plugin switches each keep their own taps", async ({ pag
 // servers' list is still an untitled block, and Plugins (empty here), Skills, Speech and Suggestions draw their own
 // surfaces, not cards; each is left to its own page issue.
 const EDGE_EXEMPT = new Set<string>(["logs", "mcp-servers", "plugins", "skills", "speech", "suggestions"]);
+// Hand-written pages with no schema sections: the headings the page shows with SWEEP's rows. Layout's "Panels" card
+// and Web terminal's "Every browser" card need rows SWEEP does not have.
+const HEADINGS: Record<string, string[]> = {
+  layout: ["Sidebar", "Files pane", "Diff"],
+  trash: ["Deleted Sessions"],
+};
 const PAGES = SETTINGS_GROUPS.flatMap((g) => g.pages).filter((p) => !("unavailable" in p && p.unavailable));
 const SWEEP = [...new Set(PAGES.flatMap((p) => ("sections" in p ? (p.sections as readonly string[]) : [])))]
   .flatMap((section) =>
@@ -267,7 +273,24 @@ test.describe("every page", () => {
             .map((c) => Math.round(c.getBoundingClientRect().right)),
         );
       if (EDGE_EXEMPT.has(id)) await expect(page.getByTestId("settings-page").locator("h3").first()).toBeVisible();
-      else await expect.poll(async () => (await edges()).length, "the page's cards").toBeGreaterThan(0);
+      else {
+        // Every card the page must show: each section's fixture row, plus the headings of a hand-written page.
+        const root = page.getByTestId("settings-page");
+        const sections = (PAGES.find((p) => p.id === id) as { sections?: readonly string[] }).sections ?? [];
+        for (const section of sections) {
+          await expect(
+            root.getByText(`${section} open`, { exact: true }),
+            `${id}: fixture row of section "${section}"`,
+          ).toBeVisible();
+        }
+        for (const title of HEADINGS[id] ?? []) {
+          await expect(root.getByRole("heading", { name: title, exact: true }), `${id}: card "${title}"`).toBeVisible();
+        }
+        const expected = Math.max(1, sections.length, (HEADINGS[id] ?? []).length);
+        await expect
+          .poll(async () => (await edges()).length, `${id}: expected at least ${expected} cards`)
+          .toBeGreaterThanOrEqual(expected);
+      }
       for (const width of [1280, 390, 1440]) {
         await page.setViewportSize({ width, height: 960 });
         await info.attach(`${id}-${width}`, {
