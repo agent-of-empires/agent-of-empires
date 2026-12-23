@@ -663,15 +663,17 @@ export function SettingsView({
           <div className="space-y-4">
             {/* Non-schema row: choosing the default profile is a profile-
                 management action, not a config field. */}
-            <div className={`${CARD} py-3`}>
-              <SelectField
-                label="Default profile"
-                description="Profile used for new sessions"
-                value={defaultProfile}
-                onChange={(v) => handleSetDefault(v)}
-                options={profiles.map((p) => ({ value: p.name, label: p.name }))}
-              />
-            </div>
+            <SettingsGroup title="Profile" description="Which Profile new Sessions start in.">
+              <div className={`${CARD} py-3`}>
+                <SelectField
+                  label="Default profile"
+                  description="Profile used for new sessions"
+                  value={defaultProfile}
+                  onChange={(v) => handleSetDefault(v)}
+                  options={profiles.map((p) => ({ value: p.name, label: p.name }))}
+                />
+              </div>
+            </SettingsGroup>
             {schemaGuard() ?? (
               <>
                 <SchemaSection
