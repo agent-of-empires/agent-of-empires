@@ -4611,7 +4611,8 @@ api_version = 36
             format!(
                 "id = \"{id}\"\nname = \"Status\"\nversion = \"1.0.0\"\napi_version = 21\n\
                  capabilities = [\"session.integration\"]\n\
-                 [[agent_integrations]]\ntool = \"prime-agent\"\nprovider_versions = [\"=0.10.0\"]\n"
+                 [[agent_integrations]]\ntool = \"prime-agent\"\ncommand = \"prime-agent\"\n\
+                 provider_versions = [\"=0.10.0\"]\n"
             )
         };
         let registry = test_registry(&[

@@ -3952,6 +3952,7 @@ api_version = 39
 capabilities = ["session.integration"]
 [[agent_integrations]]
 tool = "alias-status"
+command = "alias-status"
 provider_versions = ["=1.0.0"]
 [agent_integrations.detection]
 mode = "native_or_pane"
