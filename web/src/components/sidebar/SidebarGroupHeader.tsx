@@ -6,7 +6,8 @@ import { STATUS_DOT_CLASS } from "../../lib/session";
 import { usePluginAttention } from "../../lib/pluginUiContext";
 import { useUnreadIndicatorEnabled } from "../../lib/unreadIndicator";
 import {
-  attentionBadgeText,
+  errorCountText,
+  needsYouCountText,
   workspaceAttentionCount,
   workspaceErrorCount,
   workspaceWaitingCount,
@@ -102,9 +103,10 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
     0,
   );
   const errorCount = shown.reduce((n, v) => n + workspaceErrorCount(v.workspace), 0);
-  // Waiting gets its own amber pill; the red one counts the rest of attention.
   const waitingCount = shown.reduce((n, v) => n + workspaceWaitingCount(v.workspace), 0);
-  const otherAttention = attentionCount - waitingCount;
+  // One count for the rest, in the waiting colour while a Session waits and in unread otherwise.
+  const needsYou = attentionCount - errorCount;
+  const needsYouText = needsYouCountText(needsYou, waitingCount);
 
   return (
     <>
@@ -212,34 +214,43 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
           >
             {group.displayName}
           </span>
-          {/* The compact rail fits one badge's width, so there both stack and the amber one drops its dot. */}
+          {/* The compact rail fits one badge's width, so there both stack and the count drops its dot. */}
           {/* A hidden Group needs you only through its rows' own markers. */}
-          {countsShown && !props.hidden && (otherAttention > 0 || waitingCount > 0) && (
+          {countsShown && !props.hidden && (errorCount > 0 || needsYou > 0) && (
             <span className={compact ? "shrink-0 flex flex-col items-end gap-0.5" : "contents"}>
-              {otherAttention > 0 && (
-                <Tooltip text={attentionBadgeText(otherAttention, errorCount)}>
+              {errorCount > 0 && (
+                <Tooltip text={errorCountText(errorCount)}>
                   <span
                     className={`${COUNT_PILL} bg-status-error text-white`}
-                    data-testid="sidebar-group-attention-badge"
-                    aria-label={`${otherAttention} needing attention`}
+                    data-testid="sidebar-group-error-badge"
+                    aria-label={errorCountText(errorCount)}
                   >
-                    {otherAttention}
+                    {errorCount}
                   </span>
                 </Tooltip>
               )}
-              {waitingCount > 0 && (
-                <Tooltip text={`${waitingCount} waiting for you`}>
+              {needsYou > 0 && (
+                <Tooltip text={needsYouText}>
                   <span
-                    className={`shrink-0 rounded-full bg-status-waiting/15 px-1.5 text-[11px] md:text-meta tabular-nums text-status-waiting-text ${
+                    className={`shrink-0 rounded-full px-1.5 text-[11px] md:text-meta tabular-nums ${
+                      waitingCount > 0
+                        ? "bg-status-waiting/15 text-status-waiting-text"
+                        : "bg-status-unread/15 text-status-unread-text"
+                    } ${
                       compact
                         ? "min-w-[1.25rem] font-semibold leading-[1.25rem] text-center"
                         : "inline-flex items-center gap-1 h-[18px] font-medium"
                     }`}
-                    data-testid="sidebar-group-waiting-badge"
+                    data-testid="sidebar-group-needs-you-badge"
                   >
-                    {!compact && <span aria-hidden="true" className="size-1.5 rounded-full bg-status-waiting" />}
-                    <span aria-hidden="true">{waitingCount}</span>
-                    <span className="sr-only">{waitingCount} waiting for you</span>
+                    {!compact && (
+                      <span
+                        aria-hidden="true"
+                        className={`size-1.5 rounded-full ${waitingCount > 0 ? "bg-status-waiting" : "bg-status-unread"}`}
+                      />
+                    )}
+                    <span aria-hidden="true">{needsYou}</span>
+                    <span className="sr-only">{needsYouText}</span>
                   </span>
                 </Tooltip>
               )}

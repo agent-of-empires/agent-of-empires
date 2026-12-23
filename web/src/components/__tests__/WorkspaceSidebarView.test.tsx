@@ -178,7 +178,7 @@ describe("the Hidden section", () => {
     toggleFilter();
 
     fireEvent.click(toggle());
-    expect(within(section()).queryByTestId("sidebar-group-waiting-badge")).toBeNull();
+    expect(within(section()).queryByTestId("sidebar-group-needs-you-badge")).toBeNull();
     expect(
       within(section())
         .getAllByTestId("sidebar-session-row")
