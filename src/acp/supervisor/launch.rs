@@ -1440,15 +1440,16 @@ async fn launch_definition(
 }
 
 /// Move a launch whose plugin row changed to the current one, prepared in full like a first
-/// launch from `source_profile` and the request's `proxy`; a proxy a neutral boot dropped comes
-/// back with it. The environment and MCP servers follow the wrapper substitution, so a change
-/// of it refuses instead, and so does a launch the admitting plugin's row no longer serves.
+/// launch from `source_profile` and the request's `proxy`, with the model pins of the config
+/// read now; a proxy a neutral boot dropped comes back with it. The environment and MCP servers
+/// read no row but follow the wrapper substitution, so a change of it refuses instead, and so
+/// does a launch the admitting plugin's row no longer serves.
 pub(super) async fn redefine(
     config: &mut SpawnConfig,
     source_profile: Option<String>,
     proxy: Option<crate::acp::acp_client::ProxySpec>,
 ) -> Result<crate::acp::agent_profiles::SessionProfile, SupervisorError> {
-    let (_, current) = launch_definition(
+    let (resolved_cfg, current) = launch_definition(
         &config.agent_key,
         &config.tool,
         source_profile,
@@ -1477,6 +1478,7 @@ pub(super) async fn redefine(
     config.execution = Some(current.resolved.execution.clone());
     config.admitted = current.admitted;
     config.degraded = None;
+    refresh_spawn_model_effort(config, resolved_cfg.acp.acp_defaults_for(&config.agent_key));
     Ok(current.resolved)
 }
 
