@@ -27,11 +27,11 @@ export async function classifyAuthError(res: Response): Promise<"login_required"
   }
   try {
     const data = JSON.parse(body) as { error?: unknown } | null;
-    if (data?.error === "login_required") return "login_required";
+    if (data?.error === "login_required" || data?.error === "unauthorized") return data.error;
   } catch {
-    // Not JSON: unauthorized.
+    // Not JSON: something in between answered, and the token may be fine.
   }
-  return "unauthorized";
+  return null;
 }
 
 /** A 401 from a login attempt means a wrong passphrase, not a stale token, so it must not fire `TOKEN_EXPIRED_EVENT`. */
@@ -113,8 +113,8 @@ export function installFetchErrorToasts(): void {
       }
       if (isApi && res.ok) setAuthLockout(null);
       if (res.status === 401 && isApi) {
-        noteAuthRejection(signal);
         const authError = await classifyAuthError(res);
+        if (authError) noteAuthRejection(signal);
         if (authError === "login_required") {
           handleLoginRequired();
         } else if (authError === "unauthorized" && !isLoginAttemptPath(path) && !ownAuth && getToken() === sentToken) {

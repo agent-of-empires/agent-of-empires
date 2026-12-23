@@ -220,6 +220,20 @@ describe("installFetchErrorToasts", () => {
       expect(onExpired).toHaveBeenCalledTimes(2);
     });
 
+    it.each([
+      ["a sign-in page", "<!doctype html>"],
+      ["an empty body", null],
+      ["another service's JSON", '{"error":"denied"}'],
+    ])("keeps the token after a 401 with %s, which the Daemon did not send", async (_, body) => {
+      await install();
+      original.mockResolvedValueOnce(new Response(body, { status: 401 }));
+      const onExpired = listen(mod.TOKEN_EXPIRED_EVENT);
+      await window.fetch("/api/sessions");
+      expect(clearToken).not.toHaveBeenCalled();
+      expect(noteAuthRejection).not.toHaveBeenCalled();
+      expect(onExpired).not.toHaveBeenCalled();
+    });
+
     it("surfaces a 429 rate_limited lockout with its retry-after", async () => {
       await install();
       original.mockResolvedValue(
