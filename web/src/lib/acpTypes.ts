@@ -411,7 +411,6 @@ export type AcpEvent =
         /** Adopted only while the call has no parent yet. */
         parent_tool_call_id?: string | null;
         tool_presentation?: ToolPresentation | null;
-        output_redacted?: boolean;
       };
     }
   | { ApprovalRequested: { approval: Approval } }

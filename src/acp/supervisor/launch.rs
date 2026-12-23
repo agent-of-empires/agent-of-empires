@@ -4764,6 +4764,7 @@ time.sleep(60)
                 memory_recall: None,
                 tool_presentation: None,
                 diffs: Vec::new(),
+                output_redacted: false,
             },
             destructive: false,
             options: Vec::new(),

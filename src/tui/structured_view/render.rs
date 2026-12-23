@@ -4131,6 +4131,7 @@ mod tests {
                 memory_recall: None,
                 tool_presentation: None,
                 diffs: Vec::new(),
+                output_redacted: false,
             },
         }
     }
@@ -4155,6 +4156,7 @@ mod tests {
                 new_text: Some(new.into()),
                 created_at: crate::time::Timestamp::now(),
             }],
+            output_redacted: false,
         });
         let mut rows = vec![start];
         if done {
@@ -4394,6 +4396,7 @@ mod tests {
                         } else {
                             Vec::new()
                         },
+                        output_redacted: false,
                     });
                     let mut done =
                         bench_row(id + 1, id, TranscriptRowKind::ToolComplete, "ok".into());

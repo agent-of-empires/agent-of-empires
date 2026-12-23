@@ -226,6 +226,7 @@ pub(super) async fn handle_permission_request(
         memory_recall: None,
         tool_presentation,
         diffs: Vec::new(),
+        output_redacted: false,
     };
     // Gemini sends no standalone `tool_call` start frame, so without this the
     // approved tool would have no transcript card (#1713). On a proxied stream a
@@ -254,7 +255,6 @@ pub(super) async fn handle_permission_request(
             diffs: None,
             parent_tool_call_id,
             tool_presentation,
-            output_redacted: false,
         })
     } else {
         Some(Event::ToolCallStarted {

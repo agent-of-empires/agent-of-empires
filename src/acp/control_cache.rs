@@ -685,6 +685,7 @@ mod tests {
                     memory_recall: None,
                     tool_presentation: None,
                     parent_tool_call_id: None,
+                    output_redacted: false,
                 },
                 destructive: false,
                 options: Vec::new(),

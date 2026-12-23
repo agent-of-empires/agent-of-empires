@@ -1313,6 +1313,7 @@ mod tests {
                 memory_recall: None,
                 tool_presentation: None,
                 diffs: Vec::new(),
+                output_redacted: false,
             },
             Vec::new(),
         );
