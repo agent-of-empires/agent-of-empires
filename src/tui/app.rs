@@ -5090,8 +5090,10 @@ mod tests {
         app.structured_mount = Some((id.clone(), rx));
         app.open_structured_view(&id).await.unwrap();
         assert!(app.structured_mount_activate.is_some());
-        let backend =
-            crate::tui::hyperlink::HyperlinkBackend::new(std::io::stdout(), Default::default());
+        let backend = crate::tui::hyperlink::HyperlinkBackend::new(
+            crate::tui::terminal_output::Output::default(),
+            Default::default(),
+        );
         let area = ratatui::layout::Rect::new(0, 0, 100, 40);
         let viewport = ratatui::Viewport::Fixed(area);
         let options = ratatui::TerminalOptions { viewport };
@@ -5336,7 +5338,7 @@ mod tests {
                     app.home.live_send = Some(live);
                 }
                 if now == connects {
-                    let view = Ok(EmbeddedView::for_test(&id));
+                    let view = Ok(EmbeddedView::for_test(&id, None));
                     assert!(tx.take().unwrap().send(view).is_ok());
                     assert!(app.poll_structured_mount(), "{connects}");
                     app.drain_structured_paste().await;
