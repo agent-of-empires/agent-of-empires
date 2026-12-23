@@ -3933,36 +3933,55 @@ command = "prime-agent"
         let upgraded = crate::plugin::reload_registry();
         assert!(upgraded.active().any(|plugin| plugin.id() == ID));
         assert!(prepare().unwrap().launch_declaration.is_none());
-        let status_claim = with_metadata.replace(
-            "api_version = 72",
-            "api_version = 72\ncapabilities = [\"session.integration\"]",
-        );
+        let status_claim = with_metadata
+            .replace(
+                "api_version = 72",
+                "api_version = 72\ncapabilities = [\"session.integration\"]",
+            )
+            .replace(
+                "tool = \"prime-agent\"",
+                "tool = \"prime-agent\"\nprovider_versions = [\"=0.10.0\"]",
+            );
         install_agent_plugin(
             "acme.alias-status",
             r#"
 id = "acme.alias-status"
 name = "Alias status"
 version = "1.0.0"
-api_version = 21
+api_version = 39
 capabilities = ["session.integration"]
 [[agent_integrations]]
 tool = "alias-status"
+provider_versions = ["=1.0.0"]
+[agent_integrations.detection]
+mode = "native_or_pane"
+[[agent_integrations.detection.pane]]
+status = "running"
+contains = "working"
 "#,
         );
         let mut native_row = make_row("");
         native_row.status = Status::Running;
         native_row.detect_as = "alias-status".into();
-        let alias_owns_status = || {
-            crate::plugin::agent_integration::owns_status(
-                &native_row,
-                "alias-status",
-                native_row.status,
-            )
-        };
-        assert!(alias_owns_status());
+        let status = |row: &Instance| crate::plugin::agent_integration::owned_status(row, false);
+        assert!(crate::plugin::agent_integration::owns_status(
+            &native_row,
+            "alias-status",
+            native_row.status,
+        ));
+        assert_eq!(status(&native_row), None);
         install_agent_plugin(ID, &status_claim);
-        assert!(!alias_owns_status());
-        assert!(crate::plugin::agent_integration::owned_status(&native_row, false).is_none());
+        assert_eq!(status(&native_row), Some((Status::Unknown, false)));
+        native_row.launch_declaration = Some(LaunchDeclaration {
+            plugin: ID.into(),
+            command: "prime-agent".into(),
+        });
+        assert!(!crate::plugin::agent_integration::owns_status(
+            &native_row,
+            "alias-status",
+            native_row.status,
+        ));
+        assert_eq!(status(&native_row), None);
         install_agent_plugin(ID, manifest);
         let ordinary = prepare_with("--model test-model").unwrap();
         assert_eq!(ordinary.launch_declaration.unwrap().plugin, ID);

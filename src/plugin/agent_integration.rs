@@ -24,7 +24,7 @@ use crate::{hooks::dir_guard, session::Instance};
 const MAX_REPORT_BYTES: usize = 64 * 1024;
 const REPORT_MAX_AGE: Duration = Duration::from_secs(15);
 
-fn provider_claim<'a>(
+fn provider<'a>(
     registry: &'a super::PluginRegistry,
     tool: &str,
 ) -> Result<Option<&'a super::LoadedPlugin>> {
@@ -46,25 +46,6 @@ fn provider_claim<'a>(
         "multiple approved integrations claim {tool}"
     );
     Ok(selected)
-}
-
-fn provider<'a>(
-    registry: &'a super::PluginRegistry,
-    tool: &str,
-) -> Result<Option<&'a super::LoadedPlugin>> {
-    let launch_only = super::bundled_agents::host_terminal_provider(tool);
-    Ok(provider_claim(registry, tool)?.filter(|plugin| launch_only != Some(plugin.id())))
-}
-
-fn keeps_native_status(instance: &Instance, claim: &Result<Option<&super::LoadedPlugin>>) -> bool {
-    let Some(launch_only) = super::bundled_agents::host_terminal_provider(&instance.tool) else {
-        return false;
-    };
-    instance
-        .launch_declaration
-        .as_ref()
-        .is_some_and(|owner| owner.plugin == launch_only)
-        || matches!(claim, Ok(Some(plugin)) if plugin.id() == launch_only)
 }
 
 /// Collisions already reported for a `(plugin, tool)`, so the reserved-name
@@ -2055,6 +2036,10 @@ fn eligible(instance: &Instance) -> bool {
 fn eligible_at(instance: &Instance, status: crate::session::Status) -> bool {
     !instance.is_structured()
         && !instance.is_archived()
+        && !instance.launch_declaration.as_ref().is_some_and(|owner| {
+            super::bundled_agents::host_terminal_provider(&instance.tool)
+                == Some(owner.plugin.as_str())
+        })
         && !matches!(
             status,
             crate::session::Status::Stopped
@@ -2076,11 +2061,7 @@ pub(crate) fn owns_status(
         return false;
     }
     let registry = super::registry();
-    let own_claim = provider_claim(&registry, &instance.tool);
-    if keeps_native_status(instance, &own_claim) {
-        return false;
-    }
-    match own_claim {
+    match provider(&registry, &instance.tool) {
         Ok(None) if alias == instance.tool => false,
         Ok(None) => match provider(&registry, alias) {
             Ok(None) => false,
@@ -2317,10 +2298,7 @@ pub(crate) fn owned_status(
         return None;
     }
     let registry = super::registry();
-    let own_claim = provider_claim(&registry, &instance.tool);
-    if keeps_native_status(instance, &own_claim) {
-        return None;
-    }
+    let own_claim = provider(&registry, &instance.tool);
     let alias = crate::tmux::status_rules::detection_tool(
         &instance.source_profile,
         &instance.tool,
@@ -4633,7 +4611,7 @@ api_version = 36
             format!(
                 "id = \"{id}\"\nname = \"Status\"\nversion = \"1.0.0\"\napi_version = 21\n\
                  capabilities = [\"session.integration\"]\n\
-                 [[agent_integrations]]\ntool = \"prime-agent\"\n"
+                 [[agent_integrations]]\ntool = \"prime-agent\"\nprovider_versions = [\"=0.10.0\"]\n"
             )
         };
         let registry = test_registry(&[
