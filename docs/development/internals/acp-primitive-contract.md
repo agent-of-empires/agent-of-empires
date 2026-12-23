@@ -51,11 +51,11 @@ A `session/update` with no `_meta.aoe` is an unanchored adapter frame: it is cou
 
 Without one, core builds the header from the agent profile's `tool_presentations`, keyed by tool title (plugin API 74), on the `tool_call` and again on the `tool_call_update` that brings the input, titled or not. That header never replaces one the agent sent, and only it carries `omit_args`, the input arguments the card hides.
 
-A profile's declared header may also set `output_format = "markdown"` (plugin API 75, manifest only, not an envelope field): clients draw the call's output as prose, with images shown as text and links limited to http, https, file and mailto.
+A profile's declared header may also set `output_format = "markdown"` (plugin API 75, manifest only, not an envelope field): the web dashboard draws the call's output as prose, with images shown as text and links limited to http, https, file and mailto.
 
 ## Redacted output
 
-`output_redacted: true` (new in v5, a v4 frame with it is malformed) is read on a `tool_call`, like `tool_presentation`, and says this call's output will not reach the client: its content is a placeholder. A proxy re-emits the call's `tool_call` (same id, merged into the one card) with the key, anchored with `after_adapter_sequence` as the proxy SDK stamps it. Core carries it as `ToolCall.output_redacted` and on the call's `tool_start` transcript row, which clients show as a withheld reply instead of the placeholder text. A repeated `tool_call` for the same id replaces it, and a marker on a later update is ignored. It is a hint like `tool_presentation`, not a primitive a proxy claims in `handles`.
+`output_redacted: true` (new in v5, a v4 frame with it is malformed) is read on a `tool_call`, like `tool_presentation`, and says this call's output will not reach the client: its content is a placeholder. A proxy re-emits the call's `tool_call` (same id, merged into the one card) with the key, anchored with `after_adapter_sequence` right after the adapter's `tool_call` as the proxy SDK stamps it, so it comes before the call's completing frame: a `tool_call` after completion reopens the call. Core carries it as `ToolCall.output_redacted`, which the web dashboard shows as a withheld reply instead of the placeholder text (the TUI does not draw it yet). A repeated `tool_call` for the same id replaces it, and a marker on a later update is ignored. It is a hint like `tool_presentation`, not a primitive a proxy claims in `handles`.
 
 ## Option previews
 
