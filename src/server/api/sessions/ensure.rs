@@ -104,8 +104,23 @@ pub async fn ensure_tool(
             &native,
             body.adoption.as_ref(),
             legacy_scope.as_ref(),
+            body.only_if_running,
         )?;
-        Ok((tool, created, instance, body.tool_name))
+        let target = crate::session::AuxiliaryTarget::Tool {
+            tool_name: body.tool_name,
+        };
+        let receipt = (!created).then(|| {
+            let name = tool.session_name();
+            let only = body.only_if_running;
+            crate::server::pane::auxiliary_receipt(
+                &native,
+                &mut instance,
+                target.clone(),
+                name,
+                only,
+            )
+        });
+        Ok((tool, receipt, instance, target))
     })
     .await
     .map_err(anyhow::Error::from)
@@ -113,10 +128,10 @@ pub async fn ensure_tool(
     drop(guard);
     drop(namespace);
     let result = match result {
-        Ok((tool, true, instance, tool_name)) => {
+        Ok((tool, None, instance, target)) => {
             tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
                 tool.wait_until_ready()?;
-                Ok((tool, true, instance, tool_name))
+                Ok((tool, None, instance, target))
             })
             .await
             .map_err(anyhow::Error::from)
@@ -126,18 +141,22 @@ pub async fn ensure_tool(
         Err(error) => Err(error),
     };
     let result = match result {
-        Ok((tool, created, instance, tool_name)) => {
+        Ok((tool, receipt, instance, target)) => {
             let identity = (
                 instance.lifecycle_generation,
                 instance.source_profile.clone(),
             );
-            crate::server::pane::publish_auxiliary_after_ensure(
-                &state,
-                instance,
-                crate::session::AuxiliaryTarget::Tool { tool_name },
-                tool.session_name().to_owned(),
-            )
-            .await
+            let created = receipt.is_none();
+            match receipt {
+                Some(receipt) => crate::server::pane::publish_receipt(&state, &id, receipt).await,
+                None => {
+                    let name = tool.session_name().to_owned();
+                    crate::server::pane::publish_auxiliary_after_ensure(
+                        &state, instance, target, name,
+                    )
+                    .await
+                }
+            }
             .map(|(cursor, receipt)| (tool, created, cursor, identity, receipt))
         }
         Err(error) => Err(error),
@@ -355,6 +374,7 @@ pub(super) async fn agent_target_response(
     outcome: Option<crate::session::StartOutcome>,
     resume_command: Option<String>,
     launch_generation: Option<u64>,
+    only_if_running: bool,
 ) -> axum::response::Response {
     use crate::session::StartOutcome;
     let already_running = outcome.is_none();
@@ -434,8 +454,13 @@ pub(super) async fn agent_target_response(
                 };
                 let input_pane = crate::tmux::Session::from_name(name)
                     .observe_input_pane(&pane.pane_id)
-                    .ok()
-                    .filter(|receipt| receipt.identity.pane_pid == pane.pane_pid);
+                    .and_then(|receipt| {
+                        anyhow::ensure!(
+                            receipt.identity.pane_pid == pane.pane_pid,
+                            crate::tmux::InputTargetChanged
+                        );
+                        Ok(receipt)
+                    });
                 (
                     name.to_owned(),
                     confirmed,
@@ -445,6 +470,15 @@ pub(super) async fn agent_target_response(
                 )
             })?
             .ok_or(AgentTargetUnavailable)?;
+        let input_pane = match input_pane {
+            Err(error) if only_if_running => {
+                let ended = error.is::<crate::tmux::InputTargetChanged>()
+                    || crate::tmux::utils::pane_ended(&name);
+                anyhow::ensure!(!ended, AgentTargetUnavailable);
+                return Err(error);
+            }
+            observed => observed.ok(),
+        };
         native.adopt_agent_observation(
             &instance,
             crate::session::PaneObservation {
@@ -560,11 +594,10 @@ fn agent_target_error(state: &AppState, error: anyhow::Error) -> axum::response:
         return if state.read_only {
             crate::server::api::read_only_response()
         } else {
-            (
-                StatusCode::CONFLICT,
-                Json(serde_json::json!({"error":"agent_not_ready"})),
+            crate::server::api::api_error_with_code_header(
+                crate::daemon::ApiErrorCode::SessionNotRunning,
+                "The agent is not running in its pane",
             )
-                .into_response()
         };
     }
     tracing::warn!(target: "http.api.sessions", %error, "agent preparation failed");
@@ -626,8 +659,16 @@ pub async fn ensure_terminal(
             body.size.map(|size| (size.cols.get(), size.rows.get())),
             &native,
             None,
+            body.only_if_running,
         )?;
-        Ok((terminal, created, instance))
+        let receipt = crate::server::pane::auxiliary_receipt(
+            &native,
+            &mut instance,
+            crate::session::AuxiliaryTarget::Host { index },
+            terminal.name(),
+            body.only_if_running,
+        );
+        Ok((terminal, created, instance, receipt))
     })
     .await
     .map_err(anyhow::Error::from)
@@ -635,19 +676,11 @@ pub async fn ensure_terminal(
     drop(guard);
     drop(namespace);
     let result = match result {
-        Ok((terminal, created, instance)) => {
-            let identity = (
-                instance.lifecycle_generation,
-                instance.source_profile.clone(),
-            );
-            crate::server::pane::publish_auxiliary_after_ensure(
-                &state,
-                instance,
-                crate::session::AuxiliaryTarget::Host { index },
-                terminal.name().to_owned(),
-            )
-            .await
-            .map(|(cursor, receipt)| (terminal, created, cursor, identity, receipt))
+        Ok((terminal, created, instance, receipt)) => {
+            let identity = (instance.lifecycle_generation, instance.source_profile);
+            crate::server::pane::publish_receipt(&state, &id, receipt)
+                .await
+                .map(|(cursor, receipt)| (terminal, created, cursor, identity, receipt))
         }
         Err(error) => Err(error),
     };
@@ -728,8 +761,15 @@ pub async fn ensure_container_terminal(
     let size = body.size.map(|size| (size.cols.get(), size.rows.get()));
     drop(guard);
     drop(namespace);
-    match crate::server::pane::ensure_native_container_terminal(&state, &id, q.index, size, None)
-        .await
+    match crate::server::pane::ensure_native_container_terminal(
+        &state,
+        &id,
+        q.index,
+        size,
+        body.only_if_running,
+        None,
+    )
+    .await
     {
         Ok((target, cursor)) => {
             let status = if matches!(&target.status, crate::daemon::TerminalTargetStatus::Created) {
@@ -844,6 +884,7 @@ mod indeterminate_tests {
                 Some(crate::session::StartOutcome::Indeterminate { cause }),
                 None,
                 None,
+                false,
             )
             .await;
             assert_eq!(response.status(), StatusCode::CONFLICT);
