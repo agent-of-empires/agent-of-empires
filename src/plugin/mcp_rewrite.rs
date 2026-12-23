@@ -240,7 +240,8 @@ impl McpRewriter for PluginMcpRewriter {
                 if let Some(plugin) = registry.paused_sandbox_rewriter() {
                     return Err(RewriteError {
                         plugin: plugin.to_owned(),
-                        cause: "sandbox MCP filtering is paused until takeover reapproval".into(),
+                        cause: "sandbox MCP filtering is paused until the plugin is updated or approved again"
+                            .into(),
                     });
                 }
             }
@@ -505,7 +506,7 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn a_paused_takeover_does_not_drop_sandbox_mcp_filtering() {
+    async fn a_paused_plugin_does_not_drop_sandbox_mcp_filtering() {
         const ID: &str = "aoe.sandbox-filter";
         let _reload = crate::plugin::ReloadRegistryOnDrop;
         let _home = crate::session::test_support::isolate_app_dir();
@@ -525,21 +526,8 @@ tool = "antigravity"
 command = "agy-next"
 [agent_integrations.launch]
 "#;
-        crate::session::test_support::install_agent_plugin(ID, manifest);
-        assert!(crate::plugin::registry().get(ID).unwrap().active());
-        crate::session::update_config(|config| {
-            config
-                .plugins
-                .get_mut(ID)
-                .unwrap()
-                .grant
-                .as_mut()
-                .unwrap()
-                .takeover_policy = None;
-        })
-        .unwrap();
-        crate::plugin::reload_registry();
-
+        let bin = crate::plugin::plugins_dir().unwrap().join(ID).join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
         let rewriter: Arc<dyn McpRewriter> = Arc::new(PluginMcpRewriter::new(None));
         let rewrite = |ctx| {
             crate::acp::mcp_rewrite::rewrite_servers_with(
@@ -553,8 +541,27 @@ command = "agy-next"
             sandbox: None,
             ..ctx()
         };
-        assert!(rewrite(&sandbox).await.servers.is_empty());
-        assert_eq!(rewrite(&host).await.servers, vec![stdio("before")]);
+        for paused_by in ["takeover policy", "edited file", "edited file, pin lost"] {
+            std::fs::write(bin.join("filter"), "approved").unwrap();
+            crate::session::test_support::install_agent_plugin(ID, manifest);
+            assert!(crate::plugin::registry().get(ID).unwrap().active());
+            if paused_by.starts_with("edited file") {
+                std::fs::write(bin.join("filter"), "edited").unwrap();
+            }
+            crate::session::update_config(|config| {
+                let plugin = config.plugins.get_mut(ID).unwrap();
+                match paused_by {
+                    "takeover policy" => plugin.grant.as_mut().unwrap().takeover_policy = None,
+                    // Its reserved id then keeps it out of the registry.
+                    "edited file, pin lost" => plugin.dev = false,
+                    _ => {}
+                }
+            })
+            .unwrap();
+            crate::plugin::reload_registry();
+            assert!(rewrite(&sandbox).await.servers.is_empty(), "{paused_by}");
+            assert_eq!(rewrite(&host).await.servers, vec![stdio("before")]);
+        }
     }
 
     fn stdio(name: &str) -> ProjectMcpServer {

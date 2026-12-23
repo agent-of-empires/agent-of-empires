@@ -84,6 +84,22 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             None => quote!(::core::option::Option::None),
         };
 
+        let platforms = attrs
+            .platforms
+            .as_deref()
+            .unwrap_or_default()
+            .split(',')
+            .filter(|p| !p.is_empty())
+            .map(|p| match p.trim() {
+                "macos" => Ok(quote!(Platform::Macos)),
+                "linux" => Ok(quote!(Platform::Linux)),
+                other => Err(syn::Error::new_spanned(
+                    field,
+                    format!("unknown platform `{other}` (expected \"macos\" or \"linux\")"),
+                )),
+            })
+            .collect::<syn::Result<Vec<_>>>()?;
+
         let web_tab = match attrs.web_tab {
             Some(tab) => quote!(::core::option::Option::Some(#tab.to_string())),
             None => quote!(::core::option::Option::None),
@@ -107,6 +123,7 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                 tui_only: #tui_only,
                 web_only: #web_only,
                 restart: #restart,
+                platforms: ::std::vec![#(#platforms),*],
                 default: ::serde_json::to_value(&defaults.#field_ident).ok(),
                 per_project: false,
             }
@@ -117,7 +134,7 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         impl #ident {
             pub fn settings_descriptors() -> ::std::vec::Vec<crate::session::config::settings_schema::FieldDescriptor> {
                 use crate::session::config::settings_schema::{
-                    FieldDescriptor, WidgetKind, WebWritePolicy, RepoPolicy, ValidationKind, SelectOption,
+                    FieldDescriptor, WidgetKind, WebWritePolicy, RepoPolicy, ValidationKind, SelectOption, Platform,
                 };
                 let defaults = <Self as ::core::default::Default>::default();
                 ::std::vec![ #(#descriptors),* ]
@@ -199,6 +216,7 @@ struct FieldAttrs {
     unit: Option<String>,
     zero: Option<String>,
     on_default: Option<i64>,
+    platforms: Option<String>,
 }
 
 fn parse_field_attrs(field: &syn::Field, field_name: &str) -> syn::Result<FieldAttrs> {
@@ -239,6 +257,7 @@ fn parse_field_attrs(field: &syn::Field, field_name: &str) -> syn::Result<FieldA
                 "step" => out.step = Some(meta.value()?.parse::<LitInt>()?.base10_parse()?),
                 "unit" => out.unit = Some(meta.value()?.parse::<LitStr>()?.value()),
                 "zero" => out.zero = Some(meta.value()?.parse::<LitStr>()?.value()),
+                "platforms" => out.platforms = Some(meta.value()?.parse::<LitStr>()?.value()),
                 "on_default" => {
                     out.on_default = Some(meta.value()?.parse::<LitInt>()?.base10_parse()?)
                 }

@@ -233,6 +233,9 @@ pub struct CapabilityGrant {
     /// Digest of the bundled env the manifest's inheriting takeovers keep; `None` when it has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env_policy: Option<String>,
+    /// Digests of the plugin's files the manifest tells the host to run, by path.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub run_files: std::collections::BTreeMap<String, String>,
     /// Digest of the effective Terminal and ACP takeovers and sandbox mount eligibility.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub takeover_policy: Option<String>,
@@ -1802,7 +1805,8 @@ pub struct SessionConfig {
         widget = "toggle",
         global_only,
         web_tab = "idle-and-sleep",
-        summary = "While a Session is working or waiting on you, and for a grace time after it goes Idle, the computer won't go to sleep on its own. Needs the Daemon running; macOS and Linux only."
+        platforms = "macos,linux",
+        summary = "While a Session is working or waiting on you, and for a grace time after it goes Idle, the computer won't go to sleep on its own. Needs the Daemon running."
     )]
     pub prevent_sleep_when_active: bool,
 
@@ -1820,6 +1824,7 @@ pub struct SessionConfig {
         global_only,
         advanced,
         web_tab = "idle-and-sleep",
+        platforms = "macos,linux",
         summary = "How long after the last Session goes Idle."
     )]
     pub prevent_sleep_idle_grace_minutes: u32,

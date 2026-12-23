@@ -781,6 +781,9 @@ pub struct Instance {
     /// `None` for a native, fallback or legacy launch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_declaration: Option<LaunchDeclaration>,
+    /// The plugin eligible to reclaim this session on restart, subject to current consent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    host_terminal_takeover_owner: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_at: Option<Timestamp>,
 

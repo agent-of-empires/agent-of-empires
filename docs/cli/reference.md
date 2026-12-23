@@ -1456,7 +1456,11 @@ Cleanup orphaned worktrees
 
 ###### **Options:**
 
-* `-f`, `--force` — Actually remove worktrees (default is dry-run), except those with uncommitted changes
+* `--sessions-only` — Clean up only orphaned Session records through the Daemon; never remove checkouts
+
+   Keeps records with runtime ownership or stored history.
+* `--offset <OFFSET>` — Skip this many orphaned Session records before previewing a batch
+* `-f`, `--force` — Ask for confirmation before removing eligible items (default is dry-run)
 
 
 
@@ -2229,7 +2233,7 @@ Stop an agent worker and settle its owned native processes. Unlike `aoe serve --
 
 ###### **Arguments:**
 
-* `<SESSION>` — Session id to stop. Mutually exclusive with `--all`
+* `<SESSION>` — Exact Session id. Stops through the Daemon, with no local fallback. Refuses if the Daemon cannot verify and take ownership of the exact worker. The stop continues if the CLI disconnects, but forced Daemon exit can interrupt it. Profile creation, rename, deletion, and default changes wait while the stop settles. A profile request can time out after 15 seconds and still run later on the Daemon. Check its outcome before retrying. Mutually exclusive with `--all`
 
 ###### **Options:**
 

@@ -753,6 +753,8 @@ pub struct SessionFileResponse {
     pub truncated: bool,
     pub version: Option<String>,
     pub edit_disabled_reason: Option<String>,
+    /// The file's path from the session root with symlinks resolved; null outside it.
+    pub tree_path: Option<String>,
 }
 
 /// What a session file read may reach, gathered before the blocking read. It is
