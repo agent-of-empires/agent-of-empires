@@ -3742,6 +3742,8 @@ describe("server queue", () => {
     ["a maintenance page's 405", 405],
     ["an empty 405", 405, null],
     ["a sign-in page", 200],
+    ["a queued answer without cleared", 200, '{"queued":true}'],
+    ["a not-queued answer without cleared", 200, '{"queued":false}'],
   ])(
     "holds an unanswered removal past %s to keep, until the Daemon answers",
     async (_, status, body = "<!doctype html>") => {

@@ -1119,6 +1119,9 @@ describe("removeServerQueuedPrompt", () => {
       [new Response("<!doctype html>", { status: 200 }), "failed"],
       [json({}), "failed"],
       [json(null), "failed"],
+      [json({ queued: true }), "failed"],
+      [json({ queued: false, cleared: "false" }), "failed"],
+      [json({ queued: false, cleared: false }, 202), "failed"],
     ] as const) {
       fetchSpy.mockResolvedValueOnce(response);
       expect(await keep()).toBe(answer);

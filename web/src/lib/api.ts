@@ -2572,9 +2572,9 @@ export async function keepServerQueuedPrompt(
     const response = await fetch(`${queuePath(sessionId, promptId)}/keep`, init);
     if (refusesQueueChange(response)) return "refused";
     if (response.status === 405) return "no_route";
-    if (!response.ok) return "failed";
+    if (response.status !== 200) return "failed";
     const { queued, cleared } = (await response.json()) as { queued?: unknown; cleared?: unknown };
-    return typeof queued === "boolean" ? { queued, cleared: cleared === true } : "failed";
+    return typeof queued === "boolean" && typeof cleared === "boolean" ? { queued, cleared } : "failed";
   } catch {
     return "failed";
   }
