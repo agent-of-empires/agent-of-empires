@@ -1557,6 +1557,9 @@ pub(crate) async fn start_server(
     }
 
     // Opt-in clean-only plugin auto-update sweep (off by default).
+    // Signal completion so bundle provisioning can wait out the sweep before taking the
+    // plugin storage lock.
+    let (auto_update_complete_tx, auto_update_complete_rx) = tokio::sync::oneshot::channel::<()>();
     let update_notifier = state
         .plugin_host
         .clone()
@@ -1565,11 +1568,12 @@ pub(crate) async fn start_server(
         .runtime
         .work
         .spawn("server.plugin_auto_update", async move {
-            crate::plugin::auto_update::run_if_enabled(
+            let _ = crate::plugin::auto_update::run_if_enabled(
                 &crate::session::Config::load_or_warn(),
                 update_notifier,
             )
             .await;
+            let _ = auto_update_complete_tx.send(());
         });
 
     rate_limiter.spawn_cleanup_task(state.shutdown.clone());
@@ -1647,6 +1651,10 @@ pub(crate) async fn start_server(
         "daemon ready"
     );
     notify_ready("daemon ready").await;
+    // Wait for the auto-update sweep to finish before provisioning bundle plugins: both take the
+    // plugin storage lock, and a sweep that wins it would make a one-shot bundle install fail and
+    // leave the bundle unprovisioned until the next boot.
+    let _ = auto_update_complete_rx.await;
     // Provision startup-bundle plugins after readiness, under the plugin lifecycle admission, so a
     // slow first install never holds the readiness deadline.
     if !cityhall_plugins.is_empty() {

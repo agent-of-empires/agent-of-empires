@@ -533,8 +533,9 @@ fn plugin_source_refusal(source: &str) -> Option<String> {
 }
 
 /// The install's external plugins a bundle can apply, so an exported bundle round-trips what an
-/// operator provisioned on another machine. Only enabled entries whose installation is loader-eligible,
-/// carries an eligible `gh:` source, and whose current grant covers the installed manifest are exported.
+/// operator provisioned on another machine. Only enabled entries whose installation is loader-eligible
+/// and carries an eligible `gh:` source are exported — the same predicate publisher installation applies
+/// when deciding whether a plugin is eligible for unattended install or preservation.
 fn export_plugins() -> Result<Vec<BundlePlugin>> {
     let config = Config::load()?;
     let Ok(dir) = crate::plugin::plugins_dir() else {
@@ -551,9 +552,13 @@ fn export_plugins() -> Result<Vec<BundlePlugin>> {
             if plugin_source_refusal(source).is_some() {
                 return None;
             }
-            let state =
-                crate::plugin::registry::installed_plugin_state(&config, id, &dir.join(id))?;
-            if !state.granted {
+            // Same eligibility as publisher installation: an already-installed plugin is
+            // preserved only when its source matches and its directory holds a loader-eligible
+            // manifest. The grant itself is not required here because a restore installs and
+            // grants fresh when missing.
+            if !crate::plugin::registry::installed_plugin_state(&config, id, &dir.join(id))
+                .is_some()
+            {
                 return None;
             }
             Some(BundlePlugin {
@@ -1302,6 +1307,7 @@ source = "gh:acme/widget"
     fn export_round_trips_only_eligible_approved_gh_plugins() {
         let _home = crate::session::test_support::isolate_app_dir();
         let pinned = "gh:acme/widget@0123456789abcdef0123456789abcdef01234567";
+        let pinned_ungranted = "gh:acme/ungranted@0123456789abcdef0123456789abcdef01234567";
         fixture_plugin(
             "acme.widget",
             &widget_manifest("acme.widget"),
@@ -1312,7 +1318,7 @@ source = "gh:acme/widget"
         fixture_plugin(
             "acme.ungranted",
             &widget_manifest("acme.ungranted"),
-            "gh:acme/ungranted@0123456789abcdef0123456789abcdef01234567",
+            pinned_ungranted,
             true,
             false,
         );
@@ -1340,11 +1346,17 @@ source = "gh:acme/widget"
         let bundle = export().unwrap();
         assert_eq!(
             bundle.plugins,
-            vec![BundlePlugin {
-                source: pinned.into(),
-                fingerprint: None,
-            }],
-            "only an enabled, granted, eligible gh: source round-trips"
+            vec![
+                BundlePlugin {
+                    source: pinned_ungranted.into(),
+                    fingerprint: None,
+                },
+                BundlePlugin {
+                    source: pinned.into(),
+                    fingerprint: None,
+                },
+            ],
+            "only an enabled, loader-eligible gh: source round-trips, grant not required"
         );
         assert_eq!(
             bundle.schema_version, PLUGINS_SCHEMA_VERSION,
