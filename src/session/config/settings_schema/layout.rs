@@ -179,7 +179,7 @@ pub static SETTINGS_GROUPS: &[SettingsGroup] = &[
             SettingsPage {
                 blurb: Some("Add features to AoE."),
                 intro: Some(
-                    "Plugins add features to AoE. Featured ones are reviewed by the maintainers; others aren't.",
+                    "Plugins add features to AoE. Featured ones have releases pinned in AoE. A pin doesn't mean that someone reviewed the code.",
                 ),
                 keywords: &["extensions", "marketplace"],
                 ..page("plugins", "Plugins")
