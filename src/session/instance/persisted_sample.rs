@@ -294,6 +294,8 @@ pub(crate) fn instance() -> Value {
             "pi_session_path": "/pi",
             "acp_session_id": "acp",
         }},
+    });
+    let rest3 = json!({
         "resume_probe_failed_sid": "sid",
         "resume_intent": {"kind": "Fork", "value": {"from": "sid"}},
         "mcp_links": ["peer"],
@@ -320,7 +322,7 @@ pub(crate) fn instance() -> Value {
         "pi_session_path": "/pi",
         "retroactive_capture_excludes": [conversation],
     });
-    for part in [rest, rest2] {
+    for part in [rest, rest2, rest3] {
         row.as_object_mut()
             .unwrap()
             .extend(part.as_object().unwrap().clone());
