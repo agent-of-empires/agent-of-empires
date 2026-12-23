@@ -451,7 +451,7 @@ fn checklist_events(entries: Vec<PlanEntry>, plan_id: Option<String>) -> Vec<Eve
                     ..Default::default()
                 }),
                 diffs: Vec::new(),
-                output_redacted: false,
+                output_redacted: None,
             },
         },
         Event::PlanUpdated {
@@ -580,9 +580,10 @@ pub(super) fn map_update_to_events(
                         )
                     }),
                 diffs,
-                output_redacted: aoe
-                    .as_ref()
-                    .is_some_and(|e| e.output_redacted == Some(true)),
+                output_redacted: Some(
+                    aoe.as_ref()
+                        .is_some_and(|e| e.output_redacted == Some(true)),
+                ),
             };
             let mut events = vec![Event::ToolCallStarted { tool_call }];
             // History replay reports a final status on the initial call (#5206).
@@ -1947,7 +1948,7 @@ mod tests {
             .as_object()
             .cloned();
         let call = started_call(tc, &agent_profiles::DEFAULT);
-        assert!(call.output_redacted);
+        assert_eq!(call.output_redacted, Some(true));
         let got = call.tool_presentation.expect("carried");
         assert_eq!(
             (got.icon, got.label, got.primary, got.chips),

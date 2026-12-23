@@ -400,7 +400,7 @@ describe("patchServerRow (Tier 4 delta Patch)", () => {
 });
 
 describe("mergeServerRows / repeated tool_start", () => {
-  it("clears output_redacted when the repeated start no longer carries it", () => {
+  it("clears output_redacted when the repeated start sets it false", () => {
     const start = (output_redacted?: boolean) => ({
       id: "start-a",
       kind: "tool_start" as const,
@@ -418,7 +418,27 @@ describe("mergeServerRows / repeated tool_start", () => {
     });
     const marked = mergeServerRows([], [start(true)]);
     expect(marked[0]!.tool!.output_redacted).toBe(true);
-    expect(mergeServerRows(marked, [start()])[0]!.tool!.output_redacted).toBeUndefined();
+    expect(mergeServerRows(marked, [start(false)])[0]!.tool!.output_redacted).toBe(false);
+  });
+
+  it("keeps output_redacted when the repeated start does not carry it", () => {
+    const start = (output_redacted?: boolean) => ({
+      id: "start-a",
+      kind: "tool_start" as const,
+      text: "advisor",
+      toolCallId: "a",
+      at: "2026-05-12T00:00:00Z",
+      tool: {
+        id: "a",
+        name: "advisor",
+        kind: "other",
+        args_preview: "{}",
+        started_at: "2026-05-12T00:00:00Z",
+        output_redacted,
+      },
+    });
+    const marked = mergeServerRows([], [start(true)]);
+    expect(mergeServerRows(marked, [start()])[0]!.tool!.output_redacted).toBe(true);
   });
 
   it("keeps the older real start's marker when the tail holds a placeholder start", () => {

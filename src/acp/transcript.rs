@@ -1168,7 +1168,7 @@ impl TranscriptModel {
             memory_recall: None,
             tool_presentation: update.presentation.cloned(),
             diffs: update.diffs.map(<[_]>::to_vec).unwrap_or_default(),
-            output_redacted: false,
+            output_redacted: None,
         };
         vec![self.append(tool_start_row(tool))]
     }
@@ -1493,7 +1493,7 @@ pub(crate) fn merge_tool_start(prev: &ToolCall, incoming: &ToolCall) -> ToolCall
             &incoming.diffs
         })
         .clone(),
-        output_redacted: incoming.output_redacted,
+        output_redacted: incoming.output_redacted.or(prev.output_redacted),
     }
 }
 
@@ -1571,7 +1571,7 @@ fn placeholder_start(row: &TranscriptRow) -> Option<TranscriptRow> {
         memory_recall: None,
         tool_presentation: None,
         diffs: Vec::new(),
-        output_redacted: false,
+        output_redacted: None,
     }))
 }
 
@@ -1627,9 +1627,7 @@ pub fn prepend_transcript_rows(rows: &mut Vec<TranscriptRow>, older: Vec<Transcr
             prev_tool.tool_presentation.as_ref(),
             start.tool_presentation.as_ref(),
         );
-        if prev_tool.name != PLACEHOLDER_TOOL_NAME {
-            merged.output_redacted = prev_tool.output_redacted;
-        }
+        merged.output_redacted = prev_tool.output_redacted.or(start.output_redacted);
         let mut row = prev.clone();
         row.text = merged.name.clone();
         row.at = merged.started_at;
@@ -1672,10 +1670,7 @@ fn merge_into(prev: &TranscriptRow, incoming: TranscriptRow) -> TranscriptRow {
                 inc_tool.name.clear();
                 inc_tool.started_at = prev_tool.started_at;
             }
-            let mut merged = merge_tool_start(prev_tool, &inc_tool);
-            if placeholder {
-                merged.output_redacted = prev_tool.output_redacted;
-            }
+            let merged = merge_tool_start(prev_tool, &inc_tool);
             let mut row = prev.clone();
             row.text = merged.name.clone();
             row.at = merged.started_at;
@@ -1754,7 +1749,7 @@ mod tests {
             memory_recall: None,
             tool_presentation: None,
             diffs: Vec::new(),
-            output_redacted: false,
+            output_redacted: None,
         }
     }
 
@@ -1935,11 +1930,18 @@ mod tests {
                 .unwrap()
                 .output_redacted
         };
-        for (seq, redacted) in [(1, true), (2, false)] {
+        // A start with no marker keeps the held one; an explicit `false` clears it.
+        let steps = [
+            (Some(true), Some(true)),
+            (None, Some(true)),
+            (Some(false), Some(false)),
+            (None, Some(false)),
+        ];
+        for (seq, (incoming, expected)) in (1..).zip(steps) {
             let mut tc = tool("t", "advisor");
-            tc.output_redacted = redacted;
+            tc.output_redacted = incoming;
             m.apply_event(seq, &started(tc));
-            assert_eq!(marks(&m), redacted, "start {seq}");
+            assert_eq!(marks(&m), expected, "start {seq}");
         }
     }
 
@@ -3228,7 +3230,7 @@ mod tests {
     fn a_tool_straddling_pages_keeps_one_card_with_the_real_start() {
         let mut started_tool = tool("t", "Bash");
         started_tool.started_at = at(100);
-        started_tool.output_redacted = true;
+        started_tool.output_redacted = Some(true);
         started_tool.args_preview = r#"{"command":"ls"}"#.into();
         let older = page([chunk_at(1), (2, started(started_tool))]);
         // The newer page holds only the completion, so it synthesizes the start.
@@ -3245,8 +3247,9 @@ mod tests {
             ("Bash", r#"{"command":"ls"}"#)
         );
         assert_eq!(card.started_at, at(100), "the real start time wins");
-        assert!(
+        assert_eq!(
             card.output_redacted,
+            Some(true),
             "the real start's marker survives the placeholder"
         );
         assert_eq!(rows[1].at, at(100));

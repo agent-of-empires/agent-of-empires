@@ -39,7 +39,7 @@ export interface ToolCall {
   tool_presentation?: ToolPresentation | null;
   /** Structured diffs from ACP `ToolCallContent::Diff` (Codex `apply_patch`); preferred over the args shape. */
   diffs?: DiffPreview[] | null;
-  /** The agent never gave the client this call's real output; the result text is a placeholder. */
+  /** The agent never gave the client this call's real output; the result text is a placeholder. Absent means unknown. */
   output_redacted?: boolean;
 }
 
@@ -1283,8 +1283,6 @@ function mergeServerRow(prev: ActivityRow, row: ActivityRow): ActivityRow {
   return laterAttempt(prev, row);
 }
 
-const PLACEHOLDER_TOOL_NAME = "tool call";
-
 /**
  * Put a placeholder start before each terminal row whose start is not held, as the server does for a completion
  * without one: a resume after a reset sends only the terminal of a tool whose start sat below the reset's rows.
@@ -1301,9 +1299,9 @@ function withMissingStarts(rows: ActivityRow[], held: Map<string, number>): Acti
       out.push({
         id: startId,
         kind: "tool_start",
-        text: PLACEHOLDER_TOOL_NAME,
+        text: "tool call",
         toolCallId: id,
-        tool: { id, name: PLACEHOLDER_TOOL_NAME, kind: "other", args_preview: "", started_at: row.at },
+        tool: { id, name: "tool call", kind: "other", args_preview: "", started_at: row.at },
         at: row.at,
       });
     }
@@ -2306,8 +2304,8 @@ function mergeToolStart(prev: ToolCall, incoming: ToolCall): ToolCall {
     parent_tool_call_id: incoming.parent_tool_call_id ?? prev.parent_tool_call_id,
     memory_recall: incoming.memory_recall ?? prev.memory_recall,
     tool_presentation: mergeToolPresentation(incoming.tool_presentation, prev.tool_presentation),
-    // The key is absent when false, so a repeated start without it clears the marker.
-    output_redacted: incoming.output_redacted,
+    // Absent means unknown; an explicit false clears.
+    output_redacted: incoming.output_redacted ?? prev.output_redacted,
   };
 }
 
@@ -2334,8 +2332,8 @@ export function mergePrependedActivity(olderRows: ActivityRow[], tailRows: Activ
     const existing = tail[idx];
     if (existing && existing.kind === "tool_start" && existing.tool && row.tool) {
       const merged = mergeToolStart(existing.tool, row.tool);
-      // A real tail start is newer, so its marker wins; a placeholder has none.
-      if (existing.tool.name !== PLACEHOLDER_TOOL_NAME) merged.output_redacted = existing.tool.output_redacted;
+      // The tail start is newer, so its marker wins when it has one.
+      merged.output_redacted = existing.tool.output_redacted ?? row.tool.output_redacted;
       // The placeholder carried the completion time, which would zero the duration.
       if (row.tool.started_at) merged.started_at = row.tool.started_at;
       tail = tail.slice();

@@ -1697,7 +1697,7 @@ async fn queued_explicit_work_follows_a_failed_prompt_but_not_a_failed_runtime()
                         memory_recall: None,
                         tool_presentation: None,
                         diffs: Vec::new(),
-                        output_redacted: false,
+                        output_redacted: None,
                     },
                     Vec::new(),
                 );

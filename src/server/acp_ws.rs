@@ -1873,7 +1873,7 @@ mod tests {
                 memory_recall: None,
                 tool_presentation: None,
                 diffs: Vec::new(),
-                output_redacted: false,
+                output_redacted: None,
             },
             destructive: false,
             options: Vec::new(),
@@ -2075,7 +2075,7 @@ mod tests {
                     memory_recall: None,
                     tool_presentation: None,
                     diffs: Vec::new(),
-                    output_redacted: false,
+                    output_redacted: None,
                 },
             };
             state.acp_event_store.record("s-1", seq, &event).unwrap();
@@ -2434,7 +2434,7 @@ mod tests {
                 memory_recall: None,
                 tool_presentation: None,
                 diffs: Vec::new(),
-                output_redacted: false,
+                output_redacted: None,
             };
             state
                 .acp_event_store
@@ -2589,7 +2589,7 @@ mod tests {
                     memory_recall: None,
                     tool_presentation: None,
                     diffs: Vec::new(),
-                    output_redacted: false,
+                    output_redacted: None,
                 },
             });
             record(Event::ToolCallCompleted {
@@ -2658,7 +2658,7 @@ mod tests {
                 memory_recall: None,
                 tool_presentation: None,
                 diffs: Vec::new(),
-                output_redacted: false,
+                output_redacted: None,
             },
         };
         let content = |text: &str| Event::ToolCallContent {
@@ -3119,7 +3119,7 @@ mod tests {
             memory_recall: None,
             tool_presentation: None,
             diffs: Vec::new(),
-            output_redacted: false,
+            output_redacted: None,
         };
         let mut events = Vec::new();
         for t in 0..20 {

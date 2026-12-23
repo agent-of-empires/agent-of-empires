@@ -73,8 +73,9 @@ pub struct ToolCall {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub diffs: Vec<DiffPreview>,
     /// The client never receives this call's real output; its content is a placeholder.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub output_redacted: bool,
+    /// `None` when no real `tool_call` frame has set it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_redacted: Option<bool>,
 }
 
 /// Structured payload for a `memory_recall` tool call.
@@ -2434,7 +2435,7 @@ pub mod test_support {
                 memory_recall: None,
                 tool_presentation: None,
                 diffs: Vec::new(),
-                output_redacted: false,
+                output_redacted: None,
             },
         }
     }
@@ -2515,7 +2516,7 @@ mod tests {
                 memory_recall: None,
                 tool_presentation: None,
                 diffs: Vec::new(),
-                output_redacted: false,
+                output_redacted: None,
             },
             Vec::new(),
         );
@@ -2847,7 +2848,7 @@ mod tests {
             memory_recall: None,
             tool_presentation: None,
             diffs: Vec::new(),
-            output_redacted: false,
+            output_redacted: None,
         };
         let approval = build_approval(tool(), Vec::new());
         let nonce = approval.nonce.clone();
@@ -3126,7 +3127,7 @@ mod tests {
             memory_recall: None,
             tool_presentation: None,
             diffs: Vec::new(),
-            output_redacted: false,
+            output_redacted: None,
         }
     }
 
