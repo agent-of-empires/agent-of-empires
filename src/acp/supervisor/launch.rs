@@ -327,7 +327,13 @@ impl<S: BroadcastSink> Supervisor<S> {
         if let AdapterSetup::Failed(error) = &setup {
             if matches!(error, AcpError::AdapterDefinitionChanged { .. }) {
                 readmitted = true;
-                resolved = self.readmit(&req, &mut config).await?;
+                resolved = match self.readmit(&req, &mut config).await {
+                    Ok(current) => current,
+                    Err(error) => {
+                        drop(warmup_guard);
+                        return Err(self.refused_readmission(&lease, error).await);
+                    }
+                };
                 setup = set_up_adapter(installer, &mut config, reservation.cancellation(), publish)
                     .await;
             }
@@ -386,8 +392,8 @@ impl<S: BroadcastSink> Supervisor<S> {
             resolved = match self.readmit(&req, &mut config).await {
                 Ok(current) => current,
                 Err(error) => {
-                    self.reap_failed_launch(&lease).await;
-                    return Err(error);
+                    drop(warmup_guard);
+                    return Err(self.refused_readmission(&lease, error).await);
                 }
             };
             launched = set_up_and_launch(
@@ -567,6 +573,34 @@ impl<S: BroadcastSink> Supervisor<S> {
             let session_id = lease.session_id();
             self.reap_failed_launch(lease).await;
             SupervisorError::spawn_cancelled_at(session_id, site)
+        }
+    }
+
+    /// The failed-launch tail for a re-admission that refuses: a stop that landed
+    /// owns the outcome, otherwise the refusal is published before the reap.
+    #[track_caller]
+    fn refused_readmission<'a>(
+        &'a self,
+        lease: &'a Lease,
+        error: SupervisorError,
+    ) -> impl std::future::Future<Output = SupervisorError> + 'a {
+        let site = std::panic::Location::caller();
+        async move {
+            let session_id = lease.session_id();
+            let cancelled = lock_recover(&self.lifecycle)
+                .cancel_requested(lease)
+                .is_some();
+            if cancelled {
+                self.reap_failed_launch(lease).await;
+                return SupervisorError::spawn_cancelled_at(session_id, site);
+            }
+            if let SupervisorError::Acp(err) = &error {
+                publish_rejection(err, |event| {
+                    self.publish_next(session_id, &event);
+                });
+            }
+            self.reap_failed_launch(lease).await;
+            error
         }
     }
 
