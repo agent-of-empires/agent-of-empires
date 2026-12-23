@@ -23,6 +23,12 @@ const THEMES = {
       "--color-status-unread-text": "#38bdf8",
       "--color-status-error": "#ef4444",
       "--color-status-error-text": "#f15757",
+      "--color-status-error-count": "#ef44441a",
+      "--color-status-error-count-text": "#f15a5a",
+      "--color-status-unread-count": "#38bdf81a",
+      "--color-status-unread-count-text": "#38bdf8",
+      "--color-status-waiting-count": "#fbbf2426",
+      "--color-status-waiting-count-text": "#fbbf24",
       "--color-text-primary": "#e2e8f0",
       "--color-text-secondary": "#acb7c8",
       "--color-text-dim": "#8693a5",
@@ -37,11 +43,17 @@ const THEMES = {
       "--color-surface-800": "#e8eaee",
       "--color-surface-700": "#bcc0cc",
       "--color-status-waiting": "#da5609",
-      "--color-status-waiting-text": "#9d3e06",
+      "--color-status-waiting-text": "#943a06",
       "--color-status-unread": "#7287fd",
-      "--color-status-unread-text": "#4956a2",
+      "--color-status-unread-text": "#445198",
       "--color-status-error": "#d20f39",
       "--color-status-error-text": "#ac0c2f",
+      "--color-status-error-count": "#d20f391a",
+      "--color-status-error-count-text": "#ac0c2f",
+      "--color-status-unread-count": "#7287fd1a",
+      "--color-status-unread-count-text": "#445198",
+      "--color-status-waiting-count": "#da560926",
+      "--color-status-waiting-count-text": "#943a06",
       "--color-text-primary": "#2f3141",
       "--color-text-secondary": "#0f4c57",
       "--color-text-dim": "#5d5f67",
@@ -112,12 +124,12 @@ for (const [name, theme] of Object.entries(THEMES)) {
   const expectGroupCounts = async (page: import("@playwright/test").Page) => {
     const header = (text: string) => page.getByTestId("sidebar-group-header").filter({ hasText: text });
     const count = (text: string) => header(text).getByTestId("sidebar-group-needs-you-badge");
-    await expect(count("shop")).toHaveCSS("color", rgb(vars["--color-status-waiting-text"]));
+    await expect(count("shop")).toHaveCSS("color", rgb(vars["--color-status-waiting-count-text"]));
     await expect(count("shop")).toContainText("2 need you · 1 waiting");
-    await expect(count("docs")).toHaveCSS("color", rgb(vars["--color-status-unread-text"]));
+    await expect(count("docs")).toHaveCSS("color", rgb(vars["--color-status-unread-count-text"]));
     expect((await ink(count("docs"))).contrast).toBeGreaterThanOrEqual(4.5);
     const errors = header("ops").getByTestId("sidebar-group-error-badge");
-    await expect(errors).toHaveCSS("color", rgb(vars["--color-status-error-text"]));
+    await expect(errors).toHaveCSS("color", rgb(vars["--color-status-error-count-text"]));
     expect((await ink(errors)).contrast).toBeGreaterThanOrEqual(4.5);
     await expect(count("ops")).toHaveCount(0);
   };
