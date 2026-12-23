@@ -496,6 +496,23 @@ describe("installFetchErrorToasts", () => {
       expect(original).toHaveBeenCalledOnce();
     });
 
+    it.each(["session.archive", "session.trash"] as const)(
+      "fails a plugin's %s instead of writing on a later answer",
+      async (method) => {
+        await install();
+        const { runCall } = await import("../components/plugin/pageBridgeCalls");
+        const url = "/api/plugins/acme.kit/sessions";
+        original.mockRejectedValueOnce(cut).mockImplementation(async () => json(200, { sessions: [{ id: "s" }] }));
+        const host = {} as Parameters<typeof runCall>[2];
+        await expect(runCall({ method, sessionId: "s" }, "acme.kit", host)).rejects.toThrow("sessions unavailable");
+        expect(original.mock.calls.map(([sent]) => sent)).toEqual([url]);
+        // The same read that no write waits on still goes out once more.
+        original.mockClear().mockRejectedValueOnce(cut);
+        await expect(runCall({ method: "sessions.list" }, "acme.kit", host)).resolves.toEqual([{ id: "s" }]);
+        expect(original.mock.calls.map(([sent]) => sent)).toEqual([url, url]);
+      },
+    );
+
     it("waits for the network when the page has just returned, and stays quiet as before", async () => {
       vi.useFakeTimers();
       await install();

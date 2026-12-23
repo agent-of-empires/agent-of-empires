@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { renderHook, act, cleanup } from "@testing-library/react";
 
 vi.mock("../../lib/api", () => ({ fetchSessions: vi.fn() }));
@@ -8,6 +8,7 @@ import { useSessions } from "../useSessions";
 import { fetchSessions, type SessionsEnvelope, type RuntimeCursor } from "../../lib/api";
 import {
   isServerDown,
+  onDaemonChanged,
   noteAuthRejection,
   onServerDownChange,
   setAuthLockout,
@@ -104,6 +105,23 @@ describe("useSessions polling", () => {
     expect(isServerDown()).toBe(false);
     await act(async () => stale.resolve(envelope(["stale"], 99n)));
     expect(ids(result)).toEqual(["fresh"]);
+  });
+
+  it.each([
+    { name: "no read failed", failures: 0, signals: [] },
+    { name: "the second try hid the failed read", failures: 1, signals: [true] },
+    { name: "the Daemon was reported down", failures: 2, signals: [false, true] },
+  ])("the first epoch counts as a possible restart only after a failed read: $name", async ({ failures, signals }) => {
+    const seen: boolean[] = [];
+    onTestFinished(onDaemonChanged((restarted) => seen.push(restarted)));
+    for (let i = 0; i < failures; i++) vi.mocked(fetchSessions).mockResolvedValueOnce(null);
+    vi.mocked(fetchSessions).mockResolvedValue(envelope(["a"]));
+    const { result } = renderHook(() => useSessions());
+    await settle();
+    await settle(GAP);
+    await settle(GAP);
+    expect(ids(result)).toEqual(["a"]);
+    expect(seen).toEqual(signals);
   });
 
   it("retry drops a hanging read and reads now, and the dropped read's deadline and late answer never land", async () => {

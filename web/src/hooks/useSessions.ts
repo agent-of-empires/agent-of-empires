@@ -151,6 +151,7 @@ export function useSessions() {
   // GET admission is global; only installed rows attest individual mutation receipts.
   const floorGet = useRef<RuntimeCursor | null>(null);
   const abandonedEpochs = useRef(new Set<string>());
+  const readFailed = useRef(false);
   // Newest pushed status per row. A push is a partial observation: it is compared with each row's own observation,
   // never with the global floor, and one from an epoch not yet installed waits for a read of that epoch.
   const pushedRef = useRef(new Map<string, PushedStatus>());
@@ -271,8 +272,9 @@ export function useSessions() {
         const floor = floorGet.current;
         if (abandonedEpochs.current.has(cursor.epoch)) return;
         if (floor?.epoch === cursor.epoch && cursor.revision < floor.revision) return;
-        const newEpoch = !!floor && floor.epoch !== cursor.epoch;
-        if (newEpoch) abandonedEpochs.current.add(floor.epoch);
+        // Before the first epoch, a failed read may be all that showed of a restart.
+        const newEpoch = floor ? floor.epoch !== cursor.epoch : readFailed.current;
+        if (floor && newEpoch) abandonedEpochs.current.add(floor.epoch);
         floorGet.current = cursor;
         if (newEpoch) noteDaemonChanged();
         const pushed = pushedRef.current;
@@ -490,6 +492,7 @@ export function useSessions() {
         scheduleNext();
       }, POLL_DEADLINE_MS);
       let data = await fetchSessions(request.signal);
+      if (data === null) readFailed.current = true;
       // Firefox reports a read whose connection was cut, where Chromium resends it: read once more, within the
       // same deadline, before saying down. A known auth rejection is not a connection cut. A phone's return fails
       // its first read before the network is back, so that one waits for the network first.

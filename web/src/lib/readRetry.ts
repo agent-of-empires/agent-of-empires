@@ -5,6 +5,17 @@ export const READ_RETRY_PAUSE_MS = 2_000;
 /** A read that fails this soon after a page return is the return's, not the Daemon's. */
 export const RESUME_RETRY_WINDOW_MS = 10_000;
 
+const sentOnce = new WeakSet<RequestInit>();
+
+/** Fetch options for a read that a write waits on: what the write was allowed on may change before a second try. */
+export function sendOnce(): RequestInit {
+  const init = {};
+  sentOnce.add(init);
+  return init;
+}
+
+export const isSentOnce = (init?: RequestInit) => init !== undefined && sentOnce.has(init);
+
 /** Aborting `signal` ends the pause at once, as it ends a fetch. */
 export const pauseMs = (ms: number, signal?: AbortSignal | null) =>
   new Promise<void>((resolve, reject) => {

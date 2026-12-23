@@ -1,7 +1,7 @@
 import { isServerDown, noteAuthRejection, setAuthLockout } from "./connectionState";
 import { getOrCreateDeviceBindingSecret } from "./deviceBinding";
 import { newRandomId } from "./randomId";
-import { pauseMs, READ_RETRY_PAUSE_MS, RESUME_RETRY_WINDOW_MS } from "./readRetry";
+import { isSentOnce, pauseMs, READ_RETRY_PAUSE_MS, RESUME_RETRY_WINDOW_MS } from "./readRetry";
 import { reportError } from "./toastBus";
 import { clearToken, getToken, saveToken } from "./token";
 
@@ -114,7 +114,8 @@ export function installFetchErrorToasts(): void {
       try {
         return await original(input, patchedInit);
       } catch (err) {
-        if (method !== "GET" || !sameOrigin || !toastFailures || gaveUp(err) || !mayReachServer()) throw err;
+        if (method !== "GET" || !sameOrigin || !toastFailures || isSentOnce(init)) throw err;
+        if (gaveUp(err) || !mayReachServer()) throw err;
         quiet = isPageLifecycleNetworkGlitch();
         if (Date.now() - lastPageLifecycleChangeAt < RESUME_RETRY_WINDOW_MS) await pauseMs(READ_RETRY_PAUSE_MS, signal);
         if (!mayReachServer()) throw err;
