@@ -1115,8 +1115,9 @@ fn inherits_bundled_providers(plugin_id: &str, integration: &AgentIntegrationCon
 }
 
 /// [`agent_providers`] for an ACP agent, through the tool it runs: core's native
-/// agent, else the tool its registry row pairs with. A custom agent in `session`
-/// shadows a plugin tool of its name.
+/// agent, else the tool paired with the registry row a launch picks, its
+/// `agent_detect_as` base's included. A custom agent in `session` shadows a plugin
+/// tool of its name.
 pub fn acp_agent_providers(
     agent: &str,
     session: &crate::session::config::SessionConfig,
@@ -1140,7 +1141,7 @@ fn registry_acp_agent_providers(
     let tool = match crate::acp::agent_profiles::resolve(agent).native_config_agent {
         Some(native) => native.to_owned(),
         None => rows
-            .resolved(agent)
+            .row_or_base(agent, &session.agent_detect_as)
             .and_then(|row| row.paired_tool.clone())
             .unwrap_or_else(|| agent.to_owned()),
     };
@@ -6052,6 +6053,12 @@ api_version = 36
             custom.agent_acp_cmd.insert(agent.into(), command.into());
             assert_eq!(!ids(agent, &custom).is_empty(), routed, "{agent} {command}");
         }
+        // A configured base routes through the adapter the launch runs.
+        let mut based = session.clone();
+        based
+            .agent_detect_as
+            .insert("helper-acp".into(), "claude".into());
+        assert_eq!(ids("helper-acp", &based), claude);
         session
             .custom_agents
             .insert("helper".into(), "my-helper".into());

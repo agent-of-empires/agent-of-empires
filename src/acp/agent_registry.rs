@@ -401,10 +401,20 @@ impl AgentRegistry {
         if session.agent_acp_cmd.contains_key(name) {
             return None;
         }
-        if let Some(base) = self.inherited_base(name, &session.agent_detect_as) {
-            return self.resolved(&base);
+        self.row_or_base(name, &session.agent_detect_as)
+    }
+
+    /// The row a spawn of `name` without its own command runs: its `agent_detect_as`
+    /// base's when it inherits one, else its own.
+    pub fn row_or_base(
+        &self,
+        name: &str,
+        agent_detect_as: &HashMap<String, String>,
+    ) -> Option<&ResolvedAcpAgent> {
+        match self.inherited_base(name, agent_detect_as) {
+            Some(base) => self.resolved(&base),
+            None => self.resolved(name),
         }
-        self.resolved(name)
     }
 
     /// What a spawn of `name` runs. A built-in row wins, then the user's `agent_acp_cmd` and
