@@ -702,16 +702,16 @@ impl EventStore {
             LATEST_SUBAGENTS_SQL,
             params![session_id, fork_from],
         )?;
-        // An undecodable row fails the read, so a fork never copies a short roster.
+        // A row that does not decode to its indexed kind fails the read, so a fork never
+        // copies a short roster.
+        let failure = |error: Box<dyn std::error::Error + Send + Sync>| {
+            rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, error)
+        };
         rows.iter()
-            .filter_map(|json| match serde_json::from_str(json) {
-                Ok(Event::SubagentUpdated { subagent, .. }) => Some(Ok(subagent)),
-                Ok(_) => None,
-                Err(error) => Some(Err(rusqlite::Error::FromSqlConversionFailure(
-                    0,
-                    rusqlite::types::Type::Text,
-                    Box::new(error),
-                ))),
+            .map(|json| match serde_json::from_str(json) {
+                Ok(Event::SubagentUpdated { subagent, .. }) => Ok(subagent),
+                Ok(_) => Err(failure("a subagent row holds another event".into())),
+                Err(error) => Err(failure(Box::new(error))),
             })
             .collect()
     }
@@ -1602,24 +1602,28 @@ mod tests {
         }
     }
 
-    /// A selected row whose event does not decode fails the read instead of shortening it.
+    /// A selected row that does not decode to a subagent snapshot fails the read instead of
+    /// shortening it.
     #[test]
     fn latest_subagents_report_an_undecodable_row() {
-        let (_tmp, store) = open_store(1000);
-        let assigned = Event::AcpSessionAssigned {
-            acp_session_id: "acp-1".into(),
-        };
-        record_from(&store, "parent", 1, [assigned]);
         let wrong_type = r#"{"SubagentUpdated":{"subagent":{"session_id":"c","parent_session_id":"root","runs":"x"},"at":0}}"#;
-        store
-            .conn()
-            .execute(
-                "INSERT INTO acp_events (session_id, seq, event_json, created_at, discriminant)
-                 VALUES ('parent', 2, ?1, 0, 'SubagentUpdated')",
-                params![wrong_type],
-            )
-            .unwrap();
-        assert!(store.latest_subagents("parent", "acp-1").is_err());
+        let other_variant = r#"{"AcpSessionAssigned":{"acp_session_id":"acp-1"}}"#;
+        for json in [wrong_type, other_variant] {
+            let (_tmp, store) = open_store(1000);
+            let assigned = Event::AcpSessionAssigned {
+                acp_session_id: "acp-1".into(),
+            };
+            record_from(&store, "parent", 1, [assigned]);
+            store
+                .conn()
+                .execute(
+                    "INSERT INTO acp_events (session_id, seq, event_json, created_at, discriminant)
+                     VALUES ('parent', 2, ?1, 0, 'SubagentUpdated')",
+                    params![json],
+                )
+                .unwrap();
+            assert!(store.latest_subagents("parent", "acp-1").is_err(), "{json}");
+        }
     }
 
     /// Only working children come back, in announcement order, without a
