@@ -1589,6 +1589,12 @@ pub(crate) fn lifecycle_rejection(
     if error.is::<crate::session::SessionGone>() {
         return Some(crate::server::api::session_not_found());
     }
+    if error.is::<crate::session::PaneNotRunning>() {
+        return Some(crate::server::api::api_error_with_code_header(
+            ApiErrorCode::SessionNotRunning,
+            error.to_string(),
+        ));
+    }
     let (code, operation, message) = match error
         .downcast_ref::<crate::session::LifecycleReservationError>()
     {
@@ -4391,6 +4397,24 @@ struct GuardedStart {
     local_owner: bool,
 }
 
+fn managed_resume_refusal(cause: crate::session::ManagedResumeCause) -> axum::response::Response {
+    let mut response = crate::server::api::api_error_with_code_header(
+        crate::daemon::ApiErrorCode::ManagedResumeRefused(cause),
+        cause.message(),
+    );
+    response.headers_mut().insert(
+        crate::daemon::MANAGED_RESUME_CAUSE_HEADER,
+        axum::http::HeaderValue::from_static(cause.as_str()),
+    );
+    if let crate::session::ManagedResumeCause::UnsupportedManagedArguments(Some(selector)) = cause {
+        response.headers_mut().insert(
+            crate::daemon::MANAGED_RESUME_ARGUMENT_HEADER,
+            axum::http::HeaderValue::from_static(selector),
+        );
+    }
+    response
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn prepare_agent_session_inner(
     state: Arc<AppState>,
@@ -4411,10 +4435,14 @@ async fn prepare_agent_session_inner(
         return crate::server::api::cityhall_response();
     }
     if state.read_only && preparation == AgentPreparation::Ensure {
-        return super::ensure::agent_target_response(&state, &id, None, None, None).await;
+        return super::ensure::agent_target_response(&state, &id, None, None, None, false).await;
     }
     if state.read_only {
         return crate::server::api::read_only_response();
+    }
+    let only_if_running = matches!(&body, Ok(Some(Json(body))) if body.only_if_running);
+    if only_if_running && preparation == AgentPreparation::Ensure {
+        return super::ensure::agent_target_response(&state, &id, None, None, None, true).await;
     }
     let report_start = guarded_start.is_some();
     let local_start_owner = guarded_start
@@ -5528,15 +5556,7 @@ async fn prepare_agent_session_inner(
             } else if let Some(refusal) =
                 error.downcast_ref::<crate::session::ManagedResumeRefused>()
             {
-                let mut response = crate::server::api::api_error_with_code_header(
-                    crate::daemon::ApiErrorCode::ManagedResumeRefused(refusal.0),
-                    refusal.0.message(),
-                );
-                response.headers_mut().insert(
-                    crate::daemon::MANAGED_RESUME_CAUSE_HEADER,
-                    axum::http::HeaderValue::from_static(refusal.0.as_str()),
-                );
-                response
+                managed_resume_refusal(refusal.0)
             } else if let Some(failure) =
                 error.downcast_ref::<crate::migrations::SandboxMigrationError>()
             {
@@ -5715,6 +5735,7 @@ async fn prepare_agent_session_inner(
             outcome,
             launch_resume_command,
             launch_generation,
+            false,
         )
         .await;
         if response.status().is_success() {
@@ -5806,6 +5827,17 @@ pub(super) async fn sandbox_migration_response(
 #[cfg(test)]
 mod restart_reason_tests {
     use super::*;
+
+    #[test]
+    fn a_refused_selector_reaches_clients_in_the_response_headers() {
+        let cause =
+            crate::session::ManagedResumeCause::UnsupportedManagedArguments(Some("--resume"));
+        let response = managed_resume_refusal(cause);
+        assert_eq!(
+            crate::daemon::ApiErrorCode::from_headers(response.status(), response.headers(), false),
+            Some(crate::daemon::ApiErrorCode::ManagedResumeRefused(cause))
+        );
+    }
 
     #[test]
     #[serial_test::serial]

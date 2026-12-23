@@ -471,7 +471,10 @@ The option changes which events are sent, not the cursors. A failure keeps its o
 
 `POST /api/plugins/{id}/pages/{page_id}/terminal` opens the [terminal view](plugin-api.md#terminal-view)
 of a plugin's page. The body is `{}` or `{"size": {"cols": 120, "rows": 40}}`; the answer is
-`{"tmux_session": "…", "status": "created"}`, or `"exists"` when it still runs. Errors, as
+`{"tmux_session": "…", "status": "created"}`, or `"exists"` when it still runs. With
+`"only_if_running": true` it starts nothing and answers 409 `session_not_running` when the program has
+ended; `/ensure`, `/terminal`, `/container-terminal` and `/tools/ensure` of a session take the same
+field. Errors, as
 `AoE-Error-Code` too: 403 `local_owner_required` for any caller but the Daemon's owner on its Unix
 socket, 403 `read_only` and `cityhall_mode`, 404 `plugin_terminal_not_found`, 409 `plugin_inactive` when the
 plugin is off or not approved, and 500 `terminal_failed`.
@@ -1673,11 +1676,15 @@ turn when older rows remain.
 
 The Daemon owns native session status. The experimental TUI consumes its
 published snapshots and does not run a second local status poller.
-Status sampling runs every 500 ms while a native stream has subscribers,
-and every two seconds otherwise. Under healthy local filesystem and tmux
-conditions, the steady-state target is an observed status change within
-two seconds in the TUI. This target excludes startup grace and does not
-bound stalled filesystem or tmux operations.
+Status sampling starts at 500 ms while a native stream has subscribers,
+and runs every two seconds otherwise. Consecutive slow sampling ticks (over
+200 ms of sampling work, excluding session-store load and reload-gate waits)
+back the subscribed period up toward a 1,500 ms cap and decay back to 500 ms
+once sampling drops to 120 ms or below. Under healthy local filesystem and
+tmux conditions, the steady-state target is an observed status change within
+two seconds in the TUI. Under sustained slow sampling, the 1,500 ms cap plus
+sampling duration can exceed that target. This target excludes startup grace
+and does not bound stalled filesystem or tmux operations.
 
 For a committed launch, the Daemon retains `Starting` for up to three
 seconds from persisted pane creation time. Active lifecycle reservations
@@ -1726,6 +1733,10 @@ explicit user submission. Readiness itself remains unconfirmed.
 
 `409 managed_resume_refused` preserves the managed conversation. Its finite
 `aoe-managed-resume-cause` header supplies an application-owned recovery reason.
+When `unsupported_managed_arguments` comes from a native session selector, the
+`aoe-managed-resume-argument` header names it, never its value, and the recovery
+message says to remove it. A missing, unknown, or repeated argument header keeps
+the general message for that cause.
 The `omp_transcript_binding_required` cause identifies an absent OMP conversation
 binding or exact transcript path. `pi_transcript_binding_required` identifies
 the refusal when a matching Pi binding lacks the required transcript path

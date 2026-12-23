@@ -216,7 +216,12 @@ describe("PluginPageView", () => {
 
     const { port, request } = fakePort();
     await send({ aoeBridge: 1, id: "r", method: "ready", params: { nonce } }, [port]);
-    expect(port.postMessage).toHaveBeenCalledWith({ aoeBridge: 1, id: "r", result: null });
+    expect(port.postMessage).toHaveBeenCalledWith({
+      aoeBridge: 1,
+      id: "r",
+      result: null,
+      tapNonce: expect.any(String),
+    });
     const late = fakePort();
     await send({ aoeBridge: 1, id: "r2", method: "ready", params: { nonce } }, [late.port]);
     expect(late.port.onmessage).toBeNull();
@@ -751,6 +756,42 @@ describe("PluginPageView", () => {
       await press("Stop dictating");
       await waitFor(() => expect(last()).toEqual({ id: 1, state: "done", text: "Run Clippy.", settled: 11 }));
       expect(screen.queryByRole("button", { name: /dictat/i })).toBeNull();
+    });
+
+    it("records from a call through the window, within the message that may carry a tap", async () => {
+      h.pages = [granted];
+      const { port, nonce, frame, rerender } = await readyFrame();
+      await waitFor(() => expect(pushes(port, "context").at(-1)).toMatchObject({ speech: true }));
+      const { tapNonce } = port.postMessage.mock.calls[0]![0];
+      const call = (id: string, more = {}, source: Window | null = frame.contentWindow) => {
+        const data = { aoeBridge: 1, id, method: "speech.start", params: {}, tapNonce, ...more };
+        window.dispatchEvent(new MessageEvent("message", { data, source, origin: "null" }));
+      };
+      // Another window, a document without the port, and a call that needs no tap.
+      act(() => call("other window", {}, window));
+      act(() => call("no nonce", { tapNonce: undefined }));
+      act(() => call("the nonce in the page's address", { tapNonce: nonce }));
+      act(() => call("not speech", { method: "sessions.list" }));
+      expect(h.sessions).not.toHaveBeenCalled();
+      expect(startRecorder).not.toHaveBeenCalled();
+
+      act(() => {
+        call("tap");
+        // Not a task later, when WebKit has forgotten the tap.
+        expect(startRecorder).toHaveBeenCalledTimes(1);
+        call("again");
+      });
+      const answers = () => port.postMessage.mock.calls.map(([m]) => m).filter((m) => m.id !== undefined);
+      await waitFor(() => expect(answers()).toHaveLength(3));
+      expect(answers().slice(1)).toEqual([
+        { aoeBridge: 1, id: "tap", result: { id: 1 } },
+        expect.objectContaining({ id: "again", error: expect.objectContaining({ code: "busy" }) }),
+      ]);
+
+      rerender(<Host readOnly />);
+      act(() => call("read-only"));
+      expect(answers().at(-1)).toMatchObject({ id: "read-only", error: { code: "read_only" } });
+      expect(startRecorder).toHaveBeenCalledTimes(1);
     });
 
     it("tells the page to send only after the row's arrow, and only with a final text", async () => {
