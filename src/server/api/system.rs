@@ -3659,7 +3659,8 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial]
-    async fn exact_stop_does_not_stall_a_send_behind_a_catalogue_writer() -> anyhow::Result<()> {
+    async fn exact_stop_does_not_stall_a_send_behind_profile_or_session_rename(
+    ) -> anyhow::Result<()> {
         use crate::acp::protocol::StopAcpWorkerBody;
         use crate::acp::runner_lifecycle::test_support::FakeProcessControl;
         use crate::process::worker_registry::{self, WorkerRecord};
@@ -3743,7 +3744,7 @@ mod tests {
 
         let mut request = tokio::spawn(crate::server::api::stop_acp_worker(
             State(state.clone()),
-            Path(a.id),
+            Path(a.id.clone()),
             Ok(Json(StopAcpWorkerBody { timeout_secs: 120 })),
         ));
         tokio::select! {
@@ -3757,14 +3758,43 @@ mod tests {
                 term.context("Worker did not receive TERM")?;
             }
         }
+        let rename_session = || {
+            crate::server::api::rename_session(
+                State(state.clone()),
+                Path(a.id.clone()),
+                HeaderMap::new(),
+                Ok(Json(crate::daemon::RenameSessionBody {
+                    title: Some("new title".into()),
+                    group: None,
+                    profile: None,
+                    rename_branch: false,
+                    cli: None,
+                })),
+            )
+        };
+        let refused = tokio::time::timeout(Duration::from_secs(3), rename_session())
+            .await
+            .context("Session rename waited for the stopping Worker")?
+            .into_response();
+        assert_eq!(refused.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            refused.headers()[crate::daemon::ERROR_CODE_HEADER],
+            "lifecycle_locked"
+        );
+        let storage = crate::session::Storage::open_unwatched("source")?;
+        assert_eq!(storage.load()?[0].title, a.title);
+
         let bound = state.bind_profile_for_retirement("source".into()).await?;
         let lane = bound.lane.clone();
-        let rename = commit_bound_profile(state.clone(), rename_source_profile(), Some(bound));
-        tokio::pin!(rename);
+        let mut rename = Box::pin(commit_bound_profile(
+            state.clone(),
+            rename_source_profile(),
+            Some(bound),
+        ));
         assert!(futures_util::poll!(&mut rename).is_pending());
         assert!(
             lane.try_read().is_err(),
-            "rename did not queue behind retirement"
+            "profile rename did not queue behind retirement"
         );
         assert!(state.profile_namespace.try_read().is_ok());
         let sent = tokio::time::timeout(
@@ -3793,13 +3823,9 @@ mod tests {
         .await
         .with_context(|| format!("terminal received {:?}", std::fs::read_to_string(&received)))?;
 
-        state.shutdown.cancel();
-        assert_eq!(rename.await.status(), StatusCode::SERVICE_UNAVAILABLE);
+        drop(rename);
         assert!(!crate::session::get_profile_dir_path("renamed")?.exists());
-        assert!(
-            !request.is_finished(),
-            "Worker retired before the catalogue response"
-        );
+        assert!(!request.is_finished(), "Worker retired before the send");
         control.exit(pid);
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(3), request)
@@ -3808,6 +3834,24 @@ mod tests {
                 .status(),
             StatusCode::OK
         );
+        let instance_lock = state.instance_lock(&a.id).await;
+        let instance = instance_lock.lock().await;
+        let refused = tokio::time::timeout(Duration::from_secs(3), rename_session())
+            .await
+            .context("Session rename waited for the instance lock")?
+            .into_response();
+        assert_eq!(refused.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            refused.headers()[crate::daemon::ERROR_CODE_HEADER],
+            "lifecycle_locked"
+        );
+        assert!(state.profile_namespace.try_read().is_ok());
+        drop(instance);
+        assert_eq!(
+            rename_session().await.into_response().status(),
+            StatusCode::OK
+        );
+        assert_eq!(storage.load()?[0].title, "new title");
         Ok(())
     }
 

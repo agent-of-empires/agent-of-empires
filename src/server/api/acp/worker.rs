@@ -1121,8 +1121,9 @@ async fn stop_acp_worker_inner(
 
     let bound = match state.bind_profile_for_retirement(profile.clone()).await {
         Ok(bound) => bound,
-        Err(_) => {
-            return worker_stop_refused("Worker profile could not be verified; nothing changed")
+        Err(error) => {
+            tracing::warn!(target: "http.api.sessions", session = %id, %error, "worker profile could not be bound");
+            return worker_stop_refused("Worker profile could not be verified; nothing changed");
         }
     };
     drop(_namespace);

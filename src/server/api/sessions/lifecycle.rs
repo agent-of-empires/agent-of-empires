@@ -1749,7 +1749,6 @@ struct StructuredStopCommit {
     target: crate::acp::supervisor::RetirementTarget,
     publication: anyhow::Result<()>,
     worker_claim: Option<crate::server::acp_reconciler::WorkerRetirementClaim>,
-    exact_worker: bool,
 }
 
 /// A conditional stop's turn ended before the worker was captured.
@@ -1866,7 +1865,6 @@ fn commit_structured_user_stop(
         target,
         publication,
         worker_claim,
-        exact_worker: exact,
     })
 }
 
@@ -1882,8 +1880,7 @@ async fn finish_structured_user_stop(
         generation,
         target,
         publication,
-        worker_claim: _worker_claim,
-        exact_worker,
+        worker_claim,
     } = committed;
     let retirement = state
         .acp_supervisor
@@ -1930,7 +1927,7 @@ async fn finish_structured_user_stop(
     if let Err(error) = retirement {
         tracing::warn!(target: "http.api.sessions", session = %id, %error, "structured stop retirement unproven");
         let message = "The original structured worker is still stopping";
-        return Err(if exact_worker {
+        return Err(if worker_claim.is_some() {
             crate::server::api::api_error_with_code_header(
                 ApiErrorCode::AcpWorkerRetirementPending,
                 message,

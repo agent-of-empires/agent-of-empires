@@ -614,18 +614,29 @@ async fn edit_session(
     } else {
         Ok(None)
     };
-    // Namespace -> submission -> instance -> identity -> title -> lifecycle -> stores.
-    // Retain the namespace across the composed title/group/profile transaction.
-    let namespace = state.profile_namespace.clone().write_owned().await;
-    let Some(submission) = state
-        .session_service
-        .prompt_submission_for_session(id)
-        .await
-    else {
-        return Err(session_not_found());
+    // Preserve namespace -> submission -> instance without queuing a global writer
+    // behind another operation on this Session.
+    let busy = || {
+        api_error_with_code_header(
+            ApiErrorCode::LifecycleLocked,
+            "Another operation is in progress on this Session; nothing changed",
+        )
     };
-    let lock = state.instance_lock(id).await;
-    let guard = lock.lock().await;
+    let namespace = state.profile_namespace.clone().write_owned().await;
+    let Some(submission) = state.session_service.try_prompt_submission(id).await else {
+        drop(namespace);
+        state
+            .session_service
+            .admits_turn(&crate::server::session_service::SessionCaller::User, id)
+            .await
+            .map_err(|_| session_not_found())?;
+        return Err(busy());
+    };
+    let guard = state
+        .instance_lock(id)
+        .await
+        .try_lock_owned()
+        .map_err(|_| busy())?;
     let live = state
         .instances
         .read()
