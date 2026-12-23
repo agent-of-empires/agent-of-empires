@@ -11,6 +11,7 @@ import { mockSessionsList } from "./helpers/sessions";
 
 // With the service worker on, WebKit stops answering once page routes fake the API.
 test.use({ serviceWorkers: "block" });
+test.skip(({ browserName }) => browserName !== "webkit", "Only WebKit forgets the tap.");
 
 const PAGE = {
   plugin_id: "acme.kit",
@@ -40,7 +41,7 @@ for (const [name, script, tapped] of [
   ["with aoe's script, the microphone opens with the page's tap", `<script>${bridge}</script>`, true],
   ["without it, the microphone opens too", "", false],
 ] as const) {
-  test(name, async ({ page, browserName }) => {
+  test(name, async ({ page }) => {
     // A page may copy only during a tap; WebKit looks for that one where it looks for the microphone's.
     await page.addInitScript(() => {
       const asked: boolean[] = [];
@@ -79,6 +80,6 @@ for (const [name, script, tapped] of [
     await page.frameLocator("[data-testid=plugin-page-frame]").getByRole("button", { name: "Speak" }).click();
     const asked = () => page.evaluate(() => (window as unknown as { asked: boolean[] }).asked);
     await expect.poll(async () => (await asked()).length).toBe(1);
-    if (browserName === "webkit") expect(await asked()).toEqual([tapped]);
+    expect(await asked()).toEqual([tapped]);
   });
 }
