@@ -19,7 +19,6 @@ use crate::session::sandbox_login::{claude, now_ms, AgentLogin, CredentialState,
 use crate::hooks::SymlinkPolicy;
 use crate::session::environment::collect_environment;
 use crate::session::instance::SandboxInfo;
-use crate::session::Edited;
 
 mod seed;
 use seed::{sync_agent_config, NativeStateBoundary};
@@ -814,58 +813,20 @@ const BUILTIN_MOUNTS: &[BuiltinMount] = &[
     },
 ];
 
-/// The largest file the store rewrites or a credential read accepts.
+/// The largest file a home-path rewrite or a credential read accepts.
 const STORE_FILE_READ_MAX: u64 = 1024 * 1024;
 
-/// Rewrites, in each declared JSON file of the store, every string under a
-/// declared key that starts with the host home so it starts with the container
-/// home. The store is container-writable: no link is followed, and the
-/// credential file, anything but a regular file and a file over
-/// [`STORE_FILE_READ_MAX`] are left alone. A container write made meanwhile is
-/// kept within the limits [`crate::session::edit_file_no_follow`] states.
-fn rewrite_home_paths(
-    sandbox_dir: &Path,
-    host_home: &Path,
-    rewrite: &aoe_plugin_api::agent_integration::AgentRewriteHomePaths,
-    credential_file: Option<&str>,
-) {
-    let host_home = host_home.to_string_lossy();
-    for file in &rewrite.files {
-        let rel = Path::new(file);
-        let names_credential = credential_file.is_some_and(|name| {
-            rel.components().any(|part| {
-                part.as_os_str()
-                    .to_string_lossy()
-                    .eq_ignore_ascii_case(name)
-            })
-        });
-        if names_credential {
-            tracing::warn!(target: "session.profile", file = %file, "Not rewriting home paths in the credential file");
-            continue;
-        }
-        let edited =
-            crate::session::edit_file_no_follow(sandbox_dir, rel, STORE_FILE_READ_MAX, |bytes| {
-                let mut value: serde_json::Value = serde_json::from_slice(bytes)?;
-                Ok(
-                    rewrite_value_home_paths(&mut value, &rewrite.keys, &host_home)
-                        .then(|| serde_json::to_vec(&value))
-                        .transpose()?,
-                )
-            });
-        match edited {
-            Ok(Edited::Missing | Edited::Unchanged | Edited::Written) => {}
-            Ok(Edited::Oversized) => {
-                tracing::warn!(target: "session.profile", file = %file, "Not rewriting home paths in an oversized file");
-            }
-            Ok(Edited::Contended) => {
-                tracing::warn!(target: "session.profile", file = %file,
-                    "File kept changing during the home-path rewrite; it keeps the latest bytes, rewritten at the next seed");
-            }
-            Err(e) => {
-                tracing::warn!(target: "session.profile", file = %file, error = %e, "Failed to rewrite file");
-            }
-        }
-    }
+/// The rewrite `mount` applies to its declared files as they are copied into
+/// the store.
+fn home_rewrite<'a>(mount: &'a AgentConfigMount, home: &'a Path) -> Option<seed::HomeRewrite<'a>> {
+    mount
+        .rewrite_home_paths
+        .as_ref()
+        .map(|paths| seed::HomeRewrite {
+            paths,
+            host_home: home,
+            credential: mount.credential.map(Credential::file),
+        })
 }
 
 /// Whether any string under one of `keys` was rewritten.
@@ -1623,6 +1584,7 @@ fn seed_content_roles(
                     &directories,
                     &preserve,
                     &boundary,
+                    home_rewrite(mount, home).as_ref(),
                 )?;
                 seed::seed_credential_pairs(
                     source,
@@ -1864,6 +1826,7 @@ fn seed_sandbox_dir_from(
                     .map(String::as_str)
                     .collect::<Vec<_>>(),
                 &boundary,
+                home_rewrite(mount, home).as_ref(),
             )?;
             seed::seed_credential_pairs(
                 &host_dir,
@@ -1902,15 +1865,6 @@ fn seed_sandbox_dir_from(
                     e
                 );
             }
-        }
-
-        if let Some(rewrite) = &mount.rewrite_home_paths {
-            rewrite_home_paths(
-                &sandbox_dir,
-                home,
-                rewrite,
-                mount.credential.map(Credential::file),
-            );
         }
     } else {
         std::fs::create_dir_all(&sandbox_dir)?;
@@ -5003,6 +4957,7 @@ mod tests {
             directories,
             preserved,
             &boundary,
+            None,
         )
     }
     fn certify_fixture_content(path: &Path, role: &str) -> Result<()> {
@@ -8039,85 +7994,6 @@ sandbox = "pane_scoped"
         assert_eq!(value["a"], CONTAINER_HOME);
         assert_eq!(value["b"], format!("{CONTAINER_HOME}/x"));
         assert_eq!(value["c"], "/h/alice/x");
-    }
-
-    /// The store is container-writable: a rewrite never follows a link out of
-    /// it or touches the credential file.
-    #[test]
-    fn a_home_path_rewrite_refuses_the_credential_file_and_links() {
-        let home = TempDir::new().unwrap();
-        let store = home.path().join("store");
-        fs::create_dir_all(store.join("plugins")).unwrap();
-        let body = serde_json::json!({
-            "installPath": format!("{}/.claude/plugins/x", home.path().display())
-        })
-        .to_string();
-        let outside = home.path().join("outside.json");
-        for path in [
-            &store.join("plugins/own.json"),
-            &store.join(".credentials.json"),
-            &outside,
-        ] {
-            fs::write(path, &body).unwrap();
-        }
-        std::os::unix::fs::symlink(&outside, store.join("plugins/linked.json")).unwrap();
-        fs::set_permissions(
-            store.join("plugins/own.json"),
-            std::os::unix::fs::PermissionsExt::from_mode(0o600),
-        )
-        .unwrap();
-        let rewrite = aoe_plugin_api::agent_integration::AgentRewriteHomePaths {
-            files: [
-                "plugins/own.json",
-                ".credentials.json",
-                "plugins/linked.json",
-            ]
-            .map(String::from)
-            .to_vec(),
-            keys: vec!["installPath".into()],
-        };
-        rewrite_home_paths(&store, home.path(), &rewrite, Some(".credentials.json"));
-        let own: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(store.join("plugins/own.json")).unwrap())
-                .unwrap();
-        assert_eq!(
-            own["installPath"],
-            format!("{CONTAINER_HOME}/.claude/plugins/x")
-        );
-        assert_eq!(
-            std::os::unix::fs::PermissionsExt::mode(
-                &fs::metadata(store.join("plugins/own.json"))
-                    .unwrap()
-                    .permissions()
-            ) & 0o777,
-            0o600
-        );
-        assert_eq!(
-            fs::read_to_string(store.join(".credentials.json")).unwrap(),
-            body
-        );
-        assert_eq!(fs::read_to_string(&outside).unwrap(), body);
-    }
-
-    #[test]
-    fn a_home_path_rewrite_refuses_a_file_behind_a_symlinked_directory() {
-        let home = TempDir::new().unwrap();
-        let store = home.path().join("store");
-        let outside = home.path().join("outside");
-        fs::create_dir_all(&store).unwrap();
-        fs::create_dir_all(&outside).unwrap();
-        let body = serde_json::json!({
-            "installPath": format!("{}/.claude/plugins/x", home.path().display())
-        })
-        .to_string();
-        fs::write(outside.join("x.json"), &body).unwrap();
-        std::os::unix::fs::symlink(&outside, store.join("plugins")).unwrap();
-        let rewrite = aoe_plugin_api::agent_integration::AgentRewriteHomePaths {
-            files: vec!["plugins/x.json".into()],
-            keys: vec!["installPath".into()],
-        };
-        rewrite_home_paths(&store, home.path(), &rewrite, None);
-        assert_eq!(fs::read_to_string(outside.join("x.json")).unwrap(), body);
     }
 
     /// A takeover that declares its Claude mount gets it at the native path,

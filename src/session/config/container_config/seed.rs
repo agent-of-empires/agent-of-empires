@@ -14,7 +14,10 @@ use crate::session::anchored_fs::AnchoredDir;
 use crate::session::capture;
 use crate::session::config::SessionConfig;
 
-use super::{agent_config_mounts, AgentConfigMount, SANDBOX_PRIVATE_SUBDIR, SANDBOX_SUBDIR};
+use super::{
+    agent_config_mounts, rewrite_value_home_paths, AgentConfigMount, SANDBOX_PRIVATE_SUBDIR,
+    SANDBOX_SUBDIR, STORE_FILE_READ_MAX,
+};
 
 mod guard;
 mod hermes;
@@ -484,6 +487,70 @@ fn open_canonical_file(path: &Path, access: ReadAccess<'_>) -> Result<Option<Fil
     }
 }
 
+/// Host-home paths a mount rewrites in its declared JSON files while they are
+/// copied into the store. A file already in the store is never edited, so no
+/// container write to it can race the rewrite.
+pub(super) struct HomeRewrite<'a> {
+    pub(super) paths: &'a aoe_plugin_api::agent_integration::AgentRewriteHomePaths,
+    pub(super) host_home: &'a Path,
+    pub(super) credential: Option<&'a str>,
+}
+
+/// A [`HomeRewrite`] of the entry copied to `relative` in the mount, whose
+/// canonical source root is `root`.
+#[derive(Clone, Copy)]
+struct Rewrite<'a> {
+    home: &'a HomeRewrite<'a>,
+    root: &'a Path,
+    relative: &'a Path,
+}
+
+impl Rewrite<'_> {
+    /// The rewritten bytes of `file`, read from `canonical` and copied to
+    /// `relative`, when that path is declared, is not the credential file, is
+    /// reached through no link, and holds UTF-8 JSON that stays within
+    /// [`STORE_FILE_READ_MAX`]. `None` copies `file` unchanged, rewound.
+    fn bytes(&self, relative: &Path, canonical: &Path, file: &mut File) -> Result<Option<Vec<u8>>> {
+        let declared = self
+            .home
+            .paths
+            .files
+            .iter()
+            .any(|declared| Path::new(declared) == relative);
+        if !declared || canonical != self.root.join(relative) {
+            return Ok(None);
+        }
+        if self.home.credential.is_some_and(|name| {
+            relative.components().any(|part| {
+                part.as_os_str()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(name)
+            })
+        }) {
+            tracing::warn!(target: "session.profile", file = %relative.display(), "Not rewriting home paths in the credential file");
+            return Ok(None);
+        }
+        let mut bytes = Vec::new();
+        (&*file)
+            .take(STORE_FILE_READ_MAX + 1)
+            .read_to_end(&mut bytes)?;
+        file.rewind()?;
+        if bytes.len() as u64 > STORE_FILE_READ_MAX {
+            tracing::warn!(target: "session.profile", file = %relative.display(), "Not rewriting home paths in an oversized file");
+            return Ok(None);
+        }
+        let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            return Ok(None);
+        };
+        let host_home = self.home.host_home.to_string_lossy();
+        if !rewrite_value_home_paths(&mut value, &self.home.paths.keys, &host_home) {
+            return Ok(None);
+        }
+        let rewritten = serde_json::to_vec(&value)?;
+        Ok((rewritten.len() as u64 <= STORE_FILE_READ_MAX).then_some(rewritten))
+    }
+}
+
 fn publish_source_file(
     path: &Path,
     destination: &AnchoredDir,
@@ -491,6 +558,7 @@ fn publish_source_file(
     boundary: &NativeStateBoundary,
     replace: bool,
     access: ReadAccess<'_>,
+    rewrite: Option<Rewrite<'_>>,
 ) -> Result<bool> {
     let Some(canonical) = canonical_source(path, boundary, false, access)? else {
         return Ok(false);
@@ -504,11 +572,24 @@ fn publish_source_file(
         return Ok(false);
     }
     let permissions = file.metadata()?.permissions();
+    if let Some(rewrite) = rewrite {
+        if let Some(bytes) = rewrite.bytes(rewrite.relative, &canonical, &mut file)? {
+            let mut bytes = bytes.as_slice();
+            return publish_guarded_file(
+                &mut bytes,
+                &guard,
+                destination,
+                leaf,
+                permissions,
+                replace,
+            );
+        }
+    }
     publish_guarded_file(&mut file, &guard, destination, leaf, permissions, replace)
 }
 
 fn publish_guarded_file(
-    file: &mut File,
+    file: &mut impl Read,
     guard: &guard::ReadGuard<'_>,
     destination: &AnchoredDir,
     leaf: &Path,
@@ -528,6 +609,10 @@ fn publish_guarded_file(
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the declared lists of one mount are copied together"
+)]
 pub(super) fn sync_agent_config(
     host_dir: &Path,
     sandbox_dir: &Path,
@@ -536,7 +621,16 @@ pub(super) fn sync_agent_config(
     copy_dirs: &[&str],
     preserve_files: &[&str],
     boundary: &NativeStateBoundary,
+    rewrite: Option<&HomeRewrite<'_>>,
 ) -> Result<()> {
+    let root = rewrite.and_then(|_| fs::canonicalize(host_dir).ok());
+    let rewrite_at = |relative| {
+        Some(Rewrite {
+            home: rewrite?,
+            root: root.as_deref()?,
+            relative,
+        })
+    };
     // A retained original is content a container wrote, so a link inside it
     // must not reach the host. A host config directory is the user's own, where
     // following their links is what they asked for.
@@ -576,6 +670,7 @@ pub(super) fn sync_agent_config(
             boundary,
             !preserve || kind.is_some(),
             ReadAccess::default(),
+            rewrite_at(relative),
         )?;
     }
     for &name in copy_dirs {
@@ -593,6 +688,7 @@ pub(super) fn sync_agent_config(
             boundary,
             discovery_links,
             ReadAccess::default(),
+            rewrite_at(relative),
         )?;
     }
     Ok(())
@@ -645,9 +741,9 @@ pub(super) fn carry_sandbox_state(
                 exception: Exception::Carried { root: &declared },
             };
             if entry.is_dir() {
-                seed_directory(&entry, &parent, leaf, boundary, false, access)?;
+                seed_directory(&entry, &parent, leaf, boundary, false, access, None)?;
             } else {
-                publish_source_file(&entry, &parent, leaf, boundary, true, access)?;
+                publish_source_file(&entry, &parent, leaf, boundary, true, access, None)?;
             }
         }
     }
@@ -1030,6 +1126,7 @@ fn seed_directory(
     boundary: &NativeStateBoundary,
     discovery_links: bool,
     access: ReadAccess<'_>,
+    rewrite: Option<Rewrite<'_>>,
 ) -> Result<()> {
     if destination.regular_lookup(leaf)?.is_some() {
         return Ok(());
@@ -1048,9 +1145,12 @@ fn seed_directory(
             return Ok(());
         }
     };
+    let private = &boundary.private_stage;
+    let stage_name = PathBuf::from(format!(".aoe-resource-{}", uuid::Uuid::new_v4()));
     let mut copy = ResourceCopy {
         guard: guard::ReadGuard::new(boundary, access)?,
         ancestors: HashSet::new(),
+        rewrite: rewrite.map(|rewrite| (rewrite, private.anchor.path().join(&stage_name))),
     };
     copy.guard.record_route(lookup, &canonical)?;
     copy.guard.record_directory(&source)?;
@@ -1064,8 +1164,6 @@ fn seed_directory(
             return Ok(());
         }
     };
-    let private = &boundary.private_stage;
-    let stage_name = PathBuf::from(format!(".aoe-resource-{}", uuid::Uuid::new_v4()));
     let stage = private.anchor.create_child(&stage_name)?;
     copy.ancestors.insert(source.identity()?);
     let result = copy
@@ -1092,9 +1190,29 @@ fn seed_directory(
 struct ResourceCopy<'a> {
     guard: guard::ReadGuard<'a>,
     ancestors: HashSet<(libc::dev_t, libc::ino_t)>,
+    /// The rewrite of the copied directory and the stage it is copied into.
+    rewrite: Option<(Rewrite<'a>, PathBuf)>,
 }
 
 impl ResourceCopy<'_> {
+    /// [`Rewrite::bytes`] of `file`, staged as `leaf` in `destination`.
+    fn rewritten(
+        &self,
+        destination: &AnchoredDir,
+        leaf: &Path,
+        canonical: &Path,
+        file: &mut File,
+    ) -> Result<Option<Vec<u8>>> {
+        let Some((rewrite, stage)) = &self.rewrite else {
+            return Ok(None);
+        };
+        let staged = destination.path().join(leaf);
+        let Ok(within) = staged.strip_prefix(stage) else {
+            return Ok(None);
+        };
+        rewrite.bytes(&rewrite.relative.join(within), canonical, file)
+    }
+
     fn entries(
         &mut self,
         source: &AnchoredDir,
@@ -1136,7 +1254,13 @@ impl ResourceCopy<'_> {
                 Ok(Some(mut file)) => {
                     if self.guard.record_file(&canonical, &file)? {
                         let permissions = file.metadata()?.permissions();
-                        destination.stage_file(Path::new(&name), &mut file, permissions)?;
+                        let leaf = Path::new(&name);
+                        match self.rewritten(destination, leaf, &canonical, &mut file)? {
+                            Some(bytes) => {
+                                destination.stage_file(leaf, &mut bytes.as_slice(), permissions)?
+                            }
+                            None => destination.stage_file(leaf, &mut file, permissions)?,
+                        };
                     }
                     continue;
                 }
@@ -1819,6 +1943,7 @@ impl ResourceSeed<'_> {
             self.boundary,
             false,
             ReadAccess::default(),
+            None,
         )? && directory_allowed
         {
             seed_directory(
@@ -1828,6 +1953,7 @@ impl ResourceSeed<'_> {
                 self.boundary,
                 false,
                 ReadAccess::default(),
+                None,
             )?;
         }
         Ok(())
@@ -2078,6 +2204,7 @@ mod tests {
             &[],
             &[],
             &boundary,
+            None,
         )
         .unwrap();
         assert_eq!(fs::read(active.join("auth.json")).unwrap(), b"LOCAL_AUTH");
@@ -2086,6 +2213,73 @@ mod tests {
             b"AUTHORED_SETTINGS"
         );
         assert_eq!(fs::read(history).unwrap(), b"FOREIGN_NATIVE_CONTEXT");
+    }
+
+    /// A declared file is rewritten only as it is copied from the host; once
+    /// in the store, where the container may own it, it is never edited.
+    #[test]
+    fn a_home_path_rewrite_applies_only_to_the_copy_from_the_host() {
+        let temporary = tempfile::tempdir().unwrap();
+        let (host, store) = (
+            temporary.path().join("host"),
+            temporary.path().join("store"),
+        );
+        fs::create_dir_all(host.join("plugins/sub")).unwrap();
+        fs::create_dir_all(&store).unwrap();
+        let body = |path: &str| {
+            serde_json::json!({ "installPath": path, "installLocation": "/h/al-other/x" })
+                .to_string()
+        };
+        let declared = ["own.json", "secret.json", "linked.json", "big.json"];
+        for name in &declared[..2] {
+            fs::write(host.join("plugins").join(name), body("/h/al/.claude/x")).unwrap();
+        }
+        fs::write(host.join("plugins/sub/target.json"), body("/h/al/x")).unwrap();
+        std::os::unix::fs::symlink("sub/target.json", host.join("plugins/linked.json")).unwrap();
+        let big = body(&format!(
+            "/h/al/{}",
+            "x".repeat(STORE_FILE_READ_MAX as usize)
+        ));
+        fs::write(host.join("plugins/big.json"), &big).unwrap();
+        let paths = aoe_plugin_api::agent_integration::AgentRewriteHomePaths {
+            files: declared.map(|name| format!("plugins/{name}")).to_vec(),
+            keys: vec!["installPath".into(), "installLocation".into()],
+        };
+        let rewrite = HomeRewrite {
+            paths: &paths,
+            host_home: Path::new("/h/al"),
+            credential: Some("secret.json"),
+        };
+        let mount = agent_config_mounts()
+            .iter()
+            .find(|mount| mount.tool_name == "claude")
+            .unwrap();
+        let boundary = NativeStateBoundary::for_fixture(&host, &store, mount).unwrap();
+        let sync = || {
+            sync_agent_config(
+                &host,
+                &store,
+                &[],
+                &[],
+                &["plugins"],
+                &[],
+                &boundary,
+                Some(&rewrite),
+            )
+            .unwrap()
+        };
+        sync();
+        let read = |name: &str| fs::read_to_string(store.join("plugins").join(name)).unwrap();
+        let own: serde_json::Value = serde_json::from_str(&read("own.json")).unwrap();
+        assert_eq!(own["installPath"], "/root/.claude/x");
+        assert_eq!(own["installLocation"], "/h/al-other/x");
+        assert_eq!(read("secret.json"), body("/h/al/.claude/x"));
+        assert_eq!(read("linked.json"), body("/h/al/x"));
+        assert_eq!(read("big.json"), big);
+
+        fs::write(store.join("plugins/own.json"), "container write").unwrap();
+        sync();
+        assert_eq!(read("own.json"), "container write");
     }
 
     #[test]
@@ -2111,7 +2305,17 @@ mod tests {
             .unwrap()
             .for_stopped_original(&host, mount)
             .unwrap();
-        sync_agent_config(&source, &active, &[], &[], &["plugins"], &[], &boundary).unwrap();
+        sync_agent_config(
+            &source,
+            &active,
+            &[],
+            &[],
+            &["plugins"],
+            &[],
+            &boundary,
+            None,
+        )
+        .unwrap();
         assert!(
             !active.join("plugins/leak.json").exists(),
             "a link a container could leave in its own store must not reach the host"
@@ -2130,6 +2334,7 @@ mod tests {
             &["plugins"],
             &[],
             &host_boundary,
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -2163,6 +2368,7 @@ mod tests {
             &[],
             &["settings.json"],
             &boundary,
+            None,
         )
         .unwrap();
         assert!(!fs::symlink_metadata(active.join("settings.json"))
@@ -2183,6 +2389,7 @@ mod tests {
             &[],
             &["settings.json"],
             &boundary,
+            None,
         )
         .unwrap();
         assert!(active.join("settings.json").is_dir());
@@ -2229,6 +2436,7 @@ mod tests {
             &["plugins"],
             &[],
             &boundary,
+            None,
         )
         .unwrap();
         assert!(
@@ -2332,6 +2540,7 @@ mod tests {
                 &boundary,
                 false,
                 ReadAccess::default(),
+                None,
             )
             .unwrap();
             assert!(
@@ -2346,6 +2555,7 @@ mod tests {
             &boundary,
             false,
             ReadAccess::default(),
+            None,
         )
         .unwrap());
         assert!(!active.join("settings.json").exists());
@@ -2356,6 +2566,7 @@ mod tests {
             &boundary,
             false,
             ReadAccess::default(),
+            None,
         )
         .unwrap());
         assert_eq!(
@@ -2394,6 +2605,7 @@ mod tests {
             &boundary,
             false,
             ReadAccess::default(),
+            None,
         )
         .unwrap();
         assert!(!published, "waiving the retained original's storage ancestor must not waive nested other-instance stores");
@@ -2426,6 +2638,7 @@ mod tests {
             &boundary,
             true,
             ReadAccess::default(),
+            None,
         )
         .unwrap();
         let copied = active.join("plugins/cache/p/p/abc123");
@@ -2441,6 +2654,7 @@ mod tests {
         let mut copy = ResourceCopy {
             guard: guard::ReadGuard::new(&boundary, ReadAccess::default()).unwrap(),
             ancestors: HashSet::new(),
+            rewrite: None,
         };
         copy.guard.record_directory(&plugins).unwrap();
         let stage = boundary
@@ -2499,6 +2713,7 @@ mod tests {
             &boundary,
             true,
             ReadAccess::default(),
+            None,
         )
         .unwrap();
         assert_eq!(

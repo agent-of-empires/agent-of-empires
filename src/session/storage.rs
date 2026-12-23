@@ -306,33 +306,7 @@ pub(crate) fn replace_anchored_file(
     content: &[u8],
     mode: nix::sys::stat::Mode,
 ) -> Result<()> {
-    use nix::fcntl::renameat;
-    use nix::unistd::{unlinkat, UnlinkatFlags};
-    let (tmp_name, _tmp) = create_anchored_temp(dir, file_name, content, mode)?;
-    renameat(dir, tmp_name.as_str(), dir, file_name).map_err(|e| {
-        let _ = unlinkat(dir, tmp_name.as_str(), UnlinkatFlags::NoRemoveDir);
-        e.into()
-    })
-}
-
-/// A synced temp file beside `file_name` holding `content`, open read-write.
-fn create_anchored_temp(
-    dir: &std::os::fd::OwnedFd,
-    file_name: &std::ffi::OsStr,
-    content: &[u8],
-    mode: nix::sys::stat::Mode,
-) -> Result<(String, fs::File)> {
-    create_anchored_temp_from(dir, file_name, &mut &content[..], mode)
-}
-
-/// [`create_anchored_temp`] filled from `content`, streamed.
-fn create_anchored_temp_from(
-    dir: &std::os::fd::OwnedFd,
-    file_name: &std::ffi::OsStr,
-    content: &mut dyn std::io::Read,
-    mode: nix::sys::stat::Mode,
-) -> Result<(String, fs::File)> {
-    use nix::fcntl::{openat, OFlag};
+    use nix::fcntl::{openat, renameat, OFlag};
     use nix::sys::stat::fchmod;
     use nix::unistd::{unlinkat, UnlinkatFlags};
     let tmp_name = format!(
@@ -344,21 +318,23 @@ fn create_anchored_temp_from(
     let tmp = openat(
         dir,
         tmp_name.as_str(),
-        OFlag::O_RDWR | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_CLOEXEC,
+        OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_CLOEXEC,
         mode,
     )?;
-    let mut file = fs::File::from(tmp);
+
     let written = (|| -> Result<()> {
-        std::io::copy(content, &mut file)?;
+        let mut file = fs::File::from(tmp);
+        file.write_all(content)?;
         fchmod(&file, mode)?;
         file.sync_all()?;
+        drop(file);
+        renameat(dir, tmp_name.as_str(), dir, file_name)?;
         Ok(())
     })();
-    if let Err(e) = written {
+    if written.is_err() {
         let _ = unlinkat(dir, tmp_name.as_str(), UnlinkatFlags::NoRemoveDir);
-        return Err(e);
     }
-    Ok((tmp_name, file))
+    written
 }
 
 /// Split `rel` into the directories to walk and the final name, rejecting
@@ -421,177 +397,6 @@ pub fn read_file_no_follow_capped(root: &Path, rel: &Path, max: u64) -> Result<O
     open_no_follow(root, rel, max, || {}).map(|entry| entry.map(|entry| entry.bytes))
 }
 
-/// What [`edit_file_no_follow`] did.
-#[cfg(unix)]
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Edited {
-    /// Missing or not a regular file.
-    Missing,
-    Oversized,
-    Unchanged,
-    Written,
-    /// The file kept changing; it holds the latest bytes seen, unedited.
-    Contended,
-}
-
-#[cfg(unix)]
-const EDIT_ATTEMPTS: usize = 3;
-
-/// Replace `root`/`rel` with what `edit` makes of its bytes, through the
-/// no-follow walk, keeping a write another process makes meanwhile. `edit`
-/// returns `None` when it has nothing to change and an error when it cannot
-/// read the bytes. The file keeps its mode.
-///
-/// The source stays open from the read to the publish. Right before the rename
-/// the path must still name the file it was checked as, with the bytes read,
-/// else the edit starts over from the path. After the rename the replaced file
-/// and the source are read again: a write that reached either through a
-/// descriptor held across the rename is edited and published over the stale
-/// result by the same checks. This runs at most [`EDIT_ATTEMPTS`] times.
-/// Without a lock every writer honors, a write is still lost when it replaces
-/// the file by rename between the last check and the rename, or lands in a
-/// replaced file after it was read again.
-#[cfg(unix)]
-pub(crate) fn edit_file_no_follow(
-    root: &Path,
-    rel: &Path,
-    max: u64,
-    edit: impl FnMut(&[u8]) -> Result<Option<Vec<u8>>>,
-) -> Result<Edited> {
-    edit_file_no_follow_with(root, rel, max, edit, || {})
-}
-
-/// `before_rename` runs after the last check, right before each rename.
-#[cfg(unix)]
-fn edit_file_no_follow_with(
-    root: &Path,
-    rel: &Path,
-    max: u64,
-    mut edit: impl FnMut(&[u8]) -> Result<Option<Vec<u8>>>,
-    mut before_rename: impl FnMut(),
-) -> Result<Edited> {
-    use nix::fcntl::{renameat, AtFlags};
-    use nix::sys::stat::{fstat, fstatat, Mode};
-    use nix::unistd::{unlinkat, UnlinkatFlags};
-    use std::io::{Read, Seek};
-    use std::os::unix::fs::MetadataExt;
-
-    /// A file held open with the identity and bytes it was read with.
-    struct Held {
-        file: fs::File,
-        device: libc::dev_t,
-        inode: libc::ino_t,
-        bytes: Vec<u8>,
-    }
-    let reread = |mut file: &fs::File| -> std::io::Result<Vec<u8>> {
-        file.seek(std::io::SeekFrom::Start(0))?;
-        let mut bytes = Vec::new();
-        file.take(max.saturating_add(1)).read_to_end(&mut bytes)?;
-        Ok(bytes)
-    };
-    let unchanged = |held: &Held| reread(&held.file).is_ok_and(|bytes| bytes == held.bytes);
-    let open = || -> Result<Option<(std::os::fd::OwnedFd, std::ffi::OsString, Held)>> {
-        Ok(open_no_follow(root, rel, max, || {})?.map(|entry| {
-            let held = Held {
-                file: entry.file,
-                device: entry.device,
-                inode: entry.inode,
-                bytes: entry.bytes,
-            };
-            (entry.dir, entry.name, held)
-        }))
-    };
-
-    // Replaces the file `expected` describes, `None` when the path no longer
-    // names it with those bytes.
-    let mut publish = |dir: &std::os::fd::OwnedFd,
-                       name: &std::ffi::OsString,
-                       content: &mut dyn Read,
-                       mode: Mode,
-                       expected: &Held|
-     -> Result<Option<fs::File>> {
-        let (tmp_name, tmp) = create_anchored_temp_from(dir, name, content, mode)?;
-        let named = fstatat(dir, name.as_os_str(), AtFlags::AT_SYMLINK_NOFOLLOW)
-            .is_ok_and(|stat| stat.st_dev == expected.device && stat.st_ino == expected.inode);
-        if !named || !unchanged(expected) {
-            let _ = unlinkat(dir, tmp_name.as_str(), UnlinkatFlags::NoRemoveDir);
-            return Ok(None);
-        }
-        before_rename();
-        if let Err(e) = renameat(dir, tmp_name.as_str(), dir, name.as_os_str()) {
-            let _ = unlinkat(dir, tmp_name.as_str(), UnlinkatFlags::NoRemoveDir);
-            return Err(e.into());
-        }
-        Ok(Some(tmp))
-    };
-
-    let Some((mut dir, name, mut source)) = open()? else {
-        return Ok(Edited::Missing);
-    };
-    // Once a publish went stale, the path names that publish, not the source.
-    let mut occupant: Option<Held> = None;
-    for _ in 0..EDIT_ATTEMPTS {
-        let stale = occupant.is_some();
-        if source.bytes.len() as u64 > max {
-            if stale {
-                break;
-            }
-            return Ok(Edited::Oversized);
-        }
-        let content = match edit(&source.bytes) {
-            Ok(Some(content)) => content,
-            Ok(None) if !stale => return Ok(Edited::Unchanged),
-            Ok(None) => source.bytes.clone(),
-            // A torn write must not replace even a stale publish.
-            Err(_) if stale => break,
-            Err(e) => return Err(e),
-        };
-        let mode = Mode::from_bits_truncate((source.file.metadata()?.mode() & 0o777) as _);
-        let Some(tmp) = publish(
-            &dir,
-            &name,
-            &mut &content[..],
-            mode,
-            occupant.as_ref().unwrap_or(&source),
-        )?
-        else {
-            let Some((reopened_dir, _, reopened)) = open()? else {
-                return Ok(Edited::Missing);
-            };
-            (dir, source, occupant) = (reopened_dir, reopened, None);
-            continue;
-        };
-        let stat = fstat(&tmp)?;
-        let published = Held {
-            file: tmp,
-            device: stat.st_dev,
-            inode: stat.st_ino,
-            bytes: content,
-        };
-        // The file just replaced first, then the source when that was a stale publish.
-        let changed = match occupant.take() {
-            Some(replaced) if !unchanged(&replaced) => Some(replaced),
-            _ if !unchanged(&source) => Some(source),
-            _ => None,
-        };
-        let Some(mut changed) = changed else {
-            return Ok(Edited::Written);
-        };
-        changed.bytes = reread(&changed.file)?;
-        (source, occupant) = (changed, Some(published));
-    }
-    // The last publish is stale: the file it replaced held newer bytes. Put
-    // them back unedited, streamed whatever their size, so the update survives
-    // and a later seed edits it again; when even that file changed, the active
-    // one is newer still.
-    if let Some(stale) = occupant {
-        let mode = Mode::from_bits_truncate((source.file.metadata()?.mode() & 0o777) as _);
-        source.file.seek(std::io::SeekFrom::Start(0))?;
-        publish(&dir, &name, &mut &source.file, mode, &stale)?;
-    }
-    Ok(Edited::Contended)
-}
-
 /// Delete `root`/`rel` when it is a regular file whose bytes satisfy `matches`.
 ///
 /// The unlink runs through the parent-directory descriptor the no-follow walk
@@ -650,7 +455,6 @@ fn read_file_no_follow_impl(
 struct AnchoredEntry {
     dir: std::os::fd::OwnedFd,
     name: std::ffi::OsString,
-    file: fs::File,
     bytes: Vec<u8>,
     device: libc::dev_t,
     inode: libc::ino_t,
@@ -748,7 +552,6 @@ fn open_no_follow(
     Ok(Some(AnchoredEntry {
         dir,
         name: file_name.to_os_string(),
-        file,
         bytes,
         device: after.st_dev,
         inode: after.st_ino,
@@ -5456,116 +5259,6 @@ mod tests {
         let read = |max| read_file_no_follow_capped(tmp.path(), Path::new("big"), max);
         assert_eq!(read(10).unwrap().unwrap().len(), 11, "over the cap");
         assert_eq!(read(64).unwrap().unwrap().len(), 64, "at the cap");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn edit_file_no_follow_keeps_writes_landing_before_each_rename() {
-        let tmp = tempdir().unwrap();
-        let path = tmp.path().join("x.json");
-        fs::write(&path, r#"{"path":"/host/a","sibling":1}"#).unwrap();
-        let mut writes = vec![
-            r#"{"path":"/host/a","sibling":1,"added":3}"#,
-            r#"{"path":"/host/a","sibling":1,"added":2}"#,
-        ];
-        let edited = edit_file_no_follow_with(
-            tmp.path(),
-            Path::new("x.json"),
-            1024,
-            |bytes| {
-                let text = std::str::from_utf8(bytes)?;
-                Ok(text
-                    .contains("/host")
-                    .then(|| text.replace("/host", "/root").into_bytes()))
-            },
-            // A container write after the last check: into the source, then
-            // into the stale publish that replaced it.
-            || {
-                if let Some(update) = writes.pop() {
-                    fs::write(&path, update).unwrap();
-                }
-            },
-        )
-        .unwrap();
-        assert_eq!(edited, Edited::Written);
-        assert_eq!(
-            fs::read_to_string(&path).unwrap(),
-            r#"{"path":"/root/a","sibling":1,"added":3}"#
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn edit_file_no_follow_keeps_the_last_write_when_every_attempt_is_contended() {
-        let tmp = tempdir().unwrap();
-        let path = tmp.path().join("x.json");
-        fs::write(&path, r#"{"path":"/host/a","sibling":1}"#).unwrap();
-        let last = r#"{"path":"/host/a","sibling":1,"added":3}"#;
-        let mut writes = vec![
-            last,
-            r#"{"path":"/host/a","sibling":1,"added":2}"#,
-            r#"{"path":"/host/a","sibling":1,"added":1}"#,
-        ];
-        let edited = edit_file_no_follow_with(
-            tmp.path(),
-            Path::new("x.json"),
-            1024,
-            |bytes| {
-                let text = std::str::from_utf8(bytes)?;
-                Ok(Some(text.replace("/host", "/root").into_bytes()))
-            },
-            // A writer completes in every attempt, the last one included.
-            || {
-                if let Some(update) = writes.pop() {
-                    fs::write(&path, update).unwrap();
-                }
-            },
-        )
-        .unwrap();
-        assert_eq!(edited, Edited::Contended);
-        assert_eq!(fs::read_to_string(&path).unwrap(), last);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn edit_file_no_follow_keeps_an_oversized_write_whole() {
-        for oversized_attempt in [2, 3] {
-            let tmp = tempdir().unwrap();
-            let path = tmp.path().join("x.json");
-            fs::write(&path, r#"{"path":"/host/a"}"#).unwrap();
-            let big = format!(r#"{{"path":"/host/a","pad":"{}"}}"#, "x".repeat(2000));
-            let mut attempt = 0;
-            let edited = edit_file_no_follow_with(
-                tmp.path(),
-                Path::new("x.json"),
-                1024,
-                |bytes| {
-                    Ok(Some(
-                        std::str::from_utf8(bytes)?
-                            .replace("/host", "/root")
-                            .into_bytes(),
-                    ))
-                },
-                || {
-                    attempt += 1;
-                    let update = if attempt == oversized_attempt {
-                        &big
-                    } else {
-                        r#"{"path":"/host/a","n":1}"#
-                    };
-                    if attempt <= oversized_attempt {
-                        fs::write(&path, update).unwrap();
-                    }
-                },
-            )
-            .unwrap();
-            assert_eq!(edited, Edited::Contended, "attempt {oversized_attempt}");
-            assert_eq!(
-                fs::read_to_string(&path).unwrap(),
-                big,
-                "attempt {oversized_attempt}"
-            );
-        }
     }
 
     #[cfg(target_os = "linux")]
