@@ -2975,14 +2975,15 @@ pub(crate) fn container_provider_binding(
         .binding)
 }
 
-/// What a container takes from its agent's providers: `none` when no provider is in effect,
-/// else a digest of the one in effect, its declared id, routing flags when picked,
-/// activation key name, forwarded keys and mounts. A launch of the same agent reuses a
-/// container with any label it could get under any host environment: the picked provider's
-/// alone, else `none` or that of a provider a host variable activates, so a daemon restarted
-/// under another environment keeps its container. A `switch` to another agent reuses only
-/// the label a build gets now, so the target never runs with more or fewer grants than its
-/// own. The agent's name is left out: an alias reaches the same grants under another name.
+/// What a container takes from its agent's providers: a digest of the configuration the
+/// provider in effect applies (routing flags when picked, forwarded names, declared mounts),
+/// or `none` when that is empty, so two providers that apply the same thing share a label. A
+/// launch of the same agent reuses a container with any label it could get under any host
+/// environment: the picked provider's alone, else `none` or that of a provider a host
+/// variable activates, so a daemon restarted under another environment keeps its container.
+/// A `switch` to another agent reuses only the label a build gets now, so the target never
+/// runs with more or fewer grants than its own. The agent's name is left out: an alias
+/// reaches the same grants under another name.
 fn provider_binding(
     providers: &[aoe_plugin_api::agent_integration::AgentProvider],
     pick: Option<&str>,
@@ -2990,10 +2991,22 @@ fn provider_binding(
 ) -> crate::containers::container_interface::ProviderBinding {
     use sha2::{Digest, Sha256};
     let digest = |p: &aoe_plugin_api::agent_integration::AgentProvider, picked: bool| -> String {
-        let routing = picked.then_some(&p.env);
-        let declared = (&p.id, routing, &p.active_when, &p.forward, &p.mounts);
-        let declared = serde_json::to_vec(&declared).expect("provider fields serialize");
-        Sha256::digest(declared)
+        let routing = if picked {
+            p.env.clone()
+        } else {
+            Default::default()
+        };
+        let forward: std::collections::BTreeSet<_> = p.forward.iter().collect();
+        let mounts: std::collections::BTreeSet<_> = p
+            .mounts
+            .iter()
+            .map(|m| (&m.host_path_env, &m.host_path, &m.container_path))
+            .collect();
+        if routing.is_empty() && forward.is_empty() && mounts.is_empty() {
+            return "none".to_string();
+        }
+        let applied = serde_json::to_vec(&(routing, forward, mounts)).expect("grants serialize");
+        Sha256::digest(applied)
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect()
@@ -8740,14 +8753,46 @@ volume_ignores = ["target", "node_modules"]
         assert!(!nothing.accepted.contains(&picked));
         let mut withdrawn = providers.to_vec();
         withdrawn.iter_mut().for_each(|p| p.mounts.clear());
-        let mut rekeyed = providers.to_vec();
-        let vertex = rekeyed.iter_mut().find(|p| p.id == "vertex").unwrap();
-        vertex.active_when = Some("OTHER_USE_VERTEX".to_string());
-        for updated in [withdrawn, rekeyed] {
-            assert!(!provider_binding(&updated, None, false)
-                .accepted
-                .contains(&activated));
+        assert!(!provider_binding(&withdrawn, None, false)
+            .accepted
+            .contains(&activated));
+        let mut rerouted = providers.to_vec();
+        let vertex = rerouted.iter_mut().find(|p| p.id == "vertex").unwrap();
+        vertex
+            .env
+            .insert("CLOUD_ML_REGION".to_string(), "eu".to_string());
+        assert_ne!(
+            provider_binding(&rerouted, Some("vertex"), false).label,
+            picked
+        );
+
+        // The label follows what the provider in effect applies, not which one it is: one the
+        // host activates that applies nothing keeps a container granted nothing on a switch,
+        // resume, restart or view enable, and two that apply the same share a label.
+        let mut plain = providers.iter().find(|p| p.id == "vertex").unwrap().clone();
+        plain.id = "plain".to_string();
+        plain.active_when = Some("AOE_TEST_PLAIN_ACTIVE".to_string());
+        plain.forward.clear();
+        plain.mounts.clear();
+        std::env::set_var("AOE_TEST_PLAIN_ACTIVE", "1");
+        for switch in [true, false] {
+            let binding = provider_binding(std::slice::from_ref(&plain), None, switch);
+            assert_eq!(binding.label, "none");
+            assert!(binding.accepted.contains(&nothing.label), "switch {switch}");
         }
+        let mut forwarding = plain.clone();
+        forwarding.forward = vec!["AOE_TEST_KEY".to_string()];
+        let forwarded = provider_binding(std::slice::from_ref(&forwarding), None, true);
+        std::env::remove_var("AOE_TEST_PLAIN_ACTIVE");
+        assert!(!forwarded.accepted.contains(&nothing.label));
+        // Picked, `other` also writes its routing flags; without them it applies the same.
+        let mut other = forwarding.clone();
+        other.id = "other".to_string();
+        let routed = provider_binding(std::slice::from_ref(&other), Some("other"), true);
+        assert_ne!(routed.label, forwarded.label);
+        other.env.clear();
+        let unrouted = provider_binding(&[other], Some("other"), true);
+        assert_eq!(unrouted.label, forwarded.label);
     }
 
     // --- named_volume_for tests ---
