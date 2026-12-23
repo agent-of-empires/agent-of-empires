@@ -1263,21 +1263,17 @@ pub fn launch_agent_providers(
     providers
 }
 
-/// The providers a structured session of `agent` in `profile` can switch between, from the
-/// config its launch resolves: `project`'s repository config over the profile's. Without a
-/// project, the profile's alone.
-pub fn project_agent_providers(
-    agent: &str,
-    profile: &str,
-    project: Option<&std::path::Path>,
+/// The providers a structured create of `tool` can switch between under `config`: those of
+/// the ACP agent the create's spawn picks, as its session row and a switch read them. None
+/// when no ACP agent serves `tool`.
+pub fn structured_agent_providers(
+    agents: &crate::acp::AgentRegistry,
+    config: &crate::session::Config,
+    tool: &str,
 ) -> Vec<AgentProvider> {
-    let config = match project {
-        Some(path) => {
-            crate::session::config::repo_config::resolve_config_with_repo_or_warn(profile, path)
-        }
-        None => crate::session::config::profile_config::resolve_config_or_warn(profile),
-    };
-    session_agent_providers(agent, None, &config.session)
+    crate::acp::agent_registry::pick_own_acp_agent_name(agents, &config.session, tool, None)
+        .map(|agent| session_agent_providers(&agent, None, &config.session))
+        .unwrap_or_default()
 }
 
 /// A tool's bundled ACP env and providers an inheriting takeover keeps.

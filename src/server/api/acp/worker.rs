@@ -674,10 +674,12 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
     let ensured = match preparation_fault(&id) {
         Some(fault) => Err(fault),
         None => {
-            crate::server::acp_sandbox::ensure_container_for_session(
+            crate::server::acp_sandbox::ensure_container_for_session_with_request_env(
                 native.clone(),
                 instance.clone(),
                 exclusion,
+                Some(agent.clone()),
+                Vec::new(),
             )
             .await
         }
@@ -1668,12 +1670,20 @@ pub async fn switch_acp_provider(
             "The structured session launch is not finalized",
         );
     }
-    let agent = pick_agent(&state, &instance, instance.agent_name.as_deref()).await;
-    let session = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
+    // One resolved config picks the agent and its providers, as the session row does.
+    let config = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
         &instance.source_profile,
         instance.repo_config_path(),
-    )
-    .session;
+    );
+    let agents = crate::acp::AgentRegistry::with_defaults();
+    let agent = crate::acp::pick_acp_agent_name(
+        &agents,
+        &config.session,
+        &config.acp,
+        &instance.tool,
+        instance.agent_name.as_deref(),
+    );
+    let session = config.session;
     let providers =
         crate::plugin::agent_integration::session_agent_providers(&agent, None, &session);
     if let Err(response) = check_declared_provider(&agent, &provider, &providers) {
@@ -1733,11 +1743,7 @@ pub async fn switch_acp_provider(
         );
     }
 
-    let model = provider_default_model(
-        &crate::acp::AgentRegistry::with_defaults(),
-        &agent,
-        &session,
-    );
+    let model = provider_default_model(&agents, &agent, &session);
     let model_cleared = instance.agent_model.is_some() && instance.agent_model.as_deref() != model;
     let exclusion =
         match persist_provider_switch(native.clone(), &instance, &provider, model, exclusion).await
@@ -1762,16 +1768,19 @@ pub async fn switch_acp_provider(
         Ok(store) => store,
         Err(response) => return response,
     };
-    let (sandbox_info, exclusion) = match crate::server::acp_sandbox::ensure_container_for_session(
-        native.clone(),
-        updated.clone(),
-        exclusion,
-    )
-    .await
-    {
-        Ok(info) => info,
-        Err(e) => return launch_error_response("sandbox container ensure", &e),
-    };
+    let (sandbox_info, exclusion) =
+        match crate::server::acp_sandbox::ensure_container_for_session_with_request_env(
+            native.clone(),
+            updated.clone(),
+            exclusion,
+            Some(agent.clone()),
+            Vec::new(),
+        )
+        .await
+        {
+            Ok(info) => info,
+            Err(e) => return launch_error_response("sandbox container ensure", &e),
+        };
 
     // A session that never started a conversation has none to lose.
     let context_reset =

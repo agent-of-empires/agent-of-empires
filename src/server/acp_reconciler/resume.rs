@@ -538,13 +538,15 @@ async fn build_spawn_request(
     .await
     .map_err(|_| PrepFailure::Raced)?;
     let account = super::launch_account(&instance);
-    let (sandbox_info, _exclusion) = match crate::server::acp_sandbox::ensure_container_for_session(
+    let ensured = crate::server::acp_sandbox::ensure_container_for_session_with_request_env(
         native.clone(),
         instance,
         exclusion,
+        Some(agent.clone()),
+        Vec::new(),
     )
-    .await
-    {
+    .await;
+    let (sandbox_info, _exclusion) = match ensured {
         Ok(info) => info,
         Err(e) => {
             if let Some(blocked) = e.downcast_ref::<crate::session::SandboxLoginRequired>() {

@@ -585,12 +585,13 @@ pub async fn list_agents(
             }
         };
         for agent in agents.iter_mut() {
-            agent.providers =
-                provider_infos(crate::plugin::agent_integration::project_agent_providers(
+            agent.providers = provider_infos(
+                crate::plugin::agent_integration::structured_agent_providers(
+                    &acp_registry,
+                    create_config.as_ref().unwrap_or(&config),
                     &agent.name,
-                    &profile,
-                    project.as_deref(),
-                ));
+                ),
+            );
             if agent.acp_capable {
                 agent.acp_installed =
                     adapter_installed(&agent.name, &config, &host_environment, &|| false);
@@ -4303,16 +4304,12 @@ mod tests {
             .iter()
             .map(|p| p.id.clone())
             .collect();
-        let switchable: Vec<String> = crate::plugin::agent_integration::project_agent_providers(
-            "relay",
-            "alpha",
-            Some(repo.path()),
-        )
-        .into_iter()
-        .map(|p| p.id)
-        .collect();
+        let claude: Vec<String> = crate::plugin::agent_integration::agent_providers("claude")
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
         assert!(!listed.is_empty());
-        assert_eq!(listed, switchable);
+        assert_eq!(listed, claude);
         let unknown = AgentsQuery {
             profile: Some("gone".into()),
             ..Default::default()

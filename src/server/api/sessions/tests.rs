@@ -16439,7 +16439,9 @@ async fn hiding_a_session_or_a_group_is_stored_and_published() -> anyhow::Result
 }
 
 /// #7717: a row lists the providers its agent declares under the session's repository config,
-/// as the provider switch resolves them, not the profile's alone.
+/// as the provider switch resolves them, not the profile's alone. The agent catalog lists the
+/// same for that project, also when the spawn's pick leaves the tool's own unlaunchable
+/// adapter for the base it inherits.
 #[tokio::test]
 #[serial_test::serial]
 async fn a_structured_row_lists_the_providers_its_repository_config_routes() {
@@ -16454,13 +16456,13 @@ async fn a_structured_row_lists_the_providers_its_repository_config_routes() {
     std::fs::create_dir(repo.path().join(".agent-of-empires")).unwrap();
     std::fs::write(
         repo.path().join(".agent-of-empires/config.toml"),
-        "[session.agent_detect_as]\nwrapper = \"claude\"\n",
+        "[session.agent_detect_as]\nwrapper = \"claude\"\n\
+         [session.agent_acp_cmd]\nwrapper = \" \"\n",
     )
     .unwrap();
     let mut inst = Instance::new("routed", repo.path().to_str().unwrap());
     inst.source_profile = "default".into();
     inst.tool = "wrapper".into();
-    inst.agent_name = Some("wrapper".into());
     inst.view = crate::session::View::Structured;
     crate::server::test_support::seed_instances_on_disk_for_test("default", vec![inst.clone()]);
     let state = crate::server::test_support::build_test_app_state(vec![inst.clone()]);
@@ -16471,14 +16473,27 @@ async fn a_structured_row_lists_the_providers_its_repository_config_routes() {
         .iter()
         .map(|provider| provider.id.clone())
         .collect();
-    let switchable: Vec<String> = crate::plugin::agent_integration::project_agent_providers(
-        "wrapper",
-        &inst.source_profile,
-        Some(inst.repo_config_path()),
+    let query = serde_json::from_value(serde_json::json!({
+        "profile": "default",
+        "path": repo.path().to_str().unwrap(),
+    }))
+    .unwrap();
+    let Ok(axum::Json(agents)) = crate::server::api::system::list_agents(
+        axum::extract::State(state.clone()),
+        axum::extract::Query(query),
     )
-    .into_iter()
-    .map(|provider| provider.id)
-    .collect();
+    .await
+    else {
+        panic!("list_agents failed");
+    };
+    let catalog: Vec<String> = agents
+        .iter()
+        .find(|agent| agent.name == "wrapper")
+        .unwrap()
+        .providers
+        .iter()
+        .map(|provider| provider.id.clone())
+        .collect();
     assert_eq!(listed, ["api", "bedrock", "vertex"]);
-    assert_eq!(listed, switchable);
+    assert_eq!(listed, catalog);
 }

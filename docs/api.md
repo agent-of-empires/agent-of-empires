@@ -881,9 +881,10 @@ gets a row with an `unavailable` field (`plugin_id`, `install_hint`); clients
 must not select it. A create naming such an agent returns `400` with
 `aoe-error-code: agent_unavailable` and the install hint in its message.
 A row's `providers` lists the `id`, `label` and optional `description` of each
-LLM provider the agent declares. Every row resolves them from the `path`
-project's repository config over the profile's, as a switch in that project
-does, and from the profile's alone without a `path`. A structured session row's
+LLM provider the agent declares. Every row resolves them for the ACP agent a
+structured create of it runs, from the `path` project's repository config over
+the profile's, as that session's row and a switch in that project do, and from
+the profile's alone without a `path`. A structured session row's
 `acp_providers` lists the same fields for its own agent and project, which are
 the ids `POST /api/sessions/{id}/acp/switch-provider` accepts (`400 unknown_provider`); it refuses an agent that
 declares none (`409 provider_switch_unsupported`). Its response carries

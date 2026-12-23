@@ -455,13 +455,15 @@ async fn deferred_enable_request(
             }))
         }
     };
-    let (sandbox_info, exclusion) = match crate::server::acp_sandbox::ensure_container_for_session(
+    let ensured = crate::server::acp_sandbox::ensure_container_for_session_with_request_env(
         native.clone(),
         instance.clone(),
         exclusion,
+        Some(agent_name.clone()),
+        Vec::new(),
     )
-    .await
-    {
+    .await;
+    let (sandbox_info, exclusion) = match ensured {
         Ok(info) => info,
         Err(e) => {
             tracing::warn!(target: "acp.switch", session = %session_id, "container ensure failed: {e}");

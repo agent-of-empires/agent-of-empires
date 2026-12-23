@@ -960,8 +960,9 @@ impl Instance {
         if !container.exists()? {
             return Ok(false);
         }
+        let agent = self.provider_agent(&config.profile);
         let binding = container_config::container_provider_binding(
-            &self.provider_selection(&self.get_tool_command()),
+            &self.provider_selection(&self.get_tool_command(), agent.as_deref()),
             sandbox,
             &config.profile.session,
         )?;
@@ -1545,17 +1546,13 @@ impl Instance {
             before_start_env: hook_env,
             ..sandbox.clone()
         };
-        let structured_agent = (self.view == View::Structured).then(|| {
-            launch_agent
-                .or(self.agent_name.as_deref())
-                .unwrap_or(&self.tool)
-        });
+        let structured = self.view == View::Structured;
         // A structured launch resolves profile and repository settings, so admission does too.
         let resolved;
-        let session = match (structured_agent, repo_session) {
-            (None, _) => &launch_config.profile.session,
-            (Some(_), Some(session)) => session,
-            (Some(_), None) => {
+        let session = match (structured, repo_session) {
+            (false, _) => &launch_config.profile.session,
+            (true, Some(session)) => session,
+            (true, None) => {
                 resolved = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
                     profile,
                     std::path::Path::new(&self.project_path),
@@ -1564,6 +1561,18 @@ impl Instance {
                 &resolved
             }
         };
+        // The agent the spawn runs: the admitted one, else the spawn's own pick.
+        let structured_agent = structured.then(|| match launch_agent {
+            Some(agent) => agent.to_string(),
+            None => crate::acp::agent_registry::pick_acp_agent_name_with_default(
+                &crate::acp::AgentRegistry::with_defaults(),
+                session,
+                launch_config.profile.acp.resolved_default_agent(),
+                &self.tool,
+                self.agent_name.as_deref(),
+            ),
+        });
+        let structured_agent = structured_agent.as_deref();
         let tool_command = self.get_tool_command();
         let providers = crate::plugin::agent_integration::launch_agent_providers(
             structured_agent.unwrap_or(&self.tool),
@@ -1690,16 +1699,25 @@ impl Instance {
     }
 
     /// The ACP agent whose providers a Structured session's container applies: the agent
-    /// the launch in progress was admitted for, which a reload keeps, else the stored one.
-    fn provider_agent(&self) -> Option<&str> {
-        (self.view == View::Structured)
-            .then(|| {
-                self.launch_admission
-                    .as_ref()
-                    .and_then(|admission| admission.agent.as_deref())
-                    .or(self.agent_name.as_deref())
-            })
-            .flatten()
+    /// the launch in progress was admitted for, which a reload keeps, else the one a spawn
+    /// of the stored row picks under `profile`.
+    fn provider_agent(&self, profile: &crate::session::Config) -> Option<String> {
+        if self.view != View::Structured {
+            return None;
+        }
+        let admitted = self
+            .launch_admission
+            .as_ref()
+            .and_then(|admission| admission.agent.clone());
+        Some(admitted.unwrap_or_else(|| {
+            crate::acp::pick_acp_agent_name(
+                &crate::acp::AgentRegistry::with_defaults(),
+                &profile.session,
+                &profile.acp,
+                &self.tool,
+                self.agent_name.as_deref(),
+            )
+        }))
     }
 
     /// Forgets an admission for a switch to `target` that the row never adopted, so a container
@@ -1714,14 +1732,15 @@ impl Instance {
         }
     }
 
-    /// The tool, run with `command`, and the agent whose providers a container of this
-    /// session applies.
+    /// The tool, run with `command`, and `agent`, whose providers a container of this
+    /// session applies ([`Self::provider_agent`]).
     fn provider_selection<'a>(
         &'a self,
         command: &'a str,
+        agent: Option<&'a str>,
     ) -> container_config::ContainerAgentSelection<'a> {
         container_config::ContainerAgentSelection::new(&self.tool, Some(command))
-            .with_provider_agent(self.provider_agent())
+            .with_provider_agent(agent)
     }
 
     /// [`Self::build_container_config`] with `fold` deciding what the build
@@ -1748,10 +1767,11 @@ impl Instance {
             None
         };
 
+        let agent = self.provider_agent(&config.profile);
         container_config::build_container_config(
             &self.project_path,
             sandbox,
-            self.provider_selection(&self.get_tool_command())
+            self.provider_selection(&self.get_tool_command(), agent.as_deref())
                 .with_selected_agent(selected_agent.as_deref())
                 .with_credential_fold(fold),
             container_config::SandboxYolo {
@@ -2163,8 +2183,17 @@ mod tests {
     fn a_reload_keeps_the_admitted_agent_for_the_container_providers() {
         let mut stored = sandboxed_instance("claude");
         stored.view = View::Structured;
+        let mut profile = crate::session::Config::default();
+        profile
+            .session
+            .agent_detect_as
+            .insert("work-codex".into(), "codex".into());
+        let provider_agent = |inst: &Instance| inst.provider_agent(&profile);
+        // Without a stored agent, the one a spawn picks: here the base it inherits.
+        stored.tool = "work-codex".to_string();
+        assert_eq!(provider_agent(&stored).as_deref(), Some("codex"));
         stored.agent_name = Some("codex".to_string());
-        assert_eq!(stored.provider_agent(), Some("codex"));
+        assert_eq!(provider_agent(&stored).as_deref(), Some("codex"));
         let mut switching = stored.clone();
         switching.launch_admission = Some(LaunchAdmission {
             agent: Some("claude".to_string()),
@@ -2173,10 +2202,10 @@ mod tests {
         // A reload replaces the row with the stored one, still naming the outgoing agent.
         stored.inherit_runtime(switching, true);
         assert_eq!(stored.agent_name.as_deref(), Some("codex"));
-        assert_eq!(stored.provider_agent(), Some("claude"));
+        assert_eq!(provider_agent(&stored).as_deref(), Some("claude"));
         // #7726: a failed switch gives the container back to the stored agent.
         stored.forget_switch_admission("claude");
-        assert_eq!(stored.provider_agent(), Some("codex"));
+        assert_eq!(provider_agent(&stored).as_deref(), Some("codex"));
     }
 
     /// #7723: a switch's container gets the providers of the agent it was admitted for.
