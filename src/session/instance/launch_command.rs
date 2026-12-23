@@ -3983,7 +3983,7 @@ command = "prime-agent"
             )
             .replace(
                 "tool = \"prime-agent\"",
-                "tool = \"prime-agent\"\nprovider_versions = [\"=0.10.0\"]",
+                "tool = \"prime-agent\"\nprovider_versions = [\"=0.10.0\"]\nreplies = true",
             );
         install_agent_plugin(
             "acme.alias-status",
@@ -4020,13 +4020,15 @@ contains = "working"
             plugin: ID.into(),
             command: "prime-agent".into(),
         });
-        assert!(!crate::plugin::agent_integration::owns_status(
-            &native_row,
-            "alias-status",
-            native_row.status,
+        assert_eq!(status(&native_row), Some((Status::Unknown, false)));
+        assert!(crate::plugin::agent_integration::replies_configured(
+            &native_row
         ));
-        assert_eq!(status(&native_row), None);
         install_agent_plugin(ID, manifest);
+        assert_eq!(status(&native_row), None);
+        assert!(!crate::plugin::agent_integration::replies_configured(
+            &native_row
+        ));
         let ordinary = prepare_with("--model test-model").unwrap();
         assert_eq!(ordinary.launch_declaration.unwrap().plugin, ID);
         assert!(ordinary.command.unwrap().contains("--model test-model"));

@@ -2044,10 +2044,6 @@ fn eligible(instance: &Instance) -> bool {
 fn eligible_at(instance: &Instance, status: crate::session::Status) -> bool {
     !instance.is_structured()
         && !instance.is_archived()
-        && !instance.launch_declaration.as_ref().is_some_and(|owner| {
-            super::bundled_agents::host_terminal_provider(&instance.tool)
-                == Some(owner.plugin.as_str())
-        })
         && !matches!(
             status,
             crate::session::Status::Stopped
@@ -2069,7 +2065,11 @@ pub(crate) fn owns_status(
         return false;
     }
     let registry = super::registry();
-    match provider(&registry, &instance.tool) {
+    let claim = provider(&registry, &instance.tool);
+    if !takeover_allows_provider(instance, claim.as_ref().ok().copied().flatten()) {
+        return false;
+    }
+    match claim {
         Ok(None) if alias == instance.tool => false,
         Ok(None) => match provider(&registry, alias) {
             Ok(None) => false,
@@ -2197,6 +2197,8 @@ fn configured_for(instance: &Instance, replies: bool) -> bool {
         // The registry decides whether any plugin can want this session, so the
         // configuration is only read once one does.
         && super::registry().active().any(|plugin| {
+            takeover_allows_provider(instance, Some(plugin))
+                &&
             plugin
                 .manifest
                 .capabilities
@@ -2218,6 +2220,9 @@ pub fn snapshot(instance: &Instance) -> Option<AgentIntegrationSnapshot> {
     }
     let registry = super::registry();
     let plugin = provider(&registry, &instance.tool).ok()??;
+    if !takeover_allows_provider(instance, Some(plugin)) {
+        return None;
+    }
     read_snapshot(
         &instance.id,
         &instance.tool,
@@ -2285,8 +2290,22 @@ fn in_launch_gap(instance: &Instance) -> bool {
         .is_some_and(|started| started.elapsed().is_ok_and(|age| age < REPORT_MAX_AGE))
 }
 
-/// Whether the declaration that owns `tool` reads panes when it has no report,
-/// which is what `detection.mode = "native_or_pane"` asks for.
+fn takeover_allows_provider(instance: &Instance, provider: Option<&super::LoadedPlugin>) -> bool {
+    let Some(owner) = instance.launch_declaration.as_ref().filter(|owner| {
+        super::bundled_agents::host_terminal_provider(&instance.tool) == Some(owner.plugin.as_str())
+    }) else {
+        return true;
+    };
+    provider.is_some_and(|plugin| {
+        plugin.id() == owner.plugin
+            && plugin.manifest.agent_integrations.iter().any(|entry| {
+                entry.tool == instance.tool
+                    && entry.command.as_deref() == Some(owner.command.as_str())
+            })
+    })
+}
+
+/// Whether the declaration that owns `tool` reads panes when it has no report.
 fn declares_pane_fallback(plugin: &super::LoadedPlugin, tool: &str) -> bool {
     plugin.manifest.agent_integrations.iter().any(|entry| {
         entry.tool == tool
@@ -2307,6 +2326,9 @@ pub(crate) fn owned_status(
     }
     let registry = super::registry();
     let own_claim = provider(&registry, &instance.tool);
+    if !takeover_allows_provider(instance, own_claim.as_ref().ok().copied().flatten()) {
+        return None;
+    }
     let alias = crate::tmux::status_rules::detection_tool(
         &instance.source_profile,
         &instance.tool,
@@ -2803,6 +2825,10 @@ pub fn respond(
     let registry = super::registry();
     let plugin = provider(&registry, &instance.tool)?
         .context("provider integration is not enabled and approved")?;
+    ensure!(
+        takeover_allows_provider(instance, Some(plugin)),
+        "session does not support this provider integration"
+    );
     // The dialog may have opened while the plugin still owned this name. Only a
     // configuration that still leaves the name to the plugin may send keys.
     let own = custom_ownership(instance, &instance.tool);
