@@ -19,3 +19,9 @@ export const pauseMs = (ms: number, signal?: AbortSignal | null) =>
     }, ms);
     signal?.addEventListener("abort", abort, { once: true });
   });
+
+/** The first read's answer, or the second read's after the pause when the first failed. */
+export async function readOnceMore<T>(read: () => Promise<T | null>): Promise<T | null> {
+  const first = await read();
+  return first !== null ? first : pauseMs(READ_RETRY_PAUSE_MS).then(read);
+}
