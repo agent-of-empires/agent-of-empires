@@ -1564,12 +1564,10 @@ impl Instance {
                 &resolved
             }
         };
+        let tool_command = self.get_tool_command();
         let providers = crate::plugin::agent_integration::launch_agent_providers(
             structured_agent.unwrap_or(&self.tool),
-            structured_agent
-                .is_none()
-                .then_some(self.command.as_str())
-                .filter(|command| !command.is_empty()),
+            structured_agent.is_none().then_some(tool_command.as_ref()),
             session,
             &launch_config.profile.session,
         );

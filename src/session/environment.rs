@@ -1426,19 +1426,27 @@ environment = ["AOE_TEST_REPO_SECRET_3710", "LEAK=$AOE_TEST_REPO_SECRET_3710"]
         }
         assert!(provider_routing(claude, Some("anthropic")).is_empty());
         // A session routes through its native agent: an alias, wrapper or custom command's.
+        // An ACP base row's list is final, even empty, over the custom command it would run.
         let mut session = crate::session::config::SessionConfig::default();
-        for (wrapper, base) in [("work-claude", "claude"), ("work-codex", "codex")] {
+        for (wrapper, base) in [
+            ("work-claude", "claude"),
+            ("work-codex", "codex"),
+            ("split", "codex"),
+        ] {
             session.agent_detect_as.insert(wrapper.into(), base.into());
         }
-        session
-            .custom_agents
-            .insert("my-claude".into(), "claude --verbose".into());
+        for custom in ["my-claude", "split"] {
+            session
+                .custom_agents
+                .insert(custom.into(), "claude --verbose".into());
+        }
         for (agent, routed) in [
             ("claude-code", true),
             ("work-claude", true),
             ("my-claude", true),
             ("codex", false),
             ("work-codex", false),
+            ("split", false),
         ] {
             let providers =
                 crate::plugin::agent_integration::session_agent_providers(agent, None, &session);
