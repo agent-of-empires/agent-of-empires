@@ -233,6 +233,9 @@ pub struct CapabilityGrant {
     /// Digest of the bundled env the manifest's inheriting takeovers keep; `None` when it has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env_policy: Option<String>,
+    /// Digests of the plugin's files the manifest tells the host to run, by path.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub run_files: std::collections::BTreeMap<String, String>,
     /// Digest of the effective Terminal and ACP takeovers and sandbox mount eligibility.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub takeover_policy: Option<String>,
