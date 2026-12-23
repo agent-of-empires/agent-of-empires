@@ -1209,6 +1209,22 @@ impl ResourceCopy<'_> {
         rewrite.bytes(&rewrite.relative.join(within), file)
     }
 
+    /// Stage an admitted `file` as `leaf`, rewritten when it is a declared
+    /// rewrite file, with the source file's mode.
+    fn stage_admitted_file(
+        &self,
+        destination: &AnchoredDir,
+        leaf: &Path,
+        file: &mut File,
+    ) -> Result<()> {
+        let permissions = file.metadata()?.permissions();
+        match self.rewritten(destination, leaf, file)? {
+            Some(bytes) => destination.stage_file(leaf, &mut bytes.as_slice(), permissions)?,
+            None => destination.stage_file(leaf, file, permissions)?,
+        };
+        Ok(())
+    }
+
     fn entries(
         &mut self,
         source: &AnchoredDir,
@@ -1249,14 +1265,7 @@ impl ResourceCopy<'_> {
             match source.open_regular(within, usize::MAX) {
                 Ok(Some(mut file)) => {
                     if self.guard.record_file(&canonical, &file)? {
-                        let permissions = file.metadata()?.permissions();
-                        let leaf = Path::new(&name);
-                        match self.rewritten(destination, leaf, &mut file)? {
-                            Some(bytes) => {
-                                destination.stage_file(leaf, &mut bytes.as_slice(), permissions)?
-                            }
-                            None => destination.stage_file(leaf, &mut file, permissions)?,
-                        };
+                        self.stage_admitted_file(destination, Path::new(&name), &mut file)?;
                     }
                     continue;
                 }
@@ -1328,8 +1337,7 @@ impl ResourceCopy<'_> {
     ) -> Result<()> {
         if let Some(mut file) = open_canonical_file(canonical, self.guard.access)? {
             if self.guard.record_file(canonical, &file)? {
-                let permissions = file.metadata()?.permissions();
-                destination.stage_file(leaf, &mut file, permissions)?;
+                self.stage_admitted_file(destination, leaf, &mut file)?;
             }
         } else if !self
             .guard
@@ -1652,12 +1660,14 @@ pub(super) fn seed_configured_resources(
 ) -> Result<()> {
     let discovery_links = boundary.stopped_original.is_none();
     let destination = AnchoredDir::open(destination)?;
+    let rewrite = super::home_rewrite(mount, home);
     let resources = ResourceSeed {
         mount,
         source,
         destination: &destination,
         home,
         boundary,
+        rewrite: rewrite.as_ref(),
     };
     match mount.tool_name {
         "pi" => {
@@ -1884,6 +1894,7 @@ struct ResourceSeed<'a> {
     destination: &'a AnchoredDir,
     home: &'a Path,
     boundary: &'a NativeStateBoundary,
+    rewrite: Option<&'a HomeRewrite<'a>>,
 }
 
 impl ResourceSeed<'_> {
@@ -1932,6 +1943,7 @@ impl ResourceSeed<'_> {
             return Ok(());
         }
         let input = self.source.join(relative);
+        let rewrite = || self.rewrite.map(|home| Rewrite { home, relative });
         if !publish_source_file(
             &input,
             &parent,
@@ -1939,7 +1951,7 @@ impl ResourceSeed<'_> {
             self.boundary,
             false,
             ReadAccess::default(),
-            None,
+            rewrite(),
         )? && directory_allowed
         {
             seed_directory(
@@ -1949,7 +1961,7 @@ impl ResourceSeed<'_> {
                 self.boundary,
                 false,
                 ReadAccess::default(),
-                None,
+                rewrite(),
             )?;
         }
         Ok(())
@@ -2232,6 +2244,7 @@ mod tests {
             "linked.json",
             "big.json",
             "dir/in.json",
+            "out.json",
         ];
         for name in &declared[..2] {
             fs::write(host.join("plugins").join(name), body("/h/al/.claude/x")).unwrap();
@@ -2242,6 +2255,10 @@ mod tests {
         fs::create_dir_all(host.join("dotfiles/dir")).unwrap();
         fs::write(host.join("dotfiles/dir/in.json"), body("/h/al/d")).unwrap();
         std::os::unix::fs::symlink("../dotfiles/dir", host.join("plugins/dir")).unwrap();
+        let out = host.join("dotfiles/out.json");
+        fs::write(&out, body("/h/al/o")).unwrap();
+        fs::set_permissions(&out, Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink("../dotfiles/out.json", host.join("plugins/out.json")).unwrap();
         let big = body(&format!(
             "/h/al/{}",
             "x".repeat(STORE_FILE_READ_MAX as usize)
@@ -2288,6 +2305,11 @@ mod tests {
             |name: &str| -> serde_json::Value { serde_json::from_str(&read(name)).unwrap() };
         assert_eq!(rewritten("linked.json")["installPath"], "/root/x");
         assert_eq!(rewritten("dir/in.json")["installPath"], "/root/d");
+        assert_eq!(rewritten("out.json")["installPath"], "/root/o");
+        let mode = fs::metadata(store.join("plugins/out.json"))
+            .unwrap()
+            .permissions();
+        assert_eq!(mode.mode() & 0o777, 0o600);
         assert_eq!(read("big.json"), big);
         let top: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(store.join("top.json")).unwrap()).unwrap();
@@ -2296,6 +2318,35 @@ mod tests {
         fs::write(store.join("plugins/own.json"), "container write").unwrap();
         sync();
         assert_eq!(read("own.json"), "container write");
+    }
+
+    /// A declared file a native setting names is rewritten like a copied one.
+    #[test]
+    fn a_configured_resource_gets_the_home_path_rewrite() {
+        let temporary = tempfile::tempdir().unwrap();
+        let (home, store) = (temporary.path(), temporary.path().join("store"));
+        let source = home.join(".omp");
+        fs::create_dir_all(source.join("agent")).unwrap();
+        fs::create_dir_all(store.join("agent")).unwrap();
+        let body = serde_json::json!({ "installPath": home.join("x") }).to_string();
+        fs::write(source.join("agent/ext.json"), body).unwrap();
+        let settings = serde_json::json!({ "extensions": ["~/.omp/agent/ext.json"] });
+        fs::write(store.join("agent/settings.json"), settings.to_string()).unwrap();
+        let mut mount = agent_config_mounts()
+            .iter()
+            .find(|mount| mount.tool_name == "omp")
+            .unwrap()
+            .clone();
+        mount.rewrite_home_paths = Some(aoe_plugin_api::agent_integration::AgentRewriteHomePaths {
+            files: vec!["agent/ext.json".into()],
+            keys: vec!["installPath".into()],
+        });
+        let boundary = NativeStateBoundary::for_fixture(&source, &store, &mount).unwrap();
+        seed_configured_resources(&mount, &source, &store, home, home, &boundary).unwrap();
+        let seeded: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(store.join("agent/ext.json")).unwrap())
+                .unwrap();
+        assert_eq!(seeded["installPath"], "/root/x");
     }
 
     #[test]
