@@ -1283,6 +1283,8 @@ function mergeServerRow(prev: ActivityRow, row: ActivityRow): ActivityRow {
   return laterAttempt(prev, row);
 }
 
+const PLACEHOLDER_TOOL_NAME = "tool call";
+
 /**
  * Put a placeholder start before each terminal row whose start is not held, as the server does for a completion
  * without one: a resume after a reset sends only the terminal of a tool whose start sat below the reset's rows.
@@ -1299,9 +1301,9 @@ function withMissingStarts(rows: ActivityRow[], held: Map<string, number>): Acti
       out.push({
         id: startId,
         kind: "tool_start",
-        text: "tool call",
+        text: PLACEHOLDER_TOOL_NAME,
         toolCallId: id,
-        tool: { id, name: "tool call", kind: "other", args_preview: "", started_at: row.at },
+        tool: { id, name: PLACEHOLDER_TOOL_NAME, kind: "other", args_preview: "", started_at: row.at },
         at: row.at,
       });
     }
@@ -2332,8 +2334,8 @@ export function mergePrependedActivity(olderRows: ActivityRow[], tailRows: Activ
     const existing = tail[idx];
     if (existing && existing.kind === "tool_start" && existing.tool && row.tool) {
       const merged = mergeToolStart(existing.tool, row.tool);
-      // The tail is the newer start; the older page's must not clear its marker.
-      merged.output_redacted = existing.tool.output_redacted;
+      // A real tail start is newer, so its marker wins; a placeholder has none.
+      if (existing.tool.name !== PLACEHOLDER_TOOL_NAME) merged.output_redacted = existing.tool.output_redacted;
       // The placeholder carried the completion time, which would zero the duration.
       if (row.tool.started_at) merged.started_at = row.tool.started_at;
       tail = tail.slice();

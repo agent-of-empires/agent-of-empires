@@ -1627,7 +1627,9 @@ pub fn prepend_transcript_rows(rows: &mut Vec<TranscriptRow>, older: Vec<Transcr
             prev_tool.tool_presentation.as_ref(),
             start.tool_presentation.as_ref(),
         );
-        merged.output_redacted = prev_tool.output_redacted;
+        if prev_tool.name != PLACEHOLDER_TOOL_NAME {
+            merged.output_redacted = prev_tool.output_redacted;
+        }
         let mut row = prev.clone();
         row.text = merged.name.clone();
         row.at = merged.started_at;
@@ -3226,17 +3228,13 @@ mod tests {
     fn a_tool_straddling_pages_keeps_one_card_with_the_real_start() {
         let mut started_tool = tool("t", "Bash");
         started_tool.started_at = at(100);
+        started_tool.output_redacted = true;
         started_tool.args_preview = r#"{"command":"ls"}"#.into();
         let older = page([chunk_at(1), (2, started(started_tool))]);
         // The newer page holds only the completion, so it synthesizes the start.
         let mut rows = page([(3, completed("t", false, "out"))]);
         assert_eq!(tool_of_rows(&rows, "start-t").name, "tool call");
         assert!(tool_of_rows(&rows, "start-t").started_at > at(100));
-        rows.iter_mut()
-            .find(|r| r.id == "start-t")
-            .and_then(|r| r.tool.as_mut())
-            .unwrap()
-            .output_redacted = true;
 
         prepend_transcript_rows(&mut rows, older);
 
@@ -3247,7 +3245,10 @@ mod tests {
             ("Bash", r#"{"command":"ls"}"#)
         );
         assert_eq!(card.started_at, at(100), "the real start time wins");
-        assert!(card.output_redacted, "the newer start's marker wins");
+        assert!(
+            card.output_redacted,
+            "the real start's marker survives the placeholder"
+        );
         assert_eq!(rows[1].at, at(100));
     }
 

@@ -6,6 +6,7 @@ import {
   applyReducedState,
   emptyAcpState,
   isVisiblyBusy,
+  mergePrependedActivity,
   mergeServerRows,
   mergeSnapshotRows,
   mergeToolPresentation,
@@ -418,6 +419,20 @@ describe("mergeServerRows / repeated tool_start", () => {
     const marked = mergeServerRows([], [start(true)]);
     expect(marked[0]!.tool!.output_redacted).toBe(true);
     expect(mergeServerRows(marked, [start()])[0]!.tool!.output_redacted).toBeUndefined();
+  });
+
+  it("keeps the older real start's marker when the tail holds a placeholder start", () => {
+    const at = "2026-05-12T00:00:00Z";
+    const start = (name: string, output_redacted?: boolean) => ({
+      id: "start-a",
+      kind: "tool_start" as const,
+      text: name,
+      toolCallId: "a",
+      at,
+      tool: { id: "a", name, kind: "other", args_preview: "{}", started_at: at, output_redacted },
+    });
+    const merged = mergePrependedActivity([start("advisor", true)], [start("tool call")]);
+    expect(merged[0]!.tool!.output_redacted).toBe(true);
   });
 });
 
