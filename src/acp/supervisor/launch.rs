@@ -405,11 +405,23 @@ impl<S: BroadcastSink> Supervisor<S> {
 
         if let (Some(fork_from), Some(parent)) = (&config.fork_from, &req.fork_parent_session_id) {
             let roster = match self.sink.latest_subagents(parent, fork_from) {
-                Ok(children) => match req.source_profile.clone() {
-                    Some(profile) => {
+                Ok(children) => match req.launch_admission.clone() {
+                    Some(admission) => {
                         let (id, from) = (session_id.to_string(), fork_from.clone());
+                        let namespace = match admission.namespace.clone() {
+                            Some(namespace) => Some(namespace.read_owned().await),
+                            None => None,
+                        };
                         tokio::task::spawn_blocking(move || {
-                            record_fork_children(&profile, &id, &from, &children).map(|()| children)
+                            let _namespace = namespace;
+                            record_fork_children(
+                                &*admission.store,
+                                admission.generation,
+                                &id,
+                                &from,
+                                &children,
+                            )
+                            .map(|()| children)
                         })
                         .await
                         .unwrap_or_else(|error| Err(error.into()))
@@ -1589,17 +1601,23 @@ fn stop_refusal(
 }
 
 /// Keep the roster a pending fork launches with, so adopting its runner reuses it.
-fn record_fork_children(
-    profile: &str,
+/// Store the roster on the admitted row only; a row from another generation or fork is left alone.
+pub fn record_fork_children(
+    store: &dyn crate::session::SessionStore,
+    generation: u64,
     session_id: &str,
     fork_from: &str,
     children: &[crate::acp::state::SubagentRecord],
 ) -> anyhow::Result<()> {
-    crate::session::Storage::new_unwatched(profile)?.update(|instances, _| {
-        if let Some(row) = instances
-            .iter_mut()
-            .find(|row| row.id == session_id && row.fork_pending.as_deref() == Some(fork_from))
-        {
+    let _lifecycle = store
+        .storage()
+        .acquire_instance_lifecycle_lock(session_id)?;
+    store.commit_metadata(&mut |rows, _| {
+        if let Some(row) = rows.iter_mut().find(|row| {
+            row.id == session_id
+                && row.lifecycle_generation == generation
+                && row.fork_pending.as_deref() == Some(fork_from)
+        }) {
             row.fork_children = Some(children.to_vec());
         }
         Ok(())

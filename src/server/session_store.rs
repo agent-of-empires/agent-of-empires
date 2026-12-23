@@ -1058,6 +1058,39 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn fork_roster_write_keeps_an_unreadable_neighbouring_row() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut row = Instance::new("fork", "/tmp");
+        row.fork_pending = Some("parent-conversation".into());
+        let (id, generation) = (row.id.clone(), row.lifecycle_generation);
+        let state = crate::server::test_support::build_native_test_app_state(vec![row]).await;
+        tokio::task::spawn_blocking(move || {
+            let store = NativeSessionStore::open(state, "default", None).unwrap();
+            let path = store.storage().sessions_path().to_path_buf();
+            let mut data: Vec<serde_json::Value> =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            data.push(serde_json::json!({"id": 5, "path": 5}));
+            std::fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
+            let before = std::fs::read(&path).unwrap();
+
+            crate::acp::supervisor::record_fork_children(
+                &store,
+                generation,
+                &id,
+                "parent-conversation",
+                &[],
+            )
+            .unwrap_err();
+
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            assert!(!path.with_file_name("sessions.corrupt.jsonl").exists());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn acp_restart_turn_can_be_discarded_after_failed_adoption() {
         use crate::session::{PendingInitialTurn, SessionCommitApplied};
 
