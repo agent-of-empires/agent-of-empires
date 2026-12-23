@@ -201,6 +201,14 @@ test("on a phone stacked plugin switches each keep their own taps", async ({ pag
 // servers' list is still an untitled block, and Plugins (empty here), Skills, Speech and Suggestions draw their own
 // surfaces, not cards; each is left to its own page issue.
 const EDGE_EXEMPT = new Set<string>(["logs", "mcp-servers", "plugins", "skills", "speech", "suggestions"]);
+// Hand-written pages and hand-written blocks: the headings the page shows with SWEEP's rows. Layout's "Panels" card
+// and Web terminal's "Every browser" card need rows SWEEP does not have. Defaults' "Profile" card has no schema row;
+// "Agent" and "Structured view" are its two schema sections.
+const HEADINGS: Record<string, string[]> = {
+  defaults: ["Profile", "Agent", "Structured view"],
+  layout: ["Sidebar", "Files pane", "Diff"],
+  trash: ["Deleted Sessions"],
+};
 const PAGES = SETTINGS_GROUPS.flatMap((g) => g.pages).filter((p) => !("unavailable" in p && p.unavailable));
 const SWEEP = [...new Set(PAGES.flatMap((p) => ("sections" in p ? (p.sections as readonly string[]) : [])))]
   .flatMap((section) =>
@@ -266,8 +274,35 @@ test.describe("every page", () => {
             .filter((c) => !c.parentElement?.closest(".rounded-xl.shadow-md") && c.offsetParent !== null)
             .map((c) => Math.round(c.getBoundingClientRect().right)),
         );
-      if (EDGE_EXEMPT.has(id)) await expect(page.getByTestId("settings-page").locator("h3").first()).toBeVisible();
-      else await expect.poll(async () => (await edges()).length, "the page's cards").toBeGreaterThan(0);
+      const root = page.getByTestId("settings-page");
+      const sections = (PAGES.find((p) => p.id === id) as { sections?: readonly string[] }).sections ?? [];
+      // Every card the page must show: each section's fixture row, plus the headings of a hand-written page.
+      for (const section of sections) {
+        await expect(
+          root.getByText(`${section} open`, { exact: true }),
+          `${id}: fixture row of section "${section}"`,
+        ).toBeVisible();
+      }
+      if (EDGE_EXEMPT.has(id)) await expect(root.locator("h3").first()).toBeVisible();
+      else {
+        for (const title of HEADINGS[id] ?? []) {
+          const heading = root.getByRole("heading", { name: title, exact: true });
+          await expect(heading, `${id}: card "${title}"`).toBeVisible();
+          // A heading shares its <section> with the card of its rows.
+          await expect(
+            root
+              .locator("section")
+              .filter({ has: page.getByRole("heading", { name: title, exact: true }) })
+              .locator(".rounded-xl.shadow-md")
+              .first(),
+            `${id}: card "${title}" has a card surface`,
+          ).toBeVisible();
+        }
+        const expected = Math.max(1, sections.length, (HEADINGS[id] ?? []).length);
+        await expect
+          .poll(async () => (await edges()).length, `${id}: expected at least ${expected} cards`)
+          .toBeGreaterThanOrEqual(expected);
+      }
       for (const width of [1280, 390, 1440]) {
         await page.setViewportSize({ width, height: 960 });
         await info.attach(`${id}-${width}`, {

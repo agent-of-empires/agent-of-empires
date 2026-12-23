@@ -166,6 +166,8 @@ pub struct RuntimeInfo {
     /// Supports the Daemon-owned Terminal restart batch.
     #[serde(default)]
     pub cli_terminal_restart_all: bool,
+    #[serde(default)]
+    pub cli_orphan_session_cleanup: bool,
     pub epoch: String,
     pub namespace: String,
     pub tmux_socket: Option<String>,
