@@ -440,7 +440,7 @@ impl GitWorktree {
                 is_detached: repo.head_detached()?,
             });
         }
-        for name in repo.worktrees()?.iter().filter_map(|r| r.ok().flatten()) {
+        for name in repo.worktrees()?.iter().flatten() {
             let Ok(wt) = repo.find_worktree(name) else {
                 continue;
             };

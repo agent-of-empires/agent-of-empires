@@ -125,7 +125,7 @@ impl Drop for StopSessionOnDrop<'_> {
 
 #[test]
 #[parallel]
-fn local_restart_settles_transient_probe_failure_before_exit() {
+fn daemon_restart_settles_transient_probe_failure_without_replaying() {
     require_tmux!();
     let real_tmux = which::which("tmux").expect("resolve tmux before installing the shim");
     let mut h = TuiTestHarness::new_in_tmp("resume_transient_probe");
@@ -161,7 +161,7 @@ fn local_restart_settles_transient_probe_failure_before_exit() {
         shim,
         format!(
             "#!/bin/sh\ncase \" $* \" in\n\
-             *' new-session '*) : > {launch};;\n\
+             *' new-session '*) echo launch >> {launch};;\n\
              *' display-message '*'#{{window_linked}}'*)\n\
              if [ -e {launch} ] && [ \"$(wc -l < {failures})\" -lt 4 ]; then\n\
                echo failure >> {failures}; exit 1\n\
@@ -182,19 +182,29 @@ fn local_restart_settles_transient_probe_failure_before_exit() {
     );
     assert!(restarted.stdout.is_empty(), "{restarted:?}");
     let stderr = String::from_utf8_lossy(&restarted.stderr);
-    assert_eq!(
-        stderr.matches("Restart finalization is pending").count(),
-        1,
-        "{stderr}"
+    assert!(stderr.contains("Restart outcome unconfirmed"), "{stderr}");
+    let sessions = crate::harness::wait_until(
+        std::time::Duration::from_secs(10),
+        std::time::Duration::from_millis(50),
+        || {
+            let sessions = h.read_sessions();
+            let row = session_by_title(&sessions, TITLE);
+            let settled = row["lifecycle_reservation"].is_null()
+                && row["unproven_native_birth_generation"].is_null()
+                && fs::read_to_string(&failures).is_ok_and(|log| log.lines().count() == 4);
+            if settled {
+                Ok(sessions)
+            } else {
+                Err(format!("restart settlement is pending: {row}"))
+            }
+        },
     );
     assert_eq!(
         fs::read_to_string(&failures).unwrap(),
         "failure\nfailure\nfailure\nfailure\n"
     );
-    let sessions = h.read_sessions();
+    assert_eq!(fs::read_to_string(&launch).unwrap(), "launch\n");
     let row = session_by_title(&sessions, TITLE);
-    assert!(row["lifecycle_reservation"].is_null(), "{row}");
-    assert!(row["unproven_native_birth_generation"].is_null(), "{row}");
     assert_eq!(row["agent_session_id"].as_str(), Some(STALE_SID));
     assert_eq!(fs::read_to_string(transcript).unwrap(), "{}\n");
     assert!(wait_for_logged_args(&log, STALE_SID)

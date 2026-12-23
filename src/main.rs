@@ -434,6 +434,18 @@ async fn run(
                 cli::session::run(cli.profile.as_deref().unwrap_or_default(), command).await,
             )
         }
+        Some(Commands::Session {
+            command:
+                command @ cli::session::SessionCommands::Restart(cli::session::RestartArgs {
+                    tool: None,
+                    to_profile: None,
+                    ..
+                }),
+        }) => {
+            return exit_zero(
+                cli::session::run(cli.profile.as_deref().unwrap_or_default(), command).await,
+            )
+        }
         Some(Commands::Stop { .. }) => return exit_zero(cli::killall::stop_trap()),
         // Before the startup lock and migrations: see `cli::serve::run_control`.
         Some(Commands::Serve(ref args)) => {

@@ -105,7 +105,7 @@ rattles = "0.3"
 regex = "1.10"
 
 # Git operations
-git2 = "0.21"
+git2 = "0.22"
 
 # Diff computation
 similar = "3.1"
@@ -130,6 +130,8 @@ which = "8.0"
 rusqlite = "0.43"
 
 axum = { version = "0.8", features = ["ws"] }
+# `Frame` and `SizeHint`, which axum does not re-export, for a request body wrapper.
+http-body = "1"
 tower-http = { version = "0.7", features = ["compression-gzip", "compression-zstd", "fs"] }
 # Embedded dashboard bundle, behind `web`.
 rust-embed = { version = "8", features = ["debug-embed"], optional = true }

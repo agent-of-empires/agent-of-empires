@@ -896,6 +896,7 @@ mod tests {
                 started_at: Timestamp::now(),
                 parent_tool_call_id: None,
                 memory_recall: None,
+                tool_presentation: None,
                 diffs: Vec::new(),
             }
         }
@@ -995,6 +996,16 @@ mod tests {
             (
                 "finished agent-initiated turn",
                 finished_turn(vec![], vec![]),
+                Running,
+                120,
+                INFERRED,
+            ),
+            (
+                "a failed handoff stored after the turn finished",
+                finished_turn(
+                    vec![],
+                    vec![crate::acp::state::test_support::handoff_failed(1)],
+                ),
                 Running,
                 120,
                 INFERRED,

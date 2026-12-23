@@ -2,6 +2,7 @@
 
 import { describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen } from "@testing-library/react";
+import { NumberField } from "../FormFields";
 import { SchemaSection } from "../SchemaSection";
 import type { SettingsFieldDescriptor } from "../../../lib/types";
 
@@ -91,6 +92,47 @@ describe("SchemaSection", () => {
       expect(onSaveField.mock.calls).toEqual(sent.map((value) => ["sandbox", "image", value]));
     },
   );
+
+  it("an untouched focused number follows a newer value and blurs without saving", () => {
+    const onChange = vi.fn();
+    const { rerender } = render(<NumberField label="Limit" value={5} onChange={onChange} />);
+    const input = screen.getByRole<HTMLInputElement>("spinbutton");
+    fireEvent.focus(input);
+    rerender(<NumberField label="Limit" value={10} onChange={onChange} />);
+    expect(input.value).toBe("10");
+    fireEvent.blur(input);
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  // The value prop stays 5, so the box shows 5 again after any commit; only the cleared case checks it.
+  it.each([
+    ["a cleared number reverts to its saved value", "", [], "5"],
+    ["a typed 0 saves", "0", [[0]], undefined],
+  ])("%s", (_name, typed, calls, shown) => {
+    const onChange = vi.fn();
+    render(<NumberField label="Limit" value={5} onChange={onChange} />);
+    const input = screen.getByRole<HTMLInputElement>("spinbutton");
+    fireEvent.change(input, { target: { value: typed } });
+    fireEvent.blur(input);
+    expect(onChange.mock.calls).toEqual(calls);
+    if (shown !== undefined) expect(input.value).toBe(shown);
+  });
+
+  it("an untouched focused text field's note follows a newer saved value", () => {
+    const schema = [descriptor({ field: "path", label: "Path", widget: { kind: "text" } })];
+    const props = {
+      section: schema[0]!.section,
+      schema,
+      onSaveField: () => true,
+      notes: { path: (t: string) => `goes to ${t}` },
+    };
+    const { rerender } = render(<SchemaSection {...props} values={{ path: "a" }} />);
+    const input = screen.getByRole("textbox");
+    fireEvent.focus(input);
+    rerender(<SchemaSection {...props} values={{ path: "b" }} />);
+    fireEvent.blur(input);
+    expect(screen.getByText("goes to b")).toBeTruthy();
+  });
 
   it("validates env_list entries before saving", () => {
     const { onSaveField } = mount(

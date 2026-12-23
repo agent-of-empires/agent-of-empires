@@ -1,9 +1,10 @@
 use std::{fs, time::Duration};
 
+use agent_of_empires::daemon::{local_unix_client, DaemonClient};
 use agent_of_empires::tmux::Session;
 use serial_test::parallel;
 
-use crate::harness::{require_tmux, wait_until, write_executable, TuiTestHarness};
+use crate::harness::{app_dir_in, require_tmux, wait_until, write_executable, TuiTestHarness};
 
 const LIVE_KEY: &str = "Enter";
 const ATTACH_KEY: &str = "Tab";
@@ -20,11 +21,32 @@ fn tmux(h: &TuiTestHarness, args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap().trim().to_owned()
 }
 
-#[test]
+fn submit_rename(h: &TuiTestHarness, title: &str) {
+    h.send_keys("r");
+    h.wait_for("Edit Session");
+    h.type_text(title);
+    h.send_keys("Enter");
+}
+
+async fn daemon_title(daemon: &DaemonClient, epoch: &str, id: &str) -> String {
+    daemon
+        .runtime_snapshot(epoch)
+        .await
+        .unwrap()
+        .contents
+        .sessions
+        .into_iter()
+        .find(|row| row.id == id)
+        .expect("fixture Session in the Daemon snapshot")
+        .title
+}
+
+#[tokio::test]
 #[parallel]
-fn read_only_daemon_refuses_live_send_and_native_attach() {
+async fn explicit_reconnect_adopts_read_only_admission() {
     require_tmux!();
     let mut h = TuiTestHarness::new_in_tmp("read_only_native_admission");
+    h.remove_env("AOE_CITYHALL_MODE");
     h.set_env("SHELL", "/bin/sh");
     h.set_env("AOE_NO_AUTOSTART", "1");
     h.stop_daemon_on_drop();
@@ -51,25 +73,30 @@ done
         ),
     );
 
+    let socket = app_dir_in(h.home_path()).join("daemon/api.sock");
     h.run_cli_ok(&["serve", "--core-only", "--daemon"]);
-    let title = "Admission Agent";
+    let daemon = local_unix_client(&socket).unwrap();
+    let writable = daemon.runtime_info().await.unwrap();
+    assert!(writable.local_owner && !writable.read_only && !writable.cityhall_mode);
+
+    let (initial, title, fresh) = ("Original Agent", "Admission Agent", "Admission_Agent");
     let project = h.project_path();
-    let id = h.add_session(&[project.to_str().unwrap(), "-t", title]);
+    let id = h.add_session(&[project.to_str().unwrap(), "-t", initial]);
+    h.spawn_tui();
+    h.wait_for(initial);
+    h.wait_for_runtime_ready();
+    submit_rename(&h, title);
+    h.wait_for_processed_mutations();
+    h.wait_for(title);
+    assert_eq!(daemon_title(&daemon, &writable.epoch, &id).await, title);
+
     h.run_cli_ok(&["session", "start", &id]);
-    let session = format!("={}", Session::generate_name(&id, title));
+    let name = Session::generate_name(&id, title);
+    // Refresh the title without changing the name of the live tmux fixture.
+    assert_eq!(Session::generate_name(&id, fresh), name);
+    let session = format!("={name}");
     let pane = format!("{session}:^.0");
-    let pane_identity = |h: &TuiTestHarness| {
-        tmux(
-            h,
-            &[
-                "display-message",
-                "-p",
-                "-t",
-                &pane,
-                "#{pane_id} #{pane_pid}",
-            ],
-        )
-    };
+    let panes = |h: &TuiTestHarness| tmux(h, &["list-panes", "-a", "-F", "#{pane_id} #{pane_pid}"]);
     let clients = |h: &TuiTestHarness| tmux(h, &["list-clients", "-F", "#{client_name}"]);
     let wait_for_receipt = |expected| {
         wait_until(TIMEOUT, POLL, || {
@@ -80,11 +107,8 @@ done
         });
     };
 
-    h.spawn_tui();
-    h.wait_for(title);
-    h.wait_for_runtime_ready();
     h.wait_for("ADMISSION_AGENT_READY");
-    let identity = pane_identity(&h);
+    let before = panes(&h);
     assert!(clients(&h).is_empty());
 
     h.send_keys(LIVE_KEY);
@@ -113,19 +137,56 @@ done
     tmux(&h, &["detach-client", "-s", &session]);
     h.wait_for_terminal_resume(resume);
     assert!(clients(&h).is_empty());
-    assert_eq!(pane_identity(&h), identity);
+    assert_eq!(panes(&h), before);
 
-    h.kill_tui();
     h.run_cli_ok(&["serve", "--stop"]);
+    h.wait_for("[ r Reconnect ]");
+    h.assert_screen_not_contains(title);
+    let mut rows = h.read_sessions();
+    rows[0]["title"] = fresh.into();
+    fs::write(h.sessions_path(), serde_json::to_vec(&rows).unwrap()).unwrap();
     h.run_cli_ok(&["serve", "--core-only", "--read-only", "--daemon"]);
-    h.spawn_tui();
-    h.wait_for(title);
+    let daemon = local_unix_client(&socket).unwrap();
+    let read_only = daemon.runtime_info().await.unwrap();
+    assert!(read_only.local_owner && read_only.read_only && !read_only.cityhall_mode);
+    assert_ne!(read_only.epoch, writable.epoch);
+    assert_eq!(daemon_title(&daemon, &read_only.epoch, &id).await, fresh);
+
+    // Render after readiness, then span a normal two-second Serve probe cycle.
+    // This does not cover arbitrarily delayed retries.
+    h.send_keys("Down");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let mut observation = tokio::time::interval(Duration::from_millis(100));
+    loop {
+        observation.tick().await;
+        let screen = h.capture_screen();
+        assert!(screen.contains("[ r Reconnect ]"), "{screen}");
+        assert!(!screen.contains(fresh), "{screen}");
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+    }
+    assert_eq!(panes(&h), before);
+
+    h.send_keys("r");
+    h.wait_for_timeout(fresh, Duration::from_secs(30));
+    h.assert_screen_not_contains(title);
+    h.assert_screen_not_contains("[ r Reconnect ]");
     h.wait_for("Unavailable");
     h.send_keys("R");
     h.wait_for("Read-only");
     h.wait_for("This Daemon refuses changes");
     h.send_keys("Escape");
-    h.assert_screen_contains(title);
+    h.assert_screen_contains(fresh);
+
+    submit_rename(&h, "Forbidden Rename");
+    h.wait_for("Could Not Rename");
+    h.send_keys("Escape");
+    h.wait_for_absent("Could Not Rename", TIMEOUT);
+    if h.capture_screen().contains("Edit Session") {
+        h.send_keys("Escape");
+        h.wait_for_absent("Edit Session", TIMEOUT);
+    }
 
     h.send_keys(LIVE_KEY);
     h.wait_for("Live send failed");
@@ -137,7 +198,7 @@ done
     // Native attach is silent on refusal. The input fence must render in the
     // TUI, not pass through to a child tmux client.
     h.send_keys(ATTACH_KEY);
-    h.assert_screen_contains(title);
+    h.assert_screen_contains(fresh);
 
     // Acknowledge the drain on this pane after both input fences. The marker
     // also catches partial input concatenated with it instead of a new line.
@@ -159,6 +220,7 @@ done
         resume,
         "unexpected native handoff"
     );
-    assert_eq!(pane_identity(&h), identity, "agent pane or PID changed");
+    assert_eq!(panes(&h), before, "TUI or agent pane changed");
     assert_eq!(fs::read_to_string(receipt).unwrap(), expected);
+    assert_eq!(daemon_title(&daemon, &read_only.epoch, &id).await, fresh);
 }

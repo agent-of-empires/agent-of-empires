@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Pin } from "lucide-react";
 import { ContextMenu } from "../ContextMenu";
 import { StatusGlyph } from "../StatusGlyph";
@@ -7,30 +7,13 @@ import { useContextMenu } from "../useContextMenu";
 import { MARK_MEANING } from "../../lib/sidebarMarks";
 import { STATUS_DOT_CLASS } from "../../lib/session";
 
-const REDUCED_MOTION = "(prefers-reduced-motion: reduce)";
 const INTERACTIVE = 'a[href], button, input, select, textarea, [contenteditable], [tabindex]:not([tabindex="-1"])';
 
-function subscribeReducedMotion(onChange: () => void) {
-  const query = window.matchMedia?.(REDUCED_MOTION);
-  query?.addEventListener?.("change", onChange);
-  return () => query?.removeEventListener?.("change", onChange);
-}
-
-function prefersReducedMotion() {
-  return !!window.matchMedia?.(REDUCED_MOTION).matches;
-}
-
-function LegendGlyph({ row, animate }: { row: StatusLegendRow; animate: boolean }) {
+function LegendGlyph({ row }: { row: StatusLegendRow }) {
   // The fresh and Dormant rows draw Idle's glyph in their variant.
   const status = row.statuses[0] ?? "Idle";
   return (
-    <StatusGlyph
-      status={status}
-      createdAt={null}
-      fresh={row.variant === "fresh"}
-      dormant={row.variant === "dormant"}
-      animate={animate}
-    />
+    <StatusGlyph status={status} createdAt={null} fresh={row.variant === "fresh"} dormant={row.variant === "dormant"} />
   );
 }
 
@@ -65,7 +48,6 @@ export function SidebarLegend({
   const returnFocusTo = useRef(opener);
   const bodyRef = useRef<HTMLDivElement>(null);
   const { menu, menuRef, openMenu, closeMenu } = useContextMenu<{ x: number; y: number }>();
-  const reducedMotion = useSyncExternalStore(subscribeReducedMotion, prefersReducedMotion, () => false);
   const [initialAnchor] = useState(anchor);
   useEffect(() => openMenu(initialAnchor), [initialAnchor, openMenu]);
 
@@ -129,7 +111,7 @@ export function SidebarLegend({
                   key={row.label}
                   mark={
                     <span className={row.colorClass}>
-                      <LegendGlyph row={row} animate={!reducedMotion} />
+                      <LegendGlyph row={row} />
                     </span>
                   }
                   meaning={row}

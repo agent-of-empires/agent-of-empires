@@ -210,6 +210,7 @@ impl PromptTestSession {
             .unwrap()
             .finish_adopted_turn(outcome)
             .await
+            .expect("adopted turn ends without a missing login")
     }
 
     pub(super) async fn remote_message(&self, notification: serde_json::Value) {
@@ -475,6 +476,9 @@ pub(super) async fn run_connection_task<W, R>(
                                 shared.event_tx.clone(),
                                 pending,
                                 profile,
+                                shared.aoe.handled(),
+                                shared.aoe.is_proxied(),
+                                &shared.tool_presentations,
                                 shared.tool_context_cache.clone(),
                                 Some(guard),
                             )
@@ -734,7 +738,7 @@ async fn report_connection_error(
         let _ = tx.send(Err(err));
     } else if control_lost {
         // The supervisor decides between reattaching and reporting the loss.
-    } else if let Some(info) = rate_limit {
+    } else if let Some(info) = rate_limit.filter(|_| !shared.prompt_needs_auth(e)) {
         info!(
             target: "acp.protocol",
             session = %label,

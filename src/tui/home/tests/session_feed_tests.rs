@@ -1135,6 +1135,8 @@ fn restart_attachment_waits_for_its_receipt_and_lifecycle_generation() {
                 revision: 3
             },
             outcome: RestartOutcome {
+                prior_session_id: None,
+                resume_command: None,
                 lifecycle_generation: 5,
                 profile: receipt_profile.into(),
                 target: Some(TerminalTarget {
@@ -2756,7 +2758,7 @@ fn retained_serve_takeover_owns_keyboard_and_mouse_without_consuming_other_draft
     }
 }
 
-fn observed_legacy_tool(
+pub(super) fn observed_legacy_tool(
     identity: crate::session::LegacyToolIdentity,
 ) -> crate::session::LegacyToolObservation {
     crate::session::LegacyToolObservation {

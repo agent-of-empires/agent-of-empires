@@ -29,6 +29,7 @@ import { subagentSummaryId } from "./format";
 import { NAV_ITEM, onSidebarArrowKey } from "./keyboardNav";
 import { SessionActionsMenu, type SessionActionHandlers, type SessionMenuState } from "./SessionActions";
 import { useSessionRowModel } from "./useSessionRowModel";
+import type { SubagentGroup } from "./rowModel";
 import type { ClickModifiers, RowActivate, RowBulkApi, RowContextScope } from "./types";
 import { useLongPress } from "./useLongPress";
 import { isImeComposing } from "../../lib/ime";
@@ -36,6 +37,7 @@ import { isImeComposing } from "../../lib/ime";
 // A sibling row always navigates and never consults the group's selection.
 const NAVIGATE_ONLY: ClickModifiers = { metaKey: false, ctrlKey: false, shiftKey: false };
 const SINGLE_SCOPE: RowContextScope = { kind: "single" };
+const NO_SUBAGENT_GROUPS: SubagentGroup[] = [];
 
 export interface SessionRowProps extends SessionActionHandlers {
   /** Identity of this rendered row; a workspace split across buckets has one per bucket. */
@@ -63,6 +65,10 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
   const { model, setNotify } = useSessionRowModel(workspace, props.optimistic, isActive, props);
   const { label, sessionId, isDeleting, navigationSession } = model;
   const [expanded, setExpanded] = useState(false);
+  // A row down to one session has no toggle, so an `expanded` left from two sessions must not hide anything.
+  const shownExpanded = expanded && workspace.sessions.length > 1;
+  // Expanded, each session's own row lists its subagents.
+  const subagentGroups = shownExpanded ? NO_SUBAGENT_GROUPS : model.subagentGroups;
   const siblingBulkApi = useMemo<RowBulkApi>(() => ({ ...bulkApi, prepareScope: () => SINGLE_SCOPE }), [bulkApi]);
   const activateSibling = useCallback<RowActivate>(
     (_siblingId, _e, siblingSessionId) => onActivate(workspace.id, NAVIGATE_ONLY, siblingSessionId),
@@ -235,7 +241,9 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
           aria-describedby={
             [
               glyphTip ? glyphTipId : null,
-              !compact && model.firstSession?.subagents?.length ? subagentSummaryId(model.firstSession.id) : null,
+              !compact && subagentGroups.length > 0 && model.firstSession
+                ? subagentSummaryId(model.firstSession.id)
+                : null,
             ]
               .filter(Boolean)
               .join(" ") || undefined
@@ -264,57 +272,61 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
           } ${sessionRowChromeClass(isActive, isSelected, waiting)} ${isDeleting ? "opacity-50 pointer-events-none" : ""} focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand-500`}
         >
           {isSelected && <span className="sr-only">Selected</span>}
-          <div className="flex items-center gap-2">
-            <Tooltip
-              text={tooltip.text}
-              detail={
-                // The attention hint lost its `title`; the tooltip is where a mouse user reads it. Waiting
-                // and Error already say it in the glyph's meaning, so only other attention adds a line.
-                [
-                  errorLine,
-                  // `needsAttention`, not `attention`: an unread glyph can stand in for the attention one,
-                  // and the reason still has to show.
-                  model.needsAttention && model.status !== "Waiting" && model.status !== "Error"
-                    ? model.attentionHint.charAt(0).toUpperCase() + model.attentionHint.slice(1)
-                    : null,
-                  glyphTip === "focus" ? "Press Enter to open" : null,
-                ]
-                  .filter(Boolean)
-                  .join(" \u00b7 ") || undefined
-              }
-              id={glyphTipId}
-              open={glyphTip !== null}
-              // A recorded error's first line can be a long path or token.
-              multiline={errorLine !== null}
-              bubbleClassName={errorLine !== null ? "break-words" : ""}
-            >
-              <span
-                className={`text-sm shrink-0 leading-none font-mono ${model.showUnreadGlyph ? "text-status-unread font-semibold" : model.textClass} ${
-                  attention ? "motion-safe:animate-pulse font-semibold" : ""
-                }`}
-                data-attention={attention ? "true" : undefined}
-                data-testid="sidebar-status-glyph"
-                aria-label={attention && !statusWaiting ? `${model.status} · ${model.attentionHint}` : undefined}
-                aria-hidden={statusWaiting || undefined}
-                aria-describedby={errorLine ? errorLineId : undefined}
-                // Only a mouse hover opens it; a tap fires emulated mouse events and must not.
-                onPointerEnter={(e) => e.pointerType === "mouse" && setGlyphTip((tip) => tip ?? "hover")}
-                onPointerLeave={() => setGlyphTip((tip) => (tip === "hover" ? null : tip))}
+          <div className="flex items-start gap-2">
+            {/* One title line high (the zero-width ::before takes the title's font), so the glyph stays beside the
+                title however many lines the row grows below it. */}
+            <span className="flex shrink-0 items-center self-start text-[17px] md:text-body before:content-['\200b']">
+              <Tooltip
+                text={tooltip.text}
+                detail={
+                  // The attention hint lost its `title`; the tooltip is where a mouse user reads it. Waiting
+                  // and Error already say it in the glyph's meaning, so only other attention adds a line.
+                  [
+                    errorLine,
+                    // `needsAttention`, not `attention`: an unread glyph can stand in for the attention one,
+                    // and the reason still has to show.
+                    model.needsAttention && model.status !== "Waiting" && model.status !== "Error"
+                      ? model.attentionHint.charAt(0).toUpperCase() + model.attentionHint.slice(1)
+                      : null,
+                    glyphTip === "focus" ? "Press Enter to open" : null,
+                  ]
+                    .filter(Boolean)
+                    .join(" \u00b7 ") || undefined
+                }
+                id={glyphTipId}
+                open={glyphTip !== null}
+                // A recorded error's first line can be a long path or token.
+                multiline={errorLine !== null}
+                bubbleClassName={errorLine !== null ? "break-words" : ""}
               >
-                {model.showUnreadGlyph ? (
-                  <span aria-label="Unread" data-testid="sidebar-unread-dot">
-                    ●
-                  </span>
-                ) : (
-                  <StatusGlyph
-                    status={model.status}
-                    createdAt={model.createdAt}
-                    idleEnteredAt={model.idleEnteredAt}
-                    dormant={model.dormant}
-                  />
-                )}
-              </span>
-            </Tooltip>
+                <span
+                  className={`text-sm shrink-0 leading-none font-mono ${model.showUnreadGlyph ? "text-status-unread font-semibold" : model.textClass} ${
+                    attention ? "motion-safe:animate-pulse font-semibold" : ""
+                  }`}
+                  data-attention={attention ? "true" : undefined}
+                  data-testid="sidebar-status-glyph"
+                  aria-label={attention && !statusWaiting ? `${model.status} · ${model.attentionHint}` : undefined}
+                  aria-hidden={statusWaiting || undefined}
+                  aria-describedby={errorLine ? errorLineId : undefined}
+                  // Only a mouse hover opens it; a tap fires emulated mouse events and must not.
+                  onPointerEnter={(e) => e.pointerType === "mouse" && setGlyphTip((tip) => tip ?? "hover")}
+                  onPointerLeave={() => setGlyphTip((tip) => (tip === "hover" ? null : tip))}
+                >
+                  {model.showUnreadGlyph ? (
+                    <span aria-label="Unread" data-testid="sidebar-unread-dot">
+                      ●
+                    </span>
+                  ) : (
+                    <StatusGlyph
+                      status={model.status}
+                      createdAt={model.createdAt}
+                      idleEnteredAt={model.idleEnteredAt}
+                      dormant={model.dormant}
+                    />
+                  )}
+                </span>
+              </Tooltip>
+            </span>
             {errorLine && (
               <span id={errorLineId} hidden>
                 {errorLine}
@@ -356,7 +368,7 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
                   {phoneStatusLine}
                 </span>
               )}
-              {!compact && <RowSubRows first={model.firstSession} />}
+              {!compact && <RowSubRows first={model.firstSession} subagentGroups={subagentGroups} />}
             </div>
           </div>
         </a>
@@ -398,7 +410,7 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
         onRename={startRename}
         bulkApi={bulkApi}
       />
-      {expanded && !compact && workspace.sessions.length > 1 && (
+      {shownExpanded && !compact && (
         // The guide line is what reads as "these rows belong to the header above"; indentation
         // alone is too subtle a shift to carry that on its own.
         <div className="ml-4 border-l border-surface-700/50" data-testid="sidebar-expanded-sessions">

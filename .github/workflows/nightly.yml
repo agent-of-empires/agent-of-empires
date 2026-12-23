@@ -102,7 +102,7 @@ jobs:
           ref: ${{ needs.prepare.outputs.sha }}
           persist-credentials: false
       - uses: $/.github/actions/rust-toolchain
-      - uses: taiki-e/install-action@v2.90.11
+      - uses: taiki-e/install-action@v2.91.1
         with:
           tool: cargo-nextest
       - name: Install tmux
@@ -171,7 +171,7 @@ jobs:
           cat release-notes.md
 
       - name: Create prerelease
-        uses: softprops/action-gh-release@v3.0.5
+        uses: softprops/action-gh-release@v3.0.6
         with:
           tag_name: ${{ needs.prepare.outputs.tag }}
           target_commitish: ${{ needs.prepare.outputs.sha }}
@@ -215,7 +215,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: $/.github/actions/rust-toolchain
-      - uses: taiki-e/install-action@v2.90.11
+      - uses: taiki-e/install-action@v2.91.1
         with:
           tool: cargo-nextest
       - name: Install runtime test prerequisites
@@ -257,7 +257,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: $/.github/actions/rust-toolchain
-      - uses: taiki-e/install-action@v2.90.11
+      - uses: taiki-e/install-action@v2.91.1
         with:
           tool: cargo-nextest
       - name: Cache tmux ${{ matrix.tmux }}

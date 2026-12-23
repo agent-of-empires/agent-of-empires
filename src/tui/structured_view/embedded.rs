@@ -796,6 +796,7 @@ mod retained_tests {
                         started_at: at,
                         parent_tool_call_id: None,
                         memory_recall: None,
+                        tool_presentation: None,
                         diffs: vec![DiffPreview {
                             path: original.join("src/test.rs").to_string_lossy().into_owned(),
                             old_text: Some("before".into()),
@@ -992,6 +993,7 @@ mod retained_tests {
                     started_at: at,
                     parent_tool_call_id: None,
                     memory_recall: None,
+                    tool_presentation: None,
                     diffs: vec![DiffPreview {
                         path: "/repo/src/test.rs".into(),
                         old_text: Some("before".into()),
@@ -1124,6 +1126,7 @@ mod retained_tests {
                             started_at: at,
                             parent_tool_call_id: None,
                             memory_recall: None,
+                            tool_presentation: None,
                             diffs: if kind == "edit" {
                                 vec![crate::acp::state::DiffPreview {
                                     path: "/tmp/retained.txt".into(),
@@ -1441,6 +1444,7 @@ mod retained_tests {
                                 started_at: crate::time::Timestamp::now(),
                                 parent_tool_call_id: None,
                                 memory_recall: None,
+                                tool_presentation: None,
                                 diffs: Vec::new(),
                             },
                         },
@@ -1534,6 +1538,7 @@ mod retained_tests {
                             started_at: crate::time::Timestamp::now(),
                             parent_tool_call_id: None,
                             memory_recall: None,
+                            tool_presentation: None,
                             diffs: Vec::new(),
                         },
                     },

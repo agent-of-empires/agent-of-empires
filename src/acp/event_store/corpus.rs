@@ -68,6 +68,7 @@ variant_names!(
     PromptCapabilities,
     UserDiffCommentsPrompt,
     PromptRejected,
+    PromptHandoffFailed,
     AcpSessionAssigned,
     SessionContextReset,
     WakeupScheduled,

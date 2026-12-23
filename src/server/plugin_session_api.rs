@@ -1282,6 +1282,7 @@ fn transcript_events(req: &TranscriptAppendRequest) -> Vec<Event> {
                         started_at: now,
                         parent_tool_call_id: None,
                         memory_recall: None,
+                        tool_presentation: None,
                         diffs: Vec::new(),
                     },
                 });

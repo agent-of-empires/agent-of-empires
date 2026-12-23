@@ -536,6 +536,7 @@ async fn sandbox_lifecycle_waits_past_the_default_rpc_deadline() {
                             tool_name: "shell".into(),
                             size: None,
                             adoption: None,
+                            only_if_running: false,
                         },
                         "epoch-1",
                     )
@@ -773,7 +774,7 @@ async fn committed_mutation_errors_require_finite_code_and_matching_cursor() {
                 response,
                 false,
                 Some(&HeaderValue::from_static("epoch-1")),
-                false,
+                ErrorDetails::Default,
             )
             .await
             .unwrap_err();

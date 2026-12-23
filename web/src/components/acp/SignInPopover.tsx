@@ -7,14 +7,13 @@ import { dispatchFocusTerminal } from "../../lib/terminalFocus";
 import type { ShellMode } from "../PairedTerminal";
 import { Spinner } from "../Dialog";
 import { useOutsideDismiss } from "../useOutsideDismiss";
+import { useAgentProfile } from "../../lib/agentProfileContext";
 import { signInSteps } from "./signInSteps";
 import { useCopy } from "./useCopy";
 
 /** What the sign-in popover needs from the Structured view it sits in. */
 export interface SignInContext {
   sessionId: string;
-  /** Registry key of the Agent; picks its steps. */
-  agent: string | null | undefined;
   agentName: string;
   sandboxed: boolean;
   /** Omitted where the paired terminal can't be used. */
@@ -109,7 +108,7 @@ export function SignInButton({
         aria-controls={open ? popoverId : undefined}
         aria-describedby={descriptionId}
         onClick={() => (open ? leave() : setOpenedByUser(true))}
-        className="inline-flex min-h-8 max-w-[12rem] items-center gap-1 rounded-md border border-status-error/50 px-2 text-[11px] md:text-meta text-status-error-text transition-colors hover:bg-surface-800"
+        className="inline-flex min-h-8 max-w-[12rem] items-center gap-1 rounded-md border border-status-error/50 px-2 text-[11px] md:text-meta text-status-error-text transition-colors hover:bg-surface-800 pointer-coarse:min-h-11"
       >
         <ShieldAlert className="size-3 shrink-0" aria-hidden />
         <span className="truncate">{label}</span>
@@ -152,7 +151,7 @@ function SignInPanel({
   const headingId = useId();
   const name = signIn?.agentName ?? "The Agent";
   const sandboxed = signIn?.sandboxed ?? false;
-  const steps = signInSteps(signIn?.agent, name, sandboxed);
+  const steps = signInSteps(useAgentProfile().sign_in, name, sandboxed);
   const [copied, copy] = useCopy();
   const [restart, setRestart] = useState<{ state: "idle" | "restarting" | "failed"; message?: string }>({
     state: "idle",

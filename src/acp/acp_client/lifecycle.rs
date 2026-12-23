@@ -1,6 +1,7 @@
 //! Classifies agent updates into the turn-level facts the watchdogs act on.
 
 use crate::acp::agent_profiles;
+use crate::acp::aoe_meta::{Handled, Primitive};
 use crate::acp::state::Event;
 use agent_client_protocol::v1::schema::{
     CompactionStatus, ContentBlock, SessionUpdate, ToolCallContent, ToolCallStatus,
@@ -331,13 +332,15 @@ pub(super) fn detect_off_protocol_work_completed(
 /// Wake signal from a non-failed `ScheduleWakeup` tool update. The initial
 /// `ToolCall` is excluded because the tool may still fail; `InProgress` is
 /// accepted because the adapter strips `raw_input` from `Completed`.
-/// `restored_title` names an update that arrived without a title.
+/// `restored_title` names an update that arrived without a title. A proxy that
+/// handles `wakeup` covers the pending window with a lease instead.
 pub(super) fn wakeup_lifecycle_signal_from_update(
     update: &SessionUpdate,
     restored_title: Option<&str>,
     profile: &agent_profiles::AgentProfile,
+    handled: Handled,
 ) -> Option<LifecycleSignal> {
-    if !profile.supports_wakeup_tools {
+    if !profile.supports_wakeup_tools || handled.contains(Primitive::Wakeup) {
         return None;
     }
     let SessionUpdate::ToolCallUpdate(u) = update else {

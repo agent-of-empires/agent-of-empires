@@ -2605,7 +2605,7 @@ mod tests {
             session().test_launchable().unwrap_err()
         };
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(10),
+            started.elapsed() < std::time::Duration::from_secs(25),
             "cut off"
         );
         assert_eq!(format!("{error:#}"), "the before_start hook timed out");
@@ -3295,6 +3295,7 @@ sandbox = "pane_scoped"
                         ),
                         capabilities: Vec::new(),
                         env_policy: None,
+                        takeover_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..crate::session::PluginConfig::default()

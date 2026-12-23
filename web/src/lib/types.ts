@@ -2,6 +2,11 @@ import type { OperationErrorEvidence, RateLimitInfo } from "./acpTypes";
 import type { AgentProfile } from "./agentProfile";
 import type { SchemaSettings } from "./generated/settingsKeys";
 
+/** No other failover pool account is free. `next_free` is absent when no reset is known. */
+export interface PoolExhausted {
+  next_free?: { account: string; free_at: string };
+}
+
 export interface AuxiliaryObservation {
   target: { kind: "host"; index: number } | { kind: "container"; index: number } | { kind: "tool"; tool_name: string };
   state: "absent" | "alive" | "dead" | "unknown";
@@ -102,7 +107,7 @@ export interface SessionResponse {
   ignored_at?: string | null;
   /** When the Session itself was hidden. */
   hidden_at?: string | null;
-  /** Listed in the Hidden section, by `hidden_at` or by `hidden_group`. Placement only. */
+  /** Listed in the Hidden section, by `hidden_at` or by `hidden_group`; such a Session needs you nowhere and stays quiet. */
   hidden?: boolean;
   /** The topmost hidden Group above the Session, which hides it with the Group. */
   hidden_group?: string | null;
@@ -142,6 +147,8 @@ export interface SessionResponse {
   rate_limit_auto_resume?: boolean;
   /** Account tool name the daemon is about to fail this parked session over to; absent when none. */
   rate_limit_failover_to?: string;
+  /** Set while no other pool account is free. */
+  rate_limit_pool_exhausted?: PoolExhausted;
   /** Messages on the Daemon's queue; absent when none. */
   queued_count?: number;
   /** What the Daemon's queue waits on, as a prompt sent now would be told. Only the list sets it. */
@@ -507,6 +514,8 @@ export interface ProjectInfo {
 }
 
 export interface DockerStatusResponse {
+  /** Whether the runtime's command is there; null when the check could not tell, absent from an older Daemon. */
+  installed?: boolean | null;
   available: boolean;
   runtime: string | null;
   /** The configured runtime's display name ("Apple Container"), also when it is down. */
@@ -641,10 +650,11 @@ export type QueueReasonWire = "turn_active" | "cancelling" | "compacting" | "wor
 
 // Settings schema mirrors `crate::session::config::settings_schema` (`GET /api/settings/schema`).
 
-/** `value` is written to disk; `label` is shown. */
+/** `value` is written to disk; `label` is shown; `description` says what the option does. */
 export interface SettingsSelectOption {
   value: string;
   label: string;
+  description?: string;
 }
 
 export type SettingsWidget =

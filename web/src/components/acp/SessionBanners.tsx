@@ -285,7 +285,9 @@ function ChipBanner({
 function InteractionErrorBanner({ message, onDismiss }: { message: string; onDismiss: () => void }) {
   return (
     <WarningStrip title="Action did not complete" onDismiss={onDismiss}>
-      <span className="block">{message}</span>
+      <span className="block" data-testid="interaction-error">
+        {message}
+      </span>
     </WarningStrip>
   );
 }

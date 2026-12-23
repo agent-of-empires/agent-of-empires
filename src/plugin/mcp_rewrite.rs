@@ -32,6 +32,17 @@ pub struct RewriteHook {
     pub serves: bool,
 }
 
+pub(super) fn declares_rewrite(manifest: &PluginManifest) -> bool {
+    manifest
+        .capabilities
+        .iter()
+        .any(|c| c.as_str() == "mcp.rewrite")
+        && manifest
+            .hooks
+            .as_ref()
+            .is_some_and(|hooks| hooks.mcp_rewrite.is_some())
+}
+
 /// Plugins hooked for this session kind, by ascending `order` then plugin id, so chaining is deterministic.
 pub fn hooks_for<'a>(
     manifests: impl Iterator<Item = (&'a PluginManifest, &'a str)>,
@@ -225,6 +236,14 @@ impl McpRewriter for PluginMcpRewriter {
     ) -> RewriteFuture<'a> {
         Box::pin(async move {
             let registry = crate::plugin::registry();
+            if ctx.sandboxed() {
+                if let Some(plugin) = registry.paused_sandbox_rewriter() {
+                    return Err(RewriteError {
+                        plugin: plugin.to_owned(),
+                        cause: "sandbox MCP filtering is paused until takeover reapproval".into(),
+                    });
+                }
+            }
             let hooks = hooks_for(
                 registry
                     .active()
@@ -482,6 +501,60 @@ mod tests {
             ignores_mcp_servers: false,
             toggles: Default::default(),
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_paused_takeover_does_not_drop_sandbox_mcp_filtering() {
+        const ID: &str = "aoe.sandbox-filter";
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let manifest = r#"
+id = "aoe.sandbox-filter"
+name = "Sandbox filter"
+version = "1.0.0"
+api_version = 55
+capabilities = ["runtime.worker", "mcp.rewrite"]
+[runtime]
+kind = "command"
+command = ["bin/filter"]
+[hooks.mcp_rewrite]
+applies_to = "sandbox"
+[[agent_integrations]]
+tool = "antigravity"
+command = "agy-next"
+[agent_integrations.launch]
+"#;
+        crate::session::test_support::install_agent_plugin(ID, manifest);
+        assert!(crate::plugin::registry().get(ID).unwrap().active());
+        crate::session::update_config(|config| {
+            config
+                .plugins
+                .get_mut(ID)
+                .unwrap()
+                .grant
+                .as_mut()
+                .unwrap()
+                .takeover_policy = None;
+        })
+        .unwrap();
+        crate::plugin::reload_registry();
+
+        let rewriter: Arc<dyn McpRewriter> = Arc::new(PluginMcpRewriter::new(None));
+        let rewrite = |ctx| {
+            crate::acp::mcp_rewrite::rewrite_servers_with(
+                Some(rewriter.clone()),
+                ctx,
+                vec![stdio("before")],
+            )
+        };
+        let sandbox = ctx();
+        let host = McpRewriteContext {
+            sandbox: None,
+            ..ctx()
+        };
+        assert!(rewrite(&sandbox).await.servers.is_empty());
+        assert_eq!(rewrite(&host).await.servers, vec![stdio("before")]);
     }
 
     fn stdio(name: &str) -> ProjectMcpServer {

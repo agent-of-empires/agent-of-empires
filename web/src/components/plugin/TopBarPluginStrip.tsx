@@ -46,7 +46,7 @@ type Item = { key: string; page: PluginPage; entry?: never } | { key: string; en
  *  them moves, from the end, into a "+N" chip's popover. */
 export function TopBarPluginStrip({ floating, sidebarVisible }: { floating: boolean; sidebarVisible: boolean }) {
   const { pathname } = useLocation();
-  // A phone's session drawer lists the pages, leaving its floating header to the badges.
+  // A phone's session drawer lists the pages, leaving its header to the badges.
   const allPages = headerPages(usePluginPages(), sidebarVisible);
   const pages = floating ? [] : allPages;
   const uiEntries = usePluginUiEntries();

@@ -743,6 +743,7 @@ pub mod test_daemon {
                 cli_no_sandbox: false,
                 cli_terminal_stop: false,
                 cli_terminal_start: false,
+                cli_terminal_restart_all: false,
                 epoch: "epoch".into(),
                 namespace: "ns".into(),
                 tmux_socket: None,

@@ -508,7 +508,7 @@ Manage session lifecycle (start, stop, attach, etc.)
 * `unsnooze` — Wake a snoozed session immediately
 * `pin` — Pin a session to the top of its header in the session list and the web dashboard, under every sort, with the sessions sharing its worktree. Pinning cancels archive, ignore and snooze; archiving, ignoring or snoozing it clears the pin
 * `unpin` — Unpin a session
-* `hide` — Hide a session: move it to the Hidden section of the session list. It keeps running, notifying and taking sends, and using it does not unhide it. Hiding clears the pin; pinning clears the session's own hide, not its group's
+* `hide` — Hide a session: move it to the Hidden section of the session list. It keeps running and taking sends but goes quiet, and using it does not unhide it. Hiding clears the pin; pinning clears the session's own hide, not its group's
 * `unhide` — Unhide a session. One in a hidden group stays hidden until the group is unhidden
 * `archive` — Archive a session: move it to the Archived section and tear down its tmux sessions. Worktree, branch, container preserved. `--no-kill` skips tmux teardown. See #1868
 * `unarchive` — Unarchive a session, returning it to its place in the list
@@ -806,7 +806,7 @@ Unpin a session
 
 ## `aoe session hide`
 
-Hide a session: move it to the Hidden section of the session list. It keeps running, notifying and taking sends, and using it does not unhide it. Hiding clears the pin; pinning clears the session's own hide, not its group's
+Hide a session: move it to the Hidden section of the session list. It keeps running and taking sends but goes quiet, and using it does not unhide it. Hiding clears the pin; pinning clears the session's own hide, not its group's
 
 **Usage:** `aoe session hide <IDENTIFIER>`
 
@@ -917,7 +917,7 @@ Manage groups for organizing sessions
 * `create` — Create a new group
 * `delete` — Delete a group
 * `move` — Move session to group
-* `hide` — Hide a group: it and every session in it, later ones included, move to the Hidden section and keep running, notifying and taking sends
+* `hide` — Hide a group: it and every session in it, later ones included, move to the Hidden section and keep running and taking sends but go quiet
 * `unhide` — Unhide a group
 
 
@@ -981,7 +981,7 @@ Move session to group
 
 ## `aoe group hide`
 
-Hide a group: it and every session in it, later ones included, move to the Hidden section and keep running, notifying and taking sends
+Hide a group: it and every session in it, later ones included, move to the Hidden section and keep running and taking sends but go quiet
 
 **Usage:** `aoe group hide <NAME>`
 

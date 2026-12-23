@@ -4,6 +4,9 @@ import { cleanup, fireEvent, render, waitFor, within } from "@testing-library/re
 
 import type { AgentInstallInfo } from "../../../lib/api";
 import type { AcpWorkerState } from "../../../lib/types";
+import { AgentProfileProvider } from "../../../lib/agentProfileContext";
+import type { AgentProfile } from "../../../lib/agentProfile";
+import { CLAUDE_PROFILE, CODEX_PROFILE, makeAgentProfile } from "../../../lib/__tests__/agentProfileFixtures";
 import { StartupErrorBanner } from "../StartupErrorBanner";
 
 const writeClipboard = vi.fn();
@@ -68,7 +71,9 @@ function renderBanner({
   restartEpoch = 0,
   onRetryStarted,
   onRetryFailed,
+  profile = CLAUDE_PROFILE,
 }: {
+  profile?: AgentProfile;
   message?: string;
   onSwitchToTerminal?: () => void;
   switchable?: boolean;
@@ -80,17 +85,19 @@ function renderBanner({
   onRetryFailed?: (epoch: number, detail: string) => void;
 } = {}) {
   return render(
-    <StartupErrorBanner
-      sessionId="s-1"
-      message={message}
-      acpWorkerState={acpWorkerState}
-      retriedError={retriedError}
-      restartFailed={restartFailed}
-      restartEpoch={restartEpoch}
-      onRetryStarted={onRetryStarted}
-      onRetryFailed={onRetryFailed}
-      onSwitchToTerminal={switchable ? onSwitchToTerminal : undefined}
-    />,
+    <AgentProfileProvider profile={profile}>
+      <StartupErrorBanner
+        sessionId="s-1"
+        message={message}
+        acpWorkerState={acpWorkerState}
+        retriedError={retriedError}
+        restartFailed={restartFailed}
+        restartEpoch={restartEpoch}
+        onRetryStarted={onRetryStarted}
+        onRetryFailed={onRetryFailed}
+        onSwitchToTerminal={switchable ? onSwitchToTerminal : undefined}
+      />
+    </AgentProfileProvider>,
   );
 }
 const buttons = (container: HTMLElement) =>
@@ -106,6 +113,7 @@ describe("StartupErrorBanner layout", () => {
   it.each<{
     label: string;
     info: AgentInstallInfo | null;
+    profile?: AgentProfile;
     message?: string;
     switchable?: boolean;
     headline: string;
@@ -202,7 +210,7 @@ describe("StartupErrorBanner layout", () => {
       message: NATIVE_BINARY_MSG,
       headline: "Claude couldn't start in Structured view",
       command: null,
-      texts: ["Architecture mismatch", "dynamic loader", "bind-mounted into a container"],
+      texts: ["architecture mismatch", "dynamic loader", "bind-mounted into a container", "the troubleshooting guide"],
       absent: ["aoe acp doctor --fix", "links AoE to"],
       actions: ["Retry", "Use Terminal view"],
     },
@@ -212,8 +220,24 @@ describe("StartupErrorBanner layout", () => {
       message: "Agent connection failed: native binary failed to launch",
       headline: "Claude couldn't start in Structured view",
       command: null,
-      texts: ["Architecture mismatch"],
+      texts: ["architecture mismatch"],
       absent: ["aoe acp doctor --fix", "links AoE to"],
+      actions: ["Retry", "Use Terminal view"],
+    },
+    {
+      label: "another agent's own hint matches ignoring case, with no docs link",
+      info: opencode,
+      profile: makeAgentProfile({
+        key: "opencode",
+        startup_error_hints: [
+          { match: "LICENSE EXPIRED", title: "License expired", body: "Renew it.", docs_url: null },
+        ],
+      }),
+      message: "agent spawn failed: license expired",
+      headline: "OpenCode couldn't start in Structured view",
+      command: null,
+      texts: ["License expired Renew it."],
+      absent: ["the troubleshooting guide", "architecture mismatch"],
       actions: ["Retry", "Use Terminal view"],
     },
     {
@@ -226,9 +250,9 @@ describe("StartupErrorBanner layout", () => {
       absent: [],
       actions: ["Retry"],
     },
-  ])("$label", async ({ info, message, switchable = true, headline, command, texts, absent, actions }) => {
+  ])("$label", async ({ info, profile, message, switchable = true, headline, command, texts, absent, actions }) => {
     const spy = stubApi({ info: info ? json(info) : json("boom", 500) });
-    const { container, findByText, queryByTestId, getByRole } = renderBanner({ message, switchable });
+    const { container, findByText, queryByTestId, getByRole } = renderBanner({ message, switchable, profile });
     await waitFor(() => expect(calls(spy, "/acp/install-info")).toBe(1));
     await findByText(headline);
     // Only the headline region announces; the actions and Details stay out of it.
@@ -257,9 +281,10 @@ describe("StartupErrorBanner cause", () => {
 });
 
 describe("StartupErrorBanner auth remediation", () => {
-  it.each<{ agent: string; info: AgentInstallInfo; present: string[]; absent: string[] }>([
+  it.each<{ agent: string; profile: AgentProfile; info: AgentInstallInfo; present: string[]; absent: string[] }>([
     {
       agent: "claude",
+      profile: CLAUDE_PROFILE,
       info: claude(),
       present: [
         "claude auth login",
@@ -270,12 +295,14 @@ describe("StartupErrorBanner auth remediation", () => {
     },
     {
       agent: "codex",
+      profile: CODEX_PROFILE,
       info: claude({ agent: "codex", display_name: "Codex" }),
       present: ["codex login", "OPENAI_API_KEY"],
       absent: ["claude auth login", "ANTHROPIC_API_KEY", "--device-auth"],
     },
     {
       agent: "codex",
+      profile: CODEX_PROFILE,
       info: claude({ agent: "codex", display_name: "Codex", sandboxed: true }),
       present: [
         "codex login --device-auth",
@@ -286,14 +313,15 @@ describe("StartupErrorBanner auth remediation", () => {
     },
     {
       agent: "opencode",
+      profile: makeAgentProfile({ key: "opencode" }),
       info: opencode,
       present: ["OpenCode isn't signed in", "Sign in to OpenCode"],
       absent: ["claude auth login", "codex login"],
     },
-  ])("names the $agent login step, not another agent's", async ({ agent, info, present, absent }) => {
+  ])("names the $agent login step, not another agent's", async ({ agent, profile, info, present, absent }) => {
     stubApi({ info: json(info) });
     const message = `Failed to start structured view agent "${agent}": authentication required`;
-    const { findByTestId } = renderBanner({ message });
+    const { findByTestId } = renderBanner({ message, profile });
     const banner = await findByTestId("startup-error-banner");
     await waitFor(() => {
       for (const text of present) expect(banner.textContent).toContain(text);

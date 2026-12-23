@@ -88,7 +88,7 @@ test.describe("Phone session stack", () => {
     await expect(page).toHaveURL(/\/session\/alpha$/);
     const pill = page.getByTestId("session-title-pill");
     await expect(pill).toContainText("Alpha");
-    await expect(pill).toContainText("shop");
+    await expect(pill).toContainText("feat/cart");
     await expect(drawer).toBeHidden();
 
     await menu.click();

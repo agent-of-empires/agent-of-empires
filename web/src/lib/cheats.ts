@@ -47,7 +47,7 @@ export const CHEATS: Record<string, Cheat> = {
   },
   aegis: {
     toast: "AEGIS on. Worktrees build instantly. (cargo still takes 4 min.)",
-    effect: { kind: "flash", color: "var(--color-status-waiting)" },
+    effect: { kind: "flash", color: "var(--color-status-warning)" },
   },
   "rock on": {
     toast: "+1000 stone. Spent it on rate limits.",

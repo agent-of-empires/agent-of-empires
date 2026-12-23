@@ -1,11 +1,12 @@
 import { useWebSettings } from "../hooks/useWebSettings";
-import { CARD, CAPTION } from "../lib/surfaces";
+import { CARD, CAPTION, ROWS } from "../lib/surfaces";
 import {
   MAX_PERSISTENT_TERMINALS,
   MIN_PERSISTENT_TERMINALS,
   normalizePersistentTerminalLimit,
 } from "../lib/persistentTerminals";
 import { FontSizeControl } from "./settings/FontSizeControl";
+import { NumberRow, ToggleRow } from "./settings/FormFields";
 import { MobileKeysSettings } from "./settings/MobileKeysSettings";
 
 export function TerminalSettings() {
@@ -16,118 +17,58 @@ export function TerminalSettings() {
     <div>
       <h3 className={CAPTION}>This browser</h3>
 
-      <div className={`${CARD} py-4 space-y-4`}>
-        <FontSizeControl
-          label="Mobile font size"
-          testIdPrefix="terminal-mobile-font-size"
-          value={settings.mobileFontSize}
-          onChange={(value) => update({ mobileFontSize: value })}
-          description="Font size for web terminal sessions on mobile devices, including tmux-backed sessions. Pinch the terminal with two fingers to zoom; the new size is saved here."
-        />
-
-        <FontSizeControl
-          label="Desktop font size"
-          testIdPrefix="terminal-desktop-font-size"
-          value={settings.desktopFontSize}
-          onChange={(value) => update({ desktopFontSize: value })}
-          description="Font size for web terminal sessions on desktop, including tmux-backed sessions. Hold Ctrl and scroll over the terminal (or pinch on a trackpad) to zoom; the new size is saved here."
-        />
-
-        <div>
-          <label className="flex items-center justify-between gap-3 cursor-pointer">
-            <div>
-              <div className="text-[13px] md:text-body text-text-secondary">Auto-open keyboard on mobile</div>
-              <p className="text-[11px] md:text-meta text-text-muted mt-1">
-                Open the soft keyboard when you select a session. Turn off for monitoring-first workflows.
-              </p>
-            </div>
-            <input
-              type="checkbox"
-              checked={settings.autoOpenKeyboard}
-              onChange={(e) => update({ autoOpenKeyboard: e.target.checked })}
-              className="accent-brand-600 w-4 h-4 shrink-0"
-            />
-          </label>
-        </div>
-
-        <div>
-          <div className="space-y-3">
-            <label className="flex items-center justify-between gap-3 cursor-pointer">
-              <div>
-                <div className="text-[13px] md:text-body text-text-secondary">
-                  Keep terminals alive{" "}
-                  <span className="font-mono text-[11px] md:text-meta text-text-muted">(Beta)</span>
-                </div>
-                <p className="text-[11px] md:text-meta text-text-muted mt-1">
-                  Keep recently viewed web terminals mounted for faster switching across many sessions. Uses more
-                  browser memory and keeps extra terminal connections open.
-                </p>
-              </div>
-              <input
-                type="checkbox"
-                checked={settings.persistentTerminals}
-                onChange={(e) => update({ persistentTerminals: e.target.checked })}
-                className="accent-brand-600 w-4 h-4 shrink-0"
-              />
-            </label>
-
-            {settings.persistentTerminals && (
-              <div>
-                <label className="block text-[13px] md:text-body text-text-secondary mb-2">
-                  Terminal keep-alive limit
-                </label>
-                <div className="flex items-center gap-3">
-                  <input
-                    type="range"
-                    min={MIN_PERSISTENT_TERMINALS}
-                    max={MAX_PERSISTENT_TERMINALS}
-                    step={1}
-                    value={maxPersistentTerminals}
-                    onChange={(e) =>
-                      update({
-                        maxPersistentTerminals: normalizePersistentTerminalLimit(Number(e.target.value)),
-                      })
-                    }
-                    className="flex-1 accent-brand-600 h-1.5"
-                  />
-                  <input
-                    type="number"
-                    min={MIN_PERSISTENT_TERMINALS}
-                    max={MAX_PERSISTENT_TERMINALS}
-                    step={1}
-                    value={maxPersistentTerminals}
-                    onChange={(e) =>
-                      update({
-                        maxPersistentTerminals: normalizePersistentTerminalLimit(Number(e.target.value)),
-                      })
-                    }
-                    className="bg-surface-800 border border-surface-700 rounded-md px-2 py-1 text-sm text-text-primary font-mono w-16 text-center"
-                  />
-                </div>
-                <p className="text-[11px] md:text-meta text-text-muted mt-1">
-                  Higher limits improve switching across large workspaces but keep more total terminal renderers,
-                  sockets, and tmux attachments alive.
-                </p>
-              </div>
-            )}
-          </div>
-        </div>
-
-        <label className="flex items-center justify-between gap-3 cursor-pointer">
-          <div>
-            <div className="text-[13px] md:text-body text-text-secondary">Scrollbar for full-screen apps</div>
-            <p className="text-[11px] md:text-meta text-text-muted mt-1">
-              Show scroll arrows and a drag handle beside agents that use the whole screen and take mouse input. Uses a
-              few terminal columns; hidden on touch devices.
-            </p>
-          </div>
-          <input
-            type="checkbox"
-            checked={settings.showForwardScrollbar}
-            onChange={(e) => update({ showForwardScrollbar: e.target.checked })}
-            className="accent-brand-600 w-4 h-4 shrink-0"
+      <div className={`${CARD} ${ROWS} overflow-hidden`}>
+        <div className="py-3">
+          <FontSizeControl
+            label="Mobile font size"
+            testIdPrefix="terminal-mobile-font-size"
+            value={settings.mobileFontSize}
+            onChange={(value) => update({ mobileFontSize: value })}
+            description="Font size for web terminal sessions on mobile devices, including tmux-backed sessions. Pinch the terminal with two fingers to zoom; the new size is saved here."
           />
-        </label>
+        </div>
+
+        <div className="py-3">
+          <FontSizeControl
+            label="Desktop font size"
+            testIdPrefix="terminal-desktop-font-size"
+            value={settings.desktopFontSize}
+            onChange={(value) => update({ desktopFontSize: value })}
+            description="Font size for web terminal sessions on desktop, including tmux-backed sessions. Hold Ctrl and scroll over the terminal (or pinch on a trackpad) to zoom; the new size is saved here."
+          />
+        </div>
+
+        <ToggleRow
+          label="Auto-open keyboard on mobile"
+          description="Open the soft keyboard when you select a session. Turn off for monitoring-first workflows."
+          checked={settings.autoOpenKeyboard}
+          onChange={(v) => update({ autoOpenKeyboard: v })}
+        />
+
+        <ToggleRow
+          label="Keep terminals alive (Beta)"
+          description="Keep recently viewed web terminals mounted for faster switching across many sessions. Uses more browser memory and keeps extra terminal connections open."
+          checked={settings.persistentTerminals}
+          onChange={(v) => update({ persistentTerminals: v })}
+        />
+
+        {settings.persistentTerminals && (
+          <NumberRow
+            label="Terminal keep-alive limit"
+            description="Higher limits improve switching across large workspaces but keep more total terminal renderers, sockets, and tmux attachments alive."
+            value={maxPersistentTerminals}
+            min={MIN_PERSISTENT_TERMINALS}
+            max={MAX_PERSISTENT_TERMINALS}
+            onChange={(v) => update({ maxPersistentTerminals: normalizePersistentTerminalLimit(v) })}
+          />
+        )}
+
+        <ToggleRow
+          label="Scrollbar for full-screen apps"
+          description="Show scroll arrows and a drag handle beside agents that use the whole screen and take mouse input. Uses a few terminal columns; hidden on touch devices."
+          checked={settings.showForwardScrollbar}
+          onChange={(v) => update({ showForwardScrollbar: v })}
+        />
 
         <MobileKeysSettings />
       </div>

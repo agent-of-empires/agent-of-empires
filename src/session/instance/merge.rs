@@ -134,6 +134,8 @@ impl Instance {
         self.sandbox_info = src.sandbox_info.clone();
         self.capture_started_at = src.capture_started_at;
         self.launch_executable = src.launch_executable.clone();
+        self.launched_startup_turns = src.launched_startup_turns.clone();
+        self.launch_declaration = src.launch_declaration.clone();
         self.sandbox_launch.clone_from(&src.sandbox_launch);
     }
 
@@ -788,6 +790,10 @@ mod tests {
         disk.idle_entered_at = None;
         disk.last_error.clear();
         disk.capture_started_at = floor(2_000_000);
+        disk.launch_declaration = Some(LaunchDeclaration {
+            plugin: "agent-of-empires.claude".into(),
+            command: "claude".into(),
+        });
         live.merge_post_start(&disk);
         assert_eq!(live.lifecycle_generation, 8);
         assert_eq!(live.status, Status::Stopped);
@@ -796,6 +802,7 @@ mod tests {
             (None, None)
         );
         assert_eq!(live.capture_started_at, floor(2_000_000));
+        assert_eq!(live.launch_declaration, disk.launch_declaration);
 
         let mut stored = inst();
         stored.archive();

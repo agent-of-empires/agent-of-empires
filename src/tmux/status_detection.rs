@@ -1,18 +1,56 @@
 //! Pane status detection: configured status rules, then agent manifests.
 
-use crate::session::Status;
+use crate::session::{Instance, Status};
 
 use super::detect::{
     CapturePolicy, Detection, Detector, HookObservation, Observation, ObservationKey,
 };
 use super::utils::strip_ansi;
 
-/// Configured rules for `(profile, tool)` outrank the built-in detector.
+/// How long a `running` hook write keeps its authority over a pane read by hand-written or
+/// declared rules.
+pub(crate) const LEGACY_RUNNING_HOOK_MAX_AGE: std::time::Duration =
+    std::time::Duration::from_secs(900);
+
+/// Configured rules for `(profile, tool)` outrank the built-in detector. `tool` alone cannot
+/// prove a plugin launched the pane, so a declaration never outranks core here; see
+/// [`detect_status_from_content_for`].
 pub fn detect_status_from_content_in(profile: &str, content: &str, tool: &str) -> Status {
+    detect_status_owned(profile, content, tool, None)
+}
+
+/// As [`detect_status_from_content_in`] for `instance`'s pane: the pane rules of the plugin
+/// that launched it outrank core's detector while that declaration stands (ADR 0008).
+pub fn detect_status_from_content_for(
+    instance: &Instance,
+    profile: &str,
+    content: &str,
+    tool: &str,
+) -> Status {
+    detect_status_owned(profile, content, tool, declared_owner(instance, tool))
+}
+
+/// The plugin whose declared rules read `instance`'s pane as `agent`, if any.
+fn declared_owner<'i>(instance: &'i Instance, agent: &str) -> Option<&'i str> {
+    if agent != instance.tool || !instance.declared_detection_wins() {
+        return None;
+    }
+    instance
+        .launch_declaration
+        .as_ref()
+        .map(|owner| owner.plugin.as_str())
+}
+
+fn detect_status_owned(profile: &str, content: &str, tool: &str, owner: Option<&str>) -> Status {
     // capture-pane runs with -e, so colors would split plain substring matches.
     let clean = strip_ansi(content);
     if let Some(status) = super::status_rules::detect(profile, tool, &clean) {
         return status;
+    }
+    if let Some(detection) =
+        owner.and_then(|plugin| super::detect::declared_detection(tool, Some(plugin), &clean))
+    {
+        return detection.status.unwrap_or(Status::Idle);
     }
     // A launch-only declaration hides the fallback from the agent list, but a
     // pane running that fallback still needs its detector: without it a Running
@@ -23,9 +61,11 @@ pub fn detect_status_from_content_in(profile: &str, content: &str, tool: &str) -
         // A plugin-declared agent has no registry row, so its own pane rules
         // are the only detector it has, and only while no custom command of that
         // name replaces the program they describe.
-        None if detector_applies(profile, tool) => super::detect::declared_detection(tool, &clean)
-            .and_then(|detection| detection.status)
-            .unwrap_or(Status::Idle),
+        None if detector_applies(profile, tool) => {
+            super::detect::declared_detection(tool, None, &clean)
+                .and_then(|detection| detection.status)
+                .unwrap_or(Status::Idle)
+        }
         None => Status::Idle,
     }
 }
@@ -54,6 +94,8 @@ pub struct DetectionPlan<'a> {
     detector: Option<&'static Detector>,
     /// Reads the mode line even when configured rules decide the status.
     mode_detector: &'static Detector,
+    /// A declaration's pane rules read the status, and the mode line stays core's.
+    owned: bool,
 }
 
 impl<'a> DetectionPlan<'a> {
@@ -68,7 +110,29 @@ impl<'a> DetectionPlan<'a> {
             rules_tool,
             detector: (!super::status_rules::has_rules(profile, rules_tool)).then_some(detector),
             mode_detector: detector,
+            owned: false,
         })
+    }
+
+    /// As [`Self::for_manifest`], except that the declared pane rules of the plugin that
+    /// launched `instance` read its status while that declaration stands (ADR 0008). The mode
+    /// line stays core's.
+    pub fn for_instance(
+        instance: &Instance,
+        profile: &'a str,
+        rules_tool: &'a str,
+        agent: &str,
+    ) -> Option<Self> {
+        let mut plan = Self::for_manifest(profile, rules_tool, agent)?;
+        if plan.detector.is_some() {
+            if let Some(declared) = declared_owner(instance, agent)
+                .and_then(|owner| super::detect::declared_detector_of(agent, owner))
+            {
+                plan.detector = Some(declared);
+                plan.owned = true;
+            }
+        }
+        Some(plan)
     }
 
     /// Configured rules carry no identity or age bound, so a verdict from them cannot be reused.
@@ -100,6 +164,38 @@ impl<'a> DetectionPlan<'a> {
         self.detector
             .into_iter()
             .flat_map(|detector| detector.hook_age_bounds())
+            .chain(self.owned.then_some(LEGACY_RUNNING_HOOK_MAX_AGE))
+    }
+
+    pub fn is_owned(&self) -> bool {
+        self.owned
+    }
+
+    /// For an owned plan, what core's detector reads from the `visible` rows for an input check:
+    /// a dialog it reads as waiting whatever the declared status or observation, or, when the
+    /// declared read is `idle`, its prompt-box or title rule under the captured `observation`
+    /// (ADR 0008).
+    pub fn owned_input_read(
+        &self,
+        visible: &str,
+        idle: bool,
+        observation: &Observation<'_>,
+    ) -> Option<(Status, &'static str)> {
+        if !self.owned {
+            return None;
+        }
+        let dialog = self
+            .mode_detector
+            .detect(visible, &Observation::new("", None, true));
+        if dialog.status == Some(Status::Waiting) {
+            return Some((Status::Waiting, dialog.rule));
+        }
+        if !idle {
+            return None;
+        }
+        let core = self.mode_detector.detect(visible, observation);
+        (core.status == Some(Status::Idle) && core.rule != Detection::idle_by_default().rule)
+            .then_some((Status::Idle, core.rule))
     }
 
     pub fn observation_key(&self, observation: &Observation<'_>) -> Option<ObservationKey> {
@@ -127,7 +223,31 @@ impl<'a> DetectionPlan<'a> {
                 mode: self.mode_detector.mode_label(clean),
                 ..Detection::idle_by_default()
             },
-            |detector| detector.detect(clean, observation),
+            |detector| {
+                let detection = detector.detect(clean, observation);
+                if !self.owned {
+                    return detection;
+                }
+                // A declaration carries no hook rule: a declared pane rule that matches decides,
+                // else the hook does, unless it is a `running` write older than the bound.
+                let matched = detection.rule != Detection::idle_by_default().rule;
+                let hook = observation.hook().filter(|hook| {
+                    !matched
+                        && (hook.status != Status::Running
+                            || hook.age.is_none_or(|age| age < LEGACY_RUNNING_HOOK_MAX_AGE))
+                });
+                let mode = self.mode_detector.mode_label(clean);
+                match hook {
+                    Some(hook) => Detection {
+                        status: Some(hook.status),
+                        visible: false,
+                        rule: "owned_hook",
+                        diagnostic: None,
+                        mode,
+                    },
+                    None => Detection { mode, ..detection },
+                }
+            },
         )
     }
 }

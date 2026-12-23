@@ -10,6 +10,7 @@ use agent_client_protocol::v1::schema::{
 };
 use serde::{Deserialize, Serialize};
 
+use super::aoe_meta;
 use super::approvals::Nonce;
 
 /// A pending or resolved elicitation.
@@ -375,13 +376,15 @@ fn titled_options(options: &[EnumOption]) -> Vec<ElicitationOption> {
             value: o.value.clone(),
             label: o.title.clone(),
             description: o.description.clone(),
-            preview: o
-                .meta
-                .as_ref()
-                .and_then(|m| m.get(OPTION_META_KEY))
-                .and_then(|d| d.get("preview"))
-                .and_then(|p| p.as_str())
-                .map(str::to_owned),
+            preview: aoe_meta::preview_for(&aoe_meta::option_previews([&o.meta]), &o.value)
+                .or_else(|| {
+                    o.meta
+                        .as_ref()
+                        .and_then(|m| m.get(OPTION_META_KEY))
+                        .and_then(|d| d.get("preview"))
+                        .and_then(|p| p.as_str())
+                        .map(str::to_owned)
+                }),
         })
         .collect()
 }
@@ -494,6 +497,17 @@ pub fn parse_elicitation(
             let mut questions = Vec::with_capacity(schema.properties.len());
             for (field_key, prop) in ordered_fields(&schema.properties) {
                 questions.push(parse_field(field_key, prop, required.contains(field_key))?);
+            }
+            // A request-level preview names a value, so it applies only when one option in
+            // the form has it, and never over that option's own preview.
+            for preview in aoe_meta::option_previews([&request.meta]) {
+                let mut matching = questions
+                    .iter_mut()
+                    .flat_map(|q| q.options.iter_mut())
+                    .filter(|o| o.value == preview.option_id);
+                if let (Some(option), None) = (matching.next(), matching.next()) {
+                    option.preview.get_or_insert(preview.markdown);
+                }
             }
             (
                 ElicitationKind::Form { questions },
@@ -928,6 +942,42 @@ mod tests {
         assert_eq!(descriptions(3), [None, None]);
         assert_eq!(questions(&e)[1].options[0].label, "Apple");
         assert_eq!(questions(&e)[2].options[0].label, "Yes");
+
+        // A request-level preview lands only on a value unique in the form, never over its own.
+        let schema = ElicitationSchema::new()
+            .property(
+                "question_0",
+                StringPropertySchema::new().one_of(vec![
+                    EnumOption::new("yes", "Yes"),
+                    EnumOption::new("ship", "Ship").meta(preview_meta("own")),
+                ]),
+                true,
+            )
+            .property(
+                "question_1",
+                StringPropertySchema::new().enum_values(vec!["yes".into(), "hold".into()]),
+                true,
+            );
+        for (option_id, want) in [
+            ("yes", [[None, Some("own")], [None, None]]),
+            ("hold", [[None, Some("own")], [None, Some("request")]]),
+            ("ship", [[None, Some("own")], [None, None]]),
+        ] {
+            let mut request = CreateElicitationRequest::new(
+                ElicitationFormMode::new(ElicitationSessionScope::new("sess-1"), schema.clone()),
+                "Pick one?",
+            );
+            request.meta = serde_json::json!({"aoe": {"v": 4, "key": "k",
+                "option_preview": {"option_id": option_id, "markdown": "request"}}})
+            .as_object()
+            .cloned();
+            let e = parse_elicitation(Nonce::new(), &request, Timestamp::now()).unwrap();
+            let got: Vec<Vec<Option<&str>>> = questions(&e)
+                .iter()
+                .map(|q| q.options.iter().map(|o| o.preview.as_deref()).collect())
+                .collect();
+            assert_eq!(got, want, "{option_id}");
+        }
 
         let e = parse(
             ElicitationSchema::new()

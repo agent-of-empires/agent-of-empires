@@ -30,6 +30,7 @@ pub(crate) struct NativeRuntime {
     epoch: String,
     namespace: String,
     tmux_socket: Option<String>,
+    pub(crate) restart_batch: Mutex<()>,
     snapshots: watch::Sender<Option<Arc<PublishedSnapshot>>>,
     /// Latest advisory creation progress. Only local-owner streams are sent
     /// it, so it stays a `watch` full-state value rather than a log.
@@ -165,6 +166,7 @@ impl NativeRuntime {
             epoch: uuid::Uuid::new_v4().to_string(),
             namespace,
             tmux_socket,
+            restart_batch: Mutex::new(()),
             snapshots: watch::channel(None).0,
             creation_progress: watch::channel(Arc::new(Vec::new())).0,
             sandbox_progress: watch::channel(Vec::new()).0,
@@ -180,6 +182,10 @@ impl NativeRuntime {
             boot_seeded: Default::default(),
             work,
         }
+    }
+
+    pub(crate) fn tmux_socket(&self) -> Option<&str> {
+        self.tmux_socket.as_deref()
     }
 
     pub(crate) async fn purge_namespace_lease(
@@ -504,6 +510,7 @@ impl NativeRuntime {
             cli_no_sandbox: true,
             cli_terminal_stop: true,
             cli_terminal_start: true,
+            cli_terminal_restart_all: true,
             epoch: self.epoch.clone(),
             namespace: self.namespace.clone(),
             tmux_socket: self.tmux_socket.clone(),
@@ -591,6 +598,14 @@ pub(crate) async fn session_mutation_response<T: serde::Serialize>(
     id: &str,
     outcome: Option<T>,
 ) -> Response {
+    session_mutation_response_with(state, id, |_| Ok(outcome)).await
+}
+
+pub(crate) async fn session_mutation_response_with<T: serde::Serialize>(
+    state: &Arc<AppState>,
+    id: &str,
+    outcome: impl FnOnce(&crate::daemon::SessionResponse) -> Result<Option<T>, Response>,
+) -> Response {
     #[derive(serde::Serialize)]
     struct Body<'a, T> {
         #[serde(flatten)]
@@ -598,8 +613,9 @@ pub(crate) async fn session_mutation_response<T: serde::Serialize>(
         #[serde(skip_serializing_if = "Option::is_none")]
         outcome: Option<T>,
     }
-    published_session_response(state, id, |session| {
-        Json(Body { session, outcome }).into_response()
+    published_session_response(state, id, |session| match outcome(session) {
+        Ok(outcome) => Json(Body { session, outcome }).into_response(),
+        Err(response) => response,
     })
     .await
 }

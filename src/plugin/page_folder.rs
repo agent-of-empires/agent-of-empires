@@ -11,6 +11,8 @@ use sha2::{Digest, Sha256};
 
 const MAX_FILES: usize = 2000;
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
+/// Bounds the walk, which also visits folders and files it does not serve.
+const MAX_ENTRIES: usize = 10_000;
 
 /// Part of every key, so nobody can compute one from a public plugin. Each Daemon has its own.
 static SECRET: LazyLock<[u8; 32]> = LazyLock::new(|| {
@@ -33,18 +35,33 @@ struct Listed {
 
 impl PageFolder {
     pub fn list(plugin_id: &str, dir: &Path, folder: &str) -> Result<Self> {
+        ensure!(
+            !folder
+                .split('/')
+                .any(|part| part.eq_ignore_ascii_case(".git")),
+            "it is in a .git folder"
+        );
         let root = dir.canonicalize()?.join(folder);
         ensure!(root.canonicalize()? == root, "it is a link");
         let mut files = BTreeMap::new();
         let mut bytes = 0;
+        let mut entries = 0;
         let mut unread = vec![root.clone()];
         while let Some(dir) = unread.pop() {
             for entry in std::fs::read_dir(&dir)? {
                 let entry = entry?;
+                entries += 1;
+                ensure!(
+                    entries <= MAX_ENTRIES,
+                    "it holds more than {MAX_ENTRIES} entries"
+                );
                 let path = entry.path();
                 let kind = entry.file_type()?;
                 if kind.is_dir() {
-                    unread.push(path);
+                    // The pin does not cover `.git`, and nothing there is part of a page.
+                    if !entry.file_name().eq_ignore_ascii_case(".git") {
+                        unread.push(path);
+                    }
                     continue;
                 }
                 let Some(name) = path.strip_prefix(&root)?.to_str() else {
@@ -137,6 +154,8 @@ mod tests {
         write("dist/a.js", "a");
         write("dist/parts/b.css", "b");
         write("dist/page.html", "html");
+        std::fs::create_dir_all(dir.join("dist/.git")).unwrap();
+        write("dist/.git/hook.js", "hook");
         let link = |name: &str| {
             std::os::unix::fs::symlink(dir.join("secret.js"), dir.join(name)).unwrap();
         };
@@ -158,6 +177,7 @@ mod tests {
             "late-link.js",
             "before.js",
             "page.html",
+            ".git/hook.js",
             "../secret.js",
             "parts/../a.js",
             "/etc/passwd",
@@ -176,5 +196,22 @@ mod tests {
         assert!(folder.read("parts/b.css").is_none(), "a link in its place");
         std::os::unix::fs::symlink(dir.join("dist"), dir.join("alias")).unwrap();
         assert!(PageFolder::list("acme.board", &dir, "alias").is_err());
+        std::fs::create_dir_all(dir.join("dist/.GIT")).unwrap();
+        write("dist/.GIT/a.js", "a");
+        assert!(PageFolder::list("acme.board", &dir, "dist/.GIT").is_err());
+    }
+
+    #[test]
+    fn a_folder_with_too_many_entries_is_refused_even_unserved() {
+        let plugin = tempfile::tempdir().unwrap();
+        let dir = plugin.path().canonicalize().unwrap();
+        std::fs::create_dir_all(dir.join("dist/node_modules")).unwrap();
+        std::fs::write(dir.join("dist/a.js"), "a").unwrap();
+        assert!(PageFolder::list("acme.board", &dir, "dist").is_ok());
+        for i in 0..MAX_ENTRIES {
+            std::fs::write(dir.join(format!("dist/node_modules/{i}.txt")), "").unwrap();
+        }
+        let error = PageFolder::list("acme.board", &dir, "dist").err().unwrap();
+        assert!(error.to_string().contains("entries"), "{error:#}");
     }
 }

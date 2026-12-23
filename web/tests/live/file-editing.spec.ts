@@ -35,7 +35,7 @@ async function enableEditing(page: Page, serve: ServeHandle) {
       response.request().method() === "PATCH" &&
       JSON.parse(response.request().postDataJSON()["aoe-web-settings"] ?? "{}").fileEditing === true,
   );
-  await page.getByRole("checkbox", { name: "Edit project files" }).check();
+  await page.getByRole("switch", { name: "Edit project files" }).click();
   await persisted;
   await page.getByRole("banner").getByRole("button", { name: /Back/ }).click();
   await expect(page).toHaveURL(`${serve.baseUrl}/`);

@@ -1,4 +1,5 @@
 import type { AcpState, ActivityRow } from "../../lib/acpTypes";
+import type { SignIn } from "../../lib/agentProfile";
 
 const PROMPT_KINDS: ReadonlyArray<ActivityRow["kind"]> = ["user_prompt", "user_diff_comments"];
 /** Rows the Daemon or AoE adds around a turn; none of them is the Agent's answer. */
@@ -15,26 +16,25 @@ export function unansweredPromptId(
   if (state.turnActive || state.startupError !== null || state.queuedPrompts.length > 0) return null;
   const last = state.activity.findLast((row) => !NOT_AN_ANSWER.includes(row.kind));
   if (!last || !PROMPT_KINDS.includes(last.kind)) return null;
-  // A refused send is marked on its optimistic row, also once its server row is there.
+  // A refused send is marked on its optimistic row, or by the Daemon on its server row.
+  if (last.notSent) return null;
   return state.optimisticRows.some((row) => row.id === last.id && row.notSent) ? null : last.id;
 }
 
 /** How an Agent signs in, shared by the startup error banner and the composer's sign-in popover. */
 export interface SignInSteps {
   agentName: string;
-  /** Run in a terminal where the Agent runs; null when aoe doesn't know the Agent's command. */
+  /** Run in a terminal where the Agent runs; null when the Agent declares no sign-in. */
   command: string | null;
   /** The API key alternative, read from the environment that runs `aoe serve`. */
   apiKeyEnv: string | null;
 }
 
-export function signInSteps(agent: string | null | undefined, agentName: string, sandboxed: boolean): SignInSteps {
-  if (agent === "claude" || agent === "claude-code") {
-    return { agentName, command: "claude auth login", apiKeyEnv: "ANTHROPIC_API_KEY" };
-  }
-  if (agent === "codex") {
-    // Codex's browser sign-in calls back to localhost, which a container can't receive.
-    return { agentName, command: sandboxed ? "codex login --device-auth" : "codex login", apiKeyEnv: "OPENAI_API_KEY" };
-  }
-  return { agentName, command: null, apiKeyEnv: null };
+export function signInSteps(signIn: SignIn | null | undefined, agentName: string, sandboxed: boolean): SignInSteps {
+  if (!signIn) return { agentName, command: null, apiKeyEnv: null };
+  return {
+    agentName,
+    command: (sandboxed && signIn.sandbox_command) || signIn.command,
+    apiKeyEnv: signIn.api_key_env,
+  };
 }

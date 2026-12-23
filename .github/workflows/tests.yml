@@ -96,7 +96,7 @@ jobs:
       - uses: $/.github/actions/fetch-tool
         with:
           tool: node
-      - uses: actions/setup-node@v7.1.0
+      - uses: actions/setup-node@v7.2.0
         timeout-minutes: 8
         with:
           node-version: '22'
@@ -114,7 +114,7 @@ jobs:
         timeout-minutes: 8
         with:
           manifest-key: test-${{ matrix.leg }}
-      - uses: taiki-e/install-action@v2.90.11
+      - uses: taiki-e/install-action@v2.91.1
         with:
           tool: cargo-nextest
       # Both runner images ship these. Installing only what is missing keeps the
@@ -568,13 +568,13 @@ jobs:
           python3 --version
       - name: Check tmux
         run: tmux -V
-      - uses: taiki-e/install-action@v2.90.11
+      - uses: taiki-e/install-action@v2.91.1
         with:
           tool: cargo-nextest
       - uses: $/.github/actions/fetch-tool
         with:
           tool: node
-      - uses: actions/setup-node@v7.1.0
+      - uses: actions/setup-node@v7.2.0
         timeout-minutes: 8
         with:
           node-version: '22'
@@ -623,7 +623,7 @@ jobs:
       - uses: $/.github/actions/fetch-tool
         with:
           tool: node
-      - uses: actions/setup-node@v7.1.0
+      - uses: actions/setup-node@v7.2.0
         timeout-minutes: 8
         with:
           node-version: '22'
@@ -679,6 +679,8 @@ jobs:
           flags: vitest
       - uses: actions/upload-artifact@v7.0.2
         if: ${{ !cancelled() }}
+        # A failed artifact upload must not fail a job whose tests passed; the same goes for those below.
+        continue-on-error: true
         with:
           name: vitest-coverage
           path: web/coverage/vitest/
@@ -703,7 +705,7 @@ jobs:
       - uses: $/.github/actions/fetch-tool
         with:
           tool: node
-      - uses: actions/setup-node@v7.1.0
+      - uses: actions/setup-node@v7.2.0
         timeout-minutes: 8
         with:
           node-version: '22'
@@ -744,7 +746,7 @@ jobs:
       - uses: $/.github/actions/fetch-tool
         with:
           tool: node
-      - uses: actions/setup-node@v7.1.0
+      - uses: actions/setup-node@v7.2.0
         timeout-minutes: 8
         with:
           node-version: '22'
@@ -814,12 +816,14 @@ jobs:
           flags: playwright-mocked
       - uses: actions/upload-artifact@v7.0.2
         if: ${{ !cancelled() }}
+        continue-on-error: true
         with:
           name: playwright-report
           path: web/playwright-report/
           retention-days: 14
       - uses: actions/upload-artifact@v7.0.2
         if: ${{ !cancelled() }}
+        continue-on-error: true
         with:
           name: playwright-mocked-coverage
           path: web/coverage/merged/
@@ -849,7 +853,7 @@ jobs:
       - uses: $/.github/actions/fetch-tool
         with:
           tool: node
-      - uses: actions/setup-node@v7.1.0
+      - uses: actions/setup-node@v7.2.0
         timeout-minutes: 8
         with:
           node-version: '22'
@@ -933,12 +937,14 @@ jobs:
           flags: playwright-live
       - uses: actions/upload-artifact@v7.0.2
         if: ${{ !cancelled() }}
+        continue-on-error: true
         with:
           name: playwright-live-report
           path: web/playwright-live-report/
           retention-days: 14
       - uses: actions/upload-artifact@v7.0.2
         if: ${{ !cancelled() }}
+        continue-on-error: true
         with:
           name: playwright-live-coverage
           path: web/coverage/merged/

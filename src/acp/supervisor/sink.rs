@@ -872,6 +872,11 @@ impl Persister {
             }
         }) {
             Ok(at) => (event, true, Some(at)),
+            // Its publisher writes it again later, so no Client needs the error.
+            Err(e) if matches!(event, Event::PromptHandoffFailed { .. }) => {
+                tracing::warn!(target: "acp.event_store", session = %session_id, seq, "failed handoff not stored: {e}");
+                return false;
+            }
             Err(e) => {
                 tracing::warn!(
                     target: "acp.event_store",
@@ -926,6 +931,18 @@ mod tests {
         let page = store.replay_page("s-1", 0, None);
         assert_eq!(frame.recorded_at, page.recorded_at.get(&1).copied());
         assert!(frame.recorded_at.is_some());
+    }
+
+    #[test]
+    fn a_failed_handoff_the_store_refuses_shows_clients_no_error() {
+        use crate::acp::state::test_support::{handoff_failed, prompt};
+        let (sink, store, mut rx, _tmp) = channel_sink();
+        store.test_set_writes_failing(true);
+        assert!(!sink.publish_persisted("s-1", 1, &handoff_failed(1)));
+        assert!(rx.try_recv().is_err());
+        assert!(!sink.publish_persisted("s-1", 2, &prompt("go")));
+        let frame = rx.try_recv().unwrap();
+        assert!(matches!(*frame.event, Event::AgentStartupError { .. }));
     }
 
     #[tokio::test]

@@ -9,6 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex};
+#[cfg(test)]
 use std::time::Duration;
 #[cfg(test)]
 use tokio::net::UnixStream;
@@ -21,27 +22,21 @@ use axum::response::{IntoResponse, Response};
 use futures_util::SinkExt;
 use futures_util::StreamExt;
 
-use serde::Serialize;
 #[cfg(test)]
 use tokio_tungstenite::tungstenite;
 
 use super::principal::{authorize, Capability, Principal};
 use super::AppState;
-use crate::cli::runtime_read::dto::{
-    wire_timestamp, GroupRead, ProjectRead, ProjectScope, SessionRead,
+use crate::session::projection::SessionProjection;
+use crate::session::{GroupTree, Instance, SessionBucket, Status, Storage};
+use aoe_daemon_client::runtime_read::{
+    invalid_session_profiles, valid_session_project_path, valid_stored_project_path,
+    validate_groups, validate_projects, AggregateHealth, ApplicationFrame, ComponentHealth, Cursor,
+    GroupRead, HealthCode, HelloData, Owner, ProfileHealth, ProfileHello, ProfileRead, ProjectRead,
+    ProjectScope, SessionRead, SnapshotData, SnapshotHealth, StatusFreshness, WireState,
+    WireStatus, WorkspaceRepo, WorktreeRead, CONNECTION_BUDGET, MESSAGE_LIMIT, PROTOCOL_VERSION,
 };
-#[cfg(any(test, debug_assertions))]
-use crate::session::Instance;
-use crate::session::{GroupTree, Storage};
 
-/// Wire version with physical profile aliases, listed membership, session
-/// ignore state, diff base overrides with their generations, and project
-/// default tools.
-pub(crate) const PROTOCOL_VERSION: u16 = 7;
-/// Whole-connection budget shared by both transports and the read client.
-pub(crate) const CONNECTION_BUDGET: Duration = Duration::from_secs(15);
-/// Shared incoming and outgoing frame/message ceiling for both transports.
-pub(crate) const MESSAGE_LIMIT: usize = crate::cli::runtime_read::APPLICATION_LIMIT;
 /// The trusted namespace this build publishes for itself.
 pub(crate) const NAMESPACE: &str = if cfg!(debug_assertions) {
     "debug:agent-of-empires-dev"
@@ -66,7 +61,7 @@ pub async fn runtime_ws(
     }
     // Bound the connection, including a peer that stops reading or closing.
     ws.max_message_size(MESSAGE_LIMIT)
-        .max_frame_size(crate::cli::runtime_read::APPLICATION_LIMIT)
+        .max_frame_size(MESSAGE_LIMIT)
         .on_upgrade(move |socket| async move {
             if tokio::time::timeout(CONNECTION_BUDGET, serve_runtime_read(socket, state))
                 .await
@@ -158,7 +153,7 @@ async fn run_read(
             instances
                 .iter()
                 .chain(cache.alias_only_instances.iter())
-                .map(SessionRead::from_instance),
+                .map(session_read),
         );
         let metadata = super::reload::RuntimeReadCache {
             inventory: cache.inventory.clone(),
@@ -190,18 +185,7 @@ async fn run_read(
             return;
         }
     };
-    let frames = [
-        serde_json::to_string(&HelloFrame {
-            kind: "hello",
-            data: &snapshot.hello,
-        }),
-        serde_json::to_string(&SnapshotFrame {
-            kind: "snapshot",
-            data: &snapshot.data,
-        }),
-    ];
-    drop(snapshot);
-    for frame in frames {
+    for frame in snapshot.encode() {
         match frame {
             Ok(encoded) => {
                 // Refuse whole frames rather than truncate a listing.
@@ -288,7 +272,7 @@ pub fn record_exchange(
     };
     let sampled = build_snapshot(
         &runtime,
-        instances.iter().map(SessionRead::from_instance).collect(),
+        instances.iter().map(session_read).collect(),
         owner,
         pins.observed_at,
         &crate::server::reload::RuntimeReadCache::accepted_inventory(),
@@ -296,15 +280,10 @@ pub fn record_exchange(
     let encode = |frame: Result<String, serde_json::Error>| {
         frame.expect("a recorded frame encodes").into_bytes()
     };
+    let [hello, snapshot] = sampled.encode();
     RecordedExchange {
-        hello: encode(serde_json::to_string(&HelloFrame {
-            kind: "hello",
-            data: &sampled.hello,
-        })),
-        snapshot: encode(serde_json::to_string(&SnapshotFrame {
-            kind: "snapshot",
-            data: &sampled.data,
-        })),
+        hello: encode(hello),
+        snapshot: encode(snapshot),
     }
 }
 
@@ -392,6 +371,81 @@ struct Sampled {
     data: SnapshotData,
 }
 
+impl Sampled {
+    fn encode(self) -> [Result<String, serde_json::Error>; 2] {
+        [
+            serde_json::to_string(&ApplicationFrame::Hello(self.hello)),
+            serde_json::to_string(&ApplicationFrame::Snapshot(self.data)),
+        ]
+    }
+}
+
+fn wire_timestamp(value: Timestamp) -> String {
+    value.to_rfc3339_opts(crate::time::SecondsFormat::AutoSi, true)
+}
+
+pub(crate) fn session_read(inst: &Instance) -> SessionRead {
+    let row = SessionProjection::new(inst, &inst.source_profile);
+    let timestamp = |value: Option<Timestamp>| value.map(wire_timestamp);
+    SessionRead {
+        id: row.id.to_string(),
+        title: row.title.to_string(),
+        project_path: row.project_path.to_string(),
+        group_path: row.group_path.to_string(),
+        tool: row.tool.to_string(),
+        command: row.command.to_string(),
+        profile: row.profile.to_string(),
+        status: match row.status {
+            Status::Running => WireStatus::Running,
+            Status::Waiting => WireStatus::Waiting,
+            Status::Idle => WireStatus::Idle,
+            Status::Unknown => WireStatus::Unknown,
+            Status::Stopped => WireStatus::Stopped,
+            Status::Error => WireStatus::Error,
+            Status::Starting => WireStatus::Starting,
+            Status::Deleting => WireStatus::Deleting,
+            Status::Creating => WireStatus::Creating,
+        },
+        state: match row.bucket {
+            SessionBucket::Active => WireState::Live,
+            SessionBucket::Archived => WireState::Archived,
+            SessionBucket::Trashed => WireState::Trashed,
+        },
+        created_at: wire_timestamp(row.created_at),
+        last_accessed_at: timestamp(row.last_accessed_at),
+        idle_entered_at: timestamp(row.idle_entered_at),
+        last_error: row.last_error.map(str::to_string),
+        archived_at: timestamp(row.archived_at),
+        ignored_at: timestamp(row.ignored_at),
+        trashed_at: timestamp(row.trashed_at),
+        active_snoozed_until: timestamp(row.active_snoozed_until),
+        pinned_at: timestamp(row.pinned_at),
+        agent_session_id: row.agent_session_id.map(str::to_string),
+        parent_session_id: row.parent_session_id.map(str::to_string),
+        has_worktree_info: row.worktree.is_some(),
+        has_managed_worktree: row.has_managed_worktree(),
+        worktree: row.worktree.map(|worktree| WorktreeRead {
+            branch: worktree.branch.clone(),
+            main_repo_path: worktree.main_repo_path.clone(),
+            managed_by_aoe: worktree.managed_by_aoe,
+            base_branch: worktree.base_branch.clone(),
+        }),
+        base_branch_override: row.base_branch_override.map(str::to_string),
+        diff_base_generation: row.diff_base_generation,
+        workspace_repos: row
+            .workspace_repos
+            .iter()
+            .map(|repo| WorkspaceRepo {
+                name: repo.name.clone(),
+                source_path: repo.source_path.clone(),
+                branch: repo.branch.clone(),
+                base_branch_override: repo.base_branch_override.clone(),
+                diff_base_generation: repo.diff_base_generation,
+            })
+            .collect(),
+    }
+}
+
 /// Everything one profile contributes that is not derived from its sessions.
 struct ProfileDisk {
     projects: Result<Vec<ProjectRead>, ()>,
@@ -406,7 +460,7 @@ fn build_snapshot(
     cache: &super::reload::RuntimeReadCache,
 ) -> Sampled {
     // `local_owner` mirrors the declared owner so the two can never disagree.
-    let local_owner = owner.is_local();
+    let local_owner = owner.uid.is_some();
     let identity = &runtime.identity;
     let (freshness, cursor_revision) = publish_freshness(runtime, observed_at);
 
@@ -477,7 +531,7 @@ fn build_snapshot(
                 .collect();
             rows.retain(|row| !cached_ids.contains(row.id.as_str()));
             drop(cached_ids);
-            sessions.extend(rows.iter().map(SessionRead::from_instance));
+            sessions.extend(rows.iter().map(session_read));
             accepted_now.insert(profile.identity);
         }
     }
@@ -588,9 +642,7 @@ fn build_snapshot(
     let mut global_metadata_healthy = global_projects.is_some();
     let mut global_projects = global_projects.unwrap_or_default();
     drop_unusable_projects(&mut global_projects);
-    if crate::cli::runtime_read::dto::validate_projects(&global_projects, ProjectScope::Global)
-        .is_err()
-    {
+    if validate_projects(&global_projects, ProjectScope::Global).is_err() {
         tracing::warn!(target: "runtime.ws", "stored global projects violate the runtime read contract");
         global_projects.clear();
         global_metadata_healthy = false;
@@ -614,11 +666,10 @@ fn build_snapshot(
         .map(|(name, _)| name.as_str())
         .collect();
     reconcile_legacy_rows(&mut sessions);
-    let rejected: HashSet<String> =
-        crate::cli::runtime_read::dto::invalid_session_profiles(&sessions)
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
+    let rejected: HashSet<String> = invalid_session_profiles(&sessions)
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
     for profile in &rejected {
         tracing::warn!(target: "runtime.ws", ?profile, "stored sessions violate the runtime read contract");
     }
@@ -644,7 +695,7 @@ fn build_snapshot(
             &stored_groups,
         );
         let mut groups = group_reads(&tree);
-        if crate::cli::runtime_read::dto::validate_groups(&groups).is_err() {
+        if validate_groups(&groups).is_err() {
             tracing::warn!(target: "runtime.ws", ?name, "stored groups violate the runtime read contract");
             groups = group_reads(&GroupTree::new_with_group_paths(
                 scoped.iter().map(|row| row.group_path.as_str()),
@@ -796,8 +847,7 @@ where
 }
 
 fn drop_unusable_projects(projects: &mut Vec<ProjectRead>) {
-    projects
-        .retain(|project| crate::cli::runtime_read::dto::valid_stored_project_path(&project.path));
+    projects.retain(|project| valid_stored_project_path(&project.path));
 }
 
 /// Preserve scoped orphans and sever cycles.
@@ -917,9 +967,7 @@ fn add_session_projects(
     let mut seen: BTreeSet<String> = BTreeSet::new();
     for session in sessions {
         let path = session.project_path.clone();
-        if !crate::cli::runtime_read::dto::valid_session_project_path(&path)
-            || known.contains(&path)
-            || !seen.insert(path.clone())
+        if !valid_session_project_path(&path) || known.contains(&path) || !seen.insert(path.clone())
         {
             continue;
         }
@@ -937,153 +985,14 @@ fn add_session_projects(
     }
 }
 
-#[derive(Serialize)]
-struct HelloFrame<'a> {
-    kind: &'static str,
-    data: &'a HelloData,
-}
-
-#[derive(Serialize)]
-struct SnapshotFrame<'a> {
-    kind: &'static str,
-    data: &'a SnapshotData,
-}
-
-#[derive(Serialize)]
-struct HelloData {
-    protocol_version: u16,
-    runtime_epoch: String,
-    prebind_instance_id: String,
-    runtime_instance_id: String,
-    namespace: String,
-    owner: Owner,
-    local_owner: bool,
-    health: AggregateHealth,
-    profiles: Vec<ProfileHello>,
-    status_freshness: StatusFreshness,
-}
-
-#[derive(Serialize)]
-struct SnapshotData {
-    namespace: String,
-    cursor: Cursor,
-    health: SnapshotHealth,
-    default_profile: Option<String>,
-    /// Resolved default name, including a stale configuration, unless resolution would create it.
-    resolved_default_profile: Option<String>,
-    profiles: Vec<ProfileRead>,
-    sessions: Vec<SessionRead>,
-    global_projects: Vec<ProjectRead>,
-    status_freshness: StatusFreshness,
-}
-
-/// Profile name and cached-data readiness; full inventory follows in Snapshot.
-#[derive(Serialize, Clone)]
-struct ProfileHello {
-    name: String,
-    listed: bool,
-    aliases: Vec<String>,
-    health: ProfileHealth,
-}
-
-#[derive(Serialize)]
-struct Cursor {
-    epoch: String,
-    revision: u64,
-}
-
-#[derive(Serialize, Clone, Copy)]
-struct Owner {
-    kind: &'static str,
-    uid: Option<u32>,
-}
-
-impl Owner {
-    fn remote() -> Self {
-        Self {
-            kind: "remote",
-            uid: None,
-        }
-    }
-
-    #[cfg(any(target_os = "linux", test, debug_assertions))]
-    fn local(uid: u32) -> Self {
-        Self {
-            kind: "local_owner",
-            uid: Some(uid),
-        }
-    }
-
-    fn is_local(&self) -> bool {
-        self.uid.is_some()
-    }
-}
-
-#[derive(Debug, Serialize, Clone, Copy, PartialEq, Eq)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-enum AggregateHealth {
-    Healthy,
-    Degraded { code: HealthCode },
-}
-
-#[derive(Debug, Serialize, Clone, Copy, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-enum HealthCode {
-    Enumeration,
-    ProfileEnumeration,
-    Metadata,
-}
-
-#[derive(Debug, Serialize, Clone, Copy, PartialEq, Eq)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-enum ComponentHealth {
-    Healthy,
-    Degraded { code: HealthCode },
-}
-
-#[derive(Serialize, Clone, Copy)]
-struct ProfileHealth {
-    profile_enumeration: ComponentHealth,
-    metadata: ComponentHealth,
-    profile_data: ComponentHealth,
-}
-
-#[derive(Serialize)]
-struct SnapshotHealth {
-    global_enumeration: ComponentHealth,
-    global_metadata: ComponentHealth,
-    profiles: BTreeMap<String, ProfileHealth>,
-}
-
-#[derive(Debug, Serialize, Clone)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-enum StatusFreshness {
-    /// Published together with a committed sample, so this is the first thing a
-    /// client ever sees; the unobserved state has no server-side producer.
-    Observed { revision: u64, observed_at: String },
-    Unavailable {
-        revision: Option<u64>,
-        observed_at: Option<String>,
-    },
-}
-
-#[derive(Serialize, Clone)]
-struct ProfileRead {
-    name: String,
-    listed: bool,
-    aliases: Vec<String>,
-    groups: Vec<GroupRead>,
-    projects: Vec<ProjectRead>,
-    health: ProfileHealth,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::runtime_read::dto::{
-        parse_hello, parse_snapshot, validate_cross_message, validate_hello, validate_snapshot,
+    use crate::cli::runtime_read::validation::{
+        component_healthy, profile_component_healthy, validate_hello, validate_snapshot,
     };
     use crate::session::{Group, WorkspaceInfo, WorkspaceRepo as StoredRepo, WorktreeInfo};
+    use aoe_daemon_client::runtime_read::{parse_hello, parse_snapshot, validate_cross_message};
 
     #[test]
     #[serial_test::serial]
@@ -1122,10 +1031,7 @@ mod tests {
         });
         let mut empty_path = named("empty-path", "main");
         empty_path.project_path.clear();
-        let rows: Vec<_> = [session, empty_path]
-            .iter()
-            .map(SessionRead::from_instance)
-            .collect();
+        let rows: Vec<_> = [session, empty_path].iter().map(session_read).collect();
         for owner in [Owner::remote(), Owner::local(0)] {
             let sampled = build_snapshot(
                 &RuntimeState::new(),
@@ -1134,11 +1040,11 @@ mod tests {
                 Timestamp::now(),
                 &crate::server::reload::RuntimeReadCache::accepted_inventory(),
             );
-            for (schema, bytes) in [
-                (HELLO_SCHEMA, hello_frame(&sampled)),
-                (SNAPSHOT_SCHEMA, snapshot_frame(&sampled)),
-            ] {
-                let frame: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            for (schema, frame) in [HELLO_SCHEMA, SNAPSHOT_SCHEMA]
+                .into_iter()
+                .zip(sampled.encode())
+            {
+                let frame: serde_json::Value = serde_json::from_str(&frame.unwrap()).unwrap();
                 validate_data(schema, &frame["data"]).unwrap();
             }
         }
@@ -1159,7 +1065,7 @@ mod tests {
         }
     }
 
-    async fn cached_snapshot(state: &Arc<AppState>) -> crate::cli::runtime_read::dto::SnapshotData {
+    async fn cached_snapshot(state: &Arc<AppState>) -> SnapshotData {
         let instances = state.instances.read().await;
         let cache = state.runtime_read_cache.read().unwrap();
         let mut rows = Vec::with_capacity(instances.len() + cache.alias_only_instances.len());
@@ -1167,7 +1073,7 @@ mod tests {
             instances
                 .iter()
                 .chain(cache.alias_only_instances.iter())
-                .map(SessionRead::from_instance),
+                .map(session_read),
         );
         let sampled = build_snapshot(
             &RuntimeState::new(),
@@ -1176,8 +1082,9 @@ mod tests {
             Timestamp::now(),
             &cache,
         );
-        let hello = parse_hello(&hello_frame(&sampled)).unwrap();
-        let snapshot = parse_snapshot(&snapshot_frame(&sampled)).unwrap();
+        let [hello, snapshot] = sampled.encode().map(Result::unwrap);
+        let hello = parse_hello(hello.as_bytes()).unwrap();
+        let snapshot = parse_snapshot(snapshot.as_bytes()).unwrap();
         validate_hello(&hello).unwrap();
         validate_snapshot(&snapshot).unwrap();
         validate_cross_message(&hello, &snapshot, None).unwrap();
@@ -1199,23 +1106,18 @@ mod tests {
         envelope.sessions.into_iter().map(|row| row.id).collect()
     }
 
-    fn cached_data_healthy(
-        snapshot: &crate::cli::runtime_read::dto::SnapshotData,
-        profile: &str,
-    ) -> bool {
+    fn cached_data_healthy(snapshot: &SnapshotData, profile: &str) -> bool {
         let profile = snapshot
             .profiles
             .iter()
             .find(|row| row.name == profile)
             .unwrap();
-        crate::cli::runtime_read::dto::profile_component_healthy(&profile.health.profile_data)
+        profile_component_healthy(&profile.health.profile_data)
     }
 
     #[test]
     #[serial_test::serial]
     fn stored_rows_outside_the_contract_degrade_only_their_component() {
-        use crate::cli::runtime_read::dto::{component_healthy, profile_component_healthy};
-
         let home = TempHome::new();
         Storage::new_unwatched("healthy").unwrap();
         let storage = Storage::new_unwatched("broken").unwrap();
@@ -1339,13 +1241,14 @@ mod tests {
             let instances = std::iter::once(&healthy).chain(loaded.iter());
             let sampled = build_snapshot(
                 &RuntimeState::new(),
-                instances.map(SessionRead::from_instance).collect(),
+                instances.map(session_read).collect(),
                 Owner::remote(),
                 Timestamp::now(),
                 &crate::server::reload::RuntimeReadCache::accepted_inventory(),
             );
-            let hello = parse_hello(&hello_frame(&sampled)).unwrap();
-            let snapshot = parse_snapshot(&snapshot_frame(&sampled)).unwrap();
+            let [hello, snapshot] = sampled.encode().map(Result::unwrap);
+            let hello = parse_hello(hello.as_bytes()).unwrap();
+            let snapshot = parse_snapshot(snapshot.as_bytes()).unwrap();
             validate_hello(&hello).unwrap();
             validate_snapshot(&snapshot).unwrap();
             validate_cross_message(&hello, &snapshot, None).unwrap();
@@ -1732,9 +1635,7 @@ mod tests {
             assert_eq!(*state.canonical_health.read().await, degraded);
             assert_eq!(*state.canonical_metadata.read().await, accepted_metadata);
             let snapshot = cached_snapshot(&state).await;
-            assert!(!crate::cli::runtime_read::dto::component_healthy(
-                &snapshot.health.global_enumeration
-            ));
+            assert!(!component_healthy(&snapshot.health.global_enumeration));
             assert!(snapshot.sessions.iter().any(|row| row.id == "kept"));
             assert_eq!(
                 state.instances.read().await[0].last_error.as_deref(),
@@ -1849,10 +1750,7 @@ mod tests {
 
         let sampled = build_snapshot(
             &RuntimeState::new(),
-            [instance("a", "zeta")]
-                .iter()
-                .map(SessionRead::from_instance)
-                .collect(),
+            [instance("a", "zeta")].iter().map(session_read).collect(),
             Owner::remote(),
             Timestamp::now(),
             &crate::server::reload::RuntimeReadCache::accepted_inventory(),
@@ -1903,20 +1801,19 @@ mod tests {
         inst
     }
 
-    fn hello_frame(sampled: &Sampled) -> Vec<u8> {
-        serde_json::to_vec(&HelloFrame {
-            kind: "hello",
-            data: &sampled.hello,
-        })
-        .expect("hello encodes")
+    fn snapshot_frame(data: SnapshotData) -> Vec<u8> {
+        serde_json::to_vec(&ApplicationFrame::Snapshot(data)).expect("snapshot encodes")
     }
 
-    fn snapshot_frame(sampled: &Sampled) -> Vec<u8> {
-        serde_json::to_vec(&SnapshotFrame {
-            kind: "snapshot",
-            data: &sampled.data,
-        })
-        .expect("snapshot encodes")
+    #[test]
+    fn rows_carry_the_shown_status_instead_of_the_stored_one() {
+        let mut inst = Instance::new("s", "/tmp");
+        inst.source_profile = "live-without-detection-test".into();
+        inst.tool = "my-shell".into();
+        inst.status = Status::Unknown;
+        assert_eq!(session_read(&inst).status, WireStatus::Running);
+        let rest = crate::server::api::sessions::session_response_from_instance(&inst);
+        assert_eq!(rest.status, Status::Running.wire_str());
     }
 
     /// `Instance::new` mints its own id, so a fixture row sets the one the test
@@ -1928,7 +1825,7 @@ mod tests {
     }
 
     fn row(id: &str, parent: Option<&str>, path: &str) -> SessionRead {
-        let mut row = SessionRead::from_instance(&named(id, "main"));
+        let mut row = session_read(&named(id, "main"));
         row.parent_session_id = parent.map(str::to_string);
         row.project_path = path.to_string();
         row
@@ -1957,12 +1854,12 @@ mod tests {
             let instances = [named("a", "main"), orphan, trailing, grouped];
             let sampled = build_snapshot(
                 &RuntimeState::new(),
-                instances.iter().map(SessionRead::from_instance).collect(),
+                instances.iter().map(session_read).collect(),
                 Owner::remote(),
                 Timestamp::now(),
                 &crate::server::reload::RuntimeReadCache::accepted_inventory(),
             );
-            let snapshot = parse_snapshot(&snapshot_frame(&sampled)).unwrap();
+            let snapshot = parse_snapshot(&snapshot_frame(sampled.data)).unwrap();
             validate_snapshot(&snapshot).unwrap();
             let grouped = snapshot
                 .sessions

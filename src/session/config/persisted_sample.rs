@@ -22,6 +22,8 @@ pub(crate) fn config() -> Value {
             "grant": {
                 "manifest_hash": "abc",
                 "capabilities": ["sessions"],
+                "env_policy": "sha256:example-env",
+                "takeover_policy": "sha256:example-takeover",
                 "granted_at": "2026-01-02T03:04:05Z",
             },
             "dismissed_update": "1.2.3",

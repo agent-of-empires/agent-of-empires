@@ -2,6 +2,7 @@
 //! enough that the agent is presumed gone.
 
 use crate::acp::agent_profiles;
+use crate::acp::aoe_meta::Handled;
 use agent_client_protocol::v1::schema::SessionUpdate;
 use std::collections::HashMap;
 use std::time::Duration;
@@ -265,6 +266,7 @@ pub(super) fn classify_watchdog_notification_signals(
     update: &SessionUpdate,
     restored_title: Option<&str>,
     profile: &agent_profiles::AgentProfile,
+    handled: Handled,
     suppressing_history_replay: bool,
 ) -> (Option<LifecycleSignal>, Option<LifecycleSignal>) {
     if suppressing_history_replay {
@@ -272,7 +274,7 @@ pub(super) fn classify_watchdog_notification_signals(
     }
     (
         classify_lifecycle_signal(update),
-        wakeup_lifecycle_signal_from_update(update, restored_title, profile),
+        wakeup_lifecycle_signal_from_update(update, restored_title, profile, handled),
     )
 }
 

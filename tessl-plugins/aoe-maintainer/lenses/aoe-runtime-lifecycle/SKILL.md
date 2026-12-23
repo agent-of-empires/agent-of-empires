@@ -10,7 +10,7 @@ Agent of Empires keeps long-lived runtime objects whose state changes under pend
 ## Scope
 
 - **Transitions** Whether the new state, buffer, flag, cache or spawned task is still correct after each transition its owner can make while it is pending: cancel, disconnect, refusal, replacement by a newer instance, Daemon restart and recovery, the pane or worker ending, the selection moving away.
-- **Identity** Whether pending work, suppression, cached results and recorded provenance are keyed to the instance they belong to (turn, launch generation, worker, transcript entry) rather than to a name, text, position or prefix a later instance can share.
+- **Identity** Whether pending work, suppression, cached results and recorded provenance are keyed to the instance they belong to (turn, launch generation, worker, transcript entry) rather than to a name, text, position or prefix a later instance can share. Whether a late answer still applies after the Profile, draft or attempt it was for has changed, including a write that lands after its client timed out and an edit made in another browser tab.
 - **Ownership** Whether each input, prompt or request has exactly one owner across the transition, so it is not lost, sent twice, merged with another, or delivered to a surface the user no longer sees. Key repeats and input that arrives before its target is ready count.
 - **Check and act** Whether a guard (read-only, Ignore, liveness, namespace, consent) and the action it permits read the same snapshot, whether a lock is held across work that can wait indefinitely, and whether a probe that fails, times out or returns a partial answer is read as a definite "absent", "idle", "dead" or "empty" that lets a destructive or state-advancing action proceed.
 

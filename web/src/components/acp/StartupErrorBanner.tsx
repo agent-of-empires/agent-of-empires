@@ -2,6 +2,8 @@ import { useEffect, useState } from "react";
 
 import { useRespawnSession } from "../../hooks/useRespawnSession";
 import { fetchAgentInstallInfo, type AgentInstallInfo } from "../../lib/api";
+import type { AgentProfile } from "../../lib/agentProfile";
+import { useAgentProfile } from "../../lib/agentProfileContext";
 import { writeClipboard } from "../../lib/clipboard";
 import type { AcpWorkerState } from "../../lib/types";
 import type { AdapterUnavailableReason, StartupCause } from "../../lib/acpTypes";
@@ -63,7 +65,7 @@ function unavailableRemediation(adapter: string, reason: AdapterUnavailableReaso
 
 function specificRemediation(
   message: string,
-  agent: string | undefined,
+  profile: AgentProfile,
   name: string,
   /** Unknown until the install info loads; a command could then name the wrong terminal. */
   sandboxed: boolean | undefined,
@@ -77,7 +79,7 @@ function specificRemediation(
     );
   }
   if (/authentic|login|api[_ -]?key/i.test(message)) {
-    const steps = signInSteps(sandboxed === undefined ? null : agent, name, sandboxed === true);
+    const steps = signInSteps(sandboxed === undefined ? null : profile.sign_in, name, sandboxed === true);
     // Retry respawns the Agent, which reads a new sign-in.
     return (
       <>
@@ -132,32 +134,22 @@ function specificRemediation(
       </>
     );
   }
-  if (/native binary (?:at .* exists but )?failed to launch/i.test(message)) {
+  const lower = message.toLowerCase();
+  const hint = profile.startup_error_hints?.find((h) => lower.includes(h.match.toLowerCase()));
+  if (hint) {
     return (
       <>
-        The connector is installed but its bundled Claude Code native sub-binary couldn't launch. The binary exists on
-        disk, the kernel rejected the <Code>execve</Code>. Reinstalling the connector won't help; the binary is already
-        there. Likely causes:
-        <ul className="mt-1 list-disc space-y-0.5 pl-5">
-          <li>
-            Architecture mismatch (e.g. an <Code>arm64</Code> binary inside an <Code>amd64</Code> sandbox container, or
-            vice versa).
-          </li>
-          <li>Container image missing the dynamic loader or a glibc version old enough to refuse the binary.</li>
-          <li>
-            Host <Code>node_modules</Code> bind-mounted into a container of a different arch.
-          </li>
-        </ul>
-        Open the agent log below for the verbatim connector error, or see{" "}
-        <a
-          href="https://agent-of-empires.com/docs/structured-view/troubleshooting/#native-binary-launch-failure"
-          target="_blank"
-          rel="noreferrer"
-          className="underline hover:text-text-primary"
-        >
-          the troubleshooting guide
-        </a>
-        .
+        <strong>{hint.title}</strong> {hint.body}
+        {hint.docs_url && /^https:\/\//.test(hint.docs_url) && (
+          <>
+            {" "}
+            See{" "}
+            <a href={hint.docs_url} target="_blank" rel="noreferrer" className="underline hover:text-text-primary">
+              the troubleshooting guide
+            </a>
+            .
+          </>
+        )}
       </>
     );
   }
@@ -203,6 +195,7 @@ export function StartupErrorBanner({
   /** Opens the switch-view confirmation; omitted where the Session can't switch. */
   onSwitchToTerminal?: () => void;
 }) {
+  const profile = useAgentProfile();
   const [loginOpen, setLoginOpen] = useState(false);
   const login = cause?.kind === "sandbox_login_required" ? cause : null;
   const loginRequired = login !== null;
@@ -253,13 +246,7 @@ export function StartupErrorBanner({
     ) : null;
   const specific = loginCase
     ? null
-    : (pinned ??
-      specificRemediation(
-        message,
-        info?.agent ?? AGENT_IN_MESSAGE.exec(message)?.[1],
-        name,
-        info ? info.sandboxed === true : undefined,
-      ));
+    : (pinned ?? specificRemediation(message, profile, name, info ? info.sandboxed === true : undefined));
   const notFound = ADAPTER_NOT_FOUND.test(message);
   const canInstall = !loginCase && !specific && info?.install_allowed === true && info.npm_installable;
   const busy = retryState === "retrying" || install.state === "installing";

@@ -2,7 +2,7 @@ import { test, expect } from "./helpers/mockedTest";
 import { devices } from "@playwright/test";
 import { agentMessageChunk, mockAcpSession, openStructuredSession, waitForComposerConnected } from "./helpers/acpMock";
 
-// On phones the composer folds away behind a handle that stays tappable in both states; the header floats instead.
+// On phones the composer folds away behind a handle that stays tappable in both states.
 test.use({ ...devices["iPhone 13"] });
 
 test.describe("mobile conversation chrome collapse", () => {

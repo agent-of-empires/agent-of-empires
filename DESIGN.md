@@ -112,7 +112,8 @@ content. It is denser and quieter than the marketing site.
   does not reach it, so the row uses the `session-active` token, which the
   projection lifts from the theme accent until it clears that floor.
 - Prefer instant state changes or `transition-colors`. Named motion is limited
-  to existing fade, slide, and terminal-cursor behavior.
+  to existing fade, slide, and terminal-cursor behavior, and to the dictation
+  waveform, which shows the microphone's level.
 - Fixed palette colors are allowed only when hue carries meaning, such as
   status, severity, syntax, user content, third-party visualizations, and the
   brand mark.
@@ -120,8 +121,9 @@ content. It is denser and quieter than the marketing site.
   Claude's iOS app: the landing page is home, and the session list is a darker
   drawer under the page, which slides aside as one rounded, dimmed
   card, header and all, following the finger. Controls float
-  (`float-control`: a solid surface, hairline edge and soft shadow) over the
-  Session, which scrolls beneath them; menus are frosted (`glass-menu`); a Session's views switch from
+  (`float-control`: a solid surface, hairline edge and soft shadow), but a
+  Session's header is a solid bar in the card's flow: the Session starts below
+  it and nothing scrolls beneath it. Menus are frosted (`glass-menu`); a Session's views switch from
   the header's ⋯ so the agent keeps the screen; sheets replace persistent side
   panels. Bars at the top and bottom edges are fixed or sticky and opaque (over
   a Session, a strip exactly under the clock), so iOS 26 tints its bars from
@@ -154,6 +156,18 @@ content. It is denser and quieter than the marketing site.
   a terminal icon, then the review panel's split button (panel icon toggles it,
   chevron opens a menu of its panes). An open toggle is tinted with the brand
   accent, not filled; tooltips name the action and its shortcut.
+
+### Settings pages
+
+Copy rules for Settings labels, options and descriptions. Boards:
+https://claude.ai/artifact/3Kep53fo4FFENNU5kS6VER
+
+1. Labels are short and positive, and don't repeat the section heading:
+   "Prefer Cloudflare", not "Skip Tailscale".
+2. A dropdown never shows raw config values, and option labels are the words
+   the description uses.
+3. Descriptions say what the setting does for you. No environment variables,
+   CLI flags or `config.toml` quoting; the docs keep them.
 
 If a visual change requires an exception, update this document with the new
 rule as part of the change.

@@ -1,6 +1,15 @@
 //! Server-side per-agent capability and naming profiles.
 
-use aoe_daemon_client::{AgentProfileWire, FreeTextOptionsWire, SpecialTitlesWire, WIRE_VERSION};
+use aoe_daemon_client::{
+    AgentProfileWire, FreeTextOptionsWire, SignInWire, SpecialTitlesWire, StartupErrorHintWire,
+    WIRE_VERSION,
+};
+use aoe_plugin_api::agent_integration::{
+    parse_tool_template, AgentToolPresentationDeclaration, AgentToolRole, ToolTemplateFormat,
+    ToolTemplatePart, TOOL_PRESENTATION_CHIPS_MAX, TOOL_PRESENTATION_CHIP_MAX,
+    TOOL_PRESENTATION_PRIMARY_MAX,
+};
+use std::collections::BTreeMap;
 use std::sync::{Arc, LazyLock};
 
 use crate::acp::resolved_agent::Provenance;
@@ -29,9 +38,113 @@ pub struct CardAliases {
 #[derive(Debug, Clone, Default)]
 pub struct SpecialTitles {
     pub skill_names: Vec<String>,
-    pub schedule_names: Vec<String>,
-    pub harness_names: Vec<String>,
     pub workflow_names: Vec<String>,
+}
+
+/// Card headers by exact tool title.
+pub type ToolPresentations = BTreeMap<String, AgentToolPresentationDeclaration>;
+
+/// The header `presentations` declares for `title`: the primary text is the first template
+/// that fully resolves, else the first string among `primary_args`, else the fallback.
+/// Core's and a plugin's tables both go through here.
+pub fn tool_presentation(
+    presentations: &ToolPresentations,
+    title: &str,
+    raw_input: Option<&serde_json::Value>,
+) -> Option<crate::acp::state::ToolPresentation> {
+    let decl = presentations.get(title)?;
+    let clean = |text: &str, max: usize| -> String {
+        text.chars().filter(|c| !c.is_control()).take(max).collect()
+    };
+    let primary = decl
+        .primary_templates
+        .iter()
+        .find_map(|t| render_template(t, raw_input))
+        .or_else(|| {
+            decl.primary_args.iter().find_map(|arg| {
+                let text = raw_input?.get(arg)?.as_str()?.trim();
+                (!text.is_empty()).then(|| text.to_string())
+            })
+        })
+        .or_else(|| decl.fallback_primary.clone())
+        .map(|text| clean(&text, TOOL_PRESENTATION_PRIMARY_MAX));
+    let chips = decl
+        .chips
+        .iter()
+        .cloned()
+        .chain(
+            decl.chip_templates
+                .iter()
+                .filter_map(|t| render_template(t, raw_input))
+                .map(|chip| clean(&chip, TOOL_PRESENTATION_CHIP_MAX)),
+        )
+        .take(TOOL_PRESENTATION_CHIPS_MAX)
+        .collect();
+    Some(crate::acp::state::ToolPresentation {
+        icon: decl.icon.clone(),
+        label: decl.label.clone(),
+        primary,
+        chips,
+        role: decl.role.map(Into::into),
+        omit_args: decl.omit_args.clone(),
+        synthesized: true,
+    })
+}
+
+/// `template` filled from `input`, or `None` when it is malformed or a placeholder does not
+/// resolve.
+fn render_template(template: &str, input: Option<&serde_json::Value>) -> Option<String> {
+    let mut out = String::new();
+    for part in parse_tool_template(template)? {
+        let (name, format) = match part {
+            ToolTemplatePart::Text(text) => {
+                out.push_str(text);
+                continue;
+            }
+            ToolTemplatePart::Arg { name, format } => (name, format),
+        };
+        let value = input?.get(name)?;
+        match format {
+            ToolTemplateFormat::Text => {
+                let text = value.as_str()?.trim();
+                if text.is_empty() {
+                    return None;
+                }
+                out.push_str(text);
+            }
+            ToolTemplateFormat::Duration => out.push_str(&format_duration(value.as_f64()?)),
+            ToolTemplateFormat::DurationMs => {
+                out.push_str(&format_duration(value.as_f64()? / 1000.0));
+            }
+            ToolTemplateFormat::Flag => {
+                (value.as_bool() == Some(true)).then_some(())?;
+                out.push_str(name);
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Whole seconds as at most two units, such as `5m`, `3m 14s` or `2h 1m`.
+fn format_duration(seconds: f64) -> String {
+    let s = seconds.max(0.0) as u64;
+    let pair = |whole: u64, unit: &str, rem: u64, rem_unit: &str| {
+        if rem == 0 {
+            format!("{whole}{unit}")
+        } else {
+            format!("{whole}{unit} {rem}{rem_unit}")
+        }
+    };
+    let (m, h) = (s / 60, s / 3600);
+    if s < 60 {
+        format!("{s}s")
+    } else if m < 60 {
+        pair(m, "m", s % 60, "s")
+    } else if h < 24 {
+        pair(h, "h", m % 60, "m")
+    } else {
+        pair(h / 24, "d", h % 24, "h")
+    }
 }
 
 /// The fields the daemon executes prompts with, and that clients get with the same values.
@@ -48,6 +161,10 @@ pub struct Execution {
     pub yolo_mode_id: Option<String>,
     /// May fall back to Claude's mode taxonomy when the agent advertises no modes.
     pub legacy_mode_fallback: bool,
+    /// Card headers for calls whose envelope carries none. Pinned with the worker, so a
+    /// reattach draws the same headers.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub tool_presentations: ToolPresentations,
     /// The worker was launched through the agent's own valid `agent_acp_cmd`. Not sent to
     /// clients; it decides whether `live_execution` reads the configured reset alias.
     pub own_command: bool,
@@ -167,6 +284,10 @@ pub struct AgentProfile {
     pub mobile_monitor_only: bool,
     /// Options that ask for typed text, for Clients to recognise on screen.
     pub free_text_options: Option<FreeTextOptions>,
+    /// Without a reset time, the usage-limit banner quotes the agent's own status.
+    pub use_agent_wording: bool,
+    pub sign_in: Option<SignInWire>,
+    pub startup_error_hints: Vec<StartupErrorHintWire>,
     /// Daemon-side probe of the agent's fullscreen renderer setting. Never sent to clients.
     pub fullscreen_probe: Option<JsonProbe>,
     /// Case-insensitive regex the one-shot capture must match before banner lines are stripped.
@@ -263,8 +384,6 @@ pub fn to_wire(profile: &AgentProfile, fullscreen: bool) -> AgentProfileWire {
         .collect(),
         special_titles: SpecialTitlesWire {
             skill_names: titles.skill_names.clone(),
-            schedule_names: titles.schedule_names.clone(),
-            harness_names: titles.harness_names.clone(),
             workflow_names: titles.workflow_names.clone(),
         },
         memory_path_regex: profile.memory_path_regex.clone(),
@@ -278,11 +397,47 @@ pub fn to_wire(profile: &AgentProfile, fullscreen: bool) -> AgentProfileWire {
                 labels: options.labels.clone(),
             }),
         fullscreen,
+        use_agent_wording: profile.use_agent_wording,
+        sign_in: profile.sign_in.clone(),
+        startup_error_hints: profile.startup_error_hints.clone(),
     }
 }
 
 fn strs(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| s.to_string()).collect()
+}
+
+fn header(
+    title: &str,
+    icon: &str,
+    label: &str,
+    primary_args: &[&str],
+    fallback_primary: &str,
+) -> (String, AgentToolPresentationDeclaration) {
+    let decl = AgentToolPresentationDeclaration {
+        icon: Some(icon.into()),
+        label: Some(label.into()),
+        primary_args: strs(primary_args),
+        fallback_primary: Some(fallback_primary.into()),
+        ..Default::default()
+    };
+    (title.into(), decl)
+}
+
+fn with(
+    mut entry: (String, AgentToolPresentationDeclaration),
+    edit: impl FnOnce(&mut AgentToolPresentationDeclaration),
+) -> (String, AgentToolPresentationDeclaration) {
+    edit(&mut entry.1);
+    entry
+}
+
+fn role(title: &str, role: AgentToolRole) -> (String, AgentToolPresentationDeclaration) {
+    let decl = AgentToolPresentationDeclaration {
+        role: Some(role),
+        ..Default::default()
+    };
+    (title.into(), decl)
 }
 
 impl AgentProfile {
@@ -312,6 +467,9 @@ impl AgentProfile {
             from_plugin: false,
             mobile_monitor_only: false,
             free_text_options: None,
+            use_agent_wording: true,
+            sign_in: None,
+            startup_error_hints: Vec::new(),
             fullscreen_probe: None,
             oneshot_gate: None,
             oneshot_strip_patterns: &[],
@@ -355,8 +513,6 @@ impl AgentProfile {
             },
             special_titles: SpecialTitles {
                 skill_names: titles.skill_names.clone(),
-                schedule_names: titles.schedule_names.clone(),
-                harness_names: titles.harness_names.clone(),
                 workflow_names: titles.workflow_names.clone(),
             },
             memory_path_regex: decl.memory_path_regex.clone(),
@@ -369,6 +525,22 @@ impl AgentProfile {
                     selected: options.selected.clone(),
                     labels: options.labels.clone(),
                 }),
+            use_agent_wording: decl.use_agent_wording.unwrap_or(true),
+            sign_in: decl.sign_in.as_ref().map(|sign_in| SignInWire {
+                command: sign_in.command.clone(),
+                api_key_env: sign_in.api_key_env.clone(),
+                sandbox_command: sign_in.sandbox_command.clone(),
+            }),
+            startup_error_hints: decl
+                .startup_error_hints
+                .iter()
+                .map(|hint| StartupErrorHintWire {
+                    pattern: hint.pattern.clone(),
+                    title: hint.title.clone(),
+                    body: hint.body.clone(),
+                    docs_url: hint.docs_url.clone(),
+                })
+                .collect(),
             ..Self::base()
         }
     }
@@ -406,10 +578,80 @@ pub static CLAUDE: CoreProfile = LazyLock::new(|| {
         p.mcp_title_separator = Some(": ".into());
         p.special_titles = SpecialTitles {
             skill_names: strs(&["skill", "claude-skill"]),
-            schedule_names: strs(&["ScheduleWakeup", "CronCreate", "CronList", "CronDelete"]),
-            harness_names: strs(&["ToolSearch", "Monitor", "TaskStop", "SendMessage"]),
             workflow_names: strs(&["Workflow"]),
         };
+        p.execution.tool_presentations = BTreeMap::from([
+            with(
+                header(
+                    "ScheduleWakeup",
+                    "clock",
+                    "scheduled wakeup",
+                    &["reason"],
+                    "scheduled",
+                ),
+                |d| {
+                    d.primary_templates = strs(&[
+                        "in {delaySeconds:duration}: {reason}",
+                        "in {delaySeconds:duration}",
+                    ]);
+                    d.omit_args = strs(&["prompt"]);
+                },
+            ),
+            with(
+                header(
+                    "CronCreate",
+                    "calendar-plus",
+                    "cron schedule created",
+                    &["schedule", "cron", "expression"],
+                    "schedule created",
+                ),
+                |d| d.primary_templates = strs(&["{schedule}: {reason}", "{cron}: {reason}"]),
+            ),
+            header(
+                "CronList",
+                "calendar",
+                "cron schedules",
+                &[],
+                "list active schedules",
+            ),
+            header(
+                "CronDelete",
+                "calendar-x",
+                "cron schedule deleted",
+                &["id", "name"],
+                "deleted",
+            ),
+            header(
+                "ToolSearch",
+                "search",
+                "tool search",
+                &["query"],
+                "search tools",
+            ),
+            with(
+                header(
+                    "Monitor",
+                    "activity",
+                    "monitor",
+                    &["description"],
+                    "background watch",
+                ),
+                |d| d.chip_templates = strs(&["{persistent:flag}", "{timeout_ms:duration_ms}"]),
+            ),
+            header(
+                "TaskStop",
+                "square",
+                "task stop",
+                &["task_id", "shell_id"],
+                "stop task",
+            ),
+            with(
+                header("SendMessage", "send", "send message", &["to"], "agent"),
+                |d| d.primary_templates = strs(&["{to}: {summary}", "agent: {summary}"]),
+            ),
+            role("TodoWrite", AgentToolRole::TodoList),
+            role("Workflow", AgentToolRole::Workflow),
+        ]);
         p.memory_path_regex = Some(r"/\.claude/projects/[^/]+/memory/.*\.md$".into());
         p.mobile_monitor_only = true;
         // Claude Code 2.1.335 to 2.1.337's wording; a release that renames these needs its labels
@@ -431,11 +673,35 @@ pub static CLAUDE: CoreProfile = LazyLock::new(|| {
             pointer: "/tui",
             equals: "fullscreen",
         });
+        p.use_agent_wording = false;
+        p.sign_in = Some(SignInWire {
+            command: "claude auth login".into(),
+            api_key_env: "ANTHROPIC_API_KEY".into(),
+            sandbox_command: None,
+        });
+        p.startup_error_hints = ["native binary failed to launch", "exists but failed to launch"]
+            .map(|pattern| StartupErrorHintWire {
+                pattern: pattern.into(),
+                title: "Claude Code's native binary couldn't launch".into(),
+                body: NATIVE_BINARY_HINT.into(),
+                docs_url: Some(
+                    "https://agent-of-empires.com/docs/structured-view/troubleshooting/#native-binary-launch-failure"
+                        .into(),
+                ),
+            })
+            .into();
         p.oneshot_gate = Some("claude code");
         p.oneshot_strip_patterns = CLAUDE_BANNER_PATTERNS;
         p.taxonomy_reviewed = true;
     })
 });
+
+const NATIVE_BINARY_HINT: &str = "The adapter is installed but its bundled Claude Code native \
+sub-binary couldn't launch: the binary exists on disk and the kernel rejected the execve, so \
+reinstalling the adapter won't help. Likely causes: an architecture mismatch (an arm64 binary in an \
+amd64 sandbox container, or the reverse), a container image missing the dynamic loader or with a \
+glibc too old for the binary, or host node_modules bind-mounted into a container of a different \
+arch. Open the agent log below for the verbatim adapter error.";
 
 /// Line patterns of the Claude Code startup banner: a box whose borders and
 /// edges are box-drawing glyphs and whose logo is block elements, the notices
@@ -466,6 +732,12 @@ pub static CODEX: CoreProfile = LazyLock::new(|| {
         p.execution.clear_requires_driven_reset = true;
         p.execution.yolo_mode_id = Some("agent-full-access".into());
         p.native_config_agent = Some("codex");
+        // Codex's browser sign-in calls back to localhost, which a container can't receive.
+        p.sign_in = Some(SignInWire {
+            command: "codex login".into(),
+            api_key_env: "OPENAI_API_KEY".into(),
+            sandbox_command: Some("codex login --device-auth".into()),
+        });
         p.supports_subagents = true;
         p.card_aliases = CardAliases {
             execute: strs(&["shell", "bash"]),
@@ -735,6 +1007,15 @@ pub(crate) fn resolve_session(
                 "declared aliases overlap the clear and compact commands; keeping core's execution"),
         }
     }
+    // A header only changes what is drawn, so any launching plugin's table replaces core's.
+    if let Some(declared) = row
+        .and_then(|row| row.declared_profile.as_ref())
+        .filter(|declared| !declared.tool_presentations.is_empty())
+    {
+        execution
+            .tool_presentations
+            .clone_from(&declared.tool_presentations);
+    }
     execution.own_command = session.runs_own_acp_cmd(agent);
     SessionProfile {
         profile,
@@ -822,6 +1103,60 @@ mod tests {
     fn client(key: &str, session: &crate::session::config::SessionConfig) -> Arc<AgentProfile> {
         let agents = crate::acp::AgentRegistry::with_snapshot(&empty_registry());
         client_profile(empty_registry(), &agents, key, session)
+    }
+
+    #[test]
+    fn claude_headers_fill_templates_chips_and_fallbacks() {
+        use serde_json::json;
+        // (title, input, primary, chips)
+        let cases = [
+            (
+                "ScheduleWakeup",
+                json!({"delaySeconds": 300, "reason": "checking deploy", "prompt": "x"}),
+                "in 5m: checking deploy",
+                vec![],
+            ),
+            (
+                "ScheduleWakeup",
+                json!({"delaySeconds": 194}),
+                "in 3m 14s",
+                vec![],
+            ),
+            (
+                "SendMessage",
+                json!({"to": "a1", "summary": "Fix bug"}),
+                "a1: Fix bug",
+                vec![],
+            ),
+            (
+                "SendMessage",
+                json!({"summary": "Fix bug"}),
+                "agent: Fix bug",
+                vec![],
+            ),
+            ("SendMessage", json!({}), "agent", vec![]),
+            (
+                "Monitor",
+                json!({"description": "ci", "persistent": true, "timeout_ms": 90000}),
+                "ci",
+                vec!["persistent", "1m 30s"],
+            ),
+            (
+                "Monitor",
+                json!({"persistent": false}),
+                "background watch",
+                vec![],
+            ),
+            ("CronList", json!({}), "list active schedules", vec![]),
+        ];
+        let table = &CLAUDE.execution.tool_presentations;
+        for (title, input, primary, chips) in cases {
+            let got = tool_presentation(table, title, Some(&input)).expect(title);
+            assert_eq!(got.primary.as_deref(), Some(primary), "{title} {input}");
+            assert_eq!(got.chips, chips, "{title} {input}");
+        }
+        let wakeup = tool_presentation(table, "ScheduleWakeup", None).unwrap();
+        assert_eq!(wakeup.omit_args, ["prompt"]);
     }
 
     #[test]
@@ -937,7 +1272,7 @@ mod tests {
 
     #[test]
     fn agent_profile_wire_shape_is_versioned() {
-        const KEYS: [&str; 24] = [
+        const KEYS: [&str; 27] = [
             "card_aliases",
             "clear_aliases",
             "clear_requires_driven_reset",
@@ -953,13 +1288,16 @@ mod tests {
             "memory_path_regex",
             "mobile_monitor_only",
             "parent_meta_namespaces",
+            "sign_in",
             "skills",
             "special_titles",
+            "startup_error_hints",
             "subagent_tool_names",
             "supports_exit_plan_mode",
             "supports_subagents",
             "supports_wakeup_tools",
             "todos",
+            "use_agent_wording",
             "v",
             "yolo_mode_id",
         ];
@@ -989,7 +1327,7 @@ mod tests {
                 .collect();
             keys.sort_unstable();
             // Changing the shape needs a WIRE_VERSION bump and a new `v` here.
-            assert_eq!(value["v"], 1, "{key}");
+            assert_eq!(value["v"], 2, "{key}");
             assert_eq!(keys, KEYS, "{key}");
         }
         let claude = serde_json::to_value(to_wire(&CLAUDE, true)).unwrap();
@@ -1026,8 +1364,6 @@ mod tests {
             "subagent_tool_names": [], "card_aliases": {},
             "special_titles": {
                 "skill_names": ["skill", "claude-skill"],
-                "schedule_names": ["ScheduleWakeup", "CronCreate", "CronList", "CronDelete"],
-                "harness_names": ["ToolSearch", "Monitor", "TaskStop", "SendMessage"],
                 "workflow_names": ["Workflow"],
             },
             "memory_path_regex": r"/\.claude/projects/[^/]+/memory/.*\.md$",
@@ -1041,8 +1377,7 @@ mod tests {
                 "todos": todos, "skills": false, "legacy_mode_fallback": false,
                 "subagent_tool_names": subagents, "card_aliases": cards,
                 "special_titles": {
-                    "skill_names": [], "schedule_names": [],
-                    "harness_names": [], "workflow_names": [],
+                    "skill_names": [], "workflow_names": [],
                 },
                 "memory_path_regex": null,
                 "mobile_monitor_only": false,

@@ -26,6 +26,7 @@ mod common;
 mod frozen_environment;
 
 mod acp_lint_stream;
+mod acp_meta_schema;
 mod agents_detect;
 mod daemon_client;
 #[cfg(debug_assertions)]

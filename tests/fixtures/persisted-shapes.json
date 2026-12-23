@@ -175,8 +175,10 @@
             "capabilities": [
               "string"
             ],
+            "env_policy": "string",
             "granted_at": "string",
-            "manifest_hash": "string"
+            "manifest_hash": "string",
+            "takeover_policy": "string"
           },
           "settings": {
             "key": "string"
@@ -531,7 +533,19 @@
       "last_accessed_at": "string",
       "last_auto_title": "string",
       "last_idle_at": "string",
+      "launch_declaration": {
+        "command": "string",
+        "plugin": "string"
+      },
       "launch_executable": "string",
+      "launched_startup_turns": {
+        "command": [
+          "string"
+        ],
+        "extra_args": [
+          "string"
+        ]
+      },
       "lifecycle_generation": "number",
       "lifecycle_reservation": {
         "at": "string",
@@ -550,6 +564,10 @@
           "secs_since_epoch": "number"
         },
         "generation": "number",
+        "launch_declaration": {
+          "command": "string",
+          "plugin": "string"
+        },
         "launch_executable": "string",
         "launched": {
           "active": {
@@ -1198,6 +1216,10 @@
           },
           "confirm_desired_conversation": "boolean",
           "generation": "number",
+          "launch_declaration": {
+            "command": "string",
+            "plugin": "string"
+          },
           "launched": {
             "active": {
               "binding": {

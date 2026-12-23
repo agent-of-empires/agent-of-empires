@@ -209,7 +209,7 @@ async fn local_start_refusals_keep_the_specific_safe_message() {
             ))
             .unwrap();
         let error = client
-            .check_response(response.into(), false, Some(&epoch), false)
+            .check_response(response.into(), false, Some(&epoch), ErrorDetails::Default)
             .await
             .unwrap_err();
         assert_eq!(error.to_string(), message);
@@ -247,7 +247,7 @@ async fn start_failed_keeps_its_cursor_even_when_the_diagnostic_cannot_be_read()
         >()))
         .unwrap();
     let error = client
-        .check_response(response.into(), false, Some(&epoch), false)
+        .check_response(response.into(), false, Some(&epoch), ErrorDetails::Default)
         .await
         .unwrap_err();
     assert!(matches!(error, DaemonClientError::Committed {

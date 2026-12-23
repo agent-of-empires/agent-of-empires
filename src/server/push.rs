@@ -939,6 +939,7 @@ async fn fire_due_pushes(
     // Snapshot instances once; fire_due_pushes holds no locks across
     // the tokio::spawn boundary below.
     let instances = app_state.instances.read().await.clone();
+    let profiles = app_state.canonical_metadata.read().await.profiles.clone();
     let web_config = app_state.web_config.clone();
 
     for due in to_fire {
@@ -958,7 +959,9 @@ async fn fire_due_pushes(
             }
             continue;
         }
-        if !should_fire(event, &web_config, Some(instance)) {
+        if !should_fire(event, &web_config, Some(instance))
+            || super::state::hidden_in(instance, &profiles)
+        {
             continue;
         }
 
@@ -1050,7 +1053,10 @@ pub async fn fire_wake_fired_push(
         return;
     };
     let web_config = state.web_config.clone();
-    if !web_config.notifications_enabled || !web_config.notify_on_wake_fire {
+    if !web_config.notifications_enabled
+        || !web_config.notify_on_wake_fire
+        || state.session_hidden(session_id).await
+    {
         return;
     }
     if crate::session::is_tui_active(std::time::Duration::from_secs(30)) {
@@ -1177,7 +1183,7 @@ pub async fn fire_sandbox_login_push(
     let Some(push) = state.push.as_ref().cloned() else {
         return;
     };
-    if !state.web_config.notifications_enabled {
+    if !state.web_config.notifications_enabled || state.session_hidden(session_id).await {
         return;
     }
     if crate::session::is_tui_active(std::time::Duration::from_secs(30)) {

@@ -117,8 +117,8 @@ test.describe("Mobile keyboard detection and layout", () => {
   });
 
   test("an unknown-version profile does not keep the keyboard closed", async ({ page }) => {
-    // A v2 profile is ignored, so its mobile_monitor_only must not suppress auto-open.
-    const agent_profile = { ...CLAUDE_PROFILE, v: 2, mobile_monitor_only: true };
+    // A v3 profile is ignored, so its mobile_monitor_only must not suppress auto-open.
+    const agent_profile = { ...CLAUDE_PROFILE, v: 3, mobile_monitor_only: true };
     const handle = await mockTerminalApis(page, { sessionFields: { agent_profile } });
     await page.route("**/api/sessions/*/ensure", (r) => r.fulfill({ json: { ok: true } }));
     const proxyFocused = () =>

@@ -129,6 +129,10 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             put(api::edit_skill).delete(api::delete_skill),
         )
         .route(
+            "/api/sessions/restart-all",
+            post(api::restart_all_sessions).layer(read_only.clone()),
+        )
+        .route(
             "/api/sessions/empty-trash",
             post(api::empty_trash).layer(read_only.clone()),
         )
@@ -938,6 +942,11 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
     .layer(axum::middleware::from_fn(http_request_span))
     .layer(compression_layer())
     .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024))
+    // Outermost, so a refusal from any layer above still drains its body.
+    .layer(axum::middleware::from_fn_with_state(
+        state.shutdown.clone(),
+        super::body_drain::drain_unread_body,
+    ))
     .with_state(state)
 }
 

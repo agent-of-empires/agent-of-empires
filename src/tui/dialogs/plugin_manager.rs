@@ -18,7 +18,8 @@ use super::{centered_rect, DialogResult};
 use crate::plugin::changelog::{ChangelogEntry, UpdateChangelog};
 use crate::plugin::discover::{DiscoveryBadge, DiscoveryResult};
 use crate::plugin::install::{
-    InstallConsent, LiveToggle, ReapproveConsent, UpdateConsent, UpdatePreview,
+    capability_note, InstallConsent, LiveRestart, LiveToggle, ReapproveConsent, UpdateConsent,
+    UpdatePreview,
 };
 use crate::plugin::update_check::UpdateStatus;
 use crate::tui::components::hint_buttons::ListMouse;
@@ -91,8 +92,8 @@ enum Pending {
     Discover(oneshot::Receiver<Result<Vec<DiscoveryResult>, String>>),
     Preview(oneshot::Receiver<Result<(crate::acp::client::HttpClient, UpdatePreview), String>>),
     Apply(tokio::sync::watch::Receiver<UpdateObservation>),
-    /// An enable/disable; the Ok string says whether the daemon reconciled.
-    Toggle(oneshot::Receiver<Result<String, String>>),
+    /// A plugin change and its daemon reconciliation result.
+    Mutation(oneshot::Receiver<Result<String, String>>),
     InstallPreview(oneshot::Receiver<Result<InstallConsent, String>>),
     InstallApply(oneshot::Receiver<Result<String, String>>),
     Uninstall(oneshot::Receiver<Result<String, String>>),
@@ -401,6 +402,31 @@ fn setting_type_label(t: aoe_plugin_api::SettingType) -> &'static str {
     }
 }
 
+fn capability_lines(capabilities: &[String], theme: &Theme) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    for cap in capabilities {
+        lines.push(Line::from(Span::styled(
+            format!("  {cap}"),
+            Style::default().fg(theme.text),
+        )));
+        lines.extend(capability_notes(std::slice::from_ref(cap), theme));
+    }
+    lines
+}
+
+fn capability_notes(capabilities: &[String], theme: &Theme) -> Vec<Line<'static>> {
+    capabilities
+        .iter()
+        .filter_map(|cap| capability_note(cap))
+        .map(|note| {
+            Line::from(Span::styled(
+                format!("    {note}"),
+                Style::default().fg(theme.dimmed),
+            ))
+        })
+        .collect()
+}
+
 /// What a consent popup says about a plugin's UI: its slots, and the commands its pages run in the terminal.
 fn ui_lines(ui: &[crate::plugin::install::UiView], theme: &Theme) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
@@ -655,17 +681,7 @@ impl PluginManagerDialog {
             },
             Popup::Reapprove(consent) => match key.code {
                 KeyCode::Char('y') | KeyCode::Enter => {
-                    match crate::plugin::install::approve_installed(
-                        &consent.id,
-                        &consent.manifest_hash,
-                    ) {
-                        Ok(()) => {
-                            self.info = Some(format!("Approved {}.", consent.id));
-                            self.error = None;
-                            self.reload();
-                        }
-                        Err(e) => self.error = Some(format!("{e:#}")),
-                    }
+                    self.start_reapproval(consent);
                     DialogResult::Continue
                 }
                 KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('q') => DialogResult::Continue,
@@ -818,7 +834,39 @@ impl PluginManagerDialog {
             };
             let _ = tx.send(message);
         });
-        self.pending = Some(Pending::Toggle(rx));
+        self.pending = Some(Pending::Mutation(rx));
+        self.loading = Some("Applying…");
+        self.error = None;
+    }
+
+    fn start_reapproval(&mut self, consent: ReapproveConsent) {
+        let (tx, rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let ReapproveConsent {
+                id, fingerprint, ..
+            } = consent;
+            let approval = tokio::task::spawn_blocking({
+                let id = id.clone();
+                move || crate::plugin::install::approve_installed(&id, &fingerprint)
+            })
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|result| result.map_err(|error| format!("{error:#}")));
+            let result = match approval {
+                Err(error) => Err(error),
+                Ok(()) => Ok(match crate::plugin::install::restart_worker_live(&id).await {
+                    LiveRestart::Daemon => format!("Approved {id}; daemon refreshed."),
+                    LiveRestart::NoDaemon => {
+                        format!("Approved {id} locally; restart a running daemon to apply it.")
+                    }
+                    LiveRestart::DaemonStale { reason } => format!(
+                        "Approved {id} locally. Daemon not refreshed ({reason}); restart it before launching affected sessions."
+                    ),
+                }),
+            };
+            let _ = tx.send(result);
+        });
+        self.pending = Some(Pending::Mutation(rx));
         self.loading = Some("Applying…");
         self.error = None;
     }
@@ -1297,7 +1345,7 @@ impl PluginManagerDialog {
                 }
                 true
             }
-            Pending::Toggle(rx) => match rx.try_recv() {
+            Pending::Mutation(rx) => match rx.try_recv() {
                 Ok(result) => {
                     self.pending = None;
                     self.loading = None;
@@ -1313,7 +1361,7 @@ impl PluginManagerDialog {
                 }
                 Err(TryRecvError::Empty) => false,
                 Err(TryRecvError::Closed) => {
-                    self.error = Some("Toggle failed.".to_string());
+                    self.error = Some("Plugin change interrupted.".to_string());
                     self.pending = None;
                     self.loading = None;
                     true
@@ -1498,6 +1546,7 @@ impl PluginManagerDialog {
                 ),
                 Style::default().fg(theme.waiting),
             )));
+            lines.extend(capability_notes(&consent.added_capabilities, theme));
         }
         if !consent.removed_capabilities.is_empty() {
             lines.push(Line::from(Span::styled(
@@ -1602,12 +1651,7 @@ impl PluginManagerDialog {
                 "Capabilities:",
                 Style::default().fg(theme.waiting),
             )));
-            for cap in &consent.capabilities {
-                lines.push(Line::from(Span::styled(
-                    format!("  {cap}"),
-                    Style::default().fg(theme.text),
-                )));
-            }
+            lines.extend(capability_lines(&consent.capabilities, theme));
         }
         if !consent.build_steps.is_empty() {
             lines.push(Line::from(Span::styled(
@@ -1688,12 +1732,7 @@ impl PluginManagerDialog {
                 "Capabilities:",
                 Style::default().fg(theme.waiting),
             )));
-            for cap in &consent.capabilities {
-                lines.push(Line::from(Span::styled(
-                    format!("  {cap}"),
-                    Style::default().fg(theme.text),
-                )));
-            }
+            lines.extend(capability_lines(&consent.capabilities, theme));
         }
         lines.extend(ui_lines(&consent.ui, theme));
         if !consent.agent_integrations.is_empty() {
@@ -1819,12 +1858,7 @@ impl PluginManagerDialog {
                     theme.waiting
                 }),
             )));
-            for cap in &view.capabilities {
-                lines.push(Line::from(Span::styled(
-                    format!("  {cap}"),
-                    Style::default().fg(theme.text),
-                )));
-            }
+            lines.extend(capability_lines(&view.capabilities, theme));
         }
         if !view.ui_contributions.is_empty() {
             lines.push(Line::from(Span::styled(
@@ -2492,7 +2526,7 @@ mod mouse_tests {
                     ..Default::default()
                 },
             ],
-            manifest_hash: "sha256:hash".into(),
+            fingerprint: "sha256:hash".into(),
         }));
         let buffer = draw(100, 30, |f, theme| dialog.render(f, f.area(), theme));
         // The command renders with visible escapes and its plain text intact,

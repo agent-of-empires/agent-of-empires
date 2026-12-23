@@ -29,6 +29,7 @@ vi.mock("../../hooks/useMobileKeyboard", () => ({
 vi.mock("../../lib/api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../lib/api")>();
   return {
+    fetchSpeech: async () => null,
     ensureSession,
     ensureTerminal,
     pasteImage: pasteImage.mockImplementation(actual.pasteImage),

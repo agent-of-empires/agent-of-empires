@@ -250,7 +250,7 @@ function explain(code: string | null, message: string | null): string {
 }
 
 /** Connects aoe to a Speech server: own or cloud, then one field. The Daemon finds out the rest. */
-export function SpeechSetup({ readOnly = false }: { readOnly?: boolean }) {
+export function SpeechSetup({ readOnly = false, onConnected }: { readOnly?: boolean; onConnected?: () => void }) {
   const [status, setStatus] = useState<SpeechStatus | null>(null);
   const [failed, setFailed] = useState(false);
   const [seconds, setSeconds] = useState<number | null>(null);
@@ -270,8 +270,9 @@ export function SpeechSetup({ readOnly = false }: { readOnly?: boolean }) {
     let live = true;
     void fetchSpeech().then((next) => {
       if (!live) return;
-      setStatus(next);
-      setFailed(!next);
+      const known = next === "refused" ? null : next;
+      setStatus(known);
+      setFailed(!known);
     });
     return () => {
       live = false;
@@ -289,6 +290,7 @@ export function SpeechSetup({ readOnly = false }: { readOnly?: boolean }) {
     setKey("");
     setOther(null);
     setNeedsSignIn(false);
+    onConnected?.();
   };
   const restart = () => {
     setError(null);
@@ -431,7 +433,10 @@ export function SpeechSetup({ readOnly = false }: { readOnly?: boolean }) {
               }}
             />
             {keyField("Key")}
-            <p className={FIELD_HINT}>You get one at {provider.keys_at}. It stays on aoe&apos;s computer.</p>
+            <p className={FIELD_HINT}>
+              You get one at {provider.keys_at}. It stays on aoe&apos;s computer.
+              {provider.note && ` ${provider.note}`}
+            </p>
           </>
         )}
 

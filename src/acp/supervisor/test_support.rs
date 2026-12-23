@@ -64,6 +64,12 @@ impl<S: BroadcastSink> Supervisor<S> {
         self
     }
 
+    /// A test's home is deleted under a running `npm ci`, which then fills it again.
+    pub fn without_adapter_installs(mut self) -> Self {
+        self.installs_adapters = false;
+        self
+    }
+
     pub fn with_launcher(mut self, launcher: Launcher) -> Self {
         self.launcher = launcher;
         self.installs_adapters = false;
@@ -1095,6 +1101,7 @@ impl HeldAttachRunner {
                                     acp_session_id: native_id.clone(),
                                     result: serde_json::json!({}),
                                     adapter_frames: 0,
+                                    turn_signals_kept: true,
                                 },
                             )
                             .await

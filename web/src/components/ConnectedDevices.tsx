@@ -169,7 +169,7 @@ export function ConnectedDevices() {
                       ? "bg-status-running"
                       : isInactive(device.last_seen)
                         ? "bg-status-idle"
-                        : "bg-status-waiting"
+                        : "bg-status-warning"
                   }`}
                 />
                 <span className="font-body text-[13px] md:text-body font-medium text-text-primary">

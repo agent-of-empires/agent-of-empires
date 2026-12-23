@@ -224,7 +224,7 @@ impl Instance {
             self.unproven_native_birth_generation.is_none(),
             LaunchIndeterminateCause::OwnershipUnproven
         );
-        if self.expects_shell() || !self.launches_agent_itself() {
+        if self.expects_shell() || !self.launches_agent_for_terminal_pane() {
             return Ok(true);
         }
         if pane.pane_current_command.as_deref().is_some_and(|command| {

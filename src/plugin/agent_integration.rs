@@ -173,6 +173,30 @@ fn claims_bundled(entry: &AgentIntegrationContribution) -> bool {
         && entry.command.is_some()
 }
 
+fn matches_bundled_store(entry: &AgentIntegrationContribution) -> bool {
+    entry.store.is_none()
+        || super::bundled_agents::definition(&entry.tool).and_then(|fallback| fallback.native_store)
+            == entry.store.as_ref()
+}
+
+/// Whether `entry`'s `store` is refused: only a reserved-namespace takeover of a
+/// bundled tool may declare one, and it must equal the fallback's.
+fn store_refused(plugin: &super::LoadedPlugin, entry: &AgentIntegrationContribution) -> bool {
+    if entry.store.is_none() {
+        return false;
+    }
+    let allowed = plugin.manifest.id.is_reserved_namespace() && matches_bundled_store(entry);
+    if !allowed {
+        warn_reserved(
+            plugin.id(),
+            &entry.tool,
+            &entry.tool,
+            "a store is only allowed on a reserved-namespace takeover and must equal the bundled fallback's",
+        );
+    }
+    !allowed
+}
+
 /// Whether `entry` of an active `plugin` is a usable launch declaration. A
 /// bundled fallback is replaced only by a reserved-namespace API 21 launch
 /// declaration for its exact tool name; every other name is unrestricted.
@@ -180,6 +204,9 @@ fn launch_declaration_applies(
     plugin: &super::LoadedPlugin,
     entry: &AgentIntegrationContribution,
 ) -> bool {
+    if store_refused(plugin, entry) {
+        return false;
+    }
     if !super::bundled_agents::contains(&entry.tool) {
         return true;
     }
@@ -205,6 +232,9 @@ pub(crate) fn acp_declaration_applies(
     plugin: &super::LoadedPlugin,
     entry: &AgentIntegrationContribution,
 ) -> bool {
+    if store_refused(plugin, entry) {
+        return false;
+    }
     let (reserved, reason) = if super::bundled_agents::contains(&entry.tool) {
         (
             (!plugin.manifest.id.is_reserved_namespace()).then_some(entry.tool.as_str()),
@@ -549,14 +579,33 @@ impl DeclaredAgent {
         let mut definition = data.definition(entry, status)?;
         definition.mounts_hook_dir =
             status || entry.hooks.is_some() || definition.publishes_sandbox_sidecar();
-        // A manifest declares no fork mechanism, so a declaration that takes
-        // over a bundled tool keeps that fallback's: without it AoE reads a
+        // A manifest declares no fork mechanism or argv grammar, so a declaration
+        // that takes over a bundled tool keeps that fallback's: without it AoE reads a
         // `--fork` launch as one that honours a reserved child id, and adopts a
-        // placeholder the agent never learns.
+        // placeholder the agent never learns. The store stays the fallback's,
+        // which every route reads by native identity.
         if let Some(fallback) = super::bundled_agents::definition(&entry.tool) {
             definition.fork_strategy = fallback.fork_strategy;
             definition.fork_host_only = fallback.fork_host_only;
+            definition.native_store = fallback.native_store;
+            definition.argv_grammar = fallback.argv_grammar();
+        } else {
+            definition.native_store = None;
         }
+        // An undeclared table stays the bundled one. A declared table replaces the
+        // switches, value options and refused subcommands; the bundled selector and
+        // hook-disabling rules describe the binary, so declared ones only add to them.
+        let grammar = definition.argv_grammar();
+        let bundled = bundled_agent_for(grammar).and_then(|bundled| bundled.managed_argv);
+        let floor = selector_floor(grammar);
+        let merged = definition
+            .managed_argv
+            .zip(bundled)
+            .map(|(declared, bundled)| MergedArgv::new(declared, bundled, &floor));
+        definition.managed_argv = match &merged {
+            Some(merged) => Some(merged.table(definition.managed_argv.as_ref())),
+            None => definition.managed_argv.or(bundled),
+        };
         Some(use_agent(&definition))
     }
 
@@ -570,6 +619,102 @@ impl DeclaredAgent {
             .capabilities
             .iter()
             .any(|c| c.as_str() == capability)
+    }
+}
+
+fn bundled_agent_for(
+    grammar: Option<crate::agents::SessionCaptureBackend>,
+) -> Option<&'static crate::agents::AgentDef<'static>> {
+    super::bundled_agents::definitions()
+        .find(|bundled| grammar.is_some() && bundled.argv_grammar() == grammar)
+}
+
+/// The flags that pick a conversation whatever a declaration lists: the bundled agent's
+/// selectors and resume flags, and OMP's other `--resume`-style flags, which its bundled
+/// table leaves unlisted rather than refused.
+fn selector_floor(grammar: Option<crate::agents::SessionCaptureBackend>) -> Vec<&'static str> {
+    let Some(bundled) = bundled_agent_for(grammar) else {
+        return Vec::new();
+    };
+    let mut floor = bundled
+        .managed_argv
+        .map_or_else(Vec::new, |argv| argv.selector_flags.to_vec());
+    match bundled
+        .session_support
+        .as_ref()
+        .map(|support| support.resume)
+    {
+        Some(crate::agents::ResumeStrategy::Flag(flag)) => floor.push(flag),
+        Some(crate::agents::ResumeStrategy::FlagPair {
+            existing,
+            new_session,
+        }) => floor.extend([existing, new_session]),
+        _ => {}
+    }
+    if grammar == Some(crate::agents::SessionCaptureBackend::Omp) {
+        floor.extend(crate::session::capture::OMP_RESUME_STYLE_FLAGS);
+    }
+    floor
+}
+
+/// A declared `managed_argv` joined with the bundled table's selector and hook-disabling
+/// rules. A bundled selector is never a switch or value option, so a launch that picks
+/// its own conversation stays unmanaged.
+struct MergedArgv<'a> {
+    value_options: Vec<&'a str>,
+    switches: Vec<&'a str>,
+    selector_flags: Vec<&'a str>,
+    hook_disabling: Vec<&'a str>,
+    hook_disabling_unless: Vec<(&'a str, &'a str)>,
+}
+
+fn union<'a, T: PartialEq + Copy>(first: &'a [T], second: &'a [T]) -> Vec<T> {
+    let mut out = first.to_vec();
+    for item in second {
+        if !out.contains(item) {
+            out.push(*item);
+        }
+    }
+    out
+}
+
+impl<'a> MergedArgv<'a> {
+    fn new(
+        declared: crate::agents::ManagedArgv<'a>,
+        bundled: crate::agents::ManagedArgv<'a>,
+        floor: &'a [&'a str],
+    ) -> Self {
+        let selector_flags = union(floor, declared.selector_flags);
+        let unselected = |list: &[&'a str]| {
+            list.iter()
+                .copied()
+                .filter(|flag| !selector_flags.contains(flag))
+                .collect()
+        };
+        Self {
+            value_options: unselected(declared.value_options),
+            switches: unselected(declared.switches),
+            hook_disabling: union(bundled.hook_disabling, declared.hook_disabling),
+            hook_disabling_unless: union(
+                bundled.hook_disabling_unless,
+                declared.hook_disabling_unless,
+            ),
+            selector_flags,
+        }
+    }
+
+    fn table<'b>(
+        &'b self,
+        declared: Option<&crate::agents::ManagedArgv<'b>>,
+    ) -> crate::agents::ManagedArgv<'b> {
+        crate::agents::ManagedArgv {
+            value_options: &self.value_options,
+            switches: &self.switches,
+            forbidden_subcommands: declared.map_or(&[], |argv| argv.forbidden_subcommands),
+            selector_flags: &self.selector_flags,
+            hook_disabling: &self.hook_disabling,
+            hook_disabling_unless: &self.hook_disabling_unless,
+        }
     }
 }
 
@@ -806,11 +951,88 @@ pub(super) fn display_arg(arg: &str) -> String {
 
 /// Whether `integration` of `plugin_id` replaces the bundled support for its tool.
 pub(crate) fn takes_over(plugin_id: &str, integration: &AgentIntegrationContribution) -> bool {
-    let acp_takeover = integration.acp.as_ref().is_some_and(|acp| {
-        super::bundled_agents::contains(&integration.tool) && acp.id == integration.tool
-    });
-    (claims_bundled(integration) || acp_takeover)
+    (claims_bundled(integration) || claims_bundled_acp(integration))
         && aoe_plugin_api::PluginId::new(plugin_id).is_ok_and(|id| id.is_reserved_namespace())
+}
+
+fn claims_bundled_acp(entry: &AgentIntegrationContribution) -> bool {
+    super::bundled_agents::contains(&entry.tool)
+        && entry.acp.as_ref().is_some_and(|acp| acp.id == entry.tool)
+}
+
+#[derive(Ord, PartialOrd, Eq, PartialEq, serde::Serialize)]
+enum TakeoverEffect {
+    Terminal { sandbox_mounts: bool },
+    Acp,
+}
+
+pub(super) struct TakeoverPolicy<'a>(Option<Vec<(&'a str, TakeoverEffect)>>);
+
+impl<'a> TakeoverPolicy<'a> {
+    pub(super) fn for_manifest(manifest: &'a aoe_plugin_api::PluginManifest) -> Self {
+        if !manifest.id.is_reserved_namespace() {
+            return Self(None);
+        }
+        let mut effects = None;
+        for entry in &manifest.agent_integrations {
+            let terminal =
+                manifest.api_version >= 21 && entry.command.is_some() && entry.launch.is_some();
+            if !terminal && entry.acp.is_none() {
+                continue;
+            }
+            // An empty policy records that none of the declarations took over.
+            let effects = effects.get_or_insert_with(Vec::new);
+            if !matches_bundled_store(entry) {
+                continue;
+            }
+            if terminal && claims_bundled(entry) {
+                effects.push((
+                    entry.tool.as_str(),
+                    TakeoverEffect::Terminal {
+                        sandbox_mounts:
+                            crate::session::config::container_config::sandbox_mounts_apply(entry),
+                    },
+                ));
+            }
+            if claims_bundled_acp(entry) {
+                effects.push((entry.tool.as_str(), TakeoverEffect::Acp));
+            }
+        }
+        Self(effects)
+    }
+
+    pub(super) fn digest(self) -> Option<String> {
+        let mut effects = self.0?;
+        effects.sort_unstable();
+        let bytes = serde_json::to_vec(&effects).expect("takeover policy serializes");
+        Some(aoe_plugin_api::PluginManifest::hash_bytes(&bytes))
+    }
+
+    pub(super) fn covered_by(self, approved: Option<&str>) -> bool {
+        if let Some(approved) = approved {
+            return self.digest().as_deref() == Some(approved);
+        }
+        // Before grants recorded this policy, Claude and OMP could take over,
+        // but only Claude could replace sandbox mounts.
+        self.0.into_iter().flatten().all(|effect| {
+            matches!(
+                effect,
+                ("claude", _)
+                    | (
+                        "omp",
+                        TakeoverEffect::Acp
+                            | TakeoverEffect::Terminal {
+                                sandbox_mounts: false
+                            }
+                    )
+            )
+        })
+    }
+}
+
+#[cfg(any(test, debug_assertions))]
+pub(crate) fn fixture_takeover_policy(manifest: &aoe_plugin_api::PluginManifest) -> Option<String> {
+    TakeoverPolicy::for_manifest(manifest).digest()
 }
 
 /// Whether a launch applies `integration`'s `sandbox_mounts`, which is what
@@ -823,6 +1045,7 @@ pub(crate) fn applies_sandbox_mounts(
 ) -> bool {
     claims_bundled(integration)
         && takes_over(plugin_id, integration)
+        && matches_bundled_store(integration)
         && crate::session::config::container_config::sandbox_mounts_apply(integration)
 }
 
@@ -906,6 +1129,62 @@ pub fn launch_env_line(
     })
 }
 
+/// The managed argv tables. Selector flags and hook-disabling options get their own
+/// lines: they change which conversation resumes and whether AoE's hooks run.
+///
+/// `floor` lists the selectors the host keeps whatever is declared. A switch or value option on
+/// it is dropped at launch, so it is not listed as admitted.
+fn managed_argv_consent_lines(
+    argv: &aoe_plugin_api::agent_integration::ManagedArgvDeclaration,
+    floor: &[&str],
+) -> Vec<String> {
+    let join = |list: &[String]| {
+        list.iter()
+            .map(|value| display_command(value))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let admitted = |list: &[String]| -> Vec<String> {
+        list.iter()
+            .filter(|flag| !floor.contains(&flag.as_str()))
+            .cloned()
+            .collect()
+    };
+    let mut lines = Vec::new();
+    for (label, list) in [
+        ("managed value options", &admitted(&argv.value_options)),
+        ("managed switches", &admitted(&argv.switches)),
+        ("managed refused subcommands", &argv.forbidden_subcommands),
+        (
+            "Session selectors, which pick the conversation instead of AoE",
+            &argv.selector_flags,
+        ),
+    ] {
+        if !list.is_empty() {
+            lines.push(format!("  {label}: {}", join(list)));
+        }
+    }
+    let disabling: Vec<String> = argv
+        .hook_disabling
+        .iter()
+        .map(|flag| display_command(flag))
+        .chain(argv.hook_disabling_unless.iter().map(|rule| {
+            format!(
+                "{} without {}",
+                display_command(&rule.option),
+                display_command(&rule.contains)
+            )
+        }))
+        .collect();
+    if !disabling.is_empty() {
+        lines.push(format!(
+            "  Disables AoE session hooks: {}",
+            disabling.join(", ")
+        ));
+    }
+    lines
+}
+
 /// Display every declaration without interpreting its contents as terminal control sequences.
 pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution) -> Vec<String> {
     let mut lines = vec![format!(
@@ -937,6 +1216,7 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
             ("model", &launch.model_flag),
             ("session name", &launch.session_name_flag),
             ("cheap model", &launch.oneshot_cheap_model),
+            ("resume command", &launch.resume_command),
         ] {
             if let Some(flag) = flag {
                 flags.push(format!("{name} {}", display_command(flag)));
@@ -1009,6 +1289,25 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
             ));
         }
         lines.extend(launch_env_line(launch));
+        if let Some(argv) = &launch.managed_argv {
+            let grammar = super::bundled_agents::definition(&integration.tool)
+                .and_then(|bundled| bundled.argv_grammar())
+                .or_else(|| {
+                    launch
+                        .capture
+                        .as_ref()
+                        .and_then(|capture| match capture.backend {
+                            aoe_plugin_api::agent_integration::AgentCaptureBackend::Omp => {
+                                Some(crate::agents::SessionCaptureBackend::Omp)
+                            }
+                            aoe_plugin_api::agent_integration::AgentCaptureBackend::ExtensionSidecar => {
+                                Some(crate::agents::SessionCaptureBackend::ExtensionSidecar)
+                            }
+                            _ => None,
+                        })
+                });
+            lines.extend(managed_argv_consent_lines(argv, &selector_floor(grammar)));
+        }
         if let Some(resume) = &launch.resume {
             let resume = match resume {
                 AgentResumeDeclaration::Flag { flag } => format!("flag {}", display_command(flag)),
@@ -1398,6 +1697,7 @@ fn profile_consent_lines(profile: &AgentProfileDeclaration) -> Vec<String> {
     .collect();
     let cards = &profile.card_aliases;
     let titles = &profile.special_titles;
+    let presented: Vec<String> = profile.tool_presentations.keys().cloned().collect();
     let mut lines = vec![format!(
         "  profile: {}",
         if flags.is_empty() {
@@ -1418,9 +1718,8 @@ fn profile_consent_lines(profile: &AgentProfileDeclaration) -> Vec<String> {
         ("fetch cards", &cards.fetch),
         ("think cards", &cards.think),
         ("skill titles", &titles.skill_names),
-        ("schedule titles", &titles.schedule_names),
-        ("harness titles", &titles.harness_names),
         ("workflow titles", &titles.workflow_names),
+        ("tool card headers", &presented),
     ] {
         if !values.is_empty() {
             lines.push(format!(
@@ -1452,6 +1751,40 @@ fn profile_consent_lines(profile: &AgentProfileDeclaration) -> Vec<String> {
                 .map(|label| quoted(label))
                 .collect::<Vec<_>>()
                 .join(", ")
+        ));
+    }
+    if let Some(sign_in) = &profile.sign_in {
+        let sandbox = sign_in
+            .sandbox_command
+            .as_deref()
+            .map(|command| format!(" (sandboxed: {})", display_command(command)))
+            .unwrap_or_default();
+        lines.push(format!(
+            "    sign-in command shown to the user: {}{sandbox}",
+            display_command(&sign_in.command)
+        ));
+        lines.push(format!(
+            "    sign-in API key variable: {}",
+            quoted(&sign_in.api_key_env)
+        ));
+    }
+    for hint in &profile.startup_error_hints {
+        let docs = hint
+            .docs_url
+            .as_deref()
+            .map(|url| format!(", links to {}", display_command(url)))
+            .unwrap_or_default();
+        lines.push(format!(
+            "    startup error hint on {}: shows {} with body {}{docs}",
+            quoted(&hint.pattern),
+            quoted(&hint.title),
+            quoted(&hint.body)
+        ));
+    }
+    if let Some(wording) = profile.use_agent_wording {
+        lines.push(format!(
+            "    profile use agent wording: {}",
+            if wording { "on" } else { "off" }
         ));
     }
     if profile.declares_execution() {
@@ -1504,7 +1837,7 @@ pub fn hook_declaring_tools(registry: &super::PluginRegistry) -> Vec<String> {
 /// makes the name ambiguous.
 pub(super) fn install_pane_rules(registry: &super::PluginRegistry) {
     let mut claims: HashMap<&str, usize> = HashMap::new();
-    let mut declared: Vec<(&str, Vec<crate::tmux::detect::DeclaredRule>)> = Vec::new();
+    let mut declared: Vec<(&str, &str, Vec<crate::tmux::detect::DeclaredRule>)> = Vec::new();
     for plugin in registry.active() {
         for entry in &plugin.manifest.agent_integrations {
             if entry.command.is_none()
@@ -1522,14 +1855,14 @@ pub(super) fn install_pane_rules(registry: &super::PluginRegistry) {
                 continue;
             };
             let rules = pane.iter().filter_map(pane_rule).collect();
-            declared.push((entry.tool.as_str(), rules));
+            declared.push((entry.tool.as_str(), plugin.id(), rules));
         }
     }
     crate::tmux::detect::install_declared_pane_rules(
         declared
             .into_iter()
-            .filter(|(tool, _)| claims[tool] == 1)
-            .map(|(tool, rules)| (tool.to_string(), rules))
+            .filter(|(tool, _, _)| claims[tool] == 1)
+            .map(|(tool, plugin, rules)| (tool.to_string(), plugin.to_string(), rules))
             .collect(),
     );
 }
@@ -1702,7 +2035,9 @@ fn custom_ownership(instance: &Instance, tool: &str) -> CustomOwnership {
 /// The repo layer is deliberately absent. Repo `custom_agents` merges to empty,
 /// so it cannot change ownership, while reading it opens a git repository per
 /// call and would let a malformed repo file fail a proven decision closed.
-fn effective_config(instance: &Instance) -> Result<std::sync::Arc<crate::session::Config>, ()> {
+pub(crate) fn effective_config(
+    instance: &Instance,
+) -> Result<std::sync::Arc<crate::session::Config>, ()> {
     config_for_profile(&instance.effective_profile())
 }
 
@@ -2305,7 +2640,13 @@ fn validate_response(
     Ok(())
 }
 
+/// The reply is published, but the keys that wake the provider failed. Holds the cause.
+#[derive(Debug, thiserror::Error)]
+#[error("Your answer is saved, but waking the agent failed: {0}.")]
+pub struct ReplyNotWoken(pub String);
+
 /// Validate the current provider identity, publish its reply atomically, then send only declared keys.
+/// [`ReplyNotWoken`] when only the keys failed.
 pub fn respond(
     instance: &Instance,
     expected: &AgentIntegrationSnapshot,
@@ -2387,10 +2728,11 @@ pub fn respond(
         .map(|name| crate::agents::KeyToken::Named(name))
         .collect();
     tmux.send_key_tokens(&tokens)
+        .map_err(|error| ReplyNotWoken(error.to_string()).into())
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     use std::time::SystemTime;
@@ -2499,6 +2841,139 @@ contains = "working"
         );
     }
 
+    pub(crate) fn takeover_plugin(
+        id: &str,
+        tool: &str,
+        enabled: bool,
+        pane_rules: bool,
+    ) -> Vec<super::super::LoadedPlugin> {
+        let detection = if pane_rules {
+            r#"
+[agent_integrations.detection]
+mode = "native_or_pane"
+[[agent_integrations.detection.pane]]
+status = "running"
+contains = "plugin-says-busy"
+"#
+        } else {
+            ""
+        };
+        let mut plugins = pane_rule_plugins(&[(id, "")]);
+        plugins[0].manifest = toml::from_str(&format!(
+            r#"
+id = "{id}"
+name = "Takeover"
+version = "1.0.0"
+api_version = 39
+capabilities = ["session.integration"]
+[[agent_integrations]]
+tool = "{tool}"
+command = "{tool}-next"
+provider_versions = [">=1.0.0"]
+[agent_integrations.launch]
+{detection}
+"#
+        ))
+        .unwrap();
+        plugins[0].enabled = enabled;
+        plugins
+    }
+
+    /// A takeover's pane rules read a Session only while its recorded owner matches the
+    /// approved, enabled declaration; every other Session keeps core's detector.
+    #[test]
+    #[serial_test::serial(hook_base)]
+    fn declared_rules_read_only_the_sessions_their_plugin_launched() {
+        use crate::session::Status;
+        let temp = tempfile::tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let declaration = |plugin: &str, command: &str| {
+            Some(crate::session::LaunchDeclaration {
+                plugin: plugin.into(),
+                command: command.into(),
+            })
+        };
+        for tool in ["claude", "omp"] {
+            let next = declaration("aoe.takeover", &format!("{tool}-next"));
+            // (case, recorded declaration, plugin enabled, pane rules declared, declared rules read)
+            for (case, recorded, enabled, pane_rules, wins) in [
+                ("matching owner", next.clone(), true, true, true),
+                ("no owner", None, true, true, false),
+                ("plugin disabled", next.clone(), false, true, false),
+                (
+                    "command changed",
+                    declaration("aoe.takeover", "x"),
+                    true,
+                    true,
+                    false,
+                ),
+                (
+                    "another plugin",
+                    declaration("aoe.other", &format!("{tool}-next")),
+                    true,
+                    true,
+                    false,
+                ),
+                ("no pane rules", next.clone(), true, false, false),
+            ] {
+                let plugins = takeover_plugin("aoe.takeover", tool, enabled, pane_rules);
+                let _registry = super::super::install_test_registry(plugins);
+                let mut instance = Instance::new(case, "/tmp");
+                instance.tool = tool.into();
+                instance.launch_declaration = recorded;
+                let screen = "plugin-says-busy";
+                let status =
+                    crate::tmux::detect_status_from_content_for(&instance, "", screen, tool);
+                assert_eq!(status == Status::Running, wins, "{tool}: {case}");
+                assert_eq!(
+                    crate::tmux::detect_status_from_content_in("", screen, tool),
+                    Status::Idle,
+                    "{tool}: a tool name alone never lets a declaration outrank core"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[serial_test::serial(hook_base)]
+    fn only_a_takeover_launch_records_an_owner() {
+        let temp = tempfile::tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
+        for (tool, plugin, id, want) in [
+            (
+                "claude",
+                takeover_plugin("aoe.takeover", "claude", true, false),
+                "aoe.takeover",
+                true,
+            ),
+            (
+                "omp",
+                takeover_plugin("aoe.takeover", "omp", true, false),
+                "aoe.takeover",
+                true,
+            ),
+            (
+                "helper",
+                pane_rule_plugins(&[("acme.panes", "")]),
+                "acme.panes",
+                false,
+            ),
+            ("claude", Vec::new(), "", false),
+        ] {
+            let _registry = super::super::install_test_registry(plugin);
+            let mut instance = Instance::new("owner", "/tmp");
+            instance.tool = tool.into();
+            let expected = want.then(|| crate::session::LaunchDeclaration {
+                plugin: id.into(),
+                command: format!("{tool}-next"),
+            });
+            let owner = instance
+                .declared_agent()
+                .and_then(|declared| instance.launch_owner(&declared));
+            assert_eq!(owner, expected, "{tool}");
+        }
+    }
+
     #[test]
     fn only_a_sandbox_capture_declaration_mounts_the_hook_directory() {
         for (sandbox, publishes) in [("pane_scoped", true), ("unsupported", false)] {
@@ -2524,7 +2999,7 @@ contains = "working"
 id = "acme.capture"
 name = "Capture"
 version = "1.0.0"
-api_version = 52
+api_version = 72
 [[agent_integrations]]
 tool = "example-helper"
 command = "TOKEN=local example-helper --flag"
@@ -2533,6 +3008,7 @@ oneshot_flag = "-p"
 model_flag = "--model"
 session_name_flag = "--label"
 oneshot_cheap_model = "tiny"
+resume_command = "/resume {id}"
 aliases = ["other-helper"]
 [agent_integrations.launch.yolo]
 kind = "flag"
@@ -2550,19 +3026,25 @@ deny = [{ kind = "literal", value = "n" }]
 "#,
         )
         .unwrap();
-        let registry = std::sync::Arc::new(super::super::PluginRegistry::from_test_plugins(vec![
-            super::super::LoadedPlugin {
-                manifest,
-                enabled: true,
-                trust: aoe_plugin_api::TrustLevel::Community,
-                validation: super::super::registry::ValidationState::Local,
-                source: None,
-                dir: None,
-                manifest_hash: String::new(),
-                granted: true,
-            },
-        ]));
+        let _registry = super::super::install_test_registry(vec![super::super::LoadedPlugin {
+            manifest,
+            enabled: true,
+            trust: aoe_plugin_api::TrustLevel::Community,
+            validation: super::super::registry::ValidationState::Local,
+            source: None,
+            dir: None,
+            manifest_hash: String::new(),
+            granted: true,
+        }]);
+        let registry = super::super::registry();
         let agent = declared_agent(registry.clone(), "example-helper", std::iter::empty()).unwrap();
+        let resume = |sid: &str| {
+            agent
+                .with_definition(|definition| definition.resume_command_for(sid))
+                .flatten()
+        };
+        assert_eq!(resume("abc-1").as_deref(), Some("/resume abc-1"));
+        assert_eq!(resume("a b; rm"), None);
         let mut instance = Instance::new("generic-capture", "/tmp");
         instance.tool = "example-helper".into();
         instance.command = "TOKEN=local example-helper --flag".into();
@@ -2992,9 +3474,9 @@ send_keys_enter_delay_ms = {delay_ms}
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("aoe-plugin.toml"), manifest).unwrap();
         // A reserved id loads only as a local dev plugin.
-        let reserved = aoe_plugin_api::PluginId::new(plugin_id.to_owned())
-            .unwrap()
-            .is_reserved_namespace();
+        let parsed = aoe_plugin_api::PluginManifest::from_toml_str(manifest).unwrap();
+        let reserved = parsed.id.is_reserved_namespace();
+        let takeover_policy = TakeoverPolicy::for_manifest(&parsed).digest();
         crate::session::update_config(|config| {
             config.plugins.insert(
                 plugin_id.to_string(),
@@ -3007,6 +3489,7 @@ send_keys_enter_delay_ms = {delay_ms}
                         ),
                         capabilities: capabilities.iter().map(|c| (*c).to_owned()).collect(),
                         env_policy: None,
+                        takeover_policy,
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..PluginConfig::default()
@@ -3054,6 +3537,7 @@ oneshot_flag = "-p"
                         ),
                         capabilities: Vec::new(),
                         env_policy: None,
+                        takeover_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..Default::default()
@@ -3140,6 +3624,7 @@ oneshot_flag = "-p"
                             ),
                             capabilities: Vec::new(),
                             env_policy: None,
+                            takeover_policy: None,
                             granted_at: crate::time::Timestamp::now(),
                         }),
                         ..Default::default()
@@ -3312,6 +3797,7 @@ mode = "native_only"
                         ),
                         capabilities: vec!["session.integration".into()],
                         env_policy: None,
+                        takeover_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..Default::default()
@@ -4119,7 +4605,7 @@ api_version = 36
         let response = AgentIntegrationResponse::Approval {
             choice: IntegrationApprovalChoice::Allow,
         };
-        respond(&instance, &current, response).unwrap();
+        respond(&instance, &current, response.clone()).unwrap();
 
         let reply_path = _hook_tmp
             .path()
@@ -4129,7 +4615,7 @@ api_version = 36
         let reply_meta = std::fs::metadata(&reply_path).unwrap();
         assert_eq!(reply_meta.mode() & 0o7777, 0o600);
         let reply: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(reply_path).unwrap()).unwrap();
+            serde_json::from_slice(&std::fs::read(&reply_path).unwrap()).unwrap();
         assert_eq!(reply["prompt_id"], "approval");
         assert_eq!(reply["instance_id"], instance.id);
         assert_eq!(reply["response"]["choice"], "allow");
@@ -4147,6 +4633,23 @@ api_version = 36
             pane.contains("^[[24~"),
             "provider-declared F12 must be delivered to the pane, got {pane:?}"
         );
+
+        // tmux would send the wake key to every pane, so it is refused; the answer stays.
+        assert!(crate::tmux::tmux_command()
+            .args([
+                "set-window-option",
+                "-t",
+                tmux.name(),
+                "synchronize-panes",
+                "on"
+            ])
+            .status()
+            .unwrap()
+            .success());
+        std::fs::remove_file(&reply_path).unwrap();
+        let error = respond(&instance, &current, response).unwrap_err();
+        assert!(error.is::<ReplyNotWoken>(), "{error:#}");
+        assert!(reply_path.exists());
         drop(registry);
     }
 
@@ -4281,8 +4784,8 @@ api_version = 36
                 display_name: "claude".into(),
                 proxy: AcpProxy {
                     command: "bin/proxy".into(),
-                    protocol_version: 1,
-                    primitive_schema_version: 3,
+                    protocol_version: 2,
+                    primitive_schema_version: 4,
                 },
                 adapter: None,
                 adapter_args: Vec::new(),
@@ -4370,8 +4873,8 @@ api_version = 36
                 display_name: "Helper\u{202e}".into(),
                 proxy: AcpProxy {
                     command: "bin/pro\u{1b}xy".into(),
-                    protocol_version: 1,
-                    primitive_schema_version: 3,
+                    protocol_version: 2,
+                    primitive_schema_version: 4,
                 },
                 adapter: Some(AcpAdapter {
                     upstream_package: "@acme/helper-acp".into(),
@@ -4495,6 +4998,10 @@ api_version = 36
             replaces("aoe.x", &declaration("omp", true)).as_deref(),
             Some("  Replaces bundled Oh My Pi support")
         );
+        assert_eq!(
+            replaces("aoe.x", &declaration("antigravity", true)).as_deref(),
+            Some("  Replaces bundled Antigravity CLI support")
+        );
         for (id, entry) in [
             ("acme.x", declaration("claude", true)),
             ("aoe.x", declaration("claude", false)),
@@ -4525,8 +5032,8 @@ api_version = 36
                 display_name: tool.into(),
                 proxy: AcpProxy {
                     command: "bin/proxy".into(),
-                    protocol_version: 1,
-                    primitive_schema_version: 3,
+                    protocol_version: 2,
+                    primitive_schema_version: 4,
                 },
                 adapter: None,
                 adapter_args: Vec::new(),
@@ -4966,7 +5473,7 @@ api_version = 36
     /// declaration probe and the fallback listing, for both bundled tools.
     #[test]
     fn only_an_active_reserved_api21_launch_declaration_takes_over_a_fallback() {
-        for tool in ["claude", "omp"] {
+        for tool in ["claude", "omp", "antigravity"] {
             let full = |id: &str| bundled_manifest(id, 28, tool, "launch command");
             const AMBIGUOUS: usize = 7;
             // (plugins, taken over)
@@ -5044,8 +5551,12 @@ api_version = 36
                 bundled_manifest("aoe.y", 28, "omp-next", "launch command"),
                 true,
             ),
+            (
+                bundled_manifest("aoe.z", 28, "antigravity-next", "launch command"),
+                true,
+            ),
         ]);
-        for bundled in ["claude", "omp"] {
+        for bundled in ["claude", "omp", "antigravity"] {
             assert!(!super::super::bundled_agents::taken_over(
                 &registry, bundled
             ));
@@ -5262,7 +5773,7 @@ api_version = 36
     #[serial_test::serial]
     fn a_reserved_takeover_hides_the_fallback_until_it_is_disabled_or_removed() {
         let isolated = isolated_registry();
-        for tool in ["claude", "omp"] {
+        for tool in ["claude", "omp", "antigravity"] {
             let manifest = |id: &str| bundled_manifest(id, 28, tool, "launch command");
             let listed = || crate::agents::listed_agents().any(|agent| agent.name == tool);
             let mut instance = Instance::new("takeover", isolated.home.path().to_str().unwrap());
@@ -5334,7 +5845,7 @@ api_version = 36
     #[serial_test::serial]
     fn custom_agents_and_detect_as_resolve_the_fallback_around_a_takeover() {
         let isolated = isolated_registry();
-        for tool in ["claude", "omp"] {
+        for tool in ["claude", "omp", "antigravity"] {
             let wrapper = format!("work-{tool}");
             let mut session = crate::session::config::SessionConfig::default();
             session.agent_detect_as.insert(wrapper.clone(), tool.into());
@@ -5396,6 +5907,36 @@ api_version = 36
                 config.plugins.remove("aoe.x");
             })
             .unwrap();
+        }
+    }
+
+    #[test]
+    fn a_store_that_differs_from_the_bundled_fallback_refuses_the_declaration() {
+        for (tool, id, var, dir, applies) in [
+            ("claude", "aoe.x", "CLAUDE_CONFIG_DIR", ".claude", true),
+            ("claude", "aoe.x", "CODEX_HOME", ".ssh", false),
+            ("claude", "acme.x", "CLAUDE_CONFIG_DIR", ".claude", false),
+            ("example", "acme.x", "EXAMPLE_HOME", ".example", false),
+        ] {
+            let manifest = format!(
+                "{}[agent_integrations.store]\nconfig_dir_env = \"{var}\"\ndefault_dir = \"{dir}\"\npin_per_conversation = true\n",
+                bundled_manifest(id, 68, tool, "launch command")
+            );
+            let registry = test_registry(&[(manifest, true)]);
+            let plugin = &registry.all()[0];
+            let entry = &plugin.manifest.agent_integrations[0];
+            assert_eq!(
+                launch_declaration_applies(plugin, entry),
+                applies,
+                "{id} {var}"
+            );
+            assert_eq!(
+                acp_declaration_applies(plugin, entry),
+                applies,
+                "{id} {var}"
+            );
+            let agent = declared_agent(registry.clone(), tool, std::iter::empty());
+            assert_eq!(agent.is_some(), applies, "{id} {var}");
         }
     }
 }

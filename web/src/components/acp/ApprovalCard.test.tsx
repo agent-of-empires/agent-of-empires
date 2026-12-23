@@ -214,6 +214,47 @@ describe("ApprovalCard option lists", () => {
       "Pi select",
     );
 
+  it("renders the focused option's markdown preview", () => {
+    mount(
+      question({
+        options: [
+          {
+            option_id: "a",
+            name: "Option Alpha",
+            kind: "allow_once",
+            preview: "**alpha detail** ![pic](https://example.test/x.png)",
+          },
+          { option_id: "b", name: "Option Bravo", kind: "allow_once" },
+        ],
+      }),
+    );
+    expect(screen.queryByTestId("option-preview")).toBeNull();
+    fireEvent.focus(screen.getByRole("button", { name: "Option Alpha" }));
+    expect(screen.getByTestId("option-preview").querySelector("strong")?.textContent).toBe("alpha detail");
+    expect(screen.getByTestId("option-preview").querySelector("img")).toBeNull();
+    fireEvent.focus(screen.getByRole("button", { name: "Option Bravo" }));
+    expect(screen.queryByTestId("option-preview")).toBeNull();
+    fireEvent.focus(screen.getByRole("button", { name: "Option Alpha" }));
+    fireEvent.focus(screen.getByRole("button", { name: "Dismiss" }));
+    expect(screen.queryByTestId("option-preview")).toBeNull();
+  });
+
+  it("shows a reject option's preview on the Deny button of an allow/deny approval", () => {
+    mount(
+      makeApproval({
+        options: [
+          { option_id: "ok", name: "Allow", kind: "allow_once" },
+          { option_id: "no", name: "Reject", kind: "reject_once", preview: "**why not**" },
+        ],
+      }),
+    );
+    expect(screen.queryByTestId("option-preview")).toBeNull();
+    fireEvent.focus(screen.getByRole("button", { name: "Deny" }));
+    expect(screen.getByTestId("option-preview").querySelector("strong")?.textContent).toBe("why not");
+    fireEvent.focus(screen.getByRole("button", { name: "Allow" }));
+    expect(screen.queryByTestId("option-preview")).toBeNull();
+  });
+
   // A bare Deny would be mapped to the first reject-kind option and sent as an answer.
   it("dismisses by cancelling, while an explicitly picked reject option still answers", () => {
     // Each card is its own request: one nonce's state carries across a remount.

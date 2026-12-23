@@ -30,7 +30,10 @@ type Dispatch = (action: Action) => void;
 class CursorLost extends Error {}
 
 const getReplay = (sid: string, params: string, signal?: AbortSignal): Promise<Response> =>
-  fetch(`/api/sessions/${encodeURIComponent(sid)}/acp/replay?${params}`, { credentials: "same-origin", signal });
+  fetch(`/api/sessions/${encodeURIComponent(sid)}/acp/replay?${params}&handoffs=1`, {
+    credentials: "same-origin",
+    signal,
+  });
 
 // The frames leg feeds control state the daemon doesn't model; `view=rows` feeds the transcript.
 const getReplayPair = (sid: string, params: string, signal: AbortSignal): Promise<[Response, Response]> =>

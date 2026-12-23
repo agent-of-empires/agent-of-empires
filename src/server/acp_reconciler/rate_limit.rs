@@ -15,7 +15,7 @@ mod failover;
 pub(crate) use failover::in_flight as failover_in_flight;
 pub(crate) use failover::{
     account_key as launch_account, clear_served_accounts, first_free_account_blocking,
-    note_failed_swap, preferred_account,
+    note_failed_swap, pool_exhausted, preferred_account,
 };
 pub(crate) use failover::{pending_target as failover_target, Settings as FailoverSettings};
 

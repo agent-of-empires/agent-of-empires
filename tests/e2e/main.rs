@@ -73,4 +73,6 @@ mod stop_confirm;
 mod systemd_scope;
 mod tool_sessions;
 mod tui_cityhall_reconnect;
+#[cfg(unix)]
+mod tui_mutation_reconnect;
 mod welcome;

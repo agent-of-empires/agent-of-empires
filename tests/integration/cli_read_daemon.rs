@@ -19,7 +19,7 @@ impl Fixture {
         std::fs::create_dir_all(&profile).unwrap();
         std::fs::write(
             app.join("config.toml"),
-            "default_profile = \"main\"\n[updates]\nupdate_check_mode = \"off\"\n[systemd]\nenabled = false\n",
+            "default_profile = \"main\"\n[updates]\nupdate_check_mode = \"off\"\n[systemd]\nenabled = false\n[acp]\nauto_install_adapters = false\n",
         )
         .unwrap();
         let mut row = Instance::new("Disk must not answer", "/isolated/project");
@@ -84,6 +84,10 @@ impl Drop for Fixture {
             .arg(self.home.path().join("tmux.sock"))
             .arg("kill-server")
             .output();
+        // npm outlives the Daemon and would fill the deleted home again.
+        if !std::thread::panicking() {
+            assert!(!self.app.join("acp-worker/adapter-versions").exists());
+        }
     }
 }
 
@@ -814,7 +818,7 @@ async fn read_reuse_does_not_require_an_unadopted_startup_profile() {
     let fixture = Fixture::new();
     std::fs::write(
         fixture.app.join("config.toml"),
-        "[updates]\nupdate_check_mode = \"off\"\n[systemd]\nenabled = false\n",
+        "[updates]\nupdate_check_mode = \"off\"\n[systemd]\nenabled = false\n[acp]\nauto_install_adapters = false\n",
     )
     .unwrap();
     let started = fixture.run(&["list", "--json"]);

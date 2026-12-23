@@ -325,6 +325,8 @@ struct Neighbour {
     state: Option<String>,
 }
 
+/// The next event in that direction. A failed handoff only labels an earlier
+/// prompt, so the chunks on both sides of it still join.
 fn neighbour(
     conn: &Connection,
     session_id: &str,
@@ -335,7 +337,8 @@ fn neighbour(
     conn.query_row(
         &format!(
             "SELECT seq, discriminant, transcript_grouping FROM acp_events WHERE session_id = ?1
-               AND seq {cmp} ?2 ORDER BY seq {order} LIMIT 1"
+               AND seq {cmp} ?2 AND discriminant IS NOT 'PromptHandoffFailed'
+             ORDER BY seq {order} LIMIT 1"
         ),
         params![session_id, seq as i64],
         |row| {
@@ -471,7 +474,9 @@ impl EventStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::acp::state::test_support::{form_elicitation, prompt, stopped, tool_started};
+    use crate::acp::state::test_support::{
+        form_elicitation, handoff_failed, prompt, stopped, tool_started,
+    };
     use crate::acp::state::{StartupErrorDetail, WorkflowProgress};
     use crate::time::Timestamp;
     use serde_json::json;
@@ -1102,6 +1107,25 @@ mod tests {
                 Some(thought(" ", None)),
                 true,
             ),
+            around_a_deleted_progress(
+                "a failed handoff below, between messages",
+                vec![message("x", None), handoff_failed(1)],
+                Some(message("y", None)),
+                true,
+            ),
+            DeleteCase {
+                name: "a failed handoff above, between messages",
+                log: vec![
+                    prompt("go"),
+                    message("x", None),
+                    progress("r", 1),
+                    handoff_failed(1),
+                    message("y", None),
+                    progress("r", 2),
+                    message("tail", None),
+                ],
+                unknown_lowest: vec![6, 7, 8],
+            },
             around_a_deleted_progress(
                 "thought above message",
                 vec![thought("x", None)],

@@ -20,6 +20,7 @@ async fn native_admission_preserves_degraded_reads_without_relaxing_identity() {
         cli_no_sandbox: true,
         cli_terminal_stop: true,
         cli_terminal_start: true,
+        cli_terminal_restart_all: true,
         epoch: "native-epoch".into(),
         namespace: root.path().to_str().unwrap().into(),
         tmux_socket: None,

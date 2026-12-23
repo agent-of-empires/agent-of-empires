@@ -59,7 +59,7 @@ function ScrollTable({ children }: ComponentPropsWithoutRef<"table">) {
   );
 }
 
-const MARKDOWN_COMPONENTS = { a: SafeLink, img: InertImage, table: ScrollTable };
+export const MARKDOWN_COMPONENTS = { a: SafeLink, img: InertImage, table: ScrollTable };
 
 /** The size HighlightedBlock uses, so tables, prose and code in one card read alike. */
 const BODY_TEXT = "text-xs md:text-meta";
@@ -467,9 +467,9 @@ function PayloadBlock({
 }
 
 /** A tool's arguments, laid out as cards. */
-export function ToolInputBlock({ rawText, omit }: { rawText: string; omit?: string }) {
+export function ToolInputBlock({ rawText, omit }: { rawText: string; omit?: readonly string[] }) {
   const parsed = useMemo(() => {
-    const hide = (k: string) => isAcpBookkeepingKey(k) || k === omit;
+    const hide = (k: string) => isAcpBookkeepingKey(k) || Boolean(omit?.includes(k));
     let args: unknown;
     try {
       args = parseExact(rawText);

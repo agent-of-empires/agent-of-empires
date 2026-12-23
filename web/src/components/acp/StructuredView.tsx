@@ -22,7 +22,7 @@ import { openTranscript } from "../../lib/sendFailure";
 import { ChromeCollapseHandle, CollapsibleRegion } from "../CollapsibleChrome";
 import { AcpFileRefContext } from "./AcpFileRefContext";
 import { AcpRuntime, type AcpContext } from "./AcpRuntime";
-import type { AccessRequest, McpAccessChoice, PluginPrompt } from "../../lib/types";
+import type { AccessRequest, McpAccessChoice, PoolExhausted, PluginPrompt } from "../../lib/types";
 import type { SessionMutation } from "../../lib/api";
 import { AccessRequestCard } from "./AccessRequestCard";
 import { PluginPromptCard } from "./PluginPromptCard";
@@ -54,7 +54,7 @@ import { adapterFix } from "./adapterProtocol";
 import { focusAfterCard } from "./cardFocus";
 import { SystemNotices } from "./SystemNotices";
 import { TRANSCRIPT_COLUMN } from "./transcriptColumn";
-import { DismissLabelledPromptContext } from "./dismissLabelledPrompt";
+import { DismissLabelledPromptContext, PutBackLabelledPromptContext } from "./dismissLabelledPrompt";
 import { AssistantMessage, SendResultStatus, UserMessage } from "./ThreadMessages";
 import { NeedsYouBar } from "./NeedsYouBar";
 import { UsageLimitSection } from "./UsageLimitBanner";
@@ -80,6 +80,10 @@ interface Props {
   rateLimitAutoResume?: boolean;
   /** `SessionResponse.rate_limit_failover_to`: the account the daemon is moving this limited session to. */
   rateLimitFailoverTo?: string;
+  /** `SessionResponse.hidden`: a hidden session's requests do not chime. */
+  hidden?: boolean;
+  /** `SessionResponse.rate_limit_pool_exhausted`: set while no other account is free. */
+  rateLimitPoolExhausted?: PoolExhausted;
   /** `SessionResponse.access_request`: what the session asked its user for. */
   accessRequest?: AccessRequest;
   /** Title of the session `accessRequest` links to. */
@@ -222,7 +226,7 @@ export function StructuredViewRoot({ active = true, children }: { active?: boole
   return (
     <div
       data-testid="structured-view-root"
-      className="group/pane acp-conversation-scope relative flex h-full flex-col bg-surface-900 text-text-primary max-md:[&:has(>[data-phone-banners]:empty)_[data-phone-transcript]]:pt-[calc(var(--phone-overlay-top,0px)+1.5rem)]"
+      className="group/pane acp-conversation-scope relative flex h-full flex-col bg-surface-900 text-text-primary"
       style={
         {
           ...structuredViewRootStyle(active ? keyboardHeight : 0),
@@ -340,10 +344,10 @@ function AcpChrome({
 
   return (
     <StructuredViewRoot active={view.active}>
-      {/* A phone's header floats over the transcript; banners stay clear of it, and the transcript scrolls under. */}
-      <div data-phone-banners className="max-md:mt-[var(--phone-overlay-top,0px)] max-md:empty:mt-0">
+      <div>
         {view.selected !== false && (
           <AttentionChime
+            muted={view.hidden}
             sessionId={sessionId}
             approvals={state.pendingApprovals.length + (view.accessRequest ? 1 : 0) + (view.pluginPrompts?.length ?? 0)}
             elicitations={state.pendingElicitations.length}
@@ -446,9 +450,15 @@ function AcpChrome({
               )}
 
               <DismissLabelledPromptContext.Provider value={ctx.dismissLabelledPrompt}>
-                <ThreadPrimitive.Messages components={{ UserMessage, AssistantMessage }} />
+                <PutBackLabelledPromptContext.Provider value={ctx.putBackLabelledPrompt}>
+                  <ThreadPrimitive.Messages components={{ UserMessage, AssistantMessage }} />
+                </PutBackLabelledPromptContext.Provider>
               </DismissLabelledPromptContext.Provider>
-              <SendResultStatus rows={state.optimisticRows} />
+              <SendResultStatus
+                rows={state.optimisticRows}
+                serverRows={state.activity}
+                error={state.interactionError}
+              />
 
               <ThreadPrimitive.If running>
                 {/* A turn parked on an approval, question or prompt card is waiting on the user, not
@@ -683,6 +693,7 @@ function ComposerDock({
         rateLimit={state.rateLimit}
         autoResume={view.rateLimitAutoResume}
         failoverTo={view.rateLimitFailoverTo}
+        poolExhausted={view.rateLimitPoolExhausted}
         retriesExhausted={state.rateLimitRetriesExhausted}
         settingsHref={view.settingsHref ?? null}
         onPrefill={(text) => setPrimerPrefill({ id: `rate-limit-recovery-${Date.now()}`, text })}
@@ -694,6 +705,7 @@ function ComposerDock({
         onEdit={ctx.editQueuedPrompt}
         onClear={ctx.clearQueue}
         clearing={ctx.queueClearState !== null}
+        unresolvedRemovals={state.unresolvedRemovals}
         onSendNow={ctx.sendQueuedNow}
         canSendNow={ctx.canSendQueuedNow}
         reason={queuedReason({
@@ -833,7 +845,6 @@ function ComposerDock({
           authStatus={state.authStatus}
           signIn={{
             sessionId,
-            agent: signInAgent,
             agentName: agentName(signInAgent),
             sandboxed: !!view.isSandboxed,
             onOpenTerminal: view.onOpenTerminal,
@@ -856,6 +867,8 @@ function ComposerDock({
           scheduled={scheduled}
           modelDefault={modelDefault}
           onOpenVoice={() => setVoiceOpen(true)}
+          dictationOff={voiceOpen || (collapsible && collapsed)}
+          sessionTitle={view.sessionTitle?.(sessionId)}
         />
       </CollapsibleRegion>
     </>

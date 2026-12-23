@@ -438,7 +438,7 @@ fn generate_runtime_protocol() {
     println!("Generated runtime protocol constant at {}", path.display());
 }
 
-const META_SCHEMA_PATH: &str = "assets/aoe-meta-v3.schema.json";
+const META_SCHEMA_PATH: &str = "assets/aoe-meta-v4.schema.json";
 
 fn generate_meta_schema() {
     fs::write(

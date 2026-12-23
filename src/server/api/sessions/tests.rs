@@ -649,8 +649,8 @@ async fn auxiliary_ensure_returns_the_pane_it_prepared() -> anyhow::Result<()> {
     crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
     let state = crate::server::test_support::build_test_app_state(vec![row]);
     crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-    for tool in [false, true] {
-        let response = if tool {
+    let ensure = async |tool: bool, only_if_running: bool| {
+        if tool {
             ensure_tool(
                 State(state.clone()),
                 Path(id.clone()),
@@ -658,6 +658,7 @@ async fn auxiliary_ensure_returns_the_pane_it_prepared() -> anyhow::Result<()> {
                     tool_name: "proof".into(),
                     size: None,
                     adoption: None,
+                    only_if_running,
                 })),
             )
             .await
@@ -667,16 +668,37 @@ async fn auxiliary_ensure_returns_the_pane_it_prepared() -> anyhow::Result<()> {
                 State(state.clone()),
                 Path(id.clone()),
                 axum::extract::Query(crate::server::live_ws::TerminalIndexQuery { index: 0 }),
-                Ok(None),
+                Ok(Some(Json(crate::daemon::StartSessionBody {
+                    size: None,
+                    only_if_running,
+                }))),
             )
             .await
             .into_response()
-        };
+        }
+    };
+    for tool in [false, true] {
+        let refused = ensure(tool, true).await;
+        assert_eq!(
+            refused.headers()[crate::daemon::ERROR_CODE_HEADER],
+            "session_not_running"
+        );
+        let response = ensure(tool, false).await;
         let status = response.status();
         let body = to_bytes(response.into_body(), 16_384).await?;
         assert!(status.is_success(), "{tool}: {status} {body:?}");
         let prepared: crate::daemon::TerminalTarget = serde_json::from_slice(&body)?;
         let _owned = crate::tmux::test_helpers::TmuxTestSession::from_name(&prepared.tmux_session);
+        assert!(
+            matches!(
+                prepared.status,
+                crate::daemon::TerminalTargetStatus::Created
+            ),
+            "the refusal started it"
+        );
+        let body = to_bytes(ensure(tool, true).await.into_body(), 16_384).await?;
+        let guarded: crate::daemon::TerminalTarget = serde_json::from_slice(&body)?;
+        assert_eq!(guarded.input_pane, prepared.input_pane);
         let receipt = prepared
             .input_pane
             .expect("auxiliary Ensure must return its proof");
@@ -685,8 +707,87 @@ async fn auxiliary_ensure_returns_the_pane_it_prepared() -> anyhow::Result<()> {
             session.observe_input_pane(&receipt.identity.pane_id)?,
             receipt
         );
+
+        // The pane ends between the running check and its receipt.
+        session.kill()?;
+        for only_if_running in [true, false] {
+            let worker_state = state.clone();
+            let mut row = state.instances.read().await[0].clone();
+            let name = prepared.tmux_session.clone();
+            let target = if tool {
+                crate::session::AuxiliaryTarget::Tool {
+                    tool_name: "proof".into(),
+                }
+            } else {
+                crate::session::AuxiliaryTarget::Host { index: 0 }
+            };
+            let receipt = tokio::task::spawn_blocking(move || {
+                let native = crate::server::session_store::NativeSessionStore::open(
+                    worker_state,
+                    "default",
+                    None,
+                )?;
+                crate::server::pane::auxiliary_receipt(
+                    &native,
+                    &mut row,
+                    target,
+                    &name,
+                    only_if_running,
+                )
+            });
+            let error = receipt.await?.unwrap_err();
+            assert_eq!(
+                error.is::<crate::session::PaneNotRunning>(),
+                only_if_running,
+                "{error:#}"
+            );
+        }
     }
     Ok(())
+}
+
+/// The refusal comes before the container, which this row doesn't have.
+#[tokio::test]
+#[serial_test::serial]
+async fn only_if_running_starts_no_container_for_its_terminal() {
+    if !crate::tmux::is_tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
+        return;
+    }
+    let _home = crate::session::test_support::isolate_app_dir();
+    let mut row = make_test_instance();
+    row.source_profile = "default".into();
+    row.sandbox_info = Some(crate::session::SandboxInfo {
+        provider: None,
+        enabled: true,
+        container_id: None,
+        image: "ubuntu:latest".to_string(),
+        container_name: "aoe-7528-never-started".to_string(),
+        extra_env: None,
+        custom_instruction: None,
+        before_start_env: Vec::new(),
+        before_start_hook_env: Vec::new(),
+        container_workdir: None,
+        workspace_root_identity: None,
+    });
+    let id = row.id.clone();
+    crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+    let state = crate::server::test_support::build_test_app_state(vec![row]);
+    let response = ensure_container_terminal(
+        State(state),
+        Path(id),
+        axum::extract::Query(crate::server::live_ws::TerminalIndexQuery { index: 0 }),
+        Ok(Some(Json(crate::daemon::StartSessionBody {
+            size: None,
+            only_if_running: true,
+        }))),
+    )
+    .await
+    .into_response();
+    assert_eq!(
+        response.headers()[crate::daemon::ERROR_CODE_HEADER],
+        "session_not_running"
+    );
 }
 
 #[tokio::test]
@@ -730,6 +831,7 @@ async fn tool_ensure_refuses_restricted_or_degraded_runtime() {
                 tool_name: "probe".into(),
                 size: None,
                 adoption: None,
+                only_if_running: false,
             })),
         )
         .await
@@ -1642,6 +1744,7 @@ async fn restart_refusal_preserves_authoritative_launch_fields() -> anyhow::Resu
         let request = restart_session(
             State(state.clone()),
             Path(id.clone()),
+            HeaderMap::new(),
             Ok(Some(Json(crate::daemon::RestartSessionBody {
                 profile: match refusal {
                     "profile_collision" => Some("target".into()),
@@ -2450,10 +2553,14 @@ mod restored_shell_recovery {
         }
 
         async fn refuse_ensure(&self, code: &str) {
+            self.refuse_ensure_with(Default::default(), code).await;
+        }
+
+        async fn refuse_ensure_with(&self, body: crate::daemon::StartSessionBody, code: &str) {
             let response = ensure_session(
                 State(self.state.clone()),
                 Path(self.row.id.clone()),
-                Ok(None),
+                Ok(Some(Json(body))),
             )
             .await
             .into_response();
@@ -2549,8 +2656,10 @@ mod restored_shell_recovery {
         let neighbor_pane = only_pane_id(&neighbor_name);
         let _neighbor = TmuxTestSession::from_name(pane_field(&neighbor_pane, "#{session_id}"));
         let _aside = TmuxTestSession::from_name(pane_field(&fixture.pane, "#{session_id}"));
+        let mut configured = fixture.row.clone();
+        configured.command = "OMP_PROFILE=fixture omp".into();
         assert!(ensure::move_restored_shell_aside(
-            &fixture.row,
+            &configured,
             &fixture.state,
             captured.observation(),
         )?);
@@ -2561,6 +2670,36 @@ mod restored_shell_recovery {
         assert_eq!(only_pane_id(&neighbor_name), neighbor_pane);
         assert!(crate::tmux::unique_agent_session_name(&fixture.row.id)?.is_none());
         assert_eq!(std::fs::read(fixture.storage.sessions_path())?, before);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn only_if_running_leaves_a_restored_shell_and_a_gone_agent_alone() -> anyhow::Result<()>
+    {
+        let Some(fixture) = Fixture::new().await? else {
+            return Ok(());
+        };
+        let before = std::fs::read(fixture.storage.sessions_path())?;
+        let shell = fixture.identity();
+        for gone in [false, true] {
+            if gone {
+                tmux(&["kill-session", "-t", fixture.target.name()])?;
+            }
+            let body = crate::daemon::StartSessionBody {
+                only_if_running: true,
+                ..Default::default()
+            };
+            fixture
+                .refuse_ensure_with(body, "session_not_running")
+                .await;
+            let name = crate::tmux::unique_agent_session_name(&fixture.row.id)?;
+            assert_eq!(name.is_none(), gone);
+            if !gone {
+                assert_eq!(fixture.identity(), shell);
+            }
+            assert_eq!(std::fs::read(fixture.storage.sessions_path())?, before);
+        }
         Ok(())
     }
 
@@ -2695,17 +2834,50 @@ mod restored_shell_recovery {
         };
         let captured = fixture.observe().await?;
         let mut configured = fixture.row.clone();
-        for command in ["sh", "env omp", ""] {
+        for command in [
+            "sh",
+            "env omp",
+            "TEST=1 sh",
+            "TEST=1 env omp",
+            "TEST=1 ./omp",
+            "TEST=1 omp; true",
+            "TEST=$HOME omp",
+            "TEST==missing omp",
+            "PATH=/tmp omp",
+            "",
+        ] {
             configured.command = command.into();
             if command.is_empty() {
                 configured.tool = "fixture-no-agent".into();
             }
+            assert!(
+                !ensure::move_restored_shell_aside(
+                    &configured,
+                    &fixture.state,
+                    captured.observation(),
+                )?,
+                "{command:?}"
+            );
+        }
+        configured.tool = fixture.row.tool.clone();
+        configured.command = "TEST=1 omp".into();
+        for arguments in ["--model 'unterminated", "--model==missing"] {
+            configured.extra_args = arguments.into();
             assert!(!ensure::move_restored_shell_aside(
                 &configured,
                 &fixture.state,
                 captured.observation(),
             )?);
         }
+        configured.extra_args.clear();
+        configured.sandbox_info = Some(serde_json::from_value(serde_json::json!({
+            "enabled": true, "image": "fixture", "container_name": "fixture"
+        }))?);
+        assert!(!ensure::move_restored_shell_aside(
+            &configured,
+            &fixture.state,
+            captured.observation(),
+        )?);
 
         let name = fixture.target.name();
         tmux(&["set-option", "-t", name, "@aoe_kind", "unknown-owner"])?;
@@ -2781,7 +2953,7 @@ async fn terminal_start_shares_the_launch_reservation_with_start_and_restart() -
             let id = id.clone();
             async move {
                 if restart {
-                    restart_session(State(state), Path(id), Ok(None)).await
+                    restart_session(State(state), Path(id), HeaderMap::new(), Ok(None)).await
                 } else {
                     start_session(State(state), Path(id), HeaderMap::new(), None, Ok(None))
                         .await
@@ -2878,10 +3050,59 @@ async fn running_restart_respawns_while_start_remains_idempotent() -> anyhow::Re
         generation
     );
 
+    let epoch_header = crate::daemon::RUNTIME_EPOCH_HEADER;
+    let missing_epoch = restart_session(
+        State(state.clone()),
+        Path(id.clone()),
+        HeaderMap::new(),
+        Ok(Some(Json(crate::daemon::RestartSessionBody {
+            expected_terminal_profile: Some("receipt".into()),
+            ..Default::default()
+        }))),
+    )
+    .await;
+    assert_eq!(
+        missing_epoch.headers()[crate::daemon::ERROR_CODE_HEADER],
+        "runtime_epoch_mismatch"
+    );
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        epoch_header,
+        state
+            .runtime
+            .snapshot(&state)
+            .await?
+            .value
+            .cursor
+            .epoch
+            .parse()?,
+    );
+
+    let refused = restart_session(
+        State(state.clone()),
+        Path(id.clone()),
+        headers.clone(),
+        Ok(Some(Json(crate::daemon::RestartSessionBody {
+            expected_terminal_profile: Some("other-profile".into()),
+            ..Default::default()
+        }))),
+    )
+    .await;
+    assert_eq!(refused.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        refused.headers()[crate::daemon::ERROR_CODE_HEADER],
+        "stale_target"
+    );
+    assert_eq!(pane_field(&name, "#{pane_pid}"), original_pid);
+
     let restarted = restart_session(
         State(state.clone()),
         Path(id.clone()),
-        Ok(Some(Json(crate::daemon::RestartSessionBody::default()))),
+        headers,
+        Ok(Some(Json(crate::daemon::RestartSessionBody {
+            expected_terminal_profile: Some("receipt".into()),
+            ..Default::default()
+        }))),
     )
     .await
     .into_response();
@@ -2892,8 +3113,15 @@ async fn running_restart_respawns_while_start_remains_idempotent() -> anyhow::Re
     let bytes = axum::body::to_bytes(restarted.into_body(), usize::MAX).await?;
     let body: serde_json::Value = serde_json::from_slice(&bytes)?;
     let outcome: crate::daemon::RestartOutcome = serde_json::from_value(body["outcome"].clone())?;
+    let published: crate::daemon::SessionResponse = serde_json::from_value(body)?;
     assert!(outcome.lifecycle_generation > generation);
+    assert_eq!(outcome.lifecycle_generation, published.lifecycle_generation);
+    assert_eq!(outcome.profile, published.profile);
     assert_eq!(outcome.target.as_ref().unwrap().tmux_session, name);
+    assert_eq!(
+        published.agent_pane.tmux_session.as_deref(),
+        Some(name.as_str())
+    );
     let respawn_deadline = std::time::Instant::now() + Duration::from_secs(10);
     let respawned_pid = loop {
         let pid = pane_field(&name, "#{pane_pid}");
@@ -5782,6 +6010,21 @@ fn public_create_session_error_forwards_typed_causes_as_fixed_templates() {
             generic.clone(),
         ),
         (
+            "fork that would launch another agent",
+            anyhow::Error::from(
+                crate::session::fork::ensure_child_matches_parent_agent(Some("claude"), "codex")
+                    .unwrap_err(),
+            )
+            .context("build instance"),
+            (
+                "fork_unsupported",
+                "Nothing to fork: the new session would launch agent 'codex', but the parent \
+                 session runs agent 'claude', and a fork can only carry a conversation from the \
+                 agent that recorded it."
+                    .into(),
+            ),
+        ),
+        (
             "untyped",
             anyhow::anyhow!("something internal at /home/user/.config/{SECRET}"),
             generic.clone(),
@@ -7030,6 +7273,7 @@ mod open_file {
             started_at: crate::time::Timestamp::now(),
             parent_tool_call_id: None,
             memory_recall: None,
+            tool_presentation: None,
             diffs: Vec::new(),
         };
         state
@@ -9663,6 +9907,7 @@ async fn list_sessions_projects_pending_approvals_only_for_running_workers() {
             started_at: crate::time::Timestamp::now(),
             parent_tool_call_id: None,
             memory_recall: None,
+            tool_presentation: None,
             diffs: Vec::new(),
         },
         Vec::new(),
@@ -13539,6 +13784,37 @@ async fn recreate_container_checks_the_sandbox_login_before_discarding_anything(
             let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
             crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
 
+            if let Some(code) = code.filter(|_| !structured) {
+                let mut headers = HeaderMap::new();
+                headers.insert(
+                    crate::daemon::RUNTIME_EPOCH_HEADER,
+                    state
+                        .runtime
+                        .snapshot(&state)
+                        .await?
+                        .value
+                        .cursor
+                        .epoch
+                        .parse()?,
+                );
+                let refused = restart_session(
+                    State(state.clone()),
+                    Path(row.id.clone()),
+                    headers,
+                    Ok(Some(Json(crate::daemon::RestartSessionBody {
+                        expected_terminal_profile: Some("default".into()),
+                        ..Default::default()
+                    }))),
+                )
+                .await;
+                assert_eq!(refused.status(), expected, "{case}");
+                assert_eq!(
+                    refused.headers()[crate::daemon::ERROR_CODE_HEADER],
+                    code,
+                    "{case}"
+                );
+            }
+
             let response = recreate_container(State(state.clone()), Path(row.id.clone())).await;
             let status = response.status();
             let body: serde_json::Value =
@@ -13647,6 +13923,7 @@ async fn restart_admission_decides_on_the_incoming_tool() -> anyhow::Result<()> 
             let response = restart_session(
                 State(state.clone()),
                 Path(row.id.clone()),
+                HeaderMap::new(),
                 Ok(Some(Json(crate::daemon::RestartSessionBody {
                     tool: Some(incoming.into()),
                     command_override: Some(incoming.into()),
@@ -14735,6 +15012,7 @@ async fn restart_with(
     let response = restart_session(
         State(state.clone()),
         Path(id.to_owned()),
+        HeaderMap::new(),
         Ok(Some(Json(body))),
     )
     .await;
@@ -15829,6 +16107,7 @@ async fn a_restart_that_fails_before_its_launch_keeps_the_prompt_owed() -> anyho
         let response = restart_session(
             State(state.clone()),
             Path(row.id.clone()),
+            HeaderMap::new(),
             Ok(Some(Json(body))),
         )
         .await
@@ -15889,6 +16168,7 @@ async fn a_failed_restart_of_another_agent_keeps_its_admitted_arguments() -> any
     let response = restart_session(
         State(state.clone()),
         Path(row.id.clone()),
+        HeaderMap::new(),
         Ok(Some(Json(body))),
     )
     .await

@@ -5,7 +5,7 @@ import type { StatusSoundEvent } from "../lib/statusSounds";
 import { useServerDown } from "../lib/connectionState";
 import { retryDelayMs } from "../lib/wsBackoff";
 import { acpSocketProtocols } from "./acpSession/useAcpConnection";
-import { hiddenLongEnough, listen } from "./domEvents";
+import { hiddenLongEnough, listen, LIVENESS_INTERVAL_MS, SUSPEND_GAP_MS } from "./domEvents";
 import { useLatestRef } from "./useLatestRef";
 import { useSnapshotStore } from "./useSnapshotStore";
 
@@ -50,6 +50,7 @@ export function useSessionStatusStream(handlers: SessionStatusStreamHandlers): S
     let timer: ReturnType<typeof setTimeout> | undefined;
     let attempt = 0;
     let stopped = false;
+    let lastTick = Date.now();
 
     const connect = () => {
       timer = undefined;
@@ -121,6 +122,7 @@ export function useSessionStatusStream(handlers: SessionStatusStreamHandlers): S
       markClosed();
       clearTimeout(timer);
       attempt = 0;
+      lastTick = Date.now();
       connect();
     };
     redialRef.current = redial;
@@ -158,6 +160,16 @@ export function useSessionStatusStream(handlers: SessionStatusStreamHandlers): S
     // A page back from the bfcache can show a pageshow or an online without a visibilitychange, so both
     // reach the same resume decision.
     const stopNetwork = listen(resume, [window, "pageshow"], [window, "online"]);
+    // A resumed page may skip every page event, so a skipped interval also means the page was suspended.
+    const watchdog = setInterval(() => {
+      const now = Date.now();
+      const gap = now - lastTick;
+      lastTick = now;
+      if (gap <= SUSPEND_GAP_MS) return;
+      if (document.visibilityState !== "visible") return;
+      hiddenAt = 0;
+      redial();
+    }, LIVENESS_INTERVAL_MS);
 
     connect();
     return () => {
@@ -165,6 +177,7 @@ export function useSessionStatusStream(handlers: SessionStatusStreamHandlers): S
       stopVisibility();
       stopPagehide();
       stopNetwork();
+      clearInterval(watchdog);
       clearTimeout(timer);
       ws?.close();
     };

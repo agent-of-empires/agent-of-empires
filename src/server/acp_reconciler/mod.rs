@@ -28,7 +28,7 @@ pub(crate) use rate_limit::{
 #[cfg(test)]
 pub(crate) use rate_limit::{failover_in_flight, reap_rate_limit_resumes, ContinuationOutcome};
 pub(crate) use rate_limit::{
-    failover_target, first_free_account_blocking, launch_account, note_failed_swap,
+    failover_target, first_free_account_blocking, launch_account, note_failed_swap, pool_exhausted,
     preferred_account, FailoverSettings,
 };
 pub(crate) use resume::{trigger_resume_background, trigger_resume_observing, ResumeTrigger};
