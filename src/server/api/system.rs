@@ -251,10 +251,13 @@ fn remote_held_agent_infos<'a>(
 }
 
 /// The install command for an ACP adapter the user installs. aoe installs the
-/// ones it pins, so a global copy of those would never run.
-fn adapter_install_command(acp_command: Option<&str>) -> Option<String> {
+/// ones it pins and the ones plugins declare, so a global copy would never run.
+fn adapter_install_command(
+    spec: Option<&crate::acp::AgentSpec>,
+    acp_command: Option<&str>,
+) -> Option<String> {
     let binary = adapter_binary(acp_command)?;
-    if crate::acp::adapters::is_bundled(binary) {
+    if crate::acp::adapters::is_bundled(binary) || spec.is_some_and(|s| s.adapter_ref().is_some()) {
         return None;
     }
     crate::acp::install_hints::install_hint_for(binary).map(str::to_string)
@@ -549,8 +552,12 @@ pub async fn list_agents(
                 agent.acp_installed =
                     adapter_installed(&agent.name, &config, &host_environment, &|| false);
                 if !agent.acp_installed {
+                    let spec = acp_registry
+                        .paired_agent(&agent.name)
+                        .map(|row| &row.spec)
+                        .or_else(|| acp_registry.get(&agent.name));
                     agent.acp_install_command =
-                        adapter_install_command(agent.acp_command.as_deref());
+                        adapter_install_command(spec, agent.acp_command.as_deref());
                 }
             }
             // Every row, since the repository may give a profile-terminal agent an ACP base.

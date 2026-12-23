@@ -214,7 +214,15 @@ export function agentIntegrationDetails(agent: PluginAgentIntegration, sandboxRe
     if (acp.adapter_args?.length) details.push(`ACP adapter arguments: ${acp.adapter_args.map(displayArg).join(" ")}`);
     if (acp.adapter) {
       details.push(`ACP adapter: ${acp.adapter.upstream_package}@${acp.adapter.upstream_pin}`);
-      details.push(`ACP adapter directory: ${acp.adapter.package_dir}`);
+      details.push(
+        `ACP adapter directory: ${acp.adapter.package_dir}; its package.json and package-lock.json are part of this approval`,
+      );
+      const cli = acp.adapter.agent_cli;
+      if (cli) {
+        details.push(
+          `ACP agent CLI: ${cli.binary} (${cli.display_name ?? acp.display_name}), passed to the adapter in ${cli.env}`,
+        );
+      }
       const binary = acp.adapter.binary;
       if (binary) {
         const assets = Object.entries(binary.assets).map(([target, asset]) => `${target} = ${asset}`);

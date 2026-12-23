@@ -2321,6 +2321,7 @@ fn proxy_spec(compat: ProxyCompat) -> ProxySpec {
         display_name: "P".into(),
         compat,
         adapter: Default::default(),
+        bundled: None,
     }
 }
 

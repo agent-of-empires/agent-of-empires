@@ -10,7 +10,7 @@ pub const RETIRED_BUNDLED_AGENT: &str = "aoe-agent";
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentSpec {
     pub command: String,
     pub args: Vec<String>,
@@ -22,9 +22,24 @@ pub struct AgentSpec {
     /// defaults and its `host_only` keys stay out of a sandbox. `None` for a built-in or custom agent.
     #[serde(default)]
     pub plugin_env: Option<aoe_plugin_api::agent_integration::AcpEnv>,
+    /// The adapter a plugin declared, installed from its own lock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_adapter: Option<crate::acp::adapters::PluginAdapter>,
 }
 
 impl AgentSpec {
+    /// Who installs the adapter `command` runs: the declaring plugin, else core for a
+    /// command core pins. `None` for a command looked up on PATH.
+    pub fn adapter_ref(&self) -> Option<crate::acp::adapters::AdapterRef> {
+        use crate::acp::adapters::{lookup, AdapterRef};
+        match &self.plugin_adapter {
+            Some(adapter) if adapter.binary == self.command => {
+                Some(AdapterRef::Plugin(Box::new(adapter.clone())))
+            }
+            _ => lookup(&self.command).map(|adapter| AdapterRef::Core(adapter.binary)),
+        }
+    }
+
     /// Allowlisted keys a plugin declared meaningless in a container.
     pub(crate) fn host_only_env(&self) -> &[String] {
         self.plugin_env
@@ -48,6 +63,7 @@ impl AgentSpec {
             description: format!("Custom Agent `{name}`"),
             env_allowlist: None,
             plugin_env: None,
+            plugin_adapter: None,
         })
     }
 }
@@ -344,6 +360,11 @@ impl AgentRegistry {
                 }
                 continue;
             }
+            if let Some(adapter) = agent.spec.plugin_adapter.as_mut() {
+                adapter.granted_digest = plugins
+                    .granted_adapter_digest(plugin.id(), &acp.id)
+                    .map(str::to_string);
+            }
             agent.provenance = Provenance::of_plugin(plugin.validation);
             agent.declared_profile = profile.cloned();
             if profile.is_some_and(|declared| {
@@ -428,6 +449,14 @@ impl AgentRegistry {
     ) -> Option<String> {
         let base = agent_detect_as.get(tool)?;
         self.get(base).map(|_| base.clone())
+    }
+
+    /// What the plugin row a launch was prepared from, `admitted`, declares now; `None` when
+    /// that row is gone.
+    pub fn current_row(&self, admitted: &ResolvedAcpAgent) -> Option<&ResolvedAcpAgent> {
+        self.agents
+            .get(&admitted.id)
+            .filter(|row| row.same_plugin_row(admitted))
     }
 
     /// The registry row whose adapter a spawn of `name` runs, by the precedence of
@@ -690,6 +719,83 @@ mod tests {
         AgentRegistry::with_snapshot(&crate::plugin::PluginRegistry::from_test_plugins(plugins))
     }
 
+    /// The row carries the digest the user approved, never one re-read from disk, so a
+    /// lock changed after approval no longer matches what the install checks. A launch runs
+    /// the row it admitted: a change to anything the plugin declares for it, or to its grant,
+    /// is a change, and another adapter binary is a row that is gone.
+    #[test]
+    fn plugin_adapter_carries_the_approved_digest_not_the_disk_one() {
+        use crate::acp::adapter_lock::{inputs_digest, read_inputs};
+        use aoe_plugin_api::agent_integration::{
+            AcpAdapter, AcpDeclaration, AcpFailurePolicy, AgentIntegrationContribution,
+        };
+        type Change = &'static dyn Fn(&mut AgentIntegrationContribution);
+        let temp = tempfile::tempdir().unwrap();
+        let dir = plugin_dir(temp.path(), "acme");
+        std::fs::create_dir_all(dir.join("adapter")).unwrap();
+        std::fs::write(dir.join("adapter/package.json"), "{}").unwrap();
+        std::fs::write(dir.join("adapter/package-lock.json"), "{}").unwrap();
+        let approved = inputs_digest(&read_inputs(&dir, "adapter").unwrap());
+        std::fs::write(dir.join("adapter/package-lock.json"), "{\"changed\":1}").unwrap();
+        std::fs::write(dir.join("bin/proxy-v2"), "").unwrap();
+        let row = |grant: Option<&str>, change: Change| {
+            let mut loaded = acp_plugin("acme.zeta", "zzzeta", "zeta-acp", &[], &dir);
+            loaded.manifest.agent_integrations[0]
+                .acp
+                .as_mut()
+                .unwrap()
+                .adapter = Some(AcpAdapter {
+                upstream_package: "@acme/zeta-acp".into(),
+                upstream_pin: "2.1.0".into(),
+                package_dir: "adapter".into(),
+                binary: None,
+                agent_cli: None,
+            });
+            change(&mut loaded.manifest.agent_integrations[0]);
+            let mut plugins = crate::plugin::PluginRegistry::from_test_plugins(vec![loaded]);
+            if let Some(grant) = grant {
+                let digests = [("zeta-acp".to_string(), grant.to_string())].into();
+                plugins = plugins.with_adapter_grant("acme.zeta", digests);
+            }
+            let registry = AgentRegistry::with_snapshot(&plugins);
+            registry.resolved("zeta-acp").cloned().unwrap()
+        };
+        let on_disk = inputs_digest(&read_inputs(&dir, "adapter").unwrap());
+        assert_ne!(approved, on_disk);
+        let granted =
+            |row: &ResolvedAcpAgent| row.spec.plugin_adapter.clone().unwrap().granted_digest;
+        assert_eq!(granted(&row(None, &|_| {})), None);
+        let admitted = row(Some(&approved), &|_| {});
+        assert_eq!(granted(&admitted), Some(approved.clone()));
+        assert!(row(Some(&approved), &|_| {}) == admitted);
+        fn acp(entry: &mut AgentIntegrationContribution) -> &mut AcpDeclaration {
+            entry.acp.as_mut().unwrap()
+        }
+        let changes: [Change; 7] = [
+            &|e| acp(e).adapter.as_mut().unwrap().upstream_pin = "2.2.0".into(),
+            &|e| acp(e).adapter_args = vec!["--v2".into()],
+            &|e| acp(e).proxy.command = "bin/proxy-v2".into(),
+            &|e| acp(e).failure_policy = AcpFailurePolicy::NeutralBoot,
+            &|e| {
+                acp(e).env.defaults.insert("ZZ_REGION".into(), "eu".into());
+            },
+            &|e| acp(e).env.allowlist.push("ZZ_OTHER".into()),
+            &|e| e.profile = Some(Default::default()),
+        ];
+        for (index, change) in changes.into_iter().enumerate() {
+            let current = row(Some(&approved), change);
+            assert!(
+                current.same_plugin_row(&admitted) && current != admitted,
+                "{index}"
+            );
+        }
+        assert!(row(None, &|_| {}) != admitted);
+        let other = row(Some(&approved), &|e| {
+            acp(e).adapter.as_mut().unwrap().upstream_package = "@acme/other-acp".into();
+        });
+        assert!(!other.same_plugin_row(&admitted));
+    }
+
     #[test]
     fn plugin_agent_launches_its_adapter_behind_the_declared_proxy() {
         use aoe_plugin_api::agent_integration::{AcpAdapter, AcpCompat, AcpFailurePolicy};
@@ -709,6 +815,7 @@ mod tests {
                 upstream_pin: "2.1.0".into(),
                 package_dir: "adapter".into(),
                 binary: None,
+                agent_cli: None,
             });
             loaded
         };
@@ -871,7 +978,7 @@ mod tests {
         }
     }
 
-    /// Its proxy changed since the approval, so neither the proxy nor the bare adapter may run.
+    /// Its proxy or adapter lock changed since the approval, so neither the proxy nor the bare adapter may run.
     #[test]
     #[serial_test::serial]
     fn an_edited_refusing_takeover_does_not_fall_back_to_the_bundled_adapter() {
@@ -921,11 +1028,26 @@ mod tests {
                 assert!(check_approved_proxy("aoe.claude", "/bin/false").is_err());
             }
 
-            std::fs::write(dir.join("bin/proxy"), "edited").unwrap();
-            crate::plugin::reload_registry();
-            for name in ["claude", "claude-code"].iter().chain(aliases) {
-                let refused = resolve(name).is_err_and(|error| error.contains("changed since"));
-                assert_eq!(refused, approved, "{name} {featured} {aliases:?}");
+            // An edited proxy, then only an adapter lock that is not the approved one.
+            for lock_only in [false, true] {
+                std::fs::write(dir.join("bin/proxy"), if lock_only { "" } else { "edited" })
+                    .unwrap();
+                if lock_only {
+                    crate::session::update_config(|config| {
+                        let plugin = config.plugins.get_mut("aoe.claude").unwrap();
+                        plugin.grant.as_mut().unwrap().adapter_digests =
+                            [("claude".into(), "sha256:stale".into())].into();
+                    })
+                    .unwrap();
+                }
+                crate::plugin::reload_registry();
+                for name in ["claude", "claude-code"].iter().chain(aliases) {
+                    let refused = resolve(name).is_err_and(|error| error.contains("changed since"));
+                    assert_eq!(
+                        refused, approved,
+                        "{name} {featured} {aliases:?} {lock_only}"
+                    );
+                }
             }
         }
     }

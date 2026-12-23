@@ -4549,6 +4549,7 @@ mod tests {
                             env_policy: None,
                             run_files: Default::default(),
                             takeover_policy: None,
+                            adapter_digests: Default::default(),
                             granted_at: crate::time::Timestamp::now(),
                         }),
                         ..PluginConfig::default()
