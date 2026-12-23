@@ -15,7 +15,7 @@ mod wire;
 pub use endpoint::{DaemonEndpoint, Source};
 pub use error::{
     ApiErrorCode, ManagedResumeCause, TerminalSwitchReason, ERROR_CODE_HEADER,
-    MANAGED_RESUME_CAUSE_HEADER,
+    MANAGED_RESUME_ARGUMENT_HEADER, MANAGED_RESUME_CAUSE_HEADER,
 };
 pub use runtime::*;
 pub use scope::SessionScope;

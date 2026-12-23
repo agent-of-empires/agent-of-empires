@@ -2092,8 +2092,14 @@ impl Instance {
             shell_words::split(&extra)
                 .context(ManagedResumeCause::UnsupportedManagedArguments(None))?,
         );
-        validate_managed_arguments(agent, &words[1..])
-            .context(ManagedResumeCause::UnsupportedManagedArguments(None))
+        // An outer cause would hide the one that names the selector.
+        validate_managed_arguments(agent, &words[1..]).map_err(|error| {
+            if error.is::<ManagedResumeCause>() {
+                error
+            } else {
+                error.context(ManagedResumeCause::UnsupportedManagedArguments(None))
+            }
+        })
     }
 
     pub(super) fn resolve_native_execution(
@@ -3110,6 +3116,15 @@ fn resume_contract(
     builtin.map_or((false, None), contract)
 }
 
+fn name_refused_selector(error: anyhow::Error, word: &str) -> anyhow::Error {
+    match ManagedResumeCause::session_selector(word) {
+        Some(selector) => error.context(ManagedResumeCause::UnsupportedManagedArguments(Some(
+            selector,
+        ))),
+        None => error,
+    }
+}
+
 pub(super) fn validate_managed_arguments(
     agent: &AgentDef<'_>,
     words: &[String],
@@ -3211,12 +3226,19 @@ pub(super) fn validate_managed_arguments(
             && index + 1 == words.len()
             && matches!(backend, Some(Backend::Claude | Backend::Codex))
         {
-            anyhow::ensure!(
-                !argv.forbidden_subcommands.contains(&word.as_str()),
-                "native subcommand {word} is not supported for a managed conversation"
-            );
+            if argv.forbidden_subcommands.contains(&word.as_str()) {
+                return Err(name_refused_selector(
+                    anyhow::anyhow!(
+                        "native subcommand {word} is not supported for a managed conversation"
+                    ),
+                    word,
+                ));
+            }
         } else {
-            bail!("argument {key} is not supported for a managed {} conversation; remove native selectors and unsupported context overrides", agent.name);
+            return Err(name_refused_selector(
+                anyhow::anyhow!("argument {key} is not supported for a managed {} conversation; remove native selectors and unsupported context overrides", agent.name),
+                key,
+            ));
         }
         index += 1;
     }

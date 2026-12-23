@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 pub const ERROR_CODE_HEADER: &str = "aoe-error-code";
 pub const MANAGED_RESUME_CAUSE_HEADER: &str = "aoe-managed-resume-cause";
+pub const MANAGED_RESUME_ARGUMENT_HEADER: &str = "aoe-managed-resume-argument";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ApiErrorCode {
@@ -634,7 +635,7 @@ fn managed_resume_cause(headers: &HeaderMap) -> ManagedResumeCause {
         (Some(value), None) => match value.as_bytes() {
             b"wrapper_contract_required" => ManagedResumeCause::WrapperContractRequired,
             b"unsupported_managed_arguments" => {
-                ManagedResumeCause::UnsupportedManagedArguments(None)
+                ManagedResumeCause::UnsupportedManagedArguments(managed_resume_selector(headers))
             }
             b"opencode_schema_unattested" => ManagedResumeCause::OpenCodeSchemaUnattested,
             b"pi_transcript_binding_required" => ManagedResumeCause::PiTranscriptBindingRequired,
@@ -644,6 +645,14 @@ fn managed_resume_cause(headers: &HeaderMap) -> ManagedResumeCause {
             _ => ManagedResumeCause::ExecutionContextUnattested,
         },
         _ => ManagedResumeCause::ExecutionContextUnattested,
+    }
+}
+
+fn managed_resume_selector(headers: &HeaderMap) -> Option<&'static str> {
+    let mut values = headers.get_all(MANAGED_RESUME_ARGUMENT_HEADER).iter();
+    match (values.next(), values.next()) {
+        (Some(value), None) => ManagedResumeCause::session_selector(value.to_str().ok()?),
+        _ => None,
     }
 }
 
@@ -689,6 +698,52 @@ macro_rules! transcript_recovery_message {
     };
 }
 
+macro_rules! session_selectors {
+    ($($selector:literal),+) => {
+        impl ManagedResumeCause {
+            pub fn session_selector(word: &str) -> Option<&'static str> {
+                match word {
+                    $($selector => Some($selector),)+
+                    _ => None,
+                }
+            }
+
+            fn unsupported_arguments_message(selector: Option<&str>) -> &'static str {
+                match selector {
+                    $(Some($selector) => concat!(
+                        "Managed resume refused: session selector ",
+                        $selector,
+                        " in the command or arguments.\n",
+                        "Conversation preserved. Remove it, with any value, in the TUI Restart dialog,\n",
+                        "then restart.\n",
+                        fresh_recovery_footer!()
+                    ),)+
+                    _ => recovery_message!(
+                        "Managed resume refused: unsupported command or arguments.\n\
+                         Remove native selectors and unsupported context overrides."
+                    ),
+                }
+            }
+        }
+    };
+}
+
+session_selectors!(
+    "-c",
+    "--continue",
+    "-r",
+    "--from-pr",
+    "--teleport",
+    "--cloud",
+    "--remote",
+    "--fork-session",
+    "--resume",
+    "--session",
+    "--session-id",
+    "--restore",
+    "resume"
+);
+
 /// Finite reasons safe to present without exposing native diagnostics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ManagedResumeCause {
@@ -724,7 +779,7 @@ impl ManagedResumeCause {
         }
     }
 
-    pub const fn message(self) -> &'static str {
+    pub fn message(self) -> &'static str {
         match self {
             Self::WrapperContractRequired => recovery_message!(
                 "Managed resume refused: wrapper contract missing.\n\
@@ -732,10 +787,9 @@ impl ManagedResumeCause {
                  session.agent_config_dir in trusted global/profile config.\n\
                  Both must match the original agent and store."
             ),
-            Self::UnsupportedManagedArguments(_) => recovery_message!(
-                "Managed resume refused: unsupported command or arguments.\n\
-                 Remove native selectors and unsupported context overrides."
-            ),
+            Self::UnsupportedManagedArguments(selector) => {
+                Self::unsupported_arguments_message(selector)
+            }
             Self::OpenCodeSchemaUnattested => recovery_message!(
                 "Managed resume refused: OpenCode schema cannot be attested.\n\
                  Restore a verified release/build and its original database."

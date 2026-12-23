@@ -5490,6 +5490,15 @@ async fn prepare_agent_session_inner(
                     crate::daemon::MANAGED_RESUME_CAUSE_HEADER,
                     axum::http::HeaderValue::from_static(refusal.0.as_str()),
                 );
+                if let crate::session::ManagedResumeCause::UnsupportedManagedArguments(Some(
+                    selector,
+                )) = refusal.0
+                {
+                    response.headers_mut().insert(
+                        crate::daemon::MANAGED_RESUME_ARGUMENT_HEADER,
+                        axum::http::HeaderValue::from_static(selector),
+                    );
+                }
                 response
             } else if let Some(failure) =
                 error.downcast_ref::<crate::migrations::SandboxMigrationError>()
