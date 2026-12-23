@@ -59,6 +59,8 @@ SOURCE = "gh:agent-of-empires/"
 VERSION = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$")
 HASH = re.compile(r"^sha256:[0-9a-f]{64}$")
 PASSING = {"success", "skipped", "neutral"}
+# The GitHub App that reports the jobs of workflows.
+ACTIONS_APP = 15368
 
 
 def versions_line(lines, plugin):
@@ -139,7 +141,10 @@ def check_states(required, jobs):
         return "main requires no checks, so nothing was evaluated"
     if jobs is None:
         return "wait"
-    for name in required:
+    for check in required:
+        name, app = check["context"], check.get("integration_id")
+        if app not in (None, ACTIONS_APP):
+            return f"{name} must come from app {app}, and only GitHub Actions jobs are read"
         results = [j["conclusion"] for j in jobs if j["name"] == name]
         if not results:
             return "wait"
@@ -260,6 +265,17 @@ def stable_tags(source):
             if not r["draft"] and not r["prerelease"] and VERSION.match(r["tag_name"].removeprefix("v"))]
 
 
+def on_branch(source, ref, branch):
+    """Whether `branch` of `source` holds the commit of `ref`."""
+    try:
+        return api(f"repos/{source}/compare/{ref}...{branch}", paginate=False)[0]["behind_by"] == 0
+    except subprocess.CalledProcessError as e:
+        # GitHub answers 404 for two histories that never meet, as it does for a ref that is missing.
+        if "No common ancestor between" in e.stderr:
+            return False
+        raise
+
+
 def ineligible(source, branch, tags, barred):
     """{tag: why} for the release tags of `source` that only a maintainer may pin, `barred` versions among them."""
     why = {}
@@ -274,7 +290,7 @@ def ineligible(source, branch, tags, barred):
         elif any(r["ref"] == f"refs/heads/{tag}" for r in api(f"repos/{source}/git/matching-refs/heads/{ref}")):
             why[tag] = "shares its name with a branch"
         # The approval rule covers the default branch, so a tag elsewhere never came under it.
-        elif api(f"repos/{source}/compare/{ref}...{branch}", paginate=False)[0]["behind_by"] != 0:
+        elif not on_branch(source, ref, branch):
             why[tag] = f"is not on {branch}"
     return why
 
@@ -367,7 +383,7 @@ def decide(repo, number, sha, author=None, tool=None):
     if "CHANGES_REQUESTED" in reviews.values():
         return 1, "a reviewer requested changes"
     rules = api(f"repos/{repo}/rules/branches/main")
-    required = [c["context"] for r in rules if r["type"] == "required_status_checks"
+    required = [c for r in rules if r["type"] == "required_status_checks"
                 for c in r["parameters"]["required_status_checks"]]
     state = check_states(required, last_jobs(repo, sha))
     if state == "wait":
@@ -528,6 +544,8 @@ def self_test():
         ("one failed", both, [workflow(clippy, ("Vitest", "failure"), conclusion="failure")], "Vitest is failure"),
         ("a job that is not required failed", ["Clippy"], [workflow(clippy, ("MSRV", "failure"), conclusion="failure")], "ok"),
         ("one of two jobs of a name failed", ["Clippy"], [workflow(clippy), workflow(("Clippy", "failure"), id=2, workflow=2)], "Clippy is failure"),
+        ("a check that GitHub Actions must report", [{"context": "Clippy", "integration_id": 15368}], [workflow(clippy)], "ok"),
+        ("a check that another app must report", [{"context": "Clippy", "integration_id": 1}], [workflow(clippy)], "Clippy must come from app 1"),
         ("no required checks", [], [workflow(clippy)], "main requires no checks"),
         ("no run", ["Clippy"], [], "wait"),
         ("a rerun that still runs", ["Clippy"], [workflow(clippy, status="in_progress", conclusion=None, attempt=2)], "wait"),
@@ -545,7 +563,7 @@ def self_test():
                            **{f"repos/o/r/actions/runs/{r['id']}/jobs?filter=latest&per_page=100": {"jobs": r["jobs"]} for r in runs}}
     for name, required, runs, want in states:
         with patch.dict(globals(), api=lambda path: [listed(runs)[path]]):
-            got = check_states(required, last_jobs("o/r", "s1"))
+            got = check_states([{"context": c} if isinstance(c, str) else c for c in required], last_jobs("o/r", "s1"))
         if not got.startswith(want):
             bad.append(f"{name}: {got}")
     pushed = lambda kind="force_push", who="bot", after="s1": [{"activity_type": kind, "actor": {"login": who}, "after": after}]
@@ -570,7 +588,7 @@ def self_test():
             if mismatched(["1.1.0"], head, again) != want]
     pr = {"state": "open", "draft": False, "user": {"login": "bot"}, "base": {"ref": "main"},
           "head": {"ref": "featured-pin/acme.a", "sha": "s1", "repo": {"full_name": "o/r"}}}
-    checks = [{"type": "required_status_checks", "parameters": {"required_status_checks": [{"context": "Clippy"}]}}]
+    checks = lambda app: [{"type": "required_status_checks", "parameters": {"required_status_checks": [{"context": "Clippy", "integration_id": app}]}}]
     # Each branch was cut from `base`; main is where it is now. `want` is the reason given.
     metadata = added.replace("1.1.0", "1.1.0+build.1")
     tag, changed = "v1.1.0", "acme.a changed on main since"
@@ -589,6 +607,7 @@ def self_test():
         ("a plugin repository with no rules", base, added, tag, "does not require an approval"),
         ("a rule that asks for no approval", base, added, tag, "does not require an approval"),
         ("a page that asks for web_images", base, added, tag, "v1.1.0 asks for web_images"),
+        ("a check that another app must report", base, added, tag, "must come from app 1"),
     ]
     review = lambda count: [{"type": "deletion"}, {"type": "pull_request", "parameters": {"required_approving_review_count": count}}]
     head_hash = "sha256:" + "b" * 64
@@ -605,7 +624,7 @@ def self_test():
             f"{a}/git/matching-refs/heads/{ref}": [
                 {"ref": f"refs/heads/{tag}-fix"}, *([{"ref": f"refs/heads/{tag}"}] if name == "a branch named like the tag" else [])],
             f"{a}/compare/{ref}...main": {"behind_by": 2 if name == "a tag off the plugin's main" else 0},
-            "repos/o/r/pulls/1/reviews": [], "repos/o/r/rules/branches/main": checks,
+            "repos/o/r/pulls/1/reviews": [], "repos/o/r/rules/branches/main": checks(1 if name.startswith("a check that") else 15368),
             **listed([workflow(clippy)]),
         }
         # A merged one, a fork's and, in its own case, one closed unmerged, each with 1.1.0.
@@ -650,7 +669,22 @@ def self_test():
                     list_ineligible("o/r", "acme.a")
         finally:
             os.chdir(here)
+
+    # v1.1.0 shares no commit with main, v1.2.0 is on it.
+    def compared(error):
+        def fake(path, paginate=True):
+            if "/compare/v1.1.0..." in path:
+                raise subprocess.CalledProcessError(1, "gh", stderr=f"gh: {error} (HTTP 404)")
+            return [{"behind_by": 0}] if "/compare/" in path else []
+        try:
+            with patch.dict(globals(), api=fake):
+                return ineligible("acme/a", "main", ["v1.1.0", "v1.2.0"], {})
+        except subprocess.CalledProcessError:
+            return "stopped"
+
     lists = [
+        ("a tag with a history of its own", compared("No common ancestor between v1.1.0 and main."), {"v1.1.0": "is not on main"}),
+        ("a tag that could not be looked up", compared("Not Found"), "stopped"),
         ("generation leaves it out", left_out.getvalue(), "v1.1.0\n"),
         ("a pin withdrawn since the checkout is in the history", past, [{"1.0.0", "1.1.0"}, set()]),
         ("only releases from the newest pin up", unpinned({"1.2.0": "", "1.10.0": ""}, ["v1.2.0", "v1.3.0", "1.10.1", "v1.10.0", "v1.10.0+b.1"]), ["1.10.1", "v1.10.0+b.1"]),
