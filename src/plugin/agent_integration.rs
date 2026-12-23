@@ -18,6 +18,7 @@ use aoe_plugin_api::agent_integration::{
     AgentIntegrationSnapshot, AgentIntegrationStatus, IntegrationApprovalChoice,
 };
 
+use super::RwLockSafe;
 use crate::{hooks::dir_guard, session::Instance};
 
 const MAX_REPORT_BYTES: usize = 64 * 1024;
@@ -27,12 +28,14 @@ fn provider<'a>(
     registry: &'a super::PluginRegistry,
     tool: &str,
 ) -> Result<Option<&'a super::LoadedPlugin>> {
+    let launch_only = super::bundled_agents::host_terminal_provider(tool);
     let mut matches = registry.active().filter(|plugin| {
-        plugin
-            .manifest
-            .capabilities
-            .iter()
-            .any(|capability| capability.as_str() == "session.integration")
+        launch_only != Some(plugin.id())
+            && plugin
+                .manifest
+                .capabilities
+                .iter()
+                .any(|capability| capability.as_str() == "session.integration")
             && plugin
                 .manifest
                 .agent_integrations
@@ -574,6 +577,9 @@ impl DeclaredAgent {
         use_agent: impl FnOnce(&crate::agents::AgentDef) -> R,
     ) -> Option<R> {
         let entry = self.contribution();
+        if self.is_host_terminal_takeover() {
+            return crate::agents::get_agent(&entry.tool).map(use_agent);
+        }
         let data = super::agent_definition::DefinitionData::new(entry);
         let status = self.reports_status();
         let mut definition = data.definition(entry, status)?;
@@ -584,22 +590,12 @@ impl DeclaredAgent {
         // `--fork` launch as one that honours a reserved child id, and adopts a
         // placeholder the agent never learns. The store stays the fallback's,
         // which every route reads by native identity.
-        let fallback = fallback_agent(self.plugin_id(), entry);
+        let fallback = super::bundled_agents::definition(&entry.tool);
         if let Some(fallback) = fallback {
             definition.fork_strategy = fallback.fork_strategy;
             definition.fork_host_only = fallback.fork_host_only;
             definition.native_store = fallback.native_store;
             definition.argv_grammar = fallback.argv_grammar();
-            if claims_host_terminal(self.plugin_id(), entry) && definition.session_support.is_none()
-            {
-                definition.session_support =
-                    fallback
-                        .session_support
-                        .map(|support| crate::agents::SessionSupport {
-                            capture: None,
-                            ..support
-                        });
-            }
         } else {
             definition.native_store = None;
         }
@@ -619,6 +615,29 @@ impl DeclaredAgent {
             None => definition.managed_argv.or(bundled),
         };
         Some(use_agent(&definition))
+    }
+
+    fn is_host_terminal_takeover(&self) -> bool {
+        claims_host_terminal(self.plugin_id(), self.contribution())
+    }
+
+    pub(crate) fn dispatch_with_host_terminal_grant<T>(
+        &self,
+        dispatch: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        if !self.is_host_terminal_takeover() {
+            return dispatch();
+        }
+        let current = super::REGISTRY.read_safe();
+        ensure!(
+            current
+                .as_ref()
+                .is_some_and(|registry| std::sync::Arc::ptr_eq(registry, &self.registry)),
+            "Prime host Terminal approval changed before launch; retry to resolve the current launch"
+        );
+        let result = dispatch();
+        drop(current);
+        result
     }
 
     pub fn plugin_id(&self) -> &str {
@@ -908,11 +927,23 @@ pub fn declared_agent<'a>(
 
 fn claims_host_terminal(plugin_id: &str, entry: &AgentIntegrationContribution) -> bool {
     super::bundled_agents::host_terminal_provider(&entry.tool) == Some(plugin_id)
-        && entry.command.is_some()
+        && crate::agents::get_agent(&entry.tool)
+            .is_some_and(|agent| entry.command.as_deref() == Some(agent.binary))
         && entry
             .launch
             .as_ref()
-            .is_some_and(|launch| launch.capture.is_none())
+            .is_some_and(|launch| *launch == Default::default())
+        && !entry.replies
+        && entry.provider_versions.is_empty()
+        && entry.detection.is_none()
+        && entry.reply_fallback.is_none()
+        && entry.session_id.is_none()
+        && entry.hooks.is_none()
+        && entry.trust.is_none()
+        && entry.profile.is_none()
+        && entry.acp.is_none()
+        && entry.extension.is_none()
+        && entry.sandbox_mounts.is_empty()
         && entry.store.is_none()
 }
 
@@ -1246,11 +1277,16 @@ pub fn host_terminal_consent_line(
     plugin_id: &str,
     integration: &AgentIntegrationContribution,
 ) -> Option<String> {
-    claims_host_terminal(plugin_id, integration).then(|| {
-        format!(
-            "  Replaces bundled launch for {} in new host Terminal sessions and restarts of sessions it owns",
-            display_command(&integration.tool),
-        )
+    if super::bundled_agents::host_terminal_provider(&integration.tool) != Some(plugin_id)
+        || integration.launch.is_none()
+    {
+        return None;
+    }
+    let tool = display_command(&integration.tool);
+    Some(if claims_host_terminal(plugin_id, integration) {
+        format!("  Replaces bundled launch for {tool} in new host Terminal sessions and restarts of sessions it owns")
+    } else {
+        format!("  Does not replace bundled launch for {tool}: requires the native executable and launch-only metadata")
     })
 }
 

@@ -1011,17 +1011,29 @@ impl Instance {
                     .ok_or(LifecycleReservationError::Superseded)?
                     .launch = handoff_launch;
             }
-            let pane = session
-                .create_with_size_env_and_container_env(
-                    &self.project_path,
-                    prepared.command.as_deref(),
-                    size,
-                    profile,
-                    &prepared.launch_env.pane,
-                    &prepared.launch_env.container,
-                    scope.as_ref(),
-                )?
-                .ok_or(LaunchIndeterminateCause::OwnershipUnproven)?;
+            let dispatch = || {
+                session
+                    .create_with_size_env_and_container_env(
+                        &self.project_path,
+                        prepared.command.as_deref(),
+                        size,
+                        profile,
+                        &prepared.launch_env.pane,
+                        &prepared.launch_env.container,
+                        scope.as_ref(),
+                    )?
+                    .ok_or_else(|| LaunchIndeterminateCause::OwnershipUnproven.into())
+            };
+            let pane = match prepared
+                .execution
+                .as_ref()
+                .map(|execution| &execution.agent)
+            {
+                Some(super::execution::NativeAgent::Declared(agent)) => {
+                    agent.dispatch_with_host_terminal_grant(dispatch)?
+                }
+                _ => dispatch()?,
+            };
             // The pane runs the command from here on, so its startup prompt may be read before
             // any later step of this launch can still fail.
             self.launch_created_pane = true;
