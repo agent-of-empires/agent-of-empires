@@ -1,5 +1,5 @@
 import type { SessionResponse } from "../../lib/types";
-import { isWithin } from "./useFileTree";
+import { isWithin } from "../../lib/treePath";
 
 /** The open file as App holds it: a Diff pick in a Workspace names its repo, and its path is relative to it. */
 interface Selection {
@@ -44,4 +44,17 @@ export function movedSelection<T extends Selection>(
   if (folder !== null && next.startsWith(`${folder}/`))
     return { ...file, path: next.slice(folder.length + 1), cited: true };
   return { ...file, path: next, repoName: undefined, external: true, cited: true };
+}
+
+/**
+ * Whether opening tree row `path` returns to the open file instead: "tree" for a file the viewer shows, "diff"
+ * for a Diff pick, which stays in Diff; null for another file.
+ */
+export function reopenedSelection(
+  file: Selection | null,
+  path: string,
+  folderOf: (repoName: string) => string | null,
+): "tree" | "diff" | null {
+  if (!file || treePathOf(file, folderOf) !== path) return null;
+  return file.external ? "tree" : "diff";
 }

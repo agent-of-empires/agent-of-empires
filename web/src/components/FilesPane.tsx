@@ -20,7 +20,8 @@ import { Chevron } from "./diff/DiffFileRows";
 import { FileContextMenu, type PathMenuState } from "./diff/FileContextMenu";
 import { Centered } from "./diff/viewerChrome";
 import { DeleteEntryConfirm } from "./files/DeleteEntryConfirm";
-import { isGitPath, isWithin, joinPath, normalizePath, parentOf, useFileTree, type TreeRow } from "./files/useFileTree";
+import { normalizePath, isWithin } from "../lib/treePath";
+import { isGitPath, joinPath, parentOf, useFileTree, type TreeRow } from "./files/useFileTree";
 import { useLongPress } from "./sidebar/useLongPress";
 
 interface Props {
@@ -47,6 +48,8 @@ const indent = (depth: number) => ({ paddingLeft: `${depth * 16 + 12}px` });
 const MAX_MATCHES = 500;
 /** The filter per Session for this page load, kept like the open folders when a phone switches views. */
 const filterBySession = new Map<string, string>();
+/** The open file per Session, kept while a closed sheet unmounts the pane, so its row takes focus after Back. */
+const selectedBySession = new Map<string, string | null>();
 
 /** The session's project tree: browse it, open files in the main area, and manage entries. */
 export function FilesPane({ sessionId, ...props }: Props) {
@@ -66,7 +69,7 @@ function ProjectTree({
 }: Props & { sessionId: string }) {
   const { settings } = useWebSettings();
   const canEdit = settings.fileEditing && !readOnly;
-  const { root, rows, loaded, status, setOpen, reveal, load, refresh, relocate } = useFileTree(sessionId);
+  const { root, rows, loaded, truncated, status, setOpen, reveal, load, refresh, relocate } = useFileTree(sessionId);
   // Unopened folders are searched through the project index, which skips hidden and ignored files.
   const index = useFilesIndex(sessionId);
   const [filter, setFilterState] = useState(() => filterBySession.get(sessionId) ?? "");
@@ -76,30 +79,46 @@ function ProjectTree({
   };
   const [menu, setMenu] = useState<PathMenuState | null>(null);
   const closeMenu = useCallback(() => setMenu(null), []);
-  const [editingState, setEditing] = useState<Editing | null>(null);
-  const [deletingState, setDeleting] = useState<{ row: TreeRow; unsaved: boolean; consent: FileEditsConsent } | null>(
-    null,
-  );
-  // A pending name entry or delete confirmation ends when editing stops being allowed.
-  const editing = canEdit ? editingState : null;
-  const deleting = canEdit ? deletingState : null;
+  const [editing, setEditing] = useState<Editing | null>(null);
+  const [deleting, setDeleting] = useState<{ row: TreeRow; unsaved: boolean; consent: FileEditsConsent } | null>(null);
+  // A pending name entry, delete confirmation or menu ends when editing stops being allowed, and stays ended.
+  const [editAllowed, setEditAllowed] = useState(canEdit);
+  if (editAllowed !== canEdit) {
+    setEditAllowed(canEdit);
+    if (!canEdit) {
+      setEditing(null);
+      setDeleting(null);
+      setMenu(null);
+    }
+  }
   const [dropTarget, setDropTarget] = useState<string | null>(null);
   const rowRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const filterRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
 
   // Closing the open file leaves focus nowhere; it returns to that file's row, or the filter once the row is gone.
-  // An effect, since the row takes focus only once the viewer is gone and a phone's tree is no longer inert.
-  const lastSelected = useRef(selectedPath);
+  // An effect, since the row takes focus only once the viewer is gone, a phone's tree is no longer inert, and a
+  // reopened sheet has listed the row's folder.
+  const focusAfterClose = useRef<string | null>(null);
   useEffect(() => {
-    const closed = lastSelected.current;
-    lastSelected.current = selectedPath;
-    /* eslint-disable react-you-might-not-need-an-effect/no-event-handler */
-    if (!closed || selectedPath || document.activeElement !== document.body) return;
-    const row = listRef.current?.querySelector<HTMLElement>(`[data-path="${CSS.escape(closed)}"]`);
+    const closed = selectedBySession.get(sessionId);
+    selectedBySession.set(sessionId, selectedPath ?? null);
+    if (selectedPath) focusAfterClose.current = null;
+    else if (closed) focusAfterClose.current = closed;
+    const path = focusAfterClose.current;
+    if (!path) return;
+    if (document.activeElement !== document.body) {
+      focusAfterClose.current = null;
+      return;
+    }
+    const row = listRef.current?.querySelector<HTMLElement>(`[data-path="${CSS.escape(path)}"]`);
+    const parent = parentOf(path);
+    const listing =
+      root === "loading" || (rows.some((r) => r.path === parent && r.expanded) && status(parent) === "loading");
+    if (!row && listing) return;
+    focusAfterClose.current = null;
     (row ?? filterRef.current)?.focus();
-    /* eslint-enable react-you-might-not-need-an-effect/no-event-handler */
-  }, [selectedPath]);
+  }, [sessionId, selectedPath, root, rows, status]);
 
   const query = filter.trim().toLowerCase();
   const matches: TreeRow[] = useMemo(() => {
@@ -198,7 +217,7 @@ function ProjectTree({
     const late = unsavedEdits(row.path, asked);
     if (late === "saving" || (late && !window.confirm(`Discard unsaved file changes in ${row.path}?`))) return;
     const consent = fileEditsConsent(sessionId, row.path);
-    const result = await deleteSessionEntry(sessionId, row.path);
+    const result = await deleteSessionEntry(sessionId, row.path, row.kind);
     if (!result.ok) {
       // A folder may be partly removed before the failure.
       refresh();
@@ -404,10 +423,17 @@ function ProjectTree({
         </Centered>
       );
     }
+    // The filter cannot see past a folder's entry cap.
+    const capNote = query && truncated && (
+      <div className={`${ROW} text-text-dim`} style={indent(0)}>
+        Some folders list only their first 5,000 entries
+      </div>
+    );
     if (shown.length === 0 && !editing) {
       return (
-        <Centered className="h-full text-text-secondary">
+        <Centered className="h-full flex-col text-text-secondary">
           {query ? "No matching files" : "No files in this session"}
+          {capNote}
         </Centered>
       );
     }
@@ -427,6 +453,7 @@ function ProjectTree({
             Showing the first {MAX_MATCHES} of {matches.length.toLocaleString()} matches
           </div>
         )}
+        {capNote}
       </>
     );
   };

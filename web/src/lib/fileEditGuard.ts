@@ -1,5 +1,6 @@
 import type { SessionFileResponse, saveSessionFile } from "./api";
 import { toastBus } from "./toastBus";
+import { isWithin, normalizePath } from "./treePath";
 
 interface FileSave {
   promise: ReturnType<typeof saveSessionFile>;
@@ -101,12 +102,17 @@ export function confirmFileEditRemoval(sessionIds: readonly string[]): boolean {
   );
 }
 
-/** Unsaved drafts of `sessionId` at or below the project path `entry`, open in an editor or not. */
+/**
+ * Unsaved drafts of `sessionId` at or below the tree path `entry`, open in an editor or not: by the path the
+ * draft was opened at, in any spelling, or by the file it resolved to. Tree paths never pass through a symlink,
+ * so deleting a link affects the drafts opened through it and deleting its target those of the target.
+ */
 function draftsWithin(sessionId: string, entry: string): [string, FileDraft][] {
   const prefix = fileDraftKey(sessionId, "");
   return [...drafts].filter(([key, draft]) => {
-    const path = key.slice(prefix.length);
-    return key.startsWith(prefix) && isUnsaved(draft) && (path === entry || path.startsWith(`${entry}/`));
+    if (!key.startsWith(prefix) || !isUnsaved(draft)) return false;
+    const resolved = draft.original.tree_path;
+    return isWithin(entry, normalizePath(key.slice(prefix.length))) || (resolved != null && isWithin(entry, resolved));
   });
 }
 

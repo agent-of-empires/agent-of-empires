@@ -642,6 +642,8 @@ export interface SessionFileResponse {
   truncated: boolean;
   version?: string | null;
   edit_disabled_reason?: string | null;
+  /** The path in the Files tree with symlinks resolved; null outside the session root. */
+  tree_path?: string | null;
 }
 
 export async function saveSessionFile(id: string, path: string, version: string, content: string) {
@@ -709,8 +711,11 @@ export function moveSessionEntry(id: string, from: string, to: string) {
   return treeWrite(`/api/sessions/${id}/files/move`, jsonInit("POST", { from, to }));
 }
 
-export function deleteSessionEntry(id: string, path: string) {
-  return treeWrite(`/api/sessions/${id}/files?${new URLSearchParams({ path }).toString()}`, { method: "DELETE" });
+/** `kind` is the entry the user confirmed; the Daemon keeps a replacement of another kind. */
+export function deleteSessionEntry(id: string, path: string, kind: DirEntry["kind"]) {
+  return treeWrite(`/api/sessions/${id}/files?${new URLSearchParams({ path, kind }).toString()}`, {
+    method: "DELETE",
+  });
 }
 
 // --- Settings ---

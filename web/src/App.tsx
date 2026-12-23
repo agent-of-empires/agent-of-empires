@@ -311,8 +311,8 @@ import type { AgentFocus } from "./components/acp/BackgroundAgentsPanel";
 import { hasStartedBefore } from "./components/acp/startupWait";
 import { DiffPane } from "./components/DiffPane";
 import { FilesPane, type FileTreeProps } from "./components/FilesPane";
-import { isGitPath, isWithin } from "./components/files/useFileTree";
-import { movedSelection, repoFolder, treePathOf } from "./components/files/treeSelection";
+import { isWithin } from "./lib/treePath";
+import { movedSelection, reopenedSelection, repoFolder, treePathOf } from "./components/files/treeSelection";
 import { FileContentViewer } from "./components/diff/FileContentViewer";
 import { MainViewTabs } from "./components/MainViewTabs";
 import { OPEN_HEADER_MENU_EVENT, type OverflowItem } from "./components/OverflowMenu";
@@ -2024,20 +2024,19 @@ function AppContent({
 
   const openInMain = useCallback(
     (file: NonNullable<typeof selectedFile>) => {
-      if (!confirmOpenFileEdits()) return;
+      if (!confirmOpenFileEdits()) return false;
       setSelectedFile(file);
       revealMain();
+      return true;
     },
     [revealMain],
   );
 
   const handleSelectFile = useCallback(
-    (path: string, repoName?: string, line?: number) => openInMain({ path, repoName, line }),
+    (path: string, repoName?: string, line?: number) => void openInMain({ path, repoName, line }),
     [openInMain],
   );
 
-  // Tree paths are relative to the session root, like a Diff path without a workspace repo.
-  const rootRelativeFile = selectedFile?.repoName ? null : selectedFile;
   // A tree request that settles after a Session switch must not touch the new Session's file.
   const treeSessionId = activeSessionId;
   const treeSessionActive = useCallback(
@@ -2048,19 +2047,40 @@ function AppContent({
   const treeFolderOf = useCallback((repoName: string) => repoFolder(activeSession, repoName), [activeSession]);
   const selectedTreePath = selectedFile && treePathOf(selectedFile, treeFolderOf);
 
+  // The tree file whose opening closed the Files sheet, so Back on it reopens the sheet.
+  const sheetClosedFor = useRef<string | null>(null);
+
   // The `/file` viewer resolves tree paths against the session root.
   const handleOpenProjectFile = useCallback(
     (path: string) => {
       if (!treeSessionActive()) return;
+      const closesSheet = rightDockSheet && !rightDockCollapsed && dockOf(paneLayout, "files") === "right";
       // The open file's own row returns to its tab and keeps its edits.
-      if (rootRelativeFile?.external && rootRelativeFile.path === path) {
-        // A transcript reference to the same file becomes the tree's, so a phone shows it over Files.
-        setSelectedFile((file) => (file && !file.fromTree ? { ...file, fromTree: true } : file));
+      const reopened = reopenedSelection(selectedFile, path, treeFolderOf);
+      if (reopened) {
+        if (reopened === "tree") {
+          // A transcript reference to the same file becomes the tree's, so a phone shows it over Files.
+          setSelectedFile((file) => (file && !file.fromTree ? { ...file, fromTree: true } : file));
+        } else if (!isMdUp) {
+          // A Diff pick stays in Diff, which a phone shows in its own view.
+          setRightPanelView("diff");
+        }
         setAgentTabFor(null);
         revealMain();
-      } else openInMain({ path, cited: true, external: true, fromTree: true });
+      } else if (!openInMain({ path, cited: true, external: true, fromTree: true })) return;
+      if (closesSheet) sheetClosedFor.current = path;
     },
-    [openInMain, revealMain, rootRelativeFile, treeSessionActive],
+    [
+      openInMain,
+      revealMain,
+      selectedFile,
+      treeFolderOf,
+      treeSessionActive,
+      rightDockSheet,
+      rightDockCollapsed,
+      paneLayout,
+      isMdUp,
+    ],
   );
 
   const handleTreeEntryMoved = useCallback(
@@ -2091,13 +2111,7 @@ function AppContent({
   );
 
   const filesReadOnly = caps.readOnly || !!activeSession?.trashed_at || !!activeSession?.archived_at;
-  // The save route has no git check, so the viewer keeps git data read-only as the tree does.
-  const viewerReadOnly =
-    rootRelativeFile && isGitPath(rootRelativeFile.path)
-      ? "Git data is read-only in the dashboard"
-      : filesReadOnly
-        ? "Archived and trashed Sessions are read-only"
-        : undefined;
+  const viewerReadOnly = filesReadOnly ? "Archived and trashed Sessions are read-only" : undefined;
   const fileTreeProps: FileTreeProps = {
     readOnly: filesReadOnly,
     selectedPath: selectedTreePath,
@@ -2148,8 +2162,11 @@ function AppContent({
 
   const handleCloseFile = useCallback(() => {
     if (!confirmOpenFileEdits()) return;
+    // Back returns to the Files sheet the file was opened from, whose row then takes focus.
+    if (selectedFile?.fromTree && sheetClosedFor.current === selectedTreePath) setDockCollapsed("right", false);
+    sheetClosedFor.current = null;
     setSelectedFile(null);
-  }, []);
+  }, [selectedFile, selectedTreePath, setDockCollapsed]);
 
   const handleGoDashboard = useCallback(() => {
     navigate("/");

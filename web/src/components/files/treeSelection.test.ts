@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { movedSelection, repoFolder, treePathOf } from "./treeSelection";
+import { movedSelection, reopenedSelection, repoFolder, treePathOf } from "./treeSelection";
 
 const session = {
   project_path: "/ws/",
@@ -15,6 +15,10 @@ describe("tree selection", () => {
     expect(treePathOf({ path: "a.rs", repoName: "api" }, folderOf)).toBe("api/a.rs");
     expect(treePathOf({ path: "a.rs", repoName: "far" }, folderOf)).toBeNull();
     expect(treePathOf({ path: "a.rs" }, folderOf)).toBe("a.rs");
+    // Its own row returns to the Diff showing it rather than opening the file viewer.
+    expect(reopenedSelection({ path: "a.rs", repoName: "api" }, "api/a.rs", folderOf)).toBe("diff");
+    expect(reopenedSelection({ path: "a.rs", external: true }, "a.rs", folderOf)).toBe("tree");
+    expect(reopenedSelection({ path: "a.rs", repoName: "api" }, "a.rs", folderOf)).toBeNull();
   });
 
   it.each([

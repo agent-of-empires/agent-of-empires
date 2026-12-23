@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listSessionDir, type DirEntry, type DirListing } from "../../lib/api";
+import { isWithin } from "../../lib/treePath";
 
 export type Folder = DirListing | "loading" | "error";
 
@@ -17,17 +18,9 @@ export interface TreeRow {
 const expandedBySession = new Map<string, Set<string>>();
 
 export const joinPath = (dir: string, name: string) => (dir ? `${dir}/${name}` : name);
-/** `path` is `entry` or lies inside it. */
-export const isWithin = (entry: string, path: string) => path === entry || path.startsWith(`${entry}/`);
 /** Git data: the Daemon refuses changes to it, and the dashboard offers none. */
 export const isGitPath = (path: string) => path.split("/").some((part) => part.toLowerCase() === ".git");
 export const parentOf = (path: string) => path.slice(0, Math.max(path.lastIndexOf("/"), 0));
-/** Drops empty and `.` segments, so `src//a.rs` names the same entry as the tree's `src/a.rs`. */
-export const normalizePath = (path: string) =>
-  path
-    .split("/")
-    .filter((part) => part && part !== ".")
-    .join("/");
 
 /** A session's project tree, loaded one folder at a time. */
 export function useFileTree(sessionId: string) {
@@ -68,6 +61,8 @@ export function useFileTree(sessionId: string) {
   const refresh = useCallback(() => {
     const open = openNow().add("");
     setFolders((prev) => new Map([...prev].filter(([path]) => open.has(path))));
+    // A listing requested before the refresh would bring a dropped folder back.
+    for (const path of [...requests.current.keys()]) if (!open.has(path)) requests.current.delete(path);
     for (const path of open) load(path);
   }, [openNow, load]);
 
@@ -165,6 +160,8 @@ export function useFileTree(sessionId: string) {
 
   const root = folders.get("");
   return {
+    /** Some loaded folder lists only its first entries, so the filter may miss a name. */
+    truncated: [...folders.values()].some((folder) => typeof folder === "object" && folder.truncated),
     root: root === undefined ? "loading" : typeof root === "object" ? "ready" : root,
     rows,
     loaded,

@@ -11,11 +11,11 @@ const listing = (entries: api.DirEntry[]): api.DirListing => ({ entries, truncat
 /** The project index the filter searches for folders not opened yet; a test may change it, as the agent would. */
 let indexed: string[] = [];
 const indexResponse = () => new Response(JSON.stringify({ files: indexed }));
-/** An unsaved edit of `path`, as the editor leaves it, open or not. */
-const draft = (session: string, path: string) => {
+/** An unsaved edit of `path`, as the editor leaves it, open or not; `treePath` is the file it resolved to. */
+const draft = (session: string, path: string, treePath: string | null = path) => {
   const key = fileDraftKey(session, path);
   setFileDraft(key, {
-    original: { content: "", version: "v1", is_binary: false, truncated: false },
+    original: { content: "", version: "v1", is_binary: false, truncated: false, tree_path: treePath },
     text: "unsaved",
     pendingSave: null,
   });
@@ -128,13 +128,15 @@ describe("FilesPane", () => {
 
     // The delete dialog says the edits go too, and they go only once the Daemon deleted the file.
     // Cmd+Backspace too, since a Mac laptop's delete key sends Backspace.
+    // Drafts opened under another spelling or through a symlinked folder are the same file.
+    const aliases = [draft("s4", ".//.env", null), draft("s4", "link/env", ".env")];
     fireEvent.keyDown(screen.getByRole("button", { name: ".env" }), { key: "Backspace", metaKey: true });
     const dialog = await screen.findByRole("dialog");
     expect(within(dialog).getByText(/Unsaved changes to its files are discarded too/)).toBeTruthy();
     fireEvent.click(within(dialog).getByRole("button", { name: "Delete" }));
     await waitFor(() => expect(onEntryDeleted).toHaveBeenCalledWith(".env"));
-    expect(del).toHaveBeenCalledWith("s4", ".env");
-    expect(getFileDraft(key)).toBeUndefined();
+    expect(del).toHaveBeenCalledWith("s4", ".env", "file");
+    for (const k of [key, ...aliases]) expect(getFileDraft(k)).toBeUndefined();
 
     // The index may carry a lossy name, so a file found only through it is never changed.
     fireEvent.change(screen.getByRole("textbox", { name: "Filter files" }), { target: { value: "guide" } });
@@ -169,11 +171,34 @@ describe("FilesPane", () => {
     expect(screen.getByText("No matching files")).toBeTruthy();
   });
 
+  it("drops a listing still loading for a folder a refresh closed", async () => {
+    render(<FilesPane sessionId="s10" onOpenFile={vi.fn()} />);
+    const base = vi.mocked(api.listSessionDir).getMockImplementation()!;
+    let late!: (listing: api.DirListing) => void;
+    vi.mocked(api.listSessionDir).mockImplementation((id, path) =>
+      path === "src" ? new Promise((r) => (late = r)) : base(id, path),
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "src" }));
+    fireEvent.click(screen.getByRole("button", { name: "src" }));
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+
+    await act(async () => late(listing([{ name: "ghost.rs", kind: "file" }])));
+    fireEvent.change(screen.getByRole("textbox", { name: "Filter files" }), { target: { value: "ghost" } });
+    expect(screen.getByText("No matching files")).toBeTruthy();
+  });
+
   it("returns focus to the row of the file it closed", async () => {
-    const { rerender } = render(<FilesPane sessionId="s9" onOpenFile={vi.fn()} selectedPath=".env" />);
+    const { rerender, unmount } = render(<FilesPane sessionId="s9" onOpenFile={vi.fn()} selectedPath=".env" />);
     const row = await screen.findByRole("button", { name: ".env" });
     rerender(<FilesPane sessionId="s9" onOpenFile={vi.fn()} selectedPath={null} />);
     expect(document.activeElement).toBe(row);
+
+    // A desktop sheet unmounts the pane while the file is open; reopened after Back, the row takes focus once listed.
+    rerender(<FilesPane sessionId="s9" onOpenFile={vi.fn()} selectedPath=".env" />);
+    unmount();
+    render(<FilesPane sessionId="s9" onOpenFile={vi.fn()} selectedPath={null} />);
+    const listed = await screen.findByRole("button", { name: ".env" });
+    await waitFor(() => expect(document.activeElement).toBe(listed));
   });
 
   it("shows the Daemon's refusal and keeps the unsaved edits", async () => {
