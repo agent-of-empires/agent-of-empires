@@ -159,10 +159,6 @@ pub struct AgentInfo {
 
 pub use crate::daemon::AgentProviderInfo;
 
-fn agent_provider_infos(tool: &str) -> Vec<AgentProviderInfo> {
-    provider_infos(crate::plugin::agent_integration::agent_providers(tool))
-}
-
 pub(crate) fn provider_infos(
     providers: Vec<aoe_plugin_api::agent_integration::AgentProvider>,
 ) -> Vec<AgentProviderInfo> {
@@ -474,7 +470,7 @@ pub async fn list_agents(
                     held_by_remote: false,
                     unavailable: None,
                     default: false,
-                    providers: agent_provider_infos(a.name),
+                    providers: Vec::new(),
                     acp_names: Vec::new(),
                 }
             })
@@ -554,7 +550,7 @@ pub async fn list_agents(
                 held_by_remote: false,
                 unavailable: None,
                 default: false,
-                providers: agent_provider_infos(integration.tool),
+                providers: Vec::new(),
                 acp_names: paired.map_or_else(Vec::new, |agent| {
                     std::iter::once(&agent.id)
                         .chain(&agent.aliases)
@@ -589,14 +585,12 @@ pub async fn list_agents(
             }
         };
         for agent in agents.iter_mut() {
-            if agent.kind == "custom" {
-                agent.providers =
-                    provider_infos(crate::plugin::agent_integration::project_agent_providers(
-                        &agent.name,
-                        &profile,
-                        project.as_deref(),
-                    ));
-            }
+            agent.providers =
+                provider_infos(crate::plugin::agent_integration::project_agent_providers(
+                    &agent.name,
+                    &profile,
+                    project.as_deref(),
+                ));
             if agent.acp_capable {
                 agent.acp_installed =
                     adapter_installed(&agent.name, &config, &host_environment, &|| false);

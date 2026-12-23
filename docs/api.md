@@ -878,7 +878,7 @@ gets a row with an `unavailable` field (`plugin_id`, `install_hint`); clients
 must not select it. A create naming such an agent returns `400` with
 `aoe-error-code: agent_unavailable` and the install hint in its message.
 A row's `providers` lists the `id`, `label` and optional `description` of each
-LLM provider the agent declares. A custom row resolves them from the `path`
+LLM provider the agent declares. Every row resolves them from the `path`
 project's repository config over the profile's, as a switch in that project
 does, and from the profile's alone without a `path`. A structured session row's
 `acp_providers` lists the same fields for its own agent and project, which are
