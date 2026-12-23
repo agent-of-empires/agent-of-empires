@@ -1013,7 +1013,7 @@ impl Instance {
             }
             let mut retain_declaration = true;
             let pane = session
-                .create_with_pane_dispatch(
+                .create_with_pane_spawn(
                     &self.project_path,
                     prepared.command.as_deref(),
                     size,
@@ -1029,9 +1029,9 @@ impl Instance {
                         Some(super::execution::NativeAgent::Declared(agent)) => agent
                             .dispatch_with_host_terminal_grant(|approved| {
                                 retain_declaration = approved;
-                                Ok(crate::tmux::run_new_session(command)?)
+                                command.spawn()
                             }),
-                        _ => Ok(crate::tmux::run_new_session(command)?),
+                        _ => command.spawn(),
                     },
                 )?
                 .ok_or(LaunchIndeterminateCause::OwnershipUnproven)?;

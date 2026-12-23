@@ -28,14 +28,12 @@ fn provider<'a>(
     registry: &'a super::PluginRegistry,
     tool: &str,
 ) -> Result<Option<&'a super::LoadedPlugin>> {
-    let launch_only = super::bundled_agents::host_terminal_provider(tool);
     let mut matches = registry.active().filter(|plugin| {
-        launch_only != Some(plugin.id())
-            && plugin
-                .manifest
-                .capabilities
-                .iter()
-                .any(|capability| capability.as_str() == "session.integration")
+        plugin
+            .manifest
+            .capabilities
+            .iter()
+            .any(|capability| capability.as_str() == "session.integration")
             && plugin
                 .manifest
                 .agent_integrations
@@ -47,7 +45,8 @@ fn provider<'a>(
         matches.next().is_none(),
         "multiple approved integrations claim {tool}"
     );
-    Ok(selected)
+    let launch_only = super::bundled_agents::host_terminal_provider(tool);
+    Ok(selected.filter(|plugin| launch_only != Some(plugin.id())))
 }
 
 /// Collisions already reported for a `(plugin, tool)`, so the reserved-name
@@ -623,8 +622,8 @@ impl DeclaredAgent {
 
     pub(crate) fn dispatch_with_host_terminal_grant<T>(
         &self,
-        dispatch: impl FnOnce(bool) -> Result<T>,
-    ) -> Result<T> {
+        dispatch: impl FnOnce(bool) -> T,
+    ) -> T {
         if !self.is_host_terminal_takeover() {
             return dispatch(true);
         }
@@ -2292,7 +2291,12 @@ pub(crate) fn owned_status(
     instance: &Instance,
     pane_dead: bool,
 ) -> Option<(crate::session::Status, bool)> {
-    if !eligible(instance) {
+    if !eligible(instance)
+        || instance.launch_declaration.as_ref().is_some_and(|owner| {
+            super::bundled_agents::host_terminal_provider(&instance.tool)
+                == Some(owner.plugin.as_str())
+        })
+    {
         return None;
     }
     let registry = super::registry();
@@ -4604,6 +4608,19 @@ api_version = 36
             Ok(_) => panic!("duplicate integration claims must be rejected"),
         };
         assert!(error.to_string().contains("multiple approved integrations"));
+
+        let prime_status = |id| {
+            format!(
+                "id = \"{id}\"\nname = \"Status\"\nversion = \"1.0.0\"\napi_version = 21\n\
+                 capabilities = [\"session.integration\"]\n\
+                 [[agent_integrations]]\ntool = \"prime-agent\"\n"
+            )
+        };
+        let registry = test_registry(&[
+            (prime_status("agent-of-empires.prime-agent"), true),
+            (prime_status("acme.status"), true),
+        ]);
+        assert!(provider(&registry, "prime-agent").is_err());
     }
 
     #[test]

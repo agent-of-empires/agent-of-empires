@@ -589,7 +589,7 @@ impl Session {
         container_env: &[(String, String)],
         scope: Option<&crate::process::systemd::ScopePrefix>,
     ) -> Result<Option<crate::session::LegacyToolObservation>> {
-        self.create_with_pane_dispatch(
+        self.create_with_pane_spawn(
             working_dir,
             command,
             size,
@@ -597,13 +597,13 @@ impl Session {
             extra_env,
             container_env,
             scope,
-            |command| Ok(crate::tmux::run_new_session(command)?),
+            std::process::Command::spawn,
         )
     }
 
     /// The scope is frozen and durably recorded by the caller before physical pane birth.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn create_with_pane_dispatch(
+    pub(crate) fn create_with_pane_spawn(
         &self,
         working_dir: &str,
         command: Option<&str>,
@@ -612,7 +612,7 @@ impl Session {
         extra_env: &[PaneEnvMutation],
         container_env: &[(String, String)],
         scope: Option<&crate::process::systemd::ScopePrefix>,
-        dispatch: impl FnOnce(&mut std::process::Command) -> Result<std::process::Output>,
+        spawn: impl FnOnce(&mut std::process::Command) -> std::io::Result<std::process::Child>,
     ) -> Result<Option<crate::session::LegacyToolObservation>> {
         if self.exists_live() {
             return Ok(None);
@@ -710,7 +710,10 @@ impl Session {
             ]);
         }
 
-        let output = dispatch(crate::tmux::tmux_command().arg("-u").args(&args))?;
+        let output = super::run_new_session_with_spawn(
+            crate::tmux::tmux_command().arg("-u").args(&args),
+            spawn,
+        )?;
 
         // Never log argv: the pane command can contain legacy credentials.
         tracing::debug!(

@@ -1063,7 +1063,7 @@ impl Instance {
                 });
         let preflight = if preflight_owned_fresh {
             // An owned takeover can fail even without a conversation to attest.
-            self.resolve_host_terminal_takeover().map(|_| ())
+            self.resolve_launch_execution().map(|_| ())
         } else {
             self.preflight_resume_launch()
         };
@@ -1881,18 +1881,25 @@ command = "prime-agent"
         wait_for_pane_command(&pane, "sleep");
         let pid = pane_field(&pane, "#{pane_pid}");
 
-        let error = inst
-            .restart_with_resume_policy(None, true, ResumeAttemptPolicy::Allow)
-            .unwrap_err();
-        let error = format!("{error:#}");
-        assert!(error.contains("host Terminal takeover"), "{error}");
-        assert!(
-            error.contains("Prime session directory is outside the managed store"),
-            "{error}"
-        );
-        assert_eq!(only_pane_id(&name), pane);
-        assert_eq!(pane_field(&pane, "#{pane_pid}"), pid);
-        assert_eq!(pane_field(&pane, "#{pane_dead}"), "0");
+        for enabled in [true, false] {
+            crate::session::update_config(|config| {
+                config.plugins.get_mut(PLUGIN).unwrap().enabled = enabled;
+            })
+            .unwrap();
+            crate::plugin::reload_registry();
+            let error = inst
+                .restart_with_resume_policy(None, true, ResumeAttemptPolicy::Allow)
+                .unwrap_err();
+            let error = format!("{error:#}");
+            assert_eq!(error.contains("host Terminal takeover"), enabled, "{error}");
+            assert!(
+                error.contains("Prime session directory is outside the managed store"),
+                "{error}"
+            );
+            assert_eq!(only_pane_id(&name), pane);
+            assert_eq!(pane_field(&pane, "#{pane_pid}"), pid);
+            assert_eq!(pane_field(&pane, "#{pane_dead}"), "0");
+        }
     }
 
     /// A sandboxed resume is watched past the host's 2 s grace until its agent's screen reads

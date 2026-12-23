@@ -3844,15 +3844,11 @@ command = "prime-agent"
             panic!("owned restart should prepare a declared launch");
         };
         crate::plugin::reload_registry();
-        assert!(prepared_agent
-            .dispatch_with_host_terminal_grant(Ok)
-            .unwrap());
+        assert!(prepared_agent.dispatch_with_host_terminal_grant(std::convert::identity));
         crate::session::update_config(|config| config.plugins.get_mut(ID).unwrap().enabled = false)
             .unwrap();
         crate::plugin::reload_registry();
-        assert!(!prepared_agent
-            .dispatch_with_host_terminal_grant(Ok)
-            .unwrap());
+        assert!(!prepared_agent.dispatch_with_host_terminal_grant(std::convert::identity));
         let disabled = plugin_row
             .prepare_launch_command(plugin_row.conversation_state())
             .unwrap();
