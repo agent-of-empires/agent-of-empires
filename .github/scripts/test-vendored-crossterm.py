@@ -79,6 +79,7 @@ def main():
         suites.append(("event::source::unix::mio::tests::", 7))
     backend_suites = [("event-stream", test_filter, count) for test_filter, count in suites]
     if sys.platform.startswith("linux"):
+        backend_suites.append(("event-stream,libc", "event::source::unix::mio::tests::", 7))
         backend_suites.extend(
             (features, "hangup::tests::", 2)
             for features in ("event-stream", "event-stream,use-dev-tty")
