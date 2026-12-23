@@ -16450,14 +16450,14 @@ async fn a_structured_row_lists_the_providers_its_repository_config_routes() {
         c.session
             .custom_agents
             .insert("wrapper".into(), "work-wrapper".into());
+        c.session.agent_acp_cmd.insert("wrapper".into(), " ".into());
     })
     .unwrap();
     let repo = tempfile::tempdir().unwrap();
     std::fs::create_dir(repo.path().join(".agent-of-empires")).unwrap();
     std::fs::write(
         repo.path().join(".agent-of-empires/config.toml"),
-        "[session.agent_detect_as]\nwrapper = \"claude\"\n\
-         [session.agent_acp_cmd]\nwrapper = \" \"\n",
+        "[session.agent_detect_as]\nwrapper = \"claude\"\n",
     )
     .unwrap();
     let mut inst = Instance::new("routed", repo.path().to_str().unwrap());

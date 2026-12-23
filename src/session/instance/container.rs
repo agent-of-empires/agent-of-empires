@@ -1700,7 +1700,8 @@ impl Instance {
 
     /// The ACP agent whose providers a Structured session's container applies: the agent
     /// the launch in progress was admitted for, which a reload keeps, else the one a spawn
-    /// of the stored row picks under `profile`.
+    /// of the stored row picks under `profile`. Never the default agent: grants follow the
+    /// profile, which may not serve the tool at all.
     fn provider_agent(&self, profile: &crate::session::Config) -> Option<String> {
         if self.view != View::Structured {
             return None;
@@ -1709,15 +1710,14 @@ impl Instance {
             .launch_admission
             .as_ref()
             .and_then(|admission| admission.agent.clone());
-        Some(admitted.unwrap_or_else(|| {
-            crate::acp::pick_acp_agent_name(
+        admitted.or_else(|| {
+            crate::acp::agent_registry::pick_own_acp_agent_name(
                 &crate::acp::AgentRegistry::with_defaults(),
                 &profile.session,
-                &profile.acp,
                 &self.tool,
                 self.agent_name.as_deref(),
             )
-        }))
+        })
     }
 
     /// Forgets an admission for a switch to `target` that the row never adopted, so a container
@@ -2189,9 +2189,12 @@ mod tests {
             .agent_detect_as
             .insert("work-codex".into(), "codex".into());
         let provider_agent = |inst: &Instance| inst.provider_agent(&profile);
-        // Without a stored agent, the one a spawn picks: here the base it inherits.
+        // Without a stored agent, the one a spawn picks: here the base it inherits. A tool
+        // the profile serves with no ACP agent gets none, not the default agent.
         stored.tool = "work-codex".to_string();
         assert_eq!(provider_agent(&stored).as_deref(), Some("codex"));
+        stored.tool = "work-other".to_string();
+        assert_eq!(provider_agent(&stored), None);
         stored.agent_name = Some("codex".to_string());
         assert_eq!(provider_agent(&stored).as_deref(), Some("codex"));
         let mut switching = stored.clone();
