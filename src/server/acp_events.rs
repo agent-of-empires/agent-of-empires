@@ -1055,14 +1055,16 @@ pub(super) fn persist_or_keep(
 /// Retry the changes kept for `id`; true once nothing is left, a queued assignment included.
 /// The caller holds the session's instance lock.
 pub(crate) async fn flush_unstored_session_changes(state: &Arc<AppState>, id: &str) -> bool {
-    let Some((profile, generation)) = state
+    let (profile, generation) = match state
         .unstored_session_changes
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(id)
-        .map(|kept| (kept.profile.clone(), kept.generation))
-    else {
-        return true;
+    {
+        None => return true,
+        // Only a queued assignment is left; its own write retries it.
+        Some(kept) if kept.changes.is_empty() => return false,
+        Some(kept) => (kept.profile.clone(), kept.generation),
     };
     let (owner, wanted) = (state.clone(), id.to_owned());
     matches!(
@@ -1117,23 +1119,18 @@ pub(crate) struct SessionChangesUnsaved;
 /// is left. The caller holds the profile namespace read guard and the session's instance lock.
 pub(crate) async fn drain_unstored_session_changes(state: &Arc<AppState>, id: &str) -> bool {
     flush_unstored_session_changes(state, id).await;
-    let queued = {
-        let mut kept = state
-            .unstored_session_changes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        match kept.get(id) {
-            Some(entry) if entry.changes.is_empty() => kept.remove(id),
-            _ => None,
-        }
-    };
-    if let Some(UnstoredSessionChange {
-        profile,
-        generation,
-        assignment: Some((frame, assigned_id, from_replay)),
-        ..
-    }) = queued
-    {
+    // Read, not removed: the entry stays until its write lands, so a cancelled caller loses nothing.
+    let queued = state
+        .unstored_session_changes
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(id)
+        .filter(|entry| entry.changes.is_empty())
+        .and_then(|entry| {
+            let assignment = entry.assignment.clone()?;
+            Some((entry.profile.clone(), entry.generation, assignment))
+        });
+    if let Some((profile, generation, (frame, assigned_id, from_replay))) = queued {
         let behind = Some((profile, generation));
         if let Some((profile, at)) =
             persist_assignment(state, &frame, assigned_id, from_replay, behind).await
@@ -1299,8 +1296,8 @@ async fn persist_assigned_held(
     persist_assignment(state, frame, assigned_id, from_replay, behind).await
 }
 
-/// Behind a change kept for the row's `(profile, generation)`, a write the store refuses
-/// queues the assignment again; one proven superseded is dropped.
+/// Behind a change kept for the row's `(profile, generation)`, the assignment stays queued
+/// until its write lands or proves superseded, so a refusal or a cancelled caller keeps it.
 async fn persist_assignment(
     state: &Arc<AppState>,
     frame: &crate::acp::protocol::AcpBroadcastFrame,
@@ -1308,14 +1305,13 @@ async fn persist_assignment(
     from_replay: bool,
     behind: Option<(String, u64)>,
 ) -> Option<(String, crate::time::Timestamp)> {
-    use crate::session::SessionStore;
-
     if frame.worker_generation.is_some_and(|issued| {
         state
             .acp_supervisor
             .current_lease(&frame.session_id)
             .is_some_and(|lease| lease.epoch() != issued)
     }) {
+        settle_queued_assignment(state, frame);
         return None;
     }
     // A kept clear must land before this assignment, or its retry would erase it.
@@ -1339,21 +1335,75 @@ async fn persist_assignment(
                 entry.assignment = Some((frame.clone(), assigned_id, from_replay));
                 return None;
             }
-            kept.remove(&frame.session_id);
+        }
+        match behind {
+            Some((profile, generation)) => {
+                // A change kept meanwhile drops it, as it follows this assignment.
+                kept.insert(
+                    frame.session_id.clone(),
+                    UnstoredSessionChange {
+                        profile,
+                        generation,
+                        changes: Vec::new(),
+                        assignment: Some((frame.clone(), assigned_id.clone(), from_replay)),
+                    },
+                );
+            }
+            None => {
+                kept.remove(&frame.session_id);
+            }
         }
     }
-    let requeue = behind.map(|(profile, generation)| UnstoredSessionChange {
-        profile,
-        generation,
-        changes: Vec::new(),
-        assignment: Some((frame.clone(), assigned_id.clone(), from_replay)),
-    });
+    match save_assignment(state, frame, assigned_id, from_replay).await {
+        Ok(idle) => {
+            settle_queued_assignment(state, frame);
+            idle
+        }
+        Err(error) => {
+            tracing::warn!(target: "acp.event_listener", session = %frame.session_id,
+                "save after acp_session_id update: {error:#}");
+            None
+        }
+    }
+}
+
+/// Drop `frame`'s own queued copy once its write landed or proved superseded.
+fn settle_queued_assignment(
+    state: &Arc<AppState>,
+    frame: &crate::acp::protocol::AcpBroadcastFrame,
+) {
+    let mut kept = state
+        .unstored_session_changes
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if kept.get(&frame.session_id).is_some_and(|entry| {
+        entry.changes.is_empty()
+            && entry
+                .assignment
+                .as_ref()
+                .is_some_and(|(queued, ..)| queued.seq == frame.seq)
+    }) {
+        kept.remove(&frame.session_id);
+    }
+}
+
+/// Write the assignment; `Ok` once it landed or proved superseded, `Err` on a refusal.
+async fn save_assignment(
+    state: &Arc<AppState>,
+    frame: &crate::acp::protocol::AcpBroadcastFrame,
+    assigned_id: String,
+    from_replay: bool,
+) -> anyhow::Result<Option<(String, crate::time::Timestamp)>> {
+    use crate::session::SessionStore;
+
     let (profile, generation, conversation, previous_id, cached_status) = {
         let rows = state.instances.read().await;
-        let row = rows.iter().find(|row| row.id == frame.session_id)?;
-        if !row.is_structured() {
-            return None;
-        }
+        let Some(row) = rows
+            .iter()
+            .find(|row| row.id == frame.session_id && row.is_structured())
+        else {
+            return Ok(None);
+        };
         (
             row.source_profile.clone(),
             row.lifecycle_generation,
@@ -1363,7 +1413,7 @@ async fn persist_assignment(
         )
     };
     if from_replay && cached_status != Status::Starting {
-        return None;
+        return Ok(None);
     }
     let observed = state
         .acp_supervisor
@@ -1543,28 +1593,16 @@ async fn persist_assignment(
         },
     )
     .await;
-    let error = match saved {
-        Ok(Ok(idle)) => return idle,
+    match saved {
         Ok(Err(error))
             if error.is::<crate::session::LifecycleReservationError>()
                 || error.is::<crate::session::SessionGone>() =>
         {
-            return None;
+            Ok(None)
         }
-        Ok(Err(error)) => error,
-        Err(error) => error.into(),
-    };
-    tracing::warn!(target: "acp.event_listener",
-        session = %frame.session_id, queued = requeue.is_some(), "save after acp_session_id update: {error:#}");
-    if let Some(requeue) = requeue {
-        state
-            .unstored_session_changes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entry(frame.session_id.clone())
-            .or_insert(requeue);
+        Ok(saved) => saved,
+        Err(error) => Err(error.into()),
     }
-    None
 }
 
 /// Tally a resolved approval for the opt-in telemetry snapshot.
@@ -3831,8 +3869,8 @@ mod tests {
         }
     }
 
-    /// A queued assignment survives its own refused write after the clear lands, a stale
-    /// replay never replaces it, and the next retry applies it.
+    /// A queued assignment survives its own refused or cancelled write after the clear lands,
+    /// a stale replay never replaces it, and the next retry applies it.
     #[tokio::test]
     #[serial_test::serial]
     async fn a_queued_assignment_outlives_its_refused_write() {
@@ -3857,6 +3895,12 @@ mod tests {
         assert!(!flush_unstored_session_changes(&state, &id).await);
         *state.canonical_health.write().await = degraded;
         assert!(!drain_unstored_session_changes(&state, &id).await);
+        assert_eq!(queued(), Some((2, "new".into(), 0)));
+        // A drain cancelled mid-write keeps it.
+        let rows = state.instances.write().await;
+        let drain = drain_unstored_session_changes(&state, &id);
+        assert!(futures_util::FutureExt::now_or_never(drain).is_none());
+        drop(rows);
         assert_eq!(queued(), Some((2, "new".into(), 0)));
 
         *state.canonical_health.write().await = crate::daemon::RuntimeHealth::Healthy;
