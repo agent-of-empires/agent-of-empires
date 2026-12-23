@@ -734,6 +734,7 @@ mod tests {
                 )
             });
             let state = support::build_test_app_state_with_launcher(vec![inst], launcher);
+            support::refresh_canonical_metadata_for_test(&state).await;
             let store = &state.acp_event_store;
             store.record(&id, 1, &child("c-old", "old-fork")).unwrap();
             let assigned = Event::AcpSessionAssigned {
@@ -744,10 +745,10 @@ mod tests {
                 store.record("parent-row", seq, &child(c, "root")).unwrap();
             }
 
-            spawn_worker(&state, &id, None).await;
+            let outcome = spawn_worker(&state, &id, None).await;
 
             let seen = seen.lock().unwrap();
-            assert_eq!(seen.len(), 1, "{parent_children:?}");
+            assert_eq!(seen.len(), 1, "{parent_children:?}: {outcome:?}");
             assert!(seen[0].0.is_empty(), "{:?}", seen[0]);
             assert_eq!(seen[0].1, parent_children);
         }
