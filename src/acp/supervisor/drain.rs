@@ -1269,41 +1269,44 @@ impl<S: BroadcastSink> Drain<S> {
             )
             .await
             {
-                super::launch::drop_failed_proxy(&mut config);
-                config.degraded = Some(name.clone());
-                // The adapter runs without the plugin's proxy, so it runs core's fields.
-                let (agent, profile, project) = (
-                    config.agent_key.clone(),
-                    config.source_profile.clone(),
-                    config.config_path.clone(),
-                );
-                if let Ok(mut core) = tokio::task::spawn_blocking(move || {
-                    super::launch::core_execution(&agent, profile.as_deref(), &project)
-                })
-                .await
-                {
-                    // The relaunch runs the same command as before.
-                    core.own_command = config
-                        .execution
-                        .as_ref()
-                        .is_some_and(|execution| execution.own_command);
-                    config.execution = Some(core);
-                }
-                degraded = Some(name);
-                launched = match set_up_adapter(
-                    self.adapter_installer.as_ref(),
-                    &mut config,
-                    reservation.cancellation(),
-                    |event| self.publish(event.clone()),
-                )
-                .await
-                {
-                    AdapterSetup::Ready => {
-                        (self.launcher)(config.clone(), AcpSessionId(session_id.clone())).await
+                if let Err(error) = super::launch::drop_failed_proxy(&mut config) {
+                    launched = Err(error);
+                } else {
+                    config.degraded = Some(name.clone());
+                    // The adapter runs without the plugin's proxy, so it runs core's fields.
+                    let (agent, profile, project) = (
+                        config.agent_key.clone(),
+                        config.source_profile.clone(),
+                        config.config_path.clone(),
+                    );
+                    if let Ok(mut core) = tokio::task::spawn_blocking(move || {
+                        super::launch::core_execution(&agent, profile.as_deref(), &project)
+                    })
+                    .await
+                    {
+                        // The relaunch runs the same command as before.
+                        core.own_command = config
+                            .execution
+                            .as_ref()
+                            .is_some_and(|execution| execution.own_command);
+                        config.execution = Some(core);
                     }
-                    AdapterSetup::Failed(error) => Err(error),
-                    AdapterSetup::Cancelled => Err(AdapterSetup::cancelled()),
-                };
+                    degraded = Some(name);
+                    launched = match set_up_adapter(
+                        self.adapter_installer.as_ref(),
+                        &mut config,
+                        reservation.cancellation(),
+                        |event| self.publish(event.clone()),
+                    )
+                    .await
+                    {
+                        AdapterSetup::Ready => {
+                            (self.launcher)(config.clone(), AcpSessionId(session_id.clone())).await
+                        }
+                        AdapterSetup::Failed(error) => Err(error),
+                        AdapterSetup::Cancelled => Err(AdapterSetup::cancelled()),
+                    };
+                }
             }
         }
         let mut client = match launched {

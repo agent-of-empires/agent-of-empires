@@ -385,30 +385,34 @@ impl<S: BroadcastSink> Supervisor<S> {
             )
             .await
             {
-                drop_failed_proxy(&mut config);
-                config.degraded = Some(name.clone());
-                // The adapter runs without the plugin's proxy, so it runs core's fields.
-                config.execution = Some(crate::acp::agent_profiles::Execution {
-                    own_command: resolved.execution.own_command,
-                    ..resolved.profile.execution.clone()
-                });
-                degraded = Some(name);
-                launched = match set_up_adapter(
-                    self.adapter_installer.as_ref(),
-                    &mut config,
-                    reservation.cancellation(),
-                    |event| {
-                        self.publish_next(session_id, event);
-                    },
-                )
-                .await
-                {
-                    AdapterSetup::Ready => {
-                        (self.launcher)(config.clone(), AcpSessionId(session_id.to_string())).await
-                    }
-                    AdapterSetup::Failed(error) => Err(error),
-                    AdapterSetup::Cancelled => Err(AdapterSetup::cancelled()),
-                };
+                if let Err(error) = drop_failed_proxy(&mut config) {
+                    launched = Err(error);
+                } else {
+                    config.degraded = Some(name.clone());
+                    // The adapter runs without the plugin's proxy, so it runs core's fields.
+                    config.execution = Some(crate::acp::agent_profiles::Execution {
+                        own_command: resolved.execution.own_command,
+                        ..resolved.profile.execution.clone()
+                    });
+                    degraded = Some(name);
+                    launched = match set_up_adapter(
+                        self.adapter_installer.as_ref(),
+                        &mut config,
+                        reservation.cancellation(),
+                        |event| {
+                            self.publish_next(session_id, event);
+                        },
+                    )
+                    .await
+                    {
+                        AdapterSetup::Ready => {
+                            (self.launcher)(config.clone(), AcpSessionId(session_id.to_string()))
+                                .await
+                        }
+                        AdapterSetup::Failed(error) => Err(error),
+                        AdapterSetup::Cancelled => Err(AdapterSetup::cancelled()),
+                    };
+                }
             }
         }
         let mut client = match launched {
@@ -1382,15 +1386,19 @@ pub(super) async fn set_up_adapter(
 
 /// Drop the failed proxy. A takeover's neutral boot runs the bundled agent's spec under the
 /// operator's command, without the plugin's adapter or the compat declared for it.
-pub(super) fn drop_failed_proxy(config: &mut SpawnConfig) {
+pub(super) fn drop_failed_proxy(config: &mut SpawnConfig) -> Result<(), AcpError> {
     if let Some(mut spec) = config.proxy.take().and_then(|proxy| proxy.bundled) {
         if let Some(ovr) = &config.command_override {
-            // Preparation already parsed this command, so it cannot fail here.
-            let _ = apply_agent_command_override(&config.agent_key, true, ovr, &mut spec);
+            // Preparation skips a command that does not name the plugin's adapter, so this
+            // may be its first parse.
+            apply_agent_command_override(&config.agent_key, true, ovr, &mut spec).map_err(
+                |error| AcpError::Spawn(format!("invalid agent command override: {error}")),
+            )?;
         }
         config.spec = spec;
         config.adapter_compat = None;
     }
+    Ok(())
 }
 
 /// Keyed, so every re-assertion replaces the same notice.
@@ -5845,6 +5853,19 @@ time.sleep(60)
         let mut config = runner_config(std::path::PathBuf::from("unused.sock"));
         config.agent_key = "opencode".into();
         config.spec.command = "acme-acp".into();
+        config.spec.plugin_adapter = Some(crate::acp::adapters::PluginAdapter {
+            plugin_id: "acme".into(),
+            plugin_dir: "/nonexistent".into(),
+            agent_id: "opencode".into(),
+            binary: "acme-acp".into(),
+            args: Vec::new(),
+            upstream_package: "@acme/acme-acp".into(),
+            upstream_pin: "1.0.0".into(),
+            package_dir: "adapter".into(),
+            agent_cli: None,
+            granted_digest: Some("granted".into()),
+        });
+        config.adapter_compat = Some(Default::default());
         let mut proxy = proxy_spec(ProxyFailurePolicy::NeutralBoot);
         let bundled = proxy.bundled.as_mut().unwrap();
         bundled.command = "opencode".into();
@@ -5854,8 +5875,9 @@ time.sleep(60)
             logical_tool: "opencode".into(),
             command: "/opt/opencode/bin/opencode --verbose".into(),
         });
-        drop_failed_proxy(&mut config);
+        drop_failed_proxy(&mut config).unwrap();
         assert!(config.proxy.is_none() && config.spec.plugin_adapter.is_none());
+        assert!(config.adapter_compat.is_none());
         assert_eq!(config.spec.command, "/opt/opencode/bin/opencode");
         assert_eq!(config.spec.args, ["--verbose", "acp"]);
     }
