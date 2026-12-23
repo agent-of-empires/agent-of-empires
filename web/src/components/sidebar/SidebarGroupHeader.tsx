@@ -226,7 +226,7 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
               {errorCount > 0 && (
                 <Tooltip text={errorCountText(errorCount)}>
                   <span
-                    className={`${countPill} bg-status-error/10 text-status-error-text`}
+                    className={`${countPill} bg-status-error-count text-status-error-count-text`}
                     data-testid="sidebar-group-error-badge"
                     aria-label={errorCountText(errorCount)}
                   >
@@ -240,8 +240,8 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
                   <span
                     className={`${countPill} ${
                       waitingCount > 0
-                        ? "bg-status-waiting/15 text-status-waiting-text"
-                        : "bg-status-unread/10 text-status-unread-text"
+                        ? "bg-status-waiting-count text-status-waiting-count-text"
+                        : "bg-status-unread-count text-status-unread-count-text"
                     }`}
                     data-testid="sidebar-group-needs-you-badge"
                   >

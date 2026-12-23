@@ -172,6 +172,13 @@
   --color-status-warning-text: var(--color-status-warning);
   --color-status-unread-text: var(--color-status-unread);
   --color-status-waiting-text: var(--color-status-waiting);
+  /* A group header's counts: a tint and text that reads on it, or the hue opaque where none does (resolved.rs). */
+  --color-status-error-count: color-mix(in oklab, var(--color-status-error) 10%, transparent);
+  --color-status-error-count-text: var(--color-status-error-text);
+  --color-status-unread-count: color-mix(in oklab, var(--color-status-unread) 10%, transparent);
+  --color-status-unread-count-text: var(--color-status-unread-text);
+  --color-status-waiting-count: color-mix(in oklab, var(--color-status-waiting) 15%, transparent);
+  --color-status-waiting-count-text: var(--color-status-waiting-text);
   --color-status-starting: #f59e0b;
   --color-status-stopped: #525252;
   /* Dormant: a structured-view worker auto-stopped for inactivity
