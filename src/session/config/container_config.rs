@@ -2936,8 +2936,8 @@ fn agent_config_container_path(
 
 #[derive(Clone, Copy)]
 pub(crate) struct ContainerAgentSelection<'a> {
-    tool: &'a str,
-    command: Option<&'a str>,
+    pub(crate) tool: &'a str,
+    pub(crate) command: Option<&'a str>,
     /// The agent name a user selected via the agent's selected-agent flag (e.g.
     /// Kiro's `--agent NAME`), if any. When set, sidecar agent hooks are
     /// installed into that agent's sandbox config file rather than the
@@ -3834,7 +3834,7 @@ pub(crate) fn build_container_config(
         &crate::session::get_app_dir()?,
         &home,
         instance_id,
-        agent_selection.tool,
+        agent_selection,
         &content_roots,
         profile_config,
         Path::new(&workspace_path),
@@ -8094,13 +8094,13 @@ sandbox = "pane_scoped"
         assert_eq!(read("CLAUDE.md"), "", "an undeclared file is never copied");
     }
 
-    /// A fresh store seeds with the rows its launch selects: a takeover's own
-    /// rewrite when the stored command selects it, the fallback's otherwise.
+    /// Fresh admission seeds a store with the rows its launch selects: a
+    /// takeover's rewrite and lists for its own or an empty stored command, the
+    /// fallback's for a retained bundled command.
     #[test]
     #[serial_test::serial]
-    fn a_fresh_store_seeds_with_the_launchs_selection() {
-        use crate::migrations::v033_isolate_sandbox_content::{ContentRoot, ContentSeed};
-        let (home, stages) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    fn fresh_admission_seeds_with_the_launchs_selection() {
+        let home = TempDir::new().unwrap();
         let _reload = crate::plugin::ReloadRegistryOnDrop;
         let _app = crate::session::test_support::isolate_app_dir_at(home.path());
         let host = home.path().join(".claude");
@@ -8109,38 +8109,25 @@ sandbox = "pane_scoped"
         let at = |rest: &str| format!("{}/{rest}", home.path().display());
         let body = serde_json::json!({ "pluginRoot": at("b") });
         fs::write(host.join(installed), body.to_string()).unwrap();
+        fs::write(host.join("CLAUDE.md"), "fallback only").unwrap();
         let manifest = claude_takeover(75, ".claude", "capabilities = [\"session.integration\"]\n")
             + &format!("copy_dirs = [\"plugins\"]\n[agent_integrations.sandbox_mounts.rewrite_home_paths]\nfiles = [\"{installed}\"]\nkeys = [\"pluginRoot\"]\n");
         crate::session::test_support::install_agent_plugin("aoe.claude", &manifest);
-        let session = super::super::SessionConfig::default();
-        let seed = ContentSeed::fresh_for_test(&host);
-        for (command, rewritten) in [
-            (None, true),
-            (Some("claude-next"), true),
-            (Some("claude"), false),
-        ] {
-            let stage = stages.path().join(command.unwrap_or("default"));
-            fs::create_dir_all(&stage).unwrap();
-            let root = ContentRoot {
-                path: stage.clone(),
-                host: host.clone(),
-                roles: vec![".claude".into()],
-            };
-            let selection = ContainerAgentSelection::new("claude", command);
-            seed_content_stage(
-                selection,
-                &seed,
-                &root,
-                &stage,
-                home.path(),
-                &session,
-                stages.path(),
-            )
-            .unwrap();
-            let seeded = fs::read_to_string(stage.join(installed)).unwrap();
+        use crate::migrations::v033_isolate_sandbox_content::{
+            admit_fresh_instance, instance_roots,
+        };
+        for (command, rewritten) in [("", true), ("claude-next", true), ("claude", false)] {
+            let mut instance =
+                crate::session::Instance::new("fresh", home.path().to_str().unwrap());
+            instance.tool = "claude".into();
+            instance.command = command.into();
+            drop(admit_fresh_instance(&instance).unwrap());
+            let store = instance_roots(&instance).unwrap().remove(0).path;
+            let seeded = fs::read(store.join(installed)).unwrap();
+            let seeded: serde_json::Value = serde_json::from_slice(&seeded).unwrap();
             let expected = if rewritten { "/root/b".into() } else { at("b") };
-            let seeded: serde_json::Value = serde_json::from_str(&seeded).unwrap();
             assert_eq!(seeded["pluginRoot"], expected, "{command:?}");
+            assert_eq!(store.join("CLAUDE.md").exists(), !rewritten, "{command:?}");
         }
     }
 

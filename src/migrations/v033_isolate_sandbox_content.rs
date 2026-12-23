@@ -447,15 +447,6 @@ pub(crate) struct ContentSeed<'a> {
 }
 
 impl<'a> ContentSeed<'a> {
-    #[cfg(test)]
-    pub(crate) fn fresh_for_test(source: &'a Path) -> Self {
-        Self {
-            source,
-            stopped_original: false,
-            resumes: &[],
-            container_workdir: "",
-        }
-    }
     pub(crate) fn path(&self) -> &Path {
         self.source
     }
@@ -2550,7 +2541,7 @@ pub(crate) fn ensure_fresh_content(
     app: &Path,
     home: &Path,
     instance: &str,
-    tool: &str,
+    selection: container_config::ContainerAgentSelection<'_>,
     roots: &[ContentRoot],
     config: &crate::session::Config,
     workspace: &Path,
@@ -2558,7 +2549,7 @@ pub(crate) fn ensure_fresh_content(
     ensure_fresh_content_with(
         app,
         home,
-        (instance, tool),
+        (instance, selection),
         roots,
         config,
         workspace,
@@ -2569,12 +2560,13 @@ pub(crate) fn ensure_fresh_content(
 fn ensure_fresh_content_with(
     app: &Path,
     home: &Path,
-    (instance, tool): (&str, &str),
+    (instance, selection): (&str, container_config::ContainerAgentSelection<'_>),
     roots: &[ContentRoot],
     config: &crate::session::Config,
     workspace: &Path,
     exposure: &ExposureProbe<'_>,
 ) -> Result<crate::session::StorageFlock> {
+    let tool = selection.tool;
     crate::session::validate_instance_id(instance)?;
     if !roots_ready(app, instance, tool, roots)? {
         // Never wait for a cohort held by a migrator while already holding the
@@ -2598,21 +2590,23 @@ fn ensure_fresh_content_with(
                 }
             }
             ensure_private_recovery(app, instance, &migration_targets(app, &planned)?, exposure)?;
-            let row = serde_json::json!({"id":instance,"tool":tool});
+            // The receipt carries this launch's command, so staging, a replay
+            // included, seeds its rows.
+            let row = serde_json::json!({"id":instance,"tool":tool,"command":selection.command});
             let (path, mut receipt) = checked_receipt(app, &row, tool, &planned)?;
             if receipt.roots.iter().any(|part| part.original.is_some()) {
                 bail!(super::SandboxMigrationError::Deferred);
             }
+            if receipt.phase == Phase::Planned && receipt.retired_identity != row {
+                receipt.retired_identity = row;
+                write_receipt(&path, &receipt)?;
+            }
             drop(transition);
             stage_receipt(app, &mut receipt, &path, home, config, workspace)?;
             let _transition = crate::session::acquire_storage_flock(app, layout::LOCK)?;
-            let agent = roots
-                .first()
-                .and_then(|root| root.roles.first())
-                .and_then(|role| container_config::content_role_agent(role));
             let mut current = container_config::sandbox_content_roots(
                 tool,
-                agent,
+                selection.command,
                 &config.session,
                 home,
                 instance,
@@ -2674,11 +2668,12 @@ pub(crate) fn admit_fresh_instance(
     let home = dirs::home_dir().context("home directory unavailable for content isolation")?;
     let config =
         crate::session::config::profile_config::resolve_config(&instance.effective_profile())?;
+    let command = instance.get_tool_command();
     ensure_fresh_content(
         &app,
         &home,
         &instance.id,
-        &instance.tool,
+        container_config::ContainerAgentSelection::new(&instance.tool, Some(&command)),
         &instance_roots(instance)?,
         &config,
         Path::new(&instance.container_workdir()),
@@ -3557,7 +3552,10 @@ mod tests {
                 "fresh" => ensure_fresh_content_with(
                     &app,
                     &home,
-                    (fresh_id, "codex"),
+                    (
+                        fresh_id,
+                        container_config::ContainerAgentSelection::new("codex", None),
+                    ),
                     &fresh_roots,
                     &config,
                     temporary.path(),
@@ -3706,7 +3704,10 @@ mod tests {
             ensure_fresh_content_with(
                 &app,
                 &home,
-                (id, "codex"),
+                (
+                    id,
+                    container_config::ContainerAgentSelection::new("codex", None),
+                ),
                 &roots,
                 &config,
                 temporary.path(),
@@ -5560,7 +5561,7 @@ mod tests {
                 &app,
                 &home,
                 &instance.id,
-                "claude",
+                container_config::ContainerAgentSelection::new("claude", None),
                 &claude,
                 &config,
                 temporary.path(),
@@ -5600,7 +5601,7 @@ mod tests {
                 &app,
                 &home,
                 &instance.id,
-                "my-omp",
+                container_config::ContainerAgentSelection::new("my-omp", None),
                 &omp,
                 &config,
                 temporary.path(),
@@ -5717,7 +5718,7 @@ mod tests {
                 &app,
                 &home,
                 &instance.id,
-                "claude",
+                container_config::ContainerAgentSelection::new("claude", None),
                 &roots,
                 &config,
                 temporary.path(),
