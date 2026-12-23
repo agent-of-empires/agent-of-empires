@@ -15,11 +15,16 @@ on:
         required: false
         default: ''
         type: string
+      self-hosted-mac:
+        description: 'Build the macOS binaries on the self-hosted Mac'
+        required: false
+        default: false
+        type: boolean
 
 env:
   CARGO_TERM_COLOR: always
   # .cargo/config.toml caps jobs at 4 for shared dev machines; CI runners are
-  # single-tenant, so use every vCPU.
+  # single-tenant, so use every vCPU. The self-hosted Mac sets its own cap.
   CARGO_BUILD_JOBS: default
 
 permissions:
@@ -28,7 +33,11 @@ permissions:
 jobs:
   build:
     name: Build ${{ matrix.target }}
-    runs-on: ${{ matrix.os }}
+    # The self-hosted Mac also runs same-repo PR code; docs/development/releases.md
+    # says what a build there shares with it.
+    # Killswitch: repo variable AOE_MINI_DISABLED=true sends the macOS builds to macos-latest.
+    runs-on: ${{ inputs.self-hosted-mac && matrix.os == 'macos-latest' && vars.AOE_MINI_DISABLED != 'true' && fromJSON('["self-hosted","macOS","ARM64","aoe-mini"]') || matrix.os }}
+    timeout-minutes: 180
     # Linux jobs build inside manylinux_2_28 containers (AlmaLinux 8 base,
     # glibc 2.28) so the released binary runs on every common server distro
     # from RHEL 8 / Ubuntu 20.04 / Debian 11 / Amazon Linux 2 forward, instead
@@ -67,6 +76,22 @@ jobs:
             cargo-args: --config 'profile.release.lto="thin"'
 
     steps:
+      # PR code runs as the same user, so nothing it could have left in the
+      # workspace, the home directory or the Node cache goes into a release.
+      - name: Start clean (self-hosted Mac)
+        if: runner.environment == 'self-hosted'
+        run: |
+          find "$GITHUB_WORKSPACE" -mindepth 1 -delete
+          rm -rf "${RUNNER_TOOL_CACHE:?}/node" "$RUNNER_TEMP/release-home"
+          mkdir "$RUNNER_TEMP/release-home"
+          {
+            echo "HOME=$RUNNER_TEMP/release-home"
+            # Homebrew is writable, so it comes last: only for tmux and python3.
+            echo "PATH=/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin"
+            # The Mac has 14 cores and is in use by a person.
+            echo "CARGO_BUILD_JOBS=8"
+          } >> "$GITHUB_ENV"
+
       - uses: actions/checkout@v7.0.1
         with:
           ref: ${{ inputs.ref }}
@@ -131,7 +156,7 @@ jobs:
         id: toolchain
         shell: bash
         env:
-          PYTHON: ${{ matrix.container != '' && '/opt/python/cp312-cp312/bin/python3' || 'python3' }}
+          PYTHON: ${{ matrix.container != '' && '/opt/python/cp312-cp312/bin/python3' || runner.environment == 'self-hosted' && '/opt/homebrew/bin/python3' || 'python3' }}
         run: |
           set -euo pipefail
           channel="$("$PYTHON" - <<'PY'
@@ -245,3 +270,12 @@ jobs:
           path: |
             dist/${{ matrix.name }}.tar.gz
             dist/${{ matrix.name }}.tar.gz.sha256
+
+      # A build left on the Mac could fill its disk. The runner empties
+      # RUNNER_TEMP itself at the next job if this step never ran.
+      - name: Remove the build (self-hosted Mac)
+        if: always() && runner.environment == 'self-hosted'
+        continue-on-error: true
+        run: |
+          rm -rf "$RUNNER_TEMP/release-home"
+          find "$GITHUB_WORKSPACE" -mindepth 1 -delete
