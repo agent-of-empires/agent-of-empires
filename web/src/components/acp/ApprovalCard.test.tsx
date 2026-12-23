@@ -441,6 +441,21 @@ describe("ApprovalCard plan viewer", () => {
     }
   });
 
+  it("offers only the choices the request carries", () => {
+    const rejectOnly = makeApproval(
+      { plan: PLAN, options: [{ option_id: "no", name: "Reject", kind: "reject_once" }] },
+      "{}",
+      "Ready to code?",
+    );
+    const onResolve = mount(rejectOnly);
+    fireEvent.click(screen.getByText("View plan"));
+    const dialog = screen.getByRole("dialog");
+    expect(within(dialog).queryByText("Allow")).toBeNull();
+    expect(within(dialog).queryByText("Always")).toBeNull();
+    fireEvent.click(within(dialog).getByText("Deny"));
+    expect(onResolve).toHaveBeenCalledExactlyOnceWith("Deny", undefined);
+  });
+
   it("answers a choice approval with its option id from the modal", () => {
     const options: ApprovalOption[] = [
       { option_id: "a", name: "Plan A", kind: "allow_once" },
