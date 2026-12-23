@@ -654,17 +654,6 @@ impl DeclaredAgent {
     }
 }
 
-fn fallback_agent(
-    plugin_id: &str,
-    entry: &AgentIntegrationContribution,
-) -> Option<&'static crate::agents::AgentDef<'static>> {
-    super::bundled_agents::definition(&entry.tool).or_else(|| {
-        claims_host_terminal(plugin_id, entry)
-            .then(|| crate::agents::get_agent(&entry.tool))
-            .flatten()
-    })
-}
-
 fn bundled_agent_for(
     grammar: Option<crate::agents::SessionCaptureBackend>,
 ) -> Option<&'static crate::agents::AgentDef<'static>> {
@@ -1428,25 +1417,20 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
         }
         lines.extend(launch_env_line(launch));
         if let Some(argv) = &launch.managed_argv {
-            let argv_source = if claims_host_terminal(plugin_id, integration) {
-                fallback_agent(plugin_id, integration)
-            } else {
-                let grammar = super::bundled_agents::definition(&integration.tool)
-                    .and_then(|bundled| bundled.argv_grammar())
-                    .or_else(|| match launch.capture.as_ref()?.backend {
-                        aoe_plugin_api::agent_integration::AgentCaptureBackend::Omp => {
-                            Some(crate::agents::SessionCaptureBackend::Omp)
-                        }
-                        aoe_plugin_api::agent_integration::AgentCaptureBackend::ExtensionSidecar => {
-                            Some(crate::agents::SessionCaptureBackend::ExtensionSidecar)
-                        }
-                        _ => None,
-                    });
-                bundled_agent_for(grammar)
-            };
+            let grammar = super::bundled_agents::definition(&integration.tool)
+                .and_then(|bundled| bundled.argv_grammar())
+                .or_else(|| match launch.capture.as_ref()?.backend {
+                    aoe_plugin_api::agent_integration::AgentCaptureBackend::Omp => {
+                        Some(crate::agents::SessionCaptureBackend::Omp)
+                    }
+                    aoe_plugin_api::agent_integration::AgentCaptureBackend::ExtensionSidecar => {
+                        Some(crate::agents::SessionCaptureBackend::ExtensionSidecar)
+                    }
+                    _ => None,
+                });
             lines.extend(managed_argv_consent_lines(
                 argv,
-                &selector_floor(argv_source),
+                &selector_floor(bundled_agent_for(grammar)),
             ));
         }
         if let Some(resume) = &launch.resume {
@@ -4615,20 +4599,6 @@ api_version = 36
             Ok(_) => panic!("duplicate integration claims must be rejected"),
         };
         assert!(error.to_string().contains("multiple approved integrations"));
-
-        let prime_status = |id| {
-            format!(
-                "id = \"{id}\"\nname = \"Status\"\nversion = \"1.0.0\"\napi_version = 21\n\
-                 capabilities = [\"session.integration\"]\n\
-                 [[agent_integrations]]\ntool = \"prime-agent\"\ncommand = \"prime-agent\"\n\
-                 provider_versions = [\"=0.10.0\"]\n"
-            )
-        };
-        let registry = test_registry(&[
-            (prime_status("agent-of-empires.prime-agent"), true),
-            (prime_status("acme.status"), true),
-        ]);
-        assert!(provider(&registry, "prime-agent").is_err());
     }
 
     #[test]

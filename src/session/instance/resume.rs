@@ -915,19 +915,13 @@ impl Instance {
         }
     }
 
-    fn default_fresh_launch_requested(&self) -> bool {
-        self.force_fresh_next_launch && self.resume_intent.is_default()
-    }
-
     pub(super) fn take_default_fresh_launch(&mut self) -> bool {
-        let fresh = self.default_fresh_launch_requested();
-        self.force_fresh_next_launch = false;
-        fresh
+        std::mem::take(&mut self.force_fresh_next_launch) && self.resume_intent.is_default()
     }
 
     /// Validate a requested resume independently of the cascade's retry policy.
     pub(super) fn preflight_resume_launch(&self) -> Result<()> {
-        if !self.default_fresh_launch_requested() && self.conversation_target().is_some() {
+        if self.conversation_target().is_some() {
             if let Some(execution) = self.resolve_launch_execution()? {
                 let validate_target = !matches!(self.resume_intent, ResumeIntent::Default)
                     || self
