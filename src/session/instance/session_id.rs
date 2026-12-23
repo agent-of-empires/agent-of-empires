@@ -233,6 +233,26 @@ impl Instance {
                 }
                 None => stored,
             };
+            // A plugin's absence report for the last launch's minted id; commit clears it.
+            // It covers only that launch's store, so an unverifiable destination keeps resume, and
+            // the launch's own declaration must still preassign, else the id resumes with its only flag.
+            let preassigns = execution.is_some_and(|execution| {
+                matches!(&execution.agent, super::execution::NativeAgent::Declared(declared)
+                    if declared.preassigns_in(execution.inputs.container.is_some()))
+            });
+            let reported_unwritten = preassigns
+                && self.unwritten_pin.as_ref().is_some_and(|pin| {
+                    pin.session_id == stored
+                        && self.active_execution.as_ref().is_some_and(|reported| {
+                            reported.launch_id == pin.launch_id
+                                && execution.is_some_and(|execution| {
+                                    Self::execution_identity_matches(
+                                        &reported.binding,
+                                        &execution.binding,
+                                    )
+                                })
+                        })
+                });
             // An unwritten Claude pin can be created under the same ID. Uncertain reads preserve resume;
             // a container's store counts only when it is a host directory.
             let absent = backend == Some(crate::agents::SessionCaptureBackend::Claude)
@@ -277,12 +297,12 @@ impl Instance {
                         self.declared_agent_config_dir_for(&self.tool).as_deref(),
                     ),
                 };
-            if absent {
+            if absent || reported_unwritten {
                 tracing::info!(
                     target: "session.store",
                     sid = %stored,
-                    "stored Claude sid has no transcript on disk; launching fresh \
-                     with --session-id instead of --resume to avoid a certain \
+                    "stored sid has no conversation on disk; launching fresh \
+                     under the same id instead of resuming to avoid a certain \
                      resume failure"
                 );
                 return (Some(stored), false);
@@ -329,12 +349,7 @@ impl Instance {
             | crate::agents::SessionCaptureBackend::Pi => mint_fresh_id(&self.project_path),
             _ if execution.is_some_and(|execution| {
                 execution.agent.capture_spec().is_some_and(|capture| {
-                    let context = if execution.inputs.container.is_some() {
-                        capture.sandbox
-                    } else {
-                        capture.host
-                    };
-                    capture.preassign && context == crate::agents::SessionCaptureContext::PaneScoped
+                    capture.preassigns_in(execution.inputs.container.is_some())
                 })
             }) =>
             {

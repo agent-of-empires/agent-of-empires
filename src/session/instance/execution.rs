@@ -305,7 +305,7 @@ impl ReservedClaudeConfirmation {
         let binding = instance.agent_session_binding.as_ref().filter(|binding| {
             instance.agent_session_id.as_deref() == Some(binding.session_id.as_str())
                 && binding.provenance == ConversationProvenance::Preallocated
-                && binding.execution.as_ref() == Some(&active.binding)
+                && Instance::same_execution(binding.execution.as_ref(), Some(&active.binding))
         })?;
         Some(Self {
             binding: binding.clone(),
@@ -401,6 +401,25 @@ pub struct ActiveExecution {
     /// before it was kept have none and fall back to the configured workdir.
     #[serde(default)]
     pub container_cwd: Option<String>,
+}
+
+/// A plugin's report that the conversation a launch minted was never written, so
+/// the next launch of `launch_id` starts it fresh under the same id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnwrittenPin {
+    pub session_id: String,
+    pub launch_id: String,
+}
+
+/// The launch that minted an unconfirmed conversation id, and whether a plugin report has
+/// since confirmed the conversation exists. Only an unconfirmed id from its minting launch
+/// can be reported absent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MintedLaunch {
+    pub session_id: String,
+    pub launch_id: String,
+    #[serde(default)]
+    pub confirmed: bool,
 }
 
 /// A sandboxed launch that resolved no native execution: the launch id its exec exported as
@@ -3031,6 +3050,18 @@ impl Instance {
         identity(left) == identity(right)
     }
 
+    /// [`Self::execution_identity_matches`] over optional executions; two absent ones match.
+    pub(crate) fn same_execution(
+        left: Option<&ExecutionBinding>,
+        right: Option<&ExecutionBinding>,
+    ) -> bool {
+        match (left, right) {
+            (Some(left), Some(right)) => Self::execution_identity_matches(left, right),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
     /// Whether two executions describe one context.
     pub(super) fn execution_identity_matches(
         left: &ExecutionBinding,
@@ -3375,6 +3406,8 @@ pub struct ConversationState {
     pub resume_binding: Option<ConversationBinding>,
     pub active: Option<ActiveExecution>,
     pub pi_session_path: Option<String>,
+    #[serde(default)]
+    pub minted_launch: Option<MintedLaunch>,
 }
 
 impl ConversationState {
@@ -3425,6 +3458,7 @@ impl ConversationState {
             && self.resume_binding == instance.resume_binding
             && self.active == instance.active_execution
             && self.pi_session_path == instance.pi_session_path
+            && self.minted_launch == instance.minted_launch
     }
 
     /// Whether a launch from this state resumes a conversation, as `Instance::conversation_target` decides.
@@ -3454,6 +3488,7 @@ impl Instance {
             resume_binding: self.resume_binding.clone(),
             active: self.active_execution.clone(),
             pi_session_path: self.pi_session_path.clone(),
+            minted_launch: self.minted_launch.clone(),
         }
     }
 
@@ -3664,6 +3699,7 @@ impl Instance {
         self.resume_intent = state.intent;
         self.resume_binding = state.resume_binding;
         self.active_execution = state.active;
+        self.minted_launch = state.minted_launch;
     }
 
     /// Take on the execution `src` launched, settling the session-id poller with it.
@@ -3699,6 +3735,30 @@ impl Instance {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reloaded_conversation_state_restores_the_mint_record() {
+        let mut launched = Instance::new("session", "/tmp/project");
+        launched.agent_session_id = Some("sid".into());
+        launched.minted_launch = Some(MintedLaunch {
+            session_id: "sid".into(),
+            launch_id: "fresh".into(),
+            confirmed: false,
+        });
+        let reloaded: ConversationState =
+            serde_json::from_str(&serde_json::to_string(&launched.conversation_state()).unwrap())
+                .unwrap();
+
+        let mut recovered = Instance::new("session", "/tmp/project");
+        recovered.minted_launch = Some(MintedLaunch {
+            session_id: "sid".into(),
+            launch_id: "older".into(),
+            confirmed: true,
+        });
+        recovered.adopt_conversation_state(reloaded);
+
+        assert_eq!(recovered.minted_launch, launched.minted_launch);
+    }
 
     /// The session-id hook finds a nested agent by this path, so a wrapper must not be named, and no
     /// configured value may stand in for it.
@@ -4384,6 +4444,35 @@ preassign = true
             inst.acquire_session_id_with(Some(&execution), &|_| None),
             (Some("stored-id".into()), true)
         );
+
+        // An absence report starts the id fresh only for the launch and store it covered.
+        let mut container = execution.binding.clone();
+        container.filesystem = "container".into();
+        for (pin, reported, fresh) in [
+            (Some(("stored-id", "last")), &execution.binding, true),
+            (Some(("stored-id", "last")), &container, false),
+            (Some(("stored-id", "earlier")), &execution.binding, false),
+            (Some(("other-id", "last")), &execution.binding, false),
+            (None, &execution.binding, false),
+        ] {
+            inst.active_execution = Some(ActiveExecution {
+                launch_id: "last".into(),
+                binding: reported.clone(),
+                capture: None,
+                container: None,
+                container_cwd: None,
+            });
+            inst.unwritten_pin = pin.map(|(session_id, launch_id)| super::UnwrittenPin {
+                session_id: session_id.into(),
+                launch_id: launch_id.into(),
+            });
+            assert_eq!(
+                inst.acquire_session_id_with(Some(&execution), &|_| None),
+                (Some("stored-id".into()), !fresh),
+                "{pin:?} {}",
+                reported.filesystem
+            );
+        }
     }
 
     #[test]
