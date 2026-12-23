@@ -2450,6 +2450,10 @@ const stringList = (value: unknown) => (Array.isArray(value) ? value : []);
 
 type QueueWriteOutcome = "accepted" | "refused" | "unconfirmed";
 
+/** The Daemon's own word that a removal changed nothing. A 500 without it can come from a proxy, with the request still running. */
+const removalNotSaved = (response: Response) =>
+  response.status === 500 && response.headers.get("AoE-Error-Code") === "queue_clear_not_saved";
+
 async function queueWrite<T>(
   sessionId: string,
   init: RequestInit,
@@ -2459,10 +2463,7 @@ async function queueWrite<T>(
     const response = await fetch(queuePath(sessionId), init);
     const result = read(response);
     if (result !== undefined) return await result;
-    if (
-      (response.status >= 400 && response.status < 500 && response.status !== 408) ||
-      (response.status === 500 && response.headers.get("AoE-Error-Code") === "queue_clear_not_saved")
-    ) {
+    if ((response.status >= 400 && response.status < 500 && response.status !== 408) || removalNotSaved(response)) {
       return "refused";
     }
   } catch {
@@ -2532,15 +2533,58 @@ export async function editServerQueuedPrompt(
   }
 }
 
-/** Remove one queued prompt (DELETE /queue/{id}). */
+/** Whether the Daemon itself refuses to change the queue: every code of a 403 it gives on these routes. */
+const refusesQueueChange = (response: Response) =>
+  response.status === 403 &&
+  ["read_only", "cityhall_mode", "access_policy_denied"].includes(response.headers.get("AoE-Error-Code") ?? "");
+
+/**
+ * Remove one queued prompt (DELETE /queue/{id}); `removal` names it for `keepServerQueuedPrompt`.
+ * "refused": this dashboard may not remove rows, now or on a retry.
+ * "unanswered": anything else, as a status alone can come from a proxy while the request still runs, and a 401
+ * lasts only until the next sign-in.
+ */
 export async function removeServerQueuedPrompt(
   sessionId: string,
   promptId: string,
-): Promise<"removed" | "gone" | "failed"> {
+  removal?: string,
+  signal?: AbortSignal,
+): Promise<"removed" | "gone" | "withdrawn" | "refused" | "failed" | "unanswered"> {
+  const query = removal === undefined ? "" : `?removal=${encodeURIComponent(removal)}`;
   try {
-    const response = await fetch(queuePath(sessionId, promptId), { method: "DELETE" });
-    if (response.ok) return "removed";
-    return response.status === 404 ? "gone" : "failed";
+    const response = await fetch(`${queuePath(sessionId, promptId)}${query}`, { method: "DELETE", signal });
+    if (response.status === 204) return "removed";
+    if (response.status === 404 && (await response.text()) === "queued prompt not found") return "gone";
+    if (response.status === 409 && response.headers.get("AoE-Error-Code") === "queue_removal_withdrawn") {
+      return "withdrawn";
+    }
+    if (refusesQueueChange(response)) return "refused";
+    return removalNotSaved(response) ? "failed" : "unanswered";
+  } catch {
+    return "unanswered";
+  }
+}
+
+/**
+ * Withdraw unanswered removals of one row (POST /queue/{id}/keep). Once it answers, none of
+ * them can take the row while it is queued; `cleared` says a removal took the row out of the queue.
+ * "refused": this dashboard may not change the queue. Anything else is to ask again, "no_route" too: a Daemon
+ * without the route answers 405, but so can a proxy.
+ */
+export async function keepServerQueuedPrompt(
+  sessionId: string,
+  promptId: string,
+  removals: readonly string[],
+  signal?: AbortSignal,
+): Promise<{ queued: boolean; cleared: boolean } | "refused" | "no_route" | "failed"> {
+  try {
+    const init = { ...jsonInit("POST", { removals }), signal };
+    const response = await fetch(`${queuePath(sessionId, promptId)}/keep`, init);
+    if (refusesQueueChange(response)) return "refused";
+    if (response.status === 405) return "no_route";
+    if (response.status !== 200) return "failed";
+    const { queued, cleared } = (await response.json()) as { queued?: unknown; cleared?: unknown };
+    return typeof queued === "boolean" && typeof cleared === "boolean" ? { queued, cleared } : "failed";
   } catch {
     return "failed";
   }

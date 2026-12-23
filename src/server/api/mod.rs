@@ -49,7 +49,7 @@ pub(crate) use acp::{
 };
 pub(crate) use acp::{structured_spawn_error_message, MAX_ATTACHMENTS, MAX_TOTAL_ATTACHMENT_BYTES};
 
-pub use queue::{queue_clear, queue_edit, queue_enqueue, queue_list, queue_remove};
+pub use queue::{queue_clear, queue_edit, queue_enqueue, queue_keep, queue_list, queue_remove};
 pub(crate) use scheduled_prompts::{scheduled_prompts_list, scheduled_prompts_update};
 
 pub use agent_extensions::{agent_extension_offer, decide_agent_extension};
@@ -841,7 +841,13 @@ mod tests {
         (
             "queue.rs",
             include_str!("queue.rs"),
-            &["queue_clear", "queue_edit", "queue_enqueue", "queue_remove"],
+            &[
+                "queue_clear",
+                "queue_edit",
+                "queue_enqueue",
+                "queue_keep",
+                "queue_remove",
+            ],
         ),
         (
             "scheduled_prompts.rs",
