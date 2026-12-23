@@ -701,15 +701,18 @@ impl EventStore {
             LATEST_SUBAGENTS_SQL,
             params![session_id, fork_from],
         )?;
-        Ok(rows
-            .iter()
-            .filter_map(
-                |json| match decode_logged(json, session_id, "latest_subagents")? {
-                    Event::SubagentUpdated { subagent, .. } => Some(subagent),
-                    _ => None,
-                },
-            )
-            .collect())
+        // An undecodable row fails the read, so a fork never copies a short roster.
+        rows.iter()
+            .filter_map(|json| match serde_json::from_str(json) {
+                Ok(Event::SubagentUpdated { subagent, .. }) => Some(Ok(subagent)),
+                Ok(_) => None,
+                Err(error) => Some(Err(rusqlite::Error::FromSqlConversionFailure(
+                    0,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                ))),
+            })
+            .collect()
     }
 
     /// Every subagent the log holds, with the parent of its latest snapshot, so a
@@ -1596,6 +1599,26 @@ mod tests {
             let found = store.latest_subagents(&id, "acp-1").unwrap().len();
             assert_eq!(found, expected, "case {i}");
         }
+    }
+
+    /// A selected row whose event does not decode fails the read instead of shortening it.
+    #[test]
+    fn latest_subagents_report_an_undecodable_row() {
+        let (_tmp, store) = open_store(1000);
+        let assigned = Event::AcpSessionAssigned {
+            acp_session_id: "acp-1".into(),
+        };
+        record_from(&store, "parent", 1, [assigned]);
+        let wrong_type = r#"{"SubagentUpdated":{"subagent":{"session_id":"c","parent_session_id":"root","runs":"x"},"at":0}}"#;
+        store
+            .conn()
+            .execute(
+                "INSERT INTO acp_events (session_id, seq, event_json, created_at, discriminant)
+                 VALUES ('parent', 2, ?1, 0, 'SubagentUpdated')",
+                params![wrong_type],
+            )
+            .unwrap();
+        assert!(store.latest_subagents("parent", "acp-1").is_err());
     }
 
     /// Only working children come back, in announcement order, without a
