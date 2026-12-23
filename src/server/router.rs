@@ -770,6 +770,10 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/api/sessions/{id}/acp", delete(api::shutdown_acp))
         .route(
+            "/api/sessions/{id}/acp/stop-worker",
+            post(api::stop_acp_worker).layer(read_only.clone()),
+        )
+        .route(
             "/api/sessions/{id}/acp/switch-agent",
             post(api::switch_acp_agent).layer(read_only.clone()),
         )
@@ -858,6 +862,10 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             patch(api::queue_edit)
                 .delete(api::queue_remove)
                 .layer(read_only.clone()),
+        )
+        .route(
+            "/api/sessions/{id}/queue/{promptId}/keep",
+            post(api::queue_keep).layer(read_only.clone()),
         )
         .route(
             "/api/sessions/{id}/acp/approvals/{nonce}",

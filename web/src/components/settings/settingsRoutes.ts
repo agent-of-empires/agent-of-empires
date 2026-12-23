@@ -121,11 +121,6 @@ export function showsEveryProfile(schema: readonly SettingsFieldDescriptor[], ta
   return shown.length > 0 && shown.every((d) => !d.profile_overridable);
 }
 
-/** Sections with a field rendered on `tab`, in schema order. */
-export function sectionsOnTab(schema: readonly SettingsFieldDescriptor[], tab: TabId): string[] {
-  return [...new Set(schema.filter((d) => tabOf(d) === tab).map((d) => d.section))];
-}
-
 /** The page an id names: a current one as is, or an earlier tab's id mapped to the page that took it over. */
 export function pageForTabId(id: string, cityhall: boolean): TabId | undefined {
   if (isTabId(id)) return id;

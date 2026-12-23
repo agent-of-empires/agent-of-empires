@@ -353,6 +353,11 @@ mod tests {
             },
             capabilities: vec!["process.spawn".into()],
             env_policy: None,
+            run_files: crate::plugin::run_files::read(
+                &dir,
+                &aoe_plugin_api::PluginManifest::from_toml_str(&manifest).unwrap(),
+            )
+            .unwrap(),
             takeover_policy: None,
             granted_at: crate::time::Timestamp::now(),
         };
