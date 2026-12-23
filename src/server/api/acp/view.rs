@@ -243,6 +243,8 @@ async fn commit_structured_view(
             .find(|row| row.id == inst_for_transition.id)
             .ok_or(crate::session::SessionGone)?;
         current.ensure_startable()?;
+        // Again under the lock, before the terminal stops: the setting may have turned on since.
+        crate::session::config::enforce_sandbox(current.is_sandboxed())?;
         anyhow::ensure!(
             current.lifecycle_generation == inst_for_transition.lifecycle_generation
                 && current.view == inst_for_transition.view
@@ -312,6 +314,9 @@ async fn commit_structured_view(
     let id = instance.id.clone();
     let lifecycle_generation = match transition {
         Ok(Ok(generation)) => generation,
+        Ok(Err(error)) if error.is::<crate::session::config::SandboxRequired>() => {
+            return Err(crate::server::api::sandbox_policy_response(&error));
+        }
         Ok(Err(error)) => {
             tracing::error!(target: "acp.switch", session = %id, "terminal-to-ACP transition failed: {error:#}");
             return Err(internal_error(
@@ -5126,6 +5131,42 @@ mod tests {
                 .is_ok()
         );
         working
+    }
+
+    /// `sandbox.required` turned on after the enable's first check: the switch is refused under
+    /// the lock, before the terminal stops, and the row stays in Terminal view.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_switch_to_structured_rechecks_sandbox_required_before_stopping_the_terminal() {
+        if crate::tmux::tmux_command().arg("-V").output().is_err() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return;
+        }
+        let home = crate::session::test_support::isolate_app_dir();
+        let row = terminal_claude_conversation(home.path(), false);
+        let pane = row.tmux_session().unwrap();
+        let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(pane.name());
+        let created = crate::tmux::tmux_command()
+            .args(["new-session", "-d", "-s", pane.name(), "sleep", "60"])
+            .status();
+        assert!(created.unwrap().success());
+        let (state, _launches) = state_recording_launches(row.clone()).await;
+        crate::session::update_config(|config| config.sandbox.required = true).unwrap();
+        let mut working = row.clone();
+        let namespace = state.profile_namespace.clone().read_owned().await;
+        let refused = commit_structured_view(&state, &mut working, "claude", None, namespace)
+            .await
+            .unwrap_err();
+        let code = &refused.headers()[crate::daemon::ERROR_CODE_HEADER];
+        assert_eq!(code, "sandbox_required");
+        let stored = crate::session::Storage::open_unwatched("default").unwrap();
+        let stored = stored.load().unwrap();
+        assert_eq!(
+            stored.iter().find(|r| r.id == row.id).unwrap().view,
+            View::Terminal
+        );
+        crate::tmux::refresh_session_cache();
+        assert!(pane.exists(), "the terminal keeps running");
     }
 
     /// The reconciler can start a switched Session before its enable does, or after a Daemon

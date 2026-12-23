@@ -1214,6 +1214,14 @@ impl SessionService {
                         .await
                     {
                         Ok(expected) => expected,
+                        Err(refused)
+                            if refused
+                                .headers()
+                                .get(crate::daemon::ERROR_CODE_HEADER)
+                                .is_some_and(|code| code == "sandbox_required") =>
+                        {
+                            return PromptTouch::SandboxRequired
+                        }
                         Err(_) => return PromptTouch::WorkerNotReady,
                     };
                 // The wake starts the worker, so it also starts it on the account the pool
@@ -1249,6 +1257,9 @@ impl SessionService {
                     None, worker_id, profile, title, generation, provider, view, namespace, guard,
                 )
             };
+        // A row the wake did not resume reaches a worker only if one runs or is being attached.
+        let check_launch = native.is_none();
+        let supervisor = state.acp_supervisor.clone();
         let result = tokio::task::spawn_blocking(move || -> anyhow::Result<PromptTouch> {
             // Runtime-owned wake retains exclusion if its HTTP/plugin caller disappears.
             let _exclusion = (namespace, guard);
@@ -1273,6 +1284,14 @@ impl SessionService {
                     row, generation, &title, provider.as_deref(), view, no_revive,
                 ) {
                     refused = Some(outcome);
+                    anyhow::bail!(crate::session::LifecycleReservationError::Superseded);
+                }
+                if check_launch
+                    && !supervisor.has_unstopped_worker(&row.id)
+                    && crate::session::config::enforce_sandbox(row.is_sandboxed())
+                        .is_err_and(|error| error.is::<crate::session::config::SandboxRequired>())
+                {
+                    refused = Some(PromptTouch::SandboxRequired);
                     anyhow::bail!(crate::session::LifecycleReservationError::Superseded);
                 }
                 if let Some((before, moved)) = &account_move {
@@ -8342,13 +8361,19 @@ blocked_markers = ["reached the concurrent session limit"]
             "unfinished",
             "superseded",
             "sandbox_required",
+            "sandbox_required_idle",
         ] {
-            let required = reason == "sandbox_required";
+            let required = reason.starts_with("sandbox_required");
             crate::session::update_config(|config| config.sandbox.required = required).unwrap();
             let mut visible = Instance::new("prompt-wake", "/tmp/aoe-prompt-wake");
             visible.source_profile = "default".into();
             visible.view = crate::session::View::Structured;
             visible.idle_dormant_since = Some(crate::time::Timestamp::now());
+            if reason == "sandbox_required_idle" {
+                // Not stopped, but no worker runs, so a prompt would start one.
+                visible.idle_dormant_since = None;
+                visible.status = crate::session::Status::Idle;
+            }
             let mut persisted = visible.clone();
             match reason {
                 "archived" => persisted.archive(),
@@ -8392,7 +8417,9 @@ blocked_markers = ["reached the concurrent session limit"]
                 )),
                 "ignored" => assert!(matches!(outcome, PromptTouch::Ignored)),
                 "no_revive" => assert!(matches!(outcome, PromptTouch::RevivalRefused)),
-                "sandbox_required" => assert!(matches!(outcome, PromptTouch::SandboxRequired)),
+                "sandbox_required" | "sandbox_required_idle" => {
+                    assert!(matches!(outcome, PromptTouch::SandboxRequired), "{reason}")
+                }
                 _ => assert!(matches!(outcome, PromptTouch::WorkerNotReady)),
             }
             assert_eq!(

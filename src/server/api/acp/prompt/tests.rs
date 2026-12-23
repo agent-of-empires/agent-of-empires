@@ -562,8 +562,10 @@ async fn wake_prompt_frees_instance_lock_and_publishes_nothing_without_a_worker(
 }
 
 /// #5253: a prompt that dispatch queues supersedes a pending continuation only once
-/// the enqueue succeeds; a rejected one leaves it in place.
+/// the enqueue succeeds; a rejected one leaves it in place, as does one `sandbox.required`
+/// refuses because no worker runs to take it.
 #[tokio::test]
+#[serial_test::serial]
 async fn a_rejected_enqueue_keeps_the_pending_turn_and_an_accepted_one_clears_it() {
     let _app_dir = crate::session::test_support::isolate_app_dir();
     let id = "sess-5253-enqueue".to_string();
@@ -600,17 +602,34 @@ async fn a_rejected_enqueue_keeps_the_pending_turn_and_an_accepted_one_clears_it
         state.instances.read().await[0].pending_initial_turn,
         Some(seeded.clone())
     );
-    assert_eq!(persisted_pending_turn(&state, &id).await, Some(seeded));
+    assert_eq!(
+        persisted_pending_turn(&state, &id).await,
+        Some(seeded.clone())
+    );
 
-    let response = acp_prompt(
-        State(Arc::clone(&state)),
-        Path(id.clone()),
-        axum::http::HeaderMap::new(),
-        prompt_req("follow up"),
-    )
-    .await
-    .into_response();
-    assert!(response.status().is_success(), "{}", response.status());
+    for required in [true, false] {
+        crate::session::update_config(|config| config.sandbox.required = required).unwrap();
+        let response = acp_prompt(
+            State(Arc::clone(&state)),
+            Path(id.clone()),
+            axum::http::HeaderMap::new(),
+            prompt_req("follow up"),
+        )
+        .await
+        .into_response();
+        if !required {
+            assert!(response.status().is_success(), "{}", response.status());
+            break;
+        }
+        let code = &response.headers()[crate::daemon::ERROR_CODE_HEADER];
+        assert_eq!(code, "sandbox_required");
+        let queued = state.session_service.queued_prompts_snapshot(&id).await;
+        assert!(queued.is_empty());
+        assert_eq!(
+            persisted_pending_turn(&state, &id).await,
+            Some(seeded.clone())
+        );
+    }
     assert_eq!(
         state
             .session_service
