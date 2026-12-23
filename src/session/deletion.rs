@@ -1969,7 +1969,8 @@ fn remove_moved_worktree(
         &[],
         &std::collections::HashSet::new(),
         WorktreeCleanupOptions {
-            // The locks are free here. A failed create, which is not in the trash, has someone waiting.
+            // The store locks are free here. A failed create, which is not in the trash, has someone
+            // waiting.
             in_background: moved.instance.is_trashed(),
             ..cleanup_options(moved, true)
         },

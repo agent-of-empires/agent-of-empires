@@ -480,8 +480,8 @@ impl GitWorktree {
         self.remove_checkout(path, force, false)
     }
 
-    /// Low priority on macOS, where a busy machine can hold it up for minutes, so never under a lock
-    /// others need. `aoe rm --purge` of a trashed session still waits for it.
+    /// Low priority on macOS, where a busy machine can hold it up for minutes, so never under the
+    /// store locks. `aoe rm --purge` of a trashed session still waits for it.
     pub(crate) fn remove_worktree_in_background(&self, path: &Path, force: bool) -> Result<()> {
         self.remove_checkout(path, force, true)
     }
