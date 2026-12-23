@@ -29,6 +29,8 @@ impl PageKey {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PageIntent {
     Live,
+    /// Live by a click, which must not start the view.
+    Focus,
     Attach,
 }
 
@@ -36,6 +38,8 @@ pub(super) struct PendingPluginPage {
     pub(super) key: PageKey,
     pub(super) title: String,
     pub(super) intent: PageIntent,
+    /// What `preparation` asked for. An intent that differs waits for it to settle and asks again.
+    pub(super) only_if_running: bool,
     pub(super) preparation: NativePreparation,
 }
 
@@ -132,14 +136,16 @@ impl HomeView {
         }
         self.cancel_native_attachment();
         let size = match intent {
-            PageIntent::Live => self.live_send_boot_size(),
+            PageIntent::Live | PageIntent::Focus => self.live_send_boot_size(),
             PageIntent::Attach => crate::terminal::get_size(),
         };
+        let only_if_running = intent == PageIntent::Focus;
         let opening = self.session_feed.open_plugin_page(
             page.plugin_id.clone(),
             page.id.clone(),
             size,
             restart,
+            only_if_running,
         );
         match opening {
             Ok(preparation) => {
@@ -147,6 +153,7 @@ impl HomeView {
                     key,
                     title: page.title.clone(),
                     intent,
+                    only_if_running,
                     preparation,
                 });
             }
@@ -205,6 +212,21 @@ impl HomeView {
             Ok(opened) => opened,
         };
         let pending = self.pending_plugin_page.take()?;
+        self.settle_held_input(
+            opened
+                .as_ref()
+                .ok()
+                .and_then(|view| view.input_pane.clone()),
+        );
+        // A failed start is shown, also to a click that waited behind it.
+        let settled = pending.only_if_running || opened.is_ok();
+        if settled && pending.only_if_running != (pending.intent == PageIntent::Focus) {
+            let page = self.plugin_page_at_cursor()?.clone();
+            let held = self.held_input.take();
+            self.open_plugin_view(&page, pending.intent, false);
+            self.held_input = held;
+            return Some(PageOpened::Redraw);
+        }
         let outdated = self.session_feed.version_mismatch().map(|m| m.advice());
         let PreparedTerminal {
             tmux_name,

@@ -1198,7 +1198,7 @@ impl Instance {
         }
         self.capture_started_at = checkpoint.capture_started_at;
         self.launch_executable = checkpoint.launch_executable;
-        self.launch_declaration = checkpoint.launch_declaration;
+        self.record_launch_declaration(checkpoint.launch_declaration);
         if !checkpoint.launched.matches(self) {
             self.adopt_conversation_state(checkpoint.launched);
             self.finalize_launch_with_store(
@@ -1236,7 +1236,7 @@ impl Instance {
             .filter(|execution| execution.inputs.container.is_none())
             .map(|execution| execution.program.clone());
         self.sandbox_launch = prepared.sandbox_launch.take();
-        self.launch_declaration = prepared.launch_declaration.take();
+        self.record_launch_declaration(prepared.launch_declaration.take());
         if let Some(execution) = prepared.execution.take() {
             let attested = self.attested_claude_store_route(&execution);
             let container_cwd = execution

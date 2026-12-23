@@ -124,7 +124,7 @@ pub use status::{
     OperationErrorEvidence, RuntimeEvidence, Status, TMUX_SERVER_UNREACHABLE_ERROR,
     TMUX_SESSION_GONE_ERROR,
 };
-pub use terminal::ToolLaunchUnavailable;
+pub use terminal::{PaneNotRunning, ToolLaunchUnavailable};
 #[cfg(any(test, debug_assertions))]
 pub use test_helpers::install_aliases;
 pub use tmux_session::{duplicate_session_error, is_duplicate_session, AgentSeed};
@@ -782,6 +782,9 @@ pub struct Instance {
     /// `None` for a native, fallback or legacy launch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_declaration: Option<LaunchDeclaration>,
+    /// The plugin eligible to reclaim this session on restart, subject to current consent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    host_terminal_takeover_owner: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_at: Option<Timestamp>,
 

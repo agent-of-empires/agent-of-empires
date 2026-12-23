@@ -524,6 +524,7 @@
       "fork_pending": "string",
       "group_path": "string",
       "hidden_at": "string",
+      "host_terminal_takeover_owner": "string",
       "id": "string",
       "idempotency_key": "string",
       "idle_dormant_since": "string",
