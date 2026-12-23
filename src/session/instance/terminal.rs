@@ -132,6 +132,20 @@ fn container_terminal_exec_options(workdir: &str, env_args: &str) -> String {
 #[error("Tool '{0}' requires a configured non-empty foreground command")]
 pub struct ToolLaunchUnavailable(pub String);
 
+/// Answer to a request that may use a pane but not start one.
+#[derive(Debug, thiserror::Error)]
+#[error("The program in this pane has ended; nothing was started")]
+pub struct PaneNotRunning;
+
+/// Why a click may not have this pane. A tmux that did not answer is no proof that it ended.
+fn refuse_start(session_name: &str) -> anyhow::Error {
+    if crate::tmux::utils::pane_ended(session_name) {
+        PaneNotRunning.into()
+    } else {
+        anyhow::anyhow!("tmux did not answer")
+    }
+}
+
 impl Instance {
     pub fn acquire_auxiliary_locks_in(
         &mut self,
@@ -185,6 +199,7 @@ impl Instance {
         store: &dyn crate::session::SessionStore,
         adoption: Option<&crate::session::LegacyToolAdoption>,
         legacy_scope: Option<&crate::tmux::LegacyToolScope>,
+        only_if_running: bool,
     ) -> Result<(tmux::ToolSession, bool)> {
         let (_title, _lifecycle) = self.acquire_auxiliary_locks_in(store)?;
         let config = store.configuration(Some(store.storage().profile()))?;
@@ -200,6 +215,13 @@ impl Instance {
                 LifecycleReservationError::Superseded
             );
         }
+        // Settling a stop left unfinished would end the pane.
+        anyhow::ensure!(
+            !only_if_running
+                || adoption.is_some()
+                || !tmux::ToolSession::has_pending_retirement(&self.id, tool_name)?,
+            PaneNotRunning
+        );
         let retired = tmux::ToolSession::settle_pending_retirement(&self.id, tool_name, adoption)?;
         let panes = crate::tmux::batch_pane_metadata()?;
         let session = if let Some(adoption) = adoption.filter(|_| !retired) {
@@ -221,6 +243,8 @@ impl Instance {
                 .map_err(|error| error.context(ToolLaunchUnavailable(tool_name.to_owned())))?
         };
         let metadata = panes.get(session.session_name());
+        let created = metadata.is_none_or(|pane| pane.pane_dead);
+        anyhow::ensure!(!(created && only_if_running), PaneNotRunning);
         if let Some(metadata) = metadata.filter(|pane| pane.pane_dead) {
             let identity = tmux::ToolSession::legacy_identity(metadata)?;
             session.kill_verified(
@@ -232,7 +256,6 @@ impl Instance {
                     .or(metadata.server.as_deref()),
             )?;
         }
-        let created = metadata.is_none_or(|pane| pane.pane_dead);
         if created {
             session.create_with_size(
                 &self.project_path,
@@ -290,7 +313,7 @@ impl Instance {
         size: Option<(u16, u16)>,
     ) -> Result<()> {
         let storage = crate::session::Storage::open_unwatched(&self.effective_profile())?;
-        self.start_terminal_with_size_indexed_in(index, size, &storage, None)
+        self.start_terminal_with_size_indexed_in(index, size, &storage, None, false)
             .map(|_| ())
     }
 
@@ -300,6 +323,7 @@ impl Instance {
         size: Option<(u16, u16)>,
         store: &dyn crate::session::SessionStore,
         selected: Option<(crate::time::Timestamp, u64)>,
+        only_if_running: bool,
     ) -> Result<(tmux::TerminalSession, bool)> {
         let (_title, _lifecycle) = self.acquire_auxiliary_locks_in(store)?;
         anyhow::ensure!(
@@ -310,17 +334,13 @@ impl Instance {
         );
         crate::tmux::refresh_session_cache();
         let session = self.terminal_tmux_session_indexed(index)?;
-        let is_new = if session.exists_live() {
-            if session.is_pane_dead() {
-                session.kill()?;
-                true
-            } else {
-                false
-            }
-        } else {
-            true
-        };
+        let exists = session.exists_live();
+        let is_new = !exists || session.is_pane_dead();
+        anyhow::ensure!(!(is_new && only_if_running), refuse_start(session.name()));
         if is_new {
+            if exists {
+                session.kill()?;
+            }
             session.create_with_size(&self.project_path, None, size, &self.effective_profile())?;
             self.apply_terminal_tmux_options(index);
         }
@@ -394,6 +414,7 @@ impl Instance {
             index,
             size,
             &storage,
+            false,
             |_| Ok(()),
             Self::mint_before_start_env,
         )
@@ -405,6 +426,7 @@ impl Instance {
         index: u32,
         size: Option<(u16, u16)>,
         store: &dyn crate::session::SessionStore,
+        only_if_running: bool,
         admit: impl FnOnce(&Self) -> Result<()>,
         mut run_hook: impl BeforeStartHook,
     ) -> Result<(tmux::ContainerTerminalSession, bool)> {
@@ -419,6 +441,7 @@ impl Instance {
         if session.exists_live() && !session.is_pane_dead() {
             return Ok((session, false));
         }
+        anyhow::ensure!(!only_if_running, refuse_start(session.name()));
         let generation =
             self.acquire_lifecycle_reservation(store, LifecycleOperation::Launch, None)?;
         let result = (|| {

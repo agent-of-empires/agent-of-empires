@@ -21,7 +21,11 @@ impl HomeView {
     }
 
     /// Auxiliary warmth follows its own observation, independently of agent status.
-    fn target_pane_is_warm(&self, session_id: &str, target: &live_send::LiveSendTarget) -> bool {
+    pub(super) fn target_pane_is_warm(
+        &self,
+        session_id: &str,
+        target: &live_send::LiveSendTarget,
+    ) -> bool {
         let Some(inst) = self.get_instance(session_id) else {
             return false;
         };

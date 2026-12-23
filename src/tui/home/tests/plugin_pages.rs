@@ -1,8 +1,9 @@
 //! The rows of plugin pages with a terminal view.
 
+use super::pane_focus::{held_text, pane_running};
 use super::suggested_group::recorded_opens;
 use super::*;
-use crate::session::Item;
+use crate::session::{Item, LegacyToolObservation};
 use crate::tmux::test_helpers::{require_tmux, TmuxTestSession};
 use crate::tui::home::plugin_pages::{PageIntent, PageKey, PageOpened, PendingPluginPage};
 use crate::tui::session_feed::{NativeLease, NativePreparation, PreparedTerminal};
@@ -97,6 +98,7 @@ fn open_desks(env: &mut TestEnv, pane: &TmuxTestSession) {
         key: PageKey::of(env.view.plugin_page_at_cursor().unwrap()),
         title: "Desks".into(),
         intent: PageIntent::Live,
+        only_if_running: false,
         preparation: NativePreparation {
             lease: NativeLease::valid_for_test(),
             result,
@@ -149,15 +151,16 @@ fn a_page_takes_keys_only_while_its_row_is_selected() {
     assert!(env.view.selected_session.is_some());
 }
 
-/// Without a question, Restart must not end a program that runs by now.
+/// Without a question, Restart must not end a program that runs by now, and a click must not start
+/// one that ended.
 #[tokio::test]
 #[serial]
-async fn restart_on_a_row_shown_as_not_running_only_opens_the_page() {
+async fn restart_and_a_click_ask_for_no_more_than_they_may() {
     use crate::daemon::{DaemonClient, PluginPageTerminalBody};
     let (sent, mut requests) = tokio::sync::mpsc::unbounded_channel();
     let open = axum::routing::post(
         |axum::Json(body): axum::Json<PluginPageTerminalBody>| async move {
-            sent.send(body.restart).unwrap();
+            sent.send((body.restart, body.only_if_running)).unwrap();
         },
     );
     let app = axum::Router::new().route("/api/plugins/{id}/pages/{page}/terminal", open);
@@ -174,8 +177,76 @@ async fn restart_on_a_row_shown_as_not_running_only_opens_the_page() {
     assert!(env.view.confirm_dialog.is_none());
     let wait = std::time::Duration::from_secs(10);
     let restart = tokio::time::timeout(wait, requests.recv()).await;
-    assert_eq!(restart.unwrap(), Some(false));
+    assert_eq!(restart.unwrap(), Some((false, false)));
+
+    env.view.cancel_native_attachment();
+    assert!(env.view.activate_plugin_page(PageIntent::Focus));
+    let click = tokio::time::timeout(wait, requests.recv()).await;
+    assert_eq!(click.unwrap(), Some((false, true)));
+
+    // Opening the row while the click's answer is out waits for it, then may start the program.
+    assert!(env.view.activate_plugin_page(PageIntent::Live));
+    let opened = tokio::time::timeout(wait, async {
+        loop {
+            env.view.take_plugin_page();
+            if let Ok(request) = requests.try_recv() {
+                break request;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    });
+    assert_eq!(opened.await.unwrap(), (false, false));
     server.abort();
+}
+
+/// An opening may start the program again after a click was refused; what was typed for the old
+/// one must not reach the new one.
+#[tokio::test]
+#[serial]
+async fn what_was_typed_after_a_click_reaches_only_the_program_that_ran_then() {
+    require_tmux!();
+    let pane = running_program();
+    let running = crate::plugin::page_terminal::input_pane(pane.name()).unwrap();
+    let cases = [
+        ("refused", None, ""),
+        ("another program", Some(pane_running(1)), ""),
+        ("the same program", Some(running.clone()), "qz"),
+    ];
+    for (name, first, typed) in cases {
+        let mut env = env_with_rows();
+        // Nothing listens there; the test answers instead.
+        let client = crate::daemon::DaemonClient::new("http://127.0.0.1:1", None).unwrap();
+        env.view.session_feed.connect_for_test(client);
+        env.view.refresh_projection_presentation();
+        select_row(&mut env, "Desks");
+        let view = &mut env.view;
+        let answer = |view: &mut HomeView, input_pane: Option<LegacyToolObservation>| {
+            let (answer, result) = tokio::sync::oneshot::channel();
+            let opened = input_pane.map(|input_pane| PreparedTerminal {
+                tmux_name: pane.name().to_owned(),
+                recovery: None,
+                input_pane: Some(input_pane),
+            });
+            assert!(answer.send(opened.ok_or("ended".to_owned())).is_ok());
+            view.pending_plugin_page
+                .as_mut()
+                .unwrap()
+                .preparation
+                .result = result;
+            assert!(view.take_plugin_page().is_some());
+        };
+
+        assert!(view.activate_plugin_page(PageIntent::Focus), "{name}");
+        view.held_input = Some(Default::default());
+        assert!(view.hold_key(key(KeyCode::Char('q'))), "{name}");
+        assert!(view.activate_plugin_page(PageIntent::Live), "{name}");
+        answer(view, first);
+        assert!(view.info_dialog.is_none(), "{name}");
+        assert!(view.hold_key(key(KeyCode::Char('z'))), "{name}");
+        answer(view, Some(running.clone()));
+        assert!(view.live_send.is_some(), "{name}");
+        assert_eq!(held_text(view), typed, "{name}");
+    }
 }
 
 #[test]

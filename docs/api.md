@@ -471,7 +471,10 @@ The option changes which events are sent, not the cursors. A failure keeps its o
 
 `POST /api/plugins/{id}/pages/{page_id}/terminal` opens the [terminal view](plugin-api.md#terminal-view)
 of a plugin's page. The body is `{}` or `{"size": {"cols": 120, "rows": 40}}`; the answer is
-`{"tmux_session": "…", "status": "created"}`, or `"exists"` when it still runs. Errors, as
+`{"tmux_session": "…", "status": "created"}`, or `"exists"` when it still runs. With
+`"only_if_running": true` it starts nothing and answers 409 `session_not_running` when the program has
+ended; `/ensure`, `/terminal`, `/container-terminal` and `/tools/ensure` of a session take the same
+field. Errors, as
 `AoE-Error-Code` too: 403 `local_owner_required` for any caller but the Daemon's owner on its Unix
 socket, 403 `read_only` and `cityhall_mode`, 404 `plugin_terminal_not_found`, 409 `plugin_inactive` when the
 plugin is off or not approved, and 500 `terminal_failed`.

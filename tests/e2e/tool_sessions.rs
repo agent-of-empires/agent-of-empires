@@ -594,6 +594,7 @@ async fn native_auxiliary_ensure_uses_fresh_context_and_refuses_purge() {
                 tool_name: "..".into(),
                 size: None,
                 adoption: None,
+                only_if_running: false,
             },
             &epoch,
         )
@@ -627,6 +628,7 @@ async fn native_auxiliary_ensure_uses_fresh_context_and_refuses_purge() {
                 tool_name: "..".into(),
                 size: None,
                 adoption: None,
+                only_if_running: false,
             },
             &epoch,
         )
@@ -695,6 +697,7 @@ async fn native_auxiliary_ensure_uses_fresh_context_and_refuses_purge() {
                 tool_name: "..".into(),
                 size: None,
                 adoption: None,
+                only_if_running: false,
             },
             &epoch,
         )
