@@ -536,7 +536,7 @@ describe("installFetchErrorToasts", () => {
       const onLogin = listen(mod.LOGIN_REQUIRED_EVENT);
       const old = read();
       await vi.advanceTimersByTimeAsync(100);
-      mod.resetTokenExpired(); // signed out and in again
+      mod.noteSignIn();
       await vi.advanceTimersByTimeAsync(READ_RETRY_PAUSE_MS);
       expect((await old).status).toBe(401);
       expect(onLogin).not.toHaveBeenCalled();

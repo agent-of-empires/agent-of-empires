@@ -229,9 +229,14 @@ function isPageLifecycleNetworkGlitch(): boolean {
 
 let signIns = 0;
 
+/** A new login session began: a refusal of a read sent before it no longer counts, and the dedupe is re-armed. */
+export function noteSignIn(): void {
+  signIns += 1;
+  resetTokenExpired();
+}
+
 /** Re-arm the dedupe after re-authentication. */
 export function resetTokenExpired(): void {
-  signIns += 1;
   tokenExpiredDispatched = false;
   loginRequiredDispatched = false;
 }

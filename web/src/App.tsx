@@ -353,7 +353,7 @@ import { ClockStrip } from "./components/ClockStrip";
 import { clearErrors } from "./lib/errorLog";
 import { LoginPage } from "./components/LoginPage";
 import { TokenEntryPage } from "./components/TokenEntryPage";
-import { LOGIN_REQUIRED_EVENT, TOKEN_EXPIRED_EVENT, resetTokenExpired } from "./lib/fetchInterceptor";
+import { LOGIN_REQUIRED_EVENT, TOKEN_EXPIRED_EVENT, noteSignIn, resetTokenExpired } from "./lib/fetchInterceptor";
 import { TipsModal } from "./components/TipsModal";
 import { useTips, shouldAutoPopTips } from "./hooks/useTips";
 import type { CommandAction } from "./components/command-palette/types";
@@ -464,7 +464,7 @@ export default function App() {
     clearErrors();
     setLoginAuthenticated(true);
     // Before the first read of the new login, so that its own rejection counts.
-    resetTokenExpired();
+    noteSignIn();
     // First point at which settings are readable on a login-walled server.
     void refreshAppSettings();
   };
