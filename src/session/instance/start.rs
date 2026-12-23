@@ -1872,6 +1872,59 @@ mod tests {
         assert_eq!(inst.minted_launch.unwrap().launch_id, "launch-1");
     }
 
+    /// A manifest update that moves pane capture to the sandbox stops a host launch from minting,
+    /// so the host keeps resuming the reported id.
+    #[test]
+    #[serial_test::serial]
+    fn a_reported_absent_id_keeps_resuming_when_the_host_context_stops_minting() {
+        use crate::plugin::host_api::tests::{
+            install_capture_plugin_at, install_plugin_manifest, report, seed_reserved, state,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir_at(tmp.path());
+        let _path = crate::session::test_support::install_login_shell_path_command(
+            tmp.path(),
+            "capture-helper",
+            "#!/bin/sh\nexit 1\n",
+        );
+        install_capture_plugin_at("acme.capture", "capture-helper", 74);
+        let state = state(tmp.path());
+        let id = seed_reserved(
+            tmp.path(),
+            "capture-helper",
+            crate::session::Status::Stopped,
+        );
+        report(&state, &id, "launch-1", false).unwrap();
+        let path = crate::plugin::plugins_dir()
+            .unwrap()
+            .join("acme.capture/aoe-plugin.toml");
+        let sandbox_only = std::fs::read_to_string(path)
+            .unwrap()
+            .replace("host = \"pane_scoped\"", "host = \"unsupported\"")
+            .replace("sandbox = \"unsupported\"", "sandbox = \"pane_scoped\"");
+        install_plugin_manifest("acme.capture", &sandbox_only);
+        let storage = crate::session::Storage::new_unwatched("default").unwrap();
+        let mut inst = storage
+            .load()
+            .unwrap()
+            .into_iter()
+            .find(|i| i.id == id)
+            .unwrap();
+
+        let mut prepared = inst
+            .prepare_launch_command(inst.conversation_state())
+            .unwrap();
+        let command = prepared.command.clone().unwrap();
+        assert!(
+            prepared.is_existing && command.contains("--resume minted"),
+            "{command}"
+        );
+        inst.apply_prepared_launch_state(&mut prepared, None);
+        assert!(inst.unwritten_pin.is_some());
+        assert_eq!(inst.minted_launch.unwrap().launch_id, "launch-1");
+    }
+
     /// A launch replaces the process whose hooks wrote `status`, so that value must not be served
     /// as the new process's, while the Session's other sidecars outlive it.
     #[test]

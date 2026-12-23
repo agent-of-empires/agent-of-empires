@@ -519,13 +519,15 @@ impl DeclaredAgent {
         self.plugin_id() == plugin && self.contribution().session_id.is_some()
     }
 
-    /// Whether the declaration mints the conversation id itself on a fresh launch.
-    pub(crate) fn preassigns(&self) -> bool {
-        self.contribution()
-            .launch
-            .as_ref()
-            .and_then(|launch| launch.capture.as_ref())
-            .is_some_and(|capture| capture.preassign)
+    /// Whether the declaration mints the conversation id itself on a fresh launch in this context.
+    pub(crate) fn preassigns_in(&self, sandboxed: bool) -> bool {
+        self.with_definition(|definition| {
+            definition
+                .session_support
+                .and_then(|support| support.capture)
+                .is_some_and(|capture| capture.preassigns_in(sandboxed))
+        })
+        .unwrap_or(false)
     }
 
     pub fn contribution(&self) -> &aoe_plugin_api::agent_integration::AgentIntegrationContribution {

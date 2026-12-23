@@ -752,7 +752,7 @@ fn session_capture_exists(
             "this plugin does not own session-id capture for the session's tool",
         ));
     };
-    if !declared.preassigns() {
+    if !declared.preassigns_in(instance.is_sandboxed()) {
         return Ok(json!({ "applied": false, "reason": "unbound" }));
     }
     // A start holds this lock while it reloads the row, before it reserves; a write now would
@@ -2937,8 +2937,8 @@ method = "{tool}.session_id"
             .replace("preassign = true", "preassign = false");
         install_plugin_manifest("acme.capture", &resume_only);
 
-        assert!(old.owns_capture("acme.capture") && old.preassigns());
+        assert!(old.owns_capture("acme.capture") && old.preassigns_in(false));
         let fresh = row(&id).declared_agent().unwrap();
-        assert!(fresh.owns_capture("acme.capture") && !fresh.preassigns());
+        assert!(fresh.owns_capture("acme.capture") && !fresh.preassigns_in(false));
     }
 }

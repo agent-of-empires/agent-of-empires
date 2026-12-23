@@ -238,7 +238,7 @@ impl Instance {
             // the launch's own declaration must still preassign, else the id resumes with its only flag.
             let preassigns = execution.is_some_and(|execution| {
                 matches!(&execution.agent, super::execution::NativeAgent::Declared(declared)
-                    if declared.preassigns())
+                    if declared.preassigns_in(execution.inputs.container.is_some()))
             });
             let reported_unwritten = preassigns
                 && self.unwritten_pin.as_ref().is_some_and(|pin| {
@@ -349,12 +349,7 @@ impl Instance {
             | crate::agents::SessionCaptureBackend::Pi => mint_fresh_id(&self.project_path),
             _ if execution.is_some_and(|execution| {
                 execution.agent.capture_spec().is_some_and(|capture| {
-                    let context = if execution.inputs.container.is_some() {
-                        capture.sandbox
-                    } else {
-                        capture.host
-                    };
-                    capture.preassign && context == crate::agents::SessionCaptureContext::PaneScoped
+                    capture.preassigns_in(execution.inputs.container.is_some())
                 })
             }) =>
             {
