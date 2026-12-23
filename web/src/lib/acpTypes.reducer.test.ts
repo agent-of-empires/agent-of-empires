@@ -454,6 +454,24 @@ describe("mergeServerRows / repeated tool_start", () => {
     const merged = mergePrependedActivity([start("advisor", true)], [start("tool call")]);
     expect(merged[0]!.tool!.output_redacted).toBe(true);
   });
+
+  it.each<[boolean | undefined, boolean | undefined, boolean | undefined]>([
+    [false, true, false],
+    [true, false, true],
+    [undefined, true, true],
+  ])("a real newer start marker %s beats the older page's %s", (newer, older, want) => {
+    const at = "2026-05-12T00:00:00Z";
+    const start = (output_redacted?: boolean) => ({
+      id: "start-a",
+      kind: "tool_start" as const,
+      text: "advisor",
+      toolCallId: "a",
+      at,
+      tool: { id: "a", name: "advisor", kind: "other", args_preview: "{}", started_at: at, output_redacted },
+    });
+    const merged = mergePrependedActivity([start(older)], [start(newer)]);
+    expect(merged[0]!.tool!.output_redacted).toBe(want);
+  });
 });
 
 describe("operation failure evidence", () => {

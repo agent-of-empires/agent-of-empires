@@ -3262,6 +3262,25 @@ mod tests {
         assert_eq!(rows[1].at, at(100));
     }
 
+    #[test]
+    fn a_real_newer_start_marker_beats_the_older_pages() {
+        for (newer, older, want) in [
+            (Some(false), Some(true), Some(false)),
+            (Some(true), Some(false), Some(true)),
+            (None, Some(true), Some(true)),
+        ] {
+            let real = |secs, marker| {
+                let mut t = tool("t", "Bash");
+                t.started_at = at(secs);
+                t.output_redacted = marker;
+                started(t)
+            };
+            let mut rows = page([(3, real(200, newer))]);
+            prepend_transcript_rows(&mut rows, page([(2, real(100, older))]));
+            assert_eq!(tool_of_rows(&rows, "start-t").output_redacted, want);
+        }
+    }
+
     fn tool_of_rows<'a>(rows: &'a [TranscriptRow], id: &str) -> &'a ToolCall {
         rows.iter()
             .find(|r| r.id == id)
