@@ -2563,9 +2563,10 @@ if sys.argv[1:] == ['--help']: print('--auto --session'); sys.exit(0)
 if sys.argv[1:] == ['--version']: print('2.0.24+31bdd8e'); sys.exit(0)
 if sys.argv[1] == 'serve':
     server = socket.socket()
-    server.bind(('127.0.0.1', int(sys.argv[sys.argv.index('--port') + 1])))
+    server.bind(('127.0.0.1', 0))
     server.listen()
     server.settimeout(15)
+    print(f'server listening on http://127.0.0.1:{{server.getsockname()[1]}}', flush=True)
     while True:
         stream, _ = server.accept()
         with stream:
