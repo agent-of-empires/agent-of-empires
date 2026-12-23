@@ -152,6 +152,34 @@ fn parse_prime_agent_launch_options(words: &[String]) -> Option<PrimeAgentLaunch
     Some(options)
 }
 
+pub(super) fn validate_prime_takeover_namespace(
+    command: &super::launch_command::ParsedLaunchCommand,
+    launch_env: &[(&str, &str)],
+) -> anyhow::Result<()> {
+    // Native resume does not reload the plugin declaration.
+    let changes_paths = parse_prime_agent_launch_options(&command.words)
+        .is_some_and(|options| options.cwd.is_some() || options.session_dir.is_some())
+        || command
+            .assignments
+            .iter()
+            .map(|(key, _)| key.as_str())
+            .chain(launch_env.iter().map(|(key, _)| *key))
+            .any(|key| {
+                matches!(
+                    key,
+                    "HOME"
+                        | "PRIME_AGENT_CODING_AGENT_DIR"
+                        | "PRIME_AGENT_SESSION_DIR"
+                        | "PRIME_AGENT_CODING_AGENT_SESSION_DIR"
+                )
+            });
+    anyhow::ensure!(
+        !changes_paths,
+        "a Prime host Terminal takeover cannot override the native conversation directory"
+    );
+    Ok(())
+}
+
 fn resolve_prime_agent_path(value: &str, cwd: &Path, home: &Path) -> PathBuf {
     let expanded = match value.strip_prefix('~') {
         Some("") => home.to_path_buf(),
@@ -233,12 +261,25 @@ impl Instance {
         &self,
         selected_command: Option<&str>,
     ) -> Option<PrimeAgentLaunchOptions> {
-        let parsed = parse_launch_command(&self.tool_command_from(selected_command))?;
-        let mut words = parsed.words;
+        self.prime_agent_arguments_from(selected_command)
+            .filter(|options| {
+                !options.no_session
+                    && !matches!(options.mode.as_deref(), Some("daemon" | "rpc" | "acp"))
+            })
+    }
+
+    fn prime_agent_arguments_from(
+        &self,
+        selected_command: Option<&str>,
+    ) -> Option<PrimeAgentLaunchOptions> {
+        let mut words = parse_launch_command(&self.tool_command_from(selected_command))?.words;
         words.extend(shell_words::split(&self.extra_args).ok()?);
-        let options = parse_prime_agent_launch_options(&words)?;
-        (!options.no_session && !matches!(options.mode.as_deref(), Some("daemon" | "rpc" | "acp")))
-            .then_some(options)
+        parse_prime_agent_launch_options(&words)
+    }
+
+    pub(super) fn prime_agent_requests_no_session(&self) -> bool {
+        self.prime_agent_arguments_from(None)
+            .is_some_and(|options| options.no_session)
     }
 
     pub(super) fn prime_agent_capture_plan_in(

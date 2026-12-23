@@ -2156,13 +2156,22 @@ impl Instance {
     }
 
     pub(super) fn resolve_host_terminal_takeover(&self) -> Result<Option<NativeExecution>> {
-        if crate::plugin::bundled_agents::host_terminal_provider(&self.tool).is_none()
-            || self.is_sandboxed()
+        let Some(provider) = crate::plugin::bundled_agents::host_terminal_provider(&self.tool)
+        else {
+            return Ok(None);
+        };
+        let owned = self
+            .launch_declaration
+            .as_ref()
+            .is_some_and(|owner| owner.plugin == provider);
+        let target = self.conversation_target();
+        if self.is_sandboxed()
             || self.is_structured()
-            || self.capture_started_at.is_some()
+            || (self.capture_started_at.is_some() && !owned)
             || !self.command.is_empty()
             || !self.detect_as.is_empty()
-            || self.conversation_target().is_some()
+            || (target.is_some()
+                && (!owned || !matches!(self.resume_intent, ResumeIntent::Default)))
             || self.terminal_handoff.is_some()
         {
             return Ok(None);
@@ -2173,6 +2182,9 @@ impl Instance {
         ) else {
             return Ok(None);
         };
+        if self.prime_agent_requests_no_session() {
+            return Ok(None);
+        }
         let config = crate::session::config::repo_config::resolve_config_with_repo(
             &self.effective_profile(),
             self.repo_config_path(),
@@ -2189,7 +2201,19 @@ impl Instance {
         }) {
             return Ok(None);
         }
-        let selected = declared.contribution().command.as_deref();
+        let entry = declared.contribution();
+        let launch = entry
+            .launch
+            .as_ref()
+            .expect("selected host Terminal declaration");
+        anyhow::ensure!(
+            entry.detection.is_none()
+                && launch.ready_markers.is_empty()
+                && launch.blocked_markers.is_empty()
+                && launch.send_keys_enter_delay_ms.is_none(),
+            "a Prime host Terminal takeover cannot replace native pane detection or input readiness"
+        );
+        let selected = entry.command.as_deref();
         let execution = declared
             .with_definition(|agent| {
                 anyhow::ensure!(
@@ -2197,7 +2221,7 @@ impl Instance {
                     "a host Terminal takeover requires its declared direct executable"
                 );
                 self.resolve_native_execution_for(
-                    None,
+                    target,
                     &config,
                     agent,
                     NativeAgent::Declared(declared.clone()),
@@ -2225,6 +2249,9 @@ impl Instance {
         let parsed =
             super::launch_command::parse_launch_command(&self.tool_command_from(selected_command))
                 .context("native program is missing")?;
+        if selected_command.is_some() {
+            super::prime_capture::validate_prime_takeover_namespace(&parsed, agent.launch_env)?;
+        }
         inputs.environment.extend(parsed.assignments);
         anyhow::ensure!(
             inputs.container.as_ref().is_none_or(|container| {

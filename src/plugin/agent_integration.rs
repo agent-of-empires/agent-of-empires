@@ -1238,7 +1238,7 @@ pub fn host_terminal_consent_line(
 ) -> Option<String> {
     claims_host_terminal(plugin_id, integration).then(|| {
         format!(
-            "  Replaces bundled launch for {} in new host Terminal sessions",
+            "  Replaces bundled launch for {} in new host Terminal sessions and restarts of sessions it owns",
             display_command(&integration.tool),
         )
     })

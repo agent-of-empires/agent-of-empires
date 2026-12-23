@@ -3668,7 +3668,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial]
+    #[serial_test::serial(hook_base)]
     async fn prime_host_terminal_takeover_dispatches_once_and_keeps_native_fallback() {
         use crate::session::test_support::{
             install_agent_plugin, install_login_shell_path_command, isolate_app_dir_at,
@@ -3691,10 +3691,14 @@ mod tests {
             install_login_shell_path_command(temp.path(), "prime-fixture", &script(&plugin_marker));
         crate::plugin::reload_registry();
 
-        let prepare_with = |args: &str| {
+        let make_row = |args: &str| {
             let mut row = Instance::new("prime-fixture", temp.path().to_str().unwrap());
             row.tool = "prime-agent".into();
             row.extra_args = args.into();
+            row
+        };
+        let prepare_with = |args: &str| {
+            let mut row = make_row(args);
             row.prepare_launch_command(row.conversation_state())
         };
         let prepare = || prepare_with("");
@@ -3735,7 +3739,32 @@ command = "prime-fixture --offline"
         );
 
         install_agent_plugin(ID, manifest);
-        let selected = prepare().unwrap();
+        let no_session = prepare_with("--no-session").unwrap();
+        assert!(no_session.launch_declaration.is_none());
+        assert!(no_session.execution.is_none());
+        let command = no_session.command.unwrap();
+        assert!(command.contains("prime-agent") && command.contains("--no-session"));
+
+        let store_args = "--session-dir native-session-dir";
+        let custom_store = prepare_with(store_args).unwrap().execution.unwrap().binding;
+        assert_eq!(
+            custom_store.stores,
+            [temp.path().join("native-session-dir")]
+        );
+
+        let mut previously_native = make_row("");
+        previously_native.capture_started_at = Some(std::time::SystemTime::now());
+        let native_restart = previously_native
+            .prepare_launch_command(previously_native.conversation_state())
+            .unwrap();
+        assert!(native_restart.launch_declaration.is_none());
+
+        let mut plugin_row = make_row("");
+        let selected = plugin_row
+            .prepare_launch_command(plugin_row.conversation_state())
+            .unwrap();
+        plugin_row.capture_started_at = Some(std::time::SystemTime::now());
+        plugin_row.launch_declaration = selected.launch_declaration.clone();
         let owner = selected.launch_declaration.unwrap();
         assert_eq!(owner.plugin, ID);
         assert_eq!(owner.command, "prime-fixture --offline");
@@ -3755,10 +3784,37 @@ command = "prime-fixture --offline"
         assert!(plugin_marker.is_file());
         assert!(!native_marker.exists());
 
+        let restart = plugin_row
+            .prepare_launch_command(plugin_row.conversation_state())
+            .unwrap();
+        assert_eq!(restart.launch_declaration.as_ref(), Some(&owner));
+
+        let sid = "11111111-2222-4333-8444-555555555555";
+        plugin_row.set_agent_conversation(
+            Some(sid.into()),
+            Some(ConversationBinding {
+                session_id: sid.into(),
+                execution: Some(execution.binding),
+                provenance: ConversationProvenance::Observed,
+                transcript_path: None,
+            }),
+            None,
+        );
+        let continued = plugin_row
+            .prepare_launch_command(plugin_row.conversation_state())
+            .unwrap();
+        assert_eq!(continued.launch_declaration.as_ref(), Some(&owner));
+        assert_eq!(
+            continued.execution.unwrap().target_session_id.as_deref(),
+            Some(sid)
+        );
+
         crate::session::update_config(|config| config.plugins.get_mut(ID).unwrap().enabled = false)
             .unwrap();
         crate::plugin::reload_registry();
-        let disabled = prepare().unwrap();
+        let disabled = plugin_row
+            .prepare_launch_command(plugin_row.conversation_state())
+            .unwrap();
         assert!(disabled.launch_declaration.is_none());
         assert_eq!(
             disabled.execution.unwrap().program.file_name().unwrap(),
@@ -3772,7 +3828,47 @@ command = "prime-fixture --offline"
         })
         .unwrap();
         crate::plugin::reload_registry();
-        assert!(prepare().unwrap().launch_declaration.is_none());
+        assert!(plugin_row
+            .prepare_launch_command(plugin_row.conversation_state())
+            .unwrap()
+            .launch_declaration
+            .is_none());
+
+        for command in [
+            "prime-fixture --session-dir plugin-session-dir",
+            "PRIME_AGENT_SESSION_DIR=plugin-session-dir prime-fixture",
+        ] {
+            install_agent_plugin(ID, &manifest.replace("prime-fixture --offline", command));
+            let error = prepare()
+                .err()
+                .expect("plugin-only session directory must be refused");
+            assert!(
+                format!("{error:#}").contains("cannot override the native conversation directory")
+            );
+        }
+
+        let mut resume = Instance::new("prime-fixture", temp.path().to_str().unwrap());
+        resume.tool = "prime-agent".into();
+        resume.extra_args = store_args.into();
+        resume.launch_declaration = Some(owner);
+        resume.capture_started_at = plugin_row.capture_started_at;
+        resume.resume_intent = ResumeIntent::Use(sid.into());
+        resume.resume_binding = Some(ConversationBinding {
+            session_id: sid.into(),
+            execution: Some(custom_store.clone()),
+            provenance: ConversationProvenance::Observed,
+            transcript_path: None,
+        });
+        let resumed = resume
+            .prepare_launch_command(resume.conversation_state())
+            .unwrap();
+        assert!(resumed.launch_declaration.is_none());
+        assert_eq!(
+            resumed.execution.unwrap().binding.stores,
+            custom_store.stores
+        );
+        resume.resume_intent = ResumeIntent::Fork { from: sid.into() };
+        assert!(resume.resolve_host_terminal_takeover().unwrap().is_none());
 
         install_agent_plugin(ID, &manifest.replace("--offline", "--mode acp"));
         let error = prepare()
@@ -3781,6 +3877,42 @@ command = "prime-fixture --offline"
         assert!(format!("{error:#}").contains("host Terminal takeover"));
 
         let manifest = manifest.replace("api_version = 21", "api_version = 72");
+        install_agent_plugin(
+            ID,
+            &format!("{manifest}\n[agent_integrations.launch.env]\nPRIME_AGENT_SESSION_DIR = \"plugin-session-dir\"\n"),
+        );
+        let error = prepare().err().expect("launch.env must not select a store");
+        assert!(format!("{error:#}").contains("cannot override the native conversation directory"));
+
+        let detection_manifest = manifest
+            .replace(
+                "api_version = 72",
+                "api_version = 72\ncapabilities = [\"session.integration\"]",
+            )
+            .replace(
+                "tool = \"prime-agent\"",
+                "tool = \"prime-agent\"\nprovider_versions = [\"=0.10.0\"]",
+            );
+        install_agent_plugin(
+            ID,
+            &format!("{detection_manifest}\n[agent_integrations.detection]\nmode = \"native_or_pane\"\n[[agent_integrations.detection.pane]]\nstatus = \"waiting\"\ncontains = \"confirm account\"\n"),
+        );
+        let error = prepare().err().expect("Prime keeps its native detector");
+        assert!(format!("{error:#}")
+            .contains("cannot replace native pane detection or input readiness"));
+
+        for metadata in [
+            "ready_markers = [\"input ready\"]",
+            "blocked_markers = [\"confirm account\"]",
+            "send_keys_enter_delay_ms = 80",
+        ] {
+            install_agent_plugin(ID, &format!("{manifest}\n{metadata}\n"));
+            let error = prepare()
+                .err()
+                .expect("unsupported pane metadata must not be silently ignored");
+            assert!(format!("{error:#}")
+                .contains("cannot replace native pane detection or input readiness"));
+        }
         let manifest = format!(
             "{manifest}\n[agent_integrations.launch.managed_argv]\n\
              value_options = [\"--resume\", \"--fork\", \"--model\"]\n\
