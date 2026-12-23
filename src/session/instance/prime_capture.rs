@@ -114,6 +114,10 @@ pub(super) struct PrimeAgentLaunchOptions {
 }
 
 impl PrimeAgentLaunchOptions {
+    fn supports_managed_launch(&self) -> bool {
+        !self.no_session && !matches!(self.mode.as_deref(), Some("daemon" | "rpc" | "acp"))
+    }
+
     pub(super) fn is_print(&self) -> bool {
         self.print || self.mode.as_deref() == Some("json")
     }
@@ -262,10 +266,7 @@ impl Instance {
         selected_command: Option<&str>,
     ) -> Option<PrimeAgentLaunchOptions> {
         self.prime_agent_arguments_from(selected_command)
-            .filter(|options| {
-                !options.no_session
-                    && !matches!(options.mode.as_deref(), Some("daemon" | "rpc" | "acp"))
-            })
+            .filter(PrimeAgentLaunchOptions::supports_managed_launch)
     }
 
     fn prime_agent_arguments_from(
@@ -277,9 +278,9 @@ impl Instance {
         parse_prime_agent_launch_options(&words)
     }
 
-    pub(super) fn prime_agent_requests_no_session(&self) -> bool {
+    pub(super) fn prime_agent_requests_unmanaged_launch(&self) -> bool {
         self.prime_agent_arguments_from(None)
-            .is_some_and(|options| options.no_session)
+            .is_some_and(|options| !options.supports_managed_launch())
     }
 
     pub(super) fn prime_agent_capture_plan_in(

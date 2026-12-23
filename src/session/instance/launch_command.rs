@@ -3739,11 +3739,16 @@ command = "prime-fixture --offline"
         );
 
         install_agent_plugin(ID, manifest);
-        let no_session = prepare_with("--no-session").unwrap();
-        assert!(no_session.launch_declaration.is_none());
-        assert!(no_session.execution.is_none());
-        let command = no_session.command.unwrap();
-        assert!(command.contains("prime-agent") && command.contains("--no-session"));
+        for args in ["--no-session", "--mode rpc", "--mode daemon", "--mode acp"] {
+            let unmanaged = prepare_with(args).unwrap();
+            assert!(unmanaged.launch_declaration.is_none(), "{args}");
+            assert!(unmanaged.execution.is_none(), "{args}");
+            let command = unmanaged.command.unwrap();
+            assert!(
+                command.contains("prime-agent") && command.contains(args),
+                "{command}"
+            );
+        }
 
         let store_args = "--session-dir .prime/agent/native-session-dir";
         let custom_store = prepare_with(store_args).unwrap().execution.unwrap().binding;
@@ -3924,13 +3929,18 @@ command = "prime-fixture --offline"
         }
         let manifest = format!(
             "{manifest}\n[agent_integrations.launch.managed_argv]\n\
-             value_options = [\"--resume\", \"--fork\", \"--model\"]\n\
+             value_options = [\"--resume\", \"--fork\", \"--model\", \"--plugin-option\"]\n\
              switches = [\"--offline\"]\n"
         );
         install_agent_plugin(ID, &manifest);
         let ordinary = prepare_with("--model test-model").unwrap();
         assert_eq!(ordinary.launch_declaration.unwrap().plugin, ID);
         assert!(ordinary.command.unwrap().contains("--model test-model"));
+        let error = prepare_with("--plugin-option value")
+            .err()
+            .expect("plugin-only saved arguments must be refused");
+        assert!(format!("{error:#}")
+            .contains("saved launch arguments must remain usable by native Prime"));
         for flag in ["--resume", "--fork"] {
             let error = prepare_with(&format!("{flag} prior-id"))
                 .err()

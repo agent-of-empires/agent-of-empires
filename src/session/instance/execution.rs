@@ -2182,7 +2182,7 @@ impl Instance {
         ) else {
             return Ok(None);
         };
-        if self.prime_agent_requests_no_session() {
+        if self.prime_agent_requests_unmanaged_launch() {
             return Ok(None);
         }
         let config = crate::session::config::repo_config::resolve_config_with_repo(
@@ -2213,6 +2213,11 @@ impl Instance {
                 && launch.send_keys_enter_delay_ms.is_none(),
             "a Prime host Terminal takeover cannot replace native pane detection or input readiness"
         );
+        if launch.managed_argv.is_some() && !self.extra_args.is_empty() {
+            let native = crate::agents::get_agent(&self.tool).expect("host Terminal fallback");
+            self.managed_user_argv(native)
+                .context("saved launch arguments must remain usable by native Prime")?;
+        }
         let selected = entry.command.as_deref();
         let execution = declared
             .with_definition(|agent| {
