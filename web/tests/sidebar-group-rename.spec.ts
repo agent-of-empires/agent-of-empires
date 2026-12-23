@@ -54,6 +54,22 @@ test("right-click renames a Group, keeping its parent", async ({ page }) => {
   await renameTo(page, "app");
   expect(renames).toEqual(RENAMED);
   await expect(header).toContainText("team / app");
+  // The renamed header takes focus once the refresh mounts it.
+  await expect(header.getByRole("button", { expanded: true })).toBeFocused();
+});
+
+test("Tab out of an unchanged name leaves focus where Tab sent it", async ({ page }) => {
+  await serve(page);
+  await page.goto("/");
+  const header = page.getByTestId("sidebar-group-header");
+  await header.click({ button: "right" });
+  await page.getByTestId("sidebar-group-context-menu-rename").click();
+  const field = page.getByRole("textbox", { name: "Group name" });
+  await expect(field).toBeFocused();
+  await field.press("Tab");
+  await expect(field).toHaveCount(0);
+  await expect(header.getByRole("button", { expanded: true })).not.toBeFocused();
+  expect(await page.evaluate(() => document.activeElement !== document.body)).toBe(true);
 });
 
 test.describe("on a phone", () => {

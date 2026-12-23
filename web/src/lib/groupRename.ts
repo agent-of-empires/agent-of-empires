@@ -1,6 +1,6 @@
 // Renaming a sidebar Group, in every profile it spans as Hide does.
 
-import { renameGroup, type GroupWriteResult } from "./api";
+import { fetchSessions, renameGroup, type GroupWriteResult } from "./api";
 import { normalizeGroupPath } from "./sidebarGroups";
 import type { SessionResponse } from "./types";
 
@@ -31,6 +31,19 @@ export function movedPath(path: string, from: string, to: string): string | null
   return path.startsWith(`${from}/`) ? `${to}${path.slice(from.length)}` : null;
 }
 
+/** The profiles with a Session in the Group `path` or under it. */
+export function profilesUnder(sessions: readonly SessionResponse[], path: string): string[] {
+  const under = sessions.filter((s) => movedPath(normalizeGroupPath(s.group_path), path, path) !== null);
+  return [...new Set(under.map((s) => s.profile))];
+}
+
+/** How a rename moves the collapsed flags: `keepOld` while a profile still shows the old Group, `clearNew` when no
+ *  Group is at the new path, so a flag there is a gone Group's. */
+export interface GroupFlagMove {
+  keepOld: boolean;
+  clearNew: boolean;
+}
+
 /** Whether a profile has the Group `path` among these Sessions' Groups and their parents. */
 export function groupPathTaken(sessions: readonly SessionResponse[]): (profile: string, path: string) => boolean {
   const taken = new Set<string>();
@@ -42,23 +55,39 @@ export function groupPathTaken(sessions: readonly SessionResponse[]): (profile: 
 }
 
 /**
- * Renames `from` to `to` in each profile in turn; null once every one has. A name the sidebar already shows in any
- * of them is refused before anything is sent, so the Group isn't left split; a later refusal names both sides.
+ * Renames `from` to `to` in each profile in turn: `refusal` is null once every one has, and `moved` says whether any
+ * did. A name the sidebar already shows in any of them is refused before anything is sent, so the Group isn't left
+ * split; a later refusal names which profiles were renamed, not renamed and not tried.
  */
 export async function renameGroupInProfiles(
   from: string,
   to: string,
   profiles: readonly string[],
   taken: (profile: string, path: string) => boolean,
-): Promise<string | null> {
+): Promise<{ refusal: string | null; moved: boolean }> {
   const order = [...new Set(profiles)].sort();
-  if (order.some((profile) => taken(profile, to))) return NAME_TAKEN;
+  if (order.some((profile) => taken(profile, to))) return { refusal: NAME_TAKEN, moved: false };
   for (const [i, profile] of order.entries()) {
     const result = await renameGroup(profile, from, to);
     if (result.ok) continue;
+    const done = order.slice(0, i);
+    let failed = [profile];
+    // With no answer or a server error the Daemon may have committed, so its paths say whether this profile moved.
+    if (result.status === 0 || result.status >= 500) {
+      const now = await fetchSessions();
+      if (now && !profilesUnder(now.sessions, from).includes(profile)) {
+        done.push(profile);
+        failed = [];
+      }
+    }
+    const rest = order.slice(i + 1);
+    if (failed.length === 0 && rest.length === 0) return { refusal: null, moved: true };
     const reason = renameRefusal(result);
-    if (i === 0) return reason;
-    return `Renamed in ${order.slice(0, i).join(", ")}, not in ${order.slice(i).join(", ")}. ${reason}`;
+    if (done.length === 0) return { refusal: reason, moved: false };
+    const parts = [`Renamed in ${done.join(", ")}`];
+    if (failed.length) parts.push(`not in ${failed.join(", ")}`);
+    if (rest.length) parts.push(`not tried in ${rest.join(", ")}`);
+    return { refusal: `${parts.join(", ")}. ${reason}`, moved: true };
   }
-  return null;
+  return { refusal: null, moved: true };
 }

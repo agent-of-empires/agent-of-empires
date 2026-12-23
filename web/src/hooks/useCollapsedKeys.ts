@@ -1,11 +1,18 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { safeGetItem, safeKeys, safeRemoveItem, safeSetItem } from "../lib/safeStorage";
+import { flushWebUiSync } from "../lib/webUiSync";
+
+/** Whether `moveKeys` leaves the old keys, and which keys it clears first. */
+interface MoveOptions {
+  keepOld?: boolean;
+  stale?: (key: string) => boolean;
+}
 
 export interface CollapsedKeys {
   isCollapsed: (key: string) => boolean;
   toggle: (key: string) => void;
-  /** Moves each flag whose key `rename` maps to another, dropping the old key. */
-  moveKeys: (rename: (key: string) => string | null) => void;
+  /** Copies each flag whose key `rename` maps to another. */
+  moveKeys: (rename: (key: string) => string | null, opts?: MoveOptions) => void;
 }
 
 /** Collapsed flags for one sidebar level, remembered under `prefix` in local storage. */
@@ -19,19 +26,24 @@ export function useCollapsedKeys(prefix: string): CollapsedKeys {
     [stored],
   );
 
+  // A move follows a rename the Daemon already has, so it syncs at once rather than after the debounce.
+  const syncNow = useRef(false);
   const moveKeys = useCallback(
-    (rename: (key: string) => string | null) =>
+    (rename: (key: string) => string | null, { keepOld = false, stale }: MoveOptions = {}) => {
+      syncNow.current = true;
       setMap((prev) => {
         const next = { ...prev };
-        const stale = safeKeys(prefix).map((k) => k.slice(prefix.length));
-        for (const key of new Set([...Object.keys(prev), ...stale])) {
+        const keys = new Set([...Object.keys(prev), ...safeKeys(prefix).map((k) => k.slice(prefix.length))]);
+        for (const key of keys) if (stale?.(key)) next[key] = false;
+        for (const key of keys) {
           const to = rename(key);
           if (to === null || to === key) continue;
           if (prev[key] ?? stored(key)) next[to] = true;
-          next[key] = false;
+          if (!keepOld) next[key] = false;
         }
         return next;
-      }),
+      });
+    },
     [prefix, stored],
   );
 
@@ -39,6 +51,10 @@ export function useCollapsedKeys(prefix: string): CollapsedKeys {
     for (const [key, collapsed] of Object.entries(map)) {
       if (collapsed) safeSetItem(`${prefix}${key}`, "1");
       else safeRemoveItem(`${prefix}${key}`);
+    }
+    if (syncNow.current) {
+      syncNow.current = false;
+      flushWebUiSync();
     }
   }, [map, prefix]);
 

@@ -2,7 +2,7 @@ import { useCallback, useMemo } from "react";
 import type { Workspace } from "../lib/types";
 import { buildSessionGroups, type PathOrder, type SidebarGroup } from "../lib/sidebarGroups";
 import { useIdleDecayWindowMs } from "../lib/idleDecay";
-import { movedPath } from "../lib/groupRename";
+import { movedPath, type GroupFlagMove } from "../lib/groupRename";
 import { useCollapsedKeys } from "./useCollapsedKeys";
 
 export function useSessionGroups(
@@ -13,7 +13,7 @@ export function useSessionGroups(
   groups: SidebarGroup[];
   toggleGroupCollapsed: (groupId: string) => void;
   /** Keeps a renamed Group's collapsed flags, and its descendants'. */
-  moveGroupCollapsed: (from: string, to: string) => void;
+  moveGroupCollapsed: (from: string, to: string, flags?: GroupFlagMove) => void;
 } {
   const idleDecayWindowMs = useIdleDecayWindowMs();
   const { isCollapsed, toggle, moveKeys } = useCollapsedKeys("aoe-group-collapsed-");
@@ -24,7 +24,11 @@ export function useSessionGroups(
   );
 
   const moveGroupCollapsed = useCallback(
-    (from: string, to: string) => moveKeys((key) => movedPath(key, from, to)),
+    (from: string, to: string, flags?: GroupFlagMove) =>
+      moveKeys((key) => movedPath(key, from, to), {
+        keepOld: flags?.keepOld,
+        stale: flags?.clearNew === false ? undefined : (key) => movedPath(key, to, to) !== null,
+      }),
     [moveKeys],
   );
 
