@@ -449,7 +449,10 @@ describe("ApprovalCard plan viewer", () => {
       [["reject_once"], ["Deny"]],
       [["allow_once"], ["Allow"]],
       [["allow_always"], ["Always"]],
-      [["allow_once", "allow_always"], ["Allow", "Always"]],
+      [
+        ["allow_once", "allow_always"],
+        ["Allow", "Always"],
+      ],
     ] as const) {
       mount(makeApproval({ plan: PLAN, nonce: `n-${kinds.join()}`, options: kinds.map(k) }, "{}", "Ready to code?"));
       fireEvent.click(screen.getByText("View plan"));

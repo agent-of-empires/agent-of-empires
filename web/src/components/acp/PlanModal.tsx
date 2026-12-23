@@ -67,7 +67,17 @@ function useModalFocus(onClose: () => void) {
 const VIEWS = ["rendered", "raw"] as const;
 type View = (typeof VIEWS)[number];
 
-export function PlanModal({ plan, submitting, offline, canAllowOnce, canAllowAlways, canDeny, options, onDecide, onClose }: Props) {
+export function PlanModal({
+  plan,
+  submitting,
+  offline,
+  canAllowOnce,
+  canAllowAlways,
+  canDeny,
+  options,
+  onDecide,
+  onClose,
+}: Props) {
   const [view, setView] = useState<View>("rendered");
   const marker = useModalFocus(onClose);
   // A plan link opens the file viewer behind the dialog, so the modal closes
