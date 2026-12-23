@@ -169,11 +169,15 @@ fn grant_covers_files(grant: &CapabilityGrant, manifest: &PluginManifest, dir: &
     }
 }
 
+fn grant_covers_adapters(grant: &CapabilityGrant, manifest: &PluginManifest, dir: &Path) -> bool {
+    super::agent_integration::adapter_digests(dir, &manifest.agent_integrations)
+        == grant.adapter_digests
+}
+
 fn grant_covers_manifest(
     grant: &CapabilityGrant,
     manifest: &PluginManifest,
     manifest_hash: &str,
-    plugin_dir: &Path,
 ) -> bool {
     grant.manifest_hash == manifest_hash
         && grant.env_policy
@@ -185,8 +189,6 @@ fn grant_covers_manifest(
             .capabilities
             .iter()
             .all(|c| grant.capabilities.iter().any(|g| g == c.as_str()))
-        && super::agent_integration::adapter_digests(plugin_dir, &manifest.agent_integrations)
-            == grant.adapter_digests
 }
 
 fn grant_covers_takeover(grant: &CapabilityGrant, manifest: &PluginManifest) -> bool {
@@ -200,9 +202,10 @@ pub(super) fn grant_covers(
     manifest_hash: &str,
     plugin_dir: &Path,
 ) -> bool {
-    grant_covers_manifest(grant, manifest, manifest_hash, plugin_dir)
+    grant_covers_manifest(grant, manifest, manifest_hash)
         && grant_covers_takeover(grant, manifest)
         && grant_covers_files(grant, manifest, plugin_dir)
+        && grant_covers_adapters(grant, manifest, plugin_dir)
 }
 
 type FolderListing = std::sync::OnceLock<Option<Arc<PageFolder>>>;
@@ -319,10 +322,11 @@ impl PluginRegistry {
             .filter(|p| p.needs_reapproval())
             .filter(|p| {
                 let grant = config.plugins.get(p.id()).and_then(|c| c.grant.as_ref());
-                grant.zip(p.dir.as_deref()).is_some_and(|(g, dir)| {
-                    grant_covers_manifest(g, &p.manifest, &p.manifest_hash, dir)
-                        && grant_covers_takeover(g, &p.manifest)
-                })
+                p.dir.is_some()
+                    && grant.is_some_and(|g| {
+                        grant_covers_manifest(g, &p.manifest, &p.manifest_hash)
+                            && grant_covers_takeover(g, &p.manifest)
+                    })
             })
             .cloned()
             .collect();
@@ -563,9 +567,11 @@ fn load_external(
         let enabled = plugin_config.map(|p| p.enabled).unwrap_or(true);
         let prior_grant = plugin_config
             .and_then(|p| p.grant.as_ref())
-            .filter(|g| grant_covers_manifest(g, &manifest, &manifest_hash, &dir));
+            .filter(|g| grant_covers_manifest(g, &manifest, &manifest_hash));
         let granted = prior_grant.is_some_and(|g| {
-            grant_covers_takeover(g, &manifest) && grant_covers_files(g, &manifest, &dir)
+            grant_covers_takeover(g, &manifest)
+                && grant_covers_files(g, &manifest, &dir)
+                && grant_covers_adapters(g, &manifest, &dir)
         });
         if enabled
             && prior_grant.is_some()
@@ -773,8 +779,16 @@ package_dir = "adapter"
             granted_at: crate::time::Timestamp::now(),
         };
         assert!(grant_covers(&grant, &manifest, "sha256:abc", dir.path()));
+        // A grant from before adapters were approved: the load counts it as edited, not never approved.
+        let upgraded = CapabilityGrant {
+            adapter_digests: Default::default(),
+            ..grant.clone()
+        };
         std::fs::write(adapter.join("package-lock.json"), b"v2").unwrap();
-        assert!(!grant_covers(&grant, &manifest, "sha256:abc", dir.path()));
+        for stale in [&grant, &upgraded] {
+            assert!(!grant_covers(stale, &manifest, "sha256:abc", dir.path()));
+            assert!(grant_covers_manifest(stale, &manifest, "sha256:abc"));
+        }
 
         // An unreadable lock drops only that adapter, so the plugin stays approvable.
         std::fs::remove_file(adapter.join("package-lock.json")).unwrap();

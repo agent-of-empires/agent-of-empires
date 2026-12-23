@@ -978,7 +978,7 @@ mod tests {
         }
     }
 
-    /// Its proxy changed since the approval, so neither the proxy nor the bare adapter may run.
+    /// Its proxy or adapter lock changed since the approval, so neither the proxy nor the bare adapter may run.
     #[test]
     #[serial_test::serial]
     fn an_edited_refusing_takeover_does_not_fall_back_to_the_bundled_adapter() {
@@ -1028,11 +1028,26 @@ mod tests {
                 assert!(check_approved_proxy("aoe.claude", "/bin/false").is_err());
             }
 
-            std::fs::write(dir.join("bin/proxy"), "edited").unwrap();
-            crate::plugin::reload_registry();
-            for name in ["claude", "claude-code"].iter().chain(aliases) {
-                let refused = resolve(name).is_err_and(|error| error.contains("changed since"));
-                assert_eq!(refused, approved, "{name} {featured} {aliases:?}");
+            // An edited proxy, then only an adapter lock that is not the approved one.
+            for lock_only in [false, true] {
+                std::fs::write(dir.join("bin/proxy"), if lock_only { "" } else { "edited" })
+                    .unwrap();
+                if lock_only {
+                    crate::session::update_config(|config| {
+                        let plugin = config.plugins.get_mut("aoe.claude").unwrap();
+                        plugin.grant.as_mut().unwrap().adapter_digests =
+                            [("claude".into(), "sha256:stale".into())].into();
+                    })
+                    .unwrap();
+                }
+                crate::plugin::reload_registry();
+                for name in ["claude", "claude-code"].iter().chain(aliases) {
+                    let refused = resolve(name).is_err_and(|error| error.contains("changed since"));
+                    assert_eq!(
+                        refused, approved,
+                        "{name} {featured} {aliases:?} {lock_only}"
+                    );
+                }
             }
         }
     }
