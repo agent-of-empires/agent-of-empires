@@ -3266,14 +3266,28 @@ impl SessionService {
             return flush.map(|()| None);
         };
         if let Err(error) = flush {
-            return match self.pending_prompt_outcome(id) {
+            let pending = self.pending_prompt_outcome(id);
+            return match pending {
                 Some(PendingPromptOutcome::Ordinary {
                     ids,
-                    receipt: Some(receipt),
+                    receipt: Some(PromptReceipt::Delivered),
                 }) if ids.iter().any(|pid| pid == prompt_id) => {
-                    Ok(Some(PromptAdmission::Recorded(receipt)))
+                    Ok(Some(PromptAdmission::Recorded(PromptReceipt::Delivered)))
                 }
-                _ => Err(error),
+                Some(PendingPromptOutcome::Ordinary { ids, .. })
+                    if ids.iter().any(|pid| pid == prompt_id) =>
+                {
+                    Err(error)
+                }
+                _ => {
+                    let instances = self.instances.read().await;
+                    instances
+                        .iter()
+                        .find(|inst| inst.id == id)
+                        .and_then(|inst| prompt_receipt(inst, prompt_id))
+                        .map(|receipt| Some(PromptAdmission::Recorded(receipt)))
+                        .ok_or(error)
+                }
             };
         }
         Ok(self.prompt_admission(id, prompt_id).await)
@@ -3717,6 +3731,9 @@ impl SessionService {
         if self.work.shutdown.is_cancelled() {
             return;
         }
+        if self.flush_prompt_outcome(id).await.is_err() {
+            return;
+        }
 
         let (caller, queue) = {
             let instances = self.instances.read().await;
@@ -3838,7 +3855,19 @@ impl SessionService {
                     combined,
                     &attachments,
                 ) {
-                    let _ = self.clear_prompt_ids(id, &sent_ids).await;
+                    if let Err(error) = self.clear_prompt_ids(id, &sent_ids).await {
+                        tracing::warn!(target: "acp.queue", session = %id, "refused queue rows not retired: {error:?}");
+                        self.pending_prompt_outcomes
+                            .lock()
+                            .expect("pending prompt outcomes mutex poisoned")
+                            .insert(
+                                id.to_string(),
+                                PendingPromptOutcome::Ordinary {
+                                    ids: sent_ids.into(),
+                                    receipt: Some(PromptReceipt::Cleared),
+                                },
+                            );
+                    }
                 }
                 return;
             }
@@ -9231,7 +9260,7 @@ blocked_markers = ["reached the concurrent session limit"]
     }
 
     /// A refused mode keeps the queued attachment with the rejection, for Retry to reload. A
-    /// clear that fails leaves the row to be refused again, and each rejection owns its copy.
+    /// clear that fails is retried on the next drain without a second rejection.
     #[tokio::test]
     #[serial_test::serial]
     async fn a_mode_refused_queued_prompt_keeps_its_attachment() {
@@ -9282,13 +9311,70 @@ blocked_markers = ["reached the concurrent session limit"]
             })
             .collect();
         assert!(service.queued_prompts_snapshot(id).await.is_empty());
-        assert_eq!(refs.len(), 2, "{refs:?}");
-        assert_ne!(refs[0].id, refs[1].id);
+        assert_eq!(refs.len(), 1, "{refs:?}");
         for r in refs {
             let stored = service.acp_event_store.load_attachment(id, &r.id);
             assert_eq!(stored.map(|(_, data)| data), Some(blob.data.clone()));
         }
         crate::process::worker_registry::delete(id).ok();
+    }
+
+    /// Retirement of a cleared row keeps failing: neither API may report it cleared, but a
+    /// receipt that is already durable stays readable. After recovery the clear is final.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_pending_clear_is_not_replayed_while_its_retirement_fails() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let id = "session-pending-clear-replay";
+        let mut row = structured_idle_row(id, "claude");
+        row.source_profile = "default".into();
+        for prompt_id in ["a", "b"] {
+            enqueue_row(
+                &mut row,
+                prompt_id.into(),
+                "text".into(),
+                vec![],
+                None,
+                QueueSender::default(),
+            );
+        }
+        let service = persisted_queue_service(row);
+        service
+            .persist_prompt_receipts(id, &["settled".into()], Some(PromptReceipt::Delivered))
+            .await
+            .unwrap();
+        service.pending_prompt_outcomes.lock().unwrap().insert(
+            id.into(),
+            PendingPromptOutcome::Ordinary {
+                ids: vec!["a".to_string()].into(),
+                receipt: Some(PromptReceipt::Cleared),
+            },
+        );
+
+        let failed = crate::server::test_support::fail_session_writes_for_test("default");
+        for gated in [Some("a"), Some("b"), None] {
+            assert!(
+                service.check_prompt_retry(id, gated).await.is_err(),
+                "{gated:?}"
+            );
+        }
+        assert!(matches!(
+            service.check_prompt_retry(id, Some("settled")).await,
+            Ok(Some(PromptAdmission::Recorded(PromptReceipt::Delivered)))
+        ));
+        drop(failed);
+
+        assert!(matches!(
+            service.check_prompt_retry(id, Some("a")).await,
+            Ok(Some(PromptAdmission::Recorded(PromptReceipt::Cleared)))
+        ));
+        let left: Vec<_> = service
+            .queued_prompts_snapshot(id)
+            .await
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(left, ["b"]);
     }
 
     #[test]

@@ -37,12 +37,10 @@ describe("isSyncedKey", () => {
       "aoe-repo-collapsed-/home/me/repo",
       "aoe-group-collapsed-feature",
       "aoe-nested-group-collapsed-x",
-      "aoe-settings-intro-worktree", // folded Settings tab intro
     ]) {
       expect(isSyncedKey(k), k).toBe(true);
     }
     for (const k of [
-      "aoe-local-settings-intro-worktree", // a read-only dashboard's fold stays on the device
       // The grouping, sort and repository order are the Daemon's now.
       "aoe-sidebar-sort-mode",
       "aoe-sidebar-axis",

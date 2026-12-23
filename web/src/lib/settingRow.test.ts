@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { descriptor } from "../components/settings/__tests__/fixtures";
-import { restartForAll, settingTags, sharedForAll } from "./settingRow";
+import { restartForAll, settingTags, sharedForAll, type RowContext } from "./settingRow";
 
 describe("restartForAll", () => {
   const f = (field: string, extra = {}) => descriptor({ section: "s", field, label: field, ...extra });
@@ -27,20 +27,27 @@ describe("sharedForAll", () => {
 
 describe("settingTags", () => {
   const shared = { profile_overridable: false };
-  it.each([
-    ["a row that applies at once, under a Needs restart heading", {}, true, false, ["Applies now"]],
+  const acp = { section: "acp" };
+  it.each<[string, object, RowContext, string[]]>([
+    ["a row that applies at once, under a Needs restart heading", {}, { restartAbove: true }, ["Applies now"]],
+    ["a row a Profile can't change, on a Profile page", shared, { profilePage: true }, ["Same for every Profile"]],
+    ["the same row on a page without the picker", shared, {}, []],
+    ["a row a Profile can change, on a Profile page", {}, { profilePage: true }, []],
     [
-      "a row a Profile can't change, on a page with the Profile picker",
+      "a row a Profile can't change, under a heading that says so",
       shared,
-      false,
-      true,
-      ["Same for every Profile"],
+      { profilePage: true, sharedAbove: true },
+      [],
     ],
-    ["the same row on a page without the picker", shared, false, false, []],
-    ["a row a Profile can change, on a page with the picker", {}, false, true, []],
-    ["a row a Profile can't change, under a heading that says so", shared, false, true, [], true],
-  ])("%s", (_, extra, restartAbove, profilePage, want, sharedAbove = false) => {
+    ["a Structured view row under another heading", acp, { heading: "Idle" }, ["Structured view only"]],
+    ["a Structured view row under a Structured view heading", acp, { heading: "Structured view" }, []],
+    ["a dashboard row on a page with other rows", { web_only: true }, {}, ["Web dashboard only"]],
+    ["a dashboard row on an all-dashboard page", { web_only: true }, { allWeb: true }, []],
+    ["a terminal app row in the Terminal app section", { tui_only: true }, { heading: "Terminal app" }, []],
+    ["a row for two platforms", { platforms: ["macos", "linux"] }, {}, ["macOS and Linux"]],
+    ["a row for one platform", { platforms: ["linux"] }, {}, ["Linux only"]],
+  ])("%s", (_, extra, ctx, want) => {
     const d = descriptor({ section: "web", field: "f", label: "L", ...extra });
-    expect(settingTags(d, restartAbove, profilePage, sharedAbove)).toEqual(want);
+    expect(settingTags(d, ctx)).toEqual(want);
   });
 });
