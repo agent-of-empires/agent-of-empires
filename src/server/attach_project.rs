@@ -68,6 +68,14 @@ pub(crate) async fn attach_project(
     };
     let lock = state.instance_lock(id).await;
     let _guard = lock.lock().await;
+    // The conversion's Stop advances the generation a kept clear is bound to, which would
+    // drop the clear and let the restart resume the id it cleared. The caller holds the
+    // profile namespace.
+    if !super::acp_events::drain_unstored_session_changes(state, id).await {
+        return Err(AttachError::Refused(
+            crate::daemon::ApiErrorCode::SessionChangesUnsaved,
+        ));
+    }
     let profile = {
         use crate::daemon::ApiErrorCode;
         let rows = state.instances.read().await;
@@ -690,6 +698,42 @@ mod tests {
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 1, "the worker was launched once");
         support::assert_carries_workspace(seen[0].as_ref(), &inst, "attach_project::spawn_worker");
+    }
+
+    /// An attachment refuses while a clear the store refused stays off disk, and lands it
+    /// before anything else once the store recovers.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn attach_lands_a_kept_clear_before_it_converts() {
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir().unwrap();
+        let (launcher, launched) =
+            support::capturing_launcher(|config| config.stored_acp_session_id.clone());
+        let (state, id, failing) = support::refused_clear_for_test(project.path(), launcher).await;
+        let repo = project.path().join("missing-repo");
+        let attach = || attach_project(&state, &id, &repo, ExistingBranch::Refuse, true);
+
+        let refused = attach().await;
+        assert!(
+            matches!(
+                refused,
+                Err(AttachError::Refused(
+                    crate::daemon::ApiErrorCode::SessionChangesUnsaved
+                ))
+            ),
+            "{refused:?}"
+        );
+
+        drop(failing);
+        support::accept_runtime_read_cache_for_test(&state).await;
+        let passed = attach().await;
+        assert!(
+            !matches!(passed, Err(AttachError::Refused(_))),
+            "{passed:?}"
+        );
+        let disk = support::load_instances_from_disk_for_test("default");
+        assert_eq!(disk[0].acp_session_id, None);
+        assert!(launched.lock().unwrap().is_empty());
     }
 
     /// The worker restart after an attach refuses while a clear the store refused stays off

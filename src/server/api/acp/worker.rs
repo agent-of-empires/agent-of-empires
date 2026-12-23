@@ -4049,47 +4049,57 @@ mod tests {
         );
     }
 
-    /// A spawn refuses while a clear the store refused stays off disk, then lands it and starts
-    /// fresh rather than resuming the id it dropped.
+    /// A spawn or a manual restart refuses while a clear the store refused stays off disk,
+    /// then lands it and starts fresh rather than resuming the id it dropped.
     #[tokio::test]
     #[serial_test::serial]
-    async fn spawn_lands_a_kept_clear_before_it_launches() {
+    async fn launches_land_a_kept_clear_before_they_launch() {
         use crate::server::test_support as support;
-        let _home = crate::session::test_support::isolate_app_dir();
-        let project = tempfile::tempdir().unwrap();
-        let (launcher, launched) =
-            support::capturing_launcher(|config| config.stored_acp_session_id.clone());
-        let (state, id, failing) = support::refused_clear_for_test(project.path(), launcher).await;
-        let spawn = || {
-            spawn_acp(
-                State(state.clone()),
-                Path(id.clone()),
-                Ok(Json(SpawnAcpRequest {
+        for restart in [false, true] {
+            let _home = crate::session::test_support::isolate_app_dir();
+            let project = tempfile::tempdir().unwrap();
+            let (launcher, launched) =
+                support::capturing_launcher(|config| config.stored_acp_session_id.clone());
+            let (state, id, failing) =
+                support::refused_clear_for_test(project.path(), launcher).await;
+            let launch = || async {
+                let req = SpawnAcpRequest {
                     agent: None,
                     model: None,
                     additional_dirs: Vec::new(),
                     provider_env: Vec::new(),
-                })),
-            )
-        };
+                };
+                if restart {
+                    restart_acp_inner(state.clone(), id.clone(), req).await
+                } else {
+                    spawn_acp(State(state.clone()), Path(id.clone()), Ok(Json(req)))
+                        .await
+                        .into_response()
+                }
+            };
 
-        let refused = spawn().await.into_response();
-        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(
-            refused.headers()["aoe-error-code"],
-            "session_changes_unsaved"
-        );
-        assert!(launched.lock().unwrap().is_empty());
+            let refused = launch().await;
+            assert_eq!(
+                refused.status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{restart}"
+            );
+            assert_eq!(
+                refused.headers()["aoe-error-code"],
+                "session_changes_unsaved"
+            );
+            assert!(launched.lock().unwrap().is_empty(), "{restart}");
 
-        drop(failing);
-        support::accept_runtime_read_cache_for_test(&state).await;
-        spawn().await;
-        let launched = launched.lock().unwrap();
-        assert!(
-            !launched.is_empty() && launched.iter().all(Option::is_none),
-            "{launched:?}"
-        );
-        let disk = support::load_instances_from_disk_for_test("default");
-        assert_eq!(disk[0].acp_session_id, None);
+            drop(failing);
+            support::accept_runtime_read_cache_for_test(&state).await;
+            launch().await;
+            let launched = launched.lock().unwrap();
+            assert!(
+                !launched.is_empty() && launched.iter().all(Option::is_none),
+                "{restart}: {launched:?}"
+            );
+            let disk = support::load_instances_from_disk_for_test("default");
+            assert_eq!(disk[0].acp_session_id, None, "{restart}");
+        }
     }
 }
