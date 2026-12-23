@@ -760,10 +760,20 @@ impl<S: BroadcastSink> Drain<S> {
     /// The closed worker's tailer and task tracking died with it, so the
     /// sub-agents and tasks it left open will never report their end.
     fn detach_stopped_worker_work(&self) {
+        // The runner may outlive its handle, so a monitor stays for the next attach to
+        // resume or a fresh spawn to end.
+        let task_ids = self
+            .sink
+            .unresolved_background_task_launches(&self.session_id)
+            .into_iter()
+            .filter(|launch| launch.monitor.is_none())
+            .map(|launch| launch.task_id)
+            .collect();
         super::publish::detach_orphaned_background_agents_on(
             &*self.sink,
             &self.next_seqs,
             &self.session_id,
+            task_ids,
             "the worker that was tracking this sub-agent stopped; tracking stopped",
         );
     }
@@ -1512,6 +1522,7 @@ impl<S: BroadcastSink> Drain<S> {
             &*self.sink,
             &self.next_seqs,
             session_id,
+            self.sink.unresolved_background_task_ids(session_id),
             super::publish::WORKER_REPLACED_DETACH_WARNING,
         );
         info!(
@@ -3103,6 +3114,45 @@ mod tests {
         assert!(frames
             .iter()
             .any(|(_, _, event)| matches!(event, Event::AgentStartupError { .. })));
+    }
+
+    /// The runner outlives a rate-limit park, and a later attach can resume its monitor.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_rate_limit_park_keeps_the_wait_of_an_armed_monitor() {
+        let id = "s-park-monitor";
+        let (_home, _tmp) = isolate_home();
+        let (sink, store, _rx, _store_tmp) = channel_sink();
+        let sup = Supervisor::new(sink);
+        let (inbound_tx, inbound_rx) = mpsc::channel::<Event>(16);
+        let lease = sup.test_install_stdio(id).await;
+        let drain = sup.start_drain_task(id.into(), lease, inbound_rx, None, false);
+        for event in [
+            Event::MonitorArmed {
+                description: None,
+                timeout_ms: None,
+                tool_call_id: Some("call".into()),
+            },
+            Event::MonitorTaskStarted {
+                tool_call_id: "call".into(),
+                task_id: "monitor".into(),
+                timeout_ms: None,
+            },
+            Event::Stopped {
+                reason: "rate_limited".into(),
+                initiator: None,
+            },
+        ] {
+            inbound_tx.send(event).await.unwrap();
+        }
+        drop(inbound_tx);
+        tokio::time::timeout(Duration::from_secs(5), drain)
+            .await
+            .expect("the drain parks the session")
+            .unwrap();
+
+        assert!(!sup.workers.lock().await.contains_key(id));
+        assert_eq!(store.awaits_background_wake(id, 0), Some(true));
     }
 
     #[tokio::test]

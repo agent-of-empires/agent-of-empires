@@ -588,6 +588,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             &*self.sink,
             &self.next_seqs,
             session_id,
+            self.sink.unresolved_background_task_ids(session_id),
             WORKER_REPLACED_DETACH_WARNING,
         );
     }
@@ -607,9 +608,10 @@ pub(super) fn detach_orphaned_background_agents_on<S: BroadcastSink>(
     sink: &S,
     next_seqs: &SeqMap,
     session_id: &str,
+    task_ids: Vec<String>,
     warning: &str,
 ) {
-    for task_id in sink.unresolved_background_task_ids(session_id) {
+    for task_id in task_ids {
         publish_next_persisted(
             sink,
             next_seqs,

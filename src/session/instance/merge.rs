@@ -363,6 +363,8 @@ impl Instance {
         self.acp_load_session_capable = None;
         self.resume_probe_failed_sid = None;
         self.active_execution = None;
+        // The pin names a launch of the outgoing tool, which no later launch can match.
+        self.unwritten_pin = None;
         self.sandbox_launch = None;
         self.acp_effort = None;
         self.acp_model_config.clear();
@@ -1239,9 +1241,14 @@ mod tests {
         inst.agent_model = Some("claude-opus-4-7".to_string());
         inst.agent_name = Some("claude-code".to_string());
         inst.acp_mode_id = Some("plan".to_string());
+        inst.unwritten_pin = Some(super::UnwrittenPin {
+            session_id: "claude-session-123".into(),
+            launch_id: "launch-1".into(),
+        });
 
         inst.swap_tool("pi");
         assert_eq!(inst.tool, "pi");
+        assert!(inst.unwritten_pin.is_none());
         assert_eq!(
             (inst.agent_session_id.clone(), inst.acp_session_id.clone()),
             (None, None)
