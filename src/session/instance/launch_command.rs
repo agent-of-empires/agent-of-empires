@@ -3886,7 +3886,7 @@ command = "prime-agent"
             pending
                 .commit_lifecycle_launch(&storage, generation, false, None)
                 .unwrap();
-            let (rows, _) = storage.load().unwrap();
+            let rows = storage.load().unwrap();
             let stored = rows.iter().find(|row| row.id == pending.id).unwrap();
             assert!(stored.launch_declaration.is_none());
             assert!(stored.host_terminal_takeover_owner.is_none());
