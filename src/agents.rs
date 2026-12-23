@@ -165,6 +165,13 @@ pub struct SessionCaptureSpec {
 }
 
 impl SessionCaptureSpec {
+    /// Whether a fresh launch in this context mints its own id: `preassign` holds only where
+    /// the id is read from the pane.
+    pub(crate) fn preassigns_in(&self, sandboxed: bool) -> bool {
+        let context = if sandboxed { self.sandbox } else { self.host };
+        self.preassign && context == SessionCaptureContext::PaneScoped
+    }
+
     /// Whether, in `context`, the pane's conversation id is published into the AoE hook sidecar
     /// under this pane's own `AOE_INSTANCE_ID`.
     ///
