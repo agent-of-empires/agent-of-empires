@@ -489,6 +489,15 @@ export function ToolInputBlock({ rawText, omit }: { rawText: string; omit?: read
   return <PayloadBlock testId="tool-input" label="input" view={view} exact={exact} exactLanguage="json" maxRows={16} />;
 }
 
+/** Stands in for the output of a call whose real result the agent never gave the client. */
+export function WithheldReply() {
+  return (
+    <p className="px-3 py-1 text-xs md:text-meta italic text-text-muted" data-testid="tool-withheld">
+      Reply withheld by the agent
+    </p>
+  );
+}
+
 /** A tool's result: a JSON object laid out like the input, any other text as one card. */
 export function ToolOutputBlock({
   text,

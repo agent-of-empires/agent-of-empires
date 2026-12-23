@@ -327,6 +327,28 @@ describe("presentation icon", () => {
   });
 });
 
+describe("presented card output", () => {
+  // (name, tool fields, markdown elements expected, text expected, text excluded)
+  it.each<[string, Partial<ToolCall>, boolean, string, string]>([
+    ["markdown", { tool_presentation: { label: "Advisor", output_format: "markdown" } }, true, "bold", "**"],
+    ["raw", { tool_presentation: { label: "Advisor" } }, false, "**bold**", ""],
+    [
+      "withheld",
+      { output_redacted: true, tool_presentation: { label: "Advisor", output_format: "markdown" } },
+      false,
+      "Reply withheld by the agent",
+      "bold",
+    ],
+  ])("%s", (_name, fields, markdown, contains, excludes) => {
+    const tool = makeToolCall({ name: "advisor", kind: "other", args_preview: "{}", ...fields });
+    const { container, text, toggle } = renderCard(tool, makeCompletion({ text: "**bold** placeholder" }));
+    toggle();
+    expect(container.querySelector("strong") !== null).toBe(markdown);
+    expect(text()).toContain(contains);
+    if (excludes) expect(text()).not.toContain(excludes);
+  });
+});
+
 describe("ToolCard expanded bodies", () => {
   it.each<[string, ToolCall, ActivityRow | undefined, RenderOpts, string[], string[]]>([
     ["bash output", fixtures.bash, makeCompletion({ text: "hello world\n" }), {}, ["hello world"], []],

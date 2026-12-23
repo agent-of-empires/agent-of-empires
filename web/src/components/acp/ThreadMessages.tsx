@@ -474,6 +474,10 @@ function pickPrompt(args: Record<string, unknown> | undefined, argsText: string 
   return undefined;
 }
 
+function pickFlag(args: Record<string, unknown> | undefined, argsText: string | undefined, key: string): boolean {
+  return [args, argsText ? parseJsonObject(argsText) : null].some((o) => o?.[key] === true);
+}
+
 function prettifyToolName(kind: string, args?: Record<string, unknown>): string {
   for (const key of ["_aoe_title", "path", "file_path", "filePath", "command", "cmd", "query", "url"]) {
     const v = args?.[key];
@@ -508,6 +512,7 @@ function toToolItem(part: ToolPart): { tool: ToolCall; result?: ActivityRow; kin
     tool_presentation: pickToolPresentation(part.args, part.argsText),
     diffs: pickDiffs(part.args, part.argsText),
     prompt: pickPrompt(part.args, part.argsText),
+    ...(pickFlag(part.args, part.argsText, "_aoe_output_redacted") && { output_redacted: true }),
   };
   const result =
     part.result !== undefined

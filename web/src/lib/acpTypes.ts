@@ -39,6 +39,8 @@ export interface ToolCall {
   tool_presentation?: ToolPresentation | null;
   /** Structured diffs from ACP `ToolCallContent::Diff` (Codex `apply_patch`); preferred over the args shape. */
   diffs?: DiffPreview[] | null;
+  /** The agent never gave the client this call's real output; the result text is a placeholder. */
+  output_redacted?: boolean;
 }
 
 export interface ToolPresentation {
@@ -50,6 +52,8 @@ export interface ToolPresentation {
   role?: "todo_list" | "workflow";
   /** Input arguments the card leaves out of its input block. */
   omit_args?: string[];
+  /** How the card draws the call's output; absent draws the raw block. */
+  output_format?: "markdown";
   /** Built by AoE rather than sent by the agent; never replaces the agent's own header. */
   synthesized?: true;
 }
@@ -407,6 +411,7 @@ export type AcpEvent =
         /** Adopted only while the call has no parent yet. */
         parent_tool_call_id?: string | null;
         tool_presentation?: ToolPresentation | null;
+        output_redacted?: boolean;
       };
     }
   | { ApprovalRequested: { approval: Approval } }
@@ -1161,6 +1166,8 @@ export interface TranscriptRow {
   message_start?: boolean;
   unprompted_turn?: number;
   imported?: boolean;
+  /** On a `tool_start` row: the call's real output never reached the client. */
+  output_redacted?: boolean;
 }
 
 export type TranscriptDelta =
@@ -1219,7 +1226,11 @@ export function labelFailedHandoff(rows: ActivityRow[], { row_id, failure }: Fai
 
 export function transcriptRowToActivity(row: TranscriptRow, sessionId: string): ActivityRow {
   const tool: ToolCall | undefined = row.tool
-    ? { ...row.tool, raw_name: row.tool.raw_name ?? row.tool.name }
+    ? {
+        ...row.tool,
+        raw_name: row.tool.raw_name ?? row.tool.name,
+        ...(row.output_redacted && { output_redacted: true }),
+      }
     : undefined;
   const attachments =
     row.attachments && row.attachments.length > 0
