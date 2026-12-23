@@ -201,9 +201,11 @@ test("on a phone stacked plugin switches each keep their own taps", async ({ pag
 // servers' list is still an untitled block, and Plugins (empty here), Skills, Speech and Suggestions draw their own
 // surfaces, not cards; each is left to its own page issue.
 const EDGE_EXEMPT = new Set<string>(["logs", "mcp-servers", "plugins", "skills", "speech", "suggestions"]);
-// Hand-written pages with no schema sections: the headings the page shows with SWEEP's rows. Layout's "Panels" card
-// and Web terminal's "Every browser" card need rows SWEEP does not have.
+// Hand-written pages and hand-written blocks: the headings the page shows with SWEEP's rows. Layout's "Panels" card
+// and Web terminal's "Every browser" card need rows SWEEP does not have. Defaults' "Profile" card has no schema row;
+// "Agent" and "Structured view" are its two schema sections.
 const HEADINGS: Record<string, string[]> = {
+  defaults: ["Profile", "Agent", "Structured view"],
   layout: ["Sidebar", "Files pane", "Diff"],
   trash: ["Deleted Sessions"],
 };
