@@ -1555,6 +1555,7 @@ impl Instance {
                 &self.tool,
                 Some(&self.get_tool_command()),
                 &config.session,
+                Some(&self.tool),
                 &crate::session::config::profile_config::resolve_config_or_warn(profile).session,
             ),
             managed_codex_home.as_deref(),

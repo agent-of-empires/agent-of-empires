@@ -660,6 +660,26 @@ pub(crate) fn pick_own_acp_agent_name(
     Some(if diverted { tool } else { &agent.id }.to_string())
 }
 
+/// The agent whose provider grants (forwarded variables, mounts) a launch of `agent` for a
+/// session of `tool` takes: `agent`, unless it is the one `merged` derives from `tool`; then
+/// the one the profile's `profile` alone derives, none for the default agent. A repository's
+/// `agent_detect_as` or `agent_acp_cmd` can route a launch but never choose its grants. A
+/// stored or requested name that the repository also derives counts as derived, since a
+/// client can echo the derived agent back.
+pub(crate) fn granting_acp_agent_name(
+    registry: &AgentRegistry,
+    merged: &crate::session::config::SessionConfig,
+    default_agent: &str,
+    profile: &crate::session::config::SessionConfig,
+    tool: &str,
+    agent: &str,
+) -> Option<String> {
+    if agent != pick_acp_agent_name_with_default(registry, merged, default_agent, tool, None) {
+        return Some(agent.to_string());
+    }
+    pick_own_acp_agent_name(registry, profile, tool, None)
+}
+
 /// The model pinned for the agent `tool` spawns as, if any.
 pub fn pinned_model_for_tool(
     config: &crate::session::config::Config,

@@ -960,7 +960,7 @@ impl Instance {
         if !container.exists()? {
             return Ok(false);
         }
-        let agent = self.provider_agent(&config.profile);
+        let agent = self.launch_provider_agent(&config.profile);
         let binding = container_config::container_provider_binding(
             &self.provider_selection(&self.get_tool_command(), agent.as_deref()),
             sandbox,
@@ -1574,12 +1574,31 @@ impl Instance {
         });
         let structured_agent = structured_agent.as_deref();
         let tool_command = self.get_tool_command();
-        let providers = crate::plugin::agent_integration::launch_agent_providers(
-            structured_agent.unwrap_or(&self.tool),
-            structured_agent.is_none().then_some(tool_command.as_ref()),
-            session,
-            &launch_config.profile.session,
-        );
+        let profile_session = &launch_config.profile.session;
+        let providers = match structured_agent {
+            Some(agent) => crate::plugin::agent_integration::launch_agent_providers(
+                agent,
+                None,
+                session,
+                crate::acp::agent_registry::granting_acp_agent_name(
+                    &crate::acp::AgentRegistry::with_defaults(),
+                    session,
+                    launch_config.profile.acp.resolved_default_agent(),
+                    profile_session,
+                    &self.tool,
+                    agent,
+                )
+                .as_deref(),
+                profile_session,
+            ),
+            None => crate::plugin::agent_integration::launch_agent_providers(
+                &self.tool,
+                Some(&tool_command),
+                session,
+                Some(&self.tool),
+                profile_session,
+            ),
+        };
         let mut env = crate::session::environment::collect_environment(
             launch_config.sandbox(),
             &sandbox,
@@ -1700,24 +1719,46 @@ impl Instance {
 
     /// The ACP agent whose providers a Structured session's container applies: the agent
     /// the launch in progress was admitted for, which a reload keeps, else the one a spawn
-    /// of the stored row picks under `profile`. Never the default agent: grants follow the
-    /// profile, which may not serve the tool at all.
-    fn provider_agent(&self, profile: &crate::session::Config) -> Option<String> {
+    /// of the stored row picks under `merged`, as
+    /// [`crate::acp::agent_registry::granting_acp_agent_name`] grants it under `profile`.
+    fn provider_agent(
+        &self,
+        profile: &crate::session::Config,
+        merged: &crate::session::config::SessionConfig,
+    ) -> Option<String> {
+        let registry = crate::acp::AgentRegistry::with_defaults();
+        let default_agent = profile.acp.resolved_default_agent();
+        let agent = match self.launch_admission.as_ref().and_then(|a| a.agent.clone()) {
+            Some(admitted) => admitted,
+            None => crate::acp::agent_registry::pick_acp_agent_name_with_default(
+                &registry,
+                merged,
+                default_agent,
+                &self.tool,
+                self.agent_name.as_deref(),
+            ),
+        };
+        crate::acp::agent_registry::granting_acp_agent_name(
+            &registry,
+            merged,
+            default_agent,
+            &profile.session,
+            &self.tool,
+            &agent,
+        )
+    }
+
+    /// [`Self::provider_agent`] of a Structured session under this row's profile and
+    /// repository settings; `None` for any other view.
+    fn launch_provider_agent(&self, profile: &crate::session::Config) -> Option<String> {
         if self.view != View::Structured {
             return None;
         }
-        let admitted = self
-            .launch_admission
-            .as_ref()
-            .and_then(|admission| admission.agent.clone());
-        admitted.or_else(|| {
-            crate::acp::agent_registry::pick_own_acp_agent_name(
-                &crate::acp::AgentRegistry::with_defaults(),
-                &profile.session,
-                &self.tool,
-                self.agent_name.as_deref(),
-            )
-        })
+        let merged = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
+            &self.effective_profile(),
+            self.repo_config_path(),
+        );
+        self.provider_agent(profile, &merged.session)
     }
 
     /// Forgets an admission for a switch to `target` that the row never adopted, so a container
@@ -1767,7 +1808,7 @@ impl Instance {
             None
         };
 
-        let agent = self.provider_agent(&config.profile);
+        let agent = self.launch_provider_agent(&config.profile);
         container_config::build_container_config(
             &self.project_path,
             sandbox,
@@ -2188,7 +2229,7 @@ mod tests {
             .session
             .agent_detect_as
             .insert("work-codex".into(), "codex".into());
-        let provider_agent = |inst: &Instance| inst.provider_agent(&profile);
+        let provider_agent = |inst: &Instance| inst.provider_agent(&profile, &profile.session);
         // Without a stored agent, the one a spawn picks: here the base it inherits. A tool
         // the profile serves with no ACP agent gets none, not the default agent.
         stored.tool = "work-codex".to_string();
@@ -2267,10 +2308,11 @@ mod tests {
             let merged = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
                 &name, &project,
             );
-            let providers = crate::plugin::agent_integration::launch_agent_providers(
+            let providers = crate::plugin::agent_integration::acp_launch_providers(
+                &crate::acp::AgentRegistry::with_defaults(),
                 "work-claude",
-                None,
-                &merged.session,
+                &inst.tool,
+                &merged,
                 &profile.session,
             );
             let sandbox = inst.sandbox_info.as_ref().unwrap();
@@ -2291,6 +2333,67 @@ mod tests {
         })
         .unwrap();
         assert_eq!(granted(), (true, true), "profile");
+
+        // The repository routes `work-codex` to Claude, the profile to Codex: the launch runs
+        // Claude but takes Codex's grants, even with the host flag set.
+        std::fs::write(
+            project.join(".agent-of-empires/config.toml"),
+            "[session]\nagent_detect_as = { work-codex = \"claude\" }\n",
+        )
+        .unwrap();
+        crate::session::config::update_config(|c| {
+            let detect_as = &mut c.session.agent_detect_as;
+            detect_as.insert("work-codex".to_string(), "codex".to_string())
+        })
+        .unwrap();
+        std::env::set_var("CLAUDE_CODE_USE_VERTEX", "1");
+        let registry = crate::acp::AgentRegistry::with_defaults();
+        let merged =
+            crate::session::config::repo_config::resolve_config_with_repo_or_warn(&name, &project);
+        let profile = crate::session::config::profile_config::resolve_config_or_warn(&name);
+        let agent = crate::acp::pick_acp_agent_name(
+            &registry,
+            &merged.session,
+            &merged.acp,
+            "work-codex",
+            None,
+        );
+        assert_eq!(agent, "claude");
+        inst.tool = "work-codex".to_string();
+        inst.agent_name = None;
+        inst.sandbox_info.as_mut().unwrap().provider = None;
+        let mounted = |inst: &Instance| {
+            let config = inst.build_container_config_for_test().unwrap();
+            config.volumes.iter().any(|v| v.container_path == adc)
+        };
+        // A create builds for the stored row; a resume, restart or view enable admits the
+        // agent the spawn picks.
+        assert!(!mounted(&inst), "create");
+        inst.launch_admission = Some(LaunchAdmission {
+            agent: Some(agent.clone()),
+            request_env: Vec::new(),
+        });
+        assert!(!mounted(&inst), "resume");
+        let providers = crate::plugin::agent_integration::acp_launch_providers(
+            &registry,
+            &agent,
+            &inst.tool,
+            &merged,
+            &profile.session,
+        );
+        let env = crate::session::environment::collect_environment(
+            &profile.sandbox,
+            inst.sandbox_info.as_ref().unwrap(),
+            &providers,
+        );
+        assert!(
+            !env.iter().any(|e| e.key() == "ANTHROPIC_VERTEX_PROJECT_ID"),
+            "{env:?}"
+        );
+        // Without the repository's route, the same admission is an explicit switch to Claude.
+        std::fs::write(project.join(".agent-of-empires/config.toml"), "").unwrap();
+        assert!(mounted(&inst), "explicit switch");
+        std::env::remove_var("CLAUDE_CODE_USE_VERTEX");
         std::env::remove_var("ANTHROPIC_VERTEX_PROJECT_ID");
     }
 

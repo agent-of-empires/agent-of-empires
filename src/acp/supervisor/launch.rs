@@ -769,10 +769,11 @@ impl<S: BroadcastSink> Supervisor<S> {
                 )
             };
 
-        let agent_providers = crate::plugin::agent_integration::launch_agent_providers(
+        let agent_providers = crate::plugin::agent_integration::acp_launch_providers(
+            &registry,
             &req.agent,
-            None,
-            &resolved_cfg.session,
+            &req.tool,
+            &resolved_cfg,
             &profile_session,
         );
         let provider_routing = crate::session::environment::provider_routing(
@@ -1055,14 +1056,15 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 
     /// Reattach to a runner left by a previous daemon by dialing its socket.
-    /// `sandbox` pairs the session's sandbox with its repo config path (`SpawnRequest::config_path`).
+    /// `sandbox` holds the session's sandbox, its repo config path (`SpawnRequest::config_path`)
+    /// and its tool.
     pub async fn attach(
         &self,
         session_id: String,
         cwd: PathBuf,
         additional_dirs: Vec<PathBuf>,
         in_flight_turn: bool,
-        sandbox: Option<(SandboxInfo, PathBuf)>,
+        sandbox: Option<(SandboxInfo, PathBuf, String)>,
     ) -> Result<(), SupervisorError> {
         match self
             .begin_resume(
@@ -1089,7 +1091,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         cwd: PathBuf,
         additional_dirs: Vec<PathBuf>,
         in_flight_turn: bool,
-        sandbox: Option<(SandboxInfo, PathBuf)>,
+        sandbox: Option<(SandboxInfo, PathBuf, String)>,
         mut reservation: ResumeReservation,
     ) -> Result<(), SupervisorError> {
         let record = match reservation.attach_record.take() {
@@ -1150,19 +1152,19 @@ impl<S: BroadcastSink> Supervisor<S> {
             )));
         };
         let sandbox_resources = match sandbox.as_ref() {
-            Some((info, config_path)) => {
-                let (info, config_path) = (info.clone(), config_path.clone());
+            Some((info, config_path, tool)) => {
+                let (info, config_path, tool) = (info.clone(), config_path.clone(), tool.clone());
                 let cwd = cwd.clone();
                 let profile = record.source_profile.clone();
                 let agent = agent_key.clone();
                 Some(
                     tokio::task::spawn_blocking(move || {
                         let name = profile.as_deref().unwrap_or_default();
-                        let session = resolve_config_with_repo_or_warn(name, &config_path).session;
-                        let providers = crate::plugin::agent_integration::launch_agent_providers(
+                        let providers = crate::plugin::agent_integration::acp_launch_providers(
+                            &crate::acp::AgentRegistry::with_defaults(),
                             &agent,
-                            None,
-                            &session,
+                            &tool,
+                            &resolve_config_with_repo_or_warn(name, &config_path),
                             &crate::session::config::profile_config::resolve_config_or_warn(name)
                                 .session,
                         );
@@ -1182,7 +1184,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             }
             None => None,
         };
-        let context_reset = if sandbox.as_ref().is_some_and(|(info, _)| info.enabled) {
+        let context_reset = if sandbox.as_ref().is_some_and(|(info, ..)| info.enabled) {
             let profile = record.source_profile.clone().unwrap_or_default();
             let id = session_id.clone();
             let native_agent = if record.prime_runtime.is_some() {
@@ -1267,7 +1269,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             self.reap_failed_launch(&lease).await;
             return Err(refused);
         }
-        let container = enabled_container(sandbox.as_ref().map(|(info, _)| info));
+        let container = enabled_container(sandbox.as_ref().map(|(info, ..)| info));
         self.install_worker(
             &session_id,
             reservation,
@@ -4998,7 +5000,7 @@ time.sleep(60)
         session_id: &str,
         output_file: &str,
         open_task: Option<&str>,
-        sandbox: Option<(SandboxInfo, PathBuf)>,
+        sandbox: Option<(SandboxInfo, PathBuf, String)>,
     ) -> AttachBackgroundAgentFixture {
         use crate::acp::control_protocol::{self, ControlBody};
         use crate::acp::state::BackgroundAgentStatus;
@@ -5149,7 +5151,7 @@ time.sleep(60)
         }
         worker_registry::save(&record).unwrap();
 
-        if let Some((info, _)) = sandbox.as_ref().filter(|(info, _)| info.enabled) {
+        if let Some((info, ..)) = sandbox.as_ref().filter(|(info, ..)| info.enabled) {
             seed_sandboxed_row(session_id, info);
         }
         let sup = Supervisor::new(sink);

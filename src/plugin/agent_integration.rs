@@ -1243,15 +1243,18 @@ pub fn session_agent_providers(
 }
 
 /// [`session_agent_providers`] from `session`, each forwarding only what the same provider
-/// forwards under `profile`: a repository's settings route a session but never pull host
-/// variables into its sandbox.
+/// of `grant` forwards under `profile`, nothing without one: a repository's settings route
+/// a session but never pull host variables into its sandbox.
 pub fn launch_agent_providers(
     agent: &str,
     command: Option<&str>,
     session: &crate::session::config::SessionConfig,
+    grant: Option<&str>,
     profile: &crate::session::config::SessionConfig,
 ) -> Vec<AgentProvider> {
-    let granted = session_agent_providers(agent, command, profile);
+    let granted = grant.map_or_else(Vec::new, |grant| {
+        session_agent_providers(grant, command, profile)
+    });
     let mut providers = session_agent_providers(agent, command, session);
     for provider in &mut providers {
         provider.forward = granted
@@ -1261,6 +1264,26 @@ pub fn launch_agent_providers(
             .unwrap_or_default();
     }
     providers
+}
+
+/// [`launch_agent_providers`] for an ACP launch of `agent` in a session of `tool`, granted
+/// through [`crate::acp::agent_registry::granting_acp_agent_name`].
+pub fn acp_launch_providers(
+    registry: &crate::acp::AgentRegistry,
+    agent: &str,
+    tool: &str,
+    merged: &crate::session::config::Config,
+    profile: &crate::session::config::SessionConfig,
+) -> Vec<AgentProvider> {
+    let grant = crate::acp::agent_registry::granting_acp_agent_name(
+        registry,
+        &merged.session,
+        merged.acp.resolved_default_agent(),
+        profile,
+        tool,
+        agent,
+    );
+    launch_agent_providers(agent, None, &merged.session, grant.as_deref(), profile)
 }
 
 /// The providers a structured create of `tool` can switch between under `config`: those of
