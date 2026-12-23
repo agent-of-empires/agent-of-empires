@@ -15,6 +15,7 @@ import {
   useAuthLockout,
 } from "../../lib/connectionState";
 import { RESUME_DIAL_GRACE_MS, RESUME_HIDDEN_MIN_MS } from "../domEvents";
+import { READ_RETRY_PAUSE_MS } from "../../lib/readRetry";
 
 const GAP = 3000;
 const DEADLINE = 15000;
@@ -323,6 +324,29 @@ describe("useSessions polling", () => {
     await settle(GAP);
     expect(fetchSessions).toHaveBeenCalledTimes(5);
     expect(downs).toEqual([true]);
+    stop();
+  });
+
+  it("gives a returning phone a pause before a failed read marks the Daemon down", async () => {
+    // The page returns, its redial fails before the network is back, and the paused repeat answers.
+    vi.mocked(fetchSessions)
+      .mockResolvedValueOnce(envelope(["initial"], 1n))
+      .mockImplementationOnce(() => new Promise(() => {}))
+      .mockResolvedValueOnce(null)
+      .mockResolvedValue(envelope(["fresh"], 2n));
+    const { result } = renderHook(() => useSessions());
+    const downs: boolean[] = [];
+    const stop = onServerDownChange((down) => downs.push(down));
+    await settle();
+    await settle(GAP);
+    await settle(RESUME_DIAL_GRACE_MS);
+    act(() => window.dispatchEvent(new Event("pageshow")));
+    await settle();
+    expect(isServerDown()).toBe(false);
+    expect(ids(result)).toEqual(["initial"]);
+    await settle(READ_RETRY_PAUSE_MS);
+    expect(ids(result)).toEqual(["fresh"]);
+    expect(downs).toEqual([]);
     stop();
   });
 

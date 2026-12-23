@@ -12,29 +12,26 @@ function sources(dir = WEB_SRC): string[] {
   });
 }
 
-// The waiting colour means a Session needs you; a plain warning takes `status-warning`. The running and draft dots
-// and the plugin tones wait on #7679's answers.
-it("keeps the waiting colour to the files that show a Session needing you", () => {
-  const users = sources()
-    .filter((path) => readFileSync(path, "utf8").includes("status-waiting"))
-    .map((path) => relative(WEB_SRC, path))
-    .sort();
-  expect(users).toEqual([
-    "components/Dashboard.tsx",
-    "components/MobileTerminalToolbar.tsx",
-    "components/TerminalTypingBar.tsx",
-    "components/TopBar.tsx",
-    "components/acp/BackgroundAgentsPanel.tsx",
-    "components/acp/BackgroundShells.tsx",
-    "components/acp/NeedsYouBar.tsx",
-    "components/acp/subagents/ActivitySection.tsx",
-    "components/acp/subagents/SubagentDetail.tsx",
-    "components/plugin/paneBlocks.tsx",
-    "components/sidebar/SessionRow.tsx",
-    "components/sidebar/SidebarGroupHeader.tsx",
-    "index.css",
-    "lib/pluginUi.ts",
-    "lib/session.ts",
-    "lib/sessionRowChrome.ts",
-  ]);
+// The waiting colour means a Session needs you; a plain warning takes `status-warning`. Plugin tones keep theirs.
+// Counted per file, so a new use in a file already listed fails too.
+it("keeps the waiting colour to the uses that show a Session needing you", () => {
+  const uses = Object.fromEntries(
+    sources()
+      .map((path) => [relative(WEB_SRC, path), readFileSync(path, "utf8").split("status-waiting").length - 1] as const)
+      .filter(([, count]) => count > 0),
+  );
+  expect(uses).toEqual({
+    "components/Dashboard.tsx": 1,
+    "components/TopBar.tsx": 1,
+    "components/acp/BackgroundAgentsPanel.tsx": 1,
+    "components/acp/NeedsYouBar.tsx": 1,
+    "components/acp/subagents/SubagentDetail.tsx": 1,
+    "components/plugin/paneBlocks.tsx": 3,
+    "components/sidebar/SessionRow.tsx": 1,
+    "components/sidebar/SidebarGroupHeader.tsx": 3,
+    "index.css": 1,
+    "lib/pluginUi.ts": 2,
+    "lib/session.ts": 2,
+    "lib/sessionRowChrome.ts": 3,
+  });
 });

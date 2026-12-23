@@ -3,6 +3,7 @@
 import { transcribeSpeech, type SpeechText } from "./api";
 // Served as a file, since the page's policy allows no inline script.
 import workletUrl from "./speechWorklet.js?url&no-inline";
+import { holdSounds } from "./soundPlayer";
 import { holdScreenWakeLock } from "./wakeLock";
 
 /** What Speech servers take. */
@@ -18,8 +19,12 @@ const SHORTEST_S = 0.4;
 const LIVE_S = 1;
 /** This long without any sound is worth a word to the user. */
 const SILENT_S = 3;
-/** Some browsers leave `resume()` pending for ever. */
-const RESUME_MS = 3000;
+/** This long for the microphone itself: iOS may be asking for the permission. */
+const ASK_MS = 30_000;
+/** This long for each later step, and between two blocks of sound: one takes a twentieth of a second. */
+const SOUND_MS = 5000;
+/** Opening longer than this is worth a word to the user. */
+const SLOW_MS = 8000;
 
 /** Follows the loudness of a recording and says when a piece of it is worth a draft. */
 export class PauseCutter {
@@ -108,9 +113,9 @@ export interface SpeechPolicy {
 export interface RecorderEvents {
   /** Everything recognised so far, and how much of it still holds next time. The final text replaces it. */
   onDraft: (text: string, settled?: number) => void;
-  /** True after a few seconds without any sound, false once there is some. */
+  /** True after a few seconds without any sound, also while it still opens, false once there is some. */
   onSilent?: (silent: boolean) => void;
-  /** The recording ended without `stop`: too long, the app went to the background, the microphone is gone. */
+  /** The recording ended without `stop`: too long, the app went to the background, no more sound comes. */
   onEnded: () => void;
 }
 
@@ -127,7 +132,20 @@ const REFUSED: Record<string, string> = {
   NotAllowedError: "Allow the microphone for this site in the browser's settings.",
   NotFoundError: "No microphone was found.",
   NotReadableError: "Another app is using the microphone.",
-  TimeoutError: "The sound did not start. Reload the page and try again.",
+};
+
+/** No sound came from the microphone in time. */
+export class NoSound extends Error {
+  constructor() {
+    super("The microphone sends no sound. If it stays so, close the app and open it again.");
+  }
+}
+
+/** WebKit can leave any of the opening's steps unanswered. */
+const inTime = <T>(step: Promise<T>, ms: number) => {
+  let limit: ReturnType<typeof setTimeout>;
+  const late = new Promise<never>((_, reject) => (limit = setTimeout(() => reject(new NoSound()), ms)));
+  return Promise.race([step, late]).finally(() => clearTimeout(limit));
 };
 
 let inUse = false;
@@ -135,7 +153,8 @@ let inUse = false;
 export const microphoneInUse = () => inUse;
 
 /**
- * Opens the microphone. Call it inside the tap: iOS starts sound only from one. Rejects with a message for the user.
+ * Opens the microphone, and resolves once sound comes from it. Rejects with a message for the user; with `NoSound`,
+ * trying again can help.
  */
 export async function startRecorder(
   {
@@ -153,53 +172,78 @@ export async function startRecorder(
 ): Promise<Recorder> {
   if (!navigator.mediaDevices) throw new Error("The microphone needs https. Open aoe over its https address.");
   if (inUse) throw new Error("Another recording is still running.");
-  const context = new AudioContext();
+  inUse = true;
+  holdSounds(true);
   let asked: Promise<SpeechPolicy | null> | null = policy();
   let stream: MediaStream | undefined;
-  let node: AudioWorkletNode;
-  let limit: ReturnType<typeof setTimeout> | undefined;
+  let context: AudioContext | undefined;
   let closed = false;
-  inUse = true;
   const close = () => {
-    // Also when closed already: the stream can arrive after an abort.
     stream?.getTracks().forEach((track) => track.stop());
+    context?.close().catch(() => {});
+    context = undefined;
     if (closed) return;
     closed = true;
     inUse = false;
-    void context.close();
+    holdSounds(false);
+  };
+  const stillWanted = () => {
+    if (closed) throw new DOMException("", "AbortError");
+  };
+  /** What came before the recording began. */
+  const early: Float32Array<ArrayBuffer>[] = [];
+  const openSound = async () => {
+    const given = navigator.mediaDevices
+      .getUserMedia({
+        audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      })
+      .then((media) => {
+        stream = media;
+        // Given after the limit or a cancel, it is still on.
+        if (closed) close();
+      });
+    await inTime(given, ASK_MS);
+    stillWanted();
+    // After the microphone, which changes the kind of sound on iOS. A page that records needs no tap to start sound.
+    const sound = (context = new AudioContext());
+    sound.resume().catch(() => {});
+    await inTime(sound.audioWorklet.addModule(workletUrl), SOUND_MS);
+    stillWanted();
+    const node = new AudioWorkletNode(sound, "aoe-speech");
+    const first = new Promise<void>((come) => {
+      node.port.onmessage = ({ data }: MessageEvent<Float32Array<ArrayBuffer>>) => come(void early.push(data));
+    });
+    // It puts out silence; only a connected node runs in every browser.
+    sound.createMediaStreamSource(stream!).connect(node).connect(sound.destination);
+    await inTime(first, SOUND_MS);
+    stillWanted();
+    // Nobody sees that it records.
+    if (document.hidden) throw new NoSound();
+    return { node, rate: sound.sampleRate };
   };
   signal.addEventListener("abort", close);
+  let slow = false;
+  const slowly = setTimeout(() => !closed && onSilent?.((slow = true)), SLOW_MS);
+  let opened: Awaited<ReturnType<typeof openSound>>;
   try {
-    context.resume().catch(() => {});
-    stream = await navigator.mediaDevices.getUserMedia({
-      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-    });
-    signal.throwIfAborted();
-    await context.audioWorklet.addModule(workletUrl);
-    signal.throwIfAborted();
-    // Asked again, since the permission prompt can take the first one away.
-    await Promise.race([
-      context.resume(),
-      new Promise((_, reject) => {
-        limit = setTimeout(() => reject(new DOMException("", "TimeoutError")), RESUME_MS);
-      }),
-    ]);
-    node = new AudioWorkletNode(context, "aoe-speech");
-    // It puts out silence; only a connected node runs in every browser.
-    context.createMediaStreamSource(stream).connect(node).connect(context.destination);
+    opened = await openSound();
   } catch (e) {
     close();
+    if (e instanceof NoSound) throw e;
     throw new Error(REFUSED[(e as Error).name] ?? "The microphone did not open.", { cause: e });
   } finally {
-    clearTimeout(limit);
+    clearTimeout(slowly);
     signal.removeEventListener("abort", close);
   }
+  if (slow) onSilent?.(false);
 
-  const { sampleRate: rate } = context;
+  const { node, rate } = opened;
+  const perSecond = rate / BLOCK;
   const blocks: Float32Array<ArrayBuffer>[] = [];
   const levels: number[] = [];
   const cutter = new PauseCutter();
-  const perSecond = rate / BLOCK;
+  /** Ends the recording when no more sound comes. */
+  let limit: ReturnType<typeof setTimeout>;
   let open = true;
   let silent = false;
   /** The cut pieces in order; with a cloud provider they make the final text. */
@@ -269,6 +313,7 @@ export async function startRecorder(
   const releaseScreen = holdScreenWakeLock();
   const end = () => {
     open = false;
+    clearTimeout(limit);
     releaseScreen();
     document.removeEventListener("visibilitychange", onHidden);
     close();
@@ -281,10 +326,11 @@ export async function startRecorder(
     if (document.hidden) finish();
   };
   document.addEventListener("visibilitychange", onHidden);
-  for (const track of stream.getAudioTracks()) track.onended = finish;
 
-  node.port.onmessage = ({ data }: MessageEvent<Float32Array<ArrayBuffer>>) => {
+  const take = (data: Float32Array<ArrayBuffer>) => {
     if (!open) return;
+    clearTimeout(limit);
+    limit = setTimeout(finish, SOUND_MS);
     blocks.push(data);
     levels.push(loudness(data));
     if (cutter.push(levels.at(-1)!, 1 / perSecond)) cut = blocks.length;
@@ -292,6 +338,9 @@ export async function startRecorder(
     if (silent !== (!cutter.heard && blocks.length >= SILENT_S * perSecond)) onSilent?.((silent = !silent));
     if (blocks.length >= LONGEST_S * perSecond) finish();
   };
+  for (const track of stream!.getAudioTracks()) track.onended = finish;
+  node.port.onmessage = ({ data }: MessageEvent<Float32Array<ArrayBuffer>>) => take(data);
+  early.forEach(take);
 
   return {
     levels,

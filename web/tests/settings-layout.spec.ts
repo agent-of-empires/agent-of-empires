@@ -1,7 +1,7 @@
 // Settings layout at 1440px: untitled content keeps the page's 760px, a titled section is two columns (240px heading,
 // 640px rows) 920px wide, and with a mouse the config key never adds a line to a row, yet always has room to show its
-// copy button. Across 768px, focus on the Back that closes Settings moves to the other layout's Back. jsdom can't lay
-// out, so this spec measures in a browser.
+// copy button. Across 768px, focus on the Back that closes Settings moves to the other layout's Back. On a phone a
+// switch takes taps 44px tall. jsdom can't lay out, so this spec measures in a browser.
 
 import { test, expect } from "./helpers/mockedTest";
 import { mockSettingsApis } from "./helpers/apiMocks";
@@ -21,7 +21,8 @@ const SCHEMA = [
     section: "acp",
     field: "auto_stop_idle_secs",
     label: "Stop Idle Structured view Sessions after",
-    widget: { kind: "number", min: 0 },
+    // A text control keeps the 240px cell these key-slot cases were measured against; a number's is 88px.
+    widget: { kind: "text" },
     web_tab: "defaults",
     summary: IDLE_SUMMARY,
   },
@@ -34,7 +35,7 @@ const SCHEMA = [
   web_write: { policy: "allow" },
   ...d,
 }));
-const SETTINGS = () => ({ session: {}, acp: { auto_stop_idle_secs: 3600 } });
+const SETTINGS = () => ({ session: {}, acp: { auto_stop_idle_secs: "1h" } });
 
 async function open(page: Page, tab: string, first: string) {
   await page.route("**/api/passkeys", (r) => r.fulfill({ json: [] }));
@@ -134,4 +135,46 @@ test("with a mouse a focused copy button shows whole where its line leaves under
     return btn.parentElement!.contains(document.elementFromPoint(r.left + 1, r.top + r.height / 2));
   });
   expect(underEdge).toBe(false);
+});
+
+test("on a phone a switch takes taps 8px above and below its 26px track", async ({ page }) => {
+  await page.setViewportSize({ width: 375, height: 812 });
+  await open(page, "defaults", "Start in Yolo mode");
+  const b = await box(row(page, "session.yolo_mode_default").getByRole("switch"));
+  for (const y of [b.y - 8, b.y + b.height + 8]) {
+    const hit = await page.evaluate(
+      ([x, y]) => document.elementFromPoint(x, y)?.closest("[role=switch]") != null,
+      [b.x + b.width / 2, y],
+    );
+    expect(hit, `tap at y=${y}`).toBe(true);
+  }
+});
+
+test("on a phone stacked plugin switches each keep their own taps", async ({ page }) => {
+  await page.setViewportSize({ width: 375, height: 812 });
+  const plugin = (id: string) => ({
+    ...{ id, name: id, version: "1.0.0", description: "", icon: null, icon_asset_url: null, enabled: true },
+    ...{ builtin: false, validation: "community", source: `gh:acme/${id}`, capabilities: ["notifications"] },
+    ...{ ui_contributions: [], granted: true, needs_reapproval: false },
+  });
+  await page.route("**/api/passkeys", (r) => r.fulfill({ json: [] }));
+  await page.route(
+    (url) => url.pathname === "/api/plugins",
+    (r) => r.fulfill({ json: { plugins: [plugin("Desks"), plugin("Build")], load_errors: [] } }),
+  );
+  const field = { ...SCHEMA[0]!, field: "notify_muted_plugins", label: "Notifications from plugins" };
+  await mockSettingsApis(page, { schema: [{ ...field, widget: { kind: "custom", id: "plugin-notifications" } }] });
+  await page.goto("/settings/defaults");
+  const [upper, lower] = [page.getByRole("switch", { name: "Desks" }), page.getByRole("switch", { name: "Build" })];
+  const [a, b] = [await box(upper), await box(lower)];
+  for (const [y, name] of [
+    [a.y + a.height + 8, "Desks"],
+    [b.y - 8, "Build"],
+  ] as const) {
+    const hit = await page.evaluate(
+      ([x, y]) => document.elementFromPoint(x, y)?.closest("[role=switch]")?.getAttribute("aria-label"),
+      [a.x + a.width / 2, y],
+    );
+    expect(hit, `tap at y=${y}`).toBe(name);
+  }
 });

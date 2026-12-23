@@ -312,7 +312,7 @@ pub struct Supervisor<S: BroadcastSink> {
     next_stop_request_id: AtomicU64,
     process_control: Arc<dyn ProcessControl>,
     launcher: Launcher,
-    /// Off under a test launcher, which spawns no real adapter.
+    /// Off in tests that must not run npm.
     installs_adapters: bool,
     native_admission_required: bool,
     /// Agents whose first spawn finished; until then spawns serialize on a

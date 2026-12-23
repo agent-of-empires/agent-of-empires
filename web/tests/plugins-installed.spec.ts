@@ -1,0 +1,83 @@
+import type { Page } from "@playwright/test";
+import { test, expect } from "./helpers/mockedTest";
+import { mockSettingsApis, mockStaticApis } from "./helpers/apiMocks";
+import { iPhone13 } from "./helpers/viewports";
+
+const plugin = (over: Record<string, unknown>) => ({
+  version: "1.0.0",
+  enabled: true,
+  icon: null,
+  icon_asset_url: null,
+  capabilities: [],
+  ui_contributions: [],
+  granted: true,
+  needs_reapproval: false,
+  ...over,
+});
+const WEB = plugin({
+  id: "aoe.web",
+  name: "Web Dashboard",
+  description: "",
+  builtin: true,
+  validation: "builtin",
+  source: null,
+});
+const GITHUB = plugin({
+  id: "acme.github",
+  name: "GitHub",
+  version: "0.4.2",
+  description: "GitHub integration for AoE.",
+  builtin: false,
+  validation: "community",
+  source: "gh:acme/aoe-github",
+});
+const UPDATE = {
+  id: "acme.github",
+  source: "gh:acme/aoe-github",
+  current: "0.4.2",
+  available: "0.5.0",
+  needs_update: true,
+  error: null,
+};
+
+async function openInstalled(page: Page, plugins: unknown[]) {
+  await mockStaticApis(page);
+  await mockSettingsApis(page);
+  await page.route("**/api/plugins", (route) => route.fulfill({ json: { plugins, load_errors: [] } }));
+  await page.route("**/api/plugins/updates", (route) => route.fulfill({ json: { updates: [UPDATE] } }));
+  await page.goto("/settings/plugins");
+}
+
+test("an update is offered in its row and counted, after a check that says when it ran", async ({ page }) => {
+  await openInstalled(page, [WEB, GITHUB]);
+  await expect(page.getByRole("tab", { name: /installed/i })).toContainText("2");
+  await page.getByRole("button", { name: "Check for updates" }).click();
+  const yours = page.getByRole("region", { name: "Yours" });
+  await expect(yours).toContainText("1 update available");
+  await expect(yours.getByRole("button", { name: "Update to 0.5.0" })).toBeVisible();
+  await expect(page.getByText("Checked just now")).toBeVisible();
+  const builtIn = page.getByRole("region", { name: "Built in" });
+  await expect(builtIn).toContainText("aoe plugin enable aoe.web");
+  await expect(builtIn.getByRole("button", { name: /More for/ })).toHaveCount(0);
+});
+
+test("with nothing of your own, Yours says so and leads to the Marketplace", async ({ page }) => {
+  await openInstalled(page, [WEB]);
+  await expect(page.getByRole("region", { name: "Yours" })).toContainText("No plugins of your own yet.");
+  await page.getByRole("button", { name: "Browse the Marketplace" }).click();
+  const marketplace = page.getByRole("tab", { name: /marketplace/i });
+  await expect(marketplace).toHaveAttribute("aria-selected", "true");
+  await expect(marketplace).toBeFocused();
+});
+
+test.describe("on a phone", () => {
+  test.use(iPhone13);
+
+  test("the update stays on screen and the page doesn't scroll sideways", async ({ page }) => {
+    await openInstalled(page, [WEB, GITHUB]);
+    await page.getByRole("button", { name: "Check for updates" }).click();
+    await expect(page.getByRole("button", { name: "Update to 0.5.0" })).toBeInViewport({ ratio: 1 });
+    await expect(page.getByRole("button", { name: "More for GitHub" })).toBeInViewport({ ratio: 1 });
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  });
+});

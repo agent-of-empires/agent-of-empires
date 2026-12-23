@@ -1403,7 +1403,7 @@ pub async fn open_plugin_page_terminal(
     Json(body): Json<PluginPageTerminalBody>,
 ) -> Response {
     use crate::daemon::ApiErrorCode;
-    use plugin::page_terminal::{input_pane, open, OpenError};
+    use plugin::page_terminal::{open, OpenError};
     if state.read_only {
         return super::read_only_response();
     }
@@ -1419,10 +1419,7 @@ pub async fn open_plugin_page_terminal(
     let size = body.size.map(|s| (s.cols.get(), s.rows.get()));
     let plugin = id.clone();
     let opened = tokio::task::spawn_blocking(move || {
-        open(&id, &page_id, size, body.restart).map(|(name, created)| {
-            let pane = input_pane(&name);
-            (name, created, pane)
-        })
+        open(&id, &page_id, size, body.restart, body.only_if_running)
     });
     match opened.await {
         Ok(Ok((tmux_session, created, input_pane))) => Json(PluginPageTerminal {
@@ -1440,6 +1437,9 @@ pub async fn open_plugin_page_terminal(
         }
         Ok(Err(e @ OpenError::Inactive)) => {
             super::api_error_with_code_header(ApiErrorCode::PluginInactive, e.to_string())
+        }
+        Ok(Err(e @ OpenError::NotRunning(_))) => {
+            super::api_error_with_code_header(ApiErrorCode::SessionNotRunning, e.to_string())
         }
         Ok(Err(OpenError::Failed(e))) => {
             tracing::warn!(target: "plugin.host", %plugin, "plugin terminal view failed: {e:#}");
@@ -1660,6 +1660,8 @@ fn preview_failure(error: anyhow::Error) -> Response {
     let already_installed = error.is::<plugin::install::PluginAlreadyInstalled>();
     let code = if already_installed {
         crate::daemon::ApiErrorCode::PluginAlreadyInstalled
+    } else if plugin::install::is_fenced(&error) {
+        crate::daemon::ApiErrorCode::PluginRecoveryRequired
     } else {
         match error.downcast_ref::<Refusal>() {
             Some(Refusal::Unlisted { .. }) => crate::daemon::ApiErrorCode::PluginReservedNamespace,
@@ -1962,7 +1964,15 @@ mod tests {
                     .is_none(),
                 "{boundary}: mutation exclusion was released"
             );
-            assert!(plugin::install::begin_operation().is_err());
+            let retry = preview_failure(
+                plugin::install::begin_operation()
+                    .err()
+                    .expect("a fenced Daemon refuses"),
+            );
+            assert_eq!(
+                crate::daemon::ApiErrorCode::from_headers(retry.status(), retry.headers(), false),
+                Some(crate::daemon::ApiErrorCode::PluginRecoveryRequired)
+            );
             assert_eq!(
                 serde_json::to_value(Config::load().unwrap().plugins).unwrap(),
                 before
@@ -2637,6 +2647,7 @@ mod tests {
                 Json(PluginPageTerminalBody {
                     size: None,
                     restart: false,
+                    only_if_running: false,
                 }),
             )
             .await;
@@ -2981,6 +2992,7 @@ id = "voice"
                             manifest_hash: PluginManifest::hash_bytes(manifest.as_bytes()),
                             capabilities: Vec::new(),
                             env_policy: None,
+                            takeover_policy: None,
                             granted_at: crate::time::Timestamp::now(),
                         }),
                         ..PluginConfig::default()
@@ -3159,6 +3171,7 @@ id = "voice"
                         manifest_hash: PluginManifest::hash_bytes(manifest.as_bytes()),
                         capabilities: Vec::new(),
                         env_policy: None,
+                        takeover_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..PluginConfig::default()
@@ -3224,6 +3237,7 @@ id = "voice"
                         manifest_hash: PluginManifest::hash_bytes(manifest.as_bytes()),
                         capabilities: vec!["browser_open".into()],
                         env_policy: None,
+                        takeover_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..PluginConfig::default()
@@ -3841,6 +3855,7 @@ id = "voice"
                         manifest_hash: PluginManifest::hash_bytes(manifest.as_bytes()),
                         capabilities: vec!["process.spawn".into()],
                         env_policy: None,
+                        takeover_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..PluginConfig::default()
@@ -4032,6 +4047,7 @@ id = "voice"
                     manifest_hash: reader_hash,
                     capabilities: reader_caps.iter().map(|cap| cap.to_string()).collect(),
                     env_policy: None,
+                    takeover_policy: None,
                     granted_at: crate::time::Timestamp::now(),
                 }),
                 ..PluginConfig::default()
@@ -4044,6 +4060,7 @@ id = "voice"
                     manifest_hash: plain_hash,
                     capabilities: plain_caps.iter().map(|cap| cap.to_string()).collect(),
                     env_policy: None,
+                    takeover_policy: None,
                     granted_at: crate::time::Timestamp::now(),
                 }),
                 ..PluginConfig::default()
@@ -4088,6 +4105,7 @@ id = "voice"
                         manifest_hash: hash,
                         capabilities: caps.iter().map(|cap| cap.to_string()).collect(),
                         env_policy: None,
+                        takeover_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..PluginConfig::default()

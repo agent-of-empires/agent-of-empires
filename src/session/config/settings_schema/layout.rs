@@ -206,7 +206,7 @@ pub static SETTINGS_GROUPS: &[SettingsGroup] = &[
             SettingsPage {
                 blurb: Some("Run Agents inside a container, away from your files."),
                 intro: Some(
-                    "Run each Agent in its own container, so it can only change your Project's files, not the rest of your computer. Settings with a lock ask for your passphrase.",
+                    "Run each Agent in its own container, so it can change only your Project's files and any Extra folders you add, not the rest of your computer. Settings with a lock ask for your passphrase.",
                 ),
                 keywords: &["container", "docker", "podman", "isolation"],
                 sections: &["sandbox"],

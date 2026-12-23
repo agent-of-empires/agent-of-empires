@@ -175,8 +175,10 @@
             "capabilities": [
               "string"
             ],
+            "env_policy": "string",
             "granted_at": "string",
-            "manifest_hash": "string"
+            "manifest_hash": "string",
+            "takeover_policy": "string"
           },
           "settings": {
             "key": "string"

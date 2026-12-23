@@ -878,7 +878,7 @@ mod tests {
             refusal.chain().next().unwrap().downcast_ref::<HttpError>(),
             Some(HttpError::PluginAlreadyInstalled)
         ));
-        let unknown = submission(Err(HttpError::PluginPreviewFailed))
+        let unknown = submission(Err(HttpError::PluginPreviewFailed(String::new())))
             .err()
             .unwrap();
         assert!(unknown

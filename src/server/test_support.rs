@@ -243,6 +243,7 @@ pub(crate) fn build_test_app_state_impl_with_event_store(
     ));
     let supervisor = std::sync::Arc::new(
         customize(crate::acp::supervisor::Supervisor::with_capacity(sink, 1))
+            .without_adapter_installs()
             .with_native_admission(),
     );
     let instances = Arc::new(RwLock::new(prior));

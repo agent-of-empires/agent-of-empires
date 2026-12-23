@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 import type { PromptSendOutcome } from "../../../hooks/useAcpSession";
 import type { ActivityRow } from "../../../lib/acpTypes";
@@ -122,6 +122,19 @@ afterEach(() => {
 });
 
 describe("VoiceMode", () => {
+  it("takes the sound back from a status sound before it listens", () => {
+    const audioSession = { type: "ambient" };
+    Object.defineProperty(navigator, "audioSession", { configurable: true, value: audioSession });
+    onTestFinished(() => void Reflect.deleteProperty(navigator, "audioSession"));
+    const { SpeechRecognition } = window as unknown as { SpeechRecognition: new () => FakeRecognition };
+    const heardAs: string[] = [];
+    (window as unknown as { SpeechRecognition: unknown }).SpeechRecognition = function () {
+      return Object.assign(new SpeechRecognition(), { start: () => heardAs.push(audioSession.type) });
+    };
+    render(<VoiceMode {...props({ onSend: vi.fn() })} />);
+    expect(heardAs).toEqual(["auto"]);
+  });
+
   it("sends on its own once the speaker pauses", () => {
     window.localStorage.setItem(AUTO_SEND_KEY, "true");
     const onSend = acceptsAs("u1");

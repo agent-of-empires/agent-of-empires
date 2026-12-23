@@ -295,9 +295,9 @@ capabilities = ["net"]
     let err = install::approve_installed("acme.regrant", "sha256:stale")
         .unwrap_err()
         .to_string();
-    assert!(err.contains("changed on disk"), "got: {err}");
+    assert!(err.contains("changed since disclosure"), "got: {err}");
 
-    install::approve_installed("acme.regrant", &consent.manifest_hash).unwrap();
+    install::approve_installed("acme.regrant", &consent.fingerprint).unwrap();
     let reg = load_registry();
     let plugin = reg.get("acme.regrant").unwrap();
     assert!(plugin.active(), "re-approval must reactivate the plugin");
@@ -358,10 +358,10 @@ capabilities = ["net"]
     text.push_str("\n# tampered after disclosure\n");
     std::fs::write(&installed, text).unwrap();
 
-    let err = install::approve_installed("acme.stale", &consent.manifest_hash)
+    let err = install::approve_installed("acme.stale", &consent.fingerprint)
         .unwrap_err()
         .to_string();
-    assert!(err.contains("changed on disk"), "got: {err}");
+    assert!(err.contains("changed since disclosure"), "got: {err}");
     assert!(
         load_registry()
             .get("acme.stale")

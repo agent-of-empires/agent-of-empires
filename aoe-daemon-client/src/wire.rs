@@ -1070,6 +1070,9 @@ pub struct TerminalSize {
 pub struct StartSessionBody {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<TerminalSize>,
+    /// Refuses a pane whose program ended instead of starting it. `/start` ignores it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub only_if_running: bool,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -1230,6 +1233,9 @@ pub struct EnsureToolBody {
     pub size: Option<TerminalSize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adoption: Option<crate::LegacyToolAdoption>,
+    /// See [`StartSessionBody::only_if_running`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub only_if_running: bool,
 }
 
 #[cfg(test)]
@@ -1339,6 +1345,9 @@ pub struct PluginPageTerminalBody {
     /// Ends a running program first.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub restart: bool,
+    /// See [`StartSessionBody::only_if_running`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub only_if_running: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

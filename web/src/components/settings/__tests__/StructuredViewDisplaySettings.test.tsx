@@ -20,16 +20,18 @@ afterEach(cleanup);
 
 describe("StructuredViewDisplaySettings localStorage contract", () => {
   it("keeps conversations alive off by default and clamps the limit once enabled", () => {
-    const { getByTestId, queryByLabelText, getByLabelText } = render(<StructuredViewDisplaySettings />);
+    const { getByRole, queryByLabelText, getByLabelText } = render(<StructuredViewDisplaySettings />);
     expect(queryByLabelText("Conversation keep-alive limit")).toBeNull();
 
-    fireEvent.click(getByTestId("persistent-structured-views-toggle"));
+    fireEvent.click(getByRole("switch", { name: /Keep conversations alive/ }));
     expect(readStored().persistentStructuredViews).toBe(true);
 
     const limit = getByLabelText("Conversation keep-alive limit");
     fireEvent.change(limit, { target: { value: "4" } });
+    fireEvent.blur(limit);
     expect(readStored().maxPersistentStructuredViews).toBe(4);
     fireEvent.change(limit, { target: { value: "99" } });
+    fireEvent.blur(limit);
     expect(readStored().maxPersistentStructuredViews).toBe(5);
   });
 

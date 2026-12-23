@@ -66,7 +66,7 @@ test("a cloud provider writes at each pause and hears each second once, and Stop
   await expect(page.getByText(/^0:(0[4-9]|[1-5]\d)$/)).toBeVisible();
   await message.press("x");
   await expect(message).toHaveValue("Please run clippy now");
-  await expect(page.getByRole("button", { name: "Send" })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "Send", exact: true })).toHaveCount(0);
   await page.getByRole("button", { name: "Stop dictating" }).tap();
   const recorded = (Date.now() - started) / 1000;
 

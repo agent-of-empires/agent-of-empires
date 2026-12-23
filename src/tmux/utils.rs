@@ -1161,10 +1161,9 @@ pub(crate) fn remove_owned_pane(
         &effect,
         &refusal,
     ]);
-    let deadline = crate::tmux::TmuxCommandDeadline::new();
     #[cfg(any(test, debug_assertions))]
     owned_probe_test_support::before_removal(expected);
-    let output = deadline.run(&mut command)?;
+    let output = crate::tmux::run_kill(&mut command)?;
     anyhow::ensure!(
         output.status.success(),
         "owned pane removal failed: {}",
@@ -1205,6 +1204,14 @@ pub fn probe_pane(session_name: &str) -> PaneProbe {
         return PaneProbe::Missing;
     };
     probe_pane_at(&first, &deadline)
+}
+
+/// Whether the session's program is known to have ended; false when tmux did not answer.
+pub fn pane_ended(session_name: &str) -> bool {
+    matches!(
+        probe_pane(session_name),
+        PaneProbe::Missing | PaneProbe::Dead
+    )
 }
 
 /// [`probe_pane`] of the pane `target` names.
@@ -1608,12 +1615,11 @@ pub fn tmux_prefix_display() -> &'static str {
 /// Kill a session, accepting only confirmed session or server absence.
 /// Callers refresh the session cache after success.
 pub(crate) fn kill_session_if_present(name: &str) -> Result<()> {
-    let output =
-        crate::tmux::run_tmux_command_with_timeout(crate::tmux::tmux_query_command().args([
-            "kill-session",
-            "-t",
-            &format!("={name}"),
-        ]))?;
+    let output = crate::tmux::run_kill(crate::tmux::tmux_query_command().args([
+        "kill-session",
+        "-t",
+        &format!("={name}"),
+    ]))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let absent = crate::tmux::tmux_no_server_running(&output.stderr)

@@ -95,6 +95,21 @@ fn resting_on_a_row_previews_its_pane_until_a_key() {
     h.assert_screen_contains("pointer preview");
     h.assert_screen_not_contains("LIVE");
 
+    let pane = cell_of(&h, &format!("pane-of-{other}"));
     h.send_keys("F9");
     h.wait_for_absent(&format!("pane-of-{other}"), Duration::from_secs(10));
+
+    // A click on that preview brings the selected session back, but must not focus its pane:
+    // the key after it is still Home's. The next click is on the pane itself.
+    h.send_mouse_move(pane.0, pane.1);
+    h.send_mouse_move(col, row);
+    h.wait_for_timeout(&format!("pane-of-{other}"), STARTUP);
+    h.send_mouse_click(0, pane.0, pane.1);
+    h.assert_screen_not_contains(&format!("pane-of-{other}"));
+    h.send_keys("?");
+    h.wait_for("Keyboard Shortcuts");
+    h.send_keys("Escape");
+    h.wait_for_absent("Keyboard Shortcuts", Duration::from_secs(10));
+    h.send_mouse_click(0, pane.0, pane.1);
+    h.wait_for_timeout("LIVE \u{2192}", STARTUP);
 }
