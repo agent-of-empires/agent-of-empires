@@ -995,6 +995,9 @@ pub(crate) struct UnstoredSessionChange {
     /// An assignment observed behind `changes`, observed again in full once they land and
     /// kept until its own write lands or proves superseded.
     assignment: Option<QueuedAssignment>,
+    /// A write of `changes` is in flight. They stay here until it lands, so a launch after a
+    /// cancelled caller still sees them.
+    writing: bool,
 }
 
 type QueuedAssignment = (crate::acp::protocol::AcpBroadcastFrame, String, bool);
@@ -1008,46 +1011,59 @@ pub(super) fn persist_or_keep(
     generation: u64,
     change: Option<AcpSessionChange>,
 ) -> anyhow::Result<()> {
-    let kept = state
-        .unstored_session_changes
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(id);
-    let (mut changes, mut assignment) = match kept {
-        Some(kept) if kept.profile == profile && kept.generation == generation => {
-            (kept.changes, kept.assignment)
-        }
-        Some(kept) => {
-            tracing::warn!(target: "acp.event_listener", session = %id,
-                kept_generation = kept.generation, generation,
-                "dropping identity changes kept for another launch");
-            (Vec::new(), None)
-        }
-        None => (Vec::new(), None),
-    };
-    if let Some(change) = change {
-        changes.push(change);
-        // It follows the queued assignment, so it supersedes it.
-        assignment = None;
-    }
-    let result = persist_acp_session_change(state.clone(), &profile, id, generation, &changes);
-    if result.is_ok() {
-        changes.clear();
-    }
-    if !changes.is_empty() || assignment.is_some() {
-        state
+    let changes = {
+        let mut kept = state
             .unstored_session_changes
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                id.to_owned(),
-                UnstoredSessionChange {
-                    profile,
-                    generation,
-                    changes,
-                    assignment,
-                },
-            );
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(stale) = kept
+            .get(id)
+            .filter(|kept| kept.profile != profile || kept.generation != generation)
+        {
+            tracing::warn!(target: "acp.event_listener", session = %id,
+                kept_generation = stale.generation, generation,
+                "dropping identity changes kept for another launch");
+            kept.remove(id);
+        }
+        use std::collections::hash_map::Entry;
+        let entry = match kept.entry(id.to_owned()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(_) if change.is_none() => return Ok(()),
+            Entry::Vacant(entry) => entry.insert(UnstoredSessionChange {
+                profile: profile.clone(),
+                generation,
+                changes: Vec::new(),
+                assignment: None,
+                writing: false,
+            }),
+        };
+        if let Some(change) = change {
+            entry.changes.push(change);
+            // It follows the queued assignment, so it supersedes it.
+            entry.assignment = None;
+        }
+        if entry.writing {
+            anyhow::bail!("an earlier write of the session's changes has not landed yet");
+        }
+        entry.writing = true;
+        entry.changes.clone()
+    };
+    let result = persist_acp_session_change(state.clone(), &profile, id, generation, &changes);
+    let mut kept = state
+        .unstored_session_changes
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = kept
+        .get_mut(id)
+        .filter(|entry| entry.writing && entry.profile == profile && entry.generation == generation)
+    {
+        entry.writing = false;
+        if result.is_ok() {
+            entry.changes.drain(..changes.len());
+        }
+        if entry.changes.is_empty() && entry.assignment.is_none() {
+            kept.remove(id);
+        }
     }
     result
 }
@@ -1325,9 +1341,12 @@ async fn persist_assignment(
             if entry
                 .assignment
                 .as_ref()
-                .is_some_and(|(queued, ..)| queued.seq > frame.seq)
+                .is_some_and(|(queued, _, queued_replay)| {
+                    queued.seq > frame.seq
+                        || (queued.seq == frame.seq && from_replay && !queued_replay)
+                })
             {
-                // A stale replay never replaces a newer observation.
+                // A stale replay never replaces a newer observation, nor a replay a live one.
                 return None;
             }
             if !entry.changes.is_empty() {
@@ -1346,6 +1365,7 @@ async fn persist_assignment(
                         generation,
                         changes: Vec::new(),
                         assignment: Some((frame.clone(), assigned_id.clone(), from_replay)),
+                        writing: false,
                     },
                 );
             }
@@ -3870,7 +3890,7 @@ mod tests {
     }
 
     /// A queued assignment survives its own refused or cancelled write after the clear lands,
-    /// a stale replay never replaces it, and the next retry applies it.
+    /// a stale or same-seq replay never replaces it, and the next retry applies it.
     #[tokio::test]
     #[serial_test::serial]
     async fn a_queued_assignment_outlives_its_refused_write() {
@@ -3888,6 +3908,7 @@ mod tests {
         };
         observe(2, "new", false).await;
         observe(1, "stale", true).await;
+        observe(2, "replayed", true).await;
         assert_eq!(queued(), Some((2, "new".into(), 1)));
 
         let degraded = state.canonical_health.read().await.clone();
@@ -3908,6 +3929,52 @@ mod tests {
         let disk = test_support::load_instances_from_disk_for_test("default");
         assert_eq!(disk[0].acp_session_id.as_deref(), Some("new"));
         assert!(state.unstored_session_changes.lock().unwrap().is_empty());
+    }
+
+    /// A drain cancelled while its clear is being written keeps the clear in view: a launch
+    /// refuses until the write lands, then goes ahead (#7904).
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_cancelled_drain_keeps_launches_out_until_its_write_lands() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let (state, id, _) = refused_clear_behind_a_worker().await;
+        *state.canonical_health.write().await = crate::daemon::RuntimeHealth::Healthy;
+        let storage = crate::session::Storage::new_unwatched("default").unwrap();
+        let lifecycle = storage.acquire_instance_lifecycle_lock(&id).unwrap();
+        let kept = |writing: bool| {
+            let kept = state.unstored_session_changes.lock().unwrap();
+            kept.get(&id).is_some_and(|entry| entry.writing == writing)
+        };
+        let drain = drain_unstored_session_changes(&state, &id);
+        assert!(futures_util::FutureExt::now_or_never(drain).is_none());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !kept(true) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the write never started"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let launch =
+            || crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &id, false);
+        let refused = launch()
+            .await
+            .err()
+            .expect("a launch while the clear is written");
+        assert!(refused.is::<SessionChangesUnsaved>(), "{refused:#}");
+
+        drop(lifecycle);
+        while kept(true) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the write never landed"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(!kept(false));
+        let disk = test_support::load_instances_from_disk_for_test("default");
+        assert!(disk[0].fork_pending.is_none());
+        assert!(launch().await.is_ok());
     }
 
     // Applying Cleared must null the stored id and force a clean restart by
