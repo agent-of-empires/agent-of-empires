@@ -861,6 +861,8 @@ export interface PluginView {
   ui_contributions: { slot: string; id: string }[];
   granted: boolean;
   needs_reapproval: boolean;
+  /** The installed commit or file hash, null when none is recorded. A reinstall can change it but not `version`. */
+  revision: string | null;
 }
 
 export interface PluginListResponse {

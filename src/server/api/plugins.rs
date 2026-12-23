@@ -102,14 +102,35 @@ async fn update_source_gate(id: &str, principal: Option<&Principal>) -> Result<(
     Ok(())
 }
 
+#[derive(Serialize)]
+struct ListedPlugin {
+    #[serde(flatten)]
+    view: plugin::view::PluginView,
+    /// The installed revision, which retires an update check made before a reinstall.
+    revision: Option<String>,
+}
+
 /// `GET /api/plugins`: every known plugin plus load errors.
 pub async fn list_plugins(State(state): State<std::sync::Arc<AppState>>) -> Response {
     if let Some(resp) = super::cityhall_block(&state) {
         return resp;
     }
+    let lock = match tokio::task::spawn_blocking(plugin::lockfile::Lockfile::load).await {
+        Ok(Ok(lock)) => lock,
+        // The list still works without it; an update check reports the error.
+        _ => Default::default(),
+    };
     let registry = plugin::registry();
+    let plugins: Vec<_> = registry
+        .all()
+        .iter()
+        .map(|p| ListedPlugin {
+            view: p.view(),
+            revision: lock.get(p.id()).map(|l| l.revision().to_string()),
+        })
+        .collect();
     Json(json!({
-        "plugins": registry.all().iter().map(|p| p.view()).collect::<Vec<_>>(),
+        "plugins": plugins,
         "load_errors": registry.load_errors(),
     }))
     .into_response()
@@ -2341,14 +2362,16 @@ mod tests {
         let entry = Config::load().unwrap().plugins["aoe.dev-fixture"].clone();
         assert_eq!(entry.source, Some(recorded_source));
         assert!(entry.dev);
-        assert_eq!(
-            plugin::lockfile::Lockfile::load()
-                .unwrap()
-                .get("aoe.dev-fixture")
-                .unwrap()
-                .version,
-            "3.0.0"
-        );
+        let locked = plugin::lockfile::Lockfile::load().unwrap();
+        let locked = locked.get("aoe.dev-fixture").unwrap();
+        assert_eq!(locked.version, "3.0.0");
+        let list: serde_json::Value = decode(list_plugins(State(state.clone())).await).await;
+        let listed = list["plugins"].as_array().unwrap().iter();
+        let revisions: Vec<_> = listed
+            .filter(|p| p["id"] == "aoe.dev-fixture")
+            .map(|p| p["revision"].as_str())
+            .collect();
+        assert_eq!(revisions, [Some(locked.tree_hash.as_str())]);
         let response = start_plugin_uninstall(
             State(state.clone()),
             None,
