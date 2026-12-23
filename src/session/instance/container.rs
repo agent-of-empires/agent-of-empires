@@ -944,7 +944,8 @@ impl Instance {
     }
 
     /// Whether the session's existing container was built with other provider grants than a
-    /// container built now: another agent's provider (a switch that never took over), or
+    /// container built now: another agent's provider (a switch that never took over), on a
+    /// switch any grant but the one the target gets under the host's environment now, or
     /// mounts and routing a plugin update has since changed. A container without the label
     /// predates it and is kept.
     pub fn provider_binding_stale(&self, store: &dyn SessionStore) -> Result<bool> {
@@ -963,7 +964,7 @@ impl Instance {
         }
         let agent = self.launch_provider_agent(&config.profile);
         let binding = container_config::container_provider_binding(
-            &self.provider_selection(&self.get_tool_command(), agent.as_deref()),
+            &self.provider_selection(&self.get_tool_command(), &agent),
             sandbox,
             &config.profile.session,
         )?;
@@ -1727,10 +1728,26 @@ impl Instance {
         profile: &crate::session::Config,
         merged: &crate::session::config::SessionConfig,
     ) -> Option<String> {
+        self.provider_agent_admitting(profile, merged, self.admitted_agent())
+    }
+
+    fn admitted_agent(&self) -> Option<&str> {
+        self.launch_admission
+            .as_ref()
+            .and_then(|a| a.agent.as_deref())
+    }
+
+    /// [`Self::provider_agent`] with `admitted` as the admitted agent.
+    fn provider_agent_admitting(
+        &self,
+        profile: &crate::session::Config,
+        merged: &crate::session::config::SessionConfig,
+        admitted: Option<&str>,
+    ) -> Option<String> {
         let registry = crate::acp::AgentRegistry::with_defaults();
         let default_agent = profile.acp.resolved_default_agent();
-        let agent = match self.launch_admission.as_ref().and_then(|a| a.agent.clone()) {
-            Some(admitted) => admitted,
+        let agent = match admitted {
+            Some(admitted) => admitted.to_string(),
             None => crate::acp::agent_registry::pick_acp_agent_name_with_default(
                 &registry,
                 merged,
@@ -1750,16 +1767,20 @@ impl Instance {
     }
 
     /// [`Self::provider_agent`] of a Structured session under this row's profile and
-    /// repository settings; `None` for any other view.
-    fn launch_provider_agent(&self, profile: &crate::session::Config) -> Option<String> {
+    /// repository settings, and whether it differs from the stored row's: a switch.
+    /// `(None, false)` for any other view.
+    fn launch_provider_agent(&self, profile: &crate::session::Config) -> (Option<String>, bool) {
         if self.view != View::Structured {
-            return None;
+            return (None, false);
         }
         let merged = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
             &self.effective_profile(),
             self.repo_config_path(),
         );
-        self.provider_agent(profile, &merged.session)
+        let agent = self.provider_agent(profile, &merged.session);
+        let switch = self.admitted_agent().is_some()
+            && self.provider_agent_admitting(profile, &merged.session, None) != agent;
+        (agent, switch)
     }
 
     /// Forgets an admission for a switch to `target` that the row never adopted, so a container
@@ -1774,15 +1795,16 @@ impl Instance {
         }
     }
 
-    /// The tool, run with `command`, and `agent`, whose providers a container of this
-    /// session applies ([`Self::provider_agent`]).
+    /// The tool, run with `command`, and the agent of [`Self::launch_provider_agent`], whose
+    /// providers a container of this session applies.
     fn provider_selection<'a>(
         &'a self,
         command: &'a str,
-        agent: Option<&'a str>,
+        (agent, switch): &'a (Option<String>, bool),
     ) -> container_config::ContainerAgentSelection<'a> {
         container_config::ContainerAgentSelection::new(&self.tool, Some(command))
-            .with_provider_agent(agent)
+            .with_provider_agent(agent.as_deref())
+            .with_agent_switch(*switch)
     }
 
     /// [`Self::build_container_config`] with `fold` deciding what the build
@@ -1813,7 +1835,7 @@ impl Instance {
         container_config::build_container_config(
             &self.project_path,
             sandbox,
-            self.provider_selection(&self.get_tool_command(), agent.as_deref())
+            self.provider_selection(&self.get_tool_command(), &agent)
                 .with_selected_agent(selected_agent.as_deref())
                 .with_credential_fold(fold),
             container_config::SandboxYolo {
@@ -2288,6 +2310,40 @@ mod tests {
                 "{stored} -> {target}"
             );
         }
+        // Without a pick, a switch reuses a container only with the grant the target gets
+        // under the host flag now; a launch of the same agent keeps it across a flag change.
+        let reused = |stored: &str, target: &str, built_flag: bool, flag: bool| {
+            let set_flag = |on: bool| {
+                if on {
+                    std::env::set_var("CLAUDE_CODE_USE_VERTEX", "1")
+                } else {
+                    std::env::remove_var("CLAUDE_CODE_USE_VERTEX")
+                }
+            };
+            let mut inst = sandboxed_instance("claude");
+            inst.project_path = project.to_string_lossy().into_owned();
+            inst.view = View::Structured;
+            inst.agent_name = Some(stored.to_string());
+            set_flag(built_flag);
+            let built = inst.build_container_config_for_test().unwrap();
+            inst.launch_admission = Some(LaunchAdmission {
+                agent: Some(target.to_string()),
+                request_env: Vec::new(),
+            });
+            set_flag(flag);
+            let accepted = inst.build_container_config_for_test().unwrap();
+            set_flag(false);
+            (accepted.provider_binding.accepted).contains(&built.provider_binding.label)
+        };
+        for (stored, target, built_flag, flag, kept) in [
+            ("codex", "claude", true, true, false),
+            ("codex", "claude", false, false, true),
+            ("claude", "codex", true, true, false),
+            ("claude", "claude", true, false, true),
+        ] {
+            let case = format!("{stored} -> {target}, flag {built_flag} -> {flag}");
+            assert_eq!(reused(stored, target, built_flag, flag), kept, "{case}");
+        }
         // A custom agent inherits Claude's mount and forwarded keys through the profile's
         // `agent_detect_as`, never through a repository's, which still routes it.
         std::fs::create_dir_all(project.join(".agent-of-empires")).unwrap();
@@ -2335,6 +2391,8 @@ mod tests {
         })
         .unwrap();
         assert_eq!(granted(), (true, true), "profile");
+        // A switch to an agent with the same grants keeps the container.
+        assert!(reused("claude", "work-claude", true, true), "same grants");
 
         // The repository routes `work-codex` to Claude, the profile to Codex: the launch runs
         // Claude but takes Codex's grants, even with the host flag set.

@@ -2879,6 +2879,8 @@ pub(crate) struct ContainerAgentSelection<'a> {
     /// The ACP agent a structured session runs, whose providers the container
     /// applies; `None` applies the tool's.
     provider_agent: Option<&'a str>,
+    /// The launch runs another agent than the stored row's.
+    agent_switch: bool,
 }
 
 impl<'a> ContainerAgentSelection<'a> {
@@ -2889,12 +2891,20 @@ impl<'a> ContainerAgentSelection<'a> {
             selected_agent: None,
             credential_fold: CredentialFold::Freshest,
             provider_agent: None,
+            agent_switch: false,
         }
     }
 
     /// Set the ACP agent whose providers apply (see [`Self::provider_agent`]).
     pub(crate) fn with_provider_agent(mut self, agent: Option<&'a str>) -> Self {
         self.provider_agent = agent;
+        self
+    }
+
+    /// Mark a launch that runs another agent than the stored row's (see
+    /// [`Self::agent_switch`]).
+    pub(crate) fn with_agent_switch(mut self, agent_switch: bool) -> Self {
+        self.agent_switch = agent_switch;
         self
     }
 
@@ -2938,7 +2948,7 @@ impl<'a> ContainerAgentSelection<'a> {
             home,
             crate::containers::get_container_runtime().supports_read_only_volumes(),
         );
-        let binding = provider_binding(&providers, pick);
+        let binding = provider_binding(&providers, pick, self.agent_switch);
         ProviderGrant {
             providers,
             mounts,
@@ -2967,15 +2977,16 @@ pub(crate) fn container_provider_binding(
 
 /// What a container takes from its agent's providers: `none` when no provider is in effect,
 /// else a digest of the one in effect, its declared id, routing flags when picked,
-/// activation key name, forwarded keys and mounts. A container is reused with any label the
-/// selection could get under any host environment: the picked provider's alone, else `none`
-/// or that of a provider a host variable activates. So a container granted nothing serves
-/// any agent without a pick, a daemon restarted under another environment keeps its
-/// container, and one built for another agent, pick or plugin update is replaced. The
-/// agent's name is left out: an alias reaches the same grants under another name.
+/// activation key name, forwarded keys and mounts. A launch of the same agent reuses a
+/// container with any label it could get under any host environment: the picked provider's
+/// alone, else `none` or that of a provider a host variable activates, so a daemon restarted
+/// under another environment keeps its container. A `switch` to another agent reuses only
+/// the label a build gets now, so the target never runs with more or fewer grants than its
+/// own. The agent's name is left out: an alias reaches the same grants under another name.
 fn provider_binding(
     providers: &[aoe_plugin_api::agent_integration::AgentProvider],
     pick: Option<&str>,
+    switch: bool,
 ) -> crate::containers::container_interface::ProviderBinding {
     use sha2::{Digest, Sha256};
     let digest = |p: &aoe_plugin_api::agent_integration::AgentProvider, picked: bool| -> String {
@@ -2990,6 +3001,7 @@ fn provider_binding(
     let label = crate::session::environment::effective_provider(providers, pick)
         .map_or_else(|| "none".to_string(), |(p, picked)| digest(p, picked));
     let accepted = match pick.and_then(|pick| providers.iter().find(|p| p.id == pick)) {
+        _ if switch => vec![label.clone()],
         Some(picked) => vec![digest(picked, true)],
         None => std::iter::once("none".to_string())
             .chain(
@@ -8705,22 +8717,25 @@ volume_ignores = ["target", "node_modules"]
             assert_eq!(mount.read_only, read_only_volumes);
         }
 
-        // A container granted nothing serves Claude and Codex alike without a pick; one
-        // holding a grant serves only a selection that can get it, under the same plugin.
-        let nothing = provider_binding(providers, None);
+        // Without a pick, a launch of the same agent reuses a container granted nothing or
+        // anything it can get; one holding a grant serves only a selection that can get it,
+        // under the same plugin.
+        let nothing = provider_binding(providers, None, false);
         assert_eq!(nothing.label, "none");
-        assert!(provider_binding(&[], None)
+        assert!(provider_binding(&[], None, false)
             .accepted
             .contains(&nothing.label));
         std::env::set_var("CLAUDE_CODE_USE_VERTEX", "1");
-        let activated = provider_binding(providers, None).label;
+        let activated = provider_binding(providers, None, false).label;
         std::env::remove_var("CLAUDE_CODE_USE_VERTEX");
-        let picked = provider_binding(providers, Some("vertex")).label;
+        let picked = provider_binding(providers, Some("vertex"), false).label;
         assert!(nothing.accepted.contains(&activated));
         // A grant change replaces the container either way: Claude's Vertex grant to Codex,
         // and Codex's empty grant to Claude picking Vertex.
-        assert!(!provider_binding(&[], None).accepted.contains(&activated));
-        let vertex_pick = provider_binding(providers, Some("vertex")).accepted;
+        assert!(!provider_binding(&[], None, false)
+            .accepted
+            .contains(&activated));
+        let vertex_pick = provider_binding(providers, Some("vertex"), false).accepted;
         assert!(!vertex_pick.contains(&nothing.label));
         assert!(!nothing.accepted.contains(&picked));
         let mut withdrawn = providers.to_vec();
@@ -8729,7 +8744,7 @@ volume_ignores = ["target", "node_modules"]
         let vertex = rekeyed.iter_mut().find(|p| p.id == "vertex").unwrap();
         vertex.active_when = Some("OTHER_USE_VERTEX".to_string());
         for updated in [withdrawn, rekeyed] {
-            assert!(!provider_binding(&updated, None)
+            assert!(!provider_binding(&updated, None, false)
                 .accepted
                 .contains(&activated));
         }
