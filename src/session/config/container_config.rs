@@ -8109,7 +8109,7 @@ sandbox = "pane_scoped"
         let at = |rest: &str| format!("{}/{rest}", home.path().display());
         let body = serde_json::json!({ "pluginRoot": at("b") });
         fs::write(host.join(installed), body.to_string()).unwrap();
-        let manifest = claude_takeover(74, ".claude", "capabilities = [\"session.integration\"]\n")
+        let manifest = claude_takeover(75, ".claude", "capabilities = [\"session.integration\"]\n")
             + &format!("copy_dirs = [\"plugins\"]\n[agent_integrations.sandbox_mounts.rewrite_home_paths]\nfiles = [\"{installed}\"]\nkeys = [\"pluginRoot\"]\n");
         crate::session::test_support::install_agent_plugin("aoe.claude", &manifest);
         let session = super::super::SessionConfig::default();
