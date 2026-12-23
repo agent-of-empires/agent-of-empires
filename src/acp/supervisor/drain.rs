@@ -1257,7 +1257,15 @@ impl<S: BroadcastSink> Drain<S> {
         }
         // Like spawn_inner, keep the cooperative handshake result so a
         // concurrent permanent stop can retire its adapter-side session.
-        let mut launched = (self.launcher)(config.clone(), AcpSessionId(session_id.clone())).await;
+        let mut launched = super::launch::launch_admitted(
+            &self.launcher,
+            self.adapter_installer.as_ref(),
+            &mut config,
+            session_id,
+            reservation.cancellation(),
+            |event| self.publish(event.clone()),
+        )
+        .await;
         let mut degraded = None;
         if let Err(err) = &launched {
             if let Some(name) = neutral_boot_fallback(

@@ -372,8 +372,17 @@ impl<S: BroadcastSink> Supervisor<S> {
         config.logged_subagents = self.sink.logged_subagent_ids(session_id);
         // The client observes the Lease cancellation during its handshake.
         // Retain its result so retirement can still delete adapter-side state.
-        let mut launched =
-            (self.launcher)(config.clone(), AcpSessionId(session_id.to_string())).await;
+        let mut launched = launch_admitted(
+            &self.launcher,
+            self.adapter_installer.as_ref(),
+            &mut config,
+            session_id,
+            reservation.cancellation(),
+            |event| {
+                self.publish_next(session_id, event);
+            },
+        )
+        .await;
         let mut degraded = None;
         if let Err(err) = &launched {
             if let Some(name) = neutral_boot_fallback(
@@ -1377,6 +1386,27 @@ pub(super) async fn set_up_adapter(
             publish(&notice("info", format!("Stopped installing {connector}.")));
             AdapterSetup::Cancelled
         }
+    }
+}
+
+/// Start `config`. A plugin adapter definition that changed after setup is set up again
+/// from the current one and started once more; a second change fails the launch.
+pub(super) async fn launch_admitted(
+    launcher: &super::Launcher,
+    installer: Option<&super::AdapterInstaller>,
+    config: &mut SpawnConfig,
+    session_id: &str,
+    cancellation: &CancellationToken,
+    mut publish: impl FnMut(&Event),
+) -> Result<AcpClient, AcpError> {
+    let launched = launcher(config.clone(), AcpSessionId(session_id.to_string())).await;
+    if !matches!(launched, Err(AcpError::AdapterDefinitionChanged { .. })) {
+        return launched;
+    }
+    match set_up_adapter(installer, config, cancellation, &mut publish).await {
+        AdapterSetup::Ready => launcher(config.clone(), AcpSessionId(session_id.to_string())).await,
+        AdapterSetup::Failed(error) => Err(error),
+        AdapterSetup::Cancelled => Err(AdapterSetup::cancelled()),
     }
 }
 

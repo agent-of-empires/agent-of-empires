@@ -57,9 +57,9 @@ pub use reset::ResetSessionOutcome;
 #[cfg(any(test, debug_assertions))]
 pub use resolve_command::skip_fixed_search_dirs;
 pub use resolve_command::{
-    adapter_needing_setup, derived_agent_cli_env, find_agent_binary, inject_agent_cli_env,
-    install_pinned_adapter, is_bare_command, on_agent_path, resolve_agent_command,
-    revalidate_plugin_adapter, ResolvedAgentCommand, Unresolved,
+    adapter_needing_setup, check_admitted_plugin_adapter, derived_agent_cli_env, find_agent_binary,
+    inject_agent_cli_env, install_pinned_adapter, is_bare_command, on_agent_path,
+    resolve_agent_command, revalidate_plugin_adapter, ResolvedAgentCommand, Unresolved,
 };
 pub(crate) use runner::wrap_in_scope;
 pub use session_sandbox::{effective_launch_env, SessionSandbox};
@@ -707,7 +707,7 @@ impl AcpClient {
         if let Some(path) = config.additional_dirs.iter().find(|dir| !dir.exists()) {
             return Err(AcpError::ProjectPathMissing { path: path.clone() });
         }
-        revalidate_plugin_adapter(&mut config);
+        check_admitted_plugin_adapter(&mut config)?;
         inject_agent_cli_env(&mut config)?;
         let state = Arc::<SessionState>::default();
         state.pin_presentations(config.execution.as_ref());

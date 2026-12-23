@@ -443,6 +443,17 @@ impl AgentRegistry {
         Some(proxy)
     }
 
+    /// Whether [`Self::refresh_plugin_adapter`] would move this launch to another definition.
+    /// A row that is gone is no change: the refresh refuses it instead.
+    pub fn plugin_adapter_changed(&self, spec: &AgentSpec, proxy: Option<&ProxySpec>) -> bool {
+        let (mut current, mut current_proxy) = (spec.clone(), proxy.cloned());
+        self.refresh_plugin_adapter(&mut current, current_proxy.as_mut())
+            .is_some()
+            && (current.plugin_adapter != spec.plugin_adapter
+                || current.args != spec.args
+                || serde_json::to_value(&current_proxy).ok() != serde_json::to_value(proxy).ok())
+    }
+
     /// The registry row whose adapter a spawn of `name` runs, by the precedence of
     /// [`Self::resolve_spec`]; `None` when the user's own command or no row serves it.
     pub fn launched_row(
@@ -765,16 +776,20 @@ mod tests {
             .and_then(|row| row.proxy.as_mut())
             .unwrap();
         let next = ("bin/proxy-v2", AcpFailurePolicy::NeutralBoot);
-        let proxy = updated(
+        let current = updated(
             Some("update"),
             "2.2.0",
             "adapter-v2",
             &["--acp", "--v2"],
             next,
-        )
-        .refresh_plugin_adapter(&mut launch, Some(launched))
-        .cloned()
-        .unwrap();
+        );
+        let proxy = current
+            .refresh_plugin_adapter(&mut launch, Some(launched))
+            .cloned()
+            .unwrap();
+        // The launch starts only while the definition it was set up from stands.
+        assert!(!current.plugin_adapter_changed(&launch, Some(&*launched)));
+        assert!(registry(None).plugin_adapter_changed(&launch, Some(&*launched)));
         // The launched proxy moves with its adapter.
         assert!(launched.command.ends_with("acme/bin/proxy-v2"));
         assert_eq!(

@@ -146,6 +146,25 @@ pub fn revalidate_plugin_adapter(config: &mut super::SpawnConfig) {
     config.adapter_compat.clone_from(&current.adapter);
 }
 
+/// The final check before a process starts: it runs the plugin adapter definition its
+/// setup admitted, or none.
+pub fn check_admitted_plugin_adapter(
+    config: &mut super::SpawnConfig,
+) -> Result<(), super::AcpError> {
+    let Some(adapter) = &config.spec.plugin_adapter else {
+        return Ok(());
+    };
+    let registry = crate::acp::agent_registry::AgentRegistry::with_defaults();
+    if registry.plugin_adapter_changed(&config.spec, config.proxy.as_ref()) {
+        return Err(super::AcpError::AdapterDefinitionChanged {
+            plugin_id: adapter.plugin_id.clone(),
+        });
+    }
+    // Unchanged, or withdrawn: the refresh then takes the grant away.
+    registry.refresh_plugin_adapter(&mut config.spec, config.proxy.as_mut());
+    Ok(())
+}
+
 /// The adapter to install before this Session starts: missing or predating
 /// this build, with `acp.auto_install_adapters` on.
 pub async fn adapter_needing_setup(

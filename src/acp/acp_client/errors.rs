@@ -42,6 +42,9 @@ pub enum AcpError {
     /// instead of burning the respawn budget against the same limit.
     #[error("agent is rate-limited during startup: {}", .0.status)]
     RateLimited(Box<crate::acp::state::RateLimitInfo>),
+    /// The plugin's adapter definition changed after setup admitted it; nothing started.
+    #[error("plugin `{plugin_id}` changed its adapter while the session was starting")]
+    AdapterDefinitionChanged { plugin_id: String },
     /// The runner's proxy launch config could not be written; no proxy ran.
     #[error("proxy launch config: {0}")]
     ProxyLaunchConfig(String),
