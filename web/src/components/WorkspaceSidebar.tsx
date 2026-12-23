@@ -249,14 +249,17 @@ export function WorkspaceSidebar(props: Props) {
   }, [groups, nestedGroups]);
   const triage = useSidebarTriage(triageWorkspaces);
   const everySession = useMemo(() => triageWorkspaces.flatMap((ws) => ws.sessions), [triageWorkspaces]);
-  const pathTaken = useMemo(() => groupPathTaken(everySession), [everySession]);
-  const { onGroupCreated, onGroupRenamed } = props;
+  const { onGroupCreated, onGroupRenamed, hiddenGroups } = props;
+  const pathTaken = useMemo(() => groupPathTaken(everySession, hiddenGroups), [everySession, hiddenGroups]);
+  // A partial rename's result, kept here because the header that started it can go with the refresh.
+  const [renameNotice, setRenameNotice] = useState<string | null>(null);
   const onRenameGroup = useCallback(
     async (from: string, to: string) => {
-      // Every profile with a Session in the Group or under it, whichever header or view the rename started from.
       const clearNew = profilesUnder(everySession, to).length === 0;
-      const { refusal, moved } = await renameGroupInProfiles(from, to, profilesUnder(everySession, from), pathTaken);
-      if (moved) onGroupRenamed?.(from, to, { keepOld: refusal !== null, clearNew });
+      // Every Session in the Group or under it, whichever header or view the rename started from.
+      const { refusal, notice, moved } = await renameGroupInProfiles(from, to, everySession, pathTaken);
+      if (moved) onGroupRenamed?.(from, to, { keepOld: notice !== null, clearNew });
+      setRenameNotice(notice);
       onGroupCreated?.();
       return refusal;
     },
@@ -579,6 +582,23 @@ export function WorkspaceSidebar(props: Props) {
             )}
           </div>
           <div className="px-2 pt-1">
+            {renameNotice && (
+              <div
+                role="alert"
+                data-testid="sidebar-rename-notice"
+                className="mb-1 flex items-start gap-1 rounded-md border border-status-error/30 bg-status-error/10 py-1.5 pl-2.5 text-meta text-text-primary"
+              >
+                <p className="min-w-0 flex-1">{renameNotice}</p>
+                <button
+                  type="button"
+                  onClick={() => setRenameNotice(null)}
+                  aria-label="Dismiss"
+                  className="shrink-0 px-2 text-base leading-none text-text-subtle hover:text-text-primary cursor-pointer"
+                >
+                  &times;
+                </button>
+              </div>
+            )}
             {isNested ? (
               <NestedGroupList
                 ctx={ctx}

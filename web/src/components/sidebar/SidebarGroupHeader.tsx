@@ -53,10 +53,13 @@ interface Props {
   dragHandle?: DragHandleProps;
   /** Id of the element wrapping this Group's rows, for `aria-controls`. */
   rowsId: string;
+  /** The Repository a nested Group header sits under; empty in Groups. */
+  scope?: string;
 }
 
-// A renamed Group's header mounts under its new path after the refresh; it takes focus if the old one had it.
-let focusOnMount: string | null = null;
+// After a rename, focus goes to the header at the new path in the same Repository, once the refresh has removed the
+// one the rename started from.
+let handoff: { path: string; scope: string; from: HTMLElement } | null = null;
 
 export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props) {
   const { group, hasActiveChild, onClick, onNewSession, offline, dragHandle, rowsId } = props;
@@ -77,12 +80,13 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
   const [renaming, setRenaming] = useState(false);
   // Offline or read-only takes Rename away; the header comes back rather than the field.
   if (renaming && !props.onRename) setRenaming(false);
-  // On each refresh, so a header already at the new path takes focus as well as one the refresh mounts.
+  // On each render of the group, so a header already at the new path can take focus as well as one the refresh mounts.
+  const scope = props.scope ?? "";
   useEffect(() => {
-    if (!group.groupPath || focusOnMount !== group.groupPath) return;
-    focusOnMount = null;
+    if (!handoff || handoff.from.isConnected || handoff.path !== group.groupPath || handoff.scope !== scope) return;
+    handoff = null;
     if (!document.activeElement || document.activeElement === document.body) buttonRef.current?.focus();
-  }, [group]);
+  }, [group, scope]);
   const { menu, menuRef, openMenu, closeMenu } = useContextMenu<{ x: number; y: number }>(openedAtRef);
   // iOS Safari fires no contextmenu on a hold, so a hold opens the menu, as on a Session row.
   const longPress = useLongPress(hasMenu, (x, y) => {
@@ -281,7 +285,7 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
               // Focus comes back only from the field, not from wherever the user went while it saved.
               const active = document.activeElement;
               const ours = !active || active === document.body || !!rowRef.current?.contains(active);
-              if (ours && renamedTo) focusOnMount = renamedTo;
+              if (ours && renamedTo && buttonRef.current) handoff = { path: renamedTo, scope, from: buttonRef.current };
               // Shows the button again before handing it focus back.
               flushSync(() => setRenaming(false));
               if (ours) buttonRef.current?.focus();
