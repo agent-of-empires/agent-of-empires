@@ -1,3 +1,5 @@
+import type { SettingsSelectOption } from "../../lib/types";
+
 /** Set when a `SettingRow` draws the label: the control then renders only its input, named by the row. */
 export interface RowLabel {
   labelId: string;
@@ -27,3 +29,7 @@ export const CONTROL_CLASS: Record<ControlPlacement, string> = {
   block: "col-span-2 pt-2",
   split: "contents",
 };
+
+/** Three or fewer options that each need words show as radio rows; any other choice is a dropdown. */
+export const choiceAsRadios = (options: readonly SettingsSelectOption[]) =>
+  options.length <= 3 && options.every((o) => !!o.description);

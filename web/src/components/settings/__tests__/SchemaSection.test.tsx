@@ -5,7 +5,7 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { NumberField } from "../FormFields";
 import { SchemaSection } from "../SchemaSection";
 import { SettingsFolds } from "../SettingsFolds";
-import { ProfilePageContext } from "../../../lib/settingRow";
+import { SettingsPageContext } from "../../../lib/settingRow";
 import type { SettingsFieldDescriptor } from "../../../lib/types";
 
 function descriptor(
@@ -106,12 +106,12 @@ describe("SchemaSection", () => {
     );
     // Block a mounts after b, as a section that waits on /api/about does, but sits above it.
     const page = (withA: boolean) => (
-      <ProfilePageContext.Provider value>
+      <SettingsPageContext.Provider value={{ profilePage: true, allWeb: false }}>
         <SettingsFolds>
           {withA && block("a")}
           {block("b")}
         </SettingsFolds>
-      </ProfilePageContext.Provider>
+      </SettingsPageContext.Provider>
     );
     const { rerender } = render(page(false));
     rerender(page(true));
@@ -180,7 +180,7 @@ describe("SchemaSection", () => {
       descriptor({ field: "tui", label: "Terminal row", widget: { kind: "toggle" }, tui_only: true }),
     ];
     render(
-      <ProfilePageContext.Provider value>
+      <SettingsPageContext.Provider value={{ profilePage: true, allWeb: false }}>
         <SettingsFolds>
           <SchemaSection
             title="Block"
@@ -191,7 +191,7 @@ describe("SchemaSection", () => {
             onSaveField={() => true}
           />
         </SettingsFolds>
-      </ProfilePageContext.Provider>,
+      </SettingsPageContext.Provider>,
     );
     expect(document.getElementById("settings-shared-sandbox-Block")).toBeNull();
     // The shared row says it on its own line instead.

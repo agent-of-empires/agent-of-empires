@@ -188,6 +188,7 @@ pub fn plugin_field_descriptors(
                 tui_only: false,
                 web_only: false,
                 restart: false,
+                platforms: Vec::new(),
                 default: s
                     .default
                     .as_ref()
