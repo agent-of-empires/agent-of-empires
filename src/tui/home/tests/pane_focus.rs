@@ -184,7 +184,11 @@ fn a_press_before_the_new_selection_is_drawn_does_not_focus_it() {
 }
 
 /// The receipt for the split's terminal, running as `pid`.
-fn terminal_receipt(view: &HomeView, id: &str, pid: u32) -> crate::daemon::TerminalTarget {
+pub(in crate::tui) fn terminal_receipt(
+    view: &HomeView,
+    id: &str,
+    pid: u32,
+) -> crate::daemon::TerminalTarget {
     let pane = &view.get_instance(id).unwrap().auxiliary[0].pane;
     crate::daemon::TerminalTarget {
         tmux_session: pane.tmux_session.clone().unwrap(),
@@ -207,7 +211,7 @@ pub(super) fn pane_running(pid: u32) -> crate::session::LegacyToolObservation {
 }
 
 /// The characters live mode owes the pane it just entered.
-pub(super) fn held_text(view: &mut HomeView) -> String {
+pub(in crate::tui) fn held_text(view: &mut HomeView) -> String {
     let held = view.take_held_input();
     held.iter()
         .map(|input| match input {

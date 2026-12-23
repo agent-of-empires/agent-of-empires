@@ -215,7 +215,7 @@ mod live_send_boot_size_tests;
 mod live_send_mode;
 mod local_write_guard;
 mod open_session_keys;
-mod pane_focus;
+pub(in crate::tui) mod pane_focus;
 mod permission_response_dialog;
 mod pickers_groups_sort;
 pub(in crate::tui::home) use pickers_groups_sort::receipt_cursor;
@@ -694,7 +694,7 @@ fn rendered_row_text(view: &HomeView, item: &Item) -> String {
 }
 
 /// Live-send state targeting the agent pane with the default exit chord.
-pub(super) fn live_send_state(
+pub(in crate::tui) fn live_send_state(
     session_id: &str,
     title: &str,
     tmux_name: &str,

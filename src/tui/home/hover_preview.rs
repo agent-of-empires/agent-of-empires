@@ -84,6 +84,16 @@ impl HomeView {
         self.drop_hover_preview()
     }
 
+    /// Like [`Self::end_hover_preview`], for a mouse press. It was not on the pane drawn next,
+    /// so an earlier click there must not make it a double-click.
+    pub(in crate::tui) fn press_ends_hover_preview(&mut self) -> bool {
+        let ended = self.end_hover_preview();
+        if ended {
+            self.forget_preview_click();
+        }
+        ended
+    }
+
     fn drop_hover_preview(&mut self) -> bool {
         self.stop_hover_capture();
         self.hover_preview.shown.take().is_some()
