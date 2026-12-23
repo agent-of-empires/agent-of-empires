@@ -1114,57 +1114,58 @@ fn inherits_bundled_providers(plugin_id: &str, integration: &AgentIntegrationCon
         && (integration.providers.is_empty() || !applies_provider_secrets(plugin_id, integration))
 }
 
-/// [`agent_providers`] for an ACP agent, through the tool it runs: core's native
-/// agent, else the tool paired with the registry row a launch picks, its
-/// `agent_detect_as` base's included. A custom agent in `session` shadows a plugin
-/// tool of its name.
-pub fn acp_agent_providers(
-    agent: &str,
-    session: &crate::session::config::SessionConfig,
-) -> Vec<AgentProvider> {
-    registry_acp_agent_providers(super::registry(), agent, session)
-}
-
+/// [`agent_providers`] for an ACP agent: those of the tool paired with the registry row
+/// its launch runs, an `agent_detect_as` base's included, even when empty. Without a row,
+/// the tool of core's native agent or of the agent's name; `None` when that has none or
+/// the user's own command runs, so the caller may inherit. A custom agent in `session`
+/// shadows a plugin tool of its name.
 fn registry_acp_agent_providers(
     registry: std::sync::Arc<super::PluginRegistry>,
     agent: &str,
     session: &crate::session::config::SessionConfig,
-) -> Vec<AgentProvider> {
+) -> Option<Vec<AgentProvider>> {
     let rows = crate::acp::AgentRegistry::with_snapshot(&registry);
     let custom_command = session
         .agent_acp_cmd
         .get(agent)
         .is_some_and(|command| !command.trim().is_empty());
     if custom_command && rows.builtin_row(agent).is_none() {
-        return Vec::new();
+        return None;
     }
-    let tool = match crate::acp::agent_profiles::resolve(agent).native_config_agent {
-        Some(native) => native.to_owned(),
-        None => rows
-            .row_or_base(agent, &session.agent_detect_as)
-            .and_then(|row| row.paired_tool.clone())
-            .unwrap_or_else(|| agent.to_owned()),
+    let row = rows
+        .builtin_row(agent)
+        .or_else(|| rows.row_or_base(agent, &session.agent_detect_as));
+    let tool = match row {
+        Some(row) => row.paired_tool.as_deref().unwrap_or(agent),
+        None => crate::acp::agent_profiles::resolve(agent)
+            .native_config_agent
+            .unwrap_or(agent),
     };
     let custom_names = session
         .custom_agents
         .iter()
         .filter(|(_, command)| !command.trim().is_empty())
         .map(|(name, _)| name.as_str());
-    registry_agent_providers(registry, &tool, custom_names)
+    let providers = registry_agent_providers(registry, tool, custom_names);
+    (row.is_some() || !providers.is_empty()).then_some(providers)
 }
 
 /// The providers a session of `agent` run with `command` routes through: its own, else
-/// those of the native agent a custom agent or wrapper resolves to. A plugin
-/// agent never inherits them, whatever command its session stores.
+/// those of the native agent a custom agent or wrapper resolves to. An ACP lookup
+/// (`command` is `None`) keeps the list of the row its launch runs, empty or not; a
+/// terminal launch runs `command`, so it may still inherit. A plugin agent never
+/// inherits, whatever command its session stores.
 pub fn session_agent_providers(
     agent: &str,
     command: Option<&str>,
     session: &crate::session::config::SessionConfig,
 ) -> Vec<AgentProvider> {
-    let own = acp_agent_providers(agent, session);
-    if !own.is_empty()
-        || crate::session::config::container_config::declared_sandbox_agent(agent, None, session)
-            .is_some()
+    let own = match registry_acp_agent_providers(super::registry(), agent, session) {
+        Some(own) if command.is_none() || !own.is_empty() => return own,
+        own => own.unwrap_or_default(),
+    };
+    if crate::session::config::container_config::declared_sandbox_agent(agent, None, session)
+        .is_some()
     {
         return own;
     }
@@ -6003,25 +6004,25 @@ api_version = 36
     }
 
     /// A plugin's ACP id and aliases route through its tool's providers, which a
-    /// custom agent or `agent_acp_cmd` entry of the tool's name shadows.
+    /// custom agent or `agent_acp_cmd` entry of the tool's name shadows. A lookup
+    /// keeps the list of the row the launch runs, also when a takeover removed the
+    /// built-in row of a native name and when that list is empty.
     #[test]
     fn an_acp_agent_routes_through_its_paired_tools_providers() {
         let temp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(temp.path().join("bin")).unwrap();
         std::fs::write(temp.path().join("bin/proxy"), "").unwrap();
-        let manifest =
-            "id = \"acme.helper\"\nname = \"H\"\nversion = \"1.0.0\"\napi_version = 74\n\
-             [[agent_integrations]]\ntool = \"helper\"\ncommand = \"helper\"\n\
-             [agent_integrations.launch]\noneshot_flag = \"-p\"\n\
-             [agent_integrations.acp]\nid = \"helper-acp\"\naliases = [\"helper-alias\"]\n\
-             display_name = \"Helper\"\nfailure_policy = \"refuse\"\n\
-             [agent_integrations.acp.proxy]\ncommand = \"bin/proxy\"\n\
-             protocol_version = 1\nprimitive_schema_version = 3\n\
-             [[agent_integrations.providers]]\nid = \"cloud\"\nlabel = \"Cloud\"\n\
-             env = { USE_CLOUD = \"1\" }\n";
-        let registry = std::sync::Arc::new(super::super::PluginRegistry::from_test_plugins(vec![
+        let acp = |id: &str, tool: &str, acp_id: &str, command: &str, providers: &str| {
+            let manifest = format!(
+                "id = \"{id}\"\nname = \"H\"\nversion = \"1.0.0\"\napi_version = 74\n\
+                 [[agent_integrations]]\ntool = \"{tool}\"\n{command}\
+                 [agent_integrations.acp]\nid = \"{acp_id}\"\naliases = [\"{tool}-alias\"]\n\
+                 display_name = \"H\"\nfailure_policy = \"refuse\"\n\
+                 [agent_integrations.acp.proxy]\ncommand = \"bin/proxy\"\n\
+                 protocol_version = 1\nprimitive_schema_version = 3\n{providers}"
+            );
             super::super::LoadedPlugin {
-                manifest: toml::from_str(manifest).unwrap(),
+                manifest: toml::from_str(&manifest).unwrap(),
                 enabled: true,
                 trust: aoe_plugin_api::TrustLevel::Community,
                 validation: super::super::registry::ValidationState::Local,
@@ -6029,14 +6030,35 @@ api_version = 36
                 dir: Some(temp.path().to_path_buf()),
                 manifest_hash: String::new(),
                 granted: true,
-            },
+            }
+        };
+        let helper = || {
+            acp(
+                "acme.helper",
+                "helper",
+                "helper-acp",
+                "command = \"helper\"\n",
+                "[[agent_integrations.providers]]\nid = \"cloud\"\nlabel = \"Cloud\"\n\
+                 env = { USE_CLOUD = \"1\" }\n",
+            )
+        };
+        let takeover = acp("aoe.claude", "claude", "claude", "", "");
+        let registry = std::sync::Arc::new(super::super::PluginRegistry::from_test_plugins(vec![
+            helper(),
         ]));
+        let replaced = std::sync::Arc::new(super::super::PluginRegistry::from_test_plugins(vec![
+            helper(),
+            takeover,
+        ]));
+        let lookup = |registry: &std::sync::Arc<super::super::PluginRegistry>,
+                      agent: &str,
+                      session: &crate::session::config::SessionConfig| {
+            registry_acp_agent_providers(registry.clone(), agent, session)
+                .map(|providers| providers.into_iter().map(|p| p.id).collect::<Vec<_>>())
+        };
         let mut session = crate::session::config::SessionConfig::default();
         let ids = |agent: &str, session: &crate::session::config::SessionConfig| {
-            registry_acp_agent_providers(registry.clone(), agent, session)
-                .into_iter()
-                .map(|provider| provider.id)
-                .collect::<Vec<_>>()
+            lookup(&registry, agent, session).unwrap_or_default()
         };
         for agent in ["helper", "helper-acp", "helper-alias"] {
             assert_eq!(ids(agent, &session), ["cloud"], "{agent}");
@@ -6053,12 +6075,24 @@ api_version = 36
             custom.agent_acp_cmd.insert(agent.into(), command.into());
             assert_eq!(!ids(agent, &custom).is_empty(), routed, "{agent} {command}");
         }
-        // A configured base routes through the adapter the launch runs.
-        let mut based = session.clone();
-        based
-            .agent_detect_as
-            .insert("helper-acp".into(), "claude".into());
-        assert_eq!(ids("helper-acp", &based), claude);
+        // A configured base routes through the row the launch runs, an empty one included.
+        // (registry, agent, base, expected)
+        for (plugins, agent, base, expected) in [
+            (&registry, "helper-acp", "claude", Some(claude.clone())),
+            (&registry, "helper-acp", "codex", Some(Vec::new())),
+            (&registry, "claude", "helper-acp", Some(claude.clone())),
+            (
+                &replaced,
+                "claude",
+                "helper-acp",
+                Some(vec!["cloud".to_string()]),
+            ),
+            (&replaced, "claude-code", "codex", Some(Vec::new())),
+        ] {
+            let mut based = session.clone();
+            based.agent_detect_as.insert(agent.into(), base.into());
+            assert_eq!(lookup(plugins, agent, &based), expected, "{agent} {base}");
+        }
         session
             .custom_agents
             .insert("helper".into(), "my-helper".into());
