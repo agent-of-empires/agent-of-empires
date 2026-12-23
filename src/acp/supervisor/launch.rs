@@ -8,7 +8,7 @@ use tokio::sync::{mpsc, Mutex};
 use tracing::{debug, info, warn};
 
 use super::agents::{
-    apply_agent_command_override, launch_keys, log_wrapper_substitution, wrapper_substitution_for,
+    launch_keys, log_wrapper_substitution, prepare_agent_command, wrapper_substitution_for,
 };
 use super::publish::collect_resumable_background_agent_launches;
 use super::{
@@ -587,9 +587,12 @@ impl<S: BroadcastSink> Supervisor<S> {
             from_registry: spec_from_registry,
             proxy: registry_proxy,
         } = self.resolve_agent_spec(&registry, &req.agent, &resolved_cfg.session, &policy)?;
-        if let Some(ovr) = &req.agent_command_override {
-            apply_agent_command_override(&req.agent, spec_from_registry, ovr, &mut spec)?;
-        }
+        prepare_agent_command(
+            &req.agent,
+            spec_from_registry,
+            req.agent_command_override.as_ref(),
+            &mut spec,
+        )?;
         let proxy = req.proxy.clone().or(registry_proxy);
         // Resolved here, before the worker is installed, so no await sits between the install
         // and `set_mode`, and pinned on the worker for its prompts.
@@ -607,13 +610,6 @@ impl<S: BroadcastSink> Supervisor<S> {
         );
         if let Some((wrapper, base)) = &wrapper_substitution {
             log_wrapper_substitution(&req.session_id, &req.tool, wrapper, base);
-        }
-        if spec.command.contains("${aoe_data_dir}") {
-            if let Ok(data_dir) = crate::session::get_app_dir() {
-                spec.command = spec
-                    .command
-                    .replace("${aoe_data_dir}", &data_dir.to_string_lossy());
-            }
         }
 
         let acp_defaults = resolved_cfg.acp.acp_defaults_for(&req.agent);
@@ -1388,13 +1384,15 @@ pub(super) async fn set_up_adapter(
 /// operator's command, without the plugin's adapter or the compat declared for it.
 pub(super) fn drop_failed_proxy(config: &mut SpawnConfig) -> Result<(), AcpError> {
     if let Some(mut spec) = config.proxy.take().and_then(|proxy| proxy.bundled) {
-        if let Some(ovr) = &config.command_override {
-            // Preparation skips a command that does not name the plugin's adapter, so this
-            // may be its first parse.
-            apply_agent_command_override(&config.agent_key, true, ovr, &mut spec).map_err(
-                |error| AcpError::Spawn(format!("invalid agent command override: {error}")),
-            )?;
-        }
+        // Preparation skips a command that does not name the plugin's adapter, so this may be
+        // the override's first parse.
+        prepare_agent_command(
+            &config.agent_key,
+            true,
+            config.command_override.as_ref(),
+            &mut spec,
+        )
+        .map_err(|error| AcpError::Spawn(format!("invalid agent command override: {error}")))?;
         config.spec = spec;
         config.adapter_compat = None;
     }
@@ -5847,9 +5845,12 @@ time.sleep(60)
     }
 
     /// A takeover of a tool the operator gave a command falls back to the bundled agent
-    /// under that command, without the plugin's proxy or adapter.
+    /// under that command, prepared as a normal launch, without the plugin's proxy or adapter.
     #[test]
+    #[serial_test::serial]
     fn neutral_boot_keeps_the_operators_command() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let _home = crate::session::test_support::isolate_home(tmp.path());
         let mut config = runner_config(std::path::PathBuf::from("unused.sock"));
         config.agent_key = "opencode".into();
         config.spec.command = "acme-acp".into();
@@ -5873,12 +5874,16 @@ time.sleep(60)
         config.proxy = Some(proxy);
         config.command_override = Some(super::super::AgentCommandOverride {
             logical_tool: "opencode".into(),
-            command: "/opt/opencode/bin/opencode --verbose".into(),
+            command: "${aoe_data_dir}/bin/opencode --verbose".into(),
         });
         drop_failed_proxy(&mut config).unwrap();
         assert!(config.proxy.is_none() && config.spec.plugin_adapter.is_none());
         assert!(config.adapter_compat.is_none());
-        assert_eq!(config.spec.command, "/opt/opencode/bin/opencode");
+        let data_dir = crate::session::get_app_dir().unwrap();
+        assert_eq!(
+            config.spec.command,
+            format!("{}/bin/opencode", data_dir.to_string_lossy())
+        );
         assert_eq!(config.spec.args, ["--verbose", "acp"]);
     }
 

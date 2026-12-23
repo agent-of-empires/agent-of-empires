@@ -306,6 +306,27 @@ pub fn apply_agent_command_override(
     Ok(())
 }
 
+/// The command preparation every launch spec gets: the instance override, then
+/// `${aoe_data_dir}` expanded.
+pub(super) fn prepare_agent_command(
+    selected_agent: &str,
+    spec_from_registry: bool,
+    ovr: Option<&AgentCommandOverride>,
+    spec: &mut AgentSpec,
+) -> Result<(), SupervisorError> {
+    if let Some(ovr) = ovr {
+        apply_agent_command_override(selected_agent, spec_from_registry, ovr, spec)?;
+    }
+    if spec.command.contains("${aoe_data_dir}") {
+        if let Ok(data_dir) = crate::session::get_app_dir() {
+            spec.command = spec
+                .command
+                .replace("${aoe_data_dir}", &data_dir.to_string_lossy());
+        }
+    }
+    Ok(())
+}
+
 /// The `(wrapper, base)` pair when an `agent_detect_as` wrapper launches its
 /// base adapter instead of its own binary.
 pub(super) fn wrapper_substitution_for(
