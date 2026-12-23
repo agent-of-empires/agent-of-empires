@@ -1727,6 +1727,7 @@ pub(crate) enum StructuredStopTarget {
     Worker {
         runner: crate::acp::runner_lifecycle::RunnerIdentity,
         term_grace: std::time::Duration,
+        profile_identity: crate::server::reload::ProfileIdentity,
     },
 }
 
@@ -1748,6 +1749,7 @@ struct StructuredStopCommit {
     target: crate::acp::supervisor::RetirementTarget,
     publication: anyhow::Result<()>,
     worker_claim: Option<crate::server::acp_reconciler::WorkerRetirementClaim>,
+    exact_worker: bool,
 }
 
 /// A conditional stop's turn ended before the worker was captured.
@@ -1802,7 +1804,15 @@ fn commit_structured_user_stop(
             }
             (target, highest_seq, None)
         }
-        StructuredStopTarget::Worker { runner, term_grace } => {
+        StructuredStopTarget::Worker {
+            runner,
+            term_grace,
+            profile_identity,
+        } => {
+            profile_identity
+                .verify_storage(native.storage())
+                .and_then(|()| native.storage().verify_bound_profile())
+                .map_err(|_| crate::session::SessionGone)?;
             // The orphan sweep can see the Stopped row before the supervisor takes ownership.
             let claim = crate::server::acp_reconciler::WorkerRetirementClaim::try_acquire(
                 &state, id, runner,
@@ -1856,6 +1866,7 @@ fn commit_structured_user_stop(
         target,
         publication,
         worker_claim,
+        exact_worker: exact,
     })
 }
 
@@ -1872,6 +1883,7 @@ async fn finish_structured_user_stop(
         target,
         publication,
         worker_claim: _worker_claim,
+        exact_worker,
     } = committed;
     let retirement = state
         .acp_supervisor
@@ -1917,11 +1929,15 @@ async fn finish_structured_user_stop(
     publication.map_err(|error| structured_lifecycle_error(state, error))?;
     if let Err(error) = retirement {
         tracing::warn!(target: "http.api.sessions", session = %id, %error, "structured stop retirement unproven");
-        return Err(api_error(
-            StatusCode::CONFLICT,
-            "teardown_pending",
-            "The original structured worker is still stopping",
-        ));
+        let message = "The original structured worker is still stopping";
+        return Err(if exact_worker {
+            crate::server::api::api_error_with_code_header(
+                ApiErrorCode::AcpWorkerRetirementPending,
+                message,
+            )
+        } else {
+            api_error(StatusCode::CONFLICT, "teardown_pending", message)
+        });
     }
     released.map_err(|error| structured_lifecycle_error(state, error))?;
     {
@@ -1939,7 +1955,7 @@ async fn finish_structured_user_stop(
     Ok(())
 }
 
-/// The caller retains namespace, submission and instance exclusion.
+/// The caller retains profile, submission and instance exclusion.
 pub(crate) async fn stop_structured_with_commit(
     state: &Arc<AppState>,
     profile: String,
@@ -6627,6 +6643,10 @@ mod durable_stop_tests {
                     StructuredStopTarget::Worker {
                         runner,
                         term_grace: std::time::Duration::ZERO,
+                        profile_identity: crate::server::reload::ProfileIdentity::from_storage(
+                            &Storage::open_unwatched("default").unwrap(),
+                        )
+                        .unwrap(),
                     },
                 )
             }

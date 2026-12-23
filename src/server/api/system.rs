@@ -2797,10 +2797,50 @@ async fn commit_profile_owned(
     state: Arc<AppState>,
     mutation: crate::daemon::ProfileMutation,
 ) -> axum::response::Response {
+    use crate::daemon::ProfileMutation;
+    let bound = match &mutation {
+        ProfileMutation::Rename { name, .. } | ProfileMutation::Delete { name, .. } => {
+            match state.bind_profile_for_retirement(name.clone()).await {
+                Ok(bound) => Some(bound),
+                Err(error) => {
+                    let code = if matches!(mutation, ProfileMutation::Rename { .. }) {
+                        "rename_failed"
+                    } else {
+                        "delete_failed"
+                    };
+                    return api_error(StatusCode::BAD_REQUEST, code, error.to_string());
+                }
+            }
+        }
+        _ => None,
+    };
+    commit_bound_profile(state, mutation, bound).await
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("The selected profile changed while waiting; nothing changed")]
+struct CatalogueTargetChanged;
+
+async fn commit_bound_profile(
+    state: Arc<AppState>,
+    mutation: crate::daemon::ProfileMutation,
+    bound: Option<crate::server::state::BoundRetirementProfile>,
+) -> axum::response::Response {
     use crate::daemon::lifecycle::{Transaction, TransactionBusy};
     use crate::daemon::{ProfileMutation, ReloadFailureCode, RuntimeHealth};
     use crate::server::reload::{load_configuration_profiles, merge_loaded_rows};
 
+    // Wait for this profile before joining the global writer queue or taking the host lock.
+    let (storage, _retirement) = if let Some(bound) = bound {
+        let guard = tokio::select! {
+            biased;
+            _ = state.shutdown.cancelled() => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            guard = bound.lane.write_owned() => guard,
+        };
+        (Some(bound.storage), Some(guard))
+    } else {
+        (None, None)
+    };
     // A queued mutation must not hold the transaction the stop command needs to signal us.
     let namespace = tokio::select! {
         biased;
@@ -2857,6 +2897,11 @@ async fn commit_profile_owned(
             transaction,
             identity,
         )?;
+        if let Some(storage) = storage {
+            storage
+                .verify_bound_profile()
+                .map_err(|_| CatalogueTargetChanged)?;
+        }
         let loaded = load_configuration_profiles(&file_watch).map(|loaded| loaded.native_health());
         Ok::<_, anyhow::Error>((catalogue, loaded, reload))
     })
@@ -2865,6 +2910,12 @@ async fn commit_profile_owned(
     .and_then(|result| result);
     let (catalogue, preflight, reload) = match prepared {
         Ok(prepared) => prepared,
+        Err(error) if error.is::<CatalogueTargetChanged>() => {
+            return super::api_error_with_code_header(
+                crate::daemon::ApiErrorCode::StaleTarget,
+                error.to_string(),
+            );
+        }
         Err(error) => {
             tracing::warn!(target: "http.api.system", %error, "profile catalogue preparation failed");
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -2979,6 +3030,7 @@ async fn commit_profile_owned(
     }
     drop(catalogue);
     drop(namespace);
+    drop(_retirement);
     let snapshot = match state.runtime.publish(&state).await {
         Ok(snapshot) => snapshot,
         Err(error) => {
@@ -3575,11 +3627,12 @@ mod tests {
         std::fs::create_dir_all(&source)?;
         let state = crate::server::test_support::build_test_app_state(Vec::new());
         let reader = state.profile_namespace.read().await;
+        let bound = state.bind_profile_for_retirement("source".into()).await?;
         let (queued, waiting) = tokio::sync::oneshot::channel();
         let rename = tokio::spawn({
             let state = state.clone();
             async move {
-                let rename = commit_profile_owned(state, rename_source_profile());
+                let rename = commit_bound_profile(state, rename_source_profile(), Some(bound));
                 tokio::pin!(rename);
                 assert!(futures_util::poll!(&mut rename).is_pending());
                 queued.send(()).unwrap();
@@ -3603,6 +3656,208 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn exact_stop_does_not_stall_a_send_behind_a_catalogue_writer() -> anyhow::Result<()> {
+        use crate::acp::protocol::StopAcpWorkerBody;
+        use crate::acp::runner_lifecycle::test_support::FakeProcessControl;
+        use crate::process::worker_registry::{self, WorkerRecord};
+        use crate::server::test_support::{
+            build_test_app_state_impl, refresh_canonical_metadata_for_test,
+            seed_instances_on_disk_for_test,
+        };
+        use crate::session::{Instance, Status, View};
+        use crate::tmux::test_helpers::{only_pane_id, wait_for_pane_command, TmuxTestSession};
+        use anyhow::Context as _;
+        use axum::extract::Path;
+        use std::time::Duration;
+
+        if !crate::tmux::test_helpers::tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return Ok(());
+        }
+        let home = crate::session::test_support::isolate_app_dir();
+        let dir = home.path().to_str().unwrap();
+        let mut a = Instance::new("worker", dir);
+        a.source_profile = "source".into();
+        a.view = View::Structured;
+        a.status = Status::Running;
+        let mut b = Instance::new("receiver", dir);
+        b.source_profile = "default".into();
+        b.tool = "claude".into();
+        b.status = Status::Running;
+        seed_instances_on_disk_for_test("source", vec![a.clone()]);
+        seed_instances_on_disk_for_test("default", vec![b.clone()]);
+        let child = tokio::process::Command::new("sleep")
+            .arg("60")
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()?;
+        let pid = child.id().unwrap();
+        worker_registry::save(
+            &WorkerRecord::new(
+                a.id.clone(),
+                pid,
+                worker_registry::socket_path_for(&a.id)?,
+                "fixture".into(),
+                "fixture".into(),
+                home.path().to_owned(),
+                None,
+                Vec::new(),
+                Vec::new(),
+                None,
+                Some("source".into()),
+            )
+            .with_generation(1),
+        )?;
+
+        let control = Arc::new(FakeProcessControl::default());
+        control.immortal(pid);
+        let state = build_test_app_state_impl(
+            vec![a.clone(), b.clone()],
+            Vec::new(),
+            Vec::new(),
+            None,
+            false,
+            |_| {},
+            |s| s.with_process_control(control.clone()),
+        );
+        refresh_canonical_metadata_for_test(&state).await;
+        let pane = TmuxTestSession::from_name(crate::tmux::Session::generate_name(&b.id, &b.title));
+        let mut args = [
+            "new-session",
+            "-d",
+            "-s",
+            pane.name(),
+            "-c",
+            dir,
+            "exec cat > received",
+        ]
+        .map(String::from)
+        .to_vec();
+        crate::tmux::utils::append_pane_base_index_args(&mut args, pane.name());
+        assert!(crate::tmux::tmux_command().args(args).status()?.success());
+        wait_for_pane_command(&only_pane_id(pane.name()), "cat");
+        crate::tmux::refresh_session_cache();
+
+        let mut request = tokio::spawn(crate::server::api::stop_acp_worker(
+            State(state.clone()),
+            Path(a.id),
+            Ok(Json(StopAcpWorkerBody { timeout_secs: 120 })),
+        ));
+        tokio::select! {
+            result = &mut request => {
+                let response = result?;
+                let status = response.status();
+                let body = axum::body::to_bytes(response.into_body(), 4096).await?;
+                anyhow::bail!("stop returned before TERM: {status} {}", String::from_utf8_lossy(&body));
+            }
+            term = tokio::time::timeout(Duration::from_secs(3), control.terminated()) => {
+                term.context("Worker did not receive TERM")?;
+            }
+        }
+        let bound = state.bind_profile_for_retirement("source".into()).await?;
+        let lane = bound.lane.clone();
+        let rename = commit_bound_profile(state.clone(), rename_source_profile(), Some(bound));
+        tokio::pin!(rename);
+        assert!(futures_util::poll!(&mut rename).is_pending());
+        assert!(
+            lane.try_read().is_err(),
+            "rename did not queue behind retirement"
+        );
+        assert!(state.profile_namespace.try_read().is_ok());
+        let sent = tokio::time::timeout(
+            Duration::from_secs(10),
+            crate::server::api::send_message(
+                State(state.clone()),
+                Path(b.id),
+                Ok(Json(crate::server::api::SendMessageRequest {
+                    message: "profile B still receives".into(),
+                    revive: false,
+                })),
+            ),
+        )
+        .await
+        .context("send on the other profile stalled")?
+        .into_response();
+        assert_eq!(sent.status(), StatusCode::OK);
+        let received = home.path().join("received");
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while std::fs::read_to_string(&received).unwrap_or_default()
+                != "profile B still receives\n"
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .with_context(|| format!("terminal received {:?}", std::fs::read_to_string(&received)))?;
+
+        state.shutdown.cancel();
+        assert_eq!(rename.await.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!crate::session::get_profile_dir_path("renamed")?.exists());
+        assert!(
+            !request.is_finished(),
+            "Worker retired before the catalogue response"
+        );
+        control.exit(pid);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), request)
+                .await
+                .context("stop did not settle once the Worker exited")??
+                .status(),
+            StatusCode::OK
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn retained_profile_writer_waits_locally_and_refuses_a_recreated_target(
+    ) -> anyhow::Result<()> {
+        use crate::daemon::lifecycle::Transaction;
+        use std::time::Duration;
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        let source = crate::session::get_profile_dir_path("source")?;
+        std::fs::create_dir_all(&source)?;
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let bound = state.bind_profile_for_retirement("source".into()).await?;
+        let lane = bound.lane.clone();
+        let retention = lane.read().await;
+        let rename = commit_bound_profile(state.clone(), rename_source_profile(), Some(bound));
+        tokio::pin!(rename);
+        assert!(futures_util::poll!(&mut rename).is_pending());
+        assert!(
+            lane.try_read().is_err(),
+            "rename did not queue behind retirement"
+        );
+        assert!(
+            state.profile_namespace.try_read().is_ok(),
+            "an unrelated reader is stalled"
+        );
+        drop(Transaction::try_acquire()?);
+        assert!(source.is_dir());
+        assert!(!source.with_file_name("renamed").exists());
+
+        let original = source.with_file_name("original");
+        std::fs::rename(&source, &original)?;
+        std::fs::create_dir(&source)?;
+        let marker = source.join("replacement");
+        std::fs::write(&marker, "keep")?;
+        drop(retention);
+
+        let response = tokio::time::timeout(Duration::from_secs(3), rename).await?;
+        assert_eq!(
+            response.headers()[crate::daemon::ERROR_CODE_HEADER],
+            "stale_target"
+        );
+        assert!(original.is_dir());
+        assert_eq!(std::fs::read_to_string(marker)?, "keep");
+        assert!(!source.with_file_name("renamed").exists());
+        Ok(())
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn catalogue_rename_distinguishes_busy_and_unavailable_transaction() -> anyhow::Result<()>
@@ -3617,7 +3872,8 @@ mod tests {
         let state = crate::server::test_support::build_test_app_state(Vec::new());
         let host = Transaction::try_acquire()?;
         let reader = state.profile_namespace.read().await;
-        let rename = commit_profile_owned(state.clone(), rename_source_profile());
+        let bound = state.bind_profile_for_retirement("source".into()).await?;
+        let rename = commit_bound_profile(state.clone(), rename_source_profile(), Some(bound));
         tokio::pin!(rename);
         assert!(futures_util::poll!(&mut rename).is_pending());
         assert!(

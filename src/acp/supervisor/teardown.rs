@@ -2635,14 +2635,16 @@ mod tests {
                 control.terminated().await;
                 expected.push((pid, "TERM"));
             }
-            let remaining = if failed { 20 } else { 4 };
-            tokio::time::advance(Duration::from_secs(remaining - 1)).await;
-            assert_eq!(control.signals(), expected);
-            let settle_by = tokio::time::Instant::now() + Duration::from_secs(2);
+            let deadline = *control.signal_times().last().unwrap() + Duration::from_secs(20);
             work.drain().await;
-            assert!(tokio::time::Instant::now() <= settle_by);
             expected.push((pid, "KILL"));
             assert_eq!(control.signals(), expected);
+            let kill = *control.signal_times().last().unwrap();
+            assert!(kill >= deadline, "KILL preceded the TERM deadline");
+            assert!(
+                kill <= deadline + Duration::from_secs(1),
+                "KILL restarted the grace"
+            );
             control.exit(pid);
             sup.retry_pending_teardowns_in(&work).await;
             work.drain().await;

@@ -1119,6 +1119,19 @@ async fn stop_acp_worker_inner(
         return worker_stop_refused("Worker identity could not be verified; nothing changed");
     }
 
+    let bound = match state.bind_profile_for_retirement(profile.clone()).await {
+        Ok(bound) => bound,
+        Err(_) => {
+            return worker_stop_refused("Worker profile could not be verified; nothing changed")
+        }
+    };
+    drop(_namespace);
+    let _retention = tokio::select! {
+        biased;
+        _ = state.shutdown.cancelled() => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        guard = bound.lane.read() => guard,
+    };
+
     let Some(_submission) = state
         .session_service
         .prompt_submission_for_session(&id)
@@ -1145,6 +1158,7 @@ async fn stop_acp_worker_inner(
     let selected = StructuredStopTarget::Worker {
         runner,
         term_grace: Duration::from_secs(body.timeout_secs),
+        profile_identity: bound.identity,
     };
     match stop_structured_with_commit(&state, profile, &id, selected, None).await {
         Ok(()) => Json(StopAcpWorkerReceipt::Stopped {
@@ -1908,6 +1922,10 @@ mod tests {
         let selected = StructuredStopTarget::Worker {
             runner: RunnerIdentity::from_record(&original),
             term_grace: std::time::Duration::ZERO,
+            profile_identity: crate::server::reload::ProfileIdentity::from_storage(
+                &Storage::open_unwatched(&row.source_profile).unwrap(),
+            )
+            .unwrap(),
         };
         let refused = stop_structured_with_commit(
             &state,

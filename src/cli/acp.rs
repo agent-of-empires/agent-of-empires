@@ -64,7 +64,7 @@ pub enum AcpCommands {
         /// Exact Session id. Stops through the Daemon, with no local fallback.
         /// Refuses if the Daemon cannot verify and take ownership of the exact worker.
         /// The stop continues if the CLI disconnects, but forced Daemon exit can interrupt it.
-        /// Profile creation, rename, deletion, and default changes wait while the stop settles.
+        /// Renaming or deleting the worker's profile waits while the stop settles.
         /// A profile request can time out after 15 seconds and still run later on the Daemon.
         /// Check its outcome before retrying.
         /// Mutually exclusive with `--all`.
@@ -852,6 +852,11 @@ async fn stop_one(id: &str, timeout_secs: u64) -> Result<()> {
     match client.stop_acp_worker(id, timeout_secs).await {
         Ok(Some(pid)) => println!("Stopped agent worker for {id} (PID {pid})."),
         Ok(None) => println!("No matching agent workers."),
+        Err(err @ HttpError::AcpWorkerRetirementPending) => {
+            return Err(err).with_context(|| {
+                format!("ACP stop committed for {id}; Worker retirement is pending. Check the worker on the selected Daemon before retrying")
+            });
+        }
         Err(err @ HttpError::AcpWorkerStopUnsupported | err @ HttpError::ReadOnly | err @ HttpError::Unauthorized) => return Err(err.into()),
         Err(err @ HttpError::Server { status, .. }) if status.is_client_error() => return Err(err.into()),
         Err(err) => return Err(err).with_context(|| {
