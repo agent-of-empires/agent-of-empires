@@ -1233,7 +1233,8 @@ impl<S: BroadcastSink> Drain<S> {
             log_wrapper_substitution(session_id, &config.tool, wrapper, base);
         }
         config.logged_subagents = self.sink.logged_subagent_ids(session_id);
-        // A respawn runs the launch definition in force now: a change prepares it again, once.
+        // A respawn first catches up with the launch definition in force now; a change during
+        // its start prepares it again once more.
         let mut setup = set_up_adapter(
             self.adapter_installer.as_ref(),
             &mut config,
@@ -1241,9 +1242,7 @@ impl<S: BroadcastSink> Drain<S> {
             |event| self.publish(event.clone()),
         )
         .await;
-        let mut redefined = false;
         if let AdapterSetup::Failed(AcpError::AdapterDefinitionChanged { .. }) = &setup {
-            redefined = true;
             setup = match Self::redefine(&mut config).await {
                 Ok(()) => {
                     set_up_adapter(
@@ -1275,7 +1274,8 @@ impl<S: BroadcastSink> Drain<S> {
         // Like spawn_inner, keep the cooperative handshake result so a
         // concurrent permanent stop can retire its adapter-side session.
         let mut launched = (self.launcher)(config.clone(), AcpSessionId(session_id.clone())).await;
-        if !redefined && super::launch::definition_changed(&launched) {
+        let mut redefined = false;
+        if super::launch::definition_changed(&launched) {
             redefined = true;
             launched = match Self::redefine(&mut config).await {
                 Ok(()) => {
