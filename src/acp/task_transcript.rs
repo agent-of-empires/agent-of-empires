@@ -178,6 +178,7 @@ pub(crate) struct ActiveTasks {
 
 struct TaskOwner {
     tool_call_id: Option<String>,
+    monitor: bool,
     /// Another launch took over the task: stop without reporting an end.
     cancellation: CancellationToken,
     /// `TaskStop` killed the task: settle its agents, then report the end.
@@ -189,8 +190,8 @@ impl ActiveTasks {
         self.owners.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
-        self.lock().is_empty()
+    pub(crate) fn only_monitors(&self) -> bool {
+        self.lock().values().all(|owner| owner.monitor)
     }
 
     /// Ends `task_id` because `TaskStop` killed it. Returns whether a tailer
@@ -253,6 +254,7 @@ pub(crate) struct TaskTailer {
     pub watch: Arc<FileWatchService>,
     pub task_id: String,
     pub tool_call_id: Option<String>,
+    pub monitor: bool,
     pub session_id: String,
     pub active: Arc<ActiveTasks>,
     pub event_tx: WeakSender<Event>,
@@ -278,6 +280,7 @@ impl TaskTailer {
             }
             let owner = Arc::new(TaskOwner {
                 tool_call_id: self.tool_call_id.clone(),
+                monitor: self.monitor,
                 cancellation: CancellationToken::new(),
                 stop: CancellationToken::new(),
             });
@@ -344,6 +347,10 @@ impl TaskTailer {
                     ended_at: Timestamp::now(),
                 })
             });
+            // A monitor's wait already has a limit, which an unknown end would replace.
+            if self.monitor && end.is_none() {
+                return;
+            }
             permit.send(Event::BackgroundTaskFinished {
                 task_id: self.task_id.clone(),
                 // With no end seen, the status stays unknown.
@@ -383,6 +390,7 @@ pub(crate) async fn spawn_task_tailer(
         watch: shared_watch(),
         task_id: launch.task_id,
         tool_call_id: launch.tool_call_id,
+        monitor: launch.monitor,
         session_id,
         active,
         event_tx,
@@ -802,6 +810,7 @@ mod tests {
         ) {
             let _ = TaskTailer {
                 tool_call_id: Some("toolu_1".into()),
+                monitor: false,
                 claude_home: Some(self.home.clone()),
                 watch,
                 task_id: task_id.into(),
@@ -856,7 +865,7 @@ mod tests {
 
         async fn released(&self) {
             tokio::time::timeout(Duration::from_secs(5), async {
-                while !self.active.is_empty() {
+                while !self.active.only_monitors() {
                     tokio::task::yield_now().await;
                 }
             })
@@ -919,6 +928,7 @@ mod tests {
         let tx = f.tx.as_ref().expect("sender kept").downgrade();
         let _ = TaskTailer {
             tool_call_id: Some("toolu_1".into()),
+            monitor: false,
             claude_home: Some(f.home.clone()),
             watch: FileWatchService::noop(),
             task_id: "t-1".into(),
@@ -1012,6 +1022,7 @@ mod tests {
         let tx = f.tx.as_ref().expect("sender kept").downgrade();
         let tailer = TaskTailer {
             tool_call_id: Some("toolu_1".into()),
+            monitor: false,
             claude_home: Some(f.home.clone()),
             watch: FileWatchService::noop(),
             task_id: "t-1".into(),
@@ -1110,6 +1121,7 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
         let _ = TaskTailer {
             tool_call_id: Some("toolu_1".into()),
+            monitor: false,
             claude_home: Some(home.path().to_path_buf()),
             watch: FileWatchService::noop(),
             task_id: "t-1".into(),
@@ -1209,6 +1221,7 @@ mod tests {
             watch: FileWatchService::new().unwrap(),
             task_id: "t-1".into(),
             tool_call_id: Some(tool_call_id.into()),
+            monitor: false,
             session_id: "sess".into(),
             active: fixture.active.clone(),
             event_tx: fixture.tx.as_ref().unwrap().downgrade(),

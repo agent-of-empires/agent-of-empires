@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension};
 
 use super::{
     decode_logged, logged, query_strings, EventStore, NON_SUBSTANTIVE_EVENT_DISCRIMINANTS,
@@ -40,6 +40,36 @@ const IN_FLIGHT_BACKGROUND_AGENT_SQL: &str = "SELECT COUNT(*) FROM (
        FROM acp_events WHERE session_id = ?1
          AND discriminant = 'BackgroundAgentCompleted'
  )";
+
+/// Rows of `(task_id, tool_call_id, workflow)`.
+fn task_launches(
+    conn: &Connection,
+    sql: &str,
+    monitor: bool,
+    session_id: &str,
+) -> Vec<BackgroundTaskLaunch> {
+    let what = "unresolved_background_task_launches";
+    let Some(mut statement) = logged(conn.prepare_cached(sql), what, session_id) else {
+        return Vec::new();
+    };
+    let rows = statement.query_map(params![session_id], |row| {
+        Ok(BackgroundTaskLaunch {
+            task_id: row.get(0)?,
+            tool_call_id: row.get(1)?,
+            workflow: row
+                .get::<_, Option<String>>(2)?
+                .and_then(|json| serde_json::from_str(&json).ok()),
+            workflow_agents: WorkflowAgents::default(),
+            monitor,
+        })
+    });
+    logged(rows, what, session_id)
+        .map(|rows| {
+            rows.filter_map(|row| logged(row, what, session_id))
+                .collect()
+        })
+        .unwrap_or_default()
+}
 
 /// What the terminal-repair pass needs to decide, and to publish safely.
 pub struct TerminalRepairProbe {
@@ -117,6 +147,30 @@ const UNRESOLVED_BACKGROUND_TASKS_SQL: &str =
              AND finished.seq > started.seq
              AND json_extract(finished.event_json, '$.BackgroundTaskFinished.task_id') =
                  json_extract(started.event_json, '$.BackgroundTaskStarted.task_id')
+       )
+     ORDER BY started.seq ASC";
+
+/// Monitor tasks whose wait still stands. Apart from the query above, which the busy
+/// checks share.
+const ARMED_MONITOR_TASKS_SQL: &str =
+    "SELECT json_extract(started.event_json, '$.MonitorTaskStarted.task_id'),
+            json_extract(started.event_json, '$.MonitorTaskStarted.tool_call_id'),
+            NULL
+     FROM acp_events AS started
+     WHERE started.session_id = ?1
+       AND started.discriminant = 'MonitorTaskStarted'
+       AND EXISTS (
+           SELECT 1 FROM acp_waits AS wait
+           WHERE wait.session_id = ?1
+             AND wait.owner = json_extract(started.event_json, '$.MonitorTaskStarted.task_id')
+       )
+       AND NOT EXISTS (
+           SELECT 1 FROM acp_events AS finished
+           WHERE finished.session_id = ?1
+             AND finished.discriminant = 'BackgroundTaskFinished'
+             AND finished.seq > started.seq
+             AND json_extract(finished.event_json, '$.BackgroundTaskFinished.task_id') =
+                 json_extract(started.event_json, '$.MonitorTaskStarted.task_id')
        )
      ORDER BY started.seq ASC";
 
@@ -703,36 +757,19 @@ impl EventStore {
         )
     }
 
+    /// Unresolved background tasks and armed monitors.
     pub fn unresolved_background_task_launches(
         &self,
         session_id: &str,
     ) -> Vec<BackgroundTaskLaunch> {
         let conn = self.conn();
-        let what = "unresolved_background_task_launches";
-        let Some(mut statement) = logged(
-            conn.prepare_cached(UNRESOLVED_BACKGROUND_TASKS_SQL),
-            what,
+        let mut launches = task_launches(&conn, UNRESOLVED_BACKGROUND_TASKS_SQL, false, session_id);
+        launches.extend(task_launches(
+            &conn,
+            ARMED_MONITOR_TASKS_SQL,
+            true,
             session_id,
-        ) else {
-            return Vec::new();
-        };
-        let rows = statement.query_map(params![session_id], |row| {
-            Ok(BackgroundTaskLaunch {
-                task_id: row.get(0)?,
-                tool_call_id: row.get(1)?,
-                workflow: row
-                    .get::<_, Option<String>>(2)?
-                    .and_then(|json| serde_json::from_str(&json).ok()),
-                workflow_agents: WorkflowAgents::default(),
-            })
-        });
-        let mut launches: Vec<BackgroundTaskLaunch> = logged(rows, what, session_id)
-            .map(|rows| {
-                rows.filter_map(|row| logged(row, what, session_id))
-                    .collect()
-            })
-            .unwrap_or_default();
-        drop(statement);
+        ));
         for launch in &mut launches {
             if let Some(workflow) = &launch.workflow {
                 launch.workflow_agents = workflow_agents(&conn, session_id, &workflow.run_id);

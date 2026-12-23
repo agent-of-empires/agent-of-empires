@@ -558,7 +558,7 @@ impl Session {
         }
         let work = self.shared.between_prompt.work_state();
         if work.is_busy()
-            || !self.shared.bg_tasks.is_empty()
+            || !self.shared.bg_tasks.only_monitors()
             || self.shared.aoe.leases.any_live(now_ms())
         {
             // Old-session events would be attributed to the new conversation.

@@ -108,6 +108,7 @@ const RETENTION_PINNED_EVENT_DISCRIMINANTS: &[&str] = &[
     "BackgroundAgentCompleted",
     "BackgroundTaskStarted",
     "BackgroundTaskFinished",
+    "MonitorTaskStarted",
     "WorkflowRunStarted",
     "WorkflowRunFinished",
     "WorkflowRunProgress",
@@ -1555,6 +1556,11 @@ mod tests {
                 description: None,
                 workflow: None,
                 started_at: None,
+            },
+            "MonitorTaskStarted" => Event::MonitorTaskStarted {
+                tool_call_id: "t-1".into(),
+                task_id: "m-1".into(),
+                timeout_ms: None,
             },
             "BackgroundTaskFinished" => Event::BackgroundTaskFinished {
                 task_id: "b-1".into(),

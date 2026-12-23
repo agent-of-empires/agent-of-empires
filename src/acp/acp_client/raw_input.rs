@@ -180,9 +180,20 @@ pub(super) fn monitor_task_started_from_value(v: &serde_json::Value) -> Option<E
     if cc.get("toolName")?.as_str()? != "Monitor" {
         return None;
     }
+    let response = cc.get("toolResponse")?;
+    // Claude Code can put a timeout on a call that asked for `persistent`.
+    let timed = response
+        .get("persistent")
+        .and_then(serde_json::Value::as_bool)
+        == Some(false);
+    let timeout_ms = response
+        .get("timeoutMs")
+        .and_then(serde_json::Value::as_u64)
+        .filter(|ms| timed && *ms > 0);
     Some(Event::MonitorTaskStarted {
         tool_call_id: v.get("toolCallId")?.as_str()?.to_string(),
-        task_id: cc.get("toolResponse")?.get("taskId")?.as_str()?.to_string(),
+        task_id: response.get("taskId")?.as_str()?.to_string(),
+        timeout_ms,
     })
 }
 

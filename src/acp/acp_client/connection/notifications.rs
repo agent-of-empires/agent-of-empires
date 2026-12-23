@@ -737,17 +737,42 @@ impl Shared {
                     *description = Some(command);
                 }
             }
-            if let Event::BackgroundTaskStarted {
-                task_id,
-                tool_call_id,
-                workflow,
-                ..
-            } = &event
-            {
+            let followed = match &event {
+                Event::BackgroundTaskStarted {
+                    task_id,
+                    tool_call_id,
+                    workflow,
+                    ..
+                } => Some(BackgroundTaskLaunch {
+                    task_id: task_id.clone(),
+                    tool_call_id: tool_call_id.clone(),
+                    workflow: workflow.clone(),
+                    workflow_agents: Default::default(),
+                    monitor: false,
+                }),
+                // With no host transcript to read, the monitor's wait keeps its limit.
+                Event::MonitorTaskStarted {
+                    task_id,
+                    tool_call_id,
+                    ..
+                } if matches!(self.bg_transcript_source, TranscriptSource::Host)
+                    && self.claude_home.is_some() =>
+                {
+                    Some(BackgroundTaskLaunch {
+                        task_id: task_id.clone(),
+                        tool_call_id: Some(tool_call_id.clone()),
+                        workflow: None,
+                        workflow_agents: Default::default(),
+                        monitor: true,
+                    })
+                }
+                _ => None,
+            };
+            if let Some(launch) = followed {
                 if !matches!(self.bg_transcript_source, TranscriptSource::Host) {
                     // Nothing here sees the task end, so it gets no status.
                     let unseen = Event::BackgroundTaskFinished {
-                        task_id: task_id.clone(),
+                        task_id: launch.task_id,
                         status: None,
                         exit_code: None,
                         ended_at: None,
@@ -758,12 +783,7 @@ impl Shared {
                     continue;
                 }
                 spawn_task_tailer(
-                    BackgroundTaskLaunch {
-                        task_id: task_id.clone(),
-                        tool_call_id: tool_call_id.clone(),
-                        workflow: workflow.clone(),
-                        workflow_agents: Default::default(),
-                    },
+                    launch,
                     session_id.clone(),
                     self.claude_home.clone(),
                     self.bg_tasks.clone(),
@@ -1475,7 +1495,10 @@ mod tests {
             if !ends_itself {
                 if transcript.is_some() {
                     assert!(Arc::strong_count(&shared.bg_tasks) > 1, "{name}: followed");
-                    assert!(shared.bg_tasks.is_empty(), "{name}: a reset is not refused");
+                    assert!(
+                        shared.bg_tasks.only_monitors(),
+                        "{name}: a reset is not refused"
+                    );
                 } else {
                     tokio::time::timeout(Duration::from_secs(10), async {
                         while Arc::strong_count(&shared.bg_tasks) > 1 {
