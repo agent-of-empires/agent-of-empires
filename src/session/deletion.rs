@@ -5319,7 +5319,7 @@ mod tests {
         #[test]
         #[serial_test::serial]
         fn only_a_trashed_checkout_moved_aside_is_removed_in_the_background() {
-            use crate::git::REMOVED_IN_BACKGROUND;
+            use crate::git::command::REMOVED_IN_BACKGROUND;
             let _home = crate::session::test_support::isolate_app_dir();
             crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap())
                 .unwrap();

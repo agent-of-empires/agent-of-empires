@@ -137,6 +137,13 @@ where
     run(cwd, args, false, true)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The priority each `git worktree remove` so far was started with.
+    pub(crate) static REMOVED_IN_BACKGROUND: std::cell::RefCell<Vec<bool>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 fn run<I, S>(cwd: &Path, args: I, quiet: bool, throttled: bool) -> std::io::Result<Output>
 where
     I: IntoIterator<Item = S>,
@@ -157,6 +164,10 @@ where
     command.args(&argv).current_dir(cwd);
     if throttled {
         crate::process::throttle_child(&mut command);
+    }
+    #[cfg(test)]
+    if argv.len() > 1 && argv[0] == "worktree" && argv[1] == "remove" {
+        REMOVED_IN_BACKGROUND.with_borrow_mut(|seen| seen.push(throttled));
     }
     let output = command.output()?;
     let dur = start.elapsed().as_millis() as u64;

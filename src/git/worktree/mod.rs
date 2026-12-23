@@ -92,13 +92,6 @@ fn run_bounded<const N: usize, S: AsRef<OsStr>>(
     Ok(output)
 }
 
-#[cfg(test)]
-thread_local! {
-    /// The priority of each removal so far.
-    pub(crate) static REMOVED_IN_BACKGROUND: std::cell::RefCell<Vec<bool>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-}
-
 impl GitWorktree {
     pub fn new(repo_path: PathBuf) -> Result<Self> {
         if !Self::is_git_repo(&repo_path) {
@@ -490,8 +483,6 @@ impl GitWorktree {
         if !path.exists() {
             return Err(GitError::WorktreeNotFound(path.to_path_buf()));
         }
-        #[cfg(test)]
-        REMOVED_IN_BACKGROUND.with_borrow_mut(|seen| seen.push(background));
         // A single `--force` does not override a lock.
         self.unlock_worktree(path);
         let mut args = vec!["worktree", "remove"];
