@@ -136,6 +136,8 @@ impl Instance {
         self.launch_executable = src.launch_executable.clone();
         self.launched_startup_turns = src.launched_startup_turns.clone();
         self.launch_declaration = src.launch_declaration.clone();
+        self.host_terminal_takeover_owner
+            .clone_from(&src.host_terminal_takeover_owner);
         self.sandbox_launch.clone_from(&src.sandbox_launch);
     }
 

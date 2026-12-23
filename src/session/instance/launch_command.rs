@@ -3773,7 +3773,7 @@ command = "prime-fixture --offline"
             .prepare_launch_command(plugin_row.conversation_state())
             .unwrap();
         plugin_row.capture_started_at = Some(std::time::SystemTime::now());
-        plugin_row.launch_declaration = selected.launch_declaration.clone();
+        plugin_row.record_launch_declaration(selected.launch_declaration.clone());
         let owner = selected.launch_declaration.unwrap();
         assert_eq!(owner.plugin, ID);
         assert_eq!(owner.command, "prime-fixture --offline");
@@ -3827,6 +3827,23 @@ command = "prime-fixture --offline"
         }
         std::fs::rename(parked, native).unwrap();
 
+        plugin_row.resume_intent = ResumeIntent::Use(sid.into());
+        plugin_row.resume_binding = plugin_row.agent_session_binding.clone();
+        let fallback = plugin_row
+            .prepare_launch_command(plugin_row.conversation_state())
+            .unwrap();
+        assert!(fallback.launch_declaration.is_none());
+        plugin_row.record_launch_declaration(fallback.launch_declaration);
+        plugin_row.resume_intent = ResumeIntent::Default;
+        plugin_row.resume_binding = None;
+        let mut plugin_row: Instance =
+            serde_json::from_slice(&serde_json::to_vec(&plugin_row).unwrap()).unwrap();
+        assert!(plugin_row.launch_declaration.is_none());
+        let next = plugin_row
+            .prepare_launch_command(plugin_row.conversation_state())
+            .unwrap();
+        assert_eq!(next.launch_declaration.as_ref(), Some(&owner));
+
         crate::session::update_config(|config| config.plugins.get_mut(ID).unwrap().enabled = false)
             .unwrap();
         crate::plugin::reload_registry();
@@ -3851,6 +3868,12 @@ command = "prime-fixture --offline"
             .unwrap()
             .launch_declaration
             .is_none());
+
+        install_agent_plugin(ID, manifest);
+        let reapproved = plugin_row
+            .prepare_launch_command(plugin_row.conversation_state())
+            .unwrap();
+        assert_eq!(reapproved.launch_declaration.as_ref(), Some(&owner));
 
         for command in [
             "prime-fixture --session-dir plugin-session-dir",

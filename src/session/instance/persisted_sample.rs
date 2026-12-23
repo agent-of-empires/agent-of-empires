@@ -256,6 +256,7 @@ pub(crate) fn instance() -> Value {
         "active_execution": active,
         "sandbox_launch": {"launch_id": "l", "container": container},
         "launch_declaration": {"plugin": "agent-of-empires.claude", "command": "claude"},
+        "host_terminal_takeover_owner": "agent-of-empires.prime-agent",
         "omp_capture_generation": "g",
         "lifecycle_generation": 5_000_000_000_u64,
         "unproven_native_birth_generation": 5_000_000_000_u64,

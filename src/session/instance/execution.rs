@@ -2167,10 +2167,7 @@ impl Instance {
         else {
             return Ok(None);
         };
-        let owned = self
-            .launch_declaration
-            .as_ref()
-            .is_some_and(|owner| owner.plugin == provider);
+        let owned = self.host_terminal_takeover_owner.as_deref() == Some(provider);
         let target = self.conversation_target();
         if self.is_sandboxed()
             || self.is_structured()
