@@ -1,6 +1,7 @@
 import { isServerDown, noteAuthRejection, setAuthLockout } from "./connectionState";
 import { getOrCreateDeviceBindingSecret } from "./deviceBinding";
 import { newRandomId } from "./randomId";
+import { pauseMs, READ_RETRY_PAUSE_MS, RESUME_RETRY_WINDOW_MS } from "./readRetry";
 import { reportError } from "./toastBus";
 import { clearToken, getToken, saveToken } from "./token";
 
@@ -103,8 +104,25 @@ export function installFetchErrorToasts(): void {
       }
     }
 
+    // One cut connection is not worth a message, so a read goes out once more; a write could act twice. Soon after
+    // the page returns it waits for the network first, and stays quiet as its first failure would have.
+    let quiet = false;
+    const gaveUp = (err: unknown) =>
+      signal?.aborted || (err instanceof DOMException && (err.name === "AbortError" || err.name === "TimeoutError"));
+    const send = async () => {
+      try {
+        return await original(input, patchedInit);
+      } catch (err) {
+        if (method !== "GET" || !sameOrigin || !toastFailures || gaveUp(err) || !mayReachServer()) throw err;
+        quiet = isPageLifecycleNetworkGlitch();
+        if (Date.now() - lastPageLifecycleChangeAt < RESUME_RETRY_WINDOW_MS) await pauseMs(READ_RETRY_PAUSE_MS, signal);
+        if (!mayReachServer()) throw err;
+        return original(input, patchedInit);
+      }
+    };
+
     try {
-      const res = await original(input, patchedInit);
+      const res = await send();
       if (sameOrigin) {
         // The header names the token current when the response was built, so a slow
         // response must not overwrite one saved since.
@@ -156,17 +174,17 @@ export function installFetchErrorToasts(): void {
       }
       return res;
     } catch (err) {
-      if (err instanceof DOMException && (err.name === "AbortError" || err.name === "TimeoutError")) {
-        throw err;
-      }
-      // The DisconnectBanner covers a known-down server and a device with no network.
-      if (toastFailures && !isServerDown() && navigator.onLine !== false && !isPageLifecycleNetworkGlitch()) {
+      if (gaveUp(err)) throw err;
+      if (toastFailures && mayReachServer() && !quiet && !isPageLifecycleNetworkGlitch()) {
         reportError(`Network error contacting ${path}. Check your connection.`);
       }
       throw err;
     }
   };
 }
+
+/** The DisconnectBanner covers a known-down server and a device with no network. */
+const mayReachServer = () => !isServerDown() && navigator.onLine !== false;
 
 // A plain 401 means the session is gone (bound devices auth by cookie), so clear any stale token. Deduped.
 let tokenExpiredDispatched = false;

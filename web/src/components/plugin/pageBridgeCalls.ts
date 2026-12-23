@@ -10,7 +10,6 @@ import {
 } from "../../lib/api";
 import { BridgeRefusal, type BridgeCall, type PageTabs } from "../../lib/pluginBridge";
 import { openExternalHref } from "../../lib/pluginHref";
-import { readOnceMore } from "../../lib/readRetry";
 import type { SessionMenuRequest } from "./PluginSessionMenu";
 import type { PageSpeechCalls } from "./usePageSpeech";
 
@@ -44,7 +43,7 @@ export async function runCall(call: BridgeCall, pluginId: string, host: PageHost
       return reply.sessions;
     }
     case "plugins.uiState": {
-      const reply = await readOnceMore(() => fetchPluginUiState());
+      const reply = await fetchPluginUiState();
       if (!reply) throw new Error("ui state unavailable");
       // `hidden` reveals one of a plugin's settings, so only that plugin's pages get it.
       const pages = reply.pages?.map(({ hidden, ...page }) =>
