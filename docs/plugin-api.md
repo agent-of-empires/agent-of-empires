@@ -8,7 +8,7 @@ A manifest carries two independent version axes.
 
 | Key | Meaning |
 |---|---|
-| `api_version` | The manifest *schema* version. The current schema is `74`. The host rejects a manifest whose `api_version` is newer than it supports. |
+| `api_version` | The manifest *schema* version. The current schema is `75`. The host rejects a manifest whose `api_version` is newer than it supports. |
 | `aoe_version` | A semver requirement on the *host app* version, e.g. `">=1.11.0, <2.0.0"`. The host refuses to install, and skips loading, a plugin whose requirement excludes the running version. Optional; requires `api_version >= 4`. |
 
 Each key below notes the `api_version` it needs. Target the newest schema your plugin uses, and set `aoe_version` to the host range you have tested.
@@ -19,13 +19,15 @@ Schema 44 adds the page input hints `input.touch`, `input.key`, and `input.focus
 
 Schema 45 adds the page bridge method `openUrl`. The dashboard does not read the manifest's `api_version` for it, only the `browser_open` grant. Set `api_version` to 45 when the plugin requires a host that has it.
 
+Schema 75 adds `output_format` on `tool_presentations` entries.
+
 ## Top-level fields
 
 ```toml
 id = "dev.example.my-plugin"
 name = "My Plugin"
 version = "0.1.0"
-api_version = 74
+api_version = 75
 aoe_version = ">=1.11.0, <2.0.0"
 description = "What the plugin does."
 capabilities = ["runtime.worker"]
@@ -36,7 +38,7 @@ capabilities = ["runtime.worker"]
 | `id` | string | yes | Plugin id (see [Plugin id](#plugin-id)). Namespaces config, events, and action names. |
 | `name` | string | yes | Human-readable display name. |
 | `version` | string | yes | Semantic version of the plugin. |
-| `api_version` | integer | yes | Manifest schema version, `1` to `74`. |
+| `api_version` | integer | yes | Manifest schema version, `1` to `75`. |
 | `description` | string | no | Shown in plugin listings. Defaults to empty. |
 | `aoe_version` | string | no | Host-app semver requirement. Requires `api_version >= 4`. |
 | `capabilities` | array of string | no | Runtime grants the worker needs (see [Capabilities](#capabilities)). A manifest with `[runtime]` must declare `runtime.worker`. Static contributions need none; provider-native agent status and replies require `session.integration`. |
@@ -189,7 +191,7 @@ For reply-enabled integrations, the provider report's `reply_keys` must contain 
 - Capabilities: `supports_exit_plan_mode`, `supports_wakeup_tools`, `emits_heartbeat_keepalives`, `supports_subagents`, `todos`, `skills`, `mobile_monitor_only`.
 - Names: `parent_meta_namespaces`, `subagent_tool_names`, `mcp_prefixes`.
 - Tool cards: `card_aliases` with `execute`, `read`, `edit`, `delete`, `search`, `fetch`, `think`; `special_titles` with `skill_names`, `workflow_names`. `special_titles.schedule_names` and `harness_names` are deprecated: a manifest may still declare them at any `api_version`, and the host ignores them. Header cards come from `tool_presentations`.
-- `tool_presentations` (API 74): a table keyed by exact tool title, each `{ icon, label, primary_templates, primary_args, fallback_primary, chips, chip_templates, omit_args, role }`, the card header a call of that tool gets when its `_meta.aoe` carries no `tool_presentation`. `icon` is a lucide kebab-case name of at most 32 bytes, `label` 1 to 64 characters, `chips` at most 6 of 1 to 32 characters, `role` is `todo_list` or `workflow` (`workflow` applies only to a call of kind `other`; `todo_list` applies to any kind but needs a `todos` array in the input). The primary text (cut to 256 characters) is the first of `primary_templates` whose placeholders all resolve, else the first of `primary_args` holding a string, else `fallback_primary`. A template is text with placeholders: `{arg}` takes a nonempty string argument, `{arg:duration}` a number of seconds and `{arg:duration_ms}` a number of milliseconds, both written like `5m` or `3m 14s`. `chip_templates` take the same placeholders plus `{arg:flag}`, which writes the argument name when the argument is `true`; each chip whose placeholders all resolve follows `chips` (cut to 32 characters, at most 6 chips in all). `omit_args` names input arguments the card leaves out of its input block. Bounds: `primary_templates` at most 2 of at most 96 bytes, `primary_args` at most 4 names of at most 64 bytes, `fallback_primary` at most 48 bytes, `chip_templates` at most 3 of at most 48 bytes, `omit_args` at most 2 names of at most 48 bytes. Templates, `fallback_primary` and `omit_args` may not contain `"` or `\`, and each template needs at least one placeholder (`{arg:flag}` only in `chip_templates`). At most 32 titles of at most 64 bytes. It needs `acp` in the same entry, applies to ACP sessions this plugin's agent launches (a pane transcript has no structured input, so its tool cards stay generic), whatever the plugin's trust, and replaces the built-in table for that agent; the daemon puts the header on `ToolCall.tool_presentation`. Clients draw a header only for a call of kind `other`. A header cannot express text computed from the call's start time, such as a wakeup's "wakes at HH:MM".
+- `tool_presentations` (API 74): a table keyed by exact tool title, each `{ icon, label, primary_templates, primary_args, fallback_primary, chips, chip_templates, omit_args, role, output_format }`, the card header a call of that tool gets when its `_meta.aoe` carries no `tool_presentation`. `icon` is a lucide kebab-case name of at most 32 bytes, `label` 1 to 64 characters, `chips` at most 6 of 1 to 32 characters, `role` is `todo_list` or `workflow` (`workflow` applies only to a call of kind `other`; `todo_list` applies to any kind but needs a `todos` array in the input). The primary text (cut to 256 characters) is the first of `primary_templates` whose placeholders all resolve, else the first of `primary_args` holding a string, else `fallback_primary`. A template is text with placeholders: `{arg}` takes a nonempty string argument, `{arg:duration}` a number of seconds and `{arg:duration_ms}` a number of milliseconds, both written like `5m` or `3m 14s`. `chip_templates` take the same placeholders plus `{arg:flag}`, which writes the argument name when the argument is `true`; each chip whose placeholders all resolve follows `chips` (cut to 32 characters, at most 6 chips in all). `omit_args` names input arguments the card leaves out of its input block. `output_format = "markdown"` (API 75) draws the call's output as prose, with links and images inert, instead of the raw block. Bounds: `primary_templates` at most 2 of at most 96 bytes, `primary_args` at most 4 names of at most 64 bytes, `fallback_primary` at most 48 bytes, `chip_templates` at most 3 of at most 48 bytes, `omit_args` at most 2 names of at most 48 bytes. Templates, `fallback_primary` and `omit_args` may not contain `"` or `\`, and each template needs at least one placeholder (`{arg:flag}` only in `chip_templates`). At most 32 titles of at most 64 bytes. It needs `acp` in the same entry, applies to ACP sessions this plugin's agent launches (a pane transcript has no structured input, so its tool cards stay generic), whatever the plugin's trust, and replaces the built-in table for that agent; the daemon puts the header on `ToolCall.tool_presentation`. Clients draw a header only for a call of kind `other`. A header cannot express text computed from the call's start time, such as a wakeup's "wakes at HH:MM".
 - `memory_path_regex`: a path regex that marks memory file operations. It must be printable ASCII (match a non-ASCII path segment with `[^/]*`; a browser reads `.` as one UTF-16 unit, so it misses emoji), compile with the Rust `regex` crate and, because browsers run it, must not repeat a group (with `*`, `+`, `?` or `{n,m}`) that contains a quantifier or an alternation, and must not use any `(?` group other than `(?:` (so no inline flags and no named groups in any spelling), or the `\A`, `\z` and `\Z` anchors, or the Rust-only escapes `\p`, `\P`, `\U`, `\a`, `\<`, `\>`, `\x{...}`, `\u{...}` and `\b{...}`, or the Unicode-aware `\d`, `\D`, `\s`, `\S`, `\w`, `\W`, `\b` and `\B` (a browser matches ASCII only or a narrower set; write `[0-9]`, `[ \t]` or `[A-Za-z0-9_]`), or inside a bracket class a nested `[` (POSIX classes), the set operators `&&`, `--` and `~~`, or a `]` right after the opening `[` or `[^` (write `\]`), which a browser reads as something else. It may hold at most two quantifiers (`*`, `+`, `?`, `{n}`, `{n,}` or `{n,m}`; a lazy `?` and `(?:` do not count), because sequential overlapping ones backtrack polynomially in a browser. Do not stack a second quantifier on one atom (`a+*`, `a{2}+`); a lazy `?` suffix is fine.
 
 The dashboard runs `memory_path_regex` only over a path of at most 1024 characters; a longer path is not matched. A built-in agent's regex has no such limit.
@@ -243,7 +245,7 @@ failure_policy = "neutral_boot"
 [agent_integrations.acp.proxy]
 command = "bin/example-proxy"
 protocol_version = 2
-primitive_schema_version = 4
+primitive_schema_version = 5
 
 [agent_integrations.acp.adapter]
 upstream_package = "@example/example-acp"
@@ -273,7 +275,7 @@ approval_class = "interactive"
 ```
 
 - `id` is 1 to 64 lowercase letters, digits, `-` or `_`. `aliases` hold at most 64 further ids, unique and distinct from `id`. `display_name` is 1 to 40 printable characters without surrounding whitespace. The agent is spawned for structured sessions of the entry's `tool`.
-- `proxy.command` is a plugin-relative path without `..`; the host resolves it with symlinks followed and refuses one that leaves the install directory. `protocol_version` must be `2` and `primitive_schema_version` must be `4`, what the host speaks, or `3`, which it still accepts. The proxy's hello also lists the primitives it handles; see the [primitive contract](development/internals/acp-primitive-contract.md#hello).
+- `proxy.command` is a plugin-relative path without `..`; the host resolves it with symlinks followed and refuses one that leaves the install directory. `protocol_version` must be `2` and `primitive_schema_version` must be `5`, what the host speaks, or `3` or `4`, which it still accepts. The proxy's hello also lists the primitives it handles; see the [primitive contract](development/internals/acp-primitive-contract.md#hello).
 - `adapter` is optional. `upstream_package` is a package name (`name` or `@scope/name`). The host acts only on that name today: it launches the package's unscoped binary name behind the proxy. `upstream_pin` (an exact semver version, not a range) and `package_dir` (a plugin-relative path for the lockfile and install inputs) are validated metadata the host does not act on yet; installation lands in #5320. Without `adapter`, a plugin that takes over a bundled agent keeps that agent's adapter; any other plugin launches a command named like the tool.
 - `adapter_args` requires `api_version >= 42`: at most 32 nonempty, printable arguments of at most 4096 bytes each, which the adapter command starts with on the host and in a sandbox. The host passes them verbatim, with no shell and no placeholders, in place of the chosen command's own arguments; an empty or omitted list keeps those arguments. So a plugin without `adapter` can start its tool's ACP server: `adapter_args = ["agent", "stdio"]` on tool `grok` runs `grok agent stdio`.
 - `adapter.binary` is accepted metadata the host does not act on yet (installation lands in #5320). `assets` is a nonempty map from a Rust target triple, such as `aarch64-apple-darwin`, to a release asset name; neither contains whitespace, `/` or `\`. `digests` is `sha256_asset` (a `<asset>.sha256` file in the same release) or `release_api` (the digest the release API reports).
