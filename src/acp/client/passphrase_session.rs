@@ -744,6 +744,7 @@ pub mod test_daemon {
                 cli_terminal_stop: false,
                 cli_terminal_start: false,
                 cli_terminal_restart_all: false,
+                cli_orphan_session_cleanup: false,
                 epoch: "epoch".into(),
                 namespace: "ns".into(),
                 tmux_socket: None,
