@@ -4300,8 +4300,10 @@ mod tests {
     /// An extension-sidecar declaration for `tool`, as `plugin-omp` will publish.
     /// A bundled fallback is only replaced from the reserved namespace.
     fn declared_sidecar_fixture(tool: &str) -> crate::plugin::agent_integration::DeclaredAgent {
-        let manifest: aoe_plugin_api::PluginManifest = toml::from_str(&format!(
-            r#"
+        declared_fixture(
+            tool,
+            &format!(
+                r#"
 id = "aoe.sidecar"
 name = "Sidecar"
 version = "1.0.0"
@@ -4317,8 +4319,16 @@ backend = "extension_sidecar"
 host = "pane_scoped"
 sandbox = "pane_scoped"
 "#
-        ))
-        .unwrap();
+            ),
+        )
+    }
+
+    /// The declared agent a manifest contributes for `tool`.
+    fn declared_fixture(
+        tool: &str,
+        manifest: &str,
+    ) -> crate::plugin::agent_integration::DeclaredAgent {
+        let manifest: aoe_plugin_api::PluginManifest = toml::from_str(manifest).unwrap();
         let registry = std::sync::Arc::new(crate::plugin::PluginRegistry::from_test_plugins(vec![
             crate::plugin::LoadedPlugin {
                 manifest,
@@ -4337,7 +4347,8 @@ sandbox = "pane_scoped"
 
     /// An OMP-backed declaration whose tool label matches no built-in agent.
     fn declared_omp_fixture() -> crate::plugin::agent_integration::DeclaredAgent {
-        let manifest: aoe_plugin_api::PluginManifest = toml::from_str(
+        declared_fixture(
+            "example-helper",
             r#"
 id = "acme.capture"
 name = "Capture"
@@ -4355,31 +4366,17 @@ host = "pane_scoped"
 sandbox = "unsupported"
 "#,
         )
-        .unwrap();
-        let registry = std::sync::Arc::new(crate::plugin::PluginRegistry::from_test_plugins(vec![
-            crate::plugin::LoadedPlugin {
-                manifest,
-                enabled: true,
-                trust: aoe_plugin_api::TrustLevel::Community,
-                validation: crate::plugin::registry::ValidationState::Local,
-                source: None,
-                dir: None,
-                manifest_hash: String::new(),
-                granted: true,
-            },
-        ]));
-        crate::plugin::agent_integration::declared_agent(
-            registry,
-            "example-helper",
-            std::iter::empty(),
-        )
-        .unwrap()
     }
 
-    #[test]
-    fn declared_preassigned_capture_mints_then_resumes_with_existing() {
-        let manifest: aoe_plugin_api::PluginManifest = toml::from_str(
-            r#"
+    /// A preassigning declaration whose capture reads from `host` and `sandbox`.
+    fn declared_preassign_fixture(
+        host: &str,
+        sandbox: &str,
+    ) -> crate::plugin::agent_integration::DeclaredAgent {
+        declared_fixture(
+            "example-helper",
+            &format!(
+                r#"
 id = "acme.pre"
 name = "Pre"
 version = "1.0.0"
@@ -4393,32 +4390,19 @@ existing = "--resume"
 new_session = "--session-id"
 [agent_integrations.launch.capture]
 backend = "extension_sidecar"
-host = "pane_scoped"
-sandbox = "unsupported"
+host = "{host}"
+sandbox = "{sandbox}"
 preassign = true
-"#,
+"#
+            ),
         )
-        .unwrap();
-        let registry = std::sync::Arc::new(crate::plugin::PluginRegistry::from_test_plugins(vec![
-            crate::plugin::LoadedPlugin {
-                manifest,
-                enabled: true,
-                trust: aoe_plugin_api::TrustLevel::Community,
-                validation: crate::plugin::registry::ValidationState::Local,
-                source: None,
-                dir: None,
-                manifest_hash: String::new(),
-                granted: true,
-            },
-        ]));
-        let declared = crate::plugin::agent_integration::declared_agent(
-            registry,
-            "example-helper",
-            std::iter::empty(),
-        )
-        .unwrap();
+    }
+
+    fn host_execution(
+        declared: crate::plugin::agent_integration::DeclaredAgent,
+    ) -> NativeExecution {
         let cwd = PathBuf::from("/tmp/x");
-        let execution = NativeExecution {
+        NativeExecution {
             agent: NativeAgent::Declared(declared),
             binding: ExecutionBinding {
                 agent: "example-helper".into(),
@@ -4453,7 +4437,33 @@ preassign = true
             opencode_preassign: false,
             opencode_schema: None,
             store_override: None,
-        };
+        }
+    }
+
+    /// A host launch mints only where the host context is pane scoped, so a sandbox-only
+    /// declaration mints nothing for it.
+    #[test]
+    fn a_host_launch_mints_only_where_its_context_is_pane_scoped() {
+        for (host, sandbox, mints) in [
+            ("pane_scoped", "unsupported", true),
+            ("pane_scoped", "pane_scoped", true),
+            ("unsupported", "pane_scoped", false),
+        ] {
+            let execution = host_execution(declared_preassign_fixture(host, sandbox));
+            let mut inst = Instance::new("pre", "/tmp/x");
+            inst.tool = "example-helper".into();
+            let (fresh, resumes) = inst.acquire_session_id_with(Some(&execution), &|_| None);
+            assert_eq!(
+                (fresh.is_some(), resumes),
+                (mints, false),
+                "{host} {sandbox}"
+            );
+        }
+    }
+
+    #[test]
+    fn declared_preassigned_capture_mints_then_resumes_with_existing() {
+        let execution = host_execution(declared_preassign_fixture("pane_scoped", "unsupported"));
         let mut inst = Instance::new("pre", "/tmp/x");
         inst.tool = "example-helper".into();
         let (fresh, resumes) = inst.acquire_session_id_with(Some(&execution), &|_| None);

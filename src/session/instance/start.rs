@@ -1899,6 +1899,53 @@ mod tests {
         );
     }
 
+    /// A fresh declared launch puts the minted id on the launch line and records it as that
+    /// launch's reservation.
+    #[test]
+    #[serial_test::serial]
+    fn a_fresh_preassigned_launch_names_its_minted_id_on_the_line_and_reserves_it() {
+        use crate::plugin::host_api::tests::install_capture_plugin_at;
+        let tmp = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir_at(tmp.path());
+        let _path = crate::session::test_support::install_login_shell_path_command(
+            tmp.path(),
+            "capture-helper",
+            "#!/bin/sh\nexit 1\n",
+        );
+        install_capture_plugin_at("acme.capture", "capture-helper", 75);
+        let mut inst = Instance::new("fresh", tmp.path().to_str().unwrap());
+        inst.tool = "capture-helper".into();
+
+        let mut prepared = inst
+            .prepare_launch_command(inst.conversation_state())
+            .unwrap();
+        let command = prepared.command.clone().unwrap();
+        let launch = prepared
+            .execution
+            .as_ref()
+            .unwrap()
+            .inputs
+            .launch_id
+            .clone();
+        inst.apply_prepared_launch_state(&mut prepared, None);
+
+        let sid = inst.agent_session_id.clone().unwrap();
+        assert!(
+            command.contains(&format!("--session-id {sid}")) && !command.contains("--resume"),
+            "{command}"
+        );
+        assert_eq!(
+            inst.agent_session_binding.unwrap().provenance,
+            ConversationProvenance::Preallocated
+        );
+        let minted = inst.minted_launch.unwrap();
+        assert_eq!(
+            (minted.session_id, minted.launch_id, minted.confirmed),
+            (sid, launch, false)
+        );
+    }
+
     /// A declaration updated to a resume-only flag after an accepted absence report resumes the
     /// id, so a failed launch keeps resume recovery and records no new mint.
     #[test]

@@ -2322,6 +2322,34 @@ pub fn oneshot_capable_names() -> Vec<&'static str> {
 mod tests {
     use super::*;
 
+    /// A preassigning spec mints in the context in use, and only where that context is pane scoped.
+    #[test]
+    fn preassign_mints_only_in_a_pane_scoped_context_in_use() {
+        use SessionCaptureContext::{ManagedExclusiveStore, PaneScoped, Preassigned, Unsupported};
+        let spec = |host, sandbox, preassign| SessionCaptureSpec {
+            backend: SessionCaptureBackend::ExtensionSidecar,
+            host,
+            sandbox,
+            preassign,
+        };
+        for (host, sandbox, preassign, sandboxed, mints) in [
+            (PaneScoped, Unsupported, true, false, true),
+            (PaneScoped, Unsupported, true, true, false),
+            (Unsupported, PaneScoped, true, true, true),
+            (Unsupported, PaneScoped, true, false, false),
+            (PaneScoped, PaneScoped, true, true, true),
+            (Preassigned, ManagedExclusiveStore, true, false, false),
+            (Preassigned, ManagedExclusiveStore, true, true, false),
+            (PaneScoped, PaneScoped, false, false, false),
+        ] {
+            assert_eq!(
+                spec(host, sandbox, preassign).preassigns_in(sandboxed),
+                mints,
+                "{host:?} {sandbox:?} preassign={preassign} sandboxed={sandboxed}"
+            );
+        }
+    }
+
     #[test]
     #[serial_test::serial]
     fn default_tool_keeps_configured_else_first_available_else_first_listed() {
