@@ -119,6 +119,9 @@ pub struct SpawnConfig {
     pub mcp_credentials: crate::acp::mcp_rewrite::McpCredentialEnv,
     /// Runner launches only; the in-proc stdio spawn never uses a proxy.
     pub proxy: Option<ProxySpec>,
+    /// The operator's command override preparation applied, which a `NeutralBoot` fallback
+    /// applies again to the bundled spec it swaps in.
+    pub command_override: Option<crate::acp::supervisor::AgentCommandOverride>,
     /// The compat the plugin declared for the adapter. A `NeutralBoot` fallback that keeps the
     /// plugin's adapter keeps it, so a raw relaunch is still held to the declared floors.
     pub adapter_compat: Option<crate::acp::agent_compat::DeclaredCompat>,

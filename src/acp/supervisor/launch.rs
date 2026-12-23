@@ -779,6 +779,10 @@ impl<S: BroadcastSink> Supervisor<S> {
                 artifact_dir: crate::session::artifacts::session_artifact_dir(&req.session_id).ok(),
                 adapter_compat: proxy.as_ref().and_then(|proxy| proxy.adapter.clone()),
                 proxy,
+                command_override: req
+                    .agent_command_override
+                    .clone()
+                    .filter(|_| spec_from_registry),
                 degraded: None,
                 execution: Some(resolved.execution.clone()),
                 wrapper_substitution,
@@ -1376,10 +1380,14 @@ pub(super) async fn set_up_adapter(
     }
 }
 
-/// Drop the failed proxy. A takeover's neutral boot runs the bundled agent's whole spec, without
-/// the plugin's adapter or the compat declared for it.
+/// Drop the failed proxy. A takeover's neutral boot runs the bundled agent's spec under the
+/// operator's command, without the plugin's adapter or the compat declared for it.
 pub(super) fn drop_failed_proxy(config: &mut SpawnConfig) {
-    if let Some(spec) = config.proxy.take().and_then(|proxy| proxy.bundled) {
+    if let Some(mut spec) = config.proxy.take().and_then(|proxy| proxy.bundled) {
+        if let Some(ovr) = &config.command_override {
+            // Preparation already parsed this command, so it cannot fail here.
+            let _ = apply_agent_command_override(&config.agent_key, true, ovr, &mut spec);
+        }
         config.spec = spec;
         config.adapter_compat = None;
     }
@@ -5828,6 +5836,28 @@ time.sleep(60)
             "the failed proxy runner is retired before the raw relaunch: {:?}",
             at_launch[1]
         );
+    }
+
+    /// A takeover of a tool the operator gave a command falls back to the bundled agent
+    /// under that command, without the plugin's proxy or adapter.
+    #[test]
+    fn neutral_boot_keeps_the_operators_command() {
+        let mut config = runner_config(std::path::PathBuf::from("unused.sock"));
+        config.agent_key = "opencode".into();
+        config.spec.command = "acme-acp".into();
+        let mut proxy = proxy_spec(ProxyFailurePolicy::NeutralBoot);
+        let bundled = proxy.bundled.as_mut().unwrap();
+        bundled.command = "opencode".into();
+        bundled.args = vec!["acp".into()];
+        config.proxy = Some(proxy);
+        config.command_override = Some(super::super::AgentCommandOverride {
+            logical_tool: "opencode".into(),
+            command: "/opt/opencode/bin/opencode --verbose".into(),
+        });
+        drop_failed_proxy(&mut config);
+        assert!(config.proxy.is_none() && config.spec.plugin_adapter.is_none());
+        assert_eq!(config.spec.command, "/opt/opencode/bin/opencode");
+        assert_eq!(config.spec.args, ["--verbose", "acp"]);
     }
 
     /// A cold install checks the agent CLI without writing it into the launch env, so a

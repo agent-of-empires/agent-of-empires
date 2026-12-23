@@ -59,6 +59,7 @@ fn spawn_config_with_shim_env(shim: PathBuf, env: Vec<(String, String)>) -> Spaw
         generation: 0,
         artifact_dir: None,
         proxy: None,
+        command_override: None,
         degraded: None,
         execution: None,
         adapter_compat: None,

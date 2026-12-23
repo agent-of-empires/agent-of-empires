@@ -96,6 +96,7 @@ async fn list_with_spec(
         degraded: None,
         execution: None,
         adapter_compat: None,
+        command_override: None,
         claude_store_pin: None,
         base_host_environment,
     };
