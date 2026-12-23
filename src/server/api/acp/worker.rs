@@ -1528,9 +1528,11 @@ pub async fn switch_acp_agent(
 /// running provider's own default.
 const PROVIDER_DEFAULT_MODEL: &str = "default";
 
-/// The model a provider switch pins for `agent` under `session`, by the adapter its
-/// launch runs. Claude's adapter re-applies a settings pin on load, so it gets its
-/// default entry explicitly; any other adapter may lack that entry, so its pick is cleared.
+/// The model a provider switch stores for `agent` under `session`, by the adapter its
+/// launch runs. The switch resets only the session's own choice: Claude's adapter gets
+/// its default entry, since it re-applies a settings pin on load; any other adapter may
+/// lack that entry, so its pick is cleared and the adapter's configured default or a pin
+/// can still choose the next model.
 fn provider_default_model(
     agents: &crate::acp::AgentRegistry,
     agent: &str,

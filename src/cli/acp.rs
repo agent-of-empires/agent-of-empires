@@ -248,8 +248,9 @@ pub enum AcpCommands {
     /// adapter cannot load it. Credentials are not provisioned by
     /// this: the target provider's own variables must already be set on the
     /// host (for example `ANTHROPIC_VERTEX_PROJECT_ID` and `CLOUD_ML_REGION`
-    /// for vertex). The model resets to the new provider's default, because
-    /// model ids differ between providers.
+    /// for vertex). The session's chosen model resets, because model ids differ
+    /// between providers; the adapter's configured default or a pin can still
+    /// decide the next one.
     SwitchProvider {
         /// Acp session id.
         session: String,
