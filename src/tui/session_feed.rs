@@ -165,15 +165,34 @@ pub(crate) enum SessionRequest {
         target: AuxiliaryTarget,
         size: Option<TerminalSize>,
         adoption: Option<crate::session::LegacyToolAdoption>,
+        only_if_running: bool,
     },
     EnsureAgent {
         size: Option<TerminalSize>,
+        only_if_running: bool,
     },
     StartAgent {
         size: Option<TerminalSize>,
     },
     CancelCreation,
     SmartRename,
+}
+
+impl SessionRequest {
+    /// A click's request: it changes nothing, so however it fails there is no outcome to resolve.
+    fn changes_nothing(&self) -> bool {
+        matches!(
+            self,
+            Self::EnsureAgent {
+                only_if_running: true,
+                ..
+            } | Self::EnsureAuxiliary {
+                only_if_running: true,
+                adoption: None,
+                ..
+            }
+        )
+    }
 }
 
 pub(crate) enum SessionCommandOutcome {
@@ -470,6 +489,23 @@ impl CapturedRequest {
             .map_err(CommandFailure::Rejected);
         assert!(self.reply.send(reply).is_ok());
     }
+
+    /// Answer with the pane the Daemon confirmed.
+    pub fn prepared(self, cursor: RuntimeCursor, outcome: TerminalTarget) {
+        let reply = CommandReply::Terminal(MutationReceipt { cursor, outcome });
+        assert!(self.reply.send(Ok(reply)).is_ok());
+    }
+
+    /// Answer with a committed change, and with `refused` that what followed it was refused.
+    pub fn commit(self, cursor: RuntimeCursor, refused: bool) {
+        let reply = if refused {
+            let failure = CommandFailure::Rejected("refused".into());
+            CommandReply::CommittedFailure { cursor, failure }
+        } else {
+            CommandReply::Mutation(cursor)
+        };
+        assert!(self.reply.send(Ok(reply)).is_ok());
+    }
 }
 
 #[cfg(test)]
@@ -564,11 +600,36 @@ struct PendingCommand {
     terminal: Option<PendingTerminal>,
     marks_unread: bool,
     is_engagement: bool,
+    changes_nothing: bool,
     deferred_native: Option<Box<DeferredNativePreparation>>,
     diff_save: Option<tokio::sync::oneshot::Sender<Result<RuntimeCursor, CommandFailure>>>,
 }
 
 impl PendingCommand {
+    /// Whether the person moved on from the pane this command prepares.
+    fn superseded(&self) -> bool {
+        self.terminal
+            .as_ref()
+            .is_some_and(|terminal| terminal.cancelled.load(Ordering::SeqCst))
+    }
+
+    /// The failure of a command whose answer was lost.
+    fn interrupted(&self, message: &str) -> CommandFailure {
+        if self.changes_nothing {
+            CommandFailure::Rejected(message.into())
+        } else {
+            CommandFailure::Unknown(format!("{message}; outcome unknown"))
+        }
+    }
+
+    /// The pane request waiting behind a superseded one, if `failure` is a known refusal: that is
+    /// about the pane left behind, not the next one.
+    fn successor(&mut self, failure: &CommandFailure) -> Option<Box<DeferredNativePreparation>> {
+        (self.superseded() && !matches!(failure, CommandFailure::Unknown(_)))
+            .then(|| self.deferred_native.take())
+            .flatten()
+    }
+
     fn fail(&mut self, id: &str, failure: CommandFailure, errors: &mut Vec<SessionCommandError>) {
         let unknown = matches!(&failure, CommandFailure::Unknown(_));
         let diff_failure = self.diff_save.take();
@@ -796,6 +857,10 @@ async fn run_queued_command(
         || grant.load(Ordering::SeqCst) == request.lease,
         NativeLease::is_valid,
     );
+    let changes_nothing = matches!(
+        &request.request,
+        CommandRequest::Session { request, .. } if request.changes_nothing()
+    );
     let result = if !allowed {
         Err(CommandFailure::Rejected(
             "Request not submitted: runtime permission changed or continuation was cancelled"
@@ -866,21 +931,19 @@ async fn run_queued_command(
                     target,
                     size,
                     adoption,
+                    only_if_running,
                 } => {
+                    let body = StartSessionBody {
+                        size,
+                        only_if_running,
+                    };
                     let receipt = match target {
                         AuxiliaryTarget::Host { index } => {
-                            client
-                                .ensure_terminal(&id, index, &StartSessionBody { size }, epoch)
-                                .await
+                            client.ensure_terminal(&id, index, &body, epoch).await
                         }
                         AuxiliaryTarget::Container { index } => {
                             client
-                                .ensure_container_terminal(
-                                    &id,
-                                    index,
-                                    &StartSessionBody { size },
-                                    epoch,
-                                )
+                                .ensure_container_terminal(&id, index, &body, epoch)
                                 .await
                         }
                         AuxiliaryTarget::Tool { tool_name } => {
@@ -891,6 +954,7 @@ async fn run_queued_command(
                                         tool_name,
                                         size,
                                         adoption,
+                                        only_if_running,
                                     },
                                     epoch,
                                 )
@@ -899,14 +963,27 @@ async fn run_queued_command(
                     };
                     receipt.map(CommandReply::Terminal)
                 }
-                SessionRequest::EnsureAgent { size } => client
-                    .ensure_agent(&id, &StartSessionBody { size }, epoch)
+                SessionRequest::EnsureAgent {
+                    size,
+                    only_if_running,
+                } => client
+                    .ensure_agent(
+                        &id,
+                        &StartSessionBody {
+                            size,
+                            only_if_running,
+                        },
+                        epoch,
+                    )
                     .await
                     .map(CommandReply::Terminal),
                 SessionRequest::StartAgent { size } => match client
                     .mutate_session(
                         &id,
-                        &SessionMutation::Start(StartSessionBody { size }),
+                        &SessionMutation::Start(StartSessionBody {
+                            size,
+                            ..Default::default()
+                        }),
                         epoch,
                     )
                     .await
@@ -961,6 +1038,7 @@ async fn run_queued_command(
             },
         }
         .or_else(|error| match error {
+            error if changes_nothing => Err(CommandFailure::Rejected(error.to_string())),
             error @ crate::daemon::DaemonClientError::Committed { .. } => {
                 let message = error.to_string();
                 let crate::daemon::DaemonClientError::Committed { cursor, code, .. } = error else {
@@ -1928,8 +2006,9 @@ impl SessionFeed {
         &mut self,
         id: String,
         size: Option<(u16, u16)>,
+        only_if_running: bool,
     ) -> anyhow::Result<NativePreparation> {
-        self.prepare_agent(id, size, false)
+        self.prepare_agent(id, size, false, only_if_running)
     }
 
     pub(crate) fn start_agent(
@@ -1937,7 +2016,7 @@ impl SessionFeed {
         id: String,
         size: Option<(u16, u16)>,
     ) -> anyhow::Result<NativePreparation> {
-        self.prepare_agent(id, size, true)
+        self.prepare_agent(id, size, true, false)
     }
 
     fn prepare_agent(
@@ -1945,6 +2024,7 @@ impl SessionFeed {
         id: String,
         size: Option<(u16, u16)>,
         start: bool,
+        only_if_running: bool,
     ) -> anyhow::Result<NativePreparation> {
         let generation = self.native_grant.load(Ordering::SeqCst);
         anyhow::ensure!(generation & 1 == 1, "Native interaction is unavailable");
@@ -1984,7 +2064,10 @@ impl SessionFeed {
             if start {
                 SessionRequest::StartAgent { size }
             } else {
-                SessionRequest::EnsureAgent { size }
+                SessionRequest::EnsureAgent {
+                    size,
+                    only_if_running,
+                }
             },
             Some(lease.clone()),
             Some(PendingTerminal {
@@ -2045,6 +2128,7 @@ impl SessionFeed {
         target: AuxiliaryTarget,
         size: Option<(u16, u16)>,
         adoption: Option<crate::session::LegacyToolAdoption>,
+        only_if_running: bool,
     ) -> anyhow::Result<NativePreparation> {
         anyhow::ensure!(
             adoption.is_none() || matches!(&target, AuxiliaryTarget::Tool { .. }),
@@ -2081,6 +2165,7 @@ impl SessionFeed {
                 target: target.clone(),
                 size,
                 adoption,
+                only_if_running,
             },
             Some(lease.clone()),
             Some(PendingTerminal {
@@ -2101,6 +2186,7 @@ impl SessionFeed {
         page_id: String,
         size: Option<(u16, u16)>,
         restart: bool,
+        only_if_running: bool,
     ) -> anyhow::Result<NativePreparation> {
         let generation = self.native_grant.load(Ordering::SeqCst);
         anyhow::ensure!(generation & 1 == 1, "Native interaction is unavailable");
@@ -2122,7 +2208,11 @@ impl SessionFeed {
             })
         });
         let (ready, result) = tokio::sync::oneshot::channel();
-        let body = crate::daemon::PluginPageTerminalBody { size, restart };
+        let body = crate::daemon::PluginPageTerminalBody {
+            size,
+            restart,
+            only_if_running,
+        };
         tokio::spawn(crate::task_util::supervise(
             "tui.plugin_page",
             crate::task_util::PanicPolicy::Log,
@@ -2179,8 +2269,11 @@ impl SessionFeed {
         );
         if let Some(pending) = self.pending.get_mut(&id) {
             anyhow::ensure!(
-                pending.is_engagement
-                    && pending.deferred_native.is_none()
+                (pending.is_engagement || pending.superseded())
+                    && pending
+                        .deferred_native
+                        .as_ref()
+                        .is_none_or(|child| !child.native.is_valid())
                     && matches!(
                         &request,
                         SessionRequest::EnsureAgent { .. } | SessionRequest::EnsureAuxiliary { .. }
@@ -2218,6 +2311,7 @@ impl SessionFeed {
         }
         let (result, receiver) = tokio::sync::oneshot::channel();
         let marks_unread = matches!(&request, SessionRequest::Mutation(SessionMutation::Unread(body)) if body.unread);
+        let changes_nothing = request.changes_nothing();
         let is_engagement = matches!(&request, SessionRequest::Mutation(SessionMutation::Access))
             || matches!(&request, SessionRequest::Mutation(SessionMutation::Unread(body)) if !body.unread);
         commands
@@ -2243,6 +2337,7 @@ impl SessionFeed {
                 terminal,
                 marks_unread,
                 is_engagement,
+                changes_nothing,
                 deferred_native: None,
                 diff_save: None,
             },
@@ -2328,28 +2423,27 @@ impl SessionFeed {
                         if matches!(&error, CommandFailure::Unknown(_)) {
                             unknown_ids.push(id.clone());
                         }
+                        deferred.extend(pending.successor(&error).map(|child| (id.clone(), child)));
                         pending.fail(id, error, &mut errors);
                         return false;
                     }
                     Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
-                        unknown_ids.push(id.clone());
-                        pending.fail(
-                            id,
-                            CommandFailure::Unknown("runtime request interrupted; outcome unknown".into()),
-                            &mut errors,
-                        );
+                        let failure = pending.interrupted("runtime request interrupted");
+                        if matches!(&failure, CommandFailure::Unknown(_)) {
+                            unknown_ids.push(id.clone());
+                        }
+                        pending.fail(id, failure, &mut errors);
                         return false;
                     }
                     Err(tokio::sync::oneshot::error::TryRecvError::Empty) => return true,
                 }
             }
             if pending.grant.load(Ordering::SeqCst) != pending.lease {
-                unknown_ids.push(id.clone());
-                pending.fail(
-                    id,
-                    CommandFailure::Unknown("runtime permission changed before confirmation; outcome unknown".into()),
-                    &mut errors,
-                );
+                let failure = pending.interrupted("runtime permission changed before confirmation");
+                if matches!(&failure, CommandFailure::Unknown(_)) {
+                    unknown_ids.push(id.clone());
+                }
+                pending.fail(id, failure, &mut errors);
                 return false;
             }
             if let (Some(reply), Some(snapshot)) = (&pending.reply, snapshot) {
@@ -2364,6 +2458,7 @@ impl SessionFeed {
                         if matches!(&failure, CommandFailure::Unknown(_)) {
                             unknown_ids.push(id.clone());
                         }
+                        deferred.extend(pending.successor(&failure).map(|child| (id.clone(), child)));
                         pending.fail(id, failure, &mut errors);
                         return false;
                     }
@@ -2375,6 +2470,7 @@ impl SessionFeed {
                     if let Some(terminal) = pending.terminal.take() {
                         if terminal.cancelled.load(Ordering::SeqCst) {
                             let _ = terminal.result.send(Err("Native continuation cancelled".into()));
+                            deferred.extend(pending.deferred_native.take().map(|child| (id.clone(), child)));
                             return false;
                         }
                         let PendingTerminal {
@@ -3222,6 +3318,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_failed_click_does_not_block_its_session() {
+        let app = axum::Router::new()
+            .fallback(|| async { axum::http::StatusCode::INTERNAL_SERVER_ERROR });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        for click in [true, false] {
+            for agent in [true, false] {
+                let (mut feed, requests) = feed_with_native_lane();
+                let initial = native_identity_snapshot(1);
+                feed.publish_for_test(SessionFeedResult::Snapshot(initial.clone()));
+                feed.mark_snapshot_applied(initial);
+                let writer = tokio::spawn(run_command_writer(
+                    crate::daemon::DaemonClient::new(&url, None).unwrap(),
+                    "test".into(),
+                    feed.grant.clone(),
+                    requests,
+                    None,
+                ));
+                let mut prepared = if agent {
+                    feed.ensure_agent("session".into(), None, click)
+                } else {
+                    let target = AuxiliaryTarget::Host { index: 0 };
+                    feed.ensure_auxiliary("session".into(), target, None, None, click)
+                }
+                .unwrap();
+                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    while prepared.result.try_recv().is_err() {
+                        feed.drain_command_errors();
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("the failure arrives");
+                assert_eq!(feed.can_submit("session"), click, "agent: {agent}");
+                writer.abort();
+            }
+            for disconnected in [true, false] {
+                let (mut feed, mut requests) = feed_with_native_lane();
+                let initial = native_identity_snapshot(1);
+                let cursor = initial.cursor.clone();
+                feed.publish_for_test(SessionFeedResult::Snapshot(initial.clone()));
+                feed.mark_snapshot_applied(initial);
+                let _prepared = feed.ensure_agent("session".into(), None, click).unwrap();
+                let command = requests.try_recv().unwrap();
+                if disconnected {
+                    set_grant(&feed.native_grant, false);
+                    let reply = Ok(CommandReply::Mutation(cursor));
+                    command.result.send(reply).unwrap();
+                } else {
+                    drop(command);
+                }
+                feed.drain_command_errors();
+                let blocked = feed.quarantined.contains("session");
+                assert_eq!(blocked, !click, "disconnected: {disconnected}");
+            }
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn unknown_outcome_is_sent_once_and_follows_the_next_snapshot() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let requests: [fn() -> SessionRequest; 7] = [
@@ -3376,17 +3533,18 @@ mod tests {
                 feed.submit("session".into(), engagement).unwrap();
                 let parent = requests.try_recv().unwrap();
                 let mut prepared = if agent {
-                    feed.ensure_agent("session".into(), Some((80, 24)))
+                    feed.ensure_agent("session".into(), Some((80, 24)), false)
                 } else {
                     feed.ensure_auxiliary(
                         "session".into(),
                         AuxiliaryTarget::Host { index: 0 },
                         Some((80, 24)),
                         None,
+                        false,
                     )
                 }
                 .unwrap();
-                assert!(feed.ensure_agent("session".into(), None).is_err());
+                assert!(feed.ensure_agent("session".into(), None, false).is_err());
                 assert!(feed.start_agent("session".into(), None).is_err());
                 assert!(feed
                     .restart_agent("session".into(), Default::default())
@@ -3505,6 +3663,7 @@ mod tests {
                     AuxiliaryTarget::Host { index: 0 },
                     None,
                     None,
+                    false,
                 )
                 .unwrap();
             let mut next = native_identity_snapshot(2);
@@ -3588,7 +3747,7 @@ mod tests {
             feed.mark_snapshot_applied(current);
             feed.submit("session".into(), parent).unwrap();
             let _parent = requests.try_recv().unwrap();
-            assert!(feed.ensure_agent("session".into(), None).is_err());
+            assert!(feed.ensure_agent("session".into(), None, false).is_err());
             assert!(requests.try_recv().is_err());
         }
         for parent in 0..3 {
@@ -3599,7 +3758,7 @@ mod tests {
             let _preparation = match parent {
                 0 => feed.start_agent("session".into(), None),
                 1 => feed.restart_agent("session".into(), Default::default()),
-                _ => feed.ensure_agent("session".into(), None),
+                _ => feed.ensure_agent("session".into(), None, false),
             }
             .unwrap();
             let _parent = requests.try_recv().unwrap();
@@ -3608,7 +3767,8 @@ mod tests {
                     "session".into(),
                     AuxiliaryTarget::Host { index: 0 },
                     None,
-                    None
+                    None,
+                    false
                 )
                 .is_err());
             assert!(requests.try_recv().is_err());
@@ -3624,7 +3784,7 @@ mod tests {
             "session".into(),
             SessionRequest::Mutation(SessionMutation::Stop),
         ));
-        assert!(feed.ensure_agent("session".into(), None).is_err());
+        assert!(feed.ensure_agent("session".into(), None, false).is_err());
         assert!(requests.try_recv().is_err());
     }
 
@@ -4506,7 +4666,7 @@ mod tests {
             let (commands, mut requests) = tokio::sync::mpsc::channel(COMMAND_CAPACITY);
             feed.commands = Some(commands);
             set_grant(&feed.native_grant, true);
-            let mut prepared = feed.ensure_agent("session".into(), None).unwrap();
+            let mut prepared = feed.ensure_agent("session".into(), None, false).unwrap();
             let command = requests.try_recv().unwrap();
             command
                 .result
@@ -4599,12 +4759,12 @@ mod tests {
             let mut respond = feed.terminal_driver_for_test();
             set_grant(&feed.native_grant, false);
             assert!(feed
-                .ensure_auxiliary("session".into(), target.clone(), None, None)
+                .ensure_auxiliary("session".into(), target.clone(), None, None, false)
                 .is_err());
             assert!(feed.can_submit("session"));
             set_grant(&feed.native_grant, true);
             let mut prepared = feed
-                .ensure_auxiliary("session".into(), target, None, None)
+                .ensure_auxiliary("session".into(), target, None, None, false)
                 .unwrap();
             let mut next = initial;
             Arc::make_mut(&mut next).cursor.revision = 2;

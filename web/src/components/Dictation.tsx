@@ -111,7 +111,7 @@ export function DictationControls({
   }, [phase]);
   useEffect(
     () => () => {
-      if (pressed.current) reportError("Dictated message not sent: its box closed before the last words were in.");
+      if (pressed.current) reportError("Dictated message not sent: it ended before the last words were in.");
     },
     [],
   );
@@ -119,7 +119,8 @@ export function DictationControls({
   const inside = useRef(false);
   // Its buttons change places; a keyboard user stays on the main one.
   useEffect(() => {
-    if (inside.current && root.current && !root.current.contains(document.activeElement))
+    if (!root.current) inside.current = false;
+    else if (inside.current && !root.current.contains(document.activeElement))
       root.current.querySelector<HTMLElement>("[data-main]")?.focus();
   }, [phase]);
   if (!offered && phase === "idle") return null;

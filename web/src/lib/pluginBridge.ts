@@ -56,8 +56,17 @@ export type BridgeCall =
       typing: boolean;
     }
   | { method: "input.focus"; keyboard: boolean }
-  | { method: "speech.start"; hints: string[] }
-  | { method: "speech.stop" | "speech.cancel" | "speech.retry"; recording: number };
+  | { method: "speech.start"; hints: string[]; send: boolean }
+  | { method: "speech.place"; recording: number; strip: PageStrip | null }
+  | { method: "speech.stop" | "speech.cancel"; recording: number };
+
+/** A place in the page's frame, in its own pixels. */
+export interface PageStrip {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
 
 /** A page-supplied entry appended to the host session menu; picking it resolves the call with its id. */
 export interface PageMenuItem {
@@ -195,16 +204,30 @@ const sessionTarget =
   ({ id }) =>
     isText(id) ? { method, sessionId: id } : null;
 
-const parseSpeechStart: Parse = ({ hints = [] }) =>
+const parseSpeechStart: Parse = ({ hints = [], send = false }) =>
   // Spread, as `every` skips the holes of a sparse array.
-  Array.isArray(hints) && hints.length <= MAX_SPEECH_HINTS && [...hints].every((hint) => isBounded(hint, 0, 200))
-    ? { method: "speech.start", hints }
+  Array.isArray(hints) &&
+  hints.length <= MAX_SPEECH_HINTS &&
+  [...hints].every((hint) => isBounded(hint, 0, 200)) &&
+  isBool(send)
+    ? { method: "speech.start", hints, send }
     : null;
+
+const parseSpeechPlace: Parse = ({ id, strip }) => {
+  if (!Number.isSafeInteger(id)) return null;
+  const recording = id as number;
+  if (strip === null) return { method: "speech.place", recording, strip };
+  if (!isRecord(strip)) return null;
+  const { x, y, width, height } = strip;
+  return isFiniteNum(x) && isFiniteNum(y) && isFiniteNum(width) && isFiniteNum(height)
+    ? { method: "speech.place", recording, strip: { x, y, width, height } }
+    : null;
+};
 
 /** A recording sends the owner's voice to the Speech server, on their key: never in a read-only dashboard. */
 const speech = (parse: Parse) => ({ capabilities: ["speech.input"], mutates: true, parse });
 
-const speechTarget = (method: "speech.stop" | "speech.cancel" | "speech.retry") =>
+const speechTarget = (method: "speech.stop" | "speech.cancel") =>
   speech(({ id }) => (Number.isSafeInteger(id) ? { method, recording: id as number } : null));
 
 const METHODS = new Map<string, { capabilities?: string[]; mutates?: boolean; parse: Parse }>([
@@ -277,9 +300,9 @@ const METHODS = new Map<string, { capabilities?: string[]; mutates?: boolean; pa
   ],
   ["input.focus", { parse: ({ keyboard }) => (isBool(keyboard) ? { method: "input.focus", keyboard } : null) }],
   ["speech.start", speech(parseSpeechStart)],
+  ["speech.place", speech(parseSpeechPlace)],
   ["speech.stop", speechTarget("speech.stop")],
   ["speech.cancel", speechTarget("speech.cancel")],
-  ["speech.retry", speechTarget("speech.retry")],
 ]);
 
 /** Validates params, then gates on the plugin's capabilities and the dashboard mode. */
@@ -313,7 +336,7 @@ export const bridgeError = (id: BridgeId, code: BridgeErrorCode, message: string
 });
 
 export const bridgePush = (
-  event: "context" | "theme" | "selection" | "link" | "blur" | "tab" | "speech" | "speechLevel",
+  event: "context" | "theme" | "selection" | "link" | "blur" | "tab" | "speech",
   data: unknown,
 ) => ({
   aoeBridge: BRIDGE_VERSION,

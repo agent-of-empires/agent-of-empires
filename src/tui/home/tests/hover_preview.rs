@@ -66,6 +66,33 @@ fn the_pointer_must_rest_and_a_key_or_leaving_brings_the_selected_back() {
 
 #[test]
 #[serial]
+fn a_press_that_ends_a_hover_preview_completes_no_double_click() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let press = MouseEventKind::Down(MouseButton::Left);
+    for hovered in [false, true] {
+        let mut env = create_test_env_with_sessions(2);
+        let view = &mut env.view;
+        let ids = ids(view);
+        view.select_session_by_id(&ids[0]);
+        render_home_to_string(view, 120, 30);
+        let (col, row) = (view.preview_pane_area.x + 5, view.preview_pane_area.y + 5);
+        let t0 = Instant::now();
+        let click = |view: &mut HomeView, ms| {
+            assert_eq!(view.press_ends_hover_preview(), hovered && ms > 0);
+            let at = t0 + Duration::from_millis(ms);
+            view.preview_double_click_action_at(at, press, KeyModifiers::NONE, col, row)
+        };
+        assert!(click(view, 0).is_none());
+        if hovered {
+            assert!(rest_on(view, &ids[1]));
+        }
+        let activates = click(view, 300).is_some();
+        assert_eq!(activates, !hovered, "hovered: {hovered}");
+    }
+}
+
+#[test]
+#[serial]
 fn a_resting_pointer_follows_the_row_that_moves_under_it() {
     let mut env = create_test_env_with_sessions(3);
     let view = &mut env.view;

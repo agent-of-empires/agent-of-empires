@@ -101,15 +101,15 @@ export async function runCall(call: BridgeCall, pluginId: string, host: PageHost
       return host.openMenu({ sessionId, x, y, items });
     }
     case "speech.start":
-      return { id: host.speech.start(call.hints) };
+      return { id: host.speech.start(call.hints, call.send) };
+    case "speech.place":
+      host.speech.place(call.recording, call.strip);
+      return null;
     case "speech.stop":
       host.speech.stop(call.recording);
       return null;
     case "speech.cancel":
       host.speech.cancel(call.recording);
-      return null;
-    case "speech.retry":
-      host.speech.retry(call.recording);
       return null;
     case "input.touch":
     case "input.key":
