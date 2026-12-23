@@ -1008,8 +1008,8 @@ pub struct AgentSandboxMount {
     /// Files written into the container home from a named host seed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub home_seed_files: Vec<AgentHomeSeedFile>,
-    /// Requires API 74: JSON files in the store whose host-home paths are
-    /// rewritten to the container home.
+    /// Requires API 74: JSON files whose host-home paths are rewritten to the
+    /// container home as they are copied into the store.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rewrite_home_paths: Option<AgentRewriteHomePaths>,
 }
