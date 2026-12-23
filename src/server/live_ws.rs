@@ -501,8 +501,11 @@ impl LiveSizing {
 
     fn release(&self, session: &crate::tmux::Session, owner: &str) {
         if let Some(route) = &self.route {
-            crate::tmux::Session::from_name(&route.pane.identity.session_id)
-                .release_size_owner_for_windows(owner, &self.resized_windows.lock().unwrap());
+            // A rename changes the name; a restart keeps it but changes the id.
+            let bound = crate::tmux::Session::from_name(&route.pane.identity.session_id);
+            let windows = self.resized_windows.lock().unwrap();
+            bound.release_size_owner_for_windows(owner, &windows);
+            session.release_size_owner_for_windows(owner, &windows);
         } else {
             session.release_size_owner(owner);
         }
@@ -3216,8 +3219,7 @@ mod tests {
             assert_eq!(
                 observer_may_retry(transport, clipboard_forward, vt_live),
                 may_retry,
-                "{} {clipboard_forward} {vt_live}",
-                transport == LiveTransport::Grid
+                "{clipboard_forward} {vt_live}"
             );
         }
     }

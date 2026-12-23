@@ -4313,6 +4313,32 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
+    fn grid_shutdown_frees_its_lease_after_a_rename() -> anyhow::Result<()> {
+        if !crate::tmux::test_helpers::tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return Ok(());
+        }
+        let guard = crate::tmux::test_helpers::TmuxTestSession::new("aoe_test_vt_renamed");
+        let session = crate::tmux::Session::from_name(guard.name());
+        session.create("/tmp", Some("cat"), "default")?;
+        let dir = tempfile::tempdir()?;
+        let grid = register_live_for_test(guard.name(), dir.path(), false);
+        assert!(session.claim_vt_owner(&grid.owner_id, crate::tmux::VT_OWNER_TTL));
+        let renamed = crate::tmux::test_helpers::TmuxTestSession::from_name(format!(
+            "{}_renamed",
+            guard.name()
+        ));
+        session.rename(renamed.name())?;
+
+        grid.shutdown_with_deadline(&crate::tmux::TmuxCommandDeadline::new());
+
+        let owner = crate::tmux::test_helpers::pane_field(&grid.target, "#{@aoe_vt_owner}");
+        assert_eq!(owner, "");
+        Ok(())
+    }
+
+    #[test]
     fn paste_through_a_failed_channel_keeps_its_pane_only_while_it_is_in_the_session() {
         if !crate::tmux::test_helpers::tmux_available() {
             crate::test_require::skip_or_fail("tmux not available");
@@ -5072,12 +5098,7 @@ mod tests {
                 last_owner_hb: Mutex::new(Instant::now()),
             };
             if name == "renamed" {
-                let output = crate::tmux::tmux_command()
-                    .args(["rename-session", "-t", &format!("={}:", guard.name())])
-                    .arg(&renamed)
-                    .output()
-                    .expect("tmux rename-session");
-                assert!(output.status.success());
+                session.rename(&renamed).expect("rename");
             }
             channel.shutdown_with_deadline(&deadline);
             assert_eq!(show("#{pane_pipe}"), pane_pipe, "{name}");
