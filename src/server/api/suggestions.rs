@@ -667,12 +667,23 @@ pub async fn patch_suggestion_prefs(
 }
 
 /// The prefill of item `id`: `None` when it is no longer published.
+/// If `expected_occurrence` is `Some((criterion, trigger))`, the live
+/// occurrence must match it or the item is treated as stale.
 fn prefill_for(
     host: &crate::plugin::host::PluginHost,
     provider: &Provider,
     id: &str,
+    expected_occurrence: Option<(&str, &str)>,
 ) -> anyhow::Result<Option<Result<serde_json::Value, PrepareRefusal>>> {
     let (profile, found, preset) = host.with_suggestions_db(|conn, profile| {
+        if let Some((criterion, trigger)) = expected_occurrence {
+            let live = suggestions::live_occurrence(conn, profile, provider, id)?;
+            if !live.as_ref().is_some_and(|(live_criterion, live_trigger)| {
+                live_criterion == criterion && live_trigger == trigger
+            }) {
+                return Ok((profile.to_string(), None, None));
+            }
+        }
         let found = suggestions::find_item_with_mapping(conn, profile, provider, id)?;
         let preset = match &found {
             Some((found, _)) => suggestions::preset(conn, profile, &provider.id, &found.criterion)?,
@@ -1094,31 +1105,16 @@ pub(super) async fn start_suggestion_with(
 
     // The sweep selected one occurrence; refuse when the published item has
     // been replaced since then, so its identity is carried into the create.
-    if let Some(origin) = auto.as_ref() {
-        if let Some(expected) = origin.occurrence.as_deref() {
-            let (host, provider, id) = (host.clone(), provider.clone(), id.clone());
-            let live = tokio::task::spawn_blocking(move || {
-                host.with_suggestions_db(|conn, profile| {
-                    suggestions::live_occurrence(conn, profile, &provider, &id)
-                })
-            })
-            .await;
-            let live = match live {
-                Ok(Ok(live)) => live,
-                Ok(Err(error)) => return internal(error),
-                Err(error) => return internal(error),
-            };
-            let matches = live.as_ref().is_some_and(|(criterion, trigger)| {
-                criterion == &origin.criterion && trigger == expected
-            });
-            if !matches {
-                return stale_item();
-            }
-        }
-    }
+    let expected_occurrence = auto.as_ref().and_then(|origin| {
+        origin
+            .occurrence
+            .as_deref()
+            .map(|expected| (origin.criterion.as_str(), expected))
+    });
 
     let prefill = {
         let (host, id) = (host.clone(), id.clone());
+        let expected_occurrence = expected_occurrence;
         tokio::task::spawn_blocking(move || {
             if let Some(project) = project {
                 if let Err(message) = link_project(&host, &provider, &id, &project.path)? {
@@ -1129,7 +1125,7 @@ pub(super) async fn start_suggestion_with(
                     )));
                 }
             }
-            prefill_for(&host, &provider, &id).map(Ok)
+            prefill_for(&host, &provider, &id, expected_occurrence).map(Ok)
         })
         .await
     };
@@ -1280,7 +1276,8 @@ pub async fn prepare_suggestion(
     let Some(provider) = find_provider(&item.provider_id) else {
         return unknown_provider();
     };
-    let result = tokio::task::spawn_blocking(move || prefill_for(&host, &provider, &item.id)).await;
+    let result =
+        tokio::task::spawn_blocking(move || prefill_for(&host, &provider, &item.id, None)).await;
     match result {
         Ok(Ok(Some(Ok(prefill)))) => Json(prefill).into_response(),
         Ok(Ok(Some(Err(refusal)))) => refusal_response(refusal),

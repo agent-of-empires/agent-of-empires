@@ -151,7 +151,7 @@ fn needs_nothing(
     id: &str,
     profile: &str,
 ) -> Result<String, String> {
-    let prefill = match prefill_for(host, provider, id) {
+    let prefill = match prefill_for(host, provider, id, None) {
         Ok(Some(Ok(prefill))) => prefill,
         Ok(Some(Err(PrepareRefusal::Stale))) | Ok(None) => {
             return Err("it is no longer open".into())
