@@ -383,7 +383,13 @@ impl<S: BroadcastSink> Supervisor<S> {
         let mut launched =
             (self.launcher)(config.clone(), AcpSessionId(session_id.to_string())).await;
         if !readmitted && definition_changed(&launched) {
-            resolved = self.readmit(&req, &mut config).await?;
+            resolved = match self.readmit(&req, &mut config).await {
+                Ok(current) => current,
+                Err(error) => {
+                    self.reap_failed_launch(&lease).await;
+                    return Err(error);
+                }
+            };
             launched = set_up_and_launch(
                 &self.launcher,
                 installer,
