@@ -210,7 +210,7 @@ pub struct PluginRegistry {
     /// may be here alone: the edit also cost it the pin its reserved name needs.
     edited: Vec<LoadedPlugin>,
     load_errors: Vec<String>,
-    // Previously approved sandbox filters paused solely by the takeover policy.
+    // Previously approved sandbox filters paused by the takeover policy or an edited file they run.
     paused_sandbox_rewrites: Vec<(String, ValidationState)>,
     /// The hash of each page's file, by page URL.
     page_revisions: HashMap<String, String>,
@@ -370,8 +370,10 @@ impl PluginRegistry {
         let remote = super::remote_exposure();
         self.paused_sandbox_rewrites
             .iter()
-            .find(|(_, validation)| !remote || *validation != ValidationState::Dev)
+            .filter(|(_, validation)| !remote || *validation != ValidationState::Dev)
             .map(|(id, _)| id.as_str())
+            // A leftover copy of an active plugin pauses nothing.
+            .find(|id| !self.get(id).is_some_and(LoadedPlugin::active))
     }
 
     pub fn load_errors(&self) -> &[String] {
@@ -529,13 +531,12 @@ fn load_external(
         let prior_grant = plugin_config
             .and_then(|p| p.grant.as_ref())
             .filter(|g| grant_covers_manifest(g, &manifest, &manifest_hash));
-        let taken_over = prior_grant.is_some_and(|g| grant_covers_takeover(g, &manifest));
-        let granted =
-            taken_over && prior_grant.is_some_and(|g| grant_covers_files(g, &manifest, &dir));
+        let granted = prior_grant.is_some_and(|g| {
+            grant_covers_takeover(g, &manifest) && grant_covers_files(g, &manifest, &dir)
+        });
         if enabled
-            && !skipped
             && prior_grant.is_some()
-            && !taken_over
+            && !granted
             && super::mcp_rewrite::declares_rewrite(&manifest)
         {
             paused_sandbox_rewrites.push((id, validation));

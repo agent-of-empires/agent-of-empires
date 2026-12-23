@@ -108,7 +108,7 @@ mod tests {
     use crate::acp::acp_client::{ProxyFailurePolicy, ProxySpec};
 
     #[test]
-    fn proxy_row_is_unsupported_for_listing() {
+    fn a_proxied_or_refusing_row_is_unsupported_for_listing() {
         let mut registry = AgentRegistry::with_snapshot(
             &crate::plugin::PluginRegistry::from_test_plugins(Vec::new()),
         );
@@ -126,6 +126,13 @@ mod tests {
             compat: Default::default(),
             adapter: None,
         });
+        assert!(matches!(
+            in_proc_spec(&registry, "codex"),
+            Err(ListSessionsError::Unsupported)
+        ));
+        let codex = registry.agents.get_mut("codex").unwrap();
+        codex.proxy = None;
+        codex.unavailable = Some("its takeover refuses".into());
         assert!(matches!(
             in_proc_spec(&registry, "codex"),
             Err(ListSessionsError::Unsupported)

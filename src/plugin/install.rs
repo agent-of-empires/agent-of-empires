@@ -1593,9 +1593,11 @@ async fn prepare_update(
             env_policy.as_deref(),
             takeover_policy.as_deref(),
         );
-        // An edit after the preview needs a new one, which names the files it would discard.
+        // Any change to the files the preview names, or to their contents, needs a new one. With
+        // none there is no suffix, so the result still compares equal to `prior_fingerprint`.
         if !replaced_files.is_empty() {
-            let edits = PluginManifest::hash_bytes(format!("{replaced_digests:?}").as_bytes());
+            let edits = format!("{replaced_files:?}{replaced_digests:?}");
+            let edits = PluginManifest::hash_bytes(edits.as_bytes());
             fingerprint = format!("{fingerprint}|{edits}");
         }
 

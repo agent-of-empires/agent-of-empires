@@ -754,7 +754,7 @@ Status notifications follow canonical row adoption. Rejected or stale operations
 
 ### `[hooks.mcp_rewrite]` (`api_version >= 24`)
 
-Lets a worker rewrite the MCP servers AoE forwards to a session's agent. Requires the `mcp.rewrite` capability and a `[runtime]` worker. The hook runs only while the plugin is active: enabled, loaded, and with a grant covering the current manifest and the files it runs. While it is inactive (disabled, failed to load, or awaiting re-approval after its manifest or a file it runs changed) no hook runs and sandboxes get the full resolved set.
+Lets a worker rewrite the MCP servers AoE forwards to a session's agent. Requires the `mcp.rewrite` capability and a `[runtime]` worker. The hook runs only while the plugin is active: enabled, loaded, and with a grant covering the current manifest and the files it runs. While it is inactive (disabled, failed to load, or awaiting re-approval after its manifest changed) no hook runs and sandboxes get the full resolved set. If only a file it runs changed, sandboxes get no servers until the plugin is updated or approved again.
 
 ```toml
 [hooks.mcp_rewrite]

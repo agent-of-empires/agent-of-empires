@@ -1287,6 +1287,17 @@ async fn a_damaged_install_hides_no_later_edit() {
 
         let (shown, token) = preview().await;
         assert!(shown.contains(&"a.sh".to_string()), "{damage}: {shown:?}");
+
+        // A changed approval lists another file, with nothing changed on disk.
+        agent_of_empires::session::update_config(|config| {
+            let grant = config.plugins.get_mut(id).unwrap().grant.as_mut();
+            let files = &mut grant.unwrap().run_files;
+            files.insert("gone.sh".into(), "sha256:approved".into());
+        })
+        .unwrap();
+        assert!(apply(token).await.is_err(), "{damage}");
+        let (shown, token) = preview().await;
+        assert!(shown.contains(&"gone.sh".to_string()), "{damage}");
         apply(token).await.unwrap();
         assert!(load_registry().get(id).unwrap().active(), "{damage}");
     }

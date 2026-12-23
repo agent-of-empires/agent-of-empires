@@ -1290,8 +1290,11 @@ async fn validate_launch_args(profile: &str, args: &ServeArgs) -> Result<AuthMod
     }
     if args.remote {
         validate_remote_passphrase(args.passphrase.as_deref())?;
-        let dev_plugins: Vec<String> = crate::plugin::registry()
+        // An edited one counts too: held, it could not keep its sandbox MCP filter in force.
+        let registry = crate::plugin::registry();
+        let dev_plugins: Vec<String> = registry
             .active()
+            .chain(registry.edited())
             .filter(|p| p.validation == crate::plugin::registry::ValidationState::Dev)
             .map(|p| p.id().to_string())
             .collect();
@@ -4580,6 +4583,15 @@ mod tests {
                 err.to_string().contains("dev plugins are active: acme.dev"),
                 "{err}"
             );
+            let edit_run_file = |config: &mut crate::session::Config| {
+                let grant = config.plugins.get_mut("acme.dev").unwrap().grant.as_mut();
+                let files = &mut grant.unwrap().run_files;
+                files.insert("bin/worker".into(), "sha256:approved".into());
+            };
+            update_config(edit_run_file).unwrap();
+            crate::plugin::reload_registry();
+            assert!(validate_launch_args("default", &remote).await.is_err());
+            install_dev_plugin("acme.dev", true);
             let err = validate_launch_args("default", &short_remote)
                 .await
                 .unwrap_err();
