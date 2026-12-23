@@ -316,6 +316,7 @@ impl Shared {
     }
 
     /// Show a fork the parent's children, idle and once each, after `session/fork` succeeds.
+    /// A child the log already holds is not published again but still joins the roster.
     pub(super) async fn publish_fork_children(
         &self,
         parent_acp: &str,
@@ -326,26 +327,30 @@ impl Shared {
             if subagent.parent_session_id == parent_acp {
                 subagent.parent_session_id = new_id.to_string();
             }
+            subagent.settle_without_adapter();
+            if subagent.state == SubagentState::Unknown {
+                subagent.state = SubagentState::Idle;
+            }
             let new = self
                 .logged_subagents
                 .lock()
                 .expect("logged subagents mutex poisoned")
                 .insert(subagent.session_id.clone());
-            if new {
-                subagent.settle_without_adapter();
-                if subagent.state == SubagentState::Unknown {
-                    subagent.state = SubagentState::Idle;
+            {
+                let mut roster = self.subagents.lock().expect("subagents mutex poisoned");
+                if !new {
+                    roster
+                        .entry(subagent.session_id.clone())
+                        .or_insert(subagent);
+                    continue;
                 }
-                self.subagents
-                    .lock()
-                    .expect("subagents mutex poisoned")
-                    .insert(subagent.session_id.clone(), subagent.clone());
-                self.emit(Event::SubagentUpdated {
-                    subagent,
-                    at: crate::time::Timestamp::now(),
-                })
-                .await;
+                roster.insert(subagent.session_id.clone(), subagent.clone());
             }
+            self.emit(Event::SubagentUpdated {
+                subagent,
+                at: crate::time::Timestamp::now(),
+            })
+            .await;
         }
     }
 
@@ -834,7 +839,7 @@ mod tests {
         );
     }
 
-    /// A fork's copied children are published idle, once each, and a logged one is skipped.
+    /// A fork's copied children are published idle, once each; a logged one only joins the roster.
     #[tokio::test]
     async fn fork_children_publish_idle_once_and_skip_logged() {
         let (_ingress, shared, events) = harness();
@@ -869,7 +874,7 @@ mod tests {
         shared.publish_fork_children("root", "fork", children).await;
         let mut roster: Vec<_> = shared.subagents.lock().unwrap().keys().cloned().collect();
         roster.sort();
-        assert_eq!(roster, ["unknown", "working"]);
+        assert_eq!(roster, ["logged", "unknown", "working"]);
         let rows: Vec<_> = drain_all(shared, events)
             .await
             .into_iter()
