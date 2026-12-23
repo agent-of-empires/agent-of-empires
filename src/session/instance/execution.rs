@@ -305,7 +305,7 @@ impl ReservedClaudeConfirmation {
         let binding = instance.agent_session_binding.as_ref().filter(|binding| {
             instance.agent_session_id.as_deref() == Some(binding.session_id.as_str())
                 && binding.provenance == ConversationProvenance::Preallocated
-                && binding.execution.as_ref() == Some(&active.binding)
+                && Instance::same_execution(binding.execution.as_ref(), Some(&active.binding))
         })?;
         Some(Self {
             binding: binding.clone(),
@@ -3070,6 +3070,18 @@ impl Instance {
             }
         };
         identity(left) == identity(right)
+    }
+
+    /// [`Self::execution_identity_matches`] over optional executions; two absent ones match.
+    pub(crate) fn same_execution(
+        left: Option<&ExecutionBinding>,
+        right: Option<&ExecutionBinding>,
+    ) -> bool {
+        match (left, right) {
+            (Some(left), Some(right)) => Self::execution_identity_matches(left, right),
+            (None, None) => true,
+            _ => false,
+        }
     }
 
     /// Whether two executions describe one context.

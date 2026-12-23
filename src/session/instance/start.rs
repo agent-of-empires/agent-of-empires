@@ -774,7 +774,7 @@ impl Instance {
             && self.agent_session_binding.as_ref().is_some_and(|binding| {
                 binding.session_id == prior_sid
                     && self.active_execution.as_ref().is_some_and(|execution| {
-                        binding.execution.as_ref() == Some(&execution.binding)
+                        Self::same_execution(binding.execution.as_ref(), Some(&execution.binding))
                     })
             });
         if kept {
@@ -1270,13 +1270,15 @@ impl Instance {
             } else if let Some(sid) = self.agent_session_id.clone() {
                 let existing = self.agent_session_binding.as_ref().filter(|binding| {
                     binding.session_id == sid
-                        && (binding.execution.as_ref() == Some(&execution.binding)
-                            || (matches!(self.resume_intent, ResumeIntent::Default)
-                                && binding.is_known()
-                                && binding
-                                    .execution
-                                    .as_ref()
-                                    .is_some_and(|prior| prior.agent == execution.binding.agent)))
+                        && (Self::same_execution(
+                            binding.execution.as_ref(),
+                            Some(&execution.binding),
+                        ) || (matches!(self.resume_intent, ResumeIntent::Default)
+                            && binding.is_known()
+                            && binding
+                                .execution
+                                .as_ref()
+                                .is_some_and(|prior| prior.agent == execution.binding.agent)))
                 });
                 let mut binding =
                     if matches!(prepared.expected_conversation.intent, ResumeIntent::Use(_)) {
@@ -1816,6 +1818,85 @@ mod tests {
             serde_json::json!({ "applied": false, "reason": "stale" })
         );
         assert_eq!(report(&state, &id, &launch, false).unwrap(), applied);
+    }
+
+    /// A reported-absent observed id whose recorded cwd is a symlink to the launch's cwd is the
+    /// same execution: its binding is kept, nothing is excluded from capture, and the replacement
+    /// launch's own report is accepted.
+    #[test]
+    #[serial_test::serial]
+    #[cfg(unix)]
+    fn a_reported_absent_id_keeps_its_binding_when_the_cwd_is_a_symlink_to_the_launch() {
+        use crate::plugin::host_api::tests::{
+            install_capture_plugin_at, report, seed_reserved, state,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir_at(tmp.path());
+        let _path = crate::session::test_support::install_login_shell_path_command(
+            tmp.path(),
+            "capture-helper",
+            "#!/bin/sh\nexit 1\n",
+        );
+        install_capture_plugin_at("acme.capture", "capture-helper", 74);
+        let (real, link) = (tmp.path().join("real"), tmp.path().join("link"));
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let state = state(tmp.path());
+        let id = seed_reserved(&real, "capture-helper", crate::session::Status::Stopped);
+        report(&state, &id, "launch-1", false).unwrap();
+        let storage = crate::session::Storage::new_unwatched("default").unwrap();
+        storage
+            .update(|instances, _| {
+                for inst in instances.iter_mut().filter(|inst| inst.id == id) {
+                    let binding = inst.agent_session_binding.as_mut().unwrap();
+                    binding.provenance = ConversationProvenance::Observed;
+                    binding.execution.as_mut().unwrap().cwd = link.clone();
+                }
+                Ok(())
+            })
+            .unwrap();
+        let load = || {
+            storage
+                .load()
+                .unwrap()
+                .into_iter()
+                .find(|i| i.id == id)
+                .unwrap()
+        };
+
+        let mut inst = load();
+        let mut prepared = inst
+            .prepare_launch_command(inst.conversation_state())
+            .unwrap();
+        let launch = prepared
+            .execution
+            .as_ref()
+            .unwrap()
+            .inputs
+            .launch_id
+            .clone();
+        inst.apply_prepared_launch_state(&mut prepared, None);
+        inst.record_abandoned_launch_conversation(&prepared);
+        assert_eq!(
+            inst.persist_session_id_with_storage(&storage, &prepared.expected_conversation),
+            SidPersistOutcome::Published
+        );
+
+        let published = load();
+        let binding = published.agent_session_binding.as_ref().unwrap();
+        assert_eq!(
+            (
+                &binding.provenance,
+                binding.execution.as_ref().unwrap().cwd.as_path()
+            ),
+            (&ConversationProvenance::Observed, link.as_path())
+        );
+        assert!(inst.retroactive_capture_excludes.is_empty());
+        assert_eq!(
+            report(&state, &id, &launch, false).unwrap(),
+            serde_json::json!({ "applied": true })
+        );
     }
 
     /// A declaration updated to a resume-only flag after an accepted absence report resumes the
