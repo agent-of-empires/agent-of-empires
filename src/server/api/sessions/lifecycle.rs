@@ -6491,6 +6491,78 @@ mod durable_stop_tests {
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn acp_stop_worker_refuses_a_recreated_profile_without_effect() -> anyhow::Result<()> {
+        use crate::acp::runner_lifecycle::RunnerIdentity;
+        use crate::server::reload::ProfileIdentity;
+
+        let (_guards, state, row) = conditional_stop_fixture().await;
+        let (mut child, record) = live_runner(&row).await;
+        let storage = Storage::open_unwatched("default")?;
+        let source = crate::session::get_profile_dir_path("default")?;
+        let original = source.with_file_name("original");
+        let target = StructuredStopTarget::Worker {
+            runner: RunnerIdentity::from_record(&record),
+            term_grace: std::time::Duration::ZERO,
+            profile_identity: ProfileIdentity::from_storage(&storage)?,
+        };
+        std::fs::rename(&source, &original)?;
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let replacement_path = source.join("sessions.json");
+        let original_path = original.join("sessions.json");
+        let replacement = std::fs::read(&replacement_path)?;
+        let original = std::fs::read(&original_path)?;
+        let record_path = worker_registry::record_path(&row.id)?;
+        let record_bytes = std::fs::read(&record_path)?;
+
+        let response = stop_structured_with_commit(&state, "default".into(), &row.id, target, None)
+            .await
+            .expect_err("the replacement store must not receive the stop");
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(response.headers()["aoe-error-code"], "stale_target");
+        assert_eq!(std::fs::read(&replacement_path)?, replacement);
+        assert_eq!(std::fs::read(&original_path)?, original);
+        assert_eq!(std::fs::read(&record_path)?, record_bytes);
+        assert!(!worker_registry::stop_requested(&row.id));
+        assert!(child.try_wait()?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn acp_stop_worker_reports_pending_after_durable_commit() -> anyhow::Result<()> {
+        use crate::acp::protocol::StopAcpWorkerBody;
+        use crate::process::worker_registry::ScopeOwnership;
+
+        let (_guards, state, row) = conditional_stop_fixture().await;
+        let (_child, mut record) = live_runner(&row).await;
+        // The Worker is attested, but its native scope cannot be proven retired.
+        record.scope = ScopeOwnership::Unresolved;
+        worker_registry::save(&record)?;
+        let response = crate::server::api::stop_acp_worker(
+            State(state),
+            Path(row.id.clone()),
+            Ok(Json(StopAcpWorkerBody { timeout_secs: 0 })),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            response.headers()[crate::daemon::ERROR_CODE_HEADER],
+            ApiErrorCode::AcpWorkerRetirementPending.as_str()
+        );
+        let stopped = Storage::open_unwatched("default")?.load()?.remove(0);
+        assert_eq!(stopped.id, row.id);
+        assert_eq!(stopped.status, Status::Stopped);
+        assert!(stopped.lifecycle_generation > row.lifecycle_generation);
+        assert!(stopped.lifecycle_reservation_is_owned(
+            LifecycleOperation::Stop,
+            stopped.lifecycle_generation
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn conditional_stop_rechecks_its_turn_where_the_worker_is_captured() {
         use crate::acp::acp_client::TurnTracker;
         let (_guards, state, row) = conditional_stop_fixture().await;
