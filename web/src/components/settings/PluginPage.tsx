@@ -5,6 +5,7 @@ import { BUTTON_DANGER_GHOST_SM, BUTTON_INLINE, BUTTON_SECONDARY_SM, CARD, ROWS 
 import { Notice, PanelMessage } from "../panelParts";
 import { PluginBadges } from "./PluginBadges";
 import { PluginIdentityIcon } from "./PluginIdentityIcon";
+import { SettingsFoldsOutlet } from "./SettingsFolds";
 import { SettingsGroup } from "./SettingsGroup";
 import { SuggestionSwitch } from "./suggestionsShared";
 import { uniqueSlots } from "./uniqueSlots";
@@ -81,11 +82,13 @@ export function PluginPage({
         </Notice>
       )}
 
-      {settings !== undefined && (
-        <SettingsGroup title="Settings" testId="plugin-page-settings">
-          {settings ?? <PanelMessage className="px-1">{noSettings(plugin)}</PanelMessage>}
-        </SettingsGroup>
-      )}
+      {settings ??
+        (settings === null && (
+          <SettingsGroup title="Settings" testId="plugin-page-settings">
+            <PanelMessage className="px-1">{noSettings(plugin)}</PanelMessage>
+          </SettingsGroup>
+        ))}
+      <SettingsFoldsOutlet />
 
       <SettingsGroup title="About">
         <dl className={`${CARD} ${ROWS} text-[13px] md:text-body`}>
