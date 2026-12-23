@@ -2220,7 +2220,7 @@ fn acp_declaration_rejects_bad_fields() {
         ("command = \"bin/proxy\"", "command = \"\"", "proxy.command"),
         ("protocol_version = 2", "protocol_version = 3", "protocol_version"),
         ("primitive_schema_version = 3", "primitive_schema_version = 0", "primitive_schema_version"),
-        ("primitive_schema_version = 3", "primitive_schema_version = 5", "primitive_schema_version"),
+        ("primitive_schema_version = 3", "primitive_schema_version = 6", "primitive_schema_version"),
         ("upstream_pin = \"1.2.3\"", "upstream_pin = \"^1.2.3\"", "upstream_pin"),
         ("upstream_pin = \"1.2.3\"", "upstream_pin = \">=1.2\"", "upstream_pin"),
         ("package_dir = \"adapter\"", "package_dir = \"../adapter\"", "package_dir"),

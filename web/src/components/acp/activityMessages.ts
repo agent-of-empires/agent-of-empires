@@ -294,8 +294,8 @@ class AssistantBuilder {
     if (tool.raw_name) argsObj._aoe_raw_tool_name = tool.raw_name;
     if (tool.memory_recall) argsObj._aoe_memory_recall = tool.memory_recall;
     if (tool.tool_presentation) argsObj._aoe_tool_presentation = tool.tool_presentation;
-    // `args_preview` is cut at ingest, so an oversized Task prompt only survives here.
     if (tool.output_redacted) argsObj._aoe_output_redacted = true;
+    // `args_preview` is cut at ingest, so an oversized Task prompt only survives here.
     if (tool.prompt) argsObj._aoe_prompt = tool.prompt;
     if (tool.diffs?.length) argsObj._aoe_diffs = tool.diffs;
     const part: ToolPart = {

@@ -1124,7 +1124,7 @@ mod tests {
     fn published_schema_is_current() {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../assets/aoe-meta-v4.schema.json"
+            "/../assets/aoe-meta-v5.schema.json"
         );
         let on_disk = std::fs::read_to_string(path).expect("schema file present");
         assert_eq!(on_disk, schema_json(), "run `cargo xtask gen-meta-schema`");

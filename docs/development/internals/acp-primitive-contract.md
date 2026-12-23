@@ -51,7 +51,7 @@ A `session/update` with no `_meta.aoe` is an unanchored adapter frame: it is cou
 
 Without one, core builds the header from the agent profile's `tool_presentations`, keyed by tool title (plugin API 74), on the `tool_call` and again on the `tool_call_update` that brings the input, titled or not. That header never replaces one the agent sent, and only it carries `omit_args`, the input arguments the card hides.
 
-A profile's declared header may also set `output_format = "markdown"` (plugin API 75, manifest only, not an envelope field): clients draw the call's output as prose, with links and images inert.
+A profile's declared header may also set `output_format = "markdown"` (plugin API 75, manifest only, not an envelope field): clients draw the call's output as prose, with images shown as text and links limited to http, https, file and mailto.
 
 ## Redacted output
 
