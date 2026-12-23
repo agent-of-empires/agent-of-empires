@@ -2519,8 +2519,10 @@ export async function editServerQueuedPrompt(
   }
 }
 
-/** Every code of a 403 the Daemon gives before a queue removal runs. */
-const REMOVAL_REFUSALS: ReadonlySet<string | null> = new Set(["read_only", "cityhall_mode", "access_policy_denied"]);
+/** Whether the Daemon itself refuses to change the queue: every code of a 403 it gives on these routes. */
+const refusesQueueChange = (response: Response) =>
+  response.status === 403 &&
+  ["read_only", "cityhall_mode", "access_policy_denied"].includes(response.headers.get("AoE-Error-Code") ?? "");
 
 /**
  * Remove one queued prompt (DELETE /queue/{id}); `removal` names it for `keepServerQueuedPrompt`.
@@ -2538,9 +2540,10 @@ export async function removeServerQueuedPrompt(
     const response = await fetch(`${queuePath(sessionId, promptId)}${query}`, { method: "DELETE", signal });
     if (response.status === 204) return "removed";
     if (response.status === 404 && (await response.text()) === "queued prompt not found") return "gone";
-    const code = response.headers.get("AoE-Error-Code");
-    if (response.status === 409 && code === "queue_removal_withdrawn") return "withdrawn";
-    if (response.status === 403 && REMOVAL_REFUSALS.has(code)) return "refused";
+    if (response.status === 409 && response.headers.get("AoE-Error-Code") === "queue_removal_withdrawn") {
+      return "withdrawn";
+    }
+    if (refusesQueueChange(response)) return "refused";
     // The sign-in wall names its refusal only in the body.
     if (response.status === 401) {
       const body = (await response.json()) as { error?: unknown } | null;
@@ -2555,7 +2558,7 @@ export async function removeServerQueuedPrompt(
 /**
  * Withdraw unanswered removals of one row (POST /queue/{id}/keep). Once it answers, none of
  * them can take the row while it is queued; `cleared` says a removal took the row out of the queue.
- * "unsupported": the Daemon has no such route, or refuses it for good.
+ * "unsupported": the Daemon refuses it, or has no such route and answers an empty 405. "failed": anything else, to ask again.
  */
 export async function keepServerQueuedPrompt(
   sessionId: string,
@@ -2566,13 +2569,13 @@ export async function keepServerQueuedPrompt(
   try {
     const init = { ...jsonInit("POST", { removals }), signal };
     const response = await fetch(`${queuePath(sessionId, promptId)}/keep`, init);
-    if ([403, 404, 405, 422].includes(response.status)) return "unsupported";
+    if (refusesQueueChange(response)) return "unsupported";
+    if (response.status === 405 && (await response.text()) === "") return "unsupported";
     if (!response.ok) return "failed";
     const { queued, cleared } = (await response.json()) as { queued?: unknown; cleared?: unknown };
-    return typeof queued === "boolean" ? { queued, cleared: cleared === true } : "unsupported";
-  } catch (error) {
-    // The dashboard's page in place of an answer.
-    return error instanceof SyntaxError ? "unsupported" : "failed";
+    return typeof queued === "boolean" ? { queued, cleared: cleared === true } : "failed";
+  } catch {
+    return "failed";
   }
 }
 

@@ -1289,7 +1289,8 @@ describe("sendPrompt outcomes", () => {
     calls = installAcpFakes(({ url, method, body }) => {
       if (method === "GET" && url.endsWith("/queue")) return json(rows);
       if (method === "DELETE" && url.includes("/queue/")) {
-        return new Response("the queue change could not be saved; try again", { status: 500 });
+        const headers = { "AoE-Error-Code": "queue_clear_not_saved" };
+        return new Response("the queue change could not be saved; try again", { status: 500, headers });
       }
       if (url.includes("/acp/prompt")) {
         if (rows.length) return reply.promise;
@@ -1635,8 +1636,8 @@ describe("server queue", () => {
   // Rows a removal took out, which keep reports as cleared.
   let clearedIds: Set<string>;
   // Removal tokens a keep withdrew, and those whose DELETE took its row. A keep waits for
-  // queueKeepHeld when set; the first queueKeepFailures answer 503, and all of them 405 when there
-  // is no such route.
+  // queueKeepHeld when set; the first queueKeepFailures get queueKeepFailure, and all of them 405
+  // when there is no such route.
   let withdrawnRemovals: Set<string>;
   let usedRemovals: Set<string>;
   let noKeepRoute: boolean;
@@ -1645,6 +1646,7 @@ describe("server queue", () => {
   let queueRemovalOffline: boolean;
   let queueKeepHeld: Promise<void> | null;
   let queueKeepFailures: number;
+  let queueKeepFailure: () => Response;
   let clearReply: "ok" | "refused" | "lost" | "network" | number;
   let promptReplyHeld: Promise<void> | null;
   // Holds a PATCH before it is applied.
@@ -1684,6 +1686,7 @@ describe("server queue", () => {
     clearedIds = new Set();
     queueKeepHeld = null;
     queueKeepFailures = 0;
+    queueKeepFailure = () => new Response("unavailable", { status: 503 });
     clearReply = "ok";
     promptReplyHeld = null;
     queuePatchHeld = null;
@@ -1707,7 +1710,7 @@ describe("server queue", () => {
           if (noKeepRoute) return new Response(null, { status: 405 });
           if (queueKeepFailures > 0) {
             queueKeepFailures -= 1;
-            return new Response("unavailable", { status: 503 });
+            return queueKeepFailure();
           }
           const answer = () => {
             for (const token of removals) withdrawnRemovals.add(token);
@@ -3732,10 +3735,17 @@ describe("server queue", () => {
     hook.unmount();
   });
 
-  it("keeps holding an unanswered removal until keep gets an answer", async () => {
+  it.each([
+    ["the Daemon's 503", 503],
+    ["a proxy's 403", 403],
+    ["a router's 404", 404],
+    ["a maintenance page's 405", 405],
+    ["a sign-in page", 200],
+  ])("holds an unanswered removal past %s to keep, until the Daemon answers", async (_, status) => {
     vi.useFakeTimers();
+    queueKeepFailure = () => new Response("<!doctype html>", { status });
     serverQueue.set("q1", row("q1", "first"));
-    const hook = await openSession("sess-remove-keep-retry");
+    const hook = await openSession(`sess-remove-keep-retry-${status}`);
     queueRemovalHeld = new Promise<void>(() => {});
     queueKeepFailures = 1;
     const keeps = () => calls.filter((c) => c.method === "POST" && c.url.endsWith("/keep")).length;
@@ -3749,7 +3759,25 @@ describe("server queue", () => {
     await flushAsync();
     expect(keeps()).toBe(2);
     expect(hook.result.current.state.unresolvedRemovals).toEqual([]);
-    expect(hook.result.current.state.queuedPrompts.map((q) => q.id)).toEqual(["q1"]);
+    let saved: boolean | undefined;
+    await act(async () => void (saved = await hook.result.current.editQueuedPrompt("q1", "edited")));
+    expect(saved).toBe(true);
+    expect(serverQueue.get("q1")?.text).toBe("edited");
+    hook.unmount();
+  });
+
+  it("asks keep once when the Daemon itself refuses, and leaves the row held", async () => {
+    vi.useFakeTimers();
+    serverQueue.set("q1", row("q1", "first"));
+    const hook = await openSession("sess-remove-keep-refused");
+    queueRemovalHeld = new Promise<void>(() => {});
+    queueKeepFailures = Number.POSITIVE_INFINITY;
+    queueKeepFailure = () => new Response("{}", { status: 403, headers: { "AoE-Error-Code": "read_only" } });
+    await act(async () => hook.result.current.removeQueuedPrompt("q1"));
+    await act(() => vi.advanceTimersByTimeAsync(10 * WRITE_RECEIPT_DEADLINE_MS));
+    await flushAsync();
+    expect(calls.filter((c) => c.url.endsWith("/keep"))).toHaveLength(1);
+    expect(hook.result.current.state.unresolvedRemovals).toEqual(["q1"]);
     hook.unmount();
   });
 

@@ -1106,18 +1106,23 @@ describe("removeServerQueuedPrompt", () => {
     const keep = () => api.keepServerQueuedPrompt("s1", "q1", ["t1"], signal);
     fetchSpy.mockResolvedValueOnce(json({ queued: false, cleared: true }));
     expect(await keep()).toEqual({ queued: false, cleared: true });
-    for (const response of [
-      new Response("not found", { status: 404 }),
-      new Response(null, { status: 405 }),
-      new Response("read-only", { status: 403 }),
-      new Response("<!doctype html>", { status: 200 }),
-      json({}),
-    ]) {
+    for (const [response, answer] of [
+      [new Response(null, { status: 405 }), "unsupported"],
+      [forbidden("read_only"), "unsupported"],
+      [forbidden("cityhall_mode"), "unsupported"],
+      [forbidden("access_policy_denied"), "unsupported"],
+      [forbidden("proxy_denied"), "failed"],
+      [new Response("denied", { status: 403 }), "failed"],
+      [new Response("404 page not found", { status: 404 }), "failed"],
+      [new Response("<!doctype html>", { status: 405 }), "failed"],
+      [new Response("busy", { status: 503 }), "failed"],
+      [new Response("<!doctype html>", { status: 200 }), "failed"],
+      [json({}), "failed"],
+      [json(null), "failed"],
+    ] as const) {
       fetchSpy.mockResolvedValueOnce(response);
-      expect(await keep()).toBe("unsupported");
+      expect(await keep()).toBe(answer);
     }
-    fetchSpy.mockResolvedValueOnce(new Response("busy", { status: 503 }));
-    expect(await keep()).toBe("failed");
     fetchSpy.mockRejectedValueOnce(new TypeError("offline"));
     expect(await keep()).toBe("failed");
     expect(fetchSpy.mock.lastCall?.[1]?.signal).toBe(signal);
