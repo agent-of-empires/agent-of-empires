@@ -748,7 +748,10 @@ mod tests {
 
             store.test_set_deletes_failing(true);
             let refused = spawn_worker(&state, &id, None).await;
-            assert!(matches!(refused, WorkerOutcome::RestartFailed(_)));
+            assert!(
+                matches!(&refused, WorkerOutcome::RestartFailed(m) if m.contains("clear")),
+                "{refused:?}"
+            );
             assert!(seen.lock().unwrap().is_empty(), "{parent_children:?}");
             store.test_set_deletes_failing(false);
 

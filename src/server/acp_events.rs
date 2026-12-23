@@ -1048,24 +1048,46 @@ pub(super) fn persist_or_keep(
         entry.writing = true;
         entry.changes.clone()
     };
+    let mut done = WriteDone {
+        state,
+        profile: &profile,
+        id,
+        generation,
+        written: 0,
+    };
     let result = persist_acp_session_change(state.clone(), &profile, id, generation, &changes);
-    let mut kept = state
-        .unstored_session_changes
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if let Some(entry) = kept
-        .get_mut(id)
-        .filter(|entry| entry.writing && entry.profile == profile && entry.generation == generation)
-    {
-        entry.writing = false;
-        if result.is_ok() {
-            entry.changes.drain(..changes.len());
-        }
-        if entry.changes.is_empty() && entry.assignment.is_none() {
-            kept.remove(id);
-        }
+    if result.is_ok() {
+        done.written = changes.len();
     }
     result
+}
+
+/// Ends a write on drop, a panic included: clears `writing` and drops the written prefix.
+struct WriteDone<'a> {
+    state: &'a Arc<AppState>,
+    profile: &'a str,
+    id: &'a str,
+    generation: u64,
+    written: usize,
+}
+
+impl Drop for WriteDone<'_> {
+    fn drop(&mut self) {
+        let mut kept = self
+            .state
+            .unstored_session_changes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = kept.get_mut(self.id).filter(|entry| {
+            entry.writing && entry.profile == self.profile && entry.generation == self.generation
+        }) {
+            entry.writing = false;
+            entry.changes.drain(..self.written);
+            if entry.changes.is_empty() && entry.assignment.is_none() {
+                kept.remove(self.id);
+            }
+        }
+    }
 }
 
 /// Retry the changes kept for `id`; true once nothing is left, a queued assignment included.
