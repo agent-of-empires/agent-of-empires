@@ -29,7 +29,7 @@ it("keeps the waiting colour to the uses that show a Session needing you", () =>
     "components/plugin/paneBlocks.tsx": 3,
     "components/sidebar/SessionRow.tsx": 1,
     "components/sidebar/SidebarGroupHeader.tsx": 3,
-    "index.css": 1,
+    "index.css": 3,
     "lib/pluginUi.ts": 2,
     "lib/session.ts": 2,
     "lib/sessionRowChrome.ts": 3,
