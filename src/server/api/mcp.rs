@@ -413,6 +413,25 @@ pub async fn delete_mcp_server(
     }
 }
 
+/// A successful write under `/api/mcp` can change a session's MCP set. Project writes say so
+/// themselves, since most of them cannot.
+pub async fn signal_mcp_change(
+    State(state): State<Arc<AppState>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let relevant = changes_mcp(request.method(), request.uri().path());
+    let response = next.run(request).await;
+    if relevant && response.status().is_success() {
+        state.acp_supervisor.note_mcp_changed();
+    }
+    response
+}
+
+fn changes_mcp(method: &axum::http::Method, path: &str) -> bool {
+    path == "/api/cityhall/apply" || (!method.is_safe() && path.starts_with("/api/mcp/"))
+}
+
 fn bad_body() -> axum::response::Response {
     (
         StatusCode::BAD_REQUEST,
@@ -951,9 +970,11 @@ mod tests {
     async fn a_session_override_beats_the_global_default_for_that_session_only() {
         let f = fixture().await;
         let session = format!("?session={}", f.session);
+        f.state.acp_supervisor.take_mcp_changed();
 
         let reply = put(&f.app, "global", json!({"key": "docs", "enabled": false})).await;
         assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.body);
+        assert!(f.state.acp_supervisor.take_mcp_changed());
         assert_eq!(decision(&row(&f.app, "", "docs").await), (false, "global"));
         assert_eq!(
             decision(&row(&f.app, &session, "docs").await),
@@ -1136,6 +1157,7 @@ mod tests {
     #[serial_test::serial]
     async fn refusals_name_their_error_code() {
         let f = fixture().await;
+        f.state.acp_supervisor.take_mcp_changed();
         let cases = [
             (
                 "session",
@@ -1213,6 +1235,10 @@ mod tests {
                 "{query}"
             );
         }
+        assert!(
+            !f.state.acp_supervisor.take_mcp_changed(),
+            "a refused write reloads nothing"
+        );
         assert!(crate::session::Config::load()
             .unwrap()
             .mcp

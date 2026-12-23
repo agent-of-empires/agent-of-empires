@@ -25,6 +25,7 @@ pub mod launch_env;
 pub mod mcp_config;
 pub mod mcp_oauth_inject;
 pub mod mcp_rewrite;
+pub mod mcp_stamp;
 pub mod node;
 /// Recall cache of per-agent ACP config options, consumed by the dashboard's
 /// defaults page.

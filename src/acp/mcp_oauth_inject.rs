@@ -23,14 +23,15 @@ pub fn forwards_server_header(name: &str) -> bool {
 #[derive(Default)]
 pub struct OAuthLogins {
     ids: BTreeSet<McpAuthKeyId>,
+    expired: BTreeSet<McpAuthKeyId>,
     project: Option<McpProjectScope>,
     keyed_as: HashMap<String, McpProvenance>,
 }
 
 impl OAuthLogins {
     pub fn load(store: &McpAuthStore, project_config: &Path) -> Self {
-        let ids: BTreeSet<McpAuthKeyId> = match store.list() {
-            Ok(logins) => logins.into_iter().map(|login| login.id).collect(),
+        let logins = match store.list() {
+            Ok(logins) => logins,
             Err(error) => {
                 warn!(
                     target: "acp.mcp",
@@ -40,6 +41,12 @@ impl OAuthLogins {
                 return Self::default();
             }
         };
+        let expired = logins
+            .iter()
+            .filter(|login| login.needs_login)
+            .map(|login| login.id.clone())
+            .collect();
+        let ids: BTreeSet<McpAuthKeyId> = logins.into_iter().map(|login| login.id).collect();
         let project = if ids.is_empty() {
             None
         } else {
@@ -47,6 +54,7 @@ impl OAuthLogins {
         };
         Self {
             ids,
+            expired,
             project,
             keyed_as: HashMap::new(),
         }
@@ -61,6 +69,19 @@ impl OAuthLogins {
             && servers
                 .iter()
                 .any(|server| self.login_for(server, &server.provenance).is_some())
+    }
+
+    /// The login forwarding uses for `server`, which a rewrite can key under its origin.
+    pub fn id_for(&self, server: &ResolvedMcpServer) -> Option<McpAuthKeyId> {
+        let provenance = self
+            .keyed_as
+            .get(&server.def.name)
+            .unwrap_or(&server.provenance);
+        self.login_for(server, provenance)
+    }
+
+    pub fn needs_login(&self, id: &McpAuthKeyId) -> bool {
+        self.expired.contains(id)
     }
 
     pub fn key_as(&mut self, name: &str, provenance: McpProvenance) {
@@ -142,11 +163,7 @@ pub fn inject_oauth_proxies(
         return out;
     }
     for server in servers {
-        let provenance = logins
-            .keyed_as
-            .get(&server.def.name)
-            .unwrap_or(&server.provenance);
-        let Some(id) = logins.login_for(&server, provenance) else {
+        let Some(id) = logins.id_for(&server) else {
             out.servers.push(server);
             continue;
         };
@@ -597,6 +614,32 @@ mod tests {
             let out = fixture.inject(vec![entry.clone()], true);
             assert_eq!(out.servers[0].def, entry.def, "{:?}", entry.provenance);
         }
+    }
+
+    #[test]
+    fn a_rewritten_entry_is_compared_with_the_login_of_its_origin() {
+        let fixture = Fixture::new();
+        let rewritten = resolved(
+            McpProvenance::ProjectLocal,
+            http("docs", URL, &[("X-Tenant", "acme")]),
+        );
+        let id_now = || {
+            let mut logins = fixture.logins(fixture.dir.path());
+            logins.key_as("docs", McpProvenance::Global);
+            logins.id_for(&rewritten)
+        };
+        assert_eq!(id_now(), None);
+        fixture.log_in(&McpProvenance::Global, None, URL);
+        let id = id_now().expect("logged in");
+
+        // A new login after an expired one has to read as a change.
+        let expired = || fixture.logins(fixture.dir.path()).needs_login(&id);
+        let mut login = fixture.store().get(&id).unwrap().unwrap();
+        login.needs_login = true;
+        fixture.store().put(login).unwrap();
+        assert!(expired());
+        fixture.log_in(&McpProvenance::Global, None, URL);
+        assert!(!expired());
     }
 
     #[test]

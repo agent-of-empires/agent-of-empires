@@ -68,8 +68,9 @@ pub enum McpCommands {
     /// modes: run the same command again with `--paste`.
     ///
     /// When several layers define the name, the definition sessions use is logged in. The
-    /// Daemon keeps the tokens and refreshes them. Running sessions need a respawn to pick
-    /// the login up. `-p/--profile` or `AGENT_OF_EMPIRES_PROFILE` picks the profile whose
+    /// Daemon keeps the tokens and refreshes them. Structured-view sessions restart once idle to pick
+    /// the login up, or ask you to if they cannot resume; terminal-view sessions do not use this login.
+    /// `-p/--profile` or `AGENT_OF_EMPIRES_PROFILE` picks the profile whose
     /// servers are resolved.
     Login(McpLoginArgs),
     /// Delete the stored login of an MCP server and revoke its tokens when the server offers
@@ -487,7 +488,7 @@ async fn login(profile: &str, args: McpLoginArgs) -> Result<()> {
             }
         }
     };
-    println!("Logged in. Running sessions need a respawn.");
+    println!("Logged in. Structured sessions restart once idle.");
     if !verified {
         eprintln!(
             "warning: the login was saved, but the server's acceptance of the new token could not be confirmed"

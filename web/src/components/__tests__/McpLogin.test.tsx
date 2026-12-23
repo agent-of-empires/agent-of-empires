@@ -133,7 +133,7 @@ describe("MCP login in the MCP servers tab", () => {
     expect(field.getAttribute("autocomplete")).toBe("off");
     paste(dialog, `  ${REDIRECT}\n`);
 
-    expect(await within(dialog).findByText("Logged in. Running sessions need a respawn.")).toBeTruthy();
+    expect(await within(dialog).findByText("Logged in. Structured sessions restart once idle.")).toBeTruthy();
     expect(calls.completes).toEqual([{ attempt_id: "attempt-1", redirect_url: REDIRECT }]);
     expect(within(dialog).queryByLabelText("Address the browser ended up on")).toBeNull();
     const row = (await screen.findAllByTestId("mcp-server-row"))[0]!;
@@ -199,7 +199,9 @@ describe("MCP login in the MCP servers tab", () => {
       expect(within(dialog).getByText(/Waiting for the browser/)).toBeTruthy();
       expect(within(dialog).queryByLabelText("Address the browser ended up on")).toBeNull();
       expect(
-        await within(dialog).findByText("Logged in. Running sessions need a respawn.", undefined, { timeout: 5000 }),
+        await within(dialog).findByText("Logged in. Structured sessions restart once idle.", undefined, {
+          timeout: 5000,
+        }),
       ).toBeTruthy();
       expect(polls.length).toBeGreaterThanOrEqual(2);
       expect(new Set(polls)).toEqual(new Set(["attempt-1"]));
@@ -242,7 +244,9 @@ describe("MCP login in the MCP servers tab", () => {
         .hasAttribute("disabled"),
     ).toBe(true);
     expect(
-      await within(dialog).findByText("Logged in. Running sessions need a respawn.", undefined, { timeout: 5000 }),
+      await within(dialog).findByText("Logged in. Structured sessions restart once idle.", undefined, {
+        timeout: 5000,
+      }),
     ).toBeTruthy();
     expect(calls.completes).toHaveLength(1);
   });
@@ -295,7 +299,7 @@ describe("MCP login in the MCP servers tab", () => {
     );
     expect(within(dialog).getByLabelText("Address the browser ended up on")).toHaveProperty("value", REDIRECT);
     fireEvent.click(within(dialog).getByRole("button", { name: "Complete login" }));
-    expect(await within(dialog).findByText("Logged in. Running sessions need a respawn.")).toBeTruthy();
+    expect(await within(dialog).findByText("Logged in. Structured sessions restart once idle.")).toBeTruthy();
     expect(calls.completes).toHaveLength(2);
   });
 
@@ -321,7 +325,7 @@ describe("MCP login in the MCP servers tab", () => {
     await within(dialog).findByRole("link", { name: "Open login page" });
     expect(within(dialog).getByLabelText("Address the browser ended up on")).toHaveProperty("value", "");
     paste(dialog, REDIRECT);
-    await within(dialog).findByText("Logged in. Running sessions need a respawn.");
+    await within(dialog).findByText("Logged in. Structured sessions restart once idle.");
     fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
 

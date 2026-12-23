@@ -255,6 +255,8 @@ pub(super) async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> Re
                         if decision == AdoptDecision::AdoptStaleForDrain {
                             state.acp_supervisor.mark_build_respawn_pending(&id);
                         }
+                        // Its MCP set may have changed while no daemon was watching.
+                        state.acp_supervisor.note_mcp_changed();
                         tracing::info!(
                             target: "acp.supervisor",
                             session = %id,
@@ -730,27 +732,7 @@ pub(crate) async fn trigger_resume_observing(
 /// Mark adopted, build-stale workers for respawn before retiring them once their turn drains.
 pub(super) async fn respawn_drained_stale_workers(state: &Arc<AppState>) {
     for id in state.acp_supervisor.respawn_pending_ids() {
-        if state
-            .instances
-            .read()
-            .await
-            .iter()
-            .any(|row| row.id == id && row.terminal_handoff.is_some())
-        {
-            continue;
-        }
-        // A failed probe counts as busy so a live turn is never killed.
-        let busy = query_flushed(
-            &state.acp_supervisor,
-            &state.acp_event_store,
-            &id,
-            "draining stale worker live work",
-            |s, id| s.holds_live_work(id),
-        )
-        .await
-        .flatten()
-        .unwrap_or(true);
-        if busy {
+        if !respawnable_now(state, &id).await {
             continue;
         }
         tracing::info!(target: "acp.supervisor", session = %id, reason = "build_stale", "stale structured view worker drained; respawning");
@@ -774,6 +756,30 @@ pub(super) async fn respawn_drained_stale_workers(state: &Arc<AppState>) {
         }
         state.acp_supervisor.clear_respawn_pending(&id);
     }
+}
+
+/// Idle and not handed to a terminal. A failed probe counts as busy so a live turn is never killed.
+pub(super) async fn respawnable_now(state: &Arc<AppState>, id: &str) -> bool {
+    if state
+        .instances
+        .read()
+        .await
+        .iter()
+        .any(|row| row.id == id && row.terminal_handoff.is_some())
+    {
+        return false;
+    }
+    let busy = query_flushed(
+        &state.acp_supervisor,
+        &state.acp_event_store,
+        id,
+        "draining stale worker live work",
+        |s, id| s.holds_live_work(id),
+    )
+    .await
+    .flatten()
+    .unwrap_or(true);
+    !busy
 }
 
 #[cfg(test)]

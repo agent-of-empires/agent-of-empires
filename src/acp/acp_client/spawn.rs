@@ -90,6 +90,8 @@ pub struct SpawnConfig {
     /// Seed an empty event store from the load replay instead of suppressing
     /// it (first spawn of an imported session, #2276).
     pub seed_history_replay: bool,
+    /// The stored conversation must load; a failure fails the launch instead of starting over.
+    pub require_load: bool,
     /// A conversation existed before this launch, so replacing it must be announced.
     pub prior_conversation: bool,
     /// Subagents the event log holds, read before each launch: a
@@ -1117,6 +1119,19 @@ mod tests {
         replies: &[(&str, &str)],
         stored: Option<&str>,
     ) -> AcpClient {
+        let config = scripted_config(dir, load_session, replies, stored);
+        AcpClient::spawn(config, AcpSessionId("scripted".into()))
+            .await
+            .expect("spawn fake agent")
+    }
+
+    #[cfg(unix)]
+    fn scripted_config(
+        dir: &std::path::Path,
+        load_session: bool,
+        replies: &[(&str, &str)],
+        stored: Option<&str>,
+    ) -> SpawnConfig {
         let mut cases = format!(
             "    *'\"method\":\"initialize\"'*)\n      printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{{\"protocolVersion\":1,\"agentCapabilities\":{{\"loadSession\":{load_session}}}}}}}\\n' \"$id\" ;;\n"
         );
@@ -1134,9 +1149,56 @@ mod tests {
         std::fs::create_dir_all(&cwd).unwrap();
         let mut config = reset_fake_spawn_config(&path, &cwd);
         config.stored_acp_session_id = stored.map(Into::into);
-        AcpClient::spawn(config, AcpSessionId("scripted".into()))
-            .await
-            .expect("spawn fake agent")
+        config
+    }
+
+    /// A reload keeps the conversation even where a new one would succeed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_required_load_that_fails_never_starts_a_new_conversation() {
+        let _env = crate::session::test_support::EnvGuard::read_lock();
+        let dir = tempfile::tempdir().unwrap();
+        for (load_session, require_load, starts) in [
+            (true, false, true),
+            (true, true, false),
+            (false, true, false),
+        ] {
+            let mut config = scripted_config(
+                dir.path(),
+                load_session,
+                &[
+                    (
+                        "session/load",
+                        r#""error":{"code":-32603,"message":"gone"}"#,
+                    ),
+                    ("session/new", r#""result":{"sessionId":"sid-1"}"#),
+                ],
+                Some("sid-stored"),
+            );
+            config.require_load = require_load;
+            let mut client = AcpClient::spawn(config, AcpSessionId("required".into()))
+                .await
+                .expect("spawn fake agent");
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+            let assigned = loop {
+                match tokio::time::timeout_at(deadline, client.next_event())
+                    .await
+                    .expect("timed out waiting for the session")
+                {
+                    Some(Event::AcpSessionAssigned { acp_session_id }) => {
+                        break Some(acp_session_id)
+                    }
+                    Some(Event::AgentStartupError { .. }) | None => break None,
+                    Some(_) => {}
+                }
+            };
+            assert_eq!(
+                assigned,
+                starts.then(|| "sid-1".to_string()),
+                "load_session={load_session} require_load={require_load}"
+            );
+            let _ = client.shutdown().await;
+        }
     }
 
     /// A plugin adapter that serves ACP only under its declared arguments, as `grok agent

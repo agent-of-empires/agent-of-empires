@@ -325,6 +325,7 @@ pub(super) async fn establish(
         ConnectMode::Fresh {
             stored_acp_session_id,
             seed_history_replay,
+            require_load,
             fork_from,
             prior_conversation,
             logged_subagents,
@@ -339,6 +340,7 @@ pub(super) async fn establish(
                 .fresh(
                     stored_acp_session_id,
                     seed_history_replay,
+                    require_load,
                     fork_from,
                     fork_capable,
                     load_session_capable,
@@ -456,6 +458,13 @@ fn spawn_resume_idle_watchdog(
     });
 }
 
+fn cannot_resume(cause: &str) -> agent_client_protocol::Error {
+    acp_internal_error(format!(
+        "Could not resume the conversation after an MCP server change: {cause}. \
+         Restart the session to start a new one."
+    ))
+}
+
 impl Session {
     /// A request that mints a new native session: sent by the runner when one
     /// is attached, else over the crate connection. Updates the agent sends
@@ -559,6 +568,7 @@ impl Session {
         &mut self,
         stored: Option<String>,
         seed_history_replay: bool,
+        require_load: bool,
         fork_from: Option<String>,
         fork_capable: bool,
         load_session_capable: bool,
@@ -636,6 +646,9 @@ impl Session {
         let mut context_reset_reason =
             initial_reset_reason(stored.is_some(), load_session_capable, prior_conversation);
 
+        if require_load && stored.is_some() && !load_session_capable {
+            return Err(cannot_resume("the agent cannot load conversations"));
+        }
         if let (true, Some(stored)) = (load_session_capable, stored) {
             info!(target: "acp.protocol", session = %label, stored_id = %stored, "resuming session via session/load");
             // Set before sending: the adapter replays history during the load.
@@ -690,15 +703,19 @@ impl Session {
                 }
                 // A partial replay may already be in the empty store, so a
                 // failed import must not continue on a fresh session.
-                Err(e) if seed_history_replay => {
+                Err(e) if seed_history_replay || require_load => {
                     warn!(
                         target: "acp.protocol",
                         session = %label,
                         stored_id = %stored,
-                        "session/load failed for imported session; failing import (no session/new fallback): {e}"
+                        "session/load failed; failing the launch (no session/new fallback): {e}"
                     );
                     self.shared.aoe.set_loading_history(false);
-                    return Err(e);
+                    return Err(if seed_history_replay {
+                        e
+                    } else {
+                        cannot_resume(&e.to_string())
+                    });
                 }
                 Err(e) => {
                     warn!(
@@ -743,6 +760,7 @@ impl Session {
                 .emit(Event::SessionContextReset { reason })
                 .await;
         }
+        crate::acp::mcp_stamp::McpStamp::note_started_empty(&label, &id.0);
         self.shared.commit_session(id.clone()).await?;
         info!(
             target: "acp.protocol",

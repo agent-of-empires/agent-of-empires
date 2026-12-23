@@ -82,7 +82,7 @@ test("a write that needs elevation raises the real passphrase prompt above the d
   await expect(dialog.getByRole("alert")).toHaveText("Confirm your passphrase, then try again.");
 
   await dialog.getByRole("button", { name: "Complete login" }).click();
-  await expect(dialog.getByText("Logged in. Running sessions need a respawn.")).toBeVisible();
+  await expect(dialog.getByText("Logged in. Structured sessions restart once idle.")).toBeVisible();
   expect(handle.completes).toEqual([
     { attempt_id: "attempt-1", redirect_url: REDIRECT },
     { attempt_id: "attempt-1", redirect_url: REDIRECT },

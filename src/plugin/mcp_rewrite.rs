@@ -118,7 +118,10 @@ pub async fn run_chain(
                 entries = apply_tracked_edit(entries, &mut contributors, &hook.plugin_id, edit)
             }
             Err(cause) => {
-                caller.report_failure(&hook.plugin_id, &cause);
+                crate::acp::mcp_rewrite::note_unanswered();
+                if !crate::acp::mcp_rewrite::probing() {
+                    caller.report_failure(&hook.plugin_id, &cause);
+                }
                 return Err(RewriteError {
                     plugin: hook.plugin_id.clone(),
                     cause,
@@ -189,7 +192,8 @@ fn resolve_served(
     out.servers.retain(|s| !omitted.contains(&s.name));
     if let Err(cause) = target {
         for plugin_id in unreachable {
-            if !ctx.unreachable_notified.contains(&plugin_id) {
+            if !ctx.unreachable_notified.contains(&plugin_id) && !crate::acp::mcp_rewrite::probing()
+            {
                 caller.report_serve_failure(&plugin_id, cause.notice());
             }
         }

@@ -14015,6 +14015,91 @@ async fn restart_admission_decides_on_the_incoming_tool() -> anyhow::Result<()> 
     Ok(())
 }
 
+/// A restart the user asked for may start a new conversation where an MCP reload may not.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn a_structured_restart_lifts_the_mcp_reload_hold() -> anyhow::Result<()> {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
+    crate::session::config::update_app_state(|state| {
+        state.has_acknowledged_agent_hooks = true;
+    })?;
+    let project = tempfile::tempdir()?;
+    let mut row = Instance::new("reload-hold", project.path().to_str().unwrap());
+    row.source_profile = "default".into();
+    row.tool = "claude".into();
+    row.agent_name = Some("claude".into());
+    row.view = crate::session::View::Structured;
+    row.status = Status::Stopped;
+    crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+    let (launcher, launches) = crate::server::test_support::counting_failing_launcher();
+    let state = crate::server::test_support::build_test_app_state_with_launcher(
+        vec![row.clone()],
+        launcher,
+    );
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+    crate::acp::mcp_stamp::McpStamp::hold_reload(&row.id, true)?;
+
+    let response = restart_session(
+        State(state),
+        Path(row.id.clone()),
+        HeaderMap::new(),
+        Ok(None),
+    )
+    .await
+    .into_response();
+    let body = axum::body::to_bytes(response.into_body(), 8192).await?;
+
+    assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(
+        !crate::acp::mcp_stamp::McpStamp::reload_held(&row.id),
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn starting_a_running_session_keeps_the_mcp_reload_hold() -> anyhow::Result<()> {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
+    crate::session::config::update_app_state(|state| {
+        state.has_acknowledged_agent_hooks = true;
+    })?;
+    let project = tempfile::tempdir()?;
+    let mut row = Instance::new("reload-hold", project.path().to_str().unwrap());
+    row.source_profile = "default".into();
+    row.tool = "claude".into();
+    row.agent_name = Some("claude".into());
+    row.view = crate::session::View::Structured;
+    crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+    let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+    state.acp_supervisor.test_insert_worker(&row.id).await;
+    crate::acp::mcp_stamp::McpStamp::hold_reload(&row.id, true)?;
+
+    let response = start_session(
+        State(state.clone()),
+        Path(row.id.clone()),
+        HeaderMap::new(),
+        None,
+        Ok(None),
+    )
+    .await
+    .into_response();
+
+    assert!(response.status().is_success(), "{}", response.status());
+    assert_eq!(
+        state.acp_supervisor.take_respawn_requests(),
+        [row.id.clone()]
+    );
+    assert!(crate::acp::mcp_stamp::McpStamp::reload_held(&row.id));
+    Ok(())
+}
+
 /// The pre-lock admission of a restart applies the tool the way the restart does. Another
 /// account of the same agent keeps the conversation (`swap_account`); any other tool parks it
 /// (`swap_tool`). A regression that always parked would drop the carried session id before the

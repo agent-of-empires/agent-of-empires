@@ -932,6 +932,10 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
 
     app.layer(axum::middleware::from_fn_with_state(
         state.clone(),
+        api::signal_mcp_change,
+    ))
+    .layer(axum::middleware::from_fn_with_state(
+        state.clone(),
         super::runtime::mutation_scope,
     ))
     .layer(axum::middleware::from_fn_with_state(

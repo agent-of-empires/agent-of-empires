@@ -1841,7 +1841,7 @@ Only `-p/--profile` on the command line selects the profile layer; `AGENT_OF_EMP
 
 Log in to an HTTP MCP server that asks for OAuth. Prints an authorization URL and waits until the browser comes back to the daemon after you sign in. With `--paste`, or when the daemon picks paste mode at startup because the browser cannot reach it, it reads the full address the browser ends up on from the terminal, or a line on stdin when there is none. A callback that fails to arrive does not switch modes: run the same command again with `--paste`.
 
-When several layers define the name, the definition sessions use is logged in. The Daemon keeps the tokens and refreshes them. Running sessions need a respawn to pick the login up. `-p/--profile` or `AGENT_OF_EMPIRES_PROFILE` picks the profile whose servers are resolved.
+When several layers define the name, the definition sessions use is logged in. The Daemon keeps the tokens and refreshes them. Structured-view sessions restart once idle to pick the login up, or ask you to if they cannot resume; terminal-view sessions do not use this login. `-p/--profile` or `AGENT_OF_EMPIRES_PROFILE` picks the profile whose servers are resolved.
 
 **Usage:** `aoe mcp login [OPTIONS] <NAME>`
 

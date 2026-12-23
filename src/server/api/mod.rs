@@ -60,7 +60,7 @@ pub use log_level::{get_log_level, patch_log_level};
 pub use logs::get_logs;
 pub use mcp::{
     create_mcp_server, delete_mcp_server, drop_mcp_server, edit_mcp_server, get_mcp_servers,
-    get_mcp_toggles, keep_mcp_server, put_mcp_toggle, resolve_mcp_conflict,
+    get_mcp_toggles, keep_mcp_server, put_mcp_toggle, resolve_mcp_conflict, signal_mcp_change,
 };
 pub use mcp_auth::{
     cancel_mcp_login_attempt, complete_mcp_login, delete_mcp_login, list_mcp_logins,

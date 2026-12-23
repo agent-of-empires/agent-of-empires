@@ -877,7 +877,7 @@ impl Core {
             notifier.notify(
                 "MCP server login expired",
                 &format!(
-                    "The MCP server \"{name}\" needs a new login. Run `{command}`, then restart the sessions that use it."
+                    "The MCP server \"{name}\" needs a new login. Run `{command}`; structured sessions that started without it then restart once idle."
                 ),
             );
         }

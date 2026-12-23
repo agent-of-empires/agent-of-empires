@@ -1,6 +1,7 @@
 //! Structured view worker reconciler: each 2s tick brings on-disk session state and the supervisor's worker pool into agreement.
 
 mod idle;
+mod mcp_reload;
 mod rate_limit;
 mod resume;
 #[cfg(test)]
@@ -130,6 +131,8 @@ pub struct ReapCadence {
     pub idle: Option<Instant>,
     pub rate_limit: Option<Instant>,
     pub terminal_repair: Option<Instant>,
+    pub plugin_revision: Option<u64>,
+    pub mcp_pass_running: Arc<std::sync::atomic::AtomicBool>,
 }
 
 fn due(last: &mut Option<Instant>, interval: Duration) -> bool {
@@ -240,6 +243,11 @@ pub async fn reconcile_acp_workers(
 
     // Before the reaper, so this tick's reaper tears down the drained handle.
     resume::respawn_drained_stale_workers(state).await;
+    mcp_reload::start_pass(
+        state,
+        &mut cadence.plugin_revision,
+        &cadence.mcp_pass_running,
+    );
 
     // Retire stopped workers and re-arm sessions with pending restart markers.
     let mut restart_requested = HashSet::new();

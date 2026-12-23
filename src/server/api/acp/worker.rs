@@ -294,6 +294,8 @@ pub async fn spawn_acp(
     };
     drop(exclusion);
     if let Some(reservation) = reservation {
+        // A launch the user asked for may start over, as it could before an MCP reload.
+        crate::acp::mcp_stamp::McpStamp::release_reload(&request.session_id);
         if let Err(e) = state.acp_supervisor.spawn_inner(request, reservation).await {
             if let Some(starting) = starting {
                 starting.fail(&agent, &e);
@@ -817,6 +819,8 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
         None => RetryStartingGuard::begin(&state, &id, origin, reservation.lease().epoch()).await,
     };
     drop(exclusion);
+    // A launch the user asked for may start over, as it could before an MCP reload.
+    crate::acp::mcp_stamp::McpStamp::release_reload(&request.session_id);
     match state.acp_supervisor.spawn_inner(request, reservation).await {
         Ok(()) => {
             abandon.armed = false;

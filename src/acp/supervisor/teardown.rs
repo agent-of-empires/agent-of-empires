@@ -37,6 +37,8 @@ struct StopPolicy {
     /// A restart's own stop leaves the prompts it carries alone.
     keeps_carried: bool,
     initiator: Option<String>,
+    /// Written only once the stop is admitted; whether the replacement must keep the conversation.
+    reload_hold: Option<bool>,
 }
 
 /// Grace after SIGTERM before SIGKILL, and after SIGKILL before parking the teardown.
@@ -719,6 +721,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 terminal: StopTerminal::Publish,
                 keeps_carried: false,
                 initiator: None,
+                reload_hold: None,
             },
         )
         .await
@@ -751,6 +754,31 @@ impl<S: BroadcastSink> Supervisor<S> {
         }
         self.shutdown_with_reason(session_id, "idle_auto_stop", false, None, observed)
             .await
+    }
+
+    /// Stop the observed epoch of an idle worker that is about to be relaunched.
+    pub async fn shutdown_for_reload(
+        &self,
+        session_id: &str,
+        observed: Observed<'_>,
+        keep_conversation: bool,
+    ) -> Result<(), SupervisorError> {
+        let policy = StopPolicy {
+            cancel_pending: true,
+            terminal: StopTerminal::Publish,
+            keeps_carried: false,
+            initiator: None,
+            reload_hold: Some(keep_conversation),
+        };
+        self.shutdown_with_reason_and_pending_cancellation(
+            session_id,
+            "restart_pending",
+            false,
+            None,
+            Some(observed),
+            policy,
+        )
+        .await
     }
 
     /// Stop the observed epoch of a worker whose turn ended on a usage limit;
@@ -819,6 +847,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 terminal: StopTerminal::Publish,
                 keeps_carried: false,
                 initiator: None,
+                reload_hold: None,
             },
         )
         .await
@@ -849,6 +878,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 terminal,
                 keeps_carried: true,
                 initiator: None,
+                reload_hold: None,
             },
         )
         .await
@@ -873,6 +903,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 terminal: StopTerminal::Publish,
                 keeps_carried: false,
                 initiator,
+                reload_hold: None,
             },
         )
         .await
@@ -985,6 +1016,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 terminal: StopTerminal::Publish,
                 keeps_carried: false,
                 initiator: None,
+                reload_hold: None,
             },
         )
         .await
@@ -1004,6 +1036,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             terminal,
             keeps_carried,
             initiator,
+            reload_hold,
         } = policy;
         // A real stop owns the Stopped of prompts a restart is still carrying.
         // The winner claims it on the debt (a Handoff debt keeps its own) under
@@ -1154,6 +1187,16 @@ impl<S: BroadcastSink> Supervisor<S> {
                         return Err(SupervisorError::TeardownPending(session_id.into()));
                     }
                 }
+            }
+            // A launch the user asks for lifts the hold, and only starts after this stop.
+            if let Some(keep) = reload_hold {
+                crate::acp::mcp_stamp::McpStamp::hold_reload(session_id, keep).map_err(
+                    |error| {
+                        SupervisorError::Acp(crate::acp::acp_client::AcpError::Spawn(format!(
+                            "{error:#}"
+                        )))
+                    },
+                )?;
             }
             let decision = lifecycle.begin_stop_with_initiator(
                 session_id,

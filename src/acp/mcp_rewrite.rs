@@ -668,13 +668,50 @@ pub fn rewriter_applies(sandboxed: bool) -> bool {
     current_rewriter().is_some_and(|r| r.applies(sandboxed))
 }
 
+tokio::task_local! {
+    static PROBE: ();
+    static UNANSWERED: std::cell::Cell<bool>;
+}
+
+/// Runs a resolution that only compares: plugins are asked, no session is told anything.
+/// The flag is true when a plugin failed to answer or the settings could not be read.
+pub(crate) async fn probe<T>(resolution: impl std::future::Future<Output = T>) -> (T, bool) {
+    PROBE.scope((), noting_unanswered(resolution)).await
+}
+
+/// The flag is true when a plugin failed to answer or the settings could not be read.
+pub(crate) async fn noting_unanswered<T>(
+    resolution: impl std::future::Future<Output = T>,
+) -> (T, bool) {
+    UNANSWERED
+        .scope(Default::default(), async {
+            let out = resolution.await;
+            (out, UNANSWERED.with(std::cell::Cell::get))
+        })
+        .await
+}
+
+pub(crate) fn probing() -> bool {
+    PROBE.try_with(|_| ()).is_ok()
+}
+
+pub(crate) fn note_unanswered() {
+    let _ = UNANSWERED.try_with(|unanswered| unanswered.set(true));
+}
+
 pub fn report_serve_notice(plugin_id: &str, message: &str) {
+    if probing() {
+        return;
+    }
     if let Some(rewriter) = current_rewriter() {
         rewriter.report_serve_notice(plugin_id, message);
     }
 }
 
 pub fn report_serve_failure(plugin_id: &str, message: &str) {
+    if probing() {
+        return;
+    }
     if let Some(rewriter) = current_rewriter() {
         rewriter.report_serve_failure(plugin_id, message);
     }
@@ -712,6 +749,7 @@ pub async fn rewrite_servers_with(
     match rewriter.rewrite(ctx, servers).await {
         Ok(rewritten) => rewritten,
         Err(e) => {
+            note_unanswered();
             warn!(
                 target: "acp.mcp",
                 session = %ctx.session_id,
