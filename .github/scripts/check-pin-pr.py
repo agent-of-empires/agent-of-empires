@@ -320,11 +320,20 @@ def needs_review(repo, tag):
         return f"has no readable {MANIFEST}"
 
 
+def order(version):
+    """Sorts versions as the semver crate does, build metadata included: 1.0.0 < +1 < +01 < +2 < +2.1 < +10 < +a."""
+    core, _, build = version.partition("+")
+    core, prerelease, _ = core.partition("-")
+    numbers = tuple(map(int, core.split(".")))
+    part = lambda p: (0, int(p or 0), len(p)) if not p or p.isdigit() else (1, p)
+    # A prerelease comes before each build of its version, and only a pin can be one.
+    return numbers if prerelease else (*numbers, *map(part, build.split(".")))
+
+
 def unpinned(versions, tags):
     """The release tags above the newest pinned version, which are the ones aoe-featured-pins would add."""
-    core = lambda v: tuple(map(int, v.split("+")[0].split(".")))
-    newest = max((core(v) for v in versions if VERSION.match(v)), default=(0, 0, 0))
-    return [t for t in tags if t.removeprefix("v") not in versions and core(t.removeprefix("v")) >= newest]
+    newest = max((order(v) for v in versions if VERSION.match(re.sub(r"^([^+-]*)-[^+]*", r"\1", v))), default=())
+    return [t for t in tags if order(t.removeprefix("v")) > newest]
 
 
 def list_ineligible(repo, plugin):
@@ -688,7 +697,11 @@ def self_test():
         ("generation leaves it out", left_out.getvalue(), "v1.1.0\n"),
         ("a pin withdrawn since the checkout is in the history", past, [{"1.0.0", "1.1.0"}, set()]),
         ("only releases from the newest pin up", unpinned({"1.2.0": "", "1.10.0": ""}, ["v1.2.0", "v1.3.0", "1.10.1", "v1.10.0", "v1.10.0+b.1"]), ["1.10.1", "v1.10.0+b.1"]),
-        ("nothing pinned yet", unpinned({}, ["v0.1.0"]), ["v0.1.0"]),
+        ("nothing pinned yet", unpinned({}, ["v0.0.0"]), ["v0.0.0"]),
+        ("no older build of the newest pin", unpinned({"1.2.0+2": ""}, ["v1.2.0", "v1.2.0+1", "v1.2.0+2", "v1.2.0+10", "v1.2.1"]), ["v1.2.0+10", "v1.2.1"]),
+        ("nothing below a pinned prerelease", unpinned({"1.0.0": "", "2.0.0-rc.1": ""}, ["v1.1.0", "v2.0.0", "v2.0.0+a-b"]), ["v2.0.0", "v2.0.0+a-b"]),
+        ("builds in the semver crate's order", sorted(["1.0.0+a", "1.0.0+10", "1.0.0+2.1", "1.0.0+2", "1.0.0+01", "1.0.0+1", "1.0.0+0", "1.0.0"], key=order),
+         ["1.0.0", "1.0.0+0", "1.0.0+1", "1.0.0+01", "1.0.0+2", "1.0.0+2.1", "1.0.0+10", "1.0.0+a"]),
         # branch, base, local, branch_later, snapshot_later
         ("a newer branch pin is kept", lost_pins({"1": "a", "2": "b"}, {"1": "a"}, {"1": "a"}, True, False), ["2"]),
         ("overlapping reads keep it too", lost_pins({"1": "a", "2": "b"}, {"1": "a"}, {"1": "a"}, False, False), ["2"]),
