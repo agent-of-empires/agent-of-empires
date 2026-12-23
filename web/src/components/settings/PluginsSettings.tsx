@@ -196,7 +196,7 @@ export function PluginsSettings({
           onToggle={(enabled) => requestToggle(opened, enabled)}
           onCheckUpdate={() => void updates.check(data?.plugins ?? [])}
           onUpdate={() => void updates.preview(opened)}
-          onUninstall={() => askUninstall(opened, document.activeElement as HTMLElement | null)}
+          onUninstall={(opener) => askUninstall(opened, opener)}
           onOpenDetail={() =>
             setDetail({
               source: opened.source ?? "",

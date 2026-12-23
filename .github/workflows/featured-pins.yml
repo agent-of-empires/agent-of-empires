@@ -1,8 +1,8 @@
 name: Featured pins
 
 # Pins released featured plugins on `main`, one PR per plugin, so a release that
-# is held in review (or cannot be hashed) does not delay the others. The pinned
-# source trees are what a reviewer approves; see docs/development/releases.md.
+# is held in review (or cannot be hashed) does not delay the others. When such a
+# PR merges itself and when it needs a review: docs/development/releases.md.
 
 on:
   push:
@@ -28,6 +28,8 @@ jobs:
     runs-on: ${{ vars.RUNS_ON_DISABLED == 'true' && 'ubuntu-latest' || format('runs-on={0}-featured-pins-{1}/runner=2cpu-linux-x64/family=m8a+c8i+m8i+c7i+m7i/image=ubuntu26-full-x64/volume=80gb:125mbs/extras=s3-cache', github.run_id, github.run_attempt) }}
     permissions:
       contents: read
+      # Closed pin PRs, whose releases stay out.
+      pull-requests: read
       # The kache build cache.
       id-token: write
     outputs:
@@ -69,15 +71,26 @@ jobs:
             fi
           done <<< "$IDS"
           echo "ids=[${JSON%,}]" >> "$GITHUB_OUTPUT"
+          # A release the merge would refuse is left out, so it does not hold back
+          # the ones around it.
+          pin_one() {
+            local tags tag skip=()
+            tags="$(python3 .github/scripts/check-pin-pr.py --ineligible "$1" --repo "$GITHUB_REPOSITORY")" || return 1
+            while IFS= read -r tag; do
+              [ -z "$tag" ] || skip+=(--exclude "$tag")
+            done <<< "$tags"
+            "$BIN" --index "$OUT/$1.toml" --only "$1" --summary "$OUT/$1.md" "${skip[@]}"
+          }
           FAILED=""
           while IFS= read -r id; do
             [ -n "$id" ] || continue
             # A per-plugin copy, so one PR's diff holds only that plugin's pins.
             cp plugins/featured.toml "$OUT/$id.toml"
+            date +%s > "$OUT/$id.start"
             # A per-plugin failure must not fail the job: `publish` needs this one,
             # so a hard failure here would hold back every other plugin's pins.
             # That plugin's `publish` job fails instead.
-            if ! "$BIN" --index "$OUT/$id.toml" --only "$id" --summary "$OUT/$id.md"; then
+            if ! pin_one "$id"; then
               echo "::error title=Featured pins::$id was not pinned; see the log above."
               FAILED="$FAILED\"$id\","
             fi
@@ -97,6 +110,7 @@ jobs:
           path: |
             ${{ runner.temp }}/pin/*.toml
             ${{ runner.temp }}/pin/*.md
+            ${{ runner.temp }}/pin/*.start
             ${{ runner.temp }}/pin/*.time
           if-no-files-found: error
           retention-days: 1
@@ -118,6 +132,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
         with:
+          # A pin main once withdrew is only in the history.
+          fetch-depth: 0
           persist-credentials: false
 
       - uses: actions/download-artifact@v8.0.2
@@ -134,11 +150,12 @@ jobs:
           BRANCH: featured-pin/${{ matrix.id }}
           ID: ${{ matrix.id }}
           PIN: ${{ runner.temp }}/pin
+          COMPLETE: ${{ !contains(fromJson(needs.pin.outputs.failed), matrix.id) }}
         run: |
           set -euo pipefail
           echo "superseded=false" >> "$GITHUB_OUTPUT"
           echo "carried=false" >> "$GITHUB_OUTPUT"
-          git fetch -q --depth=1 origin main
+          git fetch -q origin main
           git show FETCH_HEAD:plugins/featured.toml > "$RUNNER_TEMP/main.toml"
           : > "$RUNNER_TEMP/branch.toml"
           : > "$RUNNER_TEMP/base.toml"
@@ -151,7 +168,7 @@ jobs:
           # in its first parent, so take the second, which is `main` itself.
           # An absent branch has no pin set to guard, but any other fetch failure
           # means the check did not happen, and publishing blind can drop a pin.
-          if FETCH_ERROR="$(git fetch -q --depth=2 origin "$BRANCH" 2>&1)"; then
+          if FETCH_ERROR="$(git fetch -q origin "$BRANCH" 2>&1)"; then
             PINS="FETCH_HEAD"
             BASE="FETCH_HEAD^"
             if git rev-parse -q --verify "FETCH_HEAD^2" > /dev/null; then
@@ -169,13 +186,13 @@ jobs:
           # Generation runs outside the per-plugin group, so a run that read an
           # older release list can reach the push last. Publishing it would drop
           # or revert pins and rewrite the review surface from stale input.
-          # `carried` answers the other question, whether this plugin's pins on
-          # the branch already match the ones about to be pushed. It looks at
+          # `carried` answers the other question, whether this plugin's entry on
+          # the branch already matches the one about to be pushed. It looks at
           # this plugin alone: the branch was cut from an older `main`, so another
           # plugin's pins merged since then also differ from the local copy, and
           # a push for them would restart this PR's CI and dismiss its approval.
-          python3 - "$RUNNER_TEMP" "$PIN/$ID.toml" "$ID" "$BRANCH_READ" "$READ" <<'PY'
-          import os, sys
+          python3 - "$RUNNER_TEMP" "$PIN/$ID.toml" "$ID" "$BRANCH_READ" "$READ" "$(cat "$PIN/$ID.start")" <<'PY'
+          import importlib.util, os, sys
 
           try:
               import tomllib
@@ -183,8 +200,12 @@ jobs:
               print("::warning::tomllib is unavailable, so main and the pin branch were not compared with this pin set")
               raise SystemExit(0)
 
-          temp, local_path, plugin, branch_read, read = sys.argv[1:6]
+          temp, local_path, plugin, branch_read, read, start = sys.argv[1:7]
+          spec = importlib.util.spec_from_file_location("check_pin_pr", ".github/scripts/check-pin-pr.py")
+          check = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(check)
           branch_is_later = int(branch_read) > int(read)
+          snapshot_is_later = os.environ["COMPLETE"] == "true" and int(start) > int(branch_read)
 
           def entry(path):
               try:
@@ -197,8 +218,15 @@ jobs:
               with open(os.environ["GITHUB_OUTPUT"], "a") as out:
                   out.write(line + "\n")
 
+          def text(path):
+              try:
+                  with open(path) as file:
+                      return file.read()
+              except OSError:
+                  return ""
+
           # The push that changed the entry started a run that pins from there.
-          if entry(f"{temp}/main.toml") != entry("plugins/featured.toml"):
+          if check.table(text(f"{temp}/main.toml"), plugin) != check.table(text("plugins/featured.toml"), plugin):
               output("superseded=true")
               print(f"::notice title=Featured pins::{plugin} changed on main since this run started; a later run pins its new releases.")
               raise SystemExit(0)
@@ -207,19 +235,14 @@ jobs:
               entry(path).get("versions", {})
               for path in (f"{temp}/branch.toml", f"{temp}/base.toml", local_path)
           )
-          # `carried` compares the versions with their hashes, so a tag that moved
-          # refreshes the branch under the PR body that already names its new tree.
-          if branch_map and branch_map == local_map:
+          # A tag that moved refreshes the branch under the PR body that already
+          # names its new tree.
+          if check.carries(text(f"{temp}/branch.toml"), text(local_path), plugin):
               output("carried=true")
-          # `newer` looks at the pins the branch gained on top of its base. A pin
-          # this snapshot lacks means the snapshot is older. A different hash for
-          # the same version means a moved tag, and the later read of it wins.
-          newer = sorted(
-              version
-              for version in branch_map.keys() - base_map.keys()
-              if version not in local_map
-              or (branch_is_later and branch_map[version] != local_map[version])
-          )
+          # A pin the branch gained and this snapshot lacks is either newer than
+          # the snapshot or no longer eligible; only a complete read that began
+          # after the branch's ended tells the second, and drops it.
+          newer = check.lost_pins(branch_map, base_map, local_map, branch_is_later, snapshot_is_later)
           if not newer:
               raise SystemExit(0)
           output("superseded=true")
@@ -249,6 +272,20 @@ jobs:
           OPEN_PR="$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$BRANCH" --base main \
             --state open --json number,isCrossRepository \
             --jq '[.[] | select(.isCrossRepository == false)] | .[0].number // empty')"
+
+          # Closing a pin PR rejects its releases, and removing a pin from main
+          # withdraws it. Either may have happened since the `pin` job looked. The
+          # next run pins the releases that remain.
+          stop_if_barred() {
+            local barred
+            barred="$(python3 .github/scripts/check-pin-pr.py --barred "$ID" --repo "$GITHUB_REPOSITORY" \
+              --main "$RUNNER_TEMP/main.toml" --index "$PIN/$ID.toml")"
+            if [ -n "$barred" ]; then
+              echo "::notice title=Featured pins::$ID is not published: $barred."
+              exit 0
+            fi
+          }
+          stop_if_barred
 
           # A run that adds no new pin for this plugin must not restart the open
           # PR's CI, but it still has to publish: a push can land and its PR
@@ -281,8 +318,12 @@ jobs:
             echo "Pins the featured plugin releases for \`$ID\` below on \`main\`, so a"
             echo "nightly carries a new pin without waiting for the next stable release."
             echo
-            echo "Each line names the tagged source tree that was hashed. Read those trees,"
-            echo "diffed against that plugin's previously pinned release, before approving:"
+            echo "Each line names the tagged source tree that was hashed. If that repository"
+            echo "requires an approval on its default branch and no page of these releases asks"
+            echo "for \`web_images\`, this PR merges itself once its required checks pass"
+            echo "(featured-pin-merge.yml); to hold it and read those trees first, mark it draft"
+            echo "or request changes before they finish, or close it to reject these releases."
+            echo "Otherwise it waits for a normal review of those trees:"
             echo
             cat "$PIN/$ID.md"
             echo
@@ -320,6 +361,8 @@ jobs:
             echo "::notice::Updated the open pin pull request."
             exit 0
           fi
+          # Again, since the push takes a while.
+          stop_if_barred
           gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$BRANCH" \
             --title "chore(plugins): pin featured plugin releases for $ID" \
             --body-file "$RUNNER_TEMP/body.md"
