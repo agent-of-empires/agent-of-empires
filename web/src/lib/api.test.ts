@@ -1101,20 +1101,20 @@ describe("removeServerQueuedPrompt", () => {
     expect(await api.removeServerQueuedPrompt("s1", "q1")).toBe(answer);
   });
 
-  it("reads keep's answer, a Daemon without the route, and a failure", async () => {
+  it("reads keep's answer, and ends the asking only on the Daemon's own refusal", async () => {
     const signal = new AbortController().signal;
     const keep = () => api.keepServerQueuedPrompt("s1", "q1", ["t1"], signal);
     fetchSpy.mockResolvedValueOnce(json({ queued: false, cleared: true }));
     expect(await keep()).toEqual({ queued: false, cleared: true });
     for (const [response, answer] of [
-      [new Response(null, { status: 405 }), "unsupported"],
-      [forbidden("read_only"), "unsupported"],
-      [forbidden("cityhall_mode"), "unsupported"],
-      [forbidden("access_policy_denied"), "unsupported"],
+      [new Response(null, { status: 405 }), "no_route"],
+      [forbidden("read_only"), "refused"],
+      [forbidden("cityhall_mode"), "refused"],
+      [forbidden("access_policy_denied"), "refused"],
       [forbidden("proxy_denied"), "failed"],
       [new Response("denied", { status: 403 }), "failed"],
       [new Response("404 page not found", { status: 404 }), "failed"],
-      [new Response("<!doctype html>", { status: 405 }), "failed"],
+      [new Response("<!doctype html>", { status: 405 }), "no_route"],
       [new Response("busy", { status: 503 }), "failed"],
       [new Response("<!doctype html>", { status: 200 }), "failed"],
       [json({}), "failed"],

@@ -2558,19 +2558,20 @@ export async function removeServerQueuedPrompt(
 /**
  * Withdraw unanswered removals of one row (POST /queue/{id}/keep). Once it answers, none of
  * them can take the row while it is queued; `cleared` says a removal took the row out of the queue.
- * "unsupported": the Daemon refuses it, or has no such route and answers an empty 405. "failed": anything else, to ask again.
+ * "refused": this dashboard may not change the queue. Anything else is to ask again, "no_route" too: a Daemon
+ * without the route answers 405, but so can a proxy.
  */
 export async function keepServerQueuedPrompt(
   sessionId: string,
   promptId: string,
   removals: readonly string[],
   signal?: AbortSignal,
-): Promise<{ queued: boolean; cleared: boolean } | "unsupported" | "failed"> {
+): Promise<{ queued: boolean; cleared: boolean } | "refused" | "no_route" | "failed"> {
   try {
     const init = { ...jsonInit("POST", { removals }), signal };
     const response = await fetch(`${queuePath(sessionId, promptId)}/keep`, init);
-    if (refusesQueueChange(response)) return "unsupported";
-    if (response.status === 405 && (await response.text()) === "") return "unsupported";
+    if (refusesQueueChange(response)) return "refused";
+    if (response.status === 405) return "no_route";
     if (!response.ok) return "failed";
     const { queued, cleared } = (await response.json()) as { queued?: unknown; cleared?: unknown };
     return typeof queued === "boolean" ? { queued, cleared: cleared === true } : "failed";
