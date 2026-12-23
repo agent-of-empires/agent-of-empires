@@ -1301,18 +1301,20 @@ impl<S: BroadcastSink> Drain<S> {
         redefined |= readmission.moves > moves;
         if let Some(name) = fallback {
             degraded = Some(name.clone());
-            launched = self
-                .boot_neutral(&mut config, &name, reservation.cancellation())
-                .await;
-            if !redefined && super::launch::definition_changed(&launched) {
-                launched = match Self::redefine(&mut config).await {
-                    Ok(()) => {
-                        self.boot_neutral(&mut config, &name, reservation.cancellation())
+            let cancellation = reservation.cancellation();
+            launched = match self.boot_neutral(&mut config, &name, cancellation).await {
+                Ok(booted) if !redefined && super::launch::definition_changed(&booted) => {
+                    match Self::redefine(&mut config).await {
+                        Ok(()) => self
+                            .boot_neutral(&mut config, &name, cancellation)
                             .await
+                            .unwrap_or_else(Err),
+                        Err(error) => Err(error),
                     }
-                    Err(error) => Err(error),
-                };
-            }
+                }
+                Ok(booted) => booted,
+                Err(refused) => Err(refused),
+            };
         }
         let mut client = match launched {
             Ok(client) => client,
@@ -1472,13 +1474,13 @@ impl<S: BroadcastSink> Drain<S> {
         Some((respawn_lease, inbound))
     }
 
-    /// Relaunch without the proxy that failed, under core's execution.
+    /// Relaunch without the proxy that failed, under core's execution. `Err` is a refusal.
     async fn boot_neutral(
         &self,
         config: &mut SpawnConfig,
         name: &str,
         cancellation: &tokio_util::sync::CancellationToken,
-    ) -> Result<AcpClient, AcpError> {
+    ) -> Result<Result<AcpClient, AcpError>, AcpError> {
         super::launch::boot_neutral(config, name)?;
         // The adapter runs without the plugin's proxy, so it runs core's fields.
         let (agent, profile, project) = (
@@ -1516,7 +1518,7 @@ impl<S: BroadcastSink> Drain<S> {
             &mut readmission,
         )
         .await
-        .unwrap_or_else(|error| Err(acp_error(error)))
+        .map_err(acp_error)
     }
 
     /// [`super::launch::redefine`] for a respawn, from the inputs its config kept.
@@ -5375,6 +5377,8 @@ exit 0
         Updated,
         /// The first adapter install installs zeta 2.0.0.
         UpdatedAtSetup,
+        /// The second and third adapter installs install zeta 2.0.0 and 3.0.0.
+        UpdatedTwiceAtSetup,
     }
 
     fn zeta_adapter(pin: &str) -> String {
@@ -5481,12 +5485,17 @@ exit 0
                 }
             }));
         // After `with_launcher`, which drops the installer.
-        if case == ProxyRespawn::UpdatedAtSetup {
-            let updated = std::sync::Once::new();
+        let updates = match case {
+            ProxyRespawn::UpdatedAtSetup => vec![Some("2.0.0")],
+            ProxyRespawn::UpdatedTwiceAtSetup => vec![None, Some("2.0.0"), Some("3.0.0")],
+            _ => Vec::new(),
+        };
+        if !updates.is_empty() {
+            let updates = std::sync::Mutex::new(std::collections::VecDeque::from(updates));
             sup = sup.with_adapter_installer(Arc::new(move |_| {
-                updated.call_once(|| {
-                    crate::session::test_support::install_zeta_acp_plugin(&zeta_adapter("2.0.0"));
-                });
+                if let Some(Some(pin)) = updates.lock().unwrap().pop_front() {
+                    crate::session::test_support::install_zeta_acp_plugin(&zeta_adapter(pin));
+                }
                 Box::pin(async { Ok(()) })
             }));
         }
@@ -5652,5 +5661,31 @@ exit 0
             .iter()
             .any(|title| title.ends_with("features unavailable"));
         assert!(!degraded, "{:?}", run.notices);
+    }
+
+    /// A respawn's neutral boot whose setup sees the definition change again after its one
+    /// move fails the respawn without another start.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_neutral_respawn_setup_that_exhausts_its_move_starts_nothing() {
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _unset = crate::session::test_support::EnvGuard::unset(&["AOE_ACP_ADAPTERS_DIR"]);
+        let outcomes = vec![Err(bad_proxy_hello()), Ok(())];
+        let run = respawn_runner(
+            "s-neutral-setup",
+            outcomes,
+            ProxyRespawn::UpdatedTwiceAtSetup,
+            |config| {
+                crate::session::test_support::install_zeta_acp_plugin(&zeta_adapter("1.0.0"));
+                let registry = crate::acp::AgentRegistry::with_defaults();
+                let row = registry.resolved("zeta").cloned().unwrap();
+                (config.agent_key, config.tool) = ("zeta".into(), "zeta".into());
+                (config.spec, config.proxy) = (row.spec.clone(), row.proxy.clone());
+                config.admitted = Some(Box::new(row));
+            },
+        )
+        .await;
+        assert!(!run.replacement);
+        assert_eq!(run.configs.len(), 1, "no launch after the setup");
     }
 }

@@ -458,7 +458,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                     )
                     .await
                 }
-                Err(error) => Ok(Err(error)),
+                Err(error) => Err(SupervisorError::Acp(error)),
             };
             if matches!(&booted, Ok(launched) if !restarted && definition_changed(launched)) {
                 booted = match readmission.redefine(&mut config).await {
@@ -1438,10 +1438,6 @@ pub(super) async fn fall_back_after_failure(
     readmission.redefine(config).await?;
     match set_up_current(installer, config, cancellation, publish, readmission).await? {
         AdapterSetup::Ready => {}
-        AdapterSetup::Failed(error @ AcpError::AdapterDefinitionChanged { .. }) => {
-            *launched = Err(error);
-            return Ok(None);
-        }
         // A setup that fails starts nothing, so the earlier proxy failure decides. Only a
         // takeover boots another adapter; any other neutral boot would repeat this setup.
         AdapterSetup::Failed(error) => {
@@ -1698,7 +1694,8 @@ pub(super) async fn set_up_adapter(
 const SETUP_REDEFINITIONS: usize = 1;
 
 /// [`set_up_adapter`], which on a definition change moves `config` to the current definition
-/// and sets that up instead, at most [`SETUP_REDEFINITIONS`] times. `Err` is a refusal.
+/// and sets that up instead, at most [`SETUP_REDEFINITIONS`] times. `Err` is a refusal, as is
+/// a definition that changed again: only a change the launcher detects earns another start.
 pub(super) async fn set_up_current(
     installer: Option<&super::AdapterInstaller>,
     config: &mut SpawnConfig,
@@ -1717,7 +1714,12 @@ pub(super) async fn set_up_current(
         readmission.redefine(config).await?;
         setup = set_up_adapter(installer, config, cancellation, &mut publish).await;
     }
-    Ok(setup)
+    match setup {
+        AdapterSetup::Failed(error @ AcpError::AdapterDefinitionChanged { .. }) => {
+            Err(SupervisorError::Acp(error))
+        }
+        setup => Ok(setup),
+    }
 }
 
 /// Set up the adapter `config` runs, as [`set_up_current`], then start it.
@@ -6543,5 +6545,70 @@ time.sleep(60)
             assert!(degraded_notices(&events).is_empty());
             let _ = sup.shutdown("s-setup-change").await;
         }
+    }
+
+    /// A neutral boot whose setup sees the definition change again after its one move refuses
+    /// the launch: only a change the launcher detects earns another start.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_neutral_setup_that_exhausts_its_move_refuses_the_launch() {
+        use crate::session::test_support::install_zeta_acp_plugin;
+        let version = |pin: &str| {
+            format!(
+                "[agent_integrations.acp.adapter]\nupstream_package = \"@acme/zeta\"\n\
+                 upstream_pin = \"{pin}\"\npackage_dir = \"adapter\"\n"
+            )
+        };
+        let _unset = crate::session::test_support::EnvGuard::unset(&["AOE_ACP_ADAPTERS_DIR"]);
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let (_home, _temp) = isolate_home();
+        install_zeta_acp_plugin(&version("1.0.0"));
+        // The first setup keeps 1.0.0; the neutral boot's setup and its redo each update.
+        let updates = std::sync::Mutex::new(std::collections::VecDeque::from([
+            None,
+            Some("2.0.0"),
+            Some("3.0.0"),
+        ]));
+        let installer: super::super::AdapterInstaller = Arc::new(move |_| {
+            if let Some(Some(pin)) = updates.lock().unwrap().pop_front() {
+                install_zeta_acp_plugin(&version(pin));
+            }
+            Box::pin(async { Ok(()) })
+        });
+        let launches: Arc<std::sync::Mutex<Vec<bool>>> = Default::default();
+        let (seen, control) = (launches.clone(), Arc::new(FakeProcessControl::default()));
+        let failed = control.clone();
+        let launcher: super::super::Launcher =
+            Arc::new(move |config: SpawnConfig, id: AcpSessionId| {
+                seen.lock().unwrap().push(config.proxy.is_some());
+                let lease = config.launch_lease.as_ref().unwrap();
+                lease.record_scope(worker_registry::ScopeOwnership::Unscoped);
+                assert!(lease.record_runner(attested_test_identity(4401, config.generation)));
+                save_attested_test_record(&id.0, 4401, config.generation);
+                failed.alive(4401);
+                Box::pin(async { Err(bad_hello()) })
+            });
+        let (sink, _store, _rx, _store_tmp) = channel_sink();
+        let sup = Supervisor::new(sink)
+            .with_process_control(control)
+            .with_launcher(launcher)
+            .with_adapter_installer(installer);
+        let mut request = spawn_request("s-neutral-setup");
+        (request.agent, request.tool) = ("zeta".into(), "zeta".into());
+        let explicit = crate::process::worker_registry::ResumeAuthority::Explicit;
+        let result = sup.spawn(request, explicit).await;
+        let changed = matches!(
+            result,
+            Err(SupervisorError::Acp(
+                AcpError::AdapterDefinitionChanged { .. }
+            ))
+        );
+        assert!(changed, "{result:?}");
+        assert_eq!(
+            *launches.lock().unwrap(),
+            [true],
+            "no launch after the setup"
+        );
+        let _ = sup.shutdown("s-neutral-setup").await;
     }
 }
