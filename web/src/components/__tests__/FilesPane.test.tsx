@@ -235,10 +235,17 @@ describe("FilesPane", () => {
 
   it("distinguishes a failed fetch from an empty project, and retries", async () => {
     vi.mocked(api.listSessionDir).mockResolvedValueOnce(null).mockResolvedValueOnce(listing([]));
+    vi.mocked(globalThis.fetch).mockResolvedValueOnce(new Response(null, { status: 500 }));
     render(<FilesPane sessionId="s3" onOpenFile={vi.fn()} />);
 
     // Must not read as "this session has no files".
     fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
     expect(await screen.findByText("No files in this session")).toBeTruthy();
+
+    // Nor a failed project index as no match in the folders not opened yet.
+    fireEvent.change(screen.getByRole("textbox", { name: "Filter files" }), { target: { value: "guide" } });
+    expect(screen.getByText("Could not search unopened folders")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByRole("button", { name: "docs/guide.md" })).toBeTruthy();
   });
 });

@@ -35,7 +35,10 @@ export function useFilesIndex(sessionId: string): {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(false);
   const [attempt, setAttempt] = useState(0);
-  const reload = useCallback(() => setAttempt((n) => n + 1), []);
+  const reload = useCallback(() => {
+    setAttempt((n) => n + 1);
+    setLoading(true);
+  }, []);
   const [trackedSessionId, setTrackedSessionId] = useState(sessionId);
   if (sessionId !== trackedSessionId) {
     setTrackedSessionId(sessionId);

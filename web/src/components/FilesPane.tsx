@@ -429,10 +429,20 @@ function ProjectTree({
         Some folders list only their first 5,000 entries
       </div>
     );
+    // Unopened folders are searched only through the index, so a failed index is not "no matches".
+    const indexNote = query && index.error && !index.loading && (
+      <div className={`${ROW} text-status-error-text`} style={indent(0)}>
+        <span>Could not search unopened folders</span>
+        <button type="button" onClick={index.reload} className={BUTTON_GHOST_SM}>
+          Retry
+        </button>
+      </div>
+    );
     if (shown.length === 0 && !editing) {
       return (
         <Centered className="h-full flex-col text-text-secondary">
-          {query ? "No matching files" : "No files in this session"}
+          {!query ? "No files in this session" : index.loading ? "Searching..." : "No matching files"}
+          {indexNote}
           {capNote}
         </Centered>
       );
@@ -453,6 +463,7 @@ function ProjectTree({
             Showing the first {MAX_MATCHES} of {matches.length.toLocaleString()} matches
           </div>
         )}
+        {indexNote}
         {capNote}
       </>
     );
