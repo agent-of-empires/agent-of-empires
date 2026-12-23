@@ -104,9 +104,8 @@ content. It is denser and quieter than the marketing site.
 - Use semantic theme tokens such as `bg-surface-900`,
   `text-status-running`, and `border-surface-700`.
 - Each status colour means one thing. `waiting` is a Session that needs you:
-  its glyph, "Needs you", the needs-you bar, a group's count while one waits,
-  and Allow on desktop. `unread` is unseen work and the needs-you counts
-  otherwise. `running` is work in progress, `warning` a plain warning and
+  its glyph, "Needs you", the needs-you bar and a group's count while one
+  waits. `unread` is unseen work and the needs-you counts otherwise. `running` is work in progress, `warning` a plain warning and
   `error` an error. The accent is the main action, never a state.
   `statusWaitingUses.test.ts` keeps `status-waiting` to its uses.
 - Primary and secondary text meet WCAG AAA (7:1) against every surface they

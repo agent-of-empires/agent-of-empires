@@ -53,17 +53,32 @@ const SESSIONS = [
 
 const rgb = (hex: string) => `rgb(${[1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16)).join(", ")})`;
 
-/** The element's text colour and its contrast on its own background. */
+/** The element's text colour, and its contrast on its background laid over the ones behind it down to an opaque one. */
 const ink = (el: Locator) =>
   el.evaluate((node) => {
-    const parse = (c: string) => c.match(/\d+/g)!.slice(0, 3).map(Number);
+    // A canvas reads any CSS colour, tints in oklab included, and composites the layers as the page does.
+    const ctx = document.createElement("canvas").getContext("2d", { willReadFrequently: true })!;
+    const paint = (colours: string[]) => {
+      ctx.clearRect(0, 0, 1, 1);
+      for (const c of colours) {
+        ctx.fillStyle = c;
+        ctx.fillRect(0, 0, 1, 1);
+      }
+      return Array.from(ctx.getImageData(0, 0, 1, 1).data);
+    };
+    const layers: string[] = [];
+    for (let n: Element | null = node; n; n = n.parentElement) {
+      const bg = getComputedStyle(n).backgroundColor;
+      layers.unshift(bg);
+      if (paint([bg])[3] === 255) break;
+    }
     const lum = (c: number[]) => {
       const [r, g, b] = c.map((v) => (v / 255 <= 0.03928 ? v / 255 / 12.92 : ((v / 255 + 0.055) / 1.055) ** 2.4));
       return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!;
     };
-    const style = getComputedStyle(node);
-    const [a, b] = [lum(parse(style.color)), lum(parse(style.backgroundColor))];
-    return { color: style.color, contrast: (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05) };
+    const color = getComputedStyle(node).color;
+    const [a, b] = [lum(paint([color]).slice(0, 3)), lum(paint(layers).slice(0, 3))];
+    return { color, contrast: (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05) };
   });
 
 for (const [name, theme] of Object.entries(THEMES)) {
@@ -95,6 +110,7 @@ for (const [name, theme] of Object.entries(THEMES)) {
     await expect(count("shop")).toHaveCSS("color", rgb(vars["--color-status-waiting"]));
     await expect(count("shop")).toContainText("2 need you · 1 waiting");
     await expect(count("docs")).toHaveCSS("color", rgb(vars["--color-status-unread-text"]));
+    expect((await ink(count("docs"))).contrast).toBeGreaterThanOrEqual(4.5);
     await expect(header("ops").getByTestId("sidebar-group-error-badge")).toHaveCSS(
       "background-color",
       rgb(vars["--color-status-error"]),
@@ -107,6 +123,7 @@ for (const [name, theme] of Object.entries(THEMES)) {
       await page.setViewportSize({ width: 1280, height: 800 });
       await serve(page);
       await page.goto("/");
+      await expect(page.locator("html")).toHaveAttribute("data-theme", name);
       await expectGroupCounts(page);
 
       await page.getByRole("button", { name: "Toggle sidebar" }).click();
@@ -124,6 +141,7 @@ for (const [name, theme] of Object.entries(THEMES)) {
       test("☰'s badge in the unread colour, and the group counts in the drawer", async ({ page }) => {
         await serve(page);
         await page.goto("/");
+        await expect(page.locator("html")).toHaveAttribute("data-theme", name);
         const menu = page.getByTestId("topbar-menu");
         await expect(menu).toHaveAccessibleName("Show sessions, 4 need you");
         const badge = menu.locator("span[aria-hidden]").filter({ hasText: "4" });
