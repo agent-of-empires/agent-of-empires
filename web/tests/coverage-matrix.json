@@ -1655,7 +1655,10 @@
       "id": "settings.schema-renderer",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/components/settings/__tests__/SchemaSection.test.tsx"],
+      "specs": [
+        "src/components/settings/__tests__/SchemaSection.test.tsx",
+        "src/components/settings/__tests__/ChoiceField.test.tsx"
+      ],
       "components": [
         "web/src/components/settings/SchemaSection.tsx",
         "web/src/components/SettingsView.tsx",
@@ -6490,8 +6493,13 @@
       "id": "acp.story.queue-delete-message",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/hooks/useAcpSession.test.ts"],
-      "components": ["web/src/components/acp/StructuredView.tsx"]
+      "specs": ["src/hooks/useAcpSession.test.ts", "src/lib/api.test.ts"],
+      "components": [
+        "web/src/components/acp/StructuredView.tsx",
+        "web/src/hooks/useAcpSession.ts",
+        "web/src/lib/api.ts"
+      ],
+      "notes": "Only the Daemon's own 204, 404 text or error code answers a removal, not a sign-in page or a proxy's error. A removal with no answer by its deadline holds edits of its row until its own late answer or the Daemon's keep settles it: keep withdraws the DELETE, so an edit made afterwards is safe. Against a Daemon without keep, the hold ends when every DELETE has answered; one that ended without an answer keeps it, since it may still run. The removal that follows a late POST is never withdrawn; it is sent again under the same token until one takes the row or all have failed with an answer. A refusal ends the retries, but not the hold while an earlier one has no answer. When the row is gone, keep says whether it was removed or delivered. Later sends wait 30 seconds at most, after which its own send reports an uncertain outcome."
     },
     {
       "id": "acp.story.queue-clear-reconcile",
@@ -7107,18 +7115,6 @@
       "components": ["web/src/components/acp/StructuredView.tsx", "web/src/components/acp/SessionBanners.tsx"]
     },
     {
-      "id": "onboarding.settings-tab-intros",
-      "kind": "vitest",
-      "risk": "low",
-      "specs": ["src/lib/__tests__/webUiSync.test.ts"],
-      "components": [
-        "web/src/components/settings/SettingsIntro.tsx",
-        "web/src/components/SettingsView.tsx",
-        "web/src/lib/settingsIntros.ts",
-        "web/src/lib/webUiSync.ts"
-      ]
-    },
-    {
       "id": "onboarding.first-run",
       "kind": "mocked-playwright",
       "risk": "medium",
@@ -7487,7 +7483,7 @@
         "web/src/components/settings/SettingsHeader.tsx",
         "web/src/lib/surfaces.ts"
       ],
-      "notes": "A Settings page other than Skills starts beside the nav with no panel around it, one column up to 760px at every width. Each section is a heading (14px from md up, the uppercase caption on a phone), an optional 13px line under it, then one card of rows (Layout's Diff rows too); a row with a one-line summary is about 60px with a mouse, and its hover tint runs to the card's edges. When most open rows of a section need a restart the heading carries one Needs restart, the rows that need it leave it off and are described by the heading's tag, and the rest say Applies now (Server defaults' plugin row); a section where fewer do keeps it per row, and folded rows keep their own. At 1440px and wider a titled section is two columns 920px wide, a 240px heading column and 640px rows with a 40px gap; untitled content (rows and standalone cards such as Default profile and This device) keeps 760px. The custom pages follow the same rule: Security's one card has no caption repeating the title; Devices & passkeys, City Hall, Suggestions (Sources, each provider's Kinds and source settings) and each plugin's settings on Plugins are titled sections with their rows, states and buttons in one card; Suggestions' first three rows are one untitled card and its Advanced is the folded card the schema pages use, closed by default, holding the same rows. Across 768px, focus on the Back that closes Settings moves to the other layout's Back both ways, and focus on nothing is left alone. #7044, #7314."
+      "notes": "A Settings page other than Skills starts beside the nav with no panel around it, one column up to 760px, with one line under its title saying what it is for. Each section is a heading (14px from md up, the uppercase caption on a phone), an optional 13px line under it, then one card of rows (Layout's Diff rows too); a row with a one-line summary is about 60px with a mouse, and its hover tint runs to the card's edges. When most open rows of a section need a restart the heading carries one Needs restart, the rows that need it leave it off and are described by the heading's tag, and the rest say Applies now (Server defaults' plugin row); a section where fewer do keeps it per row, and folded rows keep their own. A row drops a tag its heading or page already says (Structured view only under a Structured view heading, Terminal app only in the Terminal app section, Web dashboard only on an all-dashboard page). At 1440px and wider a titled section is two columns 920px wide, a 240px heading column and 640px rows with a 40px gap; untitled content keeps 760px. A sweep over every page captures it at 1280, 1440 and 390 and finds every card ending at one right edge (Logs, MCP servers, Plugins, Skills, Speech and Suggestions excepted). The custom pages follow the same rule: Security's one card has no caption repeating the title; Devices & passkeys, City Hall, Suggestions (Sources, each provider's Kinds and source settings) and each plugin's settings on Plugins are titled sections with their rows, states and buttons in one card; Suggestions' first three rows are one untitled card and its Advanced is the folded card the schema pages use, closed by default, holding the same rows. Across 768px, focus on the Back that closes Settings moves to the other layout's Back both ways, and focus on nothing is left alone. #7044, #7314, #7683."
     },
     {
       "id": "settings.row-key-reveal",
@@ -7666,7 +7662,7 @@
         "src/components/settings/__tests__/settingsRoutes.test.ts"
       ],
       "components": ["web/src/components/SettingsView.tsx", "web/src/components/settings/settingsRoutes.ts"],
-      "notes": "A Settings page that opts in (everyProfile on its route; only Theme so far) shows a dashed Every Profile chip with '<Page> can't be customized per Profile.' in place of the Profile picker while every field it shows is global-only, and the picker otherwise; a page that hasn't opted in never shows the chip; CityHall shows neither (table in settingsRoutes.test.ts). Theme also shows its intro line. Layout renders the Layout fields of any section, so theme.idle_decay_minutes (web_tab layout, Terminal app only) shows and saves to the selected Profile there, and Theme no longer shows it or the picker."
+      "notes": "A Settings page that shows fields, none of which can differ per Profile, shows a dashed Same for every Profile chip with '<Page> can't be customized per Profile.' in place of the Profile picker, and the picker otherwise; a page with no schema fields, and Plugins, never shows the chip; CityHall shows neither (table in settingsRoutes.test.ts). Every page shows its intro line. Layout renders the Layout fields of any section, so theme.idle_decay_minutes (web_tab layout, Terminal app only) shows and saves to the selected Profile there, and Theme no longer shows it or the picker."
     },
     {
       "id": "acp.voice-mode",

@@ -281,7 +281,7 @@ approval_class = "interactive"
 - `compat` holds `expected_agent_name` (the `agentInfo.name` the adapter must report), `min_version` (the lowest accepted semver version), and `capability_min_versions`, a map from a capability name to the lowest version that offers it. `steering` is the only accepted key: it floors the adapter's `_session/steering` support, and any other key is refused. An adapter outside the compat is an invalid hello. Without a `compat` table, the host's built-in checks for the adapter command still apply, and a table replaces them.
 - `profile.modes` lists adapter mode ids, each unique, with an `approval_class` of `interactive`, `guarded` or `unattended`. `yolo`, `bypassPermissions`, `acceptEdits` and `agent-full-access` stay unattended even when declared `interactive` or `guarded`; any other mode follows its declared class. A request that omits the mode is classified as the riskiest class the plugin declares, after those floors, because the adapter then starts in a mode of its own choosing. A plugin on an agent the host has not reviewed that declares only interactive modes is still treated as unattended on omission, so such an agent needs an explicit `mode_id` or a declared `initial_mode` to run interactively.
 - `profile.initial_mode` (API 60) names a declared mode id. When a plugin's `session.create` omits `mode_id`, the session is created in it, so it is applied at start and on reset and re-asserted before each plugin turn; a turn fails unless the adapter confirms it. Sessions created from the TUI or web are unaffected. An omitted `mode_id` is classified as that mode's class, after the same floors, instead of the riskiest declared class.
-- `failure_policy` is `neutral_boot` (start the session on the neutral bundled boot) or `refuse` (fail the session) for when the proxy or adapter cannot start or fails its hello. It applies to failures during startup only; when the host cannot find the adapter before the session is created and no preparation hook applies, the session is refused regardless of this setting.
+- `failure_policy` is `neutral_boot` (start the session on the neutral bundled boot) or `refuse` (fail the session) for when the proxy or adapter cannot start or fails its hello. It applies to failures during startup only; when the host cannot find the adapter before the session is created and no preparation hook applies, the session is refused regardless of this setting. A takeover with `refuse` whose approval is void because a file it runs changed also refuses its sessions until it is approved again, instead of leaving them to the bundled agent.
 
 A plugin that claims the same id, alias or tool as another plugin loses both, and a built-in id or alias always wins. The exception is a takeover: an `acp` table on a bundled fallback tool, such as `claude`, replaces that tool's built-in ACP agents, and only a plugin in the reserved `aoe.*` or `agent-of-empires.*` namespace may do it. A takeover's `acp.id` must equal the tool name, because sessions, profiles and pins key on the built-in id; any other id is ignored with a warning. For any other built-in tool name the table is ignored with a warning.
 
@@ -443,7 +443,7 @@ A dotted, lowercase ASCII identifier such as `dev.example.review-helper`. Each d
 
 ## Capabilities
 
-Capabilities gate plugin resource access and host interactions. They are prompted once at install and pinned to the manifest hash, so an update that widens them must be re-approved. Declare only the capabilities the plugin uses; static contributions (commands, keybinds, themes, ui, status) need none.
+Capabilities gate plugin resource access and host interactions. They are prompted once at install and pinned to the manifest and [the files it runs](plugins.md), so an update that widens them must be re-approved. Declare only the capabilities the plugin uses; static contributions (commands, keybinds, themes, ui, status) need none.
 
 | Capability | Grants |
 |---|---|
@@ -760,7 +760,7 @@ Status notifications follow canonical row adoption. Rejected or stale operations
 
 ### `[hooks.mcp_rewrite]` (`api_version >= 24`)
 
-Lets a worker rewrite the MCP servers AoE forwards to a session's agent. Requires the `mcp.rewrite` capability and a `[runtime]` worker. The hook runs only while the plugin is active: enabled, loaded, and with a grant covering the current manifest hash. While it is inactive (disabled, failed to load, or awaiting re-approval after an update changed its manifest) no hook runs and sandboxes get the full resolved set.
+Lets a worker rewrite the MCP servers AoE forwards to a session's agent. Requires the `mcp.rewrite` capability and a `[runtime]` worker. The hook runs only while the plugin is active: enabled, loaded, and with a grant covering the current manifest and the files it runs. While it is inactive (disabled, failed to load, or awaiting re-approval after its manifest changed) no hook runs and sandboxes get the full resolved set. If only a file it runs changed, sandboxes get no servers until the plugin is updated or approved again.
 
 ```toml
 [hooks.mcp_rewrite]
@@ -1260,7 +1260,7 @@ Do this when `context` has `webLinks: true`. An older host omits the field and b
 
 #### Web images
 
-A page with `web_images = true` (`api_version >= 64`) may load images from any `https:` address while its plugin is featured: the installed files are a release that this aoe pins. A pinned release that does not ask gets none, since it was reviewed without them. Neither does a page whose entry or `files` folder is in the build output `.aoe-build` or a `.git` folder, in any case, which the pin does not cover. `context` then has `webImages: true`. A page file changed in place loses this until aoe loads its plugins again. Without it, also for a development install, such an image is refused, so show a link or its text instead.
+A page with `web_images = true` (`api_version >= 64`) may load images from any `https:` address while its plugin is featured: the installed files are a release that this aoe pins. The automatic pin PR for a release that asks waits for a review in aoe's repository. A pinned release that does not ask gets none. Neither does a page whose entry or `files` folder is in the build output `.aoe-build` or a `.git` folder, in any case, which the pin does not cover. `context` then has `webImages: true`. A page file changed in place loses this until aoe loads its plugins again. Without it, also for a development install, such an image is refused, so show a link or its text instead.
 
 The image's server learns the viewer's IP address and when they looked; it gets no `Referer`. So an image in someone else's text tells its author when it was viewed: whether to load those unasked is the plugin's decision. Never put session data in an address.
 
@@ -1664,6 +1664,8 @@ platforms = ["linux", "macos"]
 | `build` | array | no | Ordered build steps, run once at install or update inside the plugin directory, in the user's interactive shell. |
 
 Build into `.aoe-build/` (the host's build-output directory); the host excludes it from the plugin tree hash, so a venv, `node_modules`, or `target/` there does not break integrity verification.
+
+A grant covers the bytes of every file that `command` names by a path relative to the plugin's folder, arguments included, as they were after the build. For a link that leaves the plugin's folder, such as a venv's Python, it covers where the link points, not the bytes there. Do not let the worker write to a file its own command names: the plugin would need approval again.
 
 #### Build step
 

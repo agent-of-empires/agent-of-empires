@@ -166,7 +166,6 @@ import {
   type PanelDefaults,
 } from "./lib/panelDefaults";
 import { MobileKeyBarContext, parseMobileKeyBar, type MobileKeyBar } from "./lib/mobileKeyBar";
-import { settleSettingsIntrosReadOnly } from "./lib/settingsIntros";
 import { latestSession } from "./lib/sidebarSort";
 import { onSettingsChanged } from "./lib/settingsEvents";
 import { parseSidebarCountsShown, SidebarCountsShownContext } from "./lib/sidebarCounts";
@@ -1497,7 +1496,6 @@ function AppContent({
         setServerAbout(about);
         setServedProfileReady(true);
         setServedProfileCheck(null);
-        settleSettingsIntrosReadOnly(about.read_only);
       },
       settled: () => {
         setServerAboutLoaded(true);
@@ -1537,8 +1535,6 @@ function AppContent({
           if (!about || stopped()) return;
           setServerAbout(about);
           setServedProfileReady(true);
-          // Settings intro choices made before this answer was in wait to learn where they go.
-          settleSettingsIntrosReadOnly(about.read_only);
           // Read-only servers can't persist an opt-in choice, so skip the ping.
           if (!about.read_only) reportTelemetrySeen("web");
         })

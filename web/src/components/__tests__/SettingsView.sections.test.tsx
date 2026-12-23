@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
-// Every schema page: each block is a titled section, and Advanced and Terminal app come once each, last.
+// Every schema page: each block is a titled section, nothing is a checkbox, and Advanced and Terminal app come once
+// each, last.
 import { describe, expect, it, vi } from "vitest";
 import { render, screen } from "@testing-library/react";
 import { SettingsView } from "../SettingsView";
@@ -47,6 +48,7 @@ describe("Settings sections", () => {
     const folds = titles.filter((t) => t === "Advanced" || t === "Terminal app");
     expect(folds).toEqual(["Advanced", "Terminal app"]);
     expect(titles.slice(-2)).toEqual(folds);
+    expect(page.querySelectorAll("input[type=checkbox]")).toHaveLength(0);
   });
 
   it("puts the Logs folds above its log output, which isn't a setting", async () => {

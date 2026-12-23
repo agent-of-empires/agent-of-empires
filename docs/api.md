@@ -502,7 +502,7 @@ disclosures and fingerprints remain required, including update source notices.
 Generic preview failures return `502` with `AoE-Error-Code: preview_failed`.
 A reserved-namespace candidate the featured index will not vouch for names its
 reason instead, all `502`: `plugin_reserved_namespace` (the id is not in the
-index), `plugin_version_unpinned` (the version has no vetted tree in this build)
+index), `plugin_version_unpinned` (this build's index does not pin the version)
 and `plugin_tree_hash_mismatch` (the version is pinned at a different tree).
 While plugin changes are fenced for recovery, a preview returns `502` with
 `AoE-Error-Code: plugin_recovery_required`.
@@ -2058,6 +2058,24 @@ row reappears with `"held": true`.
 Remove held rows with `DELETE /api/sessions/{id}/queue/{promptId}` to let
 following prompts drain. An ID whose delivery is still unconfirmed replays
 as `delivery_unknown` after removal.
+
+A removal that gets no answer can be withdrawn. Name it with
+`?removal=<token>` (1 to 64 bytes) on the `DELETE`, then send
+`POST /api/sessions/{id}/queue/{promptId}/keep` with `{"removals": [token, ...]}`
+(1 to 16 tokens). A count or length outside these limits answers `422` on either
+route and changes nothing. Once `keep` answers `200` with `{"queued": bool, "cleared": bool}`,
+none of those removals can take the row while it is queued: one that arrives
+later answers `409` with `AoE-Error-Code: queue_removal_withdrawn`. A row takes at
+most 1,024 withdrawn tokens; more answer `503` with `outcome_unconfirmed` and change
+nothing. `queued` says whether the row is in
+the queue at that point; `cleared` says it is not because a removal cleared it.
+A prompt the Daemon has no record of is removed too, since its enqueue may still
+arrive, and counts as `cleared`. With both `false`, the row left the queue
+another way, such as delivery.
+A repeated `DELETE` whose token already removed its row answers `204` again and
+changes nothing. Beside the withdrawn tokens of queued rows, the Daemon remembers
+the last 4,096 tokens across Sessions. All are in memory until it restarts, each
+for the Session it was sent to.
 
 A queue replay returns `200` with the current row or with its ID and one of
 `delivered: true`, `cleared: true`, or `delivery_unknown: true`.

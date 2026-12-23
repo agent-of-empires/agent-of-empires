@@ -22,7 +22,7 @@ interface Props {
   onToggle: (enabled: boolean) => void;
   onCheckUpdate: () => void;
   onUpdate: () => void;
-  onUninstall: () => void;
+  onUninstall: (opener: HTMLElement) => void;
   onOpenDetail: () => void;
 }
 
@@ -77,7 +77,8 @@ export function PluginPage({
       {plugin.needs_reapproval && (
         <Notice tone="warning" title="Needs your approval before it runs">
           <p>
-            In a terminal, run <code>aoe plugin update {plugin.id}</code>. It lists what {plugin.name} can do and asks.
+            In a terminal, run <code>aoe plugin update {plugin.id}</code>. It lists what {plugin.name} can do and asks,
+            then reinstalls it from its source.
           </p>
         </Notice>
       )}
@@ -143,7 +144,7 @@ export function PluginPage({
           <button
             type="button"
             className={BUTTON_DANGER_GHOST_SM}
-            onClick={onUninstall}
+            onClick={(e) => onUninstall(e.currentTarget)}
             data-testid={`plugin-uninstall-${plugin.id}`}
           >
             Uninstall {plugin.name}
