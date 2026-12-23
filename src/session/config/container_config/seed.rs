@@ -496,28 +496,26 @@ pub(super) struct HomeRewrite<'a> {
     pub(super) credential: Option<&'a str>,
 }
 
-/// A [`HomeRewrite`] of the entry copied to `relative` in the mount, whose
-/// canonical source root is `root`.
+/// A [`HomeRewrite`] of the entry copied to `relative` in the mount.
 #[derive(Clone, Copy)]
 struct Rewrite<'a> {
     home: &'a HomeRewrite<'a>,
-    root: &'a Path,
     relative: &'a Path,
 }
 
 impl Rewrite<'_> {
-    /// The rewritten bytes of `file`, read from `canonical` and copied to
-    /// `relative`, when that path is declared, is not the credential file, is
-    /// reached through no link, and holds UTF-8 JSON that stays within
-    /// [`STORE_FILE_READ_MAX`]. `None` copies `file` unchanged, rewound.
-    fn bytes(&self, relative: &Path, canonical: &Path, file: &mut File) -> Result<Option<Vec<u8>>> {
+    /// The rewritten bytes of `file`, copied to `relative`, when that path is
+    /// declared, is not the credential file, and holds UTF-8 JSON that stays
+    /// within [`STORE_FILE_READ_MAX`]. A linked source is fine: only the copy
+    /// is rewritten. `None` copies `file` unchanged, rewound.
+    fn bytes(&self, relative: &Path, file: &mut File) -> Result<Option<Vec<u8>>> {
         let declared = self
             .home
             .paths
             .files
             .iter()
             .any(|declared| Path::new(declared) == relative);
-        if !declared || canonical != self.root.join(relative) {
+        if !declared {
             return Ok(None);
         }
         if self.home.credential.is_some_and(|name| {
@@ -540,6 +538,7 @@ impl Rewrite<'_> {
             return Ok(None);
         }
         let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            tracing::debug!(target: "session.profile", file = %relative.display(), "Not rewriting home paths: file is not JSON");
             return Ok(None);
         };
         let host_home = self.home.host_home.to_string_lossy();
@@ -573,7 +572,7 @@ fn publish_source_file(
     }
     let permissions = file.metadata()?.permissions();
     if let Some(rewrite) = rewrite {
-        if let Some(bytes) = rewrite.bytes(rewrite.relative, &canonical, &mut file)? {
+        if let Some(bytes) = rewrite.bytes(rewrite.relative, &mut file)? {
             let mut bytes = bytes.as_slice();
             return publish_guarded_file(
                 &mut bytes,
@@ -623,11 +622,9 @@ pub(super) fn sync_agent_config(
     boundary: &NativeStateBoundary,
     rewrite: Option<&HomeRewrite<'_>>,
 ) -> Result<()> {
-    let root = rewrite.and_then(|_| fs::canonicalize(host_dir).ok());
     let rewrite_at = |relative| {
         Some(Rewrite {
             home: rewrite?,
-            root: root.as_deref()?,
             relative,
         })
     };
@@ -1200,7 +1197,6 @@ impl ResourceCopy<'_> {
         &self,
         destination: &AnchoredDir,
         leaf: &Path,
-        canonical: &Path,
         file: &mut File,
     ) -> Result<Option<Vec<u8>>> {
         let Some((rewrite, stage)) = &self.rewrite else {
@@ -1210,7 +1206,7 @@ impl ResourceCopy<'_> {
         let Ok(within) = staged.strip_prefix(stage) else {
             return Ok(None);
         };
-        rewrite.bytes(&rewrite.relative.join(within), canonical, file)
+        rewrite.bytes(&rewrite.relative.join(within), file)
     }
 
     fn entries(
@@ -1255,7 +1251,7 @@ impl ResourceCopy<'_> {
                     if self.guard.record_file(&canonical, &file)? {
                         let permissions = file.metadata()?.permissions();
                         let leaf = Path::new(&name);
-                        match self.rewritten(destination, leaf, &canonical, &mut file)? {
+                        match self.rewritten(destination, leaf, &mut file)? {
                             Some(bytes) => {
                                 destination.stage_file(leaf, &mut bytes.as_slice(), permissions)?
                             }
@@ -2230,13 +2226,22 @@ mod tests {
             serde_json::json!({ "installPath": path, "installLocation": "/h/al-other/x" })
                 .to_string()
         };
-        let declared = ["own.json", "secret.json", "linked.json", "big.json"];
+        let declared = [
+            "own.json",
+            "secret.json",
+            "linked.json",
+            "big.json",
+            "dir/in.json",
+        ];
         for name in &declared[..2] {
             fs::write(host.join("plugins").join(name), body("/h/al/.claude/x")).unwrap();
         }
         fs::write(host.join("plugins/sub/target.json"), body("/h/al/x")).unwrap();
         fs::write(host.join("top.json"), body("/h/al")).unwrap();
         std::os::unix::fs::symlink("sub/target.json", host.join("plugins/linked.json")).unwrap();
+        fs::create_dir_all(host.join("dotfiles/dir")).unwrap();
+        fs::write(host.join("dotfiles/dir/in.json"), body("/h/al/d")).unwrap();
+        std::os::unix::fs::symlink("../dotfiles/dir", host.join("plugins/dir")).unwrap();
         let big = body(&format!(
             "/h/al/{}",
             "x".repeat(STORE_FILE_READ_MAX as usize)
@@ -2279,7 +2284,10 @@ mod tests {
         assert_eq!(own["installPath"], "/root/.claude/x");
         assert_eq!(own["installLocation"], "/h/al-other/x");
         assert_eq!(read("secret.json"), body("/h/al/.claude/x"));
-        assert_eq!(read("linked.json"), body("/h/al/x"));
+        let rewritten =
+            |name: &str| -> serde_json::Value { serde_json::from_str(&read(name)).unwrap() };
+        assert_eq!(rewritten("linked.json")["installPath"], "/root/x");
+        assert_eq!(rewritten("dir/in.json")["installPath"], "/root/d");
         assert_eq!(read("big.json"), big);
         let top: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(store.join("top.json")).unwrap()).unwrap();
