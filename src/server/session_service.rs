@@ -6679,7 +6679,7 @@ mod tests {
                         sent,
                         Err(crate::server::api::sessions::SendKeysError::InputLineBusy)
                     ),
-                    "{case}: {}",
+                    "{case}: {sent:?}: {}",
                     screen(&pinned)
                 );
                 assert!(
@@ -6944,7 +6944,7 @@ mod tests {
                 refused,
                 Some(crate::server::api::sessions::SendKeysError::InputLineBusy)
             ),
-            "{}",
+            "{refused:?}: {}",
             pane_text(&pane)
         );
         let screen = crate::tmux::utils::strip_ansi(&pane_text(&pane));
