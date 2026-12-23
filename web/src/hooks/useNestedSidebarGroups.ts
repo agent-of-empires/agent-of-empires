@@ -2,7 +2,7 @@ import { useCallback, useMemo } from "react";
 import type { RepoGroup, Workspace } from "../lib/types";
 import { buildNestedSidebarGroups, type NestedSidebarGroup, type PathOrder } from "../lib/sidebarGroups";
 import { useIdleDecayWindowMs } from "../lib/idleDecay";
-import { movedPath } from "../lib/groupRename";
+import { movedPath, type GroupFlagMove } from "../lib/groupRename";
 import { useCollapsedKeys } from "./useCollapsedKeys";
 
 // Encode both halves so a `::` in a path cannot collide two pairs.
@@ -17,7 +17,7 @@ export function useNestedSidebarGroups(
   groups: NestedSidebarGroup[];
   toggleSubgroupCollapsed: (repoId: string, groupPath: string) => void;
   /** Keeps a renamed Group's collapsed flags under every Repository, and its descendants'. */
-  moveSubgroupCollapsed: (from: string, to: string) => void;
+  moveSubgroupCollapsed: (from: string, to: string, flags?: GroupFlagMove) => void;
 } {
   const idleDecayWindowMs = useIdleDecayWindowMs();
   const { isCollapsed, toggle, moveKeys } = useCollapsedKeys("aoe-nested-group-collapsed-");
@@ -39,12 +39,17 @@ export function useNestedSidebarGroups(
   );
 
   const moveSubgroupCollapsed = useCallback(
-    (from: string, to: string) =>
-      moveKeys((key) => {
+    (from: string, to: string, flags?: GroupFlagMove) => {
+      const move = (key: string, a: string, b: string) => {
         const [repo, path] = key.split("::");
-        const moved = path === undefined ? null : movedPath(decodeURIComponent(path), from, to);
+        const moved = path === undefined ? null : movedPath(decodeURIComponent(path), a, b);
         return moved === null ? null : `${repo}::${encodeURIComponent(moved)}`;
-      }),
+      };
+      moveKeys((key) => move(key, from, to), {
+        keepOld: flags?.keepOld,
+        stale: flags?.clearNew === false ? undefined : (key) => move(key, to, to) !== null,
+      });
+    },
     [moveKeys],
   );
 

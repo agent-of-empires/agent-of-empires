@@ -39,6 +39,7 @@ import {
 import type { PathOrder } from "../../lib/sidebarGroups";
 import type { ProjectInfo, Workspace } from "../../lib/types";
 import type { SharedRead } from "../useSessions";
+import type { GroupFlagMove } from "../../lib/groupRename";
 import { useNestedSidebarGroups } from "../useNestedSidebarGroups";
 import { isSyntheticGroup, useRepoGroups } from "../useRepoGroups";
 import { useSessionGroups } from "../useSessionGroups";
@@ -261,9 +262,9 @@ export function useSidebarModel({
   const { moveGroupCollapsed: moveFlat } = session;
   const { moveSubgroupCollapsed: moveNested } = nested;
   const moveGroupCollapsed = useCallback(
-    (from: string, to: string) => {
-      moveFlat(from, to);
-      moveNested(from, to);
+    (from: string, to: string, flags?: GroupFlagMove) => {
+      moveFlat(from, to, flags);
+      moveNested(from, to, flags);
     },
     [moveFlat, moveNested],
   );

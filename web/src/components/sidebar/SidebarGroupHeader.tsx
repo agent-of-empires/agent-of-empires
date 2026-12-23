@@ -1,4 +1,4 @@
-import { memo, useId, useRef, useState } from "react";
+import { memo, useEffect, useId, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { Folder } from "lucide-react";
 import { archivableSessions, type SidebarGroup, type SidebarWorkspaceView } from "../../lib/sidebarGroups";
@@ -55,6 +55,9 @@ interface Props {
   rowsId: string;
 }
 
+// A renamed Group's header mounts under its new path after the refresh; it takes focus if the old one had it.
+let focusOnMount: string | null = null;
+
 export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props) {
   const { group, hasActiveChild, onClick, onNewSession, offline, dragHandle, rowsId } = props;
   const pluginAttention = usePluginAttention();
@@ -72,6 +75,13 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
   const openedAtRef = useRef(0);
   // While renaming, the field stands in for the header button.
   const [renaming, setRenaming] = useState(false);
+  // Offline or read-only takes Rename away; the header comes back rather than the field.
+  if (renaming && !props.onRename) setRenaming(false);
+  useEffect(() => {
+    if (!group.groupPath || focusOnMount !== group.groupPath) return;
+    focusOnMount = null;
+    if (!document.activeElement || document.activeElement === document.body) buttonRef.current?.focus();
+  }, [group.groupPath]);
   const { menu, menuRef, openMenu, closeMenu } = useContextMenu<{ x: number; y: number }>(openedAtRef);
   // iOS Safari fires no contextmenu on a hold, so a hold opens the menu, as on a Session row.
   const longPress = useLongPress(hasMenu, (x, y) => {
@@ -266,11 +276,16 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
           <GroupRenameField
             path={group.groupPath}
             onRename={props.onRename}
-            onClose={() => {
+            onClose={(renamedTo) => {
+              // Focus comes back only from the field, not from wherever the user went while it saved.
+              const active = document.activeElement;
+              const ours = !active || active === document.body || !!rowRef.current?.contains(active);
+              if (ours && renamedTo) focusOnMount = renamedTo;
               // Shows the button again before handing it focus back.
               flushSync(() => setRenaming(false));
-              buttonRef.current?.focus();
+              if (ours) buttonRef.current?.focus();
             }}
+            onLeave={() => setRenaming(false)}
           />
         )}
         {!compact && !renaming && (

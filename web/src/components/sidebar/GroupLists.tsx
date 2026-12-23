@@ -38,8 +38,8 @@ export interface ListContext {
   onArchiveGroup: (group: SidebarGroup) => void;
   /** Hides or unhides the Group at `path` in each of `profiles`. */
   onHideGroup: (path: string, profiles: string[], hidden: boolean) => void;
-  /** Renames the Group `path` in each profile; resolves to the refusal to show, or null. */
-  onRenameGroup?: (path: string, profiles: string[], to: string) => Promise<string | null>;
+  /** Renames the Group `path` in every profile that has it; resolves to the refusal to show, or null. */
+  onRenameGroup?: (path: string, to: string) => Promise<string | null>;
   rowProps: (v: SidebarWorkspaceView) => RowProps;
   /** Which Sessions a header counts, the same test as the filter's result line; every Session when unset. */
   countSession?: SessionTest;
@@ -62,7 +62,6 @@ function GroupRows({ id, children }: { id: string; children: ReactNode }) {
 }
 
 /** The profiles an ordinary header hides its Group in: not those where a Group already hides its Sessions. */
-const profilesOf = (group: SidebarGroup) => group.workspaces.flatMap((v) => v.workspace.sessions.map((s) => s.profile));
 const profilesToHide = (group: SidebarGroup) =>
   group.workspaces.flatMap((v) => v.workspace.sessions.filter((s) => s.hidden_group == null).map((s) => s.profile));
 
@@ -115,11 +114,7 @@ export function GroupHeader({
       onToggleHidden={
         locked || !path ? undefined : () => ctx.onHideGroup(path, hiddenIn ?? profilesToHide(full), !hidden)
       }
-      onRename={
-        locked || !path || hidden || !ctx.onRenameGroup
-          ? undefined
-          : (to) => ctx.onRenameGroup!(path, profilesOf(full), to)
-      }
+      onRename={locked || !path || hidden || !ctx.onRenameGroup ? undefined : (to) => ctx.onRenameGroup!(path, to)}
       onClick={() => !ctx.hasFilter && onToggle()}
       onArchiveAll={locked ? undefined : () => ctx.onArchiveGroup(group)}
       onPin={locked || !pinnable ? undefined : ctx.onPinProject}

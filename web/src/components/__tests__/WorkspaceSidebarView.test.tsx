@@ -419,20 +419,80 @@ describe("Rename group", () => {
         target: { profile, path: "team/app" },
       })),
     );
-    expect(onGroupRenamed).toHaveBeenCalledWith("team/web", "team/app");
+    expect(onGroupRenamed).toHaveBeenCalledWith("team/web", "team/app", { keepOld: false, clearNew: true });
+  });
+
+  it.each([
+    ["Groups", {}],
+    ["Repositories", byRepo([ws("a", { group_path: "team" }), ws("b", { group_path: "team/child", profile: "work" })])],
+  ])("renames a Group in every profile with a Session under it, in %s", async (_n, over) => {
+    // Only work has team/child, and the team header shows default's Session alone.
+    renderSidebar([ws("a", { group_path: "team" }), ws("b", { group_path: "team/child", profile: "work" })], over);
+    const field = openRename("team");
+    fireEvent.change(field, { target: { value: "crew" } });
+    fireEvent.keyDown(field, { key: "Enter" });
+    await waitFor(() => expect(renames().map((r) => r.source.profile)).toEqual(["default", "work"]));
+  });
+
+  it("leaves Enter and Escape to an input method while it composes", () => {
+    renderSidebar([ws("a", { group_path: "web" })]);
+    const field = openRename("web");
+    fireEvent.change(field, { target: { value: "app" } });
+    for (const key of ["Enter", "Escape"]) fireEvent.keyDown(field, { key, isComposing: true });
+    expect(screen.getByRole("textbox", { name: "Group name" })).toBe(field);
+    expect(renames()).toEqual([]);
+  });
+
+  it("gives the header back when Rename is taken away mid-edit", () => {
+    const workspaces = [ws("a", { group_path: "web" })];
+    const { rerender } = render(sidebar(workspaces, sidebarProps(workspaces)));
+    openRename("web");
+    rerender(sidebar(workspaces, sidebarProps(workspaces, { readOnly: true })));
+    expect(screen.queryByRole("textbox", { name: "Group name" })).toBeNull();
+    expect(within(header("web")).getByRole("button", { expanded: true }).hidden).toBe(false);
+  });
+
+  it.each([
+    ["moved before its error", "app", "Renamed in default, mid, not tried in zed."],
+    ["unmoved", "web", "Renamed in default, not in mid, not tried in zed."],
+  ])("reports a profile whose write failed with a 500 from its paths, when %s", async (_n, midPath, said) => {
+    const answer = fetchSpy.getMockImplementation()!;
+    let patches = 0;
+    const listed = [ws("a", { group_path: "app" }), ws("b", { group_path: midPath, profile: "mid" })];
+    fetchSpy.mockImplementation(async (url, init) => {
+      if (init?.method === "PATCH") return new Response(null, { status: patches++ === 0 ? 204 : 500 });
+      if (!String(url).startsWith("/api/sessions?")) return answer(url, init);
+      const sessions = [...listed, ws("c", { group_path: "web", profile: "zed" })].flatMap((w) => w.sessions);
+      const headers = { "aoe-runtime-epoch": "boot", "aoe-runtime-revision": "2" };
+      return Response.json({ sessions, workspace_ordering: [] }, { headers });
+    });
+    renderSidebar(["default", "mid", "zed"].map((profile) => ws(profile, { group_path: "web", profile })));
+    const field = openRename("web");
+    fireEvent.change(field, { target: { value: "app" } });
+    fireEvent.keyDown(field, { key: "Enter" });
+    expect((await screen.findByRole("alert")).textContent).toBe(`${said} Couldn't rename the group.`);
+    expect(renames()).toHaveLength(2);
   });
 
   const TAKEN = "Another group already has that name, or one of its sessions is busy.";
-  it.each<[string, Workspace[], number, string]>([
+  it.each<[string, Workspace[], string, number, string]>([
     // The sidebar already shows the name in this profile, so nothing is sent.
-    ["a name in use", [ws("a", { group_path: "web" }), ws("b", { group_path: "app" })], 0, TAKEN],
+    ["a name in use", [ws("a", { group_path: "web" }), ws("b", { group_path: "app" })], "app", 0, TAKEN],
     [
       "a later profile refusing",
       [ws("a", { group_path: "web" }), ws("b", { group_path: "web", profile: "work" })],
+      "app",
       2,
       `Renamed in default, not in work. ${TAKEN}`,
     ],
-  ])("keeps the field open with the reason after %s", async (_n, workspaces, sent, reason) => {
+    [
+      "a slash in the name",
+      [ws("a", { group_path: "web" })],
+      " app/mobile ",
+      0,
+      "A group name can't contain /. Its parent stays as it is.",
+    ],
+  ])("keeps the field open with the reason after %s", async (_n, workspaces, name, sent, reason) => {
     const answer = fetchSpy.getMockImplementation()!;
     let patches = 0;
     fetchSpy.mockImplementation(async (url, init) =>
@@ -440,7 +500,7 @@ describe("Rename group", () => {
     );
     renderSidebar(workspaces);
     const field = openRename("web");
-    fireEvent.change(field, { target: { value: "app" } });
+    fireEvent.change(field, { target: { value: name } });
     fireEvent.keyDown(field, { key: "Enter" });
     expect((await screen.findByRole("alert")).textContent).toBe(reason);
     expect(screen.getByRole("textbox", { name: "Group name" })).toBe(field);
