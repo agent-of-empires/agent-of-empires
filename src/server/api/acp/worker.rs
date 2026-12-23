@@ -1127,10 +1127,14 @@ async fn stop_acp_worker_inner(
         }
     };
     drop(_namespace);
-    let profile_retention = tokio::select! {
-        biased;
-        _ = state.shutdown.cancelled() => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        guard = bound.lane.read_owned() => guard,
+    if state.shutdown.is_cancelled() {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    let Some(profile_retention) = bound.retain_for_worker(&state) else {
+        return crate::server::api::api_error_with_code_header(
+            crate::daemon::ApiErrorCode::LifecycleLocked,
+            "The Profile catalogue is busy; nothing changed",
+        );
     };
 
     let Some(_submission) = state
@@ -1159,7 +1163,7 @@ async fn stop_acp_worker_inner(
     let selected = StructuredStopTarget::Worker {
         runner,
         term_grace: Duration::from_secs(body.timeout_secs),
-        profile_identity: bound.identity,
+        storage: bound.storage,
         profile_retention,
     };
     match stop_structured_with_commit(&state, profile, &id, selected, None).await {
@@ -1925,11 +1929,12 @@ mod tests {
             .bind_profile_for_retirement(row.source_profile.clone())
             .await
             .unwrap();
+        let profile_retention = bound.retain_for_worker(&state).unwrap();
         let selected = StructuredStopTarget::Worker {
             runner: RunnerIdentity::from_record(&original),
             term_grace: std::time::Duration::ZERO,
-            profile_identity: bound.identity,
-            profile_retention: bound.lane.read_owned().await,
+            storage: bound.storage,
+            profile_retention,
         };
         let refused = stop_structured_with_commit(
             &state,

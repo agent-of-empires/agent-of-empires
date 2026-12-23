@@ -1727,8 +1727,8 @@ pub(crate) enum StructuredStopTarget {
     Worker {
         runner: crate::acp::runner_lifecycle::RunnerIdentity,
         term_grace: std::time::Duration,
-        profile_identity: crate::server::reload::ProfileIdentity,
-        profile_retention: tokio::sync::OwnedRwLockReadGuard<()>,
+        storage: crate::session::Storage,
+        profile_retention: crate::server::state::WorkerProfileRetention,
     },
 }
 
@@ -1754,7 +1754,7 @@ struct StructuredStopCommit {
 
 struct ExactWorkerStopFence {
     _claim: crate::server::acp_reconciler::WorkerRetirementClaim,
-    _profile: tokio::sync::OwnedRwLockReadGuard<()>,
+    _profile: crate::server::state::WorkerProfileRetention,
 }
 
 /// A conditional stop's turn ended before the worker was captured.
@@ -1787,52 +1787,64 @@ fn commit_structured_user_stop(
     id: &str,
     selected: StructuredStopTarget,
 ) -> anyhow::Result<StructuredStopCommit> {
+    use crate::server::session_store::NativeSessionStore;
     use crate::session::SessionStore;
-    let native = crate::server::session_store::NativeSessionStore::open(
-        state.clone(),
-        profile,
-        Some(id.to_owned()),
-    )?;
-    let _title = crate::session::acquire_session_title_lock(id)?;
-    let _lifecycle = native.storage().acquire_instance_lifecycle_lock(id)?;
-    // Capture after the birth flock: a child born before this fence is ours to settle.
-    let exact = matches!(selected, StructuredStopTarget::Worker { .. });
-    let (target, highest_seq, worker_fence) = match selected {
-        StructuredStopTarget::Session { turn, highest_seq } => {
-            let target = state.acp_supervisor.capture_retirement(id)?;
-            let epoch = target
-                .lease
-                .as_ref()
-                .map(crate::acp::runner_lifecycle::Lease::epoch);
-            if turn.is_some_and(|turn| !turn_is_owned(&turn, epoch)) {
-                return Err(StaleStopTarget.into());
-            }
-            (target, highest_seq, None)
-        }
+    let (native, worker, turn, highest_seq) = match selected {
+        StructuredStopTarget::Session { turn, highest_seq } => (
+            NativeSessionStore::open(state.clone(), profile, Some(id.to_owned()))?,
+            None,
+            turn,
+            highest_seq,
+        ),
         StructuredStopTarget::Worker {
             runner,
             term_grace,
-            profile_identity,
+            storage,
             profile_retention,
-        } => {
-            profile_identity
-                .verify_storage(native.storage())
-                .and_then(|()| native.storage().verify_bound_profile())
-                .map_err(|_| crate::session::SessionGone)?;
-            // The orphan sweep can see the Stopped row before the supervisor takes ownership.
-            let claim = crate::server::acp_reconciler::WorkerRetirementClaim::try_acquire(
-                &state, id, runner,
-            )
-            .ok_or(LifecycleTargetError::Busy)?;
-            let target = state
-                .acp_supervisor
-                .capture_worker_retirement(id, profile, runner, term_grace)?;
-            let fence = ExactWorkerStopFence {
-                _claim: claim,
-                _profile: profile_retention,
-            };
-            (target, None, Some(fence))
+        } => (
+            NativeSessionStore::from_bound_storage(state.clone(), storage, id.to_owned())?,
+            Some((runner, term_grace, profile_retention)),
+            None,
+            None,
+        ),
+    };
+    let _title = crate::session::acquire_session_title_lock(id)?;
+    if worker.is_some() {
+        native
+            .storage()
+            .verify_bound_profile()
+            .map_err(|_| crate::session::SessionGone)?;
+    }
+    let _lifecycle = native.storage().acquire_instance_lifecycle_lock(id)?;
+    // Capture after the birth flock: a child born before this fence is ours to settle.
+    let exact = worker.is_some();
+    let (target, worker_fence) = if let Some((runner, term_grace, profile_retention)) = worker {
+        native
+            .storage()
+            .verify_bound_profile()
+            .map_err(|_| crate::session::SessionGone)?;
+        // The orphan sweep can see the Stopped row before the supervisor takes ownership.
+        let claim =
+            crate::server::acp_reconciler::WorkerRetirementClaim::try_acquire(&state, id, runner)
+                .ok_or(LifecycleTargetError::Busy)?;
+        let target = state
+            .acp_supervisor
+            .capture_worker_retirement(id, profile, runner, term_grace)?;
+        let fence = ExactWorkerStopFence {
+            _claim: claim,
+            _profile: profile_retention,
+        };
+        (target, Some(fence))
+    } else {
+        let target = state.acp_supervisor.capture_retirement(id)?;
+        let epoch = target
+            .lease
+            .as_ref()
+            .map(crate::acp::runner_lifecycle::Lease::epoch);
+        if turn.is_some_and(|turn| !turn_is_owned(&turn, epoch)) {
+            return Err(StaleStopTarget.into());
         }
+        (target, None)
     };
     let mut generation = None;
     let mut mutation = |rows: &mut Vec<Instance>, _: &mut Vec<crate::session::Group>| {
@@ -6533,8 +6545,8 @@ mod durable_stop_tests {
         let target = StructuredStopTarget::Worker {
             runner: RunnerIdentity::from_record(&record),
             term_grace: std::time::Duration::ZERO,
-            profile_identity: bound.identity,
-            profile_retention: bound.lane.read_owned().await,
+            profile_retention: bound.retain_for_worker(&state).unwrap(),
+            storage: bound.storage,
         };
         std::fs::rename(&source, &original)?;
         crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
@@ -6606,8 +6618,8 @@ mod durable_stop_tests {
         let target = StructuredStopTarget::Worker {
             runner: RunnerIdentity::from_record(&record),
             term_grace: std::time::Duration::ZERO,
-            profile_identity: bound.identity,
-            profile_retention: bound.lane.read_owned().await,
+            profile_retention: bound.retain_for_worker(&state).unwrap(),
+            storage: bound.storage,
         };
         let commit_state = state.clone();
         let id = row.id.clone();
@@ -6791,7 +6803,7 @@ mod durable_stop_tests {
             .bind_profile_for_retirement("default".into())
             .await
             .unwrap();
-        let profile_retention = bound.lane.read_owned().await;
+        let profile_retention = bound.retain_for_worker(&state).unwrap();
         let committed = tokio::task::spawn_blocking({
             let state = state.clone();
             let id = row.id.clone();
@@ -6803,7 +6815,7 @@ mod durable_stop_tests {
                     StructuredStopTarget::Worker {
                         runner,
                         term_grace: std::time::Duration::ZERO,
-                        profile_identity: bound.identity,
+                        storage: bound.storage,
                         profile_retention,
                     },
                 )

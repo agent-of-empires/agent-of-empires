@@ -274,6 +274,7 @@ pub(crate) fn build_test_app_state_impl_with_event_store(
         instances,
         profile_namespace: Arc::new(RwLock::new(())),
         profile_retirements: Default::default(),
+        aliased_worker_stores: Default::default(),
         publication: Arc::new(RwLock::new(())),
         reload_lane: tokio::sync::Mutex::new(()),
         sidebar_view_lane: Arc::new(tokio::sync::Mutex::new(())),

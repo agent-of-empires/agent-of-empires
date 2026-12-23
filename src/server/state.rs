@@ -23,8 +23,27 @@ type ProfileRetirementLanes =
 
 pub(crate) struct BoundRetirementProfile {
     pub(crate) storage: crate::session::Storage,
-    pub(crate) identity: super::reload::ProfileIdentity,
     pub(crate) lane: Arc<RwLock<()>>,
+}
+
+pub(crate) struct WorkerProfileRetention {
+    _profile: tokio::sync::OwnedRwLockReadGuard<()>,
+    _aliased_store: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
+}
+
+impl BoundRetirementProfile {
+    pub(crate) fn retain_for_worker(&self, state: &AppState) -> Option<WorkerProfileRetention> {
+        let profile = self.lane.clone().try_read_owned().ok()?;
+        let aliased_store = if self.storage.has_data_file_aliases() {
+            Some(state.aliased_worker_stores.clone().try_read_owned().ok()?)
+        } else {
+            None
+        };
+        Some(WorkerProfileRetention {
+            _profile: profile,
+            _aliased_store: aliased_store,
+        })
+    }
 }
 
 /// Per-profile cleanup defaults with a refresh timestamp. Re-resolved from
@@ -170,6 +189,7 @@ pub struct AppState {
     pub instances: Arc<RwLock<Vec<Instance>>>,
     pub(crate) profile_namespace: Arc<RwLock<()>>,
     pub(crate) profile_retirements: std::sync::Mutex<ProfileRetirementLanes>,
+    pub(crate) aliased_worker_stores: Arc<RwLock<()>>,
     pub(crate) publication: Arc<RwLock<()>>,
     pub(crate) reload_lane: tokio::sync::Mutex<()>,
     /// Orders sidebar view commits without holding `publication` across the storage write.
@@ -475,11 +495,7 @@ impl AppState {
                 *slot = Arc::downgrade(&lane);
                 lane
             });
-            Ok(BoundRetirementProfile {
-                storage,
-                identity,
-                lane,
-            })
+            Ok(BoundRetirementProfile { storage, lane })
         })
         .await?
     }

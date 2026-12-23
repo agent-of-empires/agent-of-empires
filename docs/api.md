@@ -1942,6 +1942,12 @@ even if publishing the new Session state also failed. While the Daemon settles
 that Worker, renaming or deleting its Profile waits on that Profile's retirement
 guard, not the global namespace. Check the original Worker's state before retrying.
 
+If a Profile rename or delete already holds or is waiting for that guard, a
+new exact stop returns `409 lifecycle_locked` before changing anything. When a
+retiring Worker uses a linked Session or group data file, renaming or deleting
+another Profile can also return `409 lifecycle_locked` until retirement is
+proven. These refusals do not block sends to other Profiles.
+
 ## Held and scheduled structured prompts
 
 `GET /api/sessions/{id}/acp/scheduled-prompts` lists a session's saved text prompts.

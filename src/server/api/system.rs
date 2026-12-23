@@ -2793,11 +2793,37 @@ async fn commit_profile(
     }
 }
 
+fn served_profile_delete_refusal(
+    state: &AppState,
+    mutation: &crate::daemon::ProfileMutation,
+) -> Option<axum::response::Response> {
+    let crate::daemon::ProfileMutation::Delete { name, .. } = mutation else {
+        return None;
+    };
+    (name == &*state.served_profile()).then(|| {
+        api_error(
+            StatusCode::CONFLICT,
+            "served_profile",
+            "The profile served by this daemon cannot be deleted",
+        )
+    })
+}
+
 async fn commit_profile_owned(
     state: Arc<AppState>,
     mutation: crate::daemon::ProfileMutation,
 ) -> axum::response::Response {
     use crate::daemon::ProfileMutation;
+    if matches!(&mutation, ProfileMutation::Delete { .. }) {
+        let _namespace = tokio::select! {
+            biased;
+            _ = state.shutdown.cancelled() => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            guard = state.profile_namespace.read() => guard,
+        };
+        if let Some(refusal) = served_profile_delete_refusal(&state, &mutation) {
+            return refusal;
+        }
+    }
     let bound = match &mutation {
         ProfileMutation::Rename { name, .. } | ProfileMutation::Delete { name, .. } => {
             match state.bind_profile_for_retirement(name.clone()).await {
@@ -2866,14 +2892,26 @@ async fn commit_bound_profile(
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
     };
-    if matches!(&mutation, ProfileMutation::Delete { name, .. } if name == &*state.served_profile())
-    {
-        return api_error(
-            StatusCode::CONFLICT,
-            "served_profile",
-            "The profile served by this daemon cannot be deleted",
-        );
+    if let Some(refusal) = served_profile_delete_refusal(&state, &mutation) {
+        return refusal;
     }
+    // A data-file link can traverse another profile or an intermediate alias.
+    let aliases = if matches!(
+        &mutation,
+        ProfileMutation::Rename { .. } | ProfileMutation::Delete { .. }
+    ) {
+        match state.aliased_worker_stores.try_write() {
+            Ok(guard) => Some(guard),
+            Err(_) => {
+                return super::api_error_with_code_header(
+                    crate::daemon::ApiErrorCode::LifecycleLocked,
+                    "An aliased Worker store is still retiring; nothing changed",
+                )
+            }
+        }
+    } else {
+        None
+    };
     let creation_active = match &mutation {
         ProfileMutation::Rename { name, .. } | ProfileMutation::Delete { name, .. } => {
             state.session_service.has_profile_creation(name)
@@ -3029,6 +3067,7 @@ async fn commit_bound_profile(
         }
     }
     drop(catalogue);
+    drop(aliases);
     drop(namespace);
     drop(_retirement);
     let snapshot = match state.runtime.publish(&state).await {
@@ -3607,6 +3646,36 @@ mod tests {
     use axum::body::to_bytes;
     use std::collections::HashMap;
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn served_profile_delete_does_not_queue_behind_worker_retirement() -> anyhow::Result<()> {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let profile = state.served_profile().clone();
+        crate::session::Storage::new_unwatched(&profile)?;
+        let bound = state.bind_profile_for_retirement(profile.clone()).await?;
+        let _stop = bound.retain_for_worker(&state).unwrap();
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            commit_profile_owned(
+                state.clone(),
+                crate::daemon::ProfileMutation::Delete {
+                    name: profile,
+                    query: crate::daemon::DeleteProfileQuery {
+                        replacement_default: None,
+                    },
+                },
+            ),
+        )
+        .await?;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 4096).await?)?;
+        assert_eq!(body["error"], "served_profile");
+        assert!(bound.retain_for_worker(&state).is_some());
+        Ok(())
+    }
+
     fn rename_source_profile() -> crate::daemon::ProfileMutation {
         crate::daemon::ProfileMutation::Rename {
             name: "source".into(),
@@ -3692,6 +3761,16 @@ mod tests {
         b.status = Status::Running;
         seed_instances_on_disk_for_test("source", vec![a.clone()]);
         seed_instances_on_disk_for_test("default", vec![b.clone()]);
+        let source = crate::session::get_profile_dir_path("source")?;
+        let neighbor = crate::session::get_profile_dir_path("default")?;
+        let groups = neighbor.join("source-groups.json");
+        std::fs::write(&groups, "[]")?;
+        match std::fs::remove_file(source.join("groups.json")) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        std::os::unix::fs::symlink(&groups, source.join("groups.json"))?;
         let child = tokio::process::Command::new("sleep")
             .arg("60")
             .process_group(0)
@@ -3820,6 +3899,34 @@ mod tests {
         assert!(WorkerRetirementClaim::try_acquire(&state, &a.id, runner).is_none());
         assert!(futures_util::poll!(&mut rename).is_pending());
         assert!(state.profile_namespace.try_read().is_ok());
+        let retry = tokio::time::timeout(
+            Duration::from_secs(1),
+            crate::server::api::stop_acp_worker(
+                State(state.clone()),
+                Path(a.id.clone()),
+                Ok(Json(StopAcpWorkerBody { timeout_secs: 0 })),
+            ),
+        )
+        .await?;
+        assert_eq!(
+            retry.headers()[crate::daemon::ERROR_CODE_HEADER],
+            "lifecycle_locked"
+        );
+        let alias_target_rename = commit_profile_owned(
+            state.clone(),
+            crate::daemon::ProfileMutation::Rename {
+                name: "default".into(),
+                body: crate::daemon::RenameProfileBody {
+                    new_name: "moved-neighbor".into(),
+                },
+            },
+        )
+        .await;
+        assert_eq!(
+            alias_target_rename.headers()[crate::daemon::ERROR_CODE_HEADER],
+            "lifecycle_locked"
+        );
+        assert!(neighbor.is_dir() && groups.is_file());
         let sent = tokio::time::timeout(
             Duration::from_secs(10),
             crate::server::api::send_message(
@@ -3866,6 +3973,7 @@ mod tests {
                 .context("the original scope settled but the profile fence remained")?,
         );
         assert!(WorkerRetirementClaim::try_acquire(&state, &a.id, runner).is_some());
+        assert!(state.aliased_worker_stores.try_write().is_ok());
         let instance_lock = state.instance_lock(&a.id).await;
         let instance = instance_lock.lock().await;
         let refused = tokio::time::timeout(Duration::from_secs(3), rename_session())
