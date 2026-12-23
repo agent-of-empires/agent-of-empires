@@ -1,16 +1,21 @@
-import type { Approval } from "../../lib/acpTypes";
+import type { Approval, ApprovalOptionKind } from "../../lib/acpTypes";
 
 /** Whether the approval answers through the agent's options; without labels there is nothing to list. */
 export const isChoiceApproval = (approval: Approval) => approval.choice === true && (approval.options?.length ?? 0) > 0;
 
-/** Whether a bare Deny can be honored: no answer list, and a reject option unless the agent sent none (the legacy trio). */
-export const canDeclineApproval = (approval: Approval) =>
-  !isChoiceApproval(approval) &&
-  (!approval.options?.length || approval.options.some((o) => o.kind === "reject_once" || o.kind === "reject_always"));
+/** An absent list is a legacy request (the full trio); an explicit empty list offers nothing. */
+const offers = (approval: Approval, ...kinds: ApprovalOptionKind[]) =>
+  !approval.options || approval.options.some((o) => kinds.includes(o.kind));
 
-/** Whether Allow and Always can be honored: an allow option, unless the agent sent no options (the legacy trio). */
-export const canAllowApproval = (approval: Approval) =>
-  !approval.options?.length || approval.options.some((o) => o.kind === "allow_once" || o.kind === "allow_always");
+/** Whether Allow can be honored: an allow_once option. Allow never silently becomes a durable grant. */
+export const canAllowOnce = (approval: Approval) => !isChoiceApproval(approval) && offers(approval, "allow_once");
+
+/** Whether Always can be honored: an allow_always option. */
+export const canAllowAlways = (approval: Approval) => !isChoiceApproval(approval) && offers(approval, "allow_always");
+
+/** Whether a bare Deny can be honored: a reject option. */
+export const canDeclineApproval = (approval: Approval) =>
+  !isChoiceApproval(approval) && offers(approval, "reject_once", "reject_always");
 
 /** The kind an approval's card names in its header, and the needs-you bar in its headline. */
 export const approvalLabel = (approval: Approval) =>

@@ -442,18 +442,25 @@ describe("ApprovalCard plan viewer", () => {
   });
 
   it("offers only the choices the request carries", () => {
-    const rejectOnly = makeApproval(
-      { plan: PLAN, options: [{ option_id: "no", name: "Reject", kind: "reject_once" }] },
-      "{}",
-      "Ready to code?",
-    );
-    const onResolve = mount(rejectOnly);
-    fireEvent.click(screen.getByText("View plan"));
-    const dialog = screen.getByRole("dialog");
-    expect(within(dialog).queryByText("Allow")).toBeNull();
-    expect(within(dialog).queryByText("Always")).toBeNull();
-    fireEvent.click(within(dialog).getByText("Deny"));
-    expect(onResolve).toHaveBeenCalledExactlyOnceWith("Deny", undefined);
+    const k = (kind: ApprovalOption["kind"]): ApprovalOption => ({ option_id: kind, name: kind, kind });
+    // An absent list is legacy (the trio, covered above); an explicit empty one offers nothing.
+    for (const [kinds, offered] of [
+      [[], []],
+      [["reject_once"], ["Deny"]],
+      [["allow_once"], ["Allow"]],
+      [["allow_always"], ["Always"]],
+      [["allow_once", "allow_always"], ["Allow", "Always"]],
+    ] as const) {
+      mount(makeApproval({ plan: PLAN, nonce: `n-${kinds.join()}`, options: kinds.map(k) }, "{}", "Ready to code?"));
+      fireEvent.click(screen.getByText("View plan"));
+      const dialog = screen.getByRole("dialog");
+      for (const label of ["Allow", "Always", "Deny"]) {
+        expect(within(dialog).queryByText(label) !== null, `${kinds.join()} ${label}`).toBe(
+          (offered as readonly string[]).includes(label),
+        );
+      }
+      cleanup();
+    }
   });
 
   it("answers a choice approval with its option id from the modal", () => {
