@@ -90,7 +90,7 @@ export function usePluginUpdates(setError: (e: string | null) => void, startJob:
       return next;
     });
 
-  /** `plugins` is the list the check ran against, so a later version change retires its result. */
+  /** `plugins` is the list the check ran against, so a later reinstall or update retires its result. */
   const check = async (plugins: PluginView[]) => {
     const seq = startUpdateCheck();
     setChecking(true);
@@ -104,10 +104,10 @@ export function usePluginUpdates(setError: (e: string | null) => void, startJob:
           setLastCheck(stored);
           return;
         }
-        const installed = new Map(plugins.map((p) => [p.id, p.version]));
+        const installed = new Map(plugins.map((p) => [p.id, p.revision]));
         const updates = res.updates.flatMap((s) => {
-          const version = installed.get(s.id);
-          return version === undefined ? [] : [[s.id, { ...s, installed: version }] as const];
+          const revision = installed.get(s.id);
+          return revision === undefined ? [] : [[s.id, { ...s, installed: revision }] as const];
         });
         const next = { at: Date.now(), seq, updates: Object.fromEntries(updates) };
         setLastCheck(next);
