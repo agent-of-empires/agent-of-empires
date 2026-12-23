@@ -132,6 +132,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
         with:
+          # A pin main once withdrew is only in the history.
+          fetch-depth: 0
           persist-credentials: false
 
       - uses: actions/download-artifact@v8.0.2
@@ -153,7 +155,7 @@ jobs:
           set -euo pipefail
           echo "superseded=false" >> "$GITHUB_OUTPUT"
           echo "carried=false" >> "$GITHUB_OUTPUT"
-          git fetch -q --depth=1 origin main
+          git fetch -q origin main
           git show FETCH_HEAD:plugins/featured.toml > "$RUNNER_TEMP/main.toml"
           : > "$RUNNER_TEMP/branch.toml"
           : > "$RUNNER_TEMP/base.toml"
@@ -166,7 +168,7 @@ jobs:
           # in its first parent, so take the second, which is `main` itself.
           # An absent branch has no pin set to guard, but any other fetch failure
           # means the check did not happen, and publishing blind can drop a pin.
-          if FETCH_ERROR="$(git fetch -q --depth=2 origin "$BRANCH" 2>&1)"; then
+          if FETCH_ERROR="$(git fetch -q origin "$BRANCH" 2>&1)"; then
             PINS="FETCH_HEAD"
             BASE="FETCH_HEAD^"
             if git rev-parse -q --verify "FETCH_HEAD^2" > /dev/null; then
@@ -271,18 +273,19 @@ jobs:
             --state open --json number,isCrossRepository \
             --jq '[.[] | select(.isCrossRepository == false)] | .[0].number // empty')"
 
-          # Closing a pin PR rejects its releases, and one may have closed since
-          # the `pin` job looked. The next run pins the releases that remain.
-          stop_if_rejected() {
-            local closed
-            closed="$(python3 .github/scripts/check-pin-pr.py --rejected "$ID" --repo "$GITHUB_REPOSITORY" \
+          # Closing a pin PR rejects its releases, and removing a pin from main
+          # withdraws it. Either may have happened since the `pin` job looked. The
+          # next run pins the releases that remain.
+          stop_if_barred() {
+            local barred
+            barred="$(python3 .github/scripts/check-pin-pr.py --barred "$ID" --repo "$GITHUB_REPOSITORY" \
               --main "$RUNNER_TEMP/main.toml" --index "$PIN/$ID.toml")"
-            if [ -n "$closed" ]; then
-              echo "::notice title=Featured pins::$ID is not published: $closed, which was closed."
+            if [ -n "$barred" ]; then
+              echo "::notice title=Featured pins::$ID is not published: $barred."
               exit 0
             fi
           }
-          stop_if_rejected
+          stop_if_barred
 
           # A run that adds no new pin for this plugin must not restart the open
           # PR's CI, but it still has to publish: a push can land and its PR
@@ -359,7 +362,7 @@ jobs:
             exit 0
           fi
           # Again, since the push takes a while.
-          stop_if_rejected
+          stop_if_barred
           gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$BRANCH" \
             --title "chore(plugins): pin featured plugin releases for $ID" \
             --body-file "$RUNNER_TEMP/body.md"

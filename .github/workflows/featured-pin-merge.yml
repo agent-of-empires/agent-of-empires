@@ -45,7 +45,6 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
-      checks: read
       actions: read
       # The kache build cache.
       id-token: write
@@ -114,7 +113,6 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
-      checks: read
       actions: read
     steps:
       - uses: actions/checkout@v7.0.1

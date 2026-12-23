@@ -4,7 +4,7 @@
     python3 .github/scripts/check-pin-pr.py --pr <number> --sha <head> --repo <owner/repo> --recompute <aoe-featured-pins>
     python3 .github/scripts/check-pin-pr.py --pr <number> --sha <head> --repo <owner/repo> --author <login>
     python3 .github/scripts/check-pin-pr.py --ineligible <plugin id> --repo <owner/repo>
-    python3 .github/scripts/check-pin-pr.py --rejected <plugin id> --repo <owner/repo> --main <index> --index <index>
+    python3 .github/scripts/check-pin-pr.py --barred <plugin id> --repo <owner/repo> --main <index> --index <index>
     python3 .github/scripts/check-pin-pr.py --self-test
 
 Exit 0: it may merge. 2: not yet (checks still running, or a draft). 1: never
@@ -30,10 +30,10 @@ push to be the head, pushed by that user, so a commit anyone else pushed never
 merges itself.
 
 `--ineligible` prints the tags of the unpinned releases the merge would refuse,
-from the index and history checked out here, so the publisher leaves them out
-and they do not hold back the releases around them. `--rejected` prints the
-releases `--index` adds to `--main` that a closed pin PR held, for the publisher
-to ask again right before it opens a PR: one may have closed since.
+so the publisher leaves them out and they do not hold back the releases around
+them. `--barred` prints the releases `--index` adds to `--main` that a closed pin
+PR held or main withdrew, for the publisher to ask again right before it pushes
+or opens a PR: that may have happened since.
 """
 import argparse
 import hashlib
@@ -46,6 +46,8 @@ import sys
 import tempfile
 import tomllib
 import urllib.parse
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
@@ -131,30 +133,19 @@ def index_changes(base, head, plugin):
     return ([] if problems else added), problems
 
 
-def check_states(required, runs, workflow_runs):
-    """'ok', 'wait' or the first failure, from the required contexts, the head's check runs and its workflow runs."""
+def check_states(required, jobs):
+    """'ok', 'wait' or the first failure of the `required` checks, each of them a job of this repository's workflows."""
     if not required:
         return "main requires no checks, so nothing was evaluated"
-    for ctx in required:
-        mine = [r for r in runs if r["name"] == ctx["context"]
-                and ctx.get("integration_id") in (None, (r.get("app") or {}).get("id"))]
-        if not mine:
+    if jobs is None:
+        return "wait"
+    for name in required:
+        results = [j["conclusion"] for j in jobs if j["name"] == name]
+        if not results:
             return "wait"
-        # A queued rerun has no start time yet, but the newest id.
-        latest = max(mine, key=lambda r: r["id"])
-        if latest["status"] != "completed":
-            return "wait"
-        if latest["conclusion"] not in PASSING:
-            return f"{ctx['context']} is {latest['conclusion']}"
-        # A job gets its check run only when it starts, so a new attempt, or a new run, still shows the old result.
-        own = next((w for w in workflow_runs if w["check_suite_id"] == latest["check_suite"]["id"]), None)
-        same = [w for w in workflow_runs if own and w["workflow_id"] == own["workflow_id"]]
-        if not own or any(w["status"] != "completed" for w in same):
-            return "wait"
-        # The newest one can end without any check run, as when it fails to start.
-        for w in (own, max(same, key=lambda w: w["id"])):
-            if w["conclusion"] not in PASSING:
-                return f"{w['name']} is {w['conclusion']}"
+        for result in results:
+            if result not in PASSING:
+                return f"{name} is {result}"
     return "ok"
 
 
@@ -210,16 +201,32 @@ def raw(repo, sha):
                           check=True, capture_output=True, text=True).stdout
 
 
-def pinned_on_main(plugin, revision="HEAD"):
-    """Every version of `plugin` that main's index has ever pinned up to `revision`, from the full history here."""
+def last_jobs(repo, sha):
+    """The jobs of each workflow's last attempt on `sha`, or None while a run is unfinished.
+
+    Not the check runs: a job gets one only when it starts, so a rerun shows the old result until then. A job that a
+    rerun kept is listed under the new attempt too. A cancelled run says nothing, since its waiting jobs end as skipped.
+    """
+    runs = [r for page in api(f"repos/{repo}/actions/runs?head_sha={sha}&per_page=100") for r in page["workflow_runs"]]
+    if any(r["status"] != "completed" for r in runs):
+        return None
+    # Two events can start two runs in one second, of which one cancels the other.
+    age = lambda r: (r["run_started_at"], r["conclusion"] != "cancelled", r["id"])
+    last = {r["workflow_id"]: r for r in sorted(runs, key=age)}.values()
+    return [j for r in last if r["conclusion"] != "cancelled"
+            for page in api(f"repos/{repo}/actions/runs/{r['id']}/jobs?filter=latest&per_page=100")
+            for j in page["jobs"] if j["run_attempt"] == r["run_attempt"]]
+
+
+def pinned_on_main(plugin, revision):
+    """Every version of `plugin` that main's index has ever pinned up to `revision`, which main may have reached since
+    the checkout."""
     git = lambda *args: subprocess.run(["git", *args], check=True, capture_output=True, text=True).stdout
     if git("rev-parse", "--is-shallow-repository").strip() != "false":
         raise SystemExit("the checkout is shallow, so a withdrawn pin would go unseen")
-    if revision != "HEAD":
-        # Main may have moved since the checkout.
-        git("fetch", "-q", "origin", revision)
+    git("fetch", "-q", "origin", revision)
     versions = set()
-    for commit in git("log", "--format=%H", "--diff-filter=AM", revision, "--", INDEX).split():
+    for commit in git("log", "--format=%H", "--diff-filter=AM", "FETCH_HEAD", "--", INDEX).split():
         try:
             entry = tomllib.loads(git("show", f"{commit}:{INDEX}")).get("plugins", {}).get(plugin, {})
         except tomllib.TOMLDecodeError:
@@ -228,22 +235,23 @@ def pinned_on_main(plugin, revision="HEAD"):
     return versions
 
 
-def rejected(repo, plugin):
-    """{version: PR number} for every version in a pin PR of `plugin` that was closed unmerged."""
+def barred(repo, plugin, revision):
+    """{version: why} for the versions of `plugin` that only a maintainer may pin again: a pin PR closed unmerged held
+    them, or main pinned them by `revision`, which bars those it no longer has."""
     owner = repo.split("/")[0]
-    versions = {}
+    why = {}
     for pr in api(f"repos/{repo}/pulls?state=closed&base=main&head={owner}:{urllib.parse.quote(BRANCH + plugin)}&per_page=100"):
         if pr["merged_at"] is None and (pr["head"]["repo"] or {}).get("full_name") == repo:
             entry = tomllib.loads(raw(repo, pr["head"]["sha"]))["plugins"].get(plugin, {})
-            versions |= dict.fromkeys(entry.get("versions", {}), pr["number"])
-    return versions
+            why |= dict.fromkeys(entry.get("versions", {}), f"was in #{pr['number']}, which was closed")
+    return why | dict.fromkeys(pinned_on_main(plugin, revision), "was pinned before and removed from main")
 
 
-def rejected_pins(repo, plugin, main_text, local_text):
-    """{version: PR number} for the versions `local_text` adds to main's entry that a closed pin PR held."""
+def barred_pins(repo, plugin, main_text, local_text):
+    """{version: why} for the barred versions that `local_text` adds to main's entry."""
     pins = lambda text: tomllib.loads(text)["plugins"][plugin].get("versions", {}).keys()
-    new, closed = pins(local_text) - pins(main_text), rejected(repo, plugin)
-    return {v: closed[v] for v in sorted(new & closed.keys())}
+    new, why = pins(local_text) - pins(main_text), barred(repo, plugin, "main")
+    return {v: why[v] for v in sorted(new & why.keys())}
 
 
 def stable_tags(source):
@@ -252,19 +260,14 @@ def stable_tags(source):
             if not r["draft"] and not r["prerelease"] and VERSION.match(r["tag_name"].removeprefix("v"))]
 
 
-def ineligible(source, branch, tags, past, closed):
-    """{tag: why} for the release tags of `source` that only a maintainer may pin.
-
-    `past` holds the versions main ever pinned, `closed` those a closed pin PR held.
-    """
+def ineligible(source, branch, tags, barred):
+    """{tag: why} for the release tags of `source` that only a maintainer may pin, `barred` versions among them."""
     why = {}
     named = [t.removeprefix("v") for t in tags]
     for tag in tags:
         ref = urllib.parse.quote(tag, safe="")
-        if tag.removeprefix("v") in past:
-            why[tag] = "was pinned before and removed from main"
-        elif tag.removeprefix("v") in closed:
-            why[tag] = f"was in #{closed[tag.removeprefix('v')]}, which was closed"
+        if tag.removeprefix("v") in barred:
+            why[tag] = barred[tag.removeprefix("v")]
         elif named.count(tag.removeprefix("v")) > 1:
             why[tag] = "is one of two tags for its version"
         # A same-named branch wins over the tag, in the compare below and in the clone that is hashed.
@@ -317,12 +320,12 @@ def list_ineligible(repo, plugin):
     source = entry["source"][len("gh:"):].split("@")[0]
     tags = unpinned(entry.get("versions", {}), stable_tags(source))
     if tags:
-        for tag, why in ineligible(source, default_branch(source), tags, pinned_on_main(plugin), rejected(repo, plugin)).items():
+        for tag, why in ineligible(source, default_branch(source), tags, barred(repo, plugin, "main")).items():
             print(f"::warning title=Featured pins::{plugin} {tag} {why}, so it is left out; pin it by hand if it should be featured.", file=sys.stderr)
             print(tag)
 
 
-def decide(repo, number, sha, author=None, tool=None, past=pinned_on_main):
+def decide(repo, number, sha, author=None, tool=None):
     """(exit code, reason) for one PR at head `sha`."""
     pr = api(f"repos/{repo}/pulls/{number}")[0]
     plugin = pr["head"]["ref"][len(BRANCH):]
@@ -354,7 +357,7 @@ def decide(repo, number, sha, author=None, tool=None, past=pinned_on_main):
     branch = default_branch(source)
     if not requires_approval(source, branch):
         return 1, f"{source} does not require an approval on {branch}, so its pins need a review here"
-    refused = ineligible(source, branch, tags, past(plugin, compare["base_commit"]["sha"]), rejected(repo, plugin))
+    refused = ineligible(source, branch, tags, barred(repo, plugin, compare["base_commit"]["sha"]))
     if refused:
         return 1, "; ".join(f"{tag} {why}" for tag, why in refused.items())
     reviews = {}
@@ -364,12 +367,9 @@ def decide(repo, number, sha, author=None, tool=None, past=pinned_on_main):
     if "CHANGES_REQUESTED" in reviews.values():
         return 1, "a reviewer requested changes"
     rules = api(f"repos/{repo}/rules/branches/main")
-    required = [c for r in rules if r["type"] == "required_status_checks"
+    required = [c["context"] for r in rules if r["type"] == "required_status_checks"
                 for c in r["parameters"]["required_status_checks"]]
-    runs = [r for page in api(f"repos/{repo}/commits/{sha}/check-runs?per_page=100") for r in page["check_runs"]]
-    # Read after the checks, so that an attempt which began before that read is seen.
-    workflow_runs = [r for page in api(f"repos/{repo}/actions/runs?head_sha={sha}&per_page=100") for r in page["workflow_runs"]]
-    state = check_states(required, runs, workflow_runs)
+    state = check_states(required, last_jobs(repo, sha))
     if state == "wait":
         return 2, "required checks are still running"
     if state != "ok":
@@ -418,7 +418,7 @@ elif args.startswith("pr list"):
 """
 
 
-def publish(main_text, local_text, closed_text, carried, closes, open_pr):
+def publish(main_text, local_text, closed_text, carried, closes, open_pr, withdrawn):
     """(whether it pushed, whether it opened a PR, exit code) of the publisher's step, against a local remote."""
     with tempfile.TemporaryDirectory() as d:
         d = Path(d)
@@ -439,10 +439,17 @@ def publish(main_text, local_text, closed_text, carried, closes, open_pr):
         git("init", "-q", "--bare", str(d / "remote"))
         git("init", "-q")
         git("add", ".")
-        git("-c", "user.name=t", "-c", "user.email=t", "commit", "-qm", "main")
+        commit = lambda: git("-c", "user.name=t", "-c", "user.email=t", "commit", "-qam", "main")
+        commit()
         git("remote", "add", "origin", str(d / "remote"))
+        git("branch", "checkout")
+        for text in (local_text, main_text) if withdrawn else ():
+            (work / INDEX).write_text(text)
+            commit()
+        git("push", "-q", "origin", "HEAD:refs/heads/main")
+        git("reset", "-q", "--hard", "checkout")
         step = subprocess.run(["bash", "-c", publish_step()], cwd=work, env=env, capture_output=True, text=True)
-        return bool(git("ls-remote", "origin")), "pr create" in (d / "calls").read_text(), step.returncode
+        return "featured-pin/" in git("ls-remote", "origin"), "pr create" in (d / "calls").read_text(), step.returncode
 
 
 def own_git():
@@ -509,36 +516,38 @@ def self_test():
         got_added, got = index_changes(base, head, plugin)
         if got_added != want_added or len(got) != len(want) or not all(w in g for w, g in zip(want, got)):
             bad.append(f"{name}: {got_added} {got}")
-    ok = {"context": "Clippy"}
-    app = {"context": "Vitest", "integration_id": 15368}
-    run = lambda name, status="completed", conclusion="success", app_id=15368, id=1, suite=1: {
-        "name": name, "status": status, "conclusion": conclusion, "app": {"id": app_id}, "id": id, "check_suite": {"id": suite}}
-    tests = lambda status="completed", conclusion="success", suite=1, workflow=1: {
-        "id": suite, "name": "Tests", "status": status, "conclusion": conclusion, "check_suite_id": suite, "workflow_id": workflow}
+    # One workflow run: its jobs are (name, result), or (name, result, attempt) for one GitHub lists from another attempt.
+    def workflow(*jobs, id=1, workflow=1, status="completed", conclusion="success", attempt=1, started="01"):
+        return {"id": id, "workflow_id": workflow, "status": status, "conclusion": conclusion, "run_attempt": attempt,
+                "run_started_at": started, "jobs": [{"name": j[0], "conclusion": j[1], "run_attempt": (*j, attempt)[2]} for j in jobs]}
+
+    clippy, both = ("Clippy", "success"), ["Clippy", "Vitest"]
     states = [
-        ("all green", [ok, app], [run("Clippy"), run("Vitest", conclusion="skipped")], "ok"),
-        ("one missing", [ok, app], [run("Clippy")], "wait"),
-        ("one running", [ok], [run("Clippy", status="in_progress", conclusion=None)], "wait"),
-        ("a rerun wins", [ok], [run("Clippy", conclusion="failure"), run("Clippy", id=2)], "ok"),
-        ("a queued rerun waits", [ok], [run("Clippy", status="queued", conclusion=None, id=2), run("Clippy")], "wait"),
-        ("no required checks", [], [run("Clippy")], "main requires no checks"),
-        ("one failed", [ok], [run("Clippy", conclusion="failure")], "Clippy is failure"),
-        ("another app's run", [app], [run("Vitest", app_id=1)], "wait"),
+        ("all green", both, [workflow(clippy), workflow(("Vitest", "skipped"), id=2, workflow=2)], "ok"),
+        ("one missing", both, [workflow(clippy)], "wait"),
+        ("one failed", both, [workflow(clippy, ("Vitest", "failure"), conclusion="failure")], "Vitest is failure"),
+        ("a job that is not required failed", ["Clippy"], [workflow(clippy, ("MSRV", "failure"), conclusion="failure")], "ok"),
+        ("one of two jobs of a name failed", ["Clippy"], [workflow(clippy), workflow(("Clippy", "failure"), id=2, workflow=2)], "Clippy is failure"),
+        ("no required checks", [], [workflow(clippy)], "main requires no checks"),
+        ("no run", ["Clippy"], [], "wait"),
+        ("a rerun that still runs", ["Clippy"], [workflow(clippy, status="in_progress", conclusion=None, attempt=2)], "wait"),
+        ("a new run that waits", ["Clippy"], [workflow(id=2, status="queued", conclusion=None, started="02"), workflow(clippy)], "wait"),
+        ("a rerun that kept a job", both, [workflow(clippy, ("Vitest", "success"), attempt=2)], "ok"),
+        ("a job of an earlier attempt only", both, [workflow(("Vitest", "success"), (*clippy, 1), attempt=2)], "wait"),
+        ("a new run after a failed one", ["Clippy"], [workflow(("Clippy", "failure"), conclusion="failure"), workflow(clippy, id=2, started="02")], "ok"),
+        ("a failed rerun of an older run", ["Clippy"], [workflow(("Clippy", "failure"), attempt=2, started="03"), workflow(clippy, id=2, started="02")], "Clippy is failure"),
+        ("a new run that failed to start", ["Clippy"], [workflow(clippy), workflow(id=2, conclusion="startup_failure", started="02")], "wait"),
+        ("a cancelled run, which skips its waiting jobs", ["Clippy"], [workflow(("Clippy", "skipped"), conclusion="cancelled")], "wait"),
+        ("an older run that was cancelled", ["Clippy"], [workflow(("Clippy", "skipped"), conclusion="cancelled"), workflow(clippy, id=2, started="02")], "ok"),
+        ("one cancelled by another of the same second", ["Clippy"], [workflow(id=2, conclusion="cancelled"), workflow(clippy)], "ok"),
     ]
-    states = [(name, req, runs, [tests()], want) for name, req, runs, want in states] + [
-        # The job of the new attempt waits for others, so only the old attempt's check run is there.
-        ("a new attempt whose job has not started", [ok], [run("Clippy", conclusion="skipped")], [tests("in_progress", None)], "wait"),
-        ("a new run whose job has not started", [ok], [run("Clippy")], [tests("queued", None, suite=2), tests()], "wait"),
-        ("a new attempt cancelled before the job started", [ok], [run("Clippy")], [tests(conclusion="cancelled")], "Tests is cancelled"),
-        ("a new run that failed to start", [ok], [run("Clippy")], [tests(), tests(conclusion="startup_failure", suite=2)], "Tests is startup"),
-        ("a cancelled attempt of the run with the newest check, and a newer run", [ok], [run("Clippy")],
-         [tests(suite=2), tests(conclusion="cancelled")], "Tests is cancelled"),
-        ("an older run that was cancelled", [ok], [run("Clippy", suite=2)], [tests(suite=2), tests(conclusion="cancelled")], "ok"),
-        ("another workflow still runs", [ok], [run("Clippy")], [tests("in_progress", None, suite=2, workflow=2), tests()], "ok"),
-        ("a check of no workflow run", [ok], [run("Clippy", suite=3)], [tests()], "wait"),
-    ]
-    bad += [f"{name}: {check_states(req, runs, workflow_runs)}" for name, req, runs, workflow_runs, want in states
-            if not check_states(req, runs, workflow_runs).startswith(want)]
+    listed = lambda runs: {"repos/o/r/actions/runs?head_sha=s1&per_page=100": {"workflow_runs": runs},
+                           **{f"repos/o/r/actions/runs/{r['id']}/jobs?filter=latest&per_page=100": {"jobs": r["jobs"]} for r in runs}}
+    for name, required, runs, want in states:
+        with patch.dict(globals(), api=lambda path: [listed(runs)[path]]):
+            got = check_states(required, last_jobs("o/r", "s1"))
+        if not got.startswith(want):
+            bad.append(f"{name}: {got}")
     pushed = lambda kind="force_push", who="bot", after="s1": [{"activity_type": kind, "actor": {"login": who}, "after": after}]
     pushes = [
         ("the bot's push", pushed(), None),
@@ -561,7 +570,7 @@ def self_test():
             if mismatched(["1.1.0"], head, again) != want]
     pr = {"state": "open", "draft": False, "user": {"login": "bot"}, "base": {"ref": "main"},
           "head": {"ref": "featured-pin/acme.a", "sha": "s1", "repo": {"full_name": "o/r"}}}
-    checks = [{"type": "required_status_checks", "parameters": {"required_status_checks": [ok]}}]
+    checks = [{"type": "required_status_checks", "parameters": {"required_status_checks": [{"context": "Clippy"}]}}]
     # Each branch was cut from `base`; main is where it is now. `want` is the reason given.
     metadata = added.replace("1.1.0", "1.1.0+build.1")
     tag, changed = "v1.1.0", "acme.a changed on main since"
@@ -582,7 +591,7 @@ def self_test():
         ("a page that asks for web_images", base, added, tag, "v1.1.0 asks for web_images"),
     ]
     review = lambda count: [{"type": "deletion"}, {"type": "pull_request", "parameters": {"required_approving_review_count": count}}]
-    real, head_hash = (api, raw, recompute), "sha256:" + "b" * 64
+    head_hash = "sha256:" + "b" * 64
     for name, main_text, head_text, tag, want in prs:
         a, ref = "repos/agent-of-empires/plugin-a", urllib.parse.quote(tag, safe="")
         responses = {
@@ -597,10 +606,9 @@ def self_test():
                 {"ref": f"refs/heads/{tag}-fix"}, *([{"ref": f"refs/heads/{tag}"}] if name == "a branch named like the tag" else [])],
             f"{a}/compare/{ref}...main": {"behind_by": 2 if name == "a tag off the plugin's main" else 0},
             "repos/o/r/pulls/1/reviews": [], "repos/o/r/rules/branches/main": checks,
-            "repos/o/r/commits/s1/check-runs?per_page=100": {"check_runs": [run("Clippy")]},
-            "repos/o/r/actions/runs?head_sha=s1&per_page=100": {"workflow_runs": [tests()]},
+            **listed([workflow(clippy)]),
         }
-        # A merged one, a fork's and, in its own case, a rejected one, each with 1.1.0.
+        # A merged one, a fork's and, in its own case, one closed unmerged, each with 1.1.0.
         closed = lambda number, merged, full_name: {
             "number": number, "merged_at": merged, "head": {"sha": "c1", "repo": {"full_name": full_name}}}
         responses["repos/o/r/pulls?state=closed&base=main&head=o:featured-pin/acme.a&per_page=100"] = [
@@ -608,22 +616,22 @@ def self_test():
             *([closed(7, None, "o/r")] if name == "a pin PR with this release was closed" else [])]
         texts = {"b1": base, "m1": main_text, "s1": head_text, "c1": added}
         held = {tag: "asks for web_images"} if name == "a page that asks for web_images" else {}
-        globals()["api"] = lambda path, paginate=True: (lambda v: v if isinstance(v, list) else [v])(responses[path])
-        globals()["raw"] = lambda repo, ref: texts[ref]
+        fakes = {
+            "api": lambda path, paginate=True: (lambda v: v if isinstance(v, list) else [v])(responses[path]),
+            "raw": lambda repo, ref: texts[ref],
+            "recompute": lambda tool, text, plugin, exclude, source, tags: (
+                {"1.1.0": head_hash} if exclude == ["v1.2.0"] and tags == [tag] else {}, held),
+            "pinned_on_main": lambda plugin, main: {"1.1.0"} if (name, main) == ("a pin that main withdrew", "m1") else {"1.0.0"}}
         try:
-            globals()["recompute"] = lambda tool, text, plugin, exclude, source, tags: (
-                {"1.1.0": head_hash} if exclude == ["v1.2.0"] and tags == [tag] else {}, held)
-            code, why = decide("o/r", 1, "s1", tool="tool" if tag == "v1.1.0" else None,
-                               past=lambda plugin, main: {"1.1.0"} if (name, main) == ("a pin that main withdrew", "m1") else {"1.0.0"})
+            with patch.dict(globals(), fakes):
+                code, why = decide("o/r", 1, "s1", tool="tool" if tag == "v1.1.0" else None)
         except KeyError as e:
             code, why = None, f"asked for {e}"
-        finally:
-            globals()["api"], globals()["raw"], globals()["recompute"] = real
         if code != (0 if want.startswith("pins") else 1) or want not in why:
             bad.append(f"{name}: {code} {why}")
     with tempfile.TemporaryDirectory() as d:
         git = lambda *args: subprocess.run(["git", "-C", d, *args], check=True, capture_output=True, env=own_git())
-        git("init", "-q")
+        git("init", "-q", "-b", "main")
         Path(d, "plugins").mkdir()
         here = os.getcwd()
         try:
@@ -633,17 +641,18 @@ def self_test():
                 git("commit", "-qm", "index")
                 if text == base and not Path(d, "job").exists():
                     git("clone", "-q", d, "job")
+            main = git("rev-parse", "HEAD").stdout.decode().strip()
+            os.chdir(Path(d, "job"))
             with patch.dict(os.environ, own_git()):
-                os.chdir(d)
-                past = [pinned_on_main("acme.a"), pinned_on_main("acme.b")]
-                main = git("rev-parse", "HEAD").stdout.decode().strip()
-                os.chdir(Path(d, "job"))
-                past += [pinned_on_main("acme.a"), pinned_on_main("acme.a", main)]
+                past = [pinned_on_main("acme.a", main), pinned_on_main("acme.b", main)]
+                fakes = {"api": lambda path, paginate=True: [], "stable_tags": lambda source: ["v1.1.0", "v1.0.0"], "default_branch": lambda source: "main"}
+                with patch.dict(globals(), fakes), redirect_stderr(StringIO()), redirect_stdout(StringIO()) as left_out:
+                    list_ineligible("o/r", "acme.a")
         finally:
             os.chdir(here)
     lists = [
-        ("a withdrawn pin stays in the history", past[:2], [{"1.0.0", "1.1.0"}, set()]),
-        ("one withdrawn since the checkout is there too", past[2:], [{"1.0.0"}, {"1.0.0", "1.1.0"}]),
+        ("generation leaves it out", left_out.getvalue(), "v1.1.0\n"),
+        ("a pin withdrawn since the checkout is in the history", past, [{"1.0.0", "1.1.0"}, set()]),
         ("only releases from the newest pin up", unpinned({"1.2.0": "", "1.10.0": ""}, ["v1.2.0", "v1.3.0", "1.10.1", "v1.10.0", "v1.10.0+b.1"]), ["1.10.1", "v1.10.0+b.1"]),
         ("nothing pinned yet", unpinned({}, ["v0.1.0"]), ["v0.1.0"]),
         # branch, base, local, branch_later, snapshot_later
@@ -666,17 +675,19 @@ def self_test():
     bad += [f"{name}: {carries(branch, local, 'acme.a')}" for name, branch, local, want in carry
             if carries(branch, local, "acme.a") != want]
     # The generated pin set adds 1.1.0. The pin PR that holds it closes before the publisher's first or
-    # second look at the closed PRs, or not before it is done.
+    # second look at the closed PRs, or not before it is done. The last value: main pinned and withdrew it since.
     pushed_and_opened = [
-        ("no pin PR was closed", added, "false", 9, "", (True, True, 0)),
-        ("its pin PR closed since the pins were generated", added, "false", 1, "", (False, False, 0)),
-        ("it closed, and the branch carries the pins", added, "true", 1, "", (False, False, 0)),
-        ("it closed during the push", added, "false", 2, "", (True, False, 0)),
-        ("it closed, and a later run opened the next one", added, "false", 1, "8", (False, False, 0)),
-        ("the closed one held only what main has", base, "false", 1, "", (True, True, 0)),
+        ("no pin PR was closed", added, "false", 9, "", False, (True, True, 0)),
+        ("its pin PR closed since the pins were generated", added, "false", 1, "", False, (False, False, 0)),
+        ("it closed, and the branch carries the pins", added, "true", 1, "", False, (False, False, 0)),
+        ("it closed during the push", added, "false", 2, "", False, (True, False, 0)),
+        ("it closed, and a later run opened the next one", added, "false", 1, "8", False, (False, False, 0)),
+        ("main pinned and withdrew it since", added, "false", 9, "", True, (False, False, 0)),
+        ("main did, and its pin PR is open", added, "false", 9, "8", True, (False, False, 0)),
+        ("the closed one held only what main has", base, "false", 1, "", False, (True, True, 0)),
     ]
-    for name, closed_text, carried, closes, open_pr, want in pushed_and_opened:
-        got = publish(base, added, closed_text, carried, closes, open_pr)
+    for name, closed_text, carried, closes, open_pr, withdrawn, want in pushed_and_opened:
+        got = publish(base, added, closed_text, carried, closes, open_pr, withdrawn)
         if got != want:
             bad.append(f"publish, {name}: pushed, opened, exit {got}")
     plain = '[[ui]]\nslot = "page"\nweb_images = false\n'
@@ -713,7 +724,7 @@ def main():
     p.add_argument("--author")
     p.add_argument("--recompute", metavar="AOE_FEATURED_PINS")
     p.add_argument("--ineligible", metavar="PLUGIN_ID")
-    p.add_argument("--rejected", metavar="PLUGIN_ID")
+    p.add_argument("--barred", metavar="PLUGIN_ID")
     p.add_argument("--main", type=Path)
     p.add_argument("--index", type=Path)
     a = p.parse_args()
@@ -721,9 +732,9 @@ def main():
         return self_test()
     if a.ineligible:
         return list_ineligible(a.repo, a.ineligible)
-    if a.rejected:
-        found = rejected_pins(a.repo, a.rejected, a.main.read_text(), a.index.read_text())
-        print(", ".join(f"{v} was in #{number}" for v, number in found.items()))
+    if a.barred:
+        found = barred_pins(a.repo, a.barred, a.main.read_text(), a.index.read_text())
+        print("; ".join(f"{v} {why}" for v, why in found.items()))
         return 0
     if bool(a.author) == bool(a.recompute):
         p.error("give one of --author and --recompute")
