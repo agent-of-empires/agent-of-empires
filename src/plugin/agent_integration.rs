@@ -1111,18 +1111,34 @@ pub(crate) fn fixture_takeover_policy(manifest: &aoe_plugin_api::PluginManifest)
     TakeoverPolicy::for_manifest(manifest).digest()
 }
 
-/// Whether a launch applies `integration`'s `sandbox_mounts`, which is what
-/// consent may list as copied. Mirrors `launch_declaration_applies`: a
-/// reserved-namespace launch declaration (manifest validation gives it API 21),
-/// not an ACP-only takeover.
+/// Whether `integration` is a launch takeover of a bundled tool. Mirrors
+/// `launch_declaration_applies`: a reserved-namespace launch declaration
+/// (manifest validation gives it API 21), not an ACP-only takeover.
+fn takes_over_launch(plugin_id: &str, integration: &AgentIntegrationContribution) -> bool {
+    claims_bundled(integration)
+        && takes_over(plugin_id, integration)
+        && matches_bundled_store(integration)
+}
+
+/// Whether a launch applies `integration`'s own `sandbox_mounts`.
 pub(crate) fn applies_sandbox_mounts(
     plugin_id: &str,
     integration: &AgentIntegrationContribution,
 ) -> bool {
-    claims_bundled(integration)
-        && takes_over(plugin_id, integration)
-        && matches_bundled_store(integration)
+    takes_over_launch(plugin_id, integration)
         && crate::session::config::container_config::sandbox_mounts_apply(integration)
+}
+
+/// The sandbox mounts consent lists: the rows a launch takeover's launch
+/// copies, the fallback's when its own are omitted or ignored; none otherwise.
+pub(crate) fn consented_sandbox_mounts(
+    plugin_id: &str,
+    integration: &AgentIntegrationContribution,
+) -> Vec<aoe_plugin_api::agent_integration::AgentSandboxMount> {
+    if !takes_over_launch(plugin_id, integration) {
+        return Vec::new();
+    }
+    crate::session::config::container_config::launch_sandbox_mounts(integration)
 }
 
 /// Digest of the bundled env every inheriting takeover in `integrations` keeps,
@@ -1579,12 +1595,7 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
             trust.sandbox
         ));
     }
-    let applied_mounts = if applies_sandbox_mounts(plugin_id, integration) {
-        &integration.sandbox_mounts[..]
-    } else {
-        &[]
-    };
-    for mount in applied_mounts {
+    for mount in &consented_sandbox_mounts(plugin_id, integration) {
         let list = |label: &str, names: &[String]| {
             (!names.is_empty()).then(|| {
                 format!(
@@ -4828,8 +4839,8 @@ api_version = 36
         assert!(lines.contains("\\u{202e}") && lines.contains("\\u{1b}"));
     }
 
-    /// The prompt lists only mounts a launch would apply: a takeover's rows
-    /// that pin to the bundled fallback's.
+    /// The prompt lists the mounts a launch applies: a takeover's rows that pin
+    /// to the bundled fallback's, else the fallback's own.
     #[test]
     fn consent_lines_disclose_the_sandbox_mounts_a_launch_applies() {
         use aoe_plugin_api::agent_integration::{
@@ -4874,6 +4885,14 @@ api_version = 36
             ),
             "{applied}"
         );
+        let fallback = shown("aoe.claude", &integration("claude", ".elsewhere"));
+        assert!(
+            fallback
+                .contains("  sandbox mount: copies ~/.claude into the sandbox at /root/.claude (")
+                && fallback.contains("keybindings.json")
+                && !fallback.contains(".elsewhere"),
+            "{fallback}"
+        );
         let acp_only = AgentIntegrationContribution {
             launch: None,
             command: None,
@@ -4898,7 +4917,6 @@ api_version = 36
         for (id, integration) in [
             ("acme.claude", integration("claude", ".claude")),
             ("acme.helper", integration("helper", ".helper")),
-            ("aoe.claude", integration("claude", ".elsewhere")),
             ("aoe.omp", integration("omp", ".omp")),
             ("aoe.claude", acp_only),
         ] {

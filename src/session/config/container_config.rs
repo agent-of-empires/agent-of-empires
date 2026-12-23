@@ -393,6 +393,20 @@ pub(crate) fn sandbox_mounts_apply(entry: &Declaration) -> bool {
     declares_bundled_mounts(entry) && pinned_declared_rows(entry).is_ok()
 }
 
+/// The rows, as declared, a launch under the takeover `entry` copies for its
+/// tool: its own when [`sandbox_mounts_apply`], else the bundled fallback's.
+pub(crate) fn launch_sandbox_mounts(
+    entry: &Declaration,
+) -> Vec<aoe_plugin_api::agent_integration::AgentSandboxMount> {
+    if sandbox_mounts_apply(entry) {
+        return entry.sandbox_mounts.clone();
+    }
+    crate::plugin::bundled_agents::sandbox_mounts()
+        .filter(|(tool, _)| *tool == entry.tool)
+        .map(|(_, mount)| mount.clone())
+        .collect()
+}
+
 /// The rows a launch seeds: [`agent_config_mounts`], with the rows `declared`
 /// lists in place of its tool's when it takes over a bundled fallback; a
 /// declaration that does not pin to the fallback's rows is ignored.
