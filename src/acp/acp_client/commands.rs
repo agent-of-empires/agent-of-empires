@@ -188,5 +188,6 @@ impl ConnectMode {
 pub(crate) struct ForkRoster {
     pub from: String,
     pub children: Vec<crate::acp::state::SubagentRecord>,
-    pub logged: std::collections::HashSet<String>,
+    /// Each logged child, with the parent of its latest stored snapshot.
+    pub logged: std::collections::HashMap<String, String>,
 }

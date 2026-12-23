@@ -443,7 +443,11 @@ impl<S: BroadcastSink> Supervisor<S> {
                 }
             }
         }
-        config.logged_subagents = self.sink.logged_subagent_ids(session_id);
+        config.logged_subagents = self
+            .sink
+            .logged_subagent_parents(session_id)
+            .into_keys()
+            .collect();
         // The client observes the Lease cancellation during its handshake.
         // Retain its result so retirement can still delete adapter-side state.
         let mut launched =
@@ -1284,7 +1288,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         let fork = fork.map(|(from, children)| crate::acp::acp_client::ForkRoster {
             from,
             children,
-            logged: self.sink.logged_subagent_ids(&session_id),
+            logged: self.sink.logged_subagent_parents(&session_id),
         });
         let client = await_resume(
             reservation.cancellation(),

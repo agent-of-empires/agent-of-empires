@@ -125,8 +125,11 @@ pub trait BroadcastSink: Send + Sync + 'static {
     ) -> rusqlite::Result<Vec<SubagentRecord>> {
         Ok(Vec::new())
     }
-    /// Every subagent the log holds, read before each launch.
-    fn logged_subagent_ids(&self, _session_id: &str) -> std::collections::HashSet<String> {
+    /// Every subagent the log holds, with its latest snapshot's parent, read before each launch.
+    fn logged_subagent_parents(
+        &self,
+        _session_id: &str,
+    ) -> std::collections::HashMap<String, String> {
         Default::default()
     }
     /// The same rows, carrying `output_file` so `Supervisor::attach` can
@@ -632,8 +635,11 @@ impl BroadcastSink for ChannelSink {
         self.flushed_store().latest_subagents(session_id, fork_from)
     }
 
-    fn logged_subagent_ids(&self, session_id: &str) -> std::collections::HashSet<String> {
-        self.flushed_store().logged_subagent_ids(session_id)
+    fn logged_subagent_parents(
+        &self,
+        session_id: &str,
+    ) -> std::collections::HashMap<String, String> {
+        self.flushed_store().logged_subagent_parents(session_id)
     }
 
     fn unresolved_background_agent_launches(

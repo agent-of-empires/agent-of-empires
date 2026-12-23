@@ -541,14 +541,30 @@ impl Session {
         // Confirmed replay must finish despite backpressure or the reattach attempt deadline.
         // Same-id assignment clears a sticky UI error without a server-side reset.
         let id = SessionId::from(runner);
-        if let Some(fork) = fork {
+        if let Some(ForkRoster {
+            from,
+            children,
+            logged,
+        }) = fork
+        {
+            // A child an earlier attempt stored under its own fork id is still owed to this one.
+            let earlier_attempt = |child: &str, stored_parent: &str| {
+                stored_parent != &*id.0
+                    && children
+                        .iter()
+                        .any(|c| c.session_id == child && c.parent_session_id == from)
+            };
             *self
                 .shared
                 .logged_subagents
                 .lock()
-                .expect("logged subagents mutex poisoned") = fork.logged;
+                .expect("logged subagents mutex poisoned") = logged
+                .into_iter()
+                .filter(|(child, stored_parent)| !earlier_attempt(child, stored_parent))
+                .map(|(child, _)| child)
+                .collect();
             self.shared
-                .publish_fork_children(&fork.from, &id.0, fork.children)
+                .publish_fork_children(&from, &id.0, children)
                 .await;
         }
         self.shared.commit_session(id.clone()).await?;

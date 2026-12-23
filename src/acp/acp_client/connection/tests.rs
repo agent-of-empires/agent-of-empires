@@ -849,6 +849,44 @@ async fn fork_children_precede_the_assignment_and_a_refused_fork_has_none() {
     }
 }
 
+/// A resumed fork replacement republishes a child an earlier attempt stored under
+/// its old fork id, and skips one already stored under the id it resumes.
+#[tokio::test]
+async fn a_resumed_fork_republishes_children_an_earlier_attempt_stored() {
+    let child = |id: &str| {
+        let json = serde_json::json!({"session_id": id, "parent_session_id": "parent"});
+        serde_json::from_value(json).unwrap()
+    };
+    let logged = [("c1", "s-old"), ("c2", "s-new")].map(|(c, p)| (c.to_string(), p.to_string()));
+    let fork = crate::acp::acp_client::ForkRoster {
+        from: "parent".into(),
+        children: vec![child("c1"), child("c2")],
+        logged: logged.into(),
+    };
+    let mode = ConnectMode::Resume {
+        acp_session_id: "s-new".into(),
+        in_flight_turn: false,
+        live_recovery: None,
+        fork: Some(fork),
+    };
+    let mut fake = spawn_fake_connection("s-new", Some(mode), false, |_| vec![]).await;
+    let mut published = Vec::new();
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(10), fake.event_rx.recv());
+        match event.await.unwrap().expect("startup remains open") {
+            Event::SubagentUpdated { subagent, .. } => published.push(format!(
+                "{} {}",
+                subagent.session_id, subagent.parent_session_id
+            )),
+            Event::AcpSessionAssigned { .. } => break,
+            _ => {}
+        }
+    }
+    assert_eq!(published, ["c1 s-new"]);
+    fake.agent.abort();
+    fake.connection.abort();
+}
+
 const ADVERTISED_MODES: &str = r#"{"currentModeId":"plan","availableModes":[{"id":"plan","name":"Plan"},{"id":"reject","name":"Reject"},{"id":"slow","name":"Slow"},{"id":"drop","name":"Drop"}]}"#;
 
 /// `set_mode_confirmed` is `Ok` only when the adapter accepts the mode. A

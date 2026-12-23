@@ -220,14 +220,18 @@ const LATEST_SUBAGENTS_SQL: &str = "WITH cut AS (
      ORDER BY g.first ASC";
 
 /// Every subagent the log holds after the last `AgentSwitched`.
-const LOGGED_SUBAGENT_IDS_SQL: &str = "SELECT DISTINCT
-            json_extract(event_json, '$.SubagentUpdated.subagent.session_id')
+/// SQLite takes the bare parent column from the `MAX(seq)` row.
+const LOGGED_SUBAGENT_PARENTS_SQL: &str = "SELECT
+            json_extract(event_json, '$.SubagentUpdated.subagent.session_id'),
+            json_extract(event_json, '$.SubagentUpdated.subagent.parent_session_id'),
+            MAX(seq)
      FROM acp_events
      WHERE session_id = ?1
        AND discriminant = 'SubagentUpdated'
        AND seq > COALESCE((SELECT MAX(seq) FROM acp_events
                            WHERE session_id = ?1
-                             AND discriminant = 'AgentSwitched'), 0)";
+                             AND discriminant = 'AgentSwitched'), 0)
+     GROUP BY 1";
 
 /// The agents of workflow run `run_id` the log has launched, and those of
 /// them it has completed.
@@ -708,16 +712,24 @@ impl EventStore {
             .collect())
     }
 
-    /// Every subagent the log holds, so a `session/load` replay leaves them as logged.
-    pub fn logged_subagent_ids(&self, session_id: &str) -> std::collections::HashSet<String> {
-        query_strings(
-            &self.conn(),
-            LOGGED_SUBAGENT_IDS_SQL,
-            "logged_subagent_ids",
+    /// Every subagent the log holds, with the parent of its latest snapshot, so a
+    /// `session/load` replay leaves them as logged.
+    pub fn logged_subagent_parents(&self, session_id: &str) -> HashMap<String, String> {
+        let what = "logged_subagent_parents";
+        let conn = self.conn();
+        let Some(mut stmt) = logged(
+            conn.prepare_cached(LOGGED_SUBAGENT_PARENTS_SQL),
+            what,
             session_id,
-        )
-        .into_iter()
-        .collect()
+        ) else {
+            return HashMap::new();
+        };
+        let rows = stmt.query_map(params![session_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        });
+        logged(rows, what, session_id)
+            .map(|rows| rows.filter_map(|r| r.ok()).collect())
+            .unwrap_or_default()
     }
 
     /// `None` when the query failed.
@@ -1516,6 +1528,17 @@ mod tests {
             ]
         );
         assert!(store.latest_subagents("other", "acp-1").unwrap().is_empty());
+        // The logged parent is the latest snapshot's, as a later fork attempt stores it.
+        let mut refork = child("a", SubagentState::Idle);
+        if let Event::SubagentUpdated { subagent, .. } = &mut refork {
+            subagent.parent_session_id = "fork-2".into();
+        }
+        record_from(&store, "parent", 7, [refork]);
+        let parents = store.logged_subagent_parents("parent");
+        assert_eq!(
+            (parents.len(), parents["a"].as_str(), parents["b"].as_str()),
+            (2, "fork-2", "root")
+        );
         record_from(
             &store,
             "cleared",

@@ -960,7 +960,7 @@ impl<S: BroadcastSink> Drain<S> {
         Some(ForkRoster {
             from,
             children,
-            logged: self.sink.logged_subagent_ids(&self.session_id),
+            logged: self.sink.logged_subagent_parents(&self.session_id),
         })
     }
 
@@ -1278,7 +1278,11 @@ impl<S: BroadcastSink> Drain<S> {
         if let Some((wrapper, base)) = &config.wrapper_substitution {
             log_wrapper_substitution(session_id, &config.tool, wrapper, base);
         }
-        config.logged_subagents = self.sink.logged_subagent_ids(session_id);
+        config.logged_subagents = self
+            .sink
+            .logged_subagent_parents(session_id)
+            .into_keys()
+            .collect();
         // Like spawn_inner, keep the cooperative handshake result so a
         // concurrent permanent stop can retire its adapter-side session.
         let mut launched = (self.launcher)(config.clone(), AcpSessionId(session_id.clone())).await;
@@ -2908,8 +2912,8 @@ mod tests {
         fn publish(&self, id: &str, seq: u64, event: &Event) {
             self.0.publish(id, seq, event);
         }
-        fn logged_subagent_ids(&self, _: &str) -> std::collections::HashSet<String> {
-            ["c1".to_string()].into()
+        fn logged_subagent_parents(&self, _: &str) -> std::collections::HashMap<String, String> {
+            [("c1".to_string(), "parent".to_string())].into()
         }
     }
 
@@ -2934,7 +2938,10 @@ mod tests {
         for _ in 0..2 {
             let roster = drain.pending_fork_roster(&lease).await.unwrap();
             assert_eq!(roster.children.len(), 2);
-            assert_eq!(roster.logged, ["c1".to_string()].into());
+            assert_eq!(
+                roster.logged,
+                [("c1".to_string(), "parent".to_string())].into()
+            );
         }
         let mut assigned = Event::AcpSessionAssigned {
             acp_session_id: "forked".into(),
