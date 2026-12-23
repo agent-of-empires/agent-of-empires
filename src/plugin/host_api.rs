@@ -702,7 +702,7 @@ fn session_capture_set(
 }
 
 /// `session.capture.exists` needs this manifest `api_version`.
-const CAPTURE_EXISTS_API_VERSION: u32 = 74;
+const CAPTURE_EXISTS_API_VERSION: u32 = 75;
 
 /// Report whether the conversation the host minted for a row exists in the provider's store.
 ///
@@ -2752,7 +2752,7 @@ method = "{tool}.session_id"
         let tmp = tempfile::tempdir().unwrap();
         let _reload = crate::plugin::ReloadRegistryOnDrop;
         let _home = crate::session::test_support::isolate_app_dir_at(tmp.path());
-        install_capture_plugin_at("acme.capture", "capture-helper", 74);
+        install_capture_plugin_at("acme.capture", "capture-helper", 75);
         let state = state(tmp.path());
         let stopped = seed_reserved(
             tmp.path(),
@@ -2786,7 +2786,7 @@ method = "{tool}.session_id"
             &json!({}),
         )
         .unwrap_err();
-        assert_eq!(old.code, codes::METHOD_NOT_FOUND, "below API 66");
+        assert_eq!(old.code, codes::METHOD_NOT_FOUND, "below the gate");
         let observed = seed_reserved(
             tmp.path(),
             "capture-helper",
@@ -2885,7 +2885,7 @@ method = "{tool}.session_id"
         let tmp = tempfile::tempdir().unwrap();
         let _reload = crate::plugin::ReloadRegistryOnDrop;
         let _home = crate::session::test_support::isolate_app_dir_at(tmp.path());
-        install_capture_plugin_at("acme.capture", "capture-helper", 74);
+        install_capture_plugin_at("acme.capture", "capture-helper", 75);
         let state = state(tmp.path());
         let id = seed_reserved(
             tmp.path(),
@@ -2918,11 +2918,32 @@ method = "{tool}.session_id"
 
     #[test]
     #[serial_test::serial]
+    fn capture_exists_needs_a_manifest_at_the_gate_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir_at(tmp.path());
+        install_capture_plugin_at(
+            "acme.capture",
+            "capture-helper",
+            CAPTURE_EXISTS_API_VERSION - 1,
+        );
+        let err = dispatch(
+            &state(tmp.path()),
+            &ctx_for("acme.capture", &[CAP_SESSION_WRITE]),
+            "session.capture.exists",
+            &json!({}),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, codes::METHOD_NOT_FOUND);
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn a_declared_agent_answers_ownership_and_preassign_from_one_declaration() {
         let tmp = tempfile::tempdir().unwrap();
         let _reload = crate::plugin::ReloadRegistryOnDrop;
         let _home = crate::session::test_support::isolate_app_dir_at(tmp.path());
-        install_capture_plugin_at("acme.capture", "capture-helper", 74);
+        install_capture_plugin_at("acme.capture", "capture-helper", 75);
         let id = seed_reserved(
             tmp.path(),
             "capture-helper",

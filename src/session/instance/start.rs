@@ -1756,7 +1756,7 @@ mod tests {
             "capture-helper",
             "#!/bin/sh\nexit 1\n",
         );
-        install_capture_plugin_at("acme.capture", "capture-helper", 74);
+        install_capture_plugin_at("acme.capture", "capture-helper", 75);
         let state = state(tmp.path());
         let id = seed_reserved(
             tmp.path(),
@@ -1838,7 +1838,7 @@ mod tests {
             "capture-helper",
             "#!/bin/sh\nexit 1\n",
         );
-        install_capture_plugin_at("acme.capture", "capture-helper", 74);
+        install_capture_plugin_at("acme.capture", "capture-helper", 75);
         let (real, link) = (tmp.path().join("real"), tmp.path().join("link"));
         std::fs::create_dir(&real).unwrap();
         std::os::unix::fs::symlink(&real, &link).unwrap();
@@ -1915,7 +1915,7 @@ mod tests {
             "capture-helper",
             "#!/bin/sh\nexit 1\n",
         );
-        install_capture_plugin_at("acme.capture", "capture-helper", 74);
+        install_capture_plugin_at("acme.capture", "capture-helper", 75);
         let state = state(tmp.path());
         let id = seed_reserved(
             tmp.path(),
@@ -1969,7 +1969,7 @@ mod tests {
             "capture-helper",
             "#!/bin/sh\nexit 1\n",
         );
-        install_capture_plugin_at("acme.capture", "capture-helper", 74);
+        install_capture_plugin_at("acme.capture", "capture-helper", 75);
         let state = state(tmp.path());
         let id = seed_reserved(
             tmp.path(),
