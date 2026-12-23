@@ -394,7 +394,7 @@ async fn spawn_worker(
     id: &str,
     restore: Option<(&std::path::Path, Option<crate::session::DirectoryIdentity>)>,
 ) -> WorkerOutcome {
-    let request = {
+    let (mut request, expected) = {
         let instances = state.instances.read().await;
         let Some(inst) = instances.iter().find(|i| i.id == id) else {
             return WorkerOutcome::RestartFailed("session disappeared mid-restart".to_string());
@@ -408,7 +408,7 @@ async fn spawn_worker(
                 return WorkerOutcome::RestartFailed(format!("{error:#}"));
             }
         }
-        crate::acp::supervisor::SpawnRequest {
+        let request = crate::acp::supervisor::SpawnRequest {
             launch_admission: None,
             expected_lifecycle_generation: inst.lifecycle_generation,
             session_id: id.to_string(),
@@ -445,8 +445,30 @@ async fn spawn_worker(
             claude_store_pin: inst.selected_claude_store_pin(),
             proxy: None,
             account: crate::server::acp_reconciler::launch_account(inst),
-        }
+        };
+        (request, inst.clone())
     };
+    // The launch commits its fork markers through this store, which never rewrites
+    // or quarantines an unreadable neighbouring row.
+    match crate::server::session_store::NativeSessionStore::open_for_launch(
+        state.clone(),
+        &expected,
+        (),
+    )
+    .await
+    {
+        Ok((store, ())) => {
+            request.launch_admission = Some(crate::acp::supervisor::LaunchAdmission {
+                store,
+                generation: expected.lifecycle_generation,
+                // The attach request already holds the profile namespace.
+                namespace: None,
+            })
+        }
+        Err(error) => {
+            return WorkerOutcome::RestartFailed(format!("worker respawn failed: {error:#}"))
+        }
+    }
 
     match state
         .acp_supervisor
@@ -585,6 +607,7 @@ mod tests {
             crate::session::Instance::new("attach-4116", barrier.path().to_str().unwrap());
         inst.view = crate::session::View::Structured;
         inst.status = crate::session::Status::Idle;
+        inst.source_profile = "default".into();
         let id = inst.id.clone();
         let profile = inst.source_profile.clone();
         support::seed_instances_on_disk_for_test(&profile, vec![inst.clone()]);
@@ -609,6 +632,39 @@ mod tests {
         assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
+    /// A fork's restart launches through the admitted store, so an unreadable neighbouring
+    /// row is neither rewritten nor quarantined.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn worker_restart_keeps_an_unreadable_neighbouring_row() {
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let dir = tempfile::tempdir().unwrap();
+        let mut inst = crate::session::Instance::new("attach-fork", dir.path().to_str().unwrap());
+        inst.view = crate::session::View::Structured;
+        inst.status = crate::session::Status::Idle;
+        inst.source_profile = "default".into();
+        inst.fork_pending = Some("parent-conversation".into());
+        inst.fork_parent_session_id = Some("parent-row".into());
+        let id = inst.id.clone();
+        support::seed_instances_on_disk_for_test(&inst.source_profile, vec![inst.clone()]);
+        let storage = crate::session::Storage::open_unwatched(&inst.source_profile).unwrap();
+        let (launcher, launches) = support::counting_failing_launcher();
+        let state = support::build_test_app_state_with_launcher(vec![inst], launcher);
+        let path = storage.sessions_path().to_path_buf();
+        let mut data: Vec<serde_json::Value> =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        data.push(serde_json::json!({"id": 5, "path": 5}));
+        std::fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
+        let before = std::fs::read(&path).unwrap();
+
+        let outcome = spawn_worker(&state, &id, None).await;
+
+        assert!(matches!(outcome, WorkerOutcome::RestartFailed(_)));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(!path.with_file_name("sessions.corrupt.jsonl").exists());
+        assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
     /// The restarted worker re-resolves MCP servers from the converted workspace, so the
     /// respawn request must carry the mirrored `workspace_info`.
     #[tokio::test]
@@ -619,6 +675,7 @@ mod tests {
         let mut inst = support::workspace_instance("attach-ws", dir.path());
         inst.view = crate::session::View::Structured;
         inst.status = crate::session::Status::Idle;
+        inst.source_profile = "default".into();
         let id = inst.id.clone();
         support::seed_instances_on_disk_for_test(&inst.source_profile, vec![inst.clone()]);
         let (launcher, seen) = support::workspace_capturing_launcher();
