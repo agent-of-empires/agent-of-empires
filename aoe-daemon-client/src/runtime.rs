@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{SessionResponse, SidebarView};
 
-pub const RUNTIME_PROTOCOL_VERSION: u16 = 8;
+pub const RUNTIME_PROTOCOL_VERSION: u16 = 9;
 pub const RUNTIME_EPOCH_HEADER: &str = "aoe-runtime-epoch";
 pub const RUNTIME_REVISION_HEADER: &str = "aoe-runtime-revision";
 
@@ -166,6 +166,8 @@ pub struct RuntimeInfo {
     /// Supports the Daemon-owned Terminal restart batch.
     #[serde(default)]
     pub cli_terminal_restart_all: bool,
+    #[serde(default)]
+    pub cli_orphan_session_cleanup: bool,
     pub epoch: String,
     pub namespace: String,
     pub tmux_socket: Option<String>,

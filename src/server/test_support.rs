@@ -243,6 +243,7 @@ pub(crate) fn build_test_app_state_impl_with_event_store(
     ));
     let supervisor = std::sync::Arc::new(
         customize(crate::acp::supervisor::Supervisor::with_capacity(sink, 1))
+            .without_adapter_installs()
             .with_native_admission(),
     );
     let instances = Arc::new(RwLock::new(prior));
@@ -363,7 +364,7 @@ pub(crate) fn build_test_app_state_impl_with_event_store(
         telemetry_session_creates,
         telemetry_structured: StructuredTelemetryCounters::default(),
         telemetry_last_reported: std::sync::Mutex::new(None),
-        acp_orphan_cleanups: std::sync::Mutex::new(std::collections::HashSet::new()),
+        acp_worker_retirements: std::sync::Mutex::new(std::collections::HashSet::new()),
         shutdown,
         file_watch,
         disk_changed: Arc::new(tokio::sync::Notify::new()),

@@ -1,6 +1,7 @@
 //! Named agent registry: maps an agent name (e.g. `claude`, `pi`) to a spawn command.
 
 use super::acp_client::ProxySpec;
+use super::agent_profiles::{resolve, SessionProfile};
 use super::resolved_agent::{AcpAgentSource, Provenance, ResolvedAcpAgent};
 
 /// The bundled adapter retired in v086. Existing sessions and commands that
@@ -9,7 +10,7 @@ pub const RETIRED_BUNDLED_AGENT: &str = "aoe-agent";
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentSpec {
     pub command: String,
     pub args: Vec<String>,
@@ -21,9 +22,24 @@ pub struct AgentSpec {
     /// defaults and its `host_only` keys stay out of a sandbox. `None` for a built-in or custom agent.
     #[serde(default)]
     pub plugin_env: Option<aoe_plugin_api::agent_integration::AcpEnv>,
+    /// The adapter a plugin declared, installed from its own lock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_adapter: Option<crate::acp::adapters::PluginAdapter>,
 }
 
 impl AgentSpec {
+    /// Who installs the adapter `command` runs: the declaring plugin, else core for a
+    /// command core pins. `None` for a command looked up on PATH.
+    pub fn adapter_ref(&self) -> Option<crate::acp::adapters::AdapterRef> {
+        use crate::acp::adapters::{lookup, AdapterRef};
+        match &self.plugin_adapter {
+            Some(adapter) if adapter.binary == self.command => {
+                Some(AdapterRef::Plugin(Box::new(adapter.clone())))
+            }
+            _ => lookup(&self.command).map(|adapter| AdapterRef::Core(adapter.binary)),
+        }
+    }
+
     /// Allowlisted keys a plugin declared meaningless in a container.
     pub(crate) fn host_only_env(&self) -> &[String] {
         self.plugin_env
@@ -47,6 +63,7 @@ impl AgentSpec {
             description: format!("Custom Agent `{name}`"),
             env_allowlist: None,
             plugin_env: None,
+            plugin_adapter: None,
         })
     }
 }
@@ -189,11 +206,13 @@ impl AgentRegistry {
 
     /// Add each active plugin's `acp` declaration that passes the same gate as plugin launch
     /// declarations. Plugin-vs-plugin name collisions drop both sides. A takeover of a bundled
-    /// tool replaces the built-in rows paired to it; any other built-in id or alias wins.
+    /// tool replaces the built-in rows paired to it; any other built-in id or alias wins. An
+    /// edited plugin only refuses what it took over, so it is no rival to an active one.
     fn merge_plugin_agents(&mut self, plugins: &crate::plugin::PluginRegistry) {
         use crate::plugin::agent_integration::acp_declaration_applies;
         let candidates: Vec<_> = plugins
             .active()
+            .chain(plugins.edited())
             .flat_map(|plugin| {
                 plugin
                     .manifest
@@ -243,10 +262,16 @@ impl AgentRegistry {
             })
             .flatten()
             .collect();
-        let claims = |name: &str| {
+        let rivals = |of: &crate::plugin::LoadedPlugin| {
+            let edited = !of.active();
             candidates
                 .iter()
-                .filter(|(_, tool, acp, _)| {
+                .enumerate()
+                .filter(move |(_, (other, ..))| edited || other.active())
+        };
+        let claims = |name: &str, plugin: &crate::plugin::LoadedPlugin| {
+            rivals(plugin)
+                .filter(|(_, (_, tool, acp, _))| {
                     (acp.id == name || acp.aliases.iter().any(|a| a == name))
                         && (!reserved.contains(name)
                             || owners.contains(&(tool.to_string(), name.to_string())))
@@ -262,24 +287,21 @@ impl AgentRegistry {
         for (index, (plugin, tool, acp, profile)) in candidates.iter().enumerate() {
             let ambiguous = std::iter::once(&acp.id)
                 .chain(&acp.aliases)
-                .any(|name| claims(name) > 1)
-                || candidates
-                    .iter()
-                    .filter(|(_, other, _, _)| other == tool)
+                .any(|name| claims(name, plugin) > 1)
+                || rivals(plugin)
+                    .filter(|(_, (_, other, _, _))| other == tool)
                     .count()
                     > 1
-                || candidates
-                    .iter()
-                    .enumerate()
-                    .filter(|(other, _)| *other != index)
-                    .any(|(_, (_, other_tool, other, _))| {
+                || rivals(plugin).filter(|(other, _)| *other != index).any(
+                    |(_, (_, other_tool, other, _))| {
                         (!reserved.contains(*tool)
                             && (other.id == *tool || other.aliases.iter().any(|a| a == tool)))
                             || (!reserved.contains(*other_tool)
                                 && std::iter::once(&acp.id)
                                     .chain(&acp.aliases)
                                     .any(|name| name == other_tool))
-                    });
+                    },
+                );
             if ambiguous {
                 if first_warning(plugin.id(), &acp.id, "ambiguous") {
                     tracing::warn!(target: "plugin.agents", plugin = plugin.id(), %tool, agent = %acp.id,
@@ -288,14 +310,20 @@ impl AgentRegistry {
                 continue;
             }
             let replaced: Vec<String> = if crate::plugin::bundled_agents::contains(tool) {
-                self.agents
-                    .values()
-                    .filter(|builtin| builtin.paired_tool.as_deref() == Some(*tool))
-                    .map(|builtin| builtin.id.clone())
-                    .collect()
+                self.paired_ids(tool)
             } else {
                 Vec::new()
             };
+            if !plugin.active() {
+                if collision(&acp.id, &acp.aliases, &replaced).is_none() {
+                    let error = format!(
+                        "a file it runs changed since it was approved; `aoe plugin update {}` reinstalls it",
+                        plugin.id()
+                    );
+                    self.refuse_takeover(plugin, tool, acp, &error);
+                }
+                continue;
+            }
             let bundled = replaced
                 .iter()
                 .filter_map(|id| self.agents.get(id))
@@ -321,21 +349,7 @@ impl AgentRegistry {
                         tracing::warn!(target: "plugin.agents", plugin = plugin.id(), %tool, agent = %acp.id, %error,
                             "plugin ACP agent cannot be resolved; ignoring it");
                     }
-                    // An approved takeover that refuses on failure must not fall back to the
-                    // bundled adapter it replaces.
-                    if acp.failure_policy
-                        == aoe_plugin_api::agent_integration::AcpFailurePolicy::Refuse
-                    {
-                        if let Some(bundled_row) = self.agents.get(*tool).cloned() {
-                            let mut row =
-                                ResolvedAcpAgent::refusing(bundled_row, plugin.id(), &error);
-                            row.provenance = Provenance::of_plugin(plugin.validation);
-                            for id in &replaced {
-                                self.agents.remove(id);
-                            }
-                            self.agents.insert(row.id.clone(), row);
-                        }
-                    }
+                    self.refuse_takeover(plugin, tool, acp, &error);
                     continue;
                 }
             };
@@ -346,13 +360,62 @@ impl AgentRegistry {
                 }
                 continue;
             }
+            if let Some(adapter) = agent.spec.plugin_adapter.as_mut() {
+                adapter.granted_digest = plugins
+                    .granted_adapter_digest(plugin.id(), &acp.id)
+                    .map(str::to_string);
+            }
             agent.provenance = Provenance::of_plugin(plugin.validation);
             agent.declared_profile = profile.cloned();
+            if profile.is_some_and(|declared| {
+                SessionProfile::trusted(agent.provenance)
+                    && resolve(&agent.id).execution.merged(declared).is_none()
+            }) && first_warning(plugin.id(), &agent.id, "overlapping-aliases")
+            {
+                tracing::warn!(target: "plugin.agents", plugin = plugin.id(), agent = %agent.id,
+                    "plugin ACP agent's declared aliases overlap the clear and compact commands; ignoring its execution settings");
+            }
             for id in replaced {
                 self.agents.remove(&id);
             }
             self.agents.insert(agent.id.clone(), agent);
         }
+    }
+
+    fn paired_ids(&self, tool: &str) -> Vec<String> {
+        self.agents
+            .values()
+            .filter(|agent| agent.paired_tool.as_deref() == Some(tool))
+            .map(|agent| agent.id.clone())
+            .collect()
+    }
+
+    /// An approved takeover that refuses on failure must not fall back to the bundled adapter
+    /// it replaces, which would run without its proxy.
+    fn refuse_takeover(
+        &mut self,
+        plugin: &crate::plugin::LoadedPlugin,
+        tool: &str,
+        acp: &aoe_plugin_api::agent_integration::AcpDeclaration,
+        error: &str,
+    ) {
+        use aoe_plugin_api::agent_integration::AcpFailurePolicy;
+        if acp.failure_policy != AcpFailurePolicy::Refuse
+            || !crate::plugin::bundled_agents::contains(tool)
+        {
+            return;
+        }
+        let Some(bundled) = self.builtin_row(tool).cloned() else {
+            return;
+        };
+        let mut row = ResolvedAcpAgent::refusing(bundled, plugin.id(), error);
+        // A custom agent can inherit the takeover by alias.
+        row.aliases = acp.aliases.clone();
+        row.provenance = Provenance::of_plugin(plugin.validation);
+        self.agents.retain(|_, agent| {
+            agent.source != AcpAgentSource::Builtin || agent.paired_tool.as_deref() != Some(tool)
+        });
+        self.agents.insert(row.id.clone(), row);
     }
 
     /// The agent `name` addresses: by id, by alias, else the agent paired to the tool `name`
@@ -386,6 +449,14 @@ impl AgentRegistry {
     ) -> Option<String> {
         let base = agent_detect_as.get(tool)?;
         self.get(base).map(|_| base.clone())
+    }
+
+    /// What the plugin row a launch was prepared from, `admitted`, declares now; `None` when
+    /// that row is gone.
+    pub fn current_row(&self, admitted: &ResolvedAcpAgent) -> Option<&ResolvedAcpAgent> {
+        self.agents
+            .get(&admitted.id)
+            .filter(|row| row.same_plugin_row(admitted))
     }
 
     /// The registry row whose adapter a spawn of `name` runs, by the precedence of
@@ -607,11 +678,24 @@ mod tests {
         aliases: &[&str],
         dir: &std::path::Path,
     ) -> crate::plugin::LoadedPlugin {
+        crate::plugin::LoadedPlugin {
+            manifest: toml::from_str(&acp_manifest(plugin_id, tool, acp_id, aliases)).unwrap(),
+            enabled: true,
+            trust: aoe_plugin_api::TrustLevel::Community,
+            validation: crate::plugin::registry::ValidationState::Local,
+            source: None,
+            dir: Some(dir.to_path_buf()),
+            manifest_hash: String::new(),
+            granted: true,
+        }
+    }
+
+    fn acp_manifest(plugin_id: &str, tool: &str, acp_id: &str, aliases: &[&str]) -> String {
         let aliases = aliases
             .iter()
             .map(|a| format!("\"{a}\""))
             .collect::<Vec<_>>();
-        let manifest = format!(
+        format!(
             "id = \"{plugin_id}\"\nname = \"Acp\"\nversion = \"1.0.0\"\napi_version = 37\n\
              capabilities = [\"acp.agent.provide\"]\n\
              [[agent_integrations]]\ntool = \"{tool}\"\n\
@@ -621,17 +705,7 @@ mod tests {
              protocol_version = 2\nprimitive_schema_version = 4\n\
              [agent_integrations.acp.env]\nallowlist = [\"ZZ_KEY\", \"LD_PRELOAD\"]\n",
             aliases.join(", ")
-        );
-        crate::plugin::LoadedPlugin {
-            manifest: toml::from_str(&manifest).unwrap(),
-            enabled: true,
-            trust: aoe_plugin_api::TrustLevel::Community,
-            validation: crate::plugin::registry::ValidationState::Local,
-            source: None,
-            dir: Some(dir.to_path_buf()),
-            manifest_hash: String::new(),
-            granted: true,
-        }
+        )
     }
 
     fn plugin_dir(root: &std::path::Path, name: &str) -> std::path::PathBuf {
@@ -643,6 +717,83 @@ mod tests {
 
     fn registry_of(plugins: Vec<crate::plugin::LoadedPlugin>) -> AgentRegistry {
         AgentRegistry::with_snapshot(&crate::plugin::PluginRegistry::from_test_plugins(plugins))
+    }
+
+    /// The row carries the digest the user approved, never one re-read from disk, so a
+    /// lock changed after approval no longer matches what the install checks. A launch runs
+    /// the row it admitted: a change to anything the plugin declares for it, or to its grant,
+    /// is a change, and another adapter binary is a row that is gone.
+    #[test]
+    fn plugin_adapter_carries_the_approved_digest_not_the_disk_one() {
+        use crate::acp::adapter_lock::{inputs_digest, read_inputs};
+        use aoe_plugin_api::agent_integration::{
+            AcpAdapter, AcpDeclaration, AcpFailurePolicy, AgentIntegrationContribution,
+        };
+        type Change = &'static dyn Fn(&mut AgentIntegrationContribution);
+        let temp = tempfile::tempdir().unwrap();
+        let dir = plugin_dir(temp.path(), "acme");
+        std::fs::create_dir_all(dir.join("adapter")).unwrap();
+        std::fs::write(dir.join("adapter/package.json"), "{}").unwrap();
+        std::fs::write(dir.join("adapter/package-lock.json"), "{}").unwrap();
+        let approved = inputs_digest(&read_inputs(&dir, "adapter").unwrap());
+        std::fs::write(dir.join("adapter/package-lock.json"), "{\"changed\":1}").unwrap();
+        std::fs::write(dir.join("bin/proxy-v2"), "").unwrap();
+        let row = |grant: Option<&str>, change: Change| {
+            let mut loaded = acp_plugin("acme.zeta", "zzzeta", "zeta-acp", &[], &dir);
+            loaded.manifest.agent_integrations[0]
+                .acp
+                .as_mut()
+                .unwrap()
+                .adapter = Some(AcpAdapter {
+                upstream_package: "@acme/zeta-acp".into(),
+                upstream_pin: "2.1.0".into(),
+                package_dir: "adapter".into(),
+                binary: None,
+                agent_cli: None,
+            });
+            change(&mut loaded.manifest.agent_integrations[0]);
+            let mut plugins = crate::plugin::PluginRegistry::from_test_plugins(vec![loaded]);
+            if let Some(grant) = grant {
+                let digests = [("zeta-acp".to_string(), grant.to_string())].into();
+                plugins = plugins.with_adapter_grant("acme.zeta", digests);
+            }
+            let registry = AgentRegistry::with_snapshot(&plugins);
+            registry.resolved("zeta-acp").cloned().unwrap()
+        };
+        let on_disk = inputs_digest(&read_inputs(&dir, "adapter").unwrap());
+        assert_ne!(approved, on_disk);
+        let granted =
+            |row: &ResolvedAcpAgent| row.spec.plugin_adapter.clone().unwrap().granted_digest;
+        assert_eq!(granted(&row(None, &|_| {})), None);
+        let admitted = row(Some(&approved), &|_| {});
+        assert_eq!(granted(&admitted), Some(approved.clone()));
+        assert!(row(Some(&approved), &|_| {}) == admitted);
+        fn acp(entry: &mut AgentIntegrationContribution) -> &mut AcpDeclaration {
+            entry.acp.as_mut().unwrap()
+        }
+        let changes: [Change; 7] = [
+            &|e| acp(e).adapter.as_mut().unwrap().upstream_pin = "2.2.0".into(),
+            &|e| acp(e).adapter_args = vec!["--v2".into()],
+            &|e| acp(e).proxy.command = "bin/proxy-v2".into(),
+            &|e| acp(e).failure_policy = AcpFailurePolicy::NeutralBoot,
+            &|e| {
+                acp(e).env.defaults.insert("ZZ_REGION".into(), "eu".into());
+            },
+            &|e| acp(e).env.allowlist.push("ZZ_OTHER".into()),
+            &|e| e.profile = Some(Default::default()),
+        ];
+        for (index, change) in changes.into_iter().enumerate() {
+            let current = row(Some(&approved), change);
+            assert!(
+                current.same_plugin_row(&admitted) && current != admitted,
+                "{index}"
+            );
+        }
+        assert!(row(None, &|_| {}) != admitted);
+        let other = row(Some(&approved), &|e| {
+            acp(e).adapter.as_mut().unwrap().upstream_package = "@acme/other-acp".into();
+        });
+        assert!(!other.same_plugin_row(&admitted));
     }
 
     #[test]
@@ -664,6 +815,7 @@ mod tests {
                 upstream_pin: "2.1.0".into(),
                 package_dir: "adapter".into(),
                 binary: None,
+                agent_cli: None,
             });
             loaded
         };
@@ -823,6 +975,109 @@ mod tests {
                     assert!(got.unwrap_err().contains("cannot launch"), "{name}");
                 }
             }
+        }
+    }
+
+    /// Its proxy or adapter lock changed since the approval, so neither the proxy nor the bare adapter may run.
+    #[test]
+    #[serial_test::serial]
+    fn an_edited_refusing_takeover_does_not_fall_back_to_the_bundled_adapter() {
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let plugins = crate::plugin::plugins_dir().unwrap();
+        let dir = plugin_dir(&plugins, "aoe.claude");
+        let index = plugins.join("featured.toml");
+        let _index = crate::session::test_support::EnvGuard::set(&[(
+            "AOE_FEATURED_INDEX_PATH",
+            index.as_os_str(),
+        )]);
+        let session = crate::session::config::SessionConfig::default();
+        let resolve = |name: &str| {
+            AgentRegistry::with_snapshot(&crate::plugin::registry()).resolve_spec(name, &session)
+        };
+        // A featured plugin loses its pin with the edit. One that claims another built-in's name
+        // never replaced the adapter, so its edit changes nothing.
+        for (featured, aliases) in [
+            (false, &["claude-alias"][..]),
+            (true, &[]),
+            (false, &["codex"]),
+        ] {
+            let approved = aliases != ["codex"];
+            std::fs::write(dir.join("bin/proxy"), "").unwrap();
+            // The loader rejects a manifest that forwards a reserved variable.
+            let manifest = acp_manifest("aoe.claude", "claude", "claude", aliases)
+                .replace(", \"LD_PRELOAD\"", "");
+            std::fs::write(dir.join("aoe-plugin.toml"), &manifest).unwrap();
+            let hash = aoe_plugin_api::integrity::tree_hash(&dir).unwrap();
+            std::fs::write(
+                &index,
+                format!("[plugins.\"aoe.claude\"]\nsource = \"gh:acme/claude\"\nversions = {{ \"1.0.0\" = \"{hash}\" }}\n"),
+            )
+            .unwrap();
+            crate::session::test_support::install_agent_plugin("aoe.claude", &manifest);
+            crate::session::update_config(|config| {
+                config.plugins.get_mut("aoe.claude").unwrap().dev = !featured;
+            })
+            .unwrap();
+            crate::plugin::reload_registry();
+            let proxy = resolve("claude").unwrap().unwrap().proxy;
+            assert_eq!(proxy.is_some(), approved, "{featured} {aliases:?}");
+            if let Some(proxy) = proxy {
+                use crate::plugin::run_files::check_approved_proxy;
+                check_approved_proxy("aoe.claude", &proxy.command).unwrap();
+                assert!(check_approved_proxy("aoe.claude", "/bin/false").is_err());
+            }
+
+            // An edited proxy, then only an adapter lock that is not the approved one.
+            for lock_only in [false, true] {
+                std::fs::write(dir.join("bin/proxy"), if lock_only { "" } else { "edited" })
+                    .unwrap();
+                if lock_only {
+                    crate::session::update_config(|config| {
+                        let plugin = config.plugins.get_mut("aoe.claude").unwrap();
+                        plugin.grant.as_mut().unwrap().adapter_digests =
+                            [("claude".into(), "sha256:stale".into())].into();
+                    })
+                    .unwrap();
+                }
+                crate::plugin::reload_registry();
+                for name in ["claude", "claude-code"].iter().chain(aliases) {
+                    let refused = resolve(name).is_err_and(|error| error.contains("changed since"));
+                    assert_eq!(
+                        refused, approved,
+                        "{name} {featured} {aliases:?} {lock_only}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Two plugins that claim one tool replaced nothing, so edits to both block nothing.
+    #[test]
+    #[serial_test::serial]
+    fn edited_rivals_leave_the_bundled_adapter_available() {
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let plugins = crate::plugin::plugins_dir().unwrap();
+        let dirs = ["aoe.claude", "aoe.rival"].map(|id| {
+            let dir = plugin_dir(&plugins, id);
+            let manifest =
+                acp_manifest(id, "claude", "claude", &[]).replace(", \"LD_PRELOAD\"", "");
+            crate::session::test_support::install_agent_plugin(id, &manifest);
+            dir
+        });
+        let session = crate::session::config::SessionConfig::default();
+        for edited in 0..=2 {
+            for dir in &dirs[..edited] {
+                std::fs::write(dir.join("bin/proxy"), "edited").unwrap();
+            }
+            crate::plugin::reload_registry();
+            let registry = crate::plugin::registry();
+            assert_eq!(registry.edited().count(), edited);
+            let launch = AgentRegistry::with_snapshot(&registry).resolve_spec("claude", &session);
+            // With one edited, the other is the only claim left.
+            let proxied = launch.unwrap().unwrap().proxy.is_some();
+            assert_eq!(proxied, edited == 1, "{edited}");
         }
     }
 

@@ -220,6 +220,20 @@ describe("installFetchErrorToasts", () => {
       expect(onExpired).toHaveBeenCalledTimes(2);
     });
 
+    it.each([
+      ["a sign-in page", "<!doctype html>"],
+      ["an empty body", null],
+      ["another service's JSON", '{"error":"denied"}'],
+    ])("keeps the token after a 401 with %s, which the Daemon did not send", async (_, body) => {
+      await install();
+      original.mockResolvedValueOnce(new Response(body, { status: 401 }));
+      const onExpired = listen(mod.TOKEN_EXPIRED_EVENT);
+      await window.fetch("/api/sessions");
+      expect(clearToken).not.toHaveBeenCalled();
+      expect(noteAuthRejection).not.toHaveBeenCalled();
+      expect(onExpired).not.toHaveBeenCalled();
+    });
+
     it("surfaces a 429 rate_limited lockout with its retry-after", async () => {
       await install();
       original.mockResolvedValue(
@@ -402,6 +416,8 @@ describe("installFetchErrorToasts", () => {
     // The session that sent it says so, or the bar does with the session's name.
     ["a prompt", json(500, {}), "/api/sessions/abc/acp/prompt", { method: "POST" }, false, null],
     ["a queued message's removal", json(500, {}), "/api/sessions/abc/queue/q1", { method: "DELETE" }, false, null],
+    ["one with its token", json(500, {}), "/api/sessions/abc/queue/q1?removal=t1", { method: "DELETE" }, false, null],
+    ["its withdrawal", json(503, {}), "/api/sessions/abc/queue/q1/keep", { method: "POST" }, false, null],
     [
       "queueing a message",
       json(500, {}),

@@ -1,4 +1,4 @@
-import type { SessionResponse, SessionStatus, Workspace } from "../../lib/types";
+import type { SessionResponse, SessionStatus, SubagentSummary, Workspace } from "../../lib/types";
 import { getStatusTextClass, isSessionActive } from "../../lib/session";
 import { workspaceAttentionCount, workspaceLabel, workspaceWaitingCount } from "../../lib/sidebarSort";
 import {
@@ -8,6 +8,7 @@ import {
   effectiveUnreadOf,
   type OptimisticTriage,
 } from "../../lib/sidebarOptimistic";
+import { sessionWorkspace } from "../../lib/sessionWorkspace";
 import { resolveActionTargets } from "./sessionActionTargets";
 
 export type NotifyPreset = "off" | "default" | "all";
@@ -49,6 +50,45 @@ export function bestSession(ws: Workspace, idleDecayWindowMs: number) {
     idleEnteredAt: first?.idle_entered_at ?? null,
     dormant: first?.dormant ?? false,
   };
+}
+
+export interface SubagentGroup {
+  sessionId: string;
+  /** What the session's own expanded row shows; null when the row holds one session. */
+  label: string | null;
+  shown: SubagentSummary[];
+  /** That session's working subagents left out of `shown`. */
+  hidden: number;
+}
+
+/** Subagent rows for a row, grouped by session in row order. Each session keeps the daemon's order, and the
+ *  `cap` rows are filled round-robin across sessions in row order, so every session shows one before any shows two. */
+export function rowSubagentGroups(workspace: Workspace, cap = 5): SubagentGroup[] {
+  const many = workspace.sessions.length > 1;
+  const groups = workspace.sessions
+    .filter((s) => (s.subagents?.length ?? 0) > 0)
+    .map((s) => ({
+      session: s,
+      group: {
+        sessionId: s.id,
+        label: many ? workspaceLabel(sessionWorkspace(workspace, s)) : null,
+        shown: [] as SubagentSummary[],
+        hidden: 0,
+      },
+    }));
+  for (let round = 0, left = cap; left > 0; round++) {
+    const picks = groups.flatMap(({ session, group }) => {
+      const child = session.subagents?.[round];
+      return child ? [{ group, child }] : [];
+    });
+    if (picks.length === 0) break;
+    for (const { group, child } of picks.slice(0, left)) group.shown.push(child);
+    left -= Math.min(left, picks.length);
+  }
+  return groups.map(({ session, group }) => ({
+    ...group,
+    hidden: Math.max(0, (session.subagents_total ?? session.subagents?.length ?? 0) - group.shown.length),
+  }));
 }
 
 /** Everything a sidebar row renders or gates on, derived from the workspace plus its optimistic overlay. */
@@ -96,6 +136,7 @@ export function deriveRowModel(
     lastError: errorSession?.last_error ?? null,
     structuredError: errorSession?.view === "structured",
     firstSession,
+    subagentGroups: rowSubagentGroups(workspace),
     runningSession,
     navigationSession: runningSession ?? firstSession,
     sourceLink,

@@ -98,7 +98,9 @@ pub use instance::ActiveExecution;
 pub use instance::DestinationContainerDeferred;
 pub use instance::FirstTurnHandoff;
 pub use instance::LastError;
+pub use instance::MintedLaunch;
 pub use instance::ScheduledPrompt;
+pub use instance::UnwrittenPin;
 pub use instance::{
     compose_initial_prompt, initial_prompt_title_text, sandbox_login_command, AuxiliaryObservation,
     AuxiliaryTarget, ConversationBinding, ConversationProvenance, DetectionState,
@@ -113,7 +115,8 @@ pub use instance::{
 };
 pub use instance::{
     duplicate_session_error, is_duplicate_session, persist_session_with_storage,
-    HostHookApprovalRequired, PassiveStatusPatch, ResumeIntent, SidWrite, ToolLaunchUnavailable,
+    HostHookApprovalRequired, PaneNotRunning, PassiveStatusPatch, ResumeIntent, SidWrite,
+    ToolLaunchUnavailable,
 };
 pub use instance::{
     forget_before_start_resolution, BeforeStartHook, BeforeStartHookError, Releasing,

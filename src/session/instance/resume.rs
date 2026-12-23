@@ -917,9 +917,13 @@ impl Instance {
         }
     }
 
+    pub(super) fn take_default_fresh_launch(&mut self) -> bool {
+        std::mem::take(&mut self.force_fresh_next_launch) && self.resume_intent.is_default()
+    }
+
     /// Validate a requested resume independently of the cascade's retry policy.
     pub(super) fn preflight_resume_launch(&self) -> Result<()> {
-        if !self.force_fresh_next_launch && self.conversation_target().is_some() {
+        if self.conversation_target().is_some() {
             if let Some(execution) = self.resolve_launch_execution()? {
                 let validate_target = !matches!(self.resume_intent, ResumeIntent::Default)
                     || self
@@ -1047,17 +1051,36 @@ impl Instance {
         let prior = self.conversation_state();
         let skipped_failed_resume_sid =
             self.capture_then_apply_resume_policy(storage, resume_policy);
-        if let Err(error) = self.preflight_resume_launch() {
-            self.adopt_conversation_state(prior);
-            self.fail_reserved_launch(storage, generation, &error, None, None);
-            return Err(error);
-        }
         let mut abandoned = None;
-        if std::mem::take(&mut self.force_fresh_next_launch) {
+        if self.take_default_fresh_launch() {
             if prior_session_id.is_some() && skipped_failed_resume_sid.is_none() {
                 abandoned.clone_from(&self.agent_session_id);
             }
             self.resume_intent = ResumeIntent::Cleared;
+        }
+        let preflight_owned_fresh = restart
+            && revival.is_some()
+            && self.conversation_target().is_none()
+            && self
+                .host_terminal_takeover_owner
+                .as_deref()
+                .is_some_and(|owner| {
+                    crate::plugin::bundled_agents::host_terminal_provider(&self.tool) == Some(owner)
+                });
+        let preflight = if preflight_owned_fresh {
+            // An owned takeover can fail even without a conversation to attest.
+            self.resolve_launch_execution().map(|_| ())
+        } else {
+            self.preflight_resume_launch()
+        };
+        if let Err(error) = preflight {
+            if preflight_owned_fresh && retired.is_none() {
+                self.restore_capture_after_refused_revival(storage, generation, prior);
+            } else {
+                self.adopt_conversation_state(prior);
+            }
+            self.fail_reserved_launch(storage, generation, &error, None, None);
+            return Err(error);
         }
         let sandbox_prior = self
             .sandbox_info
@@ -1798,6 +1821,105 @@ mod tests {
                     header(sid, &project)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn stale_fresh_launch_flag_preserves_explicit_conversation() {
+        let sid = "018f47a6-7b80-7cc3-98a2-37b5f486b2a1";
+        let mut inst = Instance::new("resume", ".");
+        for intent in [
+            ResumeIntent::Use(sid.into()),
+            ResumeIntent::Fork { from: sid.into() },
+        ] {
+            inst.resume_intent = intent.clone();
+            inst.force_fresh_next_launch = true;
+            inst.apply_fresh_launch_intent();
+            assert_eq!(inst.resume_intent, intent);
+            assert!(!inst.force_fresh_next_launch);
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn prime_host_restart_without_sid_preserves_pane_on_preflight_failure() {
+        use crate::session::test_support::{
+            install_agent_plugin, install_login_shell_path_command, isolate_app_dir_at,
+        };
+        use crate::tmux::test_helpers::{
+            only_pane_id, pane_field, wait_for_pane_command, TmuxTestSession,
+        };
+
+        crate::tmux::test_helpers::require_tmux!();
+        const PLUGIN: &str = "agent-of-empires.prime-agent";
+        let temp = tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = isolate_app_dir_at(temp.path());
+        let _env = isolate_resume_environment(temp.path());
+        let _prime =
+            install_login_shell_path_command(temp.path(), "prime-agent", "#!/bin/sh\nexit 1\n")
+                .and_unset(&["PRIME_AGENT_CODING_AGENT_DIR"]);
+        install_agent_plugin(
+            PLUGIN,
+            r#"
+id = "agent-of-empires.prime-agent"
+name = "Prime fixture"
+version = "1.0.0"
+api_version = 21
+[[agent_integrations]]
+tool = "prime-agent"
+command = "prime-agent"
+[agent_integrations.launch]
+"#,
+        );
+
+        let mut inst = Instance::new("prime-restart-refusal", temp.path().to_str().unwrap());
+        inst.tool = "prime-agent".into();
+        inst.source_profile = "prime-restart-refusal".into();
+        inst.capture_started_at = Some(std::time::SystemTime::now());
+        inst.record_launch_declaration(Some(LaunchDeclaration {
+            plugin: PLUGIN.into(),
+            command: "prime-agent".into(),
+        }));
+        inst.extra_args = "--session-dir outside-store".into();
+        let storage = crate::session::Storage::new_unwatched(&inst.source_profile).unwrap();
+        storage
+            .update(|rows, _| {
+                rows.push(inst.clone());
+                Ok(())
+            })
+            .unwrap();
+
+        let name = crate::tmux::Session::generate_name(&inst.id, &inst.title);
+        let _pane = TmuxTestSession::from_name(&name);
+        assert!(crate::tmux::tmux_command()
+            .args(["new-session", "-d", "-s", &name, "exec sleep 60"])
+            .output()
+            .unwrap()
+            .status
+            .success());
+        let pane = only_pane_id(&name);
+        wait_for_pane_command(&pane, "sleep");
+        let pid = pane_field(&pane, "#{pane_pid}");
+
+        for enabled in [true, false] {
+            crate::session::update_config(|config| {
+                config.plugins.get_mut(PLUGIN).unwrap().enabled = enabled;
+            })
+            .unwrap();
+            crate::plugin::reload_registry();
+            let error = inst
+                .restart_with_resume_policy(None, true, ResumeAttemptPolicy::Allow)
+                .unwrap_err();
+            let error = format!("{error:#}");
+            assert_eq!(error.contains("host Terminal takeover"), enabled, "{error}");
+            assert!(
+                error.contains("Prime session directory is outside the managed store"),
+                "{error}"
+            );
+            assert_eq!(only_pane_id(&name), pane);
+            assert_eq!(pane_field(&pane, "#{pane_pid}"), pid);
+            assert_eq!(pane_field(&pane, "#{pane_dead}"), "0");
         }
     }
 

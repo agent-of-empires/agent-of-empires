@@ -418,6 +418,13 @@ pub fn dispatch(
             ctx.require(CAP_SESSION_WRITE)?;
             session_capture_set(state, ctx, params)
         }
+        "session.capture.exists" => {
+            ctx.require(CAP_SESSION_WRITE)?;
+            if plugin_api_version(ctx) < CAPTURE_EXISTS_API_VERSION {
+                return Err(DispatchError::method_not_found(method));
+            }
+            session_capture_exists(state, ctx, params)
+        }
         "sessions.list" => {
             ctx.require(CAP_SESSION_READ)?;
             sessions_list(state, params)
@@ -692,6 +699,149 @@ fn session_capture_set(
         crate::session::SidWrite::Skipped => Ok(json!({ "applied": false, "reason": "stale" })),
         crate::session::SidWrite::Failed => Err(DispatchError::internal("capture write failed")),
     }
+}
+
+/// `session.capture.exists` needs this manifest `api_version`.
+const CAPTURE_EXISTS_API_VERSION: u32 = 75;
+
+/// Report whether the conversation the host minted for a row exists in the provider's store.
+///
+/// Presence promotes the row's reserved binding so the conversation can be forked and
+/// resumed as known. Absence, for an id no report has confirmed that the launch the row last
+/// ran minted, once that launch has ended, makes the next launch start that id fresh instead
+/// of resuming it. Both need the row's reserved
+/// binding (reserved, or published by the sidecar) and the `launch_id` it last ran, and neither
+/// applies while a start is in progress; a report that does not fit is refused with
+/// `applied = false` and a reason.
+fn session_capture_exists(
+    state: &HostApiState,
+    ctx: &PluginRpcContext,
+    params: &Value,
+) -> Result<Value, DispatchError> {
+    use crate::session::{ConversationProvenance, ResumeIntent, Status, UnwrittenPin};
+
+    let session_id = str_param(params, "session_id")?.to_string();
+    let sid = str_param(params, "agent_session_id")?.to_string();
+    let exists = params
+        .get("exists")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| DispatchError::invalid_params("missing boolean param \"exists\""))?;
+    let launch_id = str_param(params, "launch_id")?.to_string();
+    if !crate::session::capture::is_valid_session_id(&sid) {
+        return Err(DispatchError::invalid_params(
+            "\"agent_session_id\" is not a session id",
+        ));
+    }
+    let storage = state
+        .storage()
+        .map_err(|error| DispatchError::internal(error.to_string()))?;
+    let instance = storage
+        .load()
+        .map_err(|error| DispatchError::internal(error.to_string()))?
+        .into_iter()
+        .find(|instance| instance.id == session_id)
+        .ok_or_else(|| DispatchError::invalid_params(format!("unknown session {session_id:?}")))?;
+    // One snapshot answers both checks, so a registry reload cannot split them.
+    let declared = instance
+        .declared_agent()
+        .filter(|agent| agent.owns_capture(&ctx.plugin_id));
+    let Some(declared) = declared else {
+        return Err(DispatchError::with_kind(
+            codes::FORBIDDEN,
+            "not_capture_owner",
+            "this plugin does not own session-id capture for the session's tool",
+        ));
+    };
+    if !declared.preassigns_in(instance.is_sandboxed()) {
+        return Ok(json!({ "applied": false, "reason": "unbound" }));
+    }
+    // A start holds this lock while it reloads the row, before it reserves; a write now would
+    // be lost to its older copy.
+    let Some(_lifecycle_lock) = storage
+        .try_acquire_instance_lifecycle_lock(&session_id)
+        .map_err(|error| DispatchError::internal(error.to_string()))?
+    else {
+        return Ok(json!({ "applied": false, "reason": "active" }));
+    };
+    // The status gate below reads the row under the update, which can differ from this copy, so
+    // probe for every absence. The agent session is found by instance id, not the stored title;
+    // a paired terminal does not block, an unreadable scan counts as live.
+    let live_pane = !exists && crate::session::trash::has_live_agent_pane(&instance);
+    let expected = instance.conversation_state();
+    let reason = storage
+        .update(|instances, _groups| {
+            let Some(row) = instances.iter_mut().find(|row| row.id == session_id) else {
+                return Ok(Some("stale"));
+            };
+            if !expected.matches(row) || row.agent_session_id.as_deref() != Some(sid.as_str()) {
+                return Ok(Some("stale"));
+            }
+            let provenance = row
+                .agent_session_binding
+                .as_ref()
+                .filter(|binding| binding.session_id == sid && binding.execution.is_some())
+                .map(|binding| &binding.provenance);
+            // A sidecar poll can publish the minted id as Observed before any conversation
+            // exists, so absence must also apply to that.
+            let accepted = match provenance {
+                Some(&ConversationProvenance::Preallocated | &ConversationProvenance::Observed) => {
+                    true
+                }
+                Some(&ConversationProvenance::Asserted | &ConversationProvenance::Imported) => {
+                    exists
+                }
+                Some(&ConversationProvenance::Unknown) | None => false,
+            };
+            if !accepted {
+                return Ok(Some("unbound"));
+            }
+            if super::agent_integration::active_launch(row) != Some(launch_id.as_str()) {
+                return Ok(Some("stale"));
+            }
+            if matches!(row.status, Status::Starting)
+                || row.has_fresh_lifecycle_reservation(crate::time::Timestamp::now())
+            {
+                return Ok(Some("active"));
+            }
+            if exists {
+                if let Some(minted) = row
+                    .minted_launch
+                    .as_mut()
+                    .filter(|minted| minted.session_id == sid)
+                {
+                    minted.confirmed = true;
+                }
+                row.unwritten_pin = None;
+                if let Some(binding) = row.agent_session_binding.as_mut() {
+                    if binding.provenance == ConversationProvenance::Preallocated {
+                        binding.provenance = ConversationProvenance::Observed;
+                    }
+                }
+                return Ok(None);
+            }
+            if live_pane || !matches!(row.status, Status::Stopped | Status::Error) {
+                return Ok(Some("active"));
+            }
+            // Only an unconfirmed id the reporting launch minted can be absent.
+            if !row.minted_launch.as_ref().is_some_and(|minted| {
+                minted.session_id == sid && minted.launch_id == launch_id && !minted.confirmed
+            }) {
+                return Ok(Some("stale"));
+            }
+            if !matches!(row.resume_intent, ResumeIntent::Default) {
+                return Ok(Some("pinned"));
+            }
+            row.unwritten_pin = Some(UnwrittenPin {
+                session_id: sid.clone(),
+                launch_id: launch_id.clone(),
+            });
+            Ok(None)
+        })
+        .map_err(|error| DispatchError::internal(error.to_string()))?;
+    Ok(match reason {
+        None => json!({ "applied": true }),
+        Some(reason) => json!({ "applied": false, "reason": reason }),
+    })
 }
 
 fn session_meta_cas(
@@ -1184,6 +1334,7 @@ fn ui_notify(
         };
         PhonePush {
             toast,
+            session_id: session_id.clone(),
             ..PhonePush::new(&ctx.plugin_id, tag, &title, body.as_deref(), target)
         }
     });
@@ -1299,7 +1450,7 @@ fn set_in_slot(inst: &mut crate::session::Instance, plugin_id: &str, key: &str, 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn ctx(caps: &[&str]) -> PluginRpcContext {
@@ -1313,7 +1464,7 @@ mod tests {
         }
     }
 
-    fn state(dir: &std::path::Path) -> HostApiState {
+    pub(crate) fn state(dir: &std::path::Path) -> HostApiState {
         HostApiState::open(&dir.join("plugin_events.db"), "default", 100).unwrap()
     }
 
@@ -2251,11 +2402,31 @@ mod tests {
 
     /// Install an approved plugin that declares session-id capture for `tool`.
     fn install_capture_plugin(plugin_id: &str, tool: &str) {
+        install_capture_plugin_at(plugin_id, tool, 22);
+    }
+
+    pub(crate) fn install_capture_plugin_at(plugin_id: &str, tool: &str, api_version: u32) {
+        let launch = |preassign: bool| {
+            if api_version < 62 {
+                return String::new();
+            }
+            format!(
+                "[agent_integrations.launch.resume]\nkind = \"flag_pair\"\nexisting = \"--resume\"\nnew_session = \"--session-id\"\n[agent_integrations.launch.capture]\nbackend = \"extension_sidecar\"\nhost = \"pane_scoped\"\nsandbox = \"unsupported\"\npreassign = {preassign}\n"
+            )
+        };
+        let plain = if api_version < 62 {
+            String::new()
+        } else {
+            format!(
+                "[[agent_integrations]]\ntool = \"plain-helper\"\ncommand = \"plain-helper\"\n[agent_integrations.session_id]\nmethod = \"plain-helper.session_id\"\n{}",
+                launch(false)
+            )
+        };
         let manifest = format!(
             r#"id = "{plugin_id}"
 name = "Capture"
 version = "1.0.0"
-api_version = 22
+api_version = {api_version}
 capabilities = ["runtime.worker"]
 
 [runtime]
@@ -2269,11 +2440,17 @@ command = "{tool}"
 
 [agent_integrations.session_id]
 method = "{tool}.session_id"
-"#
+{}{plain}"#,
+            launch(true)
         );
+        install_plugin_manifest(plugin_id, &manifest);
+    }
+
+    /// Write and grant `manifest` as `plugin_id`, then reload the registry.
+    pub(crate) fn install_plugin_manifest(plugin_id: &str, manifest: &str) {
         let dir = crate::plugin::plugins_dir().unwrap().join(plugin_id);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("aoe-plugin.toml"), &manifest).unwrap();
+        std::fs::write(dir.join("aoe-plugin.toml"), manifest).unwrap();
         crate::session::update_config(|config| {
             config.plugins.insert(
                 plugin_id.to_string(),
@@ -2284,6 +2461,9 @@ method = "{tool}.session_id"
                         ),
                         capabilities: vec!["runtime.worker".into()],
                         env_policy: None,
+                        run_files: Default::default(),
+                        takeover_policy: None,
+                        adapter_digests: Default::default(),
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..Default::default()
@@ -2483,5 +2663,305 @@ method = "{tool}.session_id"
             assert_eq!(err.code, codes::INVALID_PARAMS, "{agent_session_id:?}");
         }
         assert_eq!(row(&id).agent_session_id, None);
+    }
+
+    /// A stopped row whose launch `launch-1` minted `minted` and left it reserved.
+    pub(crate) fn seed_reserved(
+        cwd: &std::path::Path,
+        tool: &str,
+        status: crate::session::Status,
+    ) -> String {
+        seed_row(cwd, tool, &|inst| {
+            let binding = crate::session::ExecutionBinding {
+                agent: tool.into(),
+                stores: Vec::new(),
+                configuration: Vec::new(),
+                cwd: cwd.into(),
+                cwd_filesystem: "host".into(),
+                filesystem: "host".into(),
+                exported_default_store: None,
+            };
+            inst.status = status;
+            inst.agent_session_id = Some("minted".into());
+            inst.agent_session_binding = Some(crate::session::ConversationBinding {
+                session_id: "minted".into(),
+                execution: Some(binding.clone()),
+                provenance: crate::session::ConversationProvenance::Preallocated,
+                transcript_path: None,
+            });
+            inst.active_execution = Some(crate::session::ActiveExecution {
+                launch_id: "launch-1".into(),
+                binding,
+                capture: None,
+                container: None,
+                container_cwd: None,
+            });
+            inst.minted_launch = Some(crate::session::MintedLaunch {
+                session_id: "minted".into(),
+                launch_id: "launch-1".into(),
+                confirmed: false,
+            });
+        })
+    }
+
+    fn storage_update_provenance(id: &str, provenance: crate::session::ConversationProvenance) {
+        crate::session::Storage::new_unwatched("default")
+            .unwrap()
+            .update(|instances, _groups| {
+                for inst in instances.iter_mut().filter(|inst| inst.id == id) {
+                    inst.agent_session_binding.as_mut().unwrap().provenance = provenance.clone();
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    fn storage_clear_minted(id: &str) {
+        crate::session::Storage::new_unwatched("default")
+            .unwrap()
+            .update(|instances, _groups| {
+                for inst in instances.iter_mut().filter(|inst| inst.id == id) {
+                    inst.minted_launch = None;
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    pub(crate) fn report(
+        state: &HostApiState,
+        id: &str,
+        launch: &str,
+        exists: bool,
+    ) -> Result<Value, DispatchError> {
+        dispatch(
+            state,
+            &ctx_for("acme.capture", &[CAP_SESSION_WRITE]),
+            "session.capture.exists",
+            &json!({
+                "session_id": id,
+                "agent_session_id": "minted",
+                "launch_id": launch,
+                "exists": exists,
+            }),
+        )
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn capture_exists_reports_stay_inside_the_owner_launch_and_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir_at(tmp.path());
+        install_capture_plugin_at("acme.capture", "capture-helper", 75);
+        let state = state(tmp.path());
+        let stopped = seed_reserved(
+            tmp.path(),
+            "capture-helper",
+            crate::session::Status::Stopped,
+        );
+        let running = seed_reserved(
+            tmp.path(),
+            "capture-helper",
+            crate::session::Status::Running,
+        );
+        let starting = seed_reserved(
+            tmp.path(),
+            "capture-helper",
+            crate::session::Status::Starting,
+        );
+        let plain = seed_reserved(tmp.path(), "plain-helper", crate::session::Status::Stopped);
+        let other = seed_reserved(tmp.path(), "other-tool", crate::session::Status::Stopped);
+        let unbound = seed_row(tmp.path(), "capture-helper", &|inst| {
+            inst.status = crate::session::Status::Stopped;
+            inst.agent_session_id = Some("minted".into());
+        });
+
+        let err = report(&state, &other, "launch-1", false).unwrap_err();
+        assert_eq!(err.code, codes::FORBIDDEN, "not the tool's owner");
+        install_capture_plugin_at("acme.old", "old-tool", 22);
+        let old = dispatch(
+            &state,
+            &ctx_for("acme.old", &[CAP_SESSION_WRITE]),
+            "session.capture.exists",
+            &json!({}),
+        )
+        .unwrap_err();
+        assert_eq!(old.code, codes::METHOD_NOT_FOUND, "below the gate");
+        let observed = seed_reserved(
+            tmp.path(),
+            "capture-helper",
+            crate::session::Status::Stopped,
+        );
+        storage_update_provenance(&observed, crate::session::ConversationProvenance::Observed);
+        let resumed = seed_reserved(
+            tmp.path(),
+            "capture-helper",
+            crate::session::Status::Stopped,
+        );
+        storage_clear_minted(&resumed);
+        let errored = seed_reserved(tmp.path(), "capture-helper", crate::session::Status::Error);
+        let asserted = seed_reserved(
+            tmp.path(),
+            "capture-helper",
+            crate::session::Status::Stopped,
+        );
+        storage_update_provenance(&asserted, crate::session::ConversationProvenance::Asserted);
+        for (id, launch, exists, reason) in [
+            (&running, "launch-1", false, "active"),
+            (&stopped, "launch-0", false, "stale"),
+            (&starting, "launch-1", true, "active"),
+            (&starting, "launch-1", false, "active"),
+            (&plain, "launch-1", true, "unbound"),
+            (&plain, "launch-1", false, "unbound"),
+            (&resumed, "launch-1", false, "stale"),
+        ] {
+            assert_eq!(
+                report(&state, id, launch, exists).unwrap(),
+                json!({ "applied": false, "reason": reason })
+            );
+            assert!(row(id).unwritten_pin.is_none());
+        }
+        assert!(!row(&starting).agent_session_binding.unwrap().is_known());
+        {
+            let _start = state
+                .storage()
+                .unwrap()
+                .acquire_instance_lifecycle_lock(&stopped)
+                .unwrap();
+            assert_eq!(
+                report(&state, &stopped, "launch-1", false).unwrap(),
+                json!({ "applied": false, "reason": "active" }),
+                "a start holds the lifecycle lock"
+            );
+            assert!(row(&stopped).unwritten_pin.is_none());
+        }
+
+        assert_eq!(
+            report(&state, &stopped, "launch-1", false).unwrap(),
+            json!({ "applied": true })
+        );
+        assert_eq!(
+            report(&state, &observed, "launch-1", false).unwrap(),
+            json!({ "applied": true }),
+            "a sidecar-published binding"
+        );
+        assert_eq!(
+            report(&state, &asserted, "launch-1", false).unwrap(),
+            json!({ "applied": false, "reason": "unbound" })
+        );
+        assert_eq!(
+            report(&state, &unbound, "launch-1", false).unwrap(),
+            json!({ "applied": false, "reason": "unbound" })
+        );
+        assert_eq!(
+            report(&state, &errored, "launch-1", false).unwrap(),
+            json!({ "applied": true }),
+            "an Error row with no live pane"
+        );
+        assert_eq!(row(&stopped).unwritten_pin.unwrap().launch_id, "launch-1");
+        assert_eq!(
+            report(&state, &stopped, "launch-0", true).unwrap(),
+            json!({ "applied": false, "reason": "stale" }),
+            "a late presence report from an old launch"
+        );
+        assert_eq!(
+            report(&state, &stopped, "launch-1", true).unwrap(),
+            json!({ "applied": true })
+        );
+        let promoted = row(&stopped);
+        assert!(promoted.unwritten_pin.is_none());
+        assert!(promoted.agent_session_binding.unwrap().is_known());
+        assert_eq!(
+            report(&state, &stopped, "launch-1", false).unwrap(),
+            json!({ "applied": false, "reason": "stale" }),
+            "absence after presence"
+        );
+        assert!(row(&stopped).unwritten_pin.is_none());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_reported_conversation_can_be_forked_from() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir_at(tmp.path());
+        install_capture_plugin_at("acme.capture", "capture-helper", 75);
+        let state = state(tmp.path());
+        let id = seed_reserved(
+            tmp.path(),
+            "capture-helper",
+            crate::session::Status::Stopped,
+        );
+        let refusal = |inst: &crate::session::Instance| {
+            crate::session::fork::terminal_fork_seed(
+                inst.fork_parent_ref().unwrap(),
+                "child".into(),
+                false,
+            )
+            .unwrap_err()
+        };
+
+        assert!(matches!(
+            refusal(&row(&id)),
+            crate::session::fork::ForkDenied::UnqualifiedParent {
+                preallocated: true,
+                ..
+            }
+        ));
+        report(&state, &id, "launch-1", true).unwrap();
+        // The reservation no longer refuses; a declared agent has no fork strategy yet.
+        assert!(matches!(
+            refusal(&row(&id)),
+            crate::session::fork::ForkDenied::AgentCannotFork { .. }
+        ));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn capture_exists_needs_a_manifest_at_the_gate_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir_at(tmp.path());
+        install_capture_plugin_at(
+            "acme.capture",
+            "capture-helper",
+            CAPTURE_EXISTS_API_VERSION - 1,
+        );
+        let err = dispatch(
+            &state(tmp.path()),
+            &ctx_for("acme.capture", &[CAP_SESSION_WRITE]),
+            "session.capture.exists",
+            &json!({}),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, codes::METHOD_NOT_FOUND);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_declared_agent_answers_ownership_and_preassign_from_one_declaration() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _home = crate::session::test_support::isolate_app_dir_at(tmp.path());
+        install_capture_plugin_at("acme.capture", "capture-helper", 75);
+        let id = seed_reserved(
+            tmp.path(),
+            "capture-helper",
+            crate::session::Status::Stopped,
+        );
+        let old = row(&id).declared_agent().unwrap();
+
+        let path = crate::plugin::plugins_dir()
+            .unwrap()
+            .join("acme.capture/aoe-plugin.toml");
+        let resume_only = std::fs::read_to_string(path)
+            .unwrap()
+            .replace("preassign = true", "preassign = false");
+        install_plugin_manifest("acme.capture", &resume_only);
+
+        assert!(old.owns_capture("acme.capture") && old.preassigns_in(false));
+        let fresh = row(&id).declared_agent().unwrap();
+        assert!(fresh.owns_capture("acme.capture") && !fresh.preassigns_in(false));
     }
 }

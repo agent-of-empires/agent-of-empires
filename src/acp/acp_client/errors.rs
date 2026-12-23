@@ -9,8 +9,13 @@ pub enum AcpError {
     #[error("agent spawn failed: {0}")]
     Spawn(String),
     /// aoe could not set up its pinned copy of `adapter`, or the agent CLI it drives.
+    /// `repair` is the `doctor --fix` line that selects this exact adapter.
     #[error("Couldn't set up `{adapter}`: {message}")]
-    AdapterSetup { adapter: String, message: String },
+    AdapterSetup {
+        adapter: String,
+        repair: String,
+        message: String,
+    },
     /// The agent CLI a pinned adapter drives, such as `claude`, isn't installed.
     #[error("{message}")]
     AgentCliMissing { agent: String, message: String },
@@ -19,6 +24,8 @@ pub enum AcpError {
     AdapterUnavailable {
         adapter: String,
         reason: crate::acp::state::AdapterUnavailable,
+        /// The `doctor --fix` line that selects this exact adapter, when one helps.
+        repair: Option<String>,
         message: String,
     },
     /// Its own variant because POSIX cannot tell a missing cwd from a missing
@@ -35,6 +42,9 @@ pub enum AcpError {
     /// instead of burning the respawn budget against the same limit.
     #[error("agent is rate-limited during startup: {}", .0.status)]
     RateLimited(Box<crate::acp::state::RateLimitInfo>),
+    /// The plugin's adapter definition changed after setup admitted it; nothing started.
+    #[error("plugin `{plugin_id}` changed its adapter while the session was starting")]
+    AdapterDefinitionChanged { plugin_id: String },
     /// The runner's proxy launch config could not be written; no proxy ran.
     #[error("proxy launch config: {0}")]
     ProxyLaunchConfig(String),
@@ -126,6 +136,7 @@ impl AcpError {
         AcpError::AdapterUnavailable {
             adapter: adapter.to_string(),
             reason: crate::acp::state::AdapterUnavailable::NodeOverrideTooOld,
+            repair: None,
             message: format!(
                 "`{adapter}` needs Node {}.{} or newer, and AOE_ACP_NODE doesn't point at one. \
                  Update or unset it, then retry",
@@ -141,11 +152,18 @@ impl AcpError {
         reason: &super::resolve_command::Unresolved,
     ) -> Self {
         use super::resolve_command::Unresolved;
+        use crate::acp::adapters::AdapterRef;
         use crate::acp::state::AdapterUnavailable as Why;
         let command = config.spec.command.as_str();
+        let adapter = config.spec.adapter_ref();
+        let repair = adapter.as_ref().map_or_else(
+            || format!("aoe acp doctor --fix --adapter {command}"),
+            AdapterRef::install_command,
+        );
         let unavailable = |reason: Why, message: String| AcpError::AdapterUnavailable {
             adapter: command.to_string(),
             reason,
+            repair: matches!(reason, Why::AutoInstallOff | Why::NodeTooOld).then(|| repair.clone()),
             message,
         };
         match reason {
@@ -157,28 +175,33 @@ impl AcpError {
             Unresolved::NodeTooOld => unavailable(
                 Why::NodeTooOld,
                 format!(
-                    "`{command}` needs Node {}.{} or newer. Run aoe acp doctor --fix --adapter \
-                     {command}, which downloads it",
+                    "`{command}` needs Node {}.{} or newer. Run {repair}, which downloads it",
                     crate::acp::node::MIN_NODE_MAJOR,
                     crate::acp::node::MIN_NODE_MINOR
                 ),
             ),
             Unresolved::NotInstalled => match crate::acp::adapters::prebuilt_dir() {
-                Some(dir) => unavailable(
+                Some(dir) if !matches!(adapter, Some(AdapterRef::Plugin(_))) => unavailable(
                     Why::NotInAdaptersDir,
                     format!(
                         "`{command}` isn't in AOE_ACP_ADAPTERS_DIR ({})",
                         dir.display()
                     ),
                 ),
-                None => unavailable(
-                    Why::AutoInstallOff,
-                    format!(
-                        "aoe's copy of `{command}` isn't installed, and \
-                         acp.auto_install_adapters is off. Install it with: aoe acp doctor \
-                         --fix --adapter {command}"
-                    ),
-                ),
+                _ => match adapter.as_ref().and_then(AdapterRef::unapproved) {
+                    // doctor cannot approve a plugin, so no doctor hint for this case.
+                    Some(message) => unavailable(Why::Unknown, message),
+                    None => unavailable(Why::AutoInstallOff, {
+                        let label = adapter.as_ref().map_or_else(
+                            || format!("aoe's copy of `{command}`"),
+                            AdapterRef::copy_label,
+                        );
+                        format!(
+                            "{label} isn't installed, and acp.auto_install_adapters is off. \
+                                 Install it with: {repair}"
+                        )
+                    }),
+                },
             },
         }
     }
@@ -331,6 +354,52 @@ pub(super) fn acp_error_from_value(error: serde_json::Value) -> agent_client_pro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A plugin agent may share a bundled adapter's binary name; the message and the hint
+    /// clients show still select the plugin's copy, not core's.
+    #[test]
+    #[serial_test::serial]
+    fn a_same_name_plugin_adapter_keeps_its_qualified_repair_command() {
+        let _unset = crate::session::test_support::EnvGuard::unset(&["AOE_ACP_ADAPTERS_DIR"]);
+        let mut config = super::super::test_helpers::env_test_spawn_config(std::env::temp_dir());
+        config.spec.command = "claude-agent-acp".into();
+        config.spec.plugin_adapter = Some(crate::acp::adapters::PluginAdapter {
+            plugin_id: "acme".into(),
+            plugin_dir: "/nonexistent".into(),
+            agent_id: "claude-agent-acp".into(),
+            binary: "claude-agent-acp".into(),
+            args: Vec::new(),
+            upstream_package: "@acme/claude-agent-acp".into(),
+            upstream_pin: "1.0.0".into(),
+            package_dir: "adapter".into(),
+            agent_cli: None,
+            granted_digest: Some("granted".into()),
+        });
+        let missing = std::io::Error::from(std::io::ErrorKind::NotFound);
+        let error = AcpError::unresolved_adapter_spawn_error(
+            &missing,
+            &config,
+            &super::super::Unresolved::NotInstalled,
+        );
+        let qualified = "aoe acp doctor --fix --adapter acme:claude-agent-acp";
+        assert!(error.to_string().contains(qualified), "{error}");
+        let AcpError::AdapterUnavailable {
+            adapter,
+            reason,
+            repair,
+            ..
+        } = error
+        else {
+            panic!("{error}");
+        };
+        let cause = crate::acp::state::StartupCause::AdapterUnavailable {
+            adapter,
+            reason,
+            repair,
+        };
+        let hint = cause.hint().unwrap();
+        assert_eq!(hint, format!("Run `{qualified}`, then Retry"));
+    }
 
     #[test]
     fn public_prompt_error_does_not_dump_unapproved_data_shapes() {

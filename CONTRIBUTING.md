@@ -60,6 +60,19 @@ release notes. Maintenance types such as `build`, `chore`, `ci`, `docs`,
 `<type>(<scope>)?: <lowercase subject>`. A `!` after the type or scope proposes
 a major release; use it only for breaking changes that warrant one.
 
+### Plugin API version
+
+`API_VERSION` in [aoe-plugin-api](aoe-plugin-api/src/lib.rs) rises at most once
+per release, not once per PR. Raise it by one only while it equals
+`RELEASED_API_VERSION`, the last release's number. Otherwise another PR already
+raised it for the next release: keep `main`'s number and gate your new keys at
+it. A test fails when the two are more than one apart. Do not edit
+`RELEASED_API_VERSION` to make room; the release PR updates it.
+
+A new key's gate has to be above `RELEASED_API_VERSION` when it merges, so check
+again if a release ships while your PR is open. A gate that is no longer above it
+has shipped without your key: take the next number. No test catches this.
+
 ## Pull requests
 
 Open the PR against `main` and complete the template. Include:

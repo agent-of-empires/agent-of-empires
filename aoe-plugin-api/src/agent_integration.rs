@@ -163,6 +163,22 @@ pub struct AcpAdapter {
     pub package_dir: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binary: Option<AcpAdapterBinary>,
+    /// Requires API 75: the user-installed agent CLI the adapter drives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_cli: Option<AcpAgentCli>,
+}
+
+/// The agent CLI an adapter wraps, found on the user's PATH and handed to the adapter by `env`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcpAgentCli {
+    /// A bare command name, not a path.
+    pub binary: String,
+    /// Variable that carries the resolved CLI path to the adapter.
+    pub env: String,
+    /// Shown when the CLI is missing; defaults to the declaration's `display_name`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
 }
 
 /// A prebuilt standalone adapter the host prefers over the package install.
@@ -330,7 +346,7 @@ pub struct AgentProfileDeclaration {
     pub yolo_mode_id: Option<String>,
     /// Clients may offer Claude's mode taxonomy when the agent advertises no modes.
     pub legacy_mode_fallback: Option<bool>,
-    /// Requires API 76, as do the two fields after it: without a reset time, the usage-limit
+    /// Requires API 74, as do the two fields after it: without a reset time, the usage-limit
     /// banner quotes the agent's own status. Omitted means on.
     pub use_agent_wording: Option<bool>,
     /// How a user signs the agent in, shown when it reports a missing login.

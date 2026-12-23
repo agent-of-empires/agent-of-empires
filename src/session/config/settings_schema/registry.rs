@@ -80,6 +80,38 @@ mod tests {
     }
 
     #[test]
+    fn summaries_and_option_labels_are_plain_words() {
+        use super::super::WidgetKind;
+        let banned = ["AOE_", "config.toml", "Applies to every Profile"];
+        let has_flag = |text: &str| {
+            text.split_whitespace().any(|w| {
+                let w = w.trim_matches(|c: char| !c.is_alphanumeric() && c != '-');
+                w.strip_prefix("--")
+                    .is_some_and(|f| f.starts_with(char::is_alphabetic))
+            })
+        };
+        let mut bad = Vec::new();
+        for d in schema_ref() {
+            let summary = d.summary.as_deref().unwrap_or("");
+            if has_flag(summary) || banned.iter().any(|b| summary.contains(b)) {
+                bad.push(format!("{} summary: {summary}", d.path()));
+            }
+            if let WidgetKind::Select { options } = &d.widget {
+                for o in options.iter().filter(|o| {
+                    o.label == o.value.to_lowercase() && o.label.chars().any(char::is_alphabetic)
+                }) {
+                    bad.push(format!("{} option label `{}`", d.path(), o.label));
+                }
+            }
+        }
+        assert!(
+            bad.is_empty(),
+            "plain-words violations:\n{}",
+            bad.join("\n")
+        );
+    }
+
+    #[test]
     fn number_units_and_zero_meanings() {
         use super::super::{NumberUnit as U, WidgetKind, ZeroMeaning as Z};
         let got: Vec<(String, U, Option<Z>, Option<i64>)> = schema_ref()

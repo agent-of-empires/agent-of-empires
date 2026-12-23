@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { deriveRowModel } from "../sidebar/rowModel";
+import { deriveRowModel, rowSubagentGroups } from "../sidebar/rowModel";
 import { EMPTY_OPTIMISTIC } from "../../lib/sidebarOptimistic";
 import type { SessionResponse } from "../../lib/types";
 import { makeSession, makeWorkspace } from "./fixtures";
@@ -25,5 +25,35 @@ describe("deriveRowModel plugin attention (#4446)", () => {
     const model = derive([makeSession(over)], new Set(toned));
     expect(model.needsAttention).toBe(needsAttention);
     expect(model.attentionHint).toBe(attentionHint);
+  });
+});
+
+describe("rowSubagentGroups", () => {
+  const kids = (prefix: string, n: number) =>
+    Array.from({ length: n }, (_, i) => ({
+      id: `${prefix}${i + 1}`,
+      title: `${prefix}${i + 1}`,
+      state: "running" as const,
+    }));
+  const session = (id: string, title: string, n: number, total = n) =>
+    makeSession({ id, title, subagents: n ? kids(id, n) : undefined, subagents_total: n ? total : undefined });
+  it.each<[string, SessionResponse[], string | null, string[]]>([
+    ["one session keeps all five and no label", [session("a", "A", 5, 6)], null, ["-:a1,a2,a3,a4,a5+1"]],
+    [
+      "two full sessions fill the cap round-robin in daemon order",
+      [session("a", "A", 5), session("b", "B", 5, 7)],
+      null,
+      ["A:a1,a2,a3+2", "B:b1,b2+5"],
+    ],
+    ["only the second session has subagents", [session("a", "A", 0), session("b", "B", 2)], null, ["B:b1,b2+0"]],
+    [
+      "an untitled session reads as the branch",
+      [session("a", "A", 1), session("b", " ", 1)],
+      "feat",
+      ["A:a1+0", "feat:b1+0"],
+    ],
+  ])("%s", (_name, sessions, branch, want) => {
+    const groups = rowSubagentGroups(makeWorkspace("w", sessions, { branch }));
+    expect(groups.map((g) => `${g.label ?? "-"}:${g.shown.map((c) => c.id).join(",")}+${g.hidden}`)).toEqual(want);
   });
 });

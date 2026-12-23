@@ -73,7 +73,7 @@ import { SCRATCH_GROUP_ID } from "./hooks/useRepoGroups";
 import { useSendFailures } from "./hooks/app/useSendFailures";
 import { useSidebarModel } from "./hooks/app/useSidebarModel";
 import { PluginUiProvider, usePluginPages, usePluginUiEntries } from "./lib/pluginUiContext";
-import { buildPluginPageActions } from "./lib/pluginPages";
+import { buildPluginPageActions, pluginPagePath } from "./lib/pluginPages";
 import type { SidebarGroup } from "./lib/sidebarGroups";
 import { useProjects } from "./hooks/useProjects";
 import { useKeyboardShortcuts } from "./hooks/useKeyboardShortcuts";
@@ -166,7 +166,6 @@ import {
   type PanelDefaults,
 } from "./lib/panelDefaults";
 import { MobileKeyBarContext, parseMobileKeyBar, type MobileKeyBar } from "./lib/mobileKeyBar";
-import { settleSettingsIntrosReadOnly } from "./lib/settingsIntros";
 import { latestSession } from "./lib/sidebarSort";
 import { onSettingsChanged } from "./lib/settingsEvents";
 import { parseSidebarCountsShown, SidebarCountsShownContext } from "./lib/sidebarCounts";
@@ -707,7 +706,7 @@ function AppContent({
 
   // What this window notices: a focus-mode window ignores every other session's attention and sounds.
   const windowSessions = useMemo(() => noticedSessions(sessions, focusSessionId), [sessions, focusSessionId]);
-  const needsYouCount = useNeedsYouCount(windowSessions);
+  const needsYouCount = useNeedsYouCount(windowSessions, focusSessionId !== null);
   const { onSoundDue, cancelCue } = useStatusSounds(windowSessions, activeSessionId);
   const onPushedStatus = useCallback(
     (id: string, status: SessionResponse["status"], cursor: RuntimeCursor, lastIdleAt?: string) => {
@@ -722,20 +721,29 @@ function AppContent({
   // Shown in focus mode too: the focused session's sounds are blocked like any other.
   useEffect(() => onSoundBlocked(() => toastBus.handler?.info("Click anywhere on this page to turn on sounds.")), []);
 
-  // Remember the active session and restore it on a PWA relaunch (#2103). A focus window is not the main window.
+  const pluginPages = usePluginPages();
+  // Remember the open session or plugin page and restore it on a PWA relaunch (#2103). A focus window is not the main
+  // window.
   useLastSessionRestore({
     activeSessionId: focusMode ? null : activeSessionId,
+    activePluginPagePath:
+      pluginPageMatch && !focusMode
+        ? pluginPagePath({
+            plugin_id: pluginPageMatch.params.pluginId ?? "",
+            id: pluginPageMatch.params.pageId ?? "",
+          })
+        : null,
     sessions,
     sessionsLoaded,
     trashedCount,
     trashLoaded,
     loadTrash,
+    pluginPages,
   });
 
   useOrphanSweep(sessions, sessionsLoaded, error, sessionsIncomplete, trashedCount);
 
   const pluginUiEntries = usePluginUiEntries();
-  const pluginPages = usePluginPages();
   const openPluginPage = pluginPageMatch
     ? pluginPages?.find(
         (p) => p.plugin_id === pluginPageMatch.params.pluginId && p.id === pluginPageMatch.params.pageId,
@@ -1488,7 +1496,6 @@ function AppContent({
         setServerAbout(about);
         setServedProfileReady(true);
         setServedProfileCheck(null);
-        settleSettingsIntrosReadOnly(about.read_only);
       },
       settled: () => {
         setServerAboutLoaded(true);
@@ -1528,8 +1535,6 @@ function AppContent({
           if (!about || stopped()) return;
           setServerAbout(about);
           setServedProfileReady(true);
-          // Settings intro choices made before this answer was in wait to learn where they go.
-          settleSettingsIntrosReadOnly(about.read_only);
           // Read-only servers can't persist an opt-in choice, so skip the ping.
           if (!about.read_only) reportTelemetrySeen("web");
         })
@@ -2089,10 +2094,10 @@ function AppContent({
   }, [navigate, activeSessionId]);
 
   const handleClosePluginPage = useCallback(() => {
-    // A deep link has no in-app history to pop.
-    if (location.key !== "default") navigate(-1);
+    // A deep link or a restored page has no in-app history to pop. The key does not tell: a replace changes it.
+    if (((window.history.state as { idx?: number } | null)?.idx ?? 0) > 0) navigate(-1);
     else navigate("/");
-  }, [navigate, location.key]);
+  }, [navigate]);
 
   const handleOpenHelp = useCallback(() => {
     setShowHelp(true);
@@ -2716,6 +2721,7 @@ function AppContent({
                           acpWorkerState={session.acp_worker_state ?? "absent"}
                           rateLimitAutoResume={session.rate_limit_auto_resume}
                           rateLimitFailoverTo={session.rate_limit_failover_to}
+                          hidden={session.hidden}
                           rateLimitPoolExhausted={session.rate_limit_pool_exhausted}
                           accessRequest={session.access_request}
                           accessPeerTitle={linkPeerTitle(sessions, session.access_request)}

@@ -82,6 +82,21 @@ describe("useStatusSounds", () => {
     await expectOnlyProbeSounds([at("a", "Waiting")], ["waiting"]);
   });
 
+  it("drops a cue still loading when its session is hidden", async () => {
+    let release = () => {};
+    fetchSound.mockImplementationOnce(async (event: string) => {
+      await new Promise<void>((resolve) => (release = resolve));
+      return soundBytes(event);
+    });
+    mount([at("a", "Running")]);
+    await step([at("a", "Waiting")]);
+    act(() => view.result.current.onSoundDue("a", "waiting"));
+    await vi.waitFor(() => expect(fetchSound).toHaveBeenCalledWith("waiting"));
+    view.rerender({ s: [at("a", "Waiting", { hidden: true })] });
+    await act(async () => release());
+    await expectOnlyProbeSounds([at("a", "Waiting", { hidden: true })]);
+  });
+
   it("replays a cue that arrived before the refreshed list, without waiting for another poll", async () => {
     mount([at("a", "Running")]);
     // The reconnect snapshot is still in flight, so the list still shows the stale status.

@@ -63,6 +63,14 @@ impl NumberUnit {
     }
 }
 
+/// An OS a setting works on, for a setting that does nothing elsewhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Platform {
+    Macos,
+    Linux,
+}
+
 /// What a stored 0 means for a number setting whose 0 is not an amount.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -218,6 +226,9 @@ pub enum ObjectFieldWidget {
 pub struct SelectOption {
     pub value: String,
     pub label: String,
+    /// What choosing this option does; lets a client draw it as a radio row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
 }
 
 impl SelectOption {
@@ -225,6 +236,14 @@ impl SelectOption {
         Self {
             value: value.to_string(),
             label: label.to_string(),
+            description: None,
+        }
+    }
+
+    pub fn described(value: &str, label: &str, description: &str) -> Self {
+        Self {
+            description: Some(description.to_string()),
+            ..Self::new(value, label)
         }
     }
 }
@@ -345,6 +364,9 @@ pub struct FieldDescriptor {
     /// restarts; both surfaces tag it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub restart: bool,
+    /// The OSes it works on; empty means all.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub platforms: Vec<Platform>,
     /// Plugin fields: the manifest default. Core fields: the section's `Default` value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default: Option<serde_json::Value>,

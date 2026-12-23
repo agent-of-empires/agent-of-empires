@@ -251,10 +251,13 @@ fn remote_held_agent_infos<'a>(
 }
 
 /// The install command for an ACP adapter the user installs. aoe installs the
-/// ones it pins, so a global copy of those would never run.
-fn adapter_install_command(acp_command: Option<&str>) -> Option<String> {
+/// ones it pins and the ones plugins declare, so a global copy would never run.
+fn adapter_install_command(
+    spec: Option<&crate::acp::AgentSpec>,
+    acp_command: Option<&str>,
+) -> Option<String> {
     let binary = adapter_binary(acp_command)?;
-    if crate::acp::adapters::is_bundled(binary) {
+    if crate::acp::adapters::is_bundled(binary) || spec.is_some_and(|s| s.adapter_ref().is_some()) {
         return None;
     }
     crate::acp::install_hints::install_hint_for(binary).map(str::to_string)
@@ -549,8 +552,12 @@ pub async fn list_agents(
                 agent.acp_installed =
                     adapter_installed(&agent.name, &config, &host_environment, &|| false);
                 if !agent.acp_installed {
+                    let spec = acp_registry
+                        .paired_agent(&agent.name)
+                        .map(|row| &row.spec)
+                        .or_else(|| acp_registry.get(&agent.name));
                     agent.acp_install_command =
-                        adapter_install_command(agent.acp_command.as_deref());
+                        adapter_install_command(spec, agent.acp_command.as_deref());
                 }
             }
             // Every row, since the repository may give a profile-terminal agent an ACP base.
@@ -2397,8 +2404,9 @@ pub async fn system_health(State(state): State<Arc<AppState>>) -> axum::response
 
 #[derive(Serialize)]
 pub struct DockerStatus {
-    /// The runtime's command answers; `available` also needs its daemon running.
-    pub installed: bool,
+    /// Whether the runtime's command is there; `None` when the check could not tell, as on a
+    /// timeout. `available` also needs its daemon running.
+    pub installed: Option<bool>,
     pub available: bool,
     /// The configured runtime's config value (`docker`, `podman`,
     /// `apple_container`), also when it is down.
@@ -2409,10 +2417,10 @@ pub struct DockerStatus {
 
 pub async fn docker_status() -> Json<DockerStatus> {
     let result = tokio::task::spawn_blocking(|| {
-        let runtime = crate::containers::get_container_runtime();
-        let installed = runtime.is_available();
-        let available = installed && runtime.is_daemon_running();
         let config = crate::session::Config::load_or_warn();
+        let runtime = crate::containers::ContainerRuntime::from(config.sandbox.container_runtime);
+        let installed = runtime.installed();
+        let available = installed == Some(true) && runtime.is_daemon_running();
         DockerStatus {
             installed,
             available,
@@ -2427,7 +2435,7 @@ pub async fn docker_status() -> Json<DockerStatus> {
     })
     .await
     .unwrap_or(DockerStatus {
-        installed: false,
+        installed: None,
         available: false,
         runtime: None,
         runtime_name: None,
@@ -2796,23 +2804,34 @@ async fn commit_profile_owned(
     state: Arc<AppState>,
     mutation: crate::daemon::ProfileMutation,
 ) -> axum::response::Response {
+    use crate::daemon::lifecycle::{Transaction, TransactionBusy};
     use crate::daemon::{ProfileMutation, ReloadFailureCode, RuntimeHealth};
     use crate::server::reload::{load_configuration_profiles, merge_loaded_rows};
 
-    let transaction = tokio::select! {
-        _ = state.shutdown.cancelled() => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        transaction = crate::daemon::lifecycle::Transaction::acquire() => match transaction {
-            Ok(transaction) => transaction,
-            Err(error) => {
-                tracing::warn!(target: "http.api.system", %error, "profile catalogue ownership unavailable");
-                return (StatusCode::CONFLICT, crate::daemon::ApiErrorCode::LifecycleLocked.header(),
-                    Json(serde_json::json!({"error": "lifecycle_busy", "message": "Daemon lifecycle is busy"}))).into_response();
-            }
-        },
-    };
+    // A queued mutation must not hold the transaction the stop command needs to signal us.
     let namespace = tokio::select! {
+        biased;
         _ = state.shutdown.cancelled() => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
         namespace = state.profile_namespace.write() => namespace,
+    };
+    let transaction = Transaction::try_acquire();
+    if state.shutdown.is_cancelled() {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    let transaction = match transaction {
+        Ok(transaction) => transaction,
+        Err(error) if error.is::<TransactionBusy>() => {
+            return (
+                StatusCode::CONFLICT,
+                crate::daemon::ApiErrorCode::LifecycleLocked.header(),
+                Json(serde_json::json!({"error": "lifecycle_busy", "message": "Daemon lifecycle is busy"})),
+            )
+                .into_response();
+        }
+        Err(error) => {
+            tracing::warn!(target: "http.api.system", %error, "profile catalogue ownership unavailable");
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
     };
     if matches!(&mutation, ProfileMutation::Delete { name, .. } if name == &*state.served_profile())
     {
@@ -2965,8 +2984,8 @@ async fn commit_profile_owned(
             ProfileMutation::SetDefault(_) => {}
         }
     }
-    drop(namespace);
     drop(catalogue);
+    drop(namespace);
     let snapshot = match state.runtime.publish(&state).await {
         Ok(snapshot) => snapshot,
         Err(error) => {
@@ -3543,6 +3562,99 @@ mod tests {
     use axum::body::to_bytes;
     use std::collections::HashMap;
 
+    fn rename_source_profile() -> crate::daemon::ProfileMutation {
+        crate::daemon::ProfileMutation::Rename {
+            name: "source".into(),
+            body: crate::daemon::RenameProfileBody {
+                new_name: "renamed".into(),
+            },
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn queued_catalogue_rename_leaves_stop_transaction_free() -> anyhow::Result<()> {
+        use crate::daemon::lifecycle::Transaction;
+        use std::time::Duration;
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        let source = crate::session::get_profile_dir_path("source")?;
+        std::fs::create_dir_all(&source)?;
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let reader = state.profile_namespace.read().await;
+        let (queued, waiting) = tokio::sync::oneshot::channel();
+        let rename = tokio::spawn({
+            let state = state.clone();
+            async move {
+                let rename = commit_profile_owned(state, rename_source_profile());
+                tokio::pin!(rename);
+                assert!(futures_util::poll!(&mut rename).is_pending());
+                queued.send(()).unwrap();
+                rename.await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(3), waiting).await??;
+        assert!(
+            state.profile_namespace.try_read().is_err(),
+            "rename did not queue"
+        );
+        let stop = Transaction::try_acquire();
+
+        state.shutdown.cancel();
+        let response = tokio::time::timeout(Duration::from_secs(3), rename).await??;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(source.is_dir());
+        assert!(!source.with_file_name("renamed").exists());
+        assert!(stop.is_ok(), "queued rename held the stop transaction");
+        drop(reader);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn catalogue_rename_distinguishes_busy_and_unavailable_transaction() -> anyhow::Result<()>
+    {
+        use crate::daemon::lifecycle::Transaction;
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        let source = crate::session::get_profile_dir_path("source")?;
+        std::fs::create_dir_all(&source)?;
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let host = Transaction::try_acquire()?;
+        let reader = state.profile_namespace.read().await;
+        let rename = commit_profile_owned(state.clone(), rename_source_profile());
+        tokio::pin!(rename);
+        assert!(futures_util::poll!(&mut rename).is_pending());
+        assert!(
+            state.profile_namespace.try_read().is_err(),
+            "rename did not queue"
+        );
+        drop(reader);
+        let busy = tokio::time::timeout(Duration::from_secs(3), rename).await?;
+        assert_eq!(busy.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            busy.headers()[crate::daemon::ERROR_CODE_HEADER],
+            crate::daemon::ApiErrorCode::LifecycleLocked.as_str(),
+        );
+        assert!(source.is_dir());
+        assert!(!source.with_file_name("renamed").exists());
+        drop(host);
+
+        let lock =
+            crate::daemon::host_transport::local_socket_path()?.with_file_name("transaction.lock");
+        std::fs::set_permissions(lock, std::fs::Permissions::from_mode(0o644))?;
+        let unavailable = commit_profile_owned(state, rename_source_profile()).await;
+        assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!unavailable
+            .headers()
+            .contains_key(crate::daemon::ERROR_CODE_HEADER));
+        assert!(source.is_dir());
+        assert!(!source.with_file_name("renamed").exists());
+        Ok(())
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn cancelled_catalogue_waiter_cannot_abandon_rename_adoption() -> anyhow::Result<()> {
@@ -3603,6 +3715,7 @@ mod tests {
         );
         tokio::pin!(enqueue);
         assert!(futures_util::poll!(&mut enqueue).is_pending());
+        state.shutdown.cancel();
         resume.send(())?;
         assert_eq!(enqueue.await.unwrap().seq, 0);
         assert_eq!(&*state.served_profile(), "renamed");
@@ -3814,6 +3927,14 @@ mod tests {
                 StatusCode::OK,
                 "alpha",
                 &["alpha"][..],
+            ),
+            (
+                "POST",
+                "/api/profiles",
+                r#"{"name":"gamma"}"#,
+                StatusCode::CREATED,
+                "alpha",
+                &["alpha", "gamma"][..],
             ),
         ] {
             if method == "DELETE" {

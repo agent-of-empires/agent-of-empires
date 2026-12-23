@@ -92,6 +92,10 @@ impl ContainerRuntime {
         self.base.is_daemon_running()
     }
 
+    pub fn installed(&self) -> Option<bool> {
+        self.base.installed()
+    }
+
     pub fn image_exists_locally(&self, image: &str) -> bool {
         self.base.image_exists_locally(image)
     }

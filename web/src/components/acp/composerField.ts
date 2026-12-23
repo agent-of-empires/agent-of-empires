@@ -1,6 +1,6 @@
 import type { RefObject } from "react";
 
-import { draftFromAnotherTab, getDraft } from "../../lib/acpDrafts";
+import { draftFromAnotherTab, getDraft, hasDraftAttachments } from "../../lib/acpDrafts";
 import type { PromptAttachmentInput } from "../../lib/acpTypes";
 
 /** The mounted composer's field, set by the Composer inside one Session's runtime and cleared when it unmounts. */
@@ -16,7 +16,8 @@ export interface ComposerOwner {
   attachments: RefObject<PromptAttachmentInput[]>;
   /** False until the stored files have loaded: until then `attachments` may be missing some. */
   attachmentsLoaded: RefObject<boolean>;
-  setAttachments: (attachments: PromptAttachmentInput[]) => void;
+  /** Resolves true once the files are stored. */
+  setAttachments: (attachments: PromptAttachmentInput[]) => Promise<boolean>;
 }
 
 const owners = new Map<string, ComposerOwner>();
@@ -37,5 +38,8 @@ export function composerAcceptingRestore(sessionId: string, text: string): Compo
   const field = owner?.field.current;
   if (!owner || !field || field.occupied()) return undefined;
   if (![text, ""].includes(getDraft(sessionId)) && draftFromAnotherTab(sessionId)) return undefined;
-  return owner.attachmentsLoaded.current && owner.attachments.current.length === 0 ? owner : undefined;
+  // Files another tab stored after this box loaded are in storage only.
+  return owner.attachmentsLoaded.current && owner.attachments.current.length === 0 && !hasDraftAttachments(sessionId)
+    ? owner
+    : undefined;
 }
