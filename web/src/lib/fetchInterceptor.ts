@@ -78,6 +78,7 @@ export function installFetchErrorToasts(): void {
     const sameOrigin = isSameOrigin(rawUrl);
     const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
     const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+    const login = signIns;
     const toastFailures =
       isApi && !(method === "GET" ? SELF_REPORTED.has(path.split("?")[0]!) : SELF_REPORTED_ACTIONS.test(path));
 
@@ -133,7 +134,8 @@ export function installFetchErrorToasts(): void {
       if (res.status === 401 && isApi) {
         const authError = await classifyAuthError(res);
         if (authError) noteAuthRejection(signal);
-        if (authError === "login_required") {
+        // The answer to a read from before a sign-in says nothing about the new login.
+        if (authError === "login_required" && login === signIns) {
           handleLoginRequired();
         } else if (authError === "unauthorized" && !isLoginAttemptPath(path) && !ownAuth && getToken() === sentToken) {
           // A generic 401 outside login attempts means the token is dead.
@@ -224,8 +226,11 @@ function isPageLifecycleNetworkGlitch(): boolean {
   return lastPageLifecycleChangeAt > 0 && Date.now() - lastPageLifecycleChangeAt < LIFECYCLE_NETWORK_TOAST_SUPPRESS_MS;
 }
 
+let signIns = 0;
+
 /** Re-arm the dedupe after re-authentication. */
 export function resetTokenExpired(): void {
+  signIns += 1;
   tokenExpiredDispatched = false;
   loginRequiredDispatched = false;
 }

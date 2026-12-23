@@ -4,6 +4,7 @@ import { renderHook, act } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PluginUiNotification, PluginUiState } from "../lib/api";
 import { fetchPluginUiState } from "../lib/api";
+import { noteDaemonChanged } from "../lib/connectionState";
 import { reportError, reportInfo, reportOpenLink } from "../lib/toastBus";
 import { usePluginUiState } from "./usePluginUiState";
 
@@ -134,6 +135,14 @@ describe("usePluginUiState generation", () => {
   it("moves when a revision goes backwards", async () => {
     const { result } = mountPolling(revised({ "acme.kit": { s1: 3 } }), revised({ "acme.kit": { s1: 1 } }));
     await tick(0);
+    await tick(3000);
+    expect(result.current.generation).toBe(1);
+  });
+
+  it("moves when the Daemon changed, though no poll failed and the revisions are equal", async () => {
+    const { result } = mountPolling(revised({ "acme.kit": { s1: 1 } }));
+    await tick(0);
+    act(() => noteDaemonChanged());
     await tick(3000);
     expect(result.current.generation).toBe(1);
   });

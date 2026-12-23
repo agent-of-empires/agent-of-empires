@@ -463,10 +463,10 @@ export default function App() {
     // A request still under way at sign-out, or an expired login, can have left errors of whoever was here before.
     clearErrors();
     setLoginAuthenticated(true);
+    // Before the first read of the new login, so that its own rejection counts.
+    resetTokenExpired();
     // First point at which settings are readable on a login-walled server.
     void refreshAppSettings();
-    // Reset dedup flags so a future session expiry can re-fire the event.
-    resetTokenExpired();
   };
 
   const handleLogout = async () => {

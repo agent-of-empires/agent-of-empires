@@ -510,6 +510,23 @@ describe("installFetchErrorToasts", () => {
       expect(reportError).not.toHaveBeenCalled();
     });
 
+    it("does not end a login made meanwhile, whose own rejection still counts", async () => {
+      vi.useFakeTimers();
+      await install();
+      window.dispatchEvent(new Event("pageshow"));
+      const refused = () => json(401, { error: "login_required" });
+      original.mockRejectedValueOnce(cut).mockImplementation(async () => refused());
+      const onLogin = listen(mod.LOGIN_REQUIRED_EVENT);
+      const old = read();
+      await vi.advanceTimersByTimeAsync(100);
+      mod.resetTokenExpired(); // signed out and in again
+      await vi.advanceTimersByTimeAsync(READ_RETRY_PAUSE_MS);
+      expect((await old).status).toBe(401);
+      expect(onLogin).not.toHaveBeenCalled();
+      await read();
+      expect(onLogin).toHaveBeenCalledOnce();
+    });
+
     it.each(["abort", "server down"])("is given up when the pause ends in: %s", async (end) => {
       vi.useFakeTimers();
       await install();

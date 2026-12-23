@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { fetchPluginUiState, type PluginPage, type PluginUiEntry, type PluginUiNotification } from "../lib/api";
+import { onDaemonChanged } from "../lib/connectionState";
 import { reportError, reportInfo, reportOpenLink } from "../lib/toastBus";
 
 const POLL_INTERVAL = 3000;
@@ -123,6 +124,9 @@ export function usePluginUiState() {
       if (slowTimer) clearTimeout(slowTimer);
     };
   }, []);
+
+  // A restart can fall between two polls, or a retried poll can hide it.
+  useEffect(() => onDaemonChanged(() => setGeneration((g) => g + 1)), []);
 
   const poke = useCallback(() => pokeRef.current(), []);
 
