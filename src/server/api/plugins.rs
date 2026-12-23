@@ -2191,22 +2191,60 @@ mod tests {
     #[serial_test::serial]
     async fn a_successful_plugin_job_republishes_session_rows() {
         let _home = crate::session::test_support::isolate_app_dir();
-        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let route = |c: &mut crate::session::Config| {
+            let detect_as = &mut c.session.agent_detect_as;
+            detect_as.insert("work-claude".into(), "claude".into());
+        };
+        crate::session::config::update_config(route).unwrap();
+        let mut row = crate::session::Instance::new("routed", "/repo");
+        row.view = crate::session::View::Structured;
+        row.agent_name = Some("work-claude".into());
+        let state = crate::server::test_support::build_test_app_state(vec![row]);
+        let providers = |snapshot: &crate::server::runtime::PublishedSnapshot| {
+            snapshot.value.contents.sessions[0].acp_providers.len()
+        };
+        assert!(providers(&state.runtime.publish(&state).await.unwrap()) > 0);
+        let mut dashboard = state.runtime.subscribe_snapshots();
+        let mut publisher = None;
         for succeeds in [false, true] {
             state.runtime.take_publish_request().await;
+            if succeeds {
+                let publish = crate::server::runtime::publish_loop(state.clone());
+                publisher = Some(tokio::spawn(publish));
+            }
             let response = start_job(
                 state.clone(),
                 PluginJobKind::Uninstall,
                 "acme.gone".into(),
                 move |_| async move {
                     anyhow::ensure!(succeeds, "uninstall refused");
+                    // Stands in for the agent declaration the uninstall takes away.
+                    crate::session::config::update_config(|c| {
+                        c.session.agent_detect_as.remove("work-claude")
+                    })?;
                     Ok(())
                 },
             )
             .await;
             finish(&state, response).await;
-            assert_eq!(state.runtime.take_publish_request().await, succeeds);
+            if !succeeds {
+                assert!(!state.runtime.take_publish_request().await);
+            }
         }
+        // The idle dashboard gets the row without the providers, with no session activity.
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !dashboard
+                .borrow_and_update()
+                .as_ref()
+                .is_some_and(|snapshot| providers(snapshot) == 0)
+            {
+                dashboard.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        state.shutdown.cancel();
+        publisher.unwrap().await.unwrap();
         state.runtime.work.drain().await;
     }
 
