@@ -1,5 +1,6 @@
-// #7679: what needs you is counted in the unread colour, turning to the waiting colour when a Session waits; only
-// errors stay red. Checked in a dark and a light builtin, on a phone and a desktop.
+// #7679: what needs you is counted in the unread colour, turning to the waiting colour when a Session waits; errors
+// are counted in red. The unread and error counts read at 4.5:1 on the sidebar. Checked in a dark and a light builtin,
+// on a phone and a desktop.
 
 import type { Locator } from "@playwright/test";
 import { test, expect } from "./helpers/mockedTest";
@@ -20,6 +21,7 @@ const THEMES = {
       "--color-status-unread": "#38bdf8",
       "--color-status-unread-text": "#38bdf8",
       "--color-status-error": "#ef4444",
+      "--color-status-error-text": "#f05353",
       "--color-text-primary": "#e2e8f0",
       "--color-text-secondary": "#acb7c8",
       "--color-text-dim": "#8693a5",
@@ -37,6 +39,7 @@ const THEMES = {
       "--color-status-unread": "#7287fd",
       "--color-status-unread-text": "#5261b6",
       "--color-status-error": "#d20f39",
+      "--color-status-error-text": "#c10e34",
       "--color-text-primary": "#2f3141",
       "--color-text-secondary": "#0f4c57",
       "--color-text-dim": "#5d5f67",
@@ -111,10 +114,9 @@ for (const [name, theme] of Object.entries(THEMES)) {
     await expect(count("shop")).toContainText("2 need you · 1 waiting");
     await expect(count("docs")).toHaveCSS("color", rgb(vars["--color-status-unread-text"]));
     expect((await ink(count("docs"))).contrast).toBeGreaterThanOrEqual(4.5);
-    await expect(header("ops").getByTestId("sidebar-group-error-badge")).toHaveCSS(
-      "background-color",
-      rgb(vars["--color-status-error"]),
-    );
+    const errors = header("ops").getByTestId("sidebar-group-error-badge");
+    await expect(errors).toHaveCSS("color", rgb(vars["--color-status-error-text"]));
+    expect((await ink(errors)).contrast).toBeGreaterThanOrEqual(4.5);
     await expect(count("ops")).toHaveCount(0);
   };
 
