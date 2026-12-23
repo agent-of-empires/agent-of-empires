@@ -175,6 +175,12 @@ fn refused_admission(id: &str, what: &str, error: SupervisorError) -> ResumeOutc
     }
 }
 
+/// A pending fork's stored row; an undecodable row fails the read instead of being quarantined.
+fn stored_fork_row(profile: &str, id: &str) -> anyhow::Result<Option<crate::session::Instance>> {
+    let (rows, _) = crate::session::Storage::new_unwatched(profile)?.load_complete_with_groups()?;
+    Ok(rows.into_iter().find(|row| row.id == id))
+}
+
 pub(super) async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> ResumeOutcome {
     let id = target.id.clone();
     let in_flight_turn = target.in_flight_turn;
@@ -246,12 +252,9 @@ pub(super) async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> Re
                 // The launch records the fork's roster on disk, which the cache may not hold yet.
                 let fork = if fork_pending {
                     let (profile, wanted) = (target.source_profile.clone(), id.clone());
-                    let row = tokio::task::spawn_blocking(move || {
-                        let rows = crate::session::Storage::new_unwatched(&profile)
-                            .and_then(|storage| storage.load())?;
-                        Ok::<_, anyhow::Error>(rows.into_iter().find(|row| row.id == wanted))
-                    })
-                    .await;
+                    let row =
+                        tokio::task::spawn_blocking(move || stored_fork_row(&profile, &wanted))
+                            .await;
                     match row {
                         Ok(Ok(row)) => row.and_then(|row| {
                             let from = row.fork_pending?;
@@ -302,9 +305,11 @@ pub(super) async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> Re
                     Ok(Err(SupervisorError::SpawnCancelled(_))) => {
                         return ResumeOutcome::SpawnFinished
                     }
-                    Ok(Err(SupervisorError::Acp(
-                        crate::acp::acp_client::AcpError::AttachTimedOut,
-                    ))) => {
+                    // An unreadable store keeps the runner for another attachment attempt.
+                    Ok(Err(
+                        SupervisorError::Acp(crate::acp::acp_client::AcpError::AttachTimedOut)
+                        | SupervisorError::NativeStoreUnavailable,
+                    )) => {
                         return ResumeOutcome::Retry;
                     }
                     Ok(Err(e)) => {
@@ -815,6 +820,30 @@ pub(super) async fn respawn_drained_stale_workers(state: &Arc<AppState>) {
 mod tests {
     use super::super::test_fixtures::{structured_instance, test_state};
     use super::*;
+
+    /// An unreadable neighbouring row fails a pending fork's roster read, which the
+    /// adoption retries, and the row is not quarantined.
+    #[test]
+    #[serial_test::serial]
+    fn a_fork_roster_read_refuses_an_unreadable_neighbouring_row() {
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let mut row = Instance::new("fork", "/tmp");
+        row.fork_pending = Some("parent".into());
+        let id = row.id.clone();
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row]);
+        let storage = crate::session::Storage::new_unwatched("default").unwrap();
+        let path = storage.sessions_path().to_path_buf();
+        let mut data: Vec<serde_json::Value> =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        data.push(serde_json::json!({"id": 5, "path": 5}));
+        std::fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
+        let before = std::fs::read(&path).unwrap();
+
+        assert!(stored_fork_row("default", &id).is_err());
+
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(!path.with_file_name("sessions.corrupt.jsonl").exists());
+    }
 
     #[tokio::test]
     #[serial_test::serial]

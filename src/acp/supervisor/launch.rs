@@ -1555,13 +1555,14 @@ async fn capture_durable_launch(
     let id = session_id.to_owned();
     tokio::task::spawn_blocking(move || {
         let storage = crate::session::Storage::open_unwatched(&profile)
+            .map(CompleteStorage)
             .map_err(|error| SupervisorError::Acp(AcpError::Spawn(error.to_string())))?;
         let _lock = storage
+            .0
             .acquire_instance_lifecycle_lock(&id)
             .map_err(|error| SupervisorError::Acp(AcpError::Spawn(error.to_string())))?;
-        let row = storage
-            .load()
-            .map_err(|error| SupervisorError::Acp(AcpError::Spawn(error.to_string())))?
+        let row = crate::session::SessionStore::load(&storage)
+            .map_err(|error| admission_error(error, &id))?
             .into_iter()
             .find(|row| row.id == id)
             .ok_or_else(|| SupervisorError::SessionGone(id.clone()))?;
@@ -1583,6 +1584,75 @@ async fn capture_durable_launch(
     })
     .await
     .map_err(|error| SupervisorError::Acp(AcpError::Spawn(error.to_string())))?
+}
+
+/// A plain store for an admission without a daemon store: an undecodable row fails its
+/// reads and writes instead of being quarantined out of the catalogue.
+struct CompleteStorage(crate::session::Storage);
+
+impl crate::session::SessionStore for CompleteStorage {
+    fn storage(&self) -> &crate::session::Storage {
+        &self.0
+    }
+
+    fn load(&self) -> anyhow::Result<Vec<crate::session::Instance>> {
+        self.0
+            .load_complete_with_groups()
+            .map(|(rows, _)| rows)
+            .map_err(|error| error.context(crate::session::NativeStoreUnavailable))
+    }
+
+    fn check_available(&self) -> anyhow::Result<()> {
+        crate::session::SessionStore::check_available(&self.0)
+    }
+
+    fn configuration(
+        &self,
+        profile: Option<&str>,
+    ) -> anyhow::Result<crate::session::config::Config> {
+        crate::session::SessionStore::configuration(&self.0, profile)
+    }
+
+    fn sandbox_configuration(
+        &self,
+        base: &crate::session::config::SandboxConfig,
+        project: &std::path::Path,
+    ) -> anyhow::Result<Option<crate::session::config::SandboxConfig>> {
+        crate::session::SessionStore::sandbox_configuration(&self.0, base, project)
+    }
+
+    fn commit(&self, mutation: &mut crate::session::SessionMutation<'_>) -> anyhow::Result<()> {
+        self.0.update_complete(mutation)
+    }
+
+    fn managed_capture_store_is_exclusive(
+        &self,
+        current: &crate::session::Instance,
+        backend: crate::agents::SessionCaptureBackend,
+        current_store: &std::path::Path,
+    ) -> anyhow::Result<bool> {
+        crate::session::SessionStore::managed_capture_store_is_exclusive(
+            &self.0,
+            current,
+            backend,
+            current_store,
+        )
+    }
+
+    fn commit_sandbox_checkpoint(
+        &self,
+        checkpoint: crate::migrations::v027_isolate_sandbox_stores::LockedSandboxCheckpoint<'_>,
+    ) -> anyhow::Result<()> {
+        crate::session::SessionStore::commit_sandbox_checkpoint(&self.0, checkpoint)
+    }
+
+    fn migrate_sandbox_store(
+        &self,
+        id: &str,
+        runtime: &crate::containers::ContainerRuntime,
+    ) -> anyhow::Result<()> {
+        crate::session::SessionStore::migrate_sandbox_store(&self.0, id, runtime)
+    }
 }
 
 /// A stop cancelled an explicit resume whose caller observed its intent earlier. The
@@ -5892,5 +5962,39 @@ time.sleep(60)
         assert!(owes_fork_children(&runner(forked), false));
         assert!(!owes_fork_children(&WorkerKind::Attached, false));
         assert!(!owes_fork_children(&runner(plain()), false));
+    }
+
+    /// An admission without a daemon store refuses an undecodable row instead of quarantining it.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_plain_admission_keeps_an_unreadable_neighbouring_row() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut row = crate::session::Instance::new("fork", "/tmp");
+        row.fork_pending = Some("parent".into());
+        let id = row.id.clone();
+        let storage = crate::session::Storage::new_unwatched("default").unwrap();
+        storage
+            .update(|rows, _| {
+                rows.push(row);
+                Ok(())
+            })
+            .unwrap();
+        let path = storage.sessions_path().to_path_buf();
+        let mut data: Vec<serde_json::Value> =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        data.push(serde_json::json!({"id": 5, "path": 5}));
+        std::fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
+        let before = std::fs::read(&path).unwrap();
+
+        let refused = capture_durable_launch(Some("default"), &id, None, false).await;
+        assert!(matches!(
+            refused,
+            Err(SupervisorError::NativeStoreUnavailable)
+        ));
+        let plain = CompleteStorage(crate::session::Storage::open_unwatched("default").unwrap());
+        record_fork_children(&plain, 0, &id, "parent", &[]).unwrap_err();
+
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(!path.with_file_name("sessions.corrupt.jsonl").exists());
     }
 }

@@ -230,7 +230,8 @@ pub(crate) fn prepare_acp_context(
     continuation: crate::acp::supervisor::SandboxContinuation,
 ) -> Result<AcpLaunchContext> {
     let storage = crate::session::Storage::new_unwatched(profile)?;
-    storage.update(|instances, _| {
+    // A launch must not quarantine an unreadable neighbouring row while it clears fork markers.
+    storage.update_complete(|instances, _| {
         let instance = instances
             .iter_mut()
             .find(|instance| instance.id == id)

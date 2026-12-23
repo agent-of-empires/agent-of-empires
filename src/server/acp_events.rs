@@ -854,6 +854,8 @@ async fn listen_to_acp_events(
                 live_worker,
             );
             canonical_changed |= profile_to_save.is_some();
+            let profile_to_save =
+                profile_to_save.map(|profile| (profile, inst.lifecycle_generation));
             let idle_stamp = inst
                 .last_idle_at
                 .filter(|_| inst.last_idle_at != idle_before)
@@ -918,31 +920,23 @@ async fn listen_to_acp_events(
         // Persist `acp_session_id` to disk if the field changed.
         // Sync FS (file copy + JSON write) goes through spawn_blocking
         // so the runtime stays responsive under large session lists.
-        if let Some(profile) = profile_to_save {
+        if let Some((profile, generation)) = profile_to_save {
             let session_id_for_log = frame.session_id.clone();
             let session_id_for_save = frame.session_id.clone();
-            let profile_for_save = profile;
-            let acp_change_for_save = acp_change;
-            let file_watch = state.file_watch.clone();
-            let save_result = tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
-                let storage = crate::session::Storage::new(&profile_for_save, file_watch)?;
-                storage.update(|all, _groups| {
-                    let found = all.iter().any(|i| i.id == session_id_for_save);
-                    if let Some(inst) = all.iter_mut().find(|i| i.id == session_id_for_save) {
-                        apply_acp_session_change(
-                            inst,
-                            &session_id_for_save,
-                            acp_change_for_save.as_ref(),
-                            false,
-                            live_worker,
-                        );
-                    }
-                    Ok(found)
-                })
+            let save_state = state.clone();
+            let save_result = tokio::task::spawn_blocking(move || {
+                persist_acp_session_change(
+                    save_state,
+                    &profile,
+                    &session_id_for_save,
+                    generation,
+                    acp_change.as_ref(),
+                    live_worker,
+                )
             })
             .await;
             match save_result {
-                Ok(Ok(_)) => {}
+                Ok(Ok(())) => {}
                 Ok(Err(e)) => {
                     tracing::warn!(
                         target: "acp.event_listener",
@@ -963,6 +957,30 @@ async fn listen_to_acp_events(
             state.runtime.request_publish();
         }
     }
+}
+
+/// Commit the change to the row of `generation` only, through the daemon store, so a stale
+/// change cannot clear a newer launch's markers and an unreadable neighbouring row is kept.
+fn persist_acp_session_change(
+    state: Arc<AppState>,
+    profile: &str,
+    id: &str,
+    generation: u64,
+    change: Option<&AcpSessionChange>,
+    live_worker: bool,
+) -> anyhow::Result<()> {
+    use crate::session::SessionStore;
+    let native = crate::server::session_store::NativeSessionStore::open(state, profile, None)?;
+    let _lifecycle = native.storage().acquire_instance_lifecycle_lock(id)?;
+    native.commit_metadata(&mut |rows, _| {
+        if let Some(row) = rows
+            .iter_mut()
+            .find(|row| row.id == id && row.lifecycle_generation == generation)
+        {
+            apply_acp_session_change(row, id, change, false, live_worker);
+        }
+        Ok(())
+    })
 }
 
 pub(super) async fn recover_missed_retry_assignment(state: &Arc<AppState>, id: &str) {
@@ -3430,6 +3448,34 @@ mod tests {
             "a non-fork reset must not consume import_pending"
         );
         assert!(profile.is_some(), "the reset must persist");
+    }
+
+    /// A clear commits only to the row of the lifecycle generation it was observed in.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_clear_from_an_older_generation_keeps_the_fork_markers() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut row = Instance::new("fork", "/tmp");
+        row.view = crate::session::View::Structured;
+        row.fork_pending = Some("parent".into());
+        let (id, generation) = (row.id.clone(), row.lifecycle_generation);
+        let state = test_support::build_native_test_app_state(vec![row]).await;
+        for (observed, kept) in [(generation.wrapping_sub(1), true), (generation, false)] {
+            let (state, id) = (state.clone(), id.clone());
+            tokio::task::spawn_blocking(move || {
+                let cleared = Some(&AcpSessionChange::Cleared);
+                persist_acp_session_change(state, "default", &id, observed, cleared, true)
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            let disk = test_support::load_instances_from_disk_for_test("default");
+            assert_eq!(
+                disk[0].fork_pending.is_some(),
+                kept,
+                "generation {observed}"
+            );
+        }
     }
 
     // Applying Cleared must null the stored id and force a clean restart by
