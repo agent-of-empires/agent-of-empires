@@ -22,7 +22,7 @@ import { GROUP_DOT_STATE, MARK_MEANING, meaningText } from "../../lib/sidebarMar
 import { useContextMenu } from "../useContextMenu";
 import { useLongPress } from "./useLongPress";
 import { FoldChevron, PlusIcon } from "../icons";
-import { COUNT_PILL, DISABLED_ICON_BUTTON } from "./styles";
+import { DISABLED_ICON_BUTTON } from "./styles";
 import { rowSessionCount, type SessionTest } from "./filterGroups";
 import { NAV_ITEM, onSidebarArrowKey, refocusNearbyWhenRemoved } from "./keyboardNav";
 import type { DragHandleProps } from "./types";
@@ -74,6 +74,11 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
   });
   const compact = useSidebarCompact();
   const countsShown = useSidebarCountsShown();
+  const countPill = `shrink-0 rounded-full px-1.5 text-[11px] md:text-meta tabular-nums ${
+    compact
+      ? "min-w-[1.25rem] font-semibold leading-[1.25rem] text-center"
+      : "inline-flex items-center gap-1 h-[18px] font-medium"
+  }`;
 
   const dotClass = STATUS_DOT_CLASS[group.status === "active" ? "Running" : "Idle"] ?? "bg-status-idle";
   // A straight edge: the header's rounding would curve the bar into a bracket.
@@ -214,17 +219,18 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
           >
             {group.displayName}
           </span>
-          {/* The compact rail fits one badge's width, so there both stack and the count drops its dot. */}
+          {/* The compact rail fits one badge's width, so there both stack and the counts drop their dots. */}
           {/* A hidden Group needs you only through its rows' own markers. */}
           {countsShown && !props.hidden && (errorCount > 0 || needsYou > 0) && (
             <span className={compact ? "shrink-0 flex flex-col items-end gap-0.5" : "contents"}>
               {errorCount > 0 && (
                 <Tooltip text={errorCountText(errorCount)}>
                   <span
-                    className={`${COUNT_PILL} bg-status-error text-white`}
+                    className={`${countPill} bg-status-error/10 text-status-error-text`}
                     data-testid="sidebar-group-error-badge"
                     aria-label={errorCountText(errorCount)}
                   >
+                    {!compact && <span aria-hidden="true" className="size-1.5 rounded-full bg-status-error" />}
                     {errorCount}
                   </span>
                 </Tooltip>
@@ -232,14 +238,10 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
               {needsYou > 0 && (
                 <Tooltip text={needsYouText}>
                   <span
-                    className={`shrink-0 rounded-full px-1.5 text-[11px] md:text-meta tabular-nums ${
+                    className={`${countPill} ${
                       waitingCount > 0
                         ? "bg-status-waiting/15 text-status-waiting-text"
                         : "bg-status-unread/10 text-status-unread-text"
-                    } ${
-                      compact
-                        ? "min-w-[1.25rem] font-semibold leading-[1.25rem] text-center"
-                        : "inline-flex items-center gap-1 h-[18px] font-medium"
                     }`}
                     data-testid="sidebar-group-needs-you-badge"
                   >
