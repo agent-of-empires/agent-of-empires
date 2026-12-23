@@ -409,40 +409,6 @@ impl AgentRegistry {
         self.get(base).map(|_| base.clone())
     }
 
-    /// Move a captured plugin adapter launch to what its agent declares now: the adapter, its
-    /// arguments, its grant and the launched proxy together, keeping arguments a command
-    /// override put first. Returns the row's proxy, whose compat the launch takes too. A row
-    /// that is gone, disabled or names another binary keeps the capture without a grant, so
-    /// nothing installs or runs it.
-    pub fn refresh_plugin_adapter(
-        &self,
-        spec: &mut AgentSpec,
-        launched_proxy: Option<&mut ProxySpec>,
-    ) -> Option<&ProxySpec> {
-        let captured = spec.plugin_adapter.as_mut()?;
-        let current = self.agents.values().find_map(|agent| {
-            let row = agent.spec.plugin_adapter.as_ref()?;
-            (row.plugin_id == captured.plugin_id
-                && row.agent_id == captured.agent_id
-                && row.binary == captured.binary)
-                .then_some((row, agent.proxy.as_ref()?))
-        });
-        let refreshed = current.and_then(|(row, proxy)| {
-            let prefix = spec.args.strip_suffix(captured.args.as_slice())?;
-            Some(([prefix, row.args.as_slice()].concat(), row, proxy))
-        });
-        let Some((args, row, proxy)) = refreshed else {
-            captured.granted_digest = None;
-            return None;
-        };
-        spec.args = args;
-        *captured = row.clone();
-        if let Some(launched) = launched_proxy {
-            launched.clone_from(proxy);
-        }
-        Some(proxy)
-    }
-
     /// What the plugin row a launch was prepared from, `admitted`, declares now; `None` when
     /// that row is gone.
     pub fn current_row(&self, admitted: &ResolvedAcpAgent) -> Option<&ResolvedAcpAgent> {

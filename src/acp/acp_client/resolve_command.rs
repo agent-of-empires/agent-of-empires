@@ -131,28 +131,6 @@ pub fn derived_agent_cli_env(
     Ok(Some((key, path.to_string_lossy().into_owned())))
 }
 
-/// Every new process runs the adapter its plugin declares now, under the approval in force
-/// now; a running one keeps its lease.
-pub fn revalidate_plugin_adapter(config: &mut super::SpawnConfig) {
-    if config.spec.plugin_adapter.is_none() {
-        return;
-    }
-    let registry = crate::acp::agent_registry::AgentRegistry::with_defaults();
-    if let Some(row) = config
-        .admitted
-        .as_deref()
-        .and_then(|admitted| registry.current_row(admitted))
-    {
-        config.admitted = Some(Box::new(row.clone()));
-    }
-    // A dropped proxy stays dropped: only a launch still holding one takes the current one.
-    let Some(current) = registry.refresh_plugin_adapter(&mut config.spec, config.proxy.as_mut())
-    else {
-        return;
-    };
-    config.adapter_compat.clone_from(&current.adapter);
-}
-
 /// The final check before a process starts: it runs the plugin row its setup admitted,
 /// every field of it, or none. A row that is gone refuses: a plugin adapter loses its grant,
 /// so nothing installs or runs it.

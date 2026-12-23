@@ -59,7 +59,7 @@ pub use resolve_command::skip_fixed_search_dirs;
 pub use resolve_command::{
     adapter_needing_setup, check_admitted_plugin_adapter, derived_agent_cli_env, find_agent_binary,
     inject_agent_cli_env, install_pinned_adapter, is_bare_command, on_agent_path,
-    resolve_agent_command, revalidate_plugin_adapter, ResolvedAgentCommand, Unresolved,
+    resolve_agent_command, ResolvedAgentCommand, Unresolved,
 };
 pub(crate) use runner::wrap_in_scope;
 pub use session_sandbox::{effective_launch_env, SessionSandbox};

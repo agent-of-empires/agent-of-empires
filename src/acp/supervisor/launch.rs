@@ -8,7 +8,8 @@ use tokio::sync::{mpsc, Mutex};
 use tracing::{debug, info, warn};
 
 use super::agents::{
-    launch_keys, log_wrapper_substitution, prepare_agent_command, wrapper_substitution_for,
+    launch_keys, log_wrapper_substitution, prepare_agent_command, resolve_agent_spec,
+    wrapper_substitution_for,
 };
 use super::publish::collect_resumable_background_agent_launches;
 use super::{
@@ -328,7 +329,13 @@ impl<S: BroadcastSink> Supervisor<S> {
         if let AdapterSetup::Failed(error) = &setup {
             if matches!(error, AcpError::AdapterDefinitionChanged { .. }) {
                 readmitted = true;
-                resolved = match self.readmit(&req, &mut config).await {
+                resolved = match redefine(
+                    &mut config,
+                    req.source_profile.clone(),
+                    req.proxy.clone(),
+                )
+                .await
+                {
                     Ok(current) => current,
                     Err(error) => {
                         drop(warmup_guard);
@@ -390,13 +397,14 @@ impl<S: BroadcastSink> Supervisor<S> {
         let mut launched =
             (self.launcher)(config.clone(), AcpSessionId(session_id.to_string())).await;
         if !readmitted && definition_changed(&launched) {
-            resolved = match self.readmit(&req, &mut config).await {
-                Ok(current) => current,
-                Err(error) => {
-                    drop(warmup_guard);
-                    return Err(self.refused_readmission(&lease, error).await);
-                }
-            };
+            resolved =
+                match redefine(&mut config, req.source_profile.clone(), req.proxy.clone()).await {
+                    Ok(current) => current,
+                    Err(error) => {
+                        drop(warmup_guard);
+                        return Err(self.refused_readmission(&lease, error).await);
+                    }
+                };
             launched = set_up_and_launch(
                 &self.launcher,
                 installer,
@@ -617,100 +625,6 @@ impl<S: BroadcastSink> Supervisor<S> {
         Some(lock.lock_owned().await)
     }
 
-    /// The part of a launch the registry decides, from one snapshot, with the config it read.
-    async fn launch_definition(
-        &self,
-        req: &SpawnRequest,
-    ) -> Result<(crate::session::Config, LaunchDefinition), SupervisorError> {
-        let profile = req.source_profile.clone().unwrap_or_default();
-        let config_path = req.config_path.clone();
-        let (resolved_cfg, policy) = tokio::task::spawn_blocking(move || {
-            (
-                resolve_config_with_repo_or_warn(&profile, &config_path),
-                AgentPolicy::load(),
-            )
-        })
-        .await
-        .map_err(|e| {
-            SupervisorError::InvalidAgentCommand(format!("config load task failed: {e}"))
-        })?;
-        let registry = self.registry_snapshot().await;
-        let SpawnSpec {
-            mut spec,
-            from_registry: spec_from_registry,
-            proxy: registry_proxy,
-        } = self.resolve_agent_spec(&registry, &req.agent, &resolved_cfg.session, &policy)?;
-        prepare_agent_command(
-            &req.agent,
-            spec_from_registry,
-            req.agent_command_override.as_ref(),
-            &mut spec,
-        )?;
-        // Resolved here, before the worker is installed, so no await sits between the install
-        // and `set_mode`, and pinned on the worker for its prompts.
-        let resolved = crate::acp::agent_profiles::resolve_session(
-            &registry,
-            &resolved_cfg.session,
-            &req.agent,
-        );
-        let wrapper_substitution = wrapper_substitution_for(
-            &registry,
-            &req.tool,
-            &req.agent,
-            spec_from_registry,
-            &resolved_cfg.session.agent_detect_as,
-        );
-        let admitted = registry
-            .launched_row(&req.agent, &resolved_cfg.session)
-            .filter(|row| row.source != AcpAgentSource::Builtin)
-            .map(|row| Box::new(row.clone()));
-        let definition = LaunchDefinition {
-            spec,
-            proxy: req.proxy.clone().or(registry_proxy),
-            command_override: req
-                .agent_command_override
-                .clone()
-                .filter(|_| spec_from_registry),
-            resolved,
-            wrapper_substitution,
-            admitted,
-        };
-        Ok((resolved_cfg, definition))
-    }
-
-    /// Move a prepared launch whose plugin row changed to the current one, prepared in full.
-    /// The environment and MCP servers follow the wrapper substitution, so a change of it
-    /// refuses instead, and so does a launch the admitting plugin's row no longer serves.
-    async fn readmit(
-        &self,
-        req: &SpawnRequest,
-        config: &mut SpawnConfig,
-    ) -> Result<crate::acp::agent_profiles::SessionProfile, SupervisorError> {
-        let (_, current) = self.launch_definition(req).await?;
-        let admitted = config.admitted.as_deref();
-        let same_row = admitted.is_none_or(|admitted| {
-            (current.admitted.as_deref()).is_some_and(|row| row.same_plugin_row(admitted))
-        });
-        if !same_row || current.wrapper_substitution != config.wrapper_substitution {
-            return Err(SupervisorError::Acp(admitted.map_or(
-                AcpError::AdapterDefinitionChanged {
-                    plugin_id: String::new(),
-                },
-                ResolvedAcpAgent::definition_changed,
-            )));
-        }
-        config.adapter_compat = current
-            .proxy
-            .as_ref()
-            .and_then(|proxy| proxy.adapter.clone());
-        config.spec = current.spec;
-        config.proxy = current.proxy;
-        config.command_override = current.command_override;
-        config.execution = Some(current.resolved.execution.clone());
-        config.admitted = current.admitted;
-        Ok(current.resolved)
-    }
-
     async fn spawn_config(
         &self,
         req: &SpawnRequest,
@@ -734,7 +648,15 @@ impl<S: BroadcastSink> Supervisor<S> {
                 wrapper_substitution,
                 admitted,
             },
-        ) = self.launch_definition(req).await?;
+        ) = launch_definition(
+            &req.agent,
+            &req.tool,
+            req.source_profile.clone(),
+            req.config_path.clone(),
+            req.agent_command_override.as_ref(),
+            req.proxy.clone(),
+        )
+        .await?;
         if let Some((wrapper, base)) = &wrapper_substitution {
             log_wrapper_substitution(&req.session_id, &req.tool, wrapper, base);
         }
@@ -1441,6 +1363,100 @@ pub(super) async fn neutral_boot_fallback(
     }
     lease.release_torn_down_runner();
     Some(proxy.display_name.clone())
+}
+
+/// The part of a launch the registry decides, from one snapshot, with the config it read.
+async fn launch_definition(
+    agent: &str,
+    tool: &str,
+    source_profile: Option<String>,
+    config_path: PathBuf,
+    command_override: Option<&super::AgentCommandOverride>,
+    proxy: Option<crate::acp::acp_client::ProxySpec>,
+) -> Result<(crate::session::Config, LaunchDefinition), SupervisorError> {
+    let profile = source_profile.unwrap_or_default();
+    let (resolved_cfg, policy) = tokio::task::spawn_blocking(move || {
+        (
+            resolve_config_with_repo_or_warn(&profile, &config_path),
+            AgentPolicy::load(),
+        )
+    })
+    .await
+    .map_err(|e| SupervisorError::InvalidAgentCommand(format!("config load task failed: {e}")))?;
+    let registry = crate::acp::AgentRegistry::with_defaults();
+    let SpawnSpec {
+        mut spec,
+        from_registry: spec_from_registry,
+        proxy: registry_proxy,
+    } = resolve_agent_spec(&registry, agent, &resolved_cfg.session, &policy)?;
+    prepare_agent_command(agent, spec_from_registry, command_override, &mut spec)?;
+    // Resolved here, before the worker is installed, so no await sits between the install
+    // and `set_mode`, and pinned on the worker for its prompts.
+    let resolved =
+        crate::acp::agent_profiles::resolve_session(&registry, &resolved_cfg.session, agent);
+    let wrapper_substitution = wrapper_substitution_for(
+        &registry,
+        tool,
+        agent,
+        spec_from_registry,
+        &resolved_cfg.session.agent_detect_as,
+    );
+    let admitted = registry
+        .launched_row(agent, &resolved_cfg.session)
+        .filter(|row| row.source != AcpAgentSource::Builtin)
+        .map(|row| Box::new(row.clone()));
+    let definition = LaunchDefinition {
+        spec,
+        proxy: proxy.or(registry_proxy),
+        command_override: command_override.cloned().filter(|_| spec_from_registry),
+        resolved,
+        wrapper_substitution,
+        admitted,
+    };
+    Ok((resolved_cfg, definition))
+}
+
+/// Move a launch whose plugin row changed to the current one, prepared in full like a first
+/// launch from `source_profile` and the request's `proxy`; a proxy a neutral boot dropped comes
+/// back with it. The environment and MCP servers follow the wrapper substitution, so a change
+/// of it refuses instead, and so does a launch the admitting plugin's row no longer serves.
+pub(super) async fn redefine(
+    config: &mut SpawnConfig,
+    source_profile: Option<String>,
+    proxy: Option<crate::acp::acp_client::ProxySpec>,
+) -> Result<crate::acp::agent_profiles::SessionProfile, SupervisorError> {
+    let (_, current) = launch_definition(
+        &config.agent_key,
+        &config.tool,
+        source_profile,
+        config.config_path.clone(),
+        config.command_override.as_ref(),
+        proxy,
+    )
+    .await?;
+    let admitted = config.admitted.as_deref();
+    let same_row = admitted.is_none_or(|admitted| {
+        (current.admitted.as_deref()).is_some_and(|row| row.same_plugin_row(admitted))
+    });
+    if !same_row || current.wrapper_substitution != config.wrapper_substitution {
+        return Err(SupervisorError::Acp(admitted.map_or(
+            AcpError::AdapterDefinitionChanged {
+                plugin_id: String::new(),
+            },
+            ResolvedAcpAgent::definition_changed,
+        )));
+    }
+    config.adapter_compat = current
+        .proxy
+        .as_ref()
+        .and_then(|proxy| proxy.adapter.clone());
+    config.spec = current.spec;
+    config.proxy = current.proxy;
+    config.command_override = current.command_override;
+    config.execution = Some(current.resolved.execution.clone());
+    config.admitted = current.admitted;
+    config.degraded = None;
+    Ok(current.resolved)
 }
 
 /// What one registry snapshot decides for a launch.

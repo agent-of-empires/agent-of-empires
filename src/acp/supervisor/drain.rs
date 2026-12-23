@@ -1233,16 +1233,31 @@ impl<S: BroadcastSink> Drain<S> {
             log_wrapper_substitution(session_id, &config.tool, wrapper, base);
         }
         config.logged_subagents = self.sink.logged_subagent_ids(session_id);
-        // A respawn runs the plugin adapter definition in force now.
-        crate::acp::acp_client::revalidate_plugin_adapter(&mut config);
-        match set_up_adapter(
+        // A respawn runs the launch definition in force now: a change prepares it again, once.
+        let mut setup = set_up_adapter(
             self.adapter_installer.as_ref(),
             &mut config,
             reservation.cancellation(),
             |event| self.publish(event.clone()),
         )
-        .await
-        {
+        .await;
+        let mut redefined = false;
+        if let AdapterSetup::Failed(AcpError::AdapterDefinitionChanged { .. }) = &setup {
+            redefined = true;
+            setup = match Self::redefine(&mut config).await {
+                Ok(()) => {
+                    set_up_adapter(
+                        self.adapter_installer.as_ref(),
+                        &mut config,
+                        reservation.cancellation(),
+                        |event| self.publish(event.clone()),
+                    )
+                    .await
+                }
+                Err(error) => AdapterSetup::Failed(error),
+            };
+        }
+        match setup {
             AdapterSetup::Ready => {}
             AdapterSetup::Failed(error) => {
                 self.refuse_if_dismissed(&config).await;
@@ -1260,17 +1275,21 @@ impl<S: BroadcastSink> Drain<S> {
         // Like spawn_inner, keep the cooperative handshake result so a
         // concurrent permanent stop can retire its adapter-side session.
         let mut launched = (self.launcher)(config.clone(), AcpSessionId(session_id.clone())).await;
-        if super::launch::definition_changed(&launched) {
-            crate::acp::acp_client::revalidate_plugin_adapter(&mut config);
-            launched = super::launch::set_up_and_launch(
-                &self.launcher,
-                self.adapter_installer.as_ref(),
-                &mut config,
-                session_id,
-                reservation.cancellation(),
-                |event| self.publish(event.clone()),
-            )
-            .await;
+        if !redefined && super::launch::definition_changed(&launched) {
+            launched = match Self::redefine(&mut config).await {
+                Ok(()) => {
+                    super::launch::set_up_and_launch(
+                        &self.launcher,
+                        self.adapter_installer.as_ref(),
+                        &mut config,
+                        session_id,
+                        reservation.cancellation(),
+                        |event| self.publish(event.clone()),
+                    )
+                    .await
+                }
+                Err(error) => Err(error),
+            };
         }
         let mut degraded = None;
         if let Err(err) = &launched {
@@ -1403,6 +1422,10 @@ impl<S: BroadcastSink> Drain<S> {
                             spawn_config.degraded.clone_from(&config.degraded);
                             spawn_config.spec.clone_from(&config.spec);
                             spawn_config
+                                .command_override
+                                .clone_from(&config.command_override);
+                            spawn_config.admitted.clone_from(&config.admitted);
+                            spawn_config
                                 .adapter_compat
                                 .clone_from(&config.adapter_compat);
                         }
@@ -1475,6 +1498,16 @@ impl<S: BroadcastSink> Drain<S> {
             self.publish(proxy_degraded_notice(name));
         }
         Some((respawn_lease, inbound))
+    }
+
+    /// [`super::launch::redefine`] for a respawn, from the inputs its config kept.
+    async fn redefine(config: &mut SpawnConfig) -> Result<(), AcpError> {
+        let source_profile = config.source_profile.clone();
+        match super::launch::redefine(config, source_profile, None).await {
+            Ok(_) => Ok(()),
+            Err(SupervisorError::Acp(error)) => Err(error),
+            Err(error) => Err(AcpError::Spawn(error.to_string())),
+        }
     }
 
     /// Re-resolve what may have changed since the first launch: model pins,
@@ -5328,6 +5361,28 @@ exit 0
         outcomes: Vec<Result<(), AcpError>>,
         case: ProxyRespawn,
     ) -> ProxyRespawnRun {
+        respawn_runner(id, outcomes, case, |config| {
+            config.proxy = Some(crate::acp::acp_client::ProxySpec {
+                plugin_id: "fake".into(),
+                command: "/bin/proxy".into(),
+                args: Vec::new(),
+                failure_policy: policy,
+                display_name: "Fake".into(),
+                compat: Default::default(),
+                adapter: Default::default(),
+                bundled: None,
+            });
+        })
+        .await
+    }
+
+    /// Respawn a Runner worker whose config `prepare` sets up, under an isolated home.
+    async fn respawn_runner(
+        id: &str,
+        outcomes: Vec<Result<(), AcpError>>,
+        case: ProxyRespawn,
+        prepare: impl FnOnce(&mut SpawnConfig),
+    ) -> ProxyRespawnRun {
         let (_home, _tmp) = isolate_home();
         let control =
             Arc::new(crate::acp::runner_lifecycle::test_support::FakeProcessControl::default());
@@ -5340,7 +5395,9 @@ exit 0
             outcomes,
         )));
         let sink = VecSink::new();
-        let base = Supervisor::new(sink.clone()).with_process_control(control.clone());
+        let base = Supervisor::new(sink.clone())
+            .with_process_control(control.clone())
+            .without_adapter_installs();
         let lifecycle = Arc::clone(&base.lifecycle);
         let sup =
             base.with_launcher(Arc::new({
@@ -5382,16 +5439,7 @@ exit 0
                 }
             }));
         let mut config = runner_config(worker_registry::socket_path_for(id).unwrap());
-        config.proxy = Some(crate::acp::acp_client::ProxySpec {
-            plugin_id: "fake".into(),
-            command: "/bin/proxy".into(),
-            args: Vec::new(),
-            failure_policy: policy,
-            display_name: "Fake".into(),
-            compat: Default::default(),
-            adapter: Default::default(),
-            bundled: None,
-        });
+        prepare(&mut config);
         save_attested_test_record(id, 4343, 0);
         let lease = sup
             .test_install_runner(id, config.clone(), Some(attested_test_identity(4343, 0)))
@@ -5442,6 +5490,44 @@ exit 0
             assert!(!run.replacement, "{id}: the session is not replaced");
             assert_eq!(run.configs.len(), 1, "{id}: one launch only");
             assert!(run.notices.is_empty(), "{id}: no degraded notice");
+        }
+    }
+
+    /// A respawn after a plugin update, of its env alone too, runs the definition in force
+    /// now: the adapter with the env allowlist and defaults that version declares.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_respawn_runs_the_current_plugin_definition() {
+        use crate::session::test_support::install_zeta_acp_plugin;
+        let version = |[pin, region, key]: [&str; 3]| {
+            format!(
+                "[agent_integrations.acp.adapter]\nupstream_package = \"@acme/zeta\"\n\
+                 upstream_pin = \"{pin}\"\npackage_dir = \"adapter\"\n\
+                 [agent_integrations.acp.env]\nallowlist = [\"{key}\"]\n\
+                 defaults = {{ ZZ_REGION = \"{region}\" }}\n"
+            )
+        };
+        for update in [["2.0.0", "eu", "ZZ_KEY"], ["1.0.0", "us", "ZZ_OTHER"]] {
+            let _reload = crate::plugin::ReloadRegistryOnDrop;
+            let run = respawn_runner("s-redefine", vec![Ok(())], ProxyRespawn::Plain, |config| {
+                install_zeta_acp_plugin(&version(["1.0.0", "us", "ZZ_KEY"]));
+                let registry = crate::acp::AgentRegistry::with_defaults();
+                let row = registry.resolved("zeta").cloned().unwrap();
+                (config.agent_key, config.tool) = ("zeta".into(), "zeta".into());
+                (config.spec, config.proxy) = (row.spec.clone(), row.proxy.clone());
+                config.admitted = Some(Box::new(row));
+                install_zeta_acp_plugin(&version(update));
+            })
+            .await;
+            assert!(run.replacement, "{update:?}");
+            let [launched] = run.configs.as_slice() else {
+                panic!("one launch: {}", run.configs.len());
+            };
+            let spec = &launched.spec;
+            let pin = &spec.plugin_adapter.as_ref().unwrap().upstream_pin;
+            let region = &spec.plugin_env.as_ref().unwrap().defaults["ZZ_REGION"];
+            let allowlist = spec.env_allowlist.clone().unwrap().join(",");
+            assert_eq!([pin.as_str(), region, &allowlist], update);
         }
     }
 }
