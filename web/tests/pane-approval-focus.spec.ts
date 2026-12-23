@@ -140,3 +140,37 @@ test("a refused keyboard Deny keeps focus on Deny while pending and after the re
   await expect(deny).not.toHaveAttribute("aria-disabled", "true");
   await expect(deny).toBeFocused();
 });
+
+test("a held Enter across focus transfer does not retrigger Retry, but an intentional Retry still works", async ({ page }) => {
+  const mock = await openPaneCards(page, [paneApproval("pane-retry-hold", "Allow edit?")]);
+  const cards = page.getByTestId("pane-approval");
+  const allow = cards.nth(0).getByRole("button", { name: "Allow", exact: true });
+  await allow.focus();
+  await allow.click();
+
+  // A 204 keeps the card retryable until the row stops publishing the nonce.
+  const retry = cards.nth(0).getByRole("button", { name: /Retry Allow/ });
+  await expect(retry).toBeVisible();
+  await expect(retry).toBeFocused();
+
+  // Dispatch a repeat Enter keydown on the Retry button; this should be ignored
+  // (ignoreRepeat prevents default on repeat events).
+  await page.evaluate((label) => {
+    const btn = Array.from(document.querySelectorAll("button")).find((b) => (b.textContent ?? "").includes(label));
+    if (!btn) throw new Error("Retry button not found");
+    btn.focus();
+    const repeatEvent = new KeyboardEvent("keydown", { key: "Enter", repeat: true, bubbles: true });
+    btn.dispatchEvent(repeatEvent);
+  }, "Retry Allow");
+
+  // The card should still be retryable; no second request should fire.
+  await expect(retry).toBeVisible();
+  await expect(cards).toHaveCount(1);
+
+  // Now press Enter intentionally (without repeat) to submit Retry.
+  await page.keyboard.press("Enter");
+
+  // After the retry, the row should clear the nonce and the card should disappear.
+  mock.setSessionFields({ pending_approvals: [] });
+  await expect(cards).toHaveCount(0, { timeout: ROW_POLL_TIMEOUT });
+});

@@ -7,7 +7,7 @@
 // No "Always" here: the row says an approval is pending, not whether the agent
 // offered to remember this one.
 
-import { useEffect, useRef, useState, type RefObject } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent, type RefObject } from "react";
 import { AlertTriangle, Check, Shield, X } from "lucide-react";
 import type { ApprovalDecision } from "../../lib/acpTypes";
 import { PaneApprovalError, resolvePaneApproval } from "../../lib/paneApproval";
@@ -15,6 +15,11 @@ import type { PendingApprovalSummary } from "../../lib/types";
 import { PROMPT_CARD, PROMPT_CARD_HEADER, PROMPT_ERROR, PROMPT_PRIMARY, PROMPT_REFUSE } from "./promptCard";
 
 const ENABLED_BUTTON = 'button:not([disabled]):not([aria-disabled="true"])';
+
+/** A held key's repeats do not press Retry; each answer takes its own key press. */
+function ignoreRepeat(e: KeyboardEvent) {
+  if (e.repeat) e.preventDefault();
+}
 
 interface Props {
   sessionId: string;
@@ -137,6 +142,7 @@ export function PaneApprovals({ sessionId, approvals, readOnly, focusFallback }:
                   disabled={readOnly}
                   aria-disabled={blocked || undefined}
                   onClick={() => void answer(approval.nonce, retry)}
+                  onKeyDown={ignoreRepeat}
                   className={retry === "Deny" ? PROMPT_REFUSE : PROMPT_PRIMARY}
                 >
                   {retry === "Deny" ? (
