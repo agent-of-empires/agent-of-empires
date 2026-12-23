@@ -1,0 +1,110 @@
+// #6993: a long press (phone) or right-click (desktop) on a Structured view message opens its menu.
+import type { Locator, Page } from "@playwright/test";
+import { test, expect } from "./helpers/mockedTest";
+import { copiedBy } from "./helpers/clipboard";
+import { agentMessageChunk, mockAcpSession, openStructuredSession, stopped } from "./helpers/acpMock";
+import { DESKTOP, iPhone13 } from "./helpers/viewports";
+
+const PROMPT = "Fix the **flaky** test";
+const REPLY = "Done: the **flaky** test now waits for its `ready` event.";
+
+async function open(page: Page, running = false) {
+  await page.clock.install();
+  const mock = await mockAcpSession(page, {
+    title: "story-message-menu",
+    initialEvents: [
+      { AcpSessionAssigned: { acp_session_id: "acp-story" } },
+      { PromptCapabilities: { image: false, audio: false, embedded_context: true, steering: false } },
+      { UserPromptSent: { text: PROMPT, prompt_id: "p-1" } },
+      agentMessageChunk(REPLY),
+      stopped(),
+      ...(running ? [{ UserPromptSent: { text: "Now run the suite", prompt_id: "p-2" } }] : []),
+    ],
+  });
+  await openStructuredSession(page, mock);
+  return mock;
+}
+const prompt = (page: Page) => page.getByTestId("user-message-bubble").filter({ hasText: "Fix the" });
+const reply = (page: Page) => page.getByText("Done: the");
+const menu = (page: Page) => page.getByTestId("message-menu");
+const rows = (page: Page) => menu(page).getByRole("menuitem");
+
+/** A touch hold on `target`; `slide` moves the finger first, past the touch slop. */
+async function hold(page: Page, target: Locator, slide = 0) {
+  const box = (await target.boundingBox())!;
+  const at = { x: box.x + 16, y: box.y + box.height / 2, id: 1 };
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [at] });
+  const moved = { ...at, x: at.x + slide };
+  if (slide) await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [moved] });
+  // Past the 500 ms hold, so a timer still armed has fired.
+  await page.clock.runFor(600);
+  await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+}
+
+test.describe("phone", () => {
+  test.use({ ...iPhone13, permissions: ["clipboard-read", "clipboard-write"] });
+
+  test("a long press opens each message's menu, and Copy on a reply gives the text as shown", async ({ page }) => {
+    await open(page);
+    await hold(page, prompt(page));
+    await expect(rows(page)).toHaveText(["Copy", "Edit and send again", "Send again", "Select text"]);
+    await page.keyboard.press("Escape");
+    await expect(menu(page)).toHaveCount(0);
+
+    await hold(page, reply(page), 40);
+    await expect(menu(page)).toHaveCount(0);
+    await hold(page, reply(page));
+    await expect(rows(page)).toHaveText(["Copy", "Copy as Markdown", "Select text"]);
+    const copied = await copiedBy(page, () => page.getByTestId("message-menu-copy").tap());
+    expect(copied).toBe("Done: the flaky test now waits for its ready event.");
+  });
+
+  test("Send again while a turn that can't steer runs lands in the queued strip", async ({ page }) => {
+    await open(page, true);
+    let queued: { id: string; seq: number; text: string; created_at: string }[] = [];
+    await page.route("**/api/sessions/*/queue", (route) =>
+      route.request().method() === "GET" ? route.fulfill({ json: queued }) : route.fallback(),
+    );
+    await page.route("**/api/sessions/*/acp/prompt", async (route) => {
+      const body = route.request().postDataJSON() as { text: string; prompt_id: string };
+      queued = [{ id: body.prompt_id, seq: 1, text: body.text, created_at: new Date().toISOString() }];
+      await route.fulfill({ json: { disposition: "queued", queued_id: body.prompt_id } });
+    });
+    await hold(page, prompt(page));
+    await page.getByTestId("message-menu-resend").tap();
+    await expect(page.getByTestId("queued-strip-header")).toBeVisible();
+    // The strip shows the raw text; the transcript renders its markdown.
+    await expect(page.getByText(PROMPT, { exact: true })).toBeVisible();
+  });
+});
+
+test.describe("desktop", () => {
+  test.use(DESKTOP);
+
+  test("a right-click opens the menu at the pointer, but not over a selection", async ({ page }) => {
+    await open(page);
+    // Near the reply's left edge, where the menu has room and isn't moved to stay on screen.
+    const box = (await reply(page).boundingBox())!;
+    const at = { x: Math.round(box.x + 24), y: Math.round(box.y + box.height / 2) };
+    await page.mouse.click(at.x, at.y, { button: "right" });
+    const placed = (await menu(page).boundingBox())!;
+    expect(Math.abs(placed.x - at.x)).toBeLessThanOrEqual(2);
+    expect(Math.abs(placed.y - at.y)).toBeLessThanOrEqual(2);
+    // A menu the mouse opened holds no focus, so a click elsewhere closes it, as on a sidebar row.
+    await page.mouse.click(at.x, at.y);
+    await expect(menu(page)).toHaveCount(0);
+
+    // React handles the event before it bubbles to the document, so this sees whether ours took it.
+    await page.evaluate(() => {
+      const record = (e: Event) => document.body.setAttribute("data-took", String(e.defaultPrevented));
+      document.addEventListener("contextmenu", record);
+    });
+    await reply(page).selectText();
+    const words = (await reply(page).boundingBox())!;
+    await page.mouse.click(words.x + 8, words.y + words.height / 2, { button: "right" });
+    await expect(page.locator("body")).toHaveAttribute("data-took", "false");
+    await expect(menu(page)).toHaveCount(0);
+    expect(await page.evaluate(() => window.getSelection()?.toString())).toContain("Done: the flaky test");
+  });
+});
