@@ -446,12 +446,11 @@ impl HomeView {
         failed
     }
 
-    pub(in crate::tui) fn clipboard_feedback(&mut self, message: String) {
-        if let Some(view) = self.serve_view.as_mut() {
-            view.clipboard_feedback(message.clone());
-        }
+    pub(in crate::tui) fn clipboard_feedback(&mut self, ticket: u64, message: String) {
         if let Some(view) = self.diff_view.as_mut() {
-            view.success_message = Some(message.clone());
+            if view.finish_path_copy(ticket, &message) {
+                return;
+            }
         }
         self.flash_status(message);
     }

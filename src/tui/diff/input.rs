@@ -26,8 +26,8 @@ impl DiffView {
             return DiffAction::Continue;
         }
 
-        // Clear transient messages on any key
         self.success_message = None;
+        self.pending_path_copy = None;
 
         // Handle help overlay
         if self.show_help {
@@ -327,6 +327,25 @@ mod tests {
             view.success_message.as_deref(),
             Some("src/app/foo.rs: Copy failed: clipboard executor unavailable")
         );
+    }
+
+    #[test]
+    fn unrelated_clipboard_result_does_not_replace_diff_copy_status() {
+        let mut view = make_diff_view_no_warning();
+        view.success_message = Some("src/old.rs: Copy queued".into());
+        view.pending_path_copy = Some((7, "src/old.rs".into()));
+
+        assert!(!view.finish_path_copy(8, "Copied another value"));
+        assert_eq!(
+            view.success_message.as_deref(),
+            Some("src/old.rs: Copy queued")
+        );
+        assert!(view.finish_path_copy(7, "Copy failed"));
+        assert_eq!(
+            view.success_message.as_deref(),
+            Some("src/old.rs: Copy failed")
+        );
+        assert!(!view.finish_path_copy(7, "Copied"));
     }
 
     #[test]

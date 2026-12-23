@@ -115,7 +115,7 @@ impl Executor {
         })
     }
 
-    pub fn feedback(&self) -> Option<String> {
+    pub fn feedback(&self) -> Option<(u64, String)> {
         use tokio::sync::oneshot::error::TryRecvError;
         let mut queue = self
             .shared
@@ -127,9 +127,11 @@ impl Executor {
             return None;
         }
         match receiver.try_recv() {
-            Ok(Ok(report)) => Some(report.message()),
-            Ok(Err(error)) => Some(format!("Copy failed: {error}")),
-            Err(TryRecvError::Closed) => Some("Copy cancelled before output completed.".into()),
+            Ok(Ok(report)) => Some((number, report.message())),
+            Ok(Err(error)) => Some((number, format!("Copy failed: {error}"))),
+            Err(TryRecvError::Closed) => {
+                Some((number, "Copy cancelled before output completed.".into()))
+            }
             Err(TryRecvError::Empty) => {
                 queue.live = Some((number, receiver));
                 None
@@ -261,6 +263,10 @@ pub(crate) fn finalize_export(file: tempfile::NamedTempFile) -> io::Result<File>
 }
 
 pub fn copy_to_clipboard(text: &str) -> String {
+    copy_to_clipboard_with_ticket(text).0
+}
+
+pub(super) fn copy_to_clipboard_with_ticket(text: &str) -> (String, Option<u64>) {
     let result = (|| {
         let ticket = reserve()?;
         let mut file = tempfile::NamedTempFile::new()?;
@@ -278,13 +284,16 @@ pub fn copy_to_clipboard(text: &str) -> String {
             return Err(io::ErrorKind::Interrupted.into());
         }
         queue.live = Some((ticket.number, receiver));
-        Ok::<_, io::Error>(())
+        Ok::<_, io::Error>(ticket.number)
     })();
     match result {
-        Ok(()) => "Copy queued; waiting for clipboard output.".into(),
+        Ok(number) => (
+            "Copy queued; waiting for clipboard output.".into(),
+            Some(number),
+        ),
         Err(error) => {
             tracing::warn!(target: "tui.clipboard", %error, "clipboard admission failed");
-            format!("Copy failed: {error}")
+            (format!("Copy failed: {error}"), None)
         }
     }
 }
@@ -844,7 +853,7 @@ fn live_feedback_waits_for_actual_output_and_reports_failure() {
     // Release the writer before joining it during unwinding.
     let release = release_sender;
     executor.activate_for_test();
-    let admission = copy_to_clipboard("must not claim copied");
+    let (admission, ticket) = copy_to_clipboard_with_ticket("must not claim copied");
     assert!(admission.starts_with("Copy queued"), "{admission}");
     started.recv_timeout(Duration::from_secs(1)).unwrap();
     assert!(
@@ -853,13 +862,14 @@ fn live_feedback_waits_for_actual_output_and_reports_failure() {
     );
     release.send(()).unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(1);
-    let message = loop {
-        if let Some(message) = executor.feedback() {
-            break message;
+    let (completed, message) = loop {
+        if let Some(feedback) = executor.feedback() {
+            break feedback;
         }
         assert!(std::time::Instant::now() < deadline);
         std::thread::yield_now();
     };
+    assert_eq!(Some(completed), ticket);
     assert!(message.starts_with("Copy failed:"), "{message}");
     assert!(message.contains("desktop and terminal output refused"));
     drop(executor);

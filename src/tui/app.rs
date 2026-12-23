@@ -1589,8 +1589,8 @@ impl App {
             let mut needs_full_refresh = false;
 
             needs_full_refresh |= self.home.expire_status_flash();
-            if let Some(message) = self._clipboard.feedback() {
-                self.home.clipboard_feedback(message);
+            if let Some((ticket, message)) = self._clipboard.feedback() {
+                self.home.clipboard_feedback(ticket, message);
                 refresh_needed = true;
             }
 

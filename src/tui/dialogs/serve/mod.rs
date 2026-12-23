@@ -1087,10 +1087,6 @@ impl ServeView {
         hit(&mouse.keys, col, row)
     }
 
-    pub(crate) fn clipboard_feedback(&mut self, message: String) {
-        self.copied = Some((message, Instant::now()));
-    }
-
     pub fn handle_hover(&mut self, col: u16, row: u16) -> bool {
         let mouse = self.mouse.get_mut();
         let rects = mouse.rects();
