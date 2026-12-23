@@ -1211,6 +1211,7 @@ headers = { Authorization = "Bearer secret-token" }
                         ),
                         capabilities: Vec::new(),
                         env_policy: None,
+                        takeover_policy: None,
                         granted_at: crate::time::Timestamp::now(),
                     }),
                     ..Default::default()
@@ -1382,6 +1383,7 @@ source = "gh:acme/widget"
                     manifest_hash: aoe_plugin_api::PluginManifest::hash_bytes(manifest.as_bytes()),
                     capabilities: Vec::new(),
                     env_policy: None,
+                    takeover_policy: None,
                     granted_at: crate::time::Timestamp::now(),
                 });
         })
