@@ -474,6 +474,41 @@ describe("Rename group", () => {
     expect(renames()).toHaveLength(2);
   });
 
+  it("counts a profile as not renamed when the list after its 500 doesn't come in time", async () => {
+    const deadline = new AbortController();
+    const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal);
+    onTestFinished(() => timeout.mockRestore());
+    const answer = fetchSpy.getMockImplementation()!;
+    let patches = 0;
+    const listing = (url: unknown) => String(url).startsWith("/api/sessions?");
+    fetchSpy.mockImplementation(async (url, init) => {
+      if (init?.method === "PATCH") return new Response(null, { status: patches++ === 0 ? 204 : 500 });
+      if (!listing(url)) return answer(url, init);
+      return new Promise<Response>((_, reject) => init?.signal?.addEventListener("abort", () => reject(new Error())));
+    });
+    renderSidebar(["default", "mid"].map((profile) => ws(profile, { group_path: "web", profile })));
+    const field = openRename("web");
+    fireEvent.change(field, { target: { value: "app" } });
+    fireEvent.keyDown(field, { key: "Enter" });
+    await waitFor(() => expect(fetchSpy.mock.calls.some(([url]) => listing(url))).toBe(true));
+    deadline.abort();
+    const said = "Renamed in default, not in mid. Couldn't rename the group.";
+    expect((await screen.findByRole("alert")).textContent).toBe(said);
+  });
+
+  it("focuses the renamed Group's header when another profile already had one", async () => {
+    const before = [ws("a", { group_path: "team/web" }), ws("b", { group_path: "team/app", profile: "work" })];
+    const { rerender } = render(sidebar(before, sidebarProps(before)));
+    const field = openRename("web");
+    fireEvent.change(field, { target: { value: "app" } });
+    fireEvent.keyDown(field, { key: "Enter" });
+    await waitFor(() => expect(screen.queryByRole("textbox", { name: "Group name" })).toBeNull());
+    const after = [ws("a", { group_path: "team/app" }), ws("b", { group_path: "team/app", profile: "work" })];
+    rerender(sidebar(after, sidebarProps(after)));
+    const renamed = within(header("app")).getByRole("button", { expanded: true });
+    await waitFor(() => expect(document.activeElement).toBe(renamed));
+  });
+
   const TAKEN = "Another group already has that name, or one of its sessions is busy.";
   it.each<[string, Workspace[], string, number, string]>([
     // The sidebar already shows the name in this profile, so nothing is sent.
