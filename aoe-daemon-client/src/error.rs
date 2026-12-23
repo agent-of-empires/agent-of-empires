@@ -633,7 +633,9 @@ fn managed_resume_cause(headers: &HeaderMap) -> ManagedResumeCause {
     match (values.next(), values.next()) {
         (Some(value), None) => match value.as_bytes() {
             b"wrapper_contract_required" => ManagedResumeCause::WrapperContractRequired,
-            b"unsupported_managed_arguments" => ManagedResumeCause::UnsupportedManagedArguments,
+            b"unsupported_managed_arguments" => {
+                ManagedResumeCause::UnsupportedManagedArguments(None)
+            }
             b"opencode_schema_unattested" => ManagedResumeCause::OpenCodeSchemaUnattested,
             b"pi_transcript_binding_required" => ManagedResumeCause::PiTranscriptBindingRequired,
             b"pi_pinned_fork_unsupported" => ManagedResumeCause::PiPinnedForkUnsupported,
@@ -693,7 +695,7 @@ pub enum ManagedResumeCause {
     #[error("wrapper execution contract is missing")]
     WrapperContractRequired,
     #[error("managed command or arguments cannot be attested")]
-    UnsupportedManagedArguments,
+    UnsupportedManagedArguments(Option<&'static str>),
     #[error("OpenCode session schema cannot be attested")]
     OpenCodeSchemaUnattested,
     #[error("Pi exact transcript binding is missing")]
@@ -712,7 +714,7 @@ impl ManagedResumeCause {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::WrapperContractRequired => "wrapper_contract_required",
-            Self::UnsupportedManagedArguments => "unsupported_managed_arguments",
+            Self::UnsupportedManagedArguments(_) => "unsupported_managed_arguments",
             Self::OpenCodeSchemaUnattested => "opencode_schema_unattested",
             Self::PiTranscriptBindingRequired => "pi_transcript_binding_required",
             Self::PiPinnedForkUnsupported => "pi_pinned_fork_unsupported",
@@ -730,7 +732,7 @@ impl ManagedResumeCause {
                  session.agent_config_dir in trusted global/profile config.\n\
                  Both must match the original agent and store."
             ),
-            Self::UnsupportedManagedArguments => recovery_message!(
+            Self::UnsupportedManagedArguments(_) => recovery_message!(
                 "Managed resume refused: unsupported command or arguments.\n\
                  Remove native selectors and unsupported context overrides."
             ),
@@ -846,7 +848,10 @@ mod tests {
         use ManagedResumeCause::*;
         for (value, expected) in [
             ("wrapper_contract_required", WrapperContractRequired),
-            ("unsupported_managed_arguments", UnsupportedManagedArguments),
+            (
+                "unsupported_managed_arguments",
+                UnsupportedManagedArguments(None),
+            ),
             ("opencode_schema_unattested", OpenCodeSchemaUnattested),
             (
                 "pi_transcript_binding_required",
@@ -915,6 +920,36 @@ mod tests {
                 ExecutionContextUnattested
             )),
         );
+        for (arguments, selector) in [
+            (&["--resume"][..], Some("--resume")),
+            (&["resume"], Some("resume")),
+            (&[], None),
+            (&["--resume", "--resume"], None),
+            (&["secret-token"], None),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                ERROR_CODE_HEADER,
+                HeaderValue::from_static("managed_resume_refused"),
+            );
+            headers.insert(
+                MANAGED_RESUME_CAUSE_HEADER,
+                HeaderValue::from_static("unsupported_managed_arguments"),
+            );
+            for argument in arguments {
+                headers.append(
+                    "aoe-managed-resume-argument",
+                    HeaderValue::from_static(argument),
+                );
+            }
+            assert_eq!(
+                ApiErrorCode::from_headers(StatusCode::CONFLICT, &headers, false),
+                Some(ApiErrorCode::ManagedResumeRefused(
+                    UnsupportedManagedArguments(selector)
+                )),
+                "{arguments:?}"
+            );
+        }
     }
 
     /// Every code; the count is checked against the enum declaration.

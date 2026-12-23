@@ -1975,10 +1975,10 @@ impl Instance {
         if Self::contains_active_shell_syntax(command) {
             return Err(anyhow::anyhow!(
                 "managed conversation requires a direct native command or an explicitly declared wrapper"
-            ).context(ManagedResumeCause::UnsupportedManagedArguments));
+            ).context(ManagedResumeCause::UnsupportedManagedArguments(None)));
         }
         let parsed = super::launch_command::parse_launch_command(command)
-            .context(ManagedResumeCause::UnsupportedManagedArguments)?;
+            .context(ManagedResumeCause::UnsupportedManagedArguments(None))?;
         let program = parsed.words.first().context("empty agent command")?;
         // A declaration for this tool hides the bundled fallback from listings,
         // but a session stored with the fallback's own command still runs it, so
@@ -2082,17 +2082,18 @@ impl Instance {
             return Err(anyhow::anyhow!(
                 "managed conversation cannot use active shell syntax in arguments"
             )
-            .context(ManagedResumeCause::UnsupportedManagedArguments));
+            .context(ManagedResumeCause::UnsupportedManagedArguments(None)));
         }
         let mut words =
             super::launch_command::parse_launch_command(&self.tool_command_from(selected_command))
-                .context(ManagedResumeCause::UnsupportedManagedArguments)?
+                .context(ManagedResumeCause::UnsupportedManagedArguments(None))?
                 .words;
         words.extend(
-            shell_words::split(&extra).context(ManagedResumeCause::UnsupportedManagedArguments)?,
+            shell_words::split(&extra)
+                .context(ManagedResumeCause::UnsupportedManagedArguments(None))?,
         );
         validate_managed_arguments(agent, &words[1..])
-            .context(ManagedResumeCause::UnsupportedManagedArguments)
+            .context(ManagedResumeCause::UnsupportedManagedArguments(None))
     }
 
     pub(super) fn resolve_native_execution(
@@ -5249,6 +5250,97 @@ sandbox = "unsupported"
         std::fs::write(&foreign, b"").unwrap();
         std::os::unix::fs::symlink(&foreign, root.path().join("state.db-journal")).unwrap();
         assert!(inputs.resolve_hermes_target(root.path(), "S").is_err());
+    }
+
+    #[test]
+    fn a_refused_session_selector_is_named_without_its_value() {
+        use ManagedResumeCause::UnsupportedManagedArguments;
+        for (tool, command, arguments, selector) in [
+            ("omp", "omp", "--resume secret-token", Some("--resume")),
+            ("omp", "omp", "--resume=secret-token", Some("--resume")),
+            ("omp", "omp", "-r secret-token", Some("-r")),
+            ("omp", "omp", "--restore secret-token", Some("--restore")),
+            (
+                "claude",
+                "claude",
+                "--from-pr secret-token",
+                Some("--from-pr"),
+            ),
+            ("claude", "claude --continue", "", Some("--continue")),
+            ("codex", "codex", "resume", Some("resume")),
+            ("codex", "codex", "resume secret-token", Some("resume")),
+            ("claude", "claude", "--settings secret-token", None),
+            ("codex", "codex", "-c secret-token=1", None),
+            ("claude", "claude", "--model $(secret-token)", None),
+            ("claude", "claude", "--model 'secret-token", None),
+        ] {
+            let row = format!("{command} {arguments}");
+            let mut instance = Instance::new("selector", "/tmp/selector");
+            instance.tool = tool.into();
+            instance.command = command.into();
+            instance.extra_args = arguments.into();
+            let agent = crate::agents::native_definition(tool).unwrap();
+            let error = instance.managed_user_argv(agent).unwrap_err();
+            let cause = *error.downcast_ref::<ManagedResumeCause>().unwrap();
+            assert_eq!(cause, UnsupportedManagedArguments(selector), "{row}");
+            let message = cause.message().replace('\n', " ");
+            assert!(!message.contains("secret-token"), "{row}: {message}");
+            if let Some(selector) = selector {
+                assert!(message.contains(selector), "{row}: {message}");
+                assert!(message.contains("TUI Restart dialog"), "{row}: {message}");
+                assert!(!message.contains("--store"), "{row}: {message}");
+            }
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_sidecar_omp_row_without_a_selector_resumes_its_stored_id() {
+        let temp = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            ("HOME", temp.path().to_path_buf()),
+            ("XDG_CONFIG_HOME", temp.path().join(".config")),
+            ("USERPROFILE", temp.path().to_path_buf()),
+        ]);
+        let _featured = crate::session::test_support::EnvGuard::unset(&["AOE_FEATURED_INDEX_PATH"]);
+        let _bin = crate::session::test_support::install_login_shell_path_command(
+            temp.path(),
+            "omp",
+            "#!/bin/sh\nexit 0\n",
+        );
+        install_declared_manifest(
+            "aoe.sidecar",
+            r#"
+id = "aoe.sidecar"
+name = "Sidecar"
+version = "1.0.0"
+api_version = 34
+[[agent_integrations]]
+tool = "omp"
+command = "omp"
+[agent_integrations.launch.resume]
+kind = "flag"
+flag = "--resume"
+[agent_integrations.launch.capture]
+backend = "extension_sidecar"
+host = "pane_scoped"
+sandbox = "pane_scoped"
+"#,
+        );
+        let sid = "44444444-5555-4666-8777-888888888888";
+        let mut instance = Instance::new("omp-restart", temp.path().to_str().unwrap());
+        instance.tool = "omp".into();
+        instance.command = "omp".into();
+        instance.agent_session_id = Some(sid.into());
+        instance.agent_session_binding = Some(ConversationBinding::unknown(sid));
+        let command = instance
+            .prepare_launch_command(instance.conversation_state())
+            .expect("the stored id launches")
+            .command
+            .unwrap();
+        assert!(command.contains(&format!("--resume {sid}")), "{command}");
     }
 
     #[test]
