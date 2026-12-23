@@ -452,7 +452,8 @@ async fn spawn_worker(
                 &inst.tool,
                 &inst.command,
             ),
-            seed_history_replay: false,
+            // A pending fork or import clears an earlier attempt's partial log, as other launches do.
+            seed_history_replay: inst.import_pending == Some(true),
             prior_conversation: false,
             claude_store_pin: inst.selected_claude_store_pin(),
             proxy: None,
@@ -698,6 +699,58 @@ mod tests {
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 1, "the worker was launched once");
         support::assert_carries_workspace(seen[0].as_ref(), &inst, "attach_project::spawn_worker");
+    }
+
+    /// A fork's worker restart drops the rows an earlier attempt stored, so the parent's
+    /// snapshot replaces that roster whether it is empty or holds other children.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn worker_restart_replaces_an_earlier_fork_roster() {
+        use crate::acp::state::Event;
+        let child = |id: &str, parent: &str| Event::SubagentUpdated {
+            subagent: serde_json::from_value(serde_json::json!({
+                "session_id": id, "parent_session_id": parent, "state": "idle"
+            }))
+            .unwrap(),
+            at: crate::time::Timestamp::now(),
+        };
+        for parent_children in [vec![], vec!["c-new"]] {
+            let _app_dir = crate::session::test_support::isolate_app_dir();
+            let dir = tempfile::tempdir().unwrap();
+            let mut inst = crate::session::Instance::new("fork", dir.path().to_str().unwrap());
+            inst.view = crate::session::View::Structured;
+            inst.status = crate::session::Status::Idle;
+            inst.source_profile = "default".into();
+            inst.fork_pending = Some("parent-conversation".into());
+            inst.fork_parent_session_id = Some("parent-row".into());
+            inst.import_pending = Some(true);
+            let id = inst.id.clone();
+            support::seed_instances_on_disk_for_test("default", vec![inst.clone()]);
+            let (launcher, seen) = support::capturing_launcher(|config| {
+                let children = config.fork_children.iter().map(|c| c.session_id.clone());
+                (
+                    config.logged_subagents.clone(),
+                    children.collect::<Vec<_>>(),
+                )
+            });
+            let state = support::build_test_app_state_with_launcher(vec![inst], launcher);
+            let store = &state.acp_event_store;
+            store.record(&id, 1, &child("c-old", "old-fork")).unwrap();
+            let assigned = Event::AcpSessionAssigned {
+                acp_session_id: "parent-conversation".into(),
+            };
+            store.record("parent-row", 1, &assigned).unwrap();
+            for (seq, c) in (2..).zip(&parent_children) {
+                store.record("parent-row", seq, &child(c, "root")).unwrap();
+            }
+
+            spawn_worker(&state, &id, None).await;
+
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 1, "{parent_children:?}");
+            assert!(seen[0].0.is_empty(), "{:?}", seen[0]);
+            assert_eq!(seen[0].1, parent_children);
+        }
     }
 
     /// An attachment refuses while a clear the store refused stays off disk, and lands it
