@@ -2,14 +2,14 @@
 
 use std::collections::HashMap;
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Row};
 
 use super::{
     decode_logged, logged, query_strings, EventStore, NON_SUBSTANTIVE_EVENT_DISCRIMINANTS,
 };
 use crate::acp::approvals::{Approval, Nonce};
 use crate::acp::state::{
-    BackgroundTaskLaunch, Event, Plan, SubagentRecord, TurnIdentity, WorkflowAgents,
+    BackgroundTaskLaunch, Event, MonitorTask, Plan, SubagentRecord, TurnIdentity, WorkflowAgents,
 };
 use crate::events;
 use crate::time::Timestamp;
@@ -41,28 +41,17 @@ const IN_FLIGHT_BACKGROUND_AGENT_SQL: &str = "SELECT COUNT(*) FROM (
          AND discriminant = 'BackgroundAgentCompleted'
  )";
 
-/// Rows of `(task_id, tool_call_id, workflow)`.
 fn task_launches(
     conn: &Connection,
     sql: &str,
-    monitor: bool,
     session_id: &str,
+    launch: impl FnMut(&Row) -> rusqlite::Result<BackgroundTaskLaunch>,
 ) -> Vec<BackgroundTaskLaunch> {
     let what = "unresolved_background_task_launches";
     let Some(mut statement) = logged(conn.prepare_cached(sql), what, session_id) else {
         return Vec::new();
     };
-    let rows = statement.query_map(params![session_id], |row| {
-        Ok(BackgroundTaskLaunch {
-            task_id: row.get(0)?,
-            tool_call_id: row.get(1)?,
-            workflow: row
-                .get::<_, Option<String>>(2)?
-                .and_then(|json| serde_json::from_str(&json).ok()),
-            workflow_agents: WorkflowAgents::default(),
-            monitor,
-        })
-    });
+    let rows = statement.query_map(params![session_id], launch);
     logged(rows, what, session_id)
         .map(|rows| {
             rows.filter_map(|row| logged(row, what, session_id))
@@ -155,7 +144,7 @@ const UNRESOLVED_BACKGROUND_TASKS_SQL: &str =
 const ARMED_MONITOR_TASKS_SQL: &str =
     "SELECT json_extract(started.event_json, '$.MonitorTaskStarted.task_id'),
             json_extract(started.event_json, '$.MonitorTaskStarted.tool_call_id'),
-            NULL
+            json_extract(started.event_json, '$.MonitorTaskStarted.timeout_ms')
      FROM acp_events AS started
      WHERE started.session_id = ?1
        AND started.discriminant = 'MonitorTaskStarted'
@@ -163,14 +152,6 @@ const ARMED_MONITOR_TASKS_SQL: &str =
            SELECT 1 FROM acp_waits AS wait
            WHERE wait.session_id = ?1
              AND wait.owner = json_extract(started.event_json, '$.MonitorTaskStarted.task_id')
-       )
-       AND NOT EXISTS (
-           SELECT 1 FROM acp_events AS finished
-           WHERE finished.session_id = ?1
-             AND finished.discriminant = 'BackgroundTaskFinished'
-             AND finished.seq > started.seq
-             AND json_extract(finished.event_json, '$.BackgroundTaskFinished.task_id') =
-                 json_extract(started.event_json, '$.MonitorTaskStarted.task_id')
        )
      ORDER BY started.seq ASC";
 
@@ -648,15 +629,14 @@ impl EventStore {
     }
 
     /// Task ids of `BackgroundTaskStarted` events with no later
-    /// `BackgroundTaskFinished`, for the same dead-worker detach as
+    /// `BackgroundTaskFinished`, and of armed monitors, for the same dead-worker detach as
     /// [`Self::unresolved_background_agent_ids`].
     pub fn unresolved_background_task_ids(&self, session_id: &str) -> Vec<String> {
-        query_strings(
-            &self.conn(),
-            UNRESOLVED_BACKGROUND_TASKS_SQL,
-            "unresolved_background_task_ids",
-            session_id,
-        )
+        let conn = self.conn();
+        [UNRESOLVED_BACKGROUND_TASKS_SQL, ARMED_MONITOR_TASKS_SQL]
+            .iter()
+            .flat_map(|sql| query_strings(&conn, sql, "unresolved_background_task_ids", session_id))
+            .collect()
     }
 
     /// Run ids of `WorkflowRunStarted` events with no later
@@ -763,12 +743,35 @@ impl EventStore {
         session_id: &str,
     ) -> Vec<BackgroundTaskLaunch> {
         let conn = self.conn();
-        let mut launches = task_launches(&conn, UNRESOLVED_BACKGROUND_TASKS_SQL, false, session_id);
+        let mut launches =
+            task_launches(&conn, UNRESOLVED_BACKGROUND_TASKS_SQL, session_id, |row| {
+                Ok(BackgroundTaskLaunch {
+                    task_id: row.get(0)?,
+                    tool_call_id: row.get(1)?,
+                    workflow: row
+                        .get::<_, Option<String>>(2)?
+                        .and_then(|json| serde_json::from_str(&json).ok()),
+                    workflow_agents: WorkflowAgents::default(),
+                    monitor: None,
+                })
+            });
         launches.extend(task_launches(
             &conn,
             ARMED_MONITOR_TASKS_SQL,
-            true,
             session_id,
+            |row| {
+                Ok(BackgroundTaskLaunch {
+                    task_id: row.get(0)?,
+                    tool_call_id: row.get(1)?,
+                    workflow: None,
+                    workflow_agents: WorkflowAgents::default(),
+                    monitor: Some(MonitorTask {
+                        timeout_ms: row
+                            .get::<_, Option<i64>>(2)?
+                            .and_then(|ms| ms.try_into().ok()),
+                    }),
+                })
+            },
         ));
         for launch in &mut launches {
             if let Some(workflow) = &launch.workflow {
@@ -1804,24 +1807,34 @@ mod tests {
             timeout_ms: None,
             tool_call_id: Some("call-a".into()),
         };
-        let started: Event = serde_json::from_value(serde_json::json!({
-            "MonitorTaskStarted": {"tool_call_id": "call-a", "task_id": "task-a"}
-        }))
-        .unwrap();
-        record_from(&store, "s", 1, [armed, started]);
-        let launches = || {
-            assert!(!store.has_unresolved_background_tasks("s"));
-            let launches = store.unresolved_background_task_launches("s").into_iter();
-            launches
-                .map(|l| (l.task_id, l.tool_call_id))
-                .collect::<Vec<_>>()
+        let started = Event::MonitorTaskStarted {
+            tool_call_id: "call-a".into(),
+            task_id: "task-a".into(),
+            timeout_ms: Some(1_000),
         };
-        let monitor = [("task-a".to_string(), Some("call-a".to_string()))];
-        assert_eq!(launches(), monitor, "armed");
-        record_from(&store, "s", 3, (0..150).map(|_| user_prompt("hi")));
-        assert_eq!(launches(), monitor, "after the replay cap");
-        store.record("s", 153, &task_finished("task-a")).unwrap();
-        assert_eq!(launches(), [], "after its end");
+        record_from(&store, "s", 1, [armed, started]);
+        let launches = store.unresolved_background_task_launches("s");
+        let monitor = BackgroundTaskLaunch {
+            task_id: "task-a".into(),
+            tool_call_id: Some("call-a".into()),
+            workflow: None,
+            workflow_agents: WorkflowAgents::default(),
+            monitor: Some(MonitorTask {
+                timeout_ms: Some(1_000),
+            }),
+        };
+        assert_eq!(launches, [monitor]);
+        assert!(!store.has_unresolved_background_tasks("s"));
+        // What a dead worker's close-out ends.
+        assert_eq!(store.unresolved_background_task_ids("s"), ["task-a"]);
+        let stopped = Event::BackgroundTaskFinished {
+            task_id: "task-a".into(),
+            status: Some(crate::acp::state::BackgroundTaskStatus::Stopped),
+            exit_code: None,
+            ended_at: None,
+        };
+        store.record("s", 3, &stopped).unwrap();
+        assert!(store.unresolved_background_task_launches("s").is_empty());
     }
 
     /// Replaying the pruned log rebuilds the live tasks and workflow runs at

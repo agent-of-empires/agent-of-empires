@@ -590,7 +590,13 @@ pub struct BackgroundTaskLaunch {
     /// What the log already recorded for the workflow's agents, so a resumed
     /// journal read neither repeats nor misses an event.
     pub workflow_agents: WorkflowAgents,
-    pub monitor: bool,
+    /// Set for a `Monitor`, which holds an idle worker but no turn.
+    pub monitor: Option<MonitorTask>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MonitorTask {
+    pub timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1466,7 +1472,7 @@ pub enum Event {
     MonitorTaskStarted {
         tool_call_id: String,
         task_id: String,
-        /// The limit the tool result gives, `None` when it names none.
+        /// `None` keeps the limit the arm had.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         timeout_ms: Option<u64>,
     },

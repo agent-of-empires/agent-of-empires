@@ -4,7 +4,9 @@
 use super::subagents::BackgroundReport;
 use crate::acp::agent_profiles::AgentProfile;
 use crate::acp::background_agent::{spawn_tailer, TailerStart, TranscriptSource};
-use crate::acp::state::{BackgroundTaskLaunch, Event, RateLimitInfo, SubagentRecord, TurnIdentity};
+use crate::acp::state::{
+    BackgroundTaskLaunch, Event, MonitorTask, RateLimitInfo, SubagentRecord, TurnIdentity,
+};
 use crate::acp::task_transcript::{spawn_task_tailer, ActiveTasks};
 use agent_client_protocol::v1::schema::{
     ContentBlock, PromptResponse, SessionId, SessionUpdate, StopReason,
@@ -748,13 +750,13 @@ impl Shared {
                     tool_call_id: tool_call_id.clone(),
                     workflow: workflow.clone(),
                     workflow_agents: Default::default(),
-                    monitor: false,
+                    monitor: None,
                 }),
                 // With no host transcript to read, the monitor's wait keeps its limit.
                 Event::MonitorTaskStarted {
                     task_id,
                     tool_call_id,
-                    ..
+                    timeout_ms,
                 } if matches!(self.bg_transcript_source, TranscriptSource::Host)
                     && self.claude_home.is_some() =>
                 {
@@ -763,7 +765,9 @@ impl Shared {
                         tool_call_id: Some(tool_call_id.clone()),
                         workflow: None,
                         workflow_agents: Default::default(),
-                        monitor: true,
+                        monitor: Some(MonitorTask {
+                            timeout_ms: *timeout_ms,
+                        }),
                     })
                 }
                 _ => None,
@@ -1451,6 +1455,7 @@ mod tests {
     /// A script that exits says so only in the transcript.
     #[tokio::test]
     async fn a_monitor_releases_its_wait_by_its_own_end_or_a_stop() {
+        use crate::acp::state::BackgroundTaskStatus::{Completed, Stopped};
         use serde_json::json;
         use std::time::Duration;
         let notification = |body: &str| {
@@ -1459,14 +1464,16 @@ mod tests {
             )})
         };
         let end = notification("<status>completed</status>");
-        let output = notification("<event>a line of the log</event>");
-        // (case, persistent, transcript, ends by itself)
-        for (name, persistent, transcript, ends_itself) in [
-            ("persistent", true, Some(&end), true),
-            ("bounded", false, Some(&end), true),
-            ("only output", true, Some(&output), false),
-            ("no transcript", true, None, false),
+        let other = json!({"type": "user"});
+        // (case, timeout, transcript, status of the end, still followed before a stop)
+        for (name, timeout_ms, transcript, status, followed) in [
+            ("persistent", None, Some(&end), Completed, false),
+            ("bounded", Some(300_000), Some(&end), Completed, false),
+            ("followed", None, Some(&other), Stopped, true),
+            ("timed out", Some(1), Some(&other), Stopped, false),
+            ("no transcript", None, None, Stopped, false),
         ] {
+            let persistent = timeout_ms.is_none();
             let tmp = tempfile::tempdir().unwrap();
             let project = tmp.path().join("projects/p");
             std::fs::create_dir_all(&project).unwrap();
@@ -1488,15 +1495,15 @@ mod tests {
                 answered(
                     "call-a",
                     "Monitor",
-                    json!({"taskId": "task-a", "timeoutMs": 300_000, "persistent": persistent}),
+                    json!({"taskId": "task-a", "timeoutMs": timeout_ms.unwrap_or(300_000), "persistent": persistent}),
                 ),
             ];
             waits_after(&shared, &mut event_rx, &store, arm).await;
-            if !ends_itself {
-                if transcript.is_some() {
+            if status == Stopped {
+                if followed {
                     assert!(Arc::strong_count(&shared.bg_tasks) > 1, "{name}: followed");
                     assert!(
-                        shared.bg_tasks.only_monitors(),
+                        !shared.bg_tasks.has_non_monitor(),
                         "{name}: a reset is not refused"
                     );
                 } else {
@@ -1537,10 +1544,15 @@ mod tests {
                     .record("s", store.highest_seq("s") + 1, &event)
                     .unwrap();
             }
-            let unknown_end = store.replay_from("s", 0).into_iter().any(|(_, event)| {
-                matches!(event, Event::BackgroundTaskFinished { status: None, .. })
-            });
-            assert!(!unknown_end, "{name}: an unknown end holds for a day");
+            let ends: Vec<_> = store
+                .replay_from("s", 0)
+                .into_iter()
+                .filter_map(|(_, event)| match event {
+                    Event::BackgroundTaskFinished { status, .. } => Some(status),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(ends, [Some(status)], "{name}: one known end");
         }
     }
 
@@ -1553,7 +1565,12 @@ mod tests {
             runtime: "docker",
             container: "box".into(),
         };
+        shared.claude_home = Some("/nonexistent".into());
         for meta in [
+            serde_json::json!({
+                "toolName": "Monitor",
+                "toolResponse": {"taskId": "m1", "timeoutMs": 300_000, "persistent": true},
+            }),
             serde_json::json!({
                 "toolName": "Workflow",
                 "toolResponse": {"status": "async_launched", "taskId": "w1", "runId": "r1"},
@@ -1595,7 +1612,9 @@ mod tests {
         state.apply_event(1, armed).unwrap();
         let mut ends = Vec::new();
         let mut seq = 1;
+        let mut monitor_started = false;
         while let Some(event) = event_rx.recv().await {
+            monitor_started |= matches!(event, Event::MonitorTaskStarted { .. });
             if let Event::BackgroundTaskFinished {
                 task_id, status, ..
             } = &event
@@ -1605,6 +1624,7 @@ mod tests {
             seq += 1;
             state.apply_event(seq, event).unwrap();
         }
+        assert!(monitor_started);
         assert_eq!(
             ends,
             [

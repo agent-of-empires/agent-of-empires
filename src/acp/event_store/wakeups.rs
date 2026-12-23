@@ -598,13 +598,12 @@ mod tests {
             completed_at: Timestamp::now(),
             async_subagent: false,
         };
-        let reported = |call: &str, task: &str, timeout_min: Option<i64>| -> Event {
-            serde_json::from_value(serde_json::json!({"MonitorTaskStarted": {
-                "tool_call_id": call, "task_id": task,
-                "timeout_ms": timeout_min.map(|min| min * MIN),
-            }}))
-            .unwrap()
-        };
+        let reported =
+            |call: &str, task: &str, timeout_min: Option<i64>| Event::MonitorTaskStarted {
+                tool_call_id: call.into(),
+                task_id: task.into(),
+                timeout_ms: timeout_min.map(|min| (min * MIN) as u64),
+            };
         let started = |call: &str, task: &str| reported(call, task, None);
         // (case, events with their age in minutes, process age in minutes, still waits)
         let cases = [
