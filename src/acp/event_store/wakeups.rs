@@ -591,10 +591,14 @@ mod tests {
             completed_at: Timestamp::now(),
             async_subagent: false,
         };
-        let started = |call: &str, task: &str| Event::MonitorTaskStarted {
-            tool_call_id: call.into(),
-            task_id: task.into(),
+        let reported = |call: &str, task: &str, timeout_min: Option<i64>| -> Event {
+            serde_json::from_value(serde_json::json!({"MonitorTaskStarted": {
+                "tool_call_id": call, "task_id": task,
+                "timeout_ms": timeout_min.map(|min| min * MIN),
+            }}))
+            .unwrap()
         };
+        let started = |call: &str, task: &str| reported(call, task, None);
         // (case, events with their age in minutes, process age in minutes, still waits)
         let cases = [
             ("no wait", vec![(10, end())], 60, false),
@@ -774,6 +778,36 @@ mod tests {
                     (10, by("a", unlimited())),
                     (9, ended("t", stop)),
                     (9, end()),
+                ],
+                60,
+                true,
+            ),
+            (
+                "a result without a timeout keeps the arm's",
+                vec![
+                    (40, by("a", monitor(30))),
+                    (40, started("a", "t")),
+                    (40, end()),
+                ],
+                60,
+                false,
+            ),
+            (
+                "a persistent monitor past the timeout claude gave it",
+                vec![
+                    (40, by("a", unlimited())),
+                    (40, reported("a", "t", Some(30))),
+                    (40, end()),
+                ],
+                60,
+                false,
+            ),
+            (
+                "the given timeout runs from the turn end",
+                vec![
+                    (40, by("a", unlimited())),
+                    (40, reported("a", "t", Some(30))),
+                    (10, end()),
                 ],
                 60,
                 true,

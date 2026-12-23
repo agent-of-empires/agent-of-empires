@@ -254,6 +254,34 @@ mod tests {
     }
 
     #[test]
+    fn a_monitor_reports_the_timeout_claude_gave_it() {
+        use serde_json::json;
+        for (response, want) in [
+            (
+                json!({"persistent": false, "timeoutMs": 1_800_000}),
+                Some(1_800_000),
+            ),
+            (json!({"persistent": true, "timeoutMs": 1_800_000}), None),
+            (json!({"persistent": false}), None),
+            (json!({"persistent": false, "timeoutMs": "1800000"}), None),
+            (json!({"persistent": false, "timeoutMs": 0}), None),
+            (json!({"timeoutMs": 1_800_000}), None),
+            (json!({"persistent": "false", "timeoutMs": 1_800_000}), None),
+        ] {
+            let mut response = response;
+            response["taskId"] = json!("t");
+            let update = json!({"toolCallId": "c",
+                "_meta": {"claudeCode": {"toolName": "Monitor", "toolResponse": response}}});
+            let mut expected = json!({"MonitorTaskStarted": {"tool_call_id": "c", "task_id": "t"}});
+            if let Some(ms) = want {
+                expected["MonitorTaskStarted"]["timeout_ms"] = json!(ms);
+            }
+            let event = monitor_task_started_from_value(&update);
+            assert_eq!(serde_json::to_value(event).unwrap(), expected, "{update}");
+        }
+    }
+
+    #[test]
     fn background_command_launch_arms_badge() {
         let launched = |tool: &str, response: serde_json::Value| serde_json::json!({"_meta": {"claudeCode": {"toolName": tool, "toolResponse": response}}});
         let bg = serde_json::json!({"stdout": "", "backgroundTaskId": "byiee4aex"});
