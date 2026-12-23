@@ -702,7 +702,8 @@ mod tests {
     }
 
     /// A fork's worker restart drops the rows an earlier attempt stored, so the parent's
-    /// snapshot replaces that roster whether it is empty or holds other children.
+    /// snapshot replaces that roster whether it is empty or holds other children. A restart
+    /// that cannot drop them does not launch.
     #[tokio::test]
     #[serial_test::serial]
     async fn worker_restart_replaces_an_earlier_fork_roster() {
@@ -744,6 +745,12 @@ mod tests {
             for (seq, c) in (2..).zip(&parent_children) {
                 store.record("parent-row", seq, &child(c, "root")).unwrap();
             }
+
+            store.test_set_deletes_failing(true);
+            let refused = spawn_worker(&state, &id, None).await;
+            assert!(matches!(refused, WorkerOutcome::RestartFailed(_)));
+            assert!(seen.lock().unwrap().is_empty(), "{parent_children:?}");
+            store.test_set_deletes_failing(false);
 
             let outcome = spawn_worker(&state, &id, None).await;
 

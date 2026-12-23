@@ -434,6 +434,18 @@ impl EventStore {
         self.conn().execute_batch(sql).unwrap();
     }
 
+    /// Make every event delete fail, or restore deletes.
+    #[cfg(any(test, debug_assertions))]
+    pub fn test_set_deletes_failing(&self, failing: bool) {
+        let sql = if failing {
+            "CREATE TRIGGER fail_deletes BEFORE DELETE ON acp_events \
+             BEGIN SELECT RAISE(ABORT, 'injected'); END"
+        } else {
+            "DROP TRIGGER fail_deletes"
+        };
+        self.conn().execute_batch(sql).unwrap();
+    }
+
     /// Make bounded replays (`replay_through`) fail while other reads keep working.
     #[cfg(test)]
     pub(crate) fn test_fail_through_reads(&self) {

@@ -61,8 +61,10 @@ pub trait BroadcastSink: Send + Sync + 'static {
     fn drain_write_queue(&self) -> DrainWriteQueue<'_> {
         DrainWriteQueue(None)
     }
-    /// Drop all stored events for a session (import retry).
-    fn clear_session_events(&self, _session_id: &str) {}
+    /// Drop all stored events for a session (import or fork retry).
+    fn clear_session_events(&self, _session_id: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
     /// A launch of the session begins on `account`, so whatever it records replaces its last
     /// start error and a limit it hits is that account's.
     fn launch_started(&self, _session_id: &str, _account: Option<&str>) {}
@@ -510,9 +512,10 @@ impl BroadcastSink for ChannelSink {
         Persisted(Receipt::Pending(wait))
     }
 
-    fn clear_session_events(&self, session_id: &str) {
-        self.flushed_store().delete_session(session_id);
+    fn clear_session_events(&self, session_id: &str) -> anyhow::Result<()> {
+        self.flushed_store().delete_session_checked(session_id)?;
         self.persister.control_cache.forget(session_id);
+        Ok(())
     }
 
     /// Flushes first, so a queued error from the previous launch cannot land after this.

@@ -395,9 +395,19 @@ impl<S: BroadcastSink> Supervisor<S> {
                 return Err(self.cancelled_spawn(&lease).await);
             }
         }
-        // Clear a partial replay from a failed import before session/load re-emits it.
-        if config.seed_history_replay {
-            self.sink.clear_session_events(session_id);
+        // Clear a partial replay from a failed import or fork before session/load re-emits it;
+        // a launch on a log it could not clear would keep the earlier attempt's roster.
+        if let Some(error) = config
+            .seed_history_replay
+            .then(|| self.sink.clear_session_events(session_id).err())
+            .flatten()
+        {
+            let error = AcpError::Spawn(format!("clear the earlier attempt's events: {error:#}"));
+            publish_rejection(&error, |event| {
+                self.publish_next(session_id, &event);
+            });
+            self.reap_failed_launch(&lease).await;
+            return Err(SupervisorError::Acp(error));
         }
         for notice in &mcp_notices {
             self.publish_next(session_id, notice);
