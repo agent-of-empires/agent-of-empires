@@ -180,6 +180,10 @@ fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &
     }
     match code {
         Some(ApiErrorCode::ReadOnly) => "Daemon is read-only; request refused".into(),
+        Some(ApiErrorCode::CleanupInventoryUnavailable) =>
+            "The Daemon could not check the Session inventory; inspect Daemon health and try a fresh preview.".into(),
+        Some(ApiErrorCode::CleanupPlanCapacity) =>
+            "The Daemon has too many pending cleanup plans; try a fresh preview shortly.".into(),
         Some(ApiErrorCode::SessionRunning) =>
             "Stop the session before renaming its worktree directory or branch".into(),
         Some(ApiErrorCode::DuplicateSession) =>
@@ -1318,6 +1322,26 @@ impl DaemonClient {
             .join("groups")
             .map_err(|_| DaemonClientError::Transport)?;
         self.request_mutation_with_outcome(self.http.delete(url).json(body), epoch)
+            .await
+    }
+
+    pub async fn plan_orphan_sessions(
+        &self,
+        body: &OrphanSessionPlanBody,
+        epoch: &str,
+    ) -> Result<MutationReceipt<OrphanSessionPlan>, DaemonClientError> {
+        let url = format!("{}/orphan-cleanup/plan", self.sessions_url);
+        self.request_mutation_with_outcome(self.http.post(url).json(body), epoch)
+            .await
+    }
+
+    pub async fn apply_orphan_session_plan(
+        &self,
+        body: &OrphanSessionApplyBody,
+        epoch: &str,
+    ) -> Result<MutationReceipt<OrphanSessionOutcome>, DaemonClientError> {
+        let url = format!("{}/orphan-cleanup/apply", self.sessions_url);
+        self.request_mutation_with_outcome(self.http.post(url).json(body), epoch)
             .await
     }
 

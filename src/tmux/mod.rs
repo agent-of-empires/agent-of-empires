@@ -1198,6 +1198,15 @@ impl LiveSessionSnapshot {
         Self::default()
     }
 
+    /// Keep a Session record when an owned tmux session exists or the inventory is uncertain.
+    pub fn session_resources_absent(&self, id: &str) -> bool {
+        self.sessions().is_some_and(|sessions| {
+            !any_owned_live_pane(sessions.iter().map(|(name, _)| name.as_str()), id, |_| {
+                false
+            })
+        })
+    }
+
     /// Build a snapshot from already-known parts, for tests that must not
     /// depend on a live tmux server.
     #[cfg(any(test, debug_assertions))]
