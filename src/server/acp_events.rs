@@ -925,13 +925,12 @@ async fn listen_to_acp_events(
             let session_id_for_save = frame.session_id.clone();
             let save_state = state.clone();
             let save_result = tokio::task::spawn_blocking(move || {
-                persist_acp_session_change(
-                    save_state,
-                    &profile,
+                persist_or_keep(
+                    &save_state,
+                    profile,
                     &session_id_for_save,
                     generation,
-                    acp_change.as_ref(),
-                    live_worker,
+                    acp_change,
                 )
             })
             .await;
@@ -941,7 +940,7 @@ async fn listen_to_acp_events(
                     tracing::warn!(
                         target: "acp.event_listener",
                         session = %session_id_for_log,
-                        "save after acp_session_id update: {e}"
+                        "save after acp_session_id update, kept for retry: {e}"
                     );
                 }
                 Err(join_err) => {
@@ -959,15 +958,14 @@ async fn listen_to_acp_events(
     }
 }
 
-/// Commit the change to the row of `generation` only, through the daemon store, so a stale
-/// change cannot clear a newer launch's markers and an unreadable neighbouring row is kept.
+/// Commit the changes in order to the row of `generation` only, through the daemon store, so a
+/// stale change cannot clear a newer launch's markers and an unreadable neighbouring row is kept.
 fn persist_acp_session_change(
     state: Arc<AppState>,
     profile: &str,
     id: &str,
     generation: u64,
-    change: Option<&AcpSessionChange>,
-    live_worker: bool,
+    changes: &[AcpSessionChange],
 ) -> anyhow::Result<()> {
     use crate::session::SessionStore;
     let native = crate::server::session_store::NativeSessionStore::open(state, profile, None)?;
@@ -977,10 +975,105 @@ fn persist_acp_session_change(
             .iter_mut()
             .find(|row| row.id == id && row.lifecycle_generation == generation)
         {
-            apply_acp_session_change(row, id, change, false, live_worker);
+            for change in changes {
+                apply_acp_session_change(row, id, Some(change), false, false);
+            }
         }
         Ok(())
     })
+}
+
+/// Reset and clear changes a refused write left off disk. A reload restores the disk row, so
+/// without a retry the next resume would act on the markers they cleared.
+pub(crate) type UnstoredSessionChanges =
+    std::sync::Mutex<std::collections::HashMap<String, UnstoredSessionChange>>;
+
+pub(crate) struct UnstoredSessionChange {
+    profile: String,
+    generation: u64,
+    changes: Vec<AcpSessionChange>,
+}
+
+/// Commit `change` after the changes still kept for the row, keeping them all on a refusal.
+/// The caller holds the session's instance lock.
+fn persist_or_keep(
+    state: &Arc<AppState>,
+    profile: String,
+    id: &str,
+    generation: u64,
+    change: Option<AcpSessionChange>,
+) -> anyhow::Result<()> {
+    let kept = state
+        .unstored_session_changes
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(id);
+    let mut changes = match kept {
+        Some(kept) if kept.profile == profile && kept.generation == generation => kept.changes,
+        _ => Vec::new(),
+    };
+    changes.extend(change);
+    let result = persist_acp_session_change(state.clone(), &profile, id, generation, &changes);
+    if result.is_err() {
+        state
+            .unstored_session_changes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                id.to_owned(),
+                UnstoredSessionChange {
+                    profile,
+                    generation,
+                    changes,
+                },
+            );
+    }
+    result
+}
+
+/// Retry the changes kept for `id`. The caller holds the session's instance lock.
+async fn flush_unstored_session_changes(state: &Arc<AppState>, id: &str) {
+    let Some((profile, generation)) = state
+        .unstored_session_changes
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(id)
+        .map(|kept| (kept.profile.clone(), kept.generation))
+    else {
+        return;
+    };
+    let (state, id) = (state.clone(), id.to_owned());
+    let _ = tokio::task::spawn_blocking(move || {
+        persist_or_keep(&state, profile, &id, generation, None)
+    })
+    .await;
+}
+
+/// Retry every kept change whose row still holds the same launch; drop the others.
+pub(crate) async fn retry_unstored_session_changes(state: &Arc<AppState>) {
+    let ids: Vec<String> = {
+        let instances = state.instances.read().await;
+        let mut kept = state
+            .unstored_session_changes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        kept.retain(|id, kept| {
+            instances.iter().any(|row| {
+                row.id == *id
+                    && row.source_profile == kept.profile
+                    && row.lifecycle_generation == kept.generation
+            })
+        });
+        kept.keys().cloned().collect()
+    };
+    for id in ids {
+        // A busy session waits for the next tick rather than stalling this one.
+        let lock = state.instance_lock(&id).await;
+        let Ok(_guard) = lock.try_lock() else {
+            continue;
+        };
+        flush_unstored_session_changes(state, &id).await;
+    }
 }
 
 pub(super) async fn recover_missed_retry_assignment(state: &Arc<AppState>, id: &str) {
@@ -1102,6 +1195,8 @@ async fn persist_assigned_observation(
     }) {
         return;
     }
+    // A kept clear must land before this assignment, or its retry would erase it.
+    flush_unstored_session_changes(state, &frame.session_id).await;
     let (profile, generation, conversation, previous_id, cached_status) = {
         let rows = state.instances.read().await;
         let Some(row) = rows.iter().find(|row| row.id == frame.session_id) else {
@@ -3463,8 +3558,8 @@ mod tests {
         for (observed, kept) in [(generation.wrapping_sub(1), true), (generation, false)] {
             let (state, id) = (state.clone(), id.clone());
             tokio::task::spawn_blocking(move || {
-                let cleared = Some(&AcpSessionChange::Cleared);
-                persist_acp_session_change(state, "default", &id, observed, cleared, true)
+                let cleared = [AcpSessionChange::Cleared];
+                persist_acp_session_change(state, "default", &id, observed, &cleared)
             })
             .await
             .unwrap()
@@ -3476,6 +3571,42 @@ mod tests {
                 "generation {observed}"
             );
         }
+    }
+
+    /// A clear the store refuses is kept and lands on the reconciler's retry once it reads again.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_refused_clear_lands_on_the_retry() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut row = Instance::new("fork", "/tmp");
+        row.view = crate::session::View::Structured;
+        row.fork_pending = Some("parent".into());
+        let (id, generation) = (row.id.clone(), row.lifecycle_generation);
+        let state = test_support::build_native_test_app_state(vec![row]).await;
+        *state.canonical_health.write().await = crate::daemon::RuntimeHealth::Degraded {
+            code: crate::daemon::ReloadFailureCode::ProfileData,
+            profiles: vec!["default".into()],
+        };
+
+        let (owner, wanted) = (state.clone(), id.clone());
+        let refused = tokio::task::spawn_blocking(move || {
+            let cleared = Some(AcpSessionChange::Cleared);
+            persist_or_keep(&owner, "default".into(), &wanted, generation, cleared)
+        })
+        .await
+        .unwrap();
+        assert!(refused.is_err());
+        assert!(
+            test_support::load_instances_from_disk_for_test("default")[0]
+                .fork_pending
+                .is_some()
+        );
+
+        *state.canonical_health.write().await = crate::daemon::RuntimeHealth::Healthy;
+        retry_unstored_session_changes(&state).await;
+        let disk = test_support::load_instances_from_disk_for_test("default");
+        assert!(disk[0].fork_pending.is_none());
+        assert!(state.unstored_session_changes.lock().unwrap().is_empty());
     }
 
     // Applying Cleared must null the stored id and force a clean restart by

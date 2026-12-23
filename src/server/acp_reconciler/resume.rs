@@ -305,11 +305,14 @@ pub(super) async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> Re
                     Ok(Err(SupervisorError::SpawnCancelled(_))) => {
                         return ResumeOutcome::SpawnFinished
                     }
-                    // An unreadable store keeps the runner for another attachment attempt.
-                    Ok(Err(
-                        SupervisorError::Acp(crate::acp::acp_client::AcpError::AttachTimedOut)
-                        | SupervisorError::NativeStoreUnavailable,
-                    )) => {
+                    Ok(Err(SupervisorError::Acp(
+                        crate::acp::acp_client::AcpError::AttachTimedOut,
+                    ))) => {
+                        return ResumeOutcome::Retry;
+                    }
+                    // Retries charge the respawn budget, which bounds this warning.
+                    Ok(Err(SupervisorError::NativeStoreUnavailable)) => {
+                        tracing::warn!(target: "acp.supervisor", session = %id, "session store unavailable; keeping the runner for another attachment attempt");
                         return ResumeOutcome::Retry;
                     }
                     Ok(Err(e)) => {
@@ -501,11 +504,20 @@ async fn build_spawn_request(
     target: &ResumeTarget,
     origin: LaunchOrigin,
 ) -> Result<SpawnRequest, PrepFailure> {
-    let state = service.native_state().map_err(|_| PrepFailure::Raced)?;
+    let refused = |error: anyhow::Error| {
+        if !(error.is::<crate::session::SessionGone>()
+            || error.is::<crate::session::LifecycleReservationError>()
+            || error.is::<crate::session::StartBlocked>())
+        {
+            tracing::warn!(target: "acp.supervisor", session = %target.id, "session store refused the resume launch: {error}");
+        }
+        PrepFailure::Raced
+    };
+    let state = service.native_state().map_err(refused)?;
     let exclusion =
         crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &target.id, false)
             .await
-            .map_err(|_| PrepFailure::Raced)?;
+            .map_err(refused)?;
     let supervisor = &service.acp_supervisor;
 
     // Re-read under the session lock, for two reasons. A worktree rename holds
@@ -575,7 +587,7 @@ async fn build_spawn_request(
         exclusion,
     )
     .await
-    .map_err(|_| PrepFailure::Raced)?;
+    .map_err(refused)?;
     let account = super::launch_account(&instance);
     let (sandbox_info, _exclusion) = match crate::server::acp_sandbox::ensure_container_for_session(
         native.clone(),

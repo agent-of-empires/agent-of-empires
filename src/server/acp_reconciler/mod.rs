@@ -348,6 +348,7 @@ pub async fn reconcile_acp_workers(
     sweep_orphan_workers(state, &live).await;
     readopt_orphan_runners(state, attempted).await;
     state.session_service.retry_prompt_outcomes().await;
+    crate::server::acp_events::retry_unstored_session_changes(state).await;
     drain_pending_initial_turns(state).await;
     drain_queued_prompts(state).await;
     drain_scheduled_prompts(state).await;

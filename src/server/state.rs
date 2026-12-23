@@ -264,6 +264,8 @@ pub struct AppState {
     pub summary_inflight: std::sync::Mutex<std::collections::HashSet<String>>,
     /// Structured sessions a Retry holds at `Starting`, each with the attempt that owns it.
     pub(crate) retry_starting: super::acp_events::RetryStarting,
+    /// Identity changes a refused write left off disk, retried each reconciler tick.
+    pub(crate) unstored_session_changes: super::acp_events::UnstoredSessionChanges,
     /// Structured sessions whose boot status seed is still deferred.
     pub(crate) boot_seeds: super::acp_events::BootSeeds,
     /// Global cap on concurrent conversation-summary one-shots. Separate from
