@@ -6800,6 +6800,14 @@ mod tests {
                 false,
                 Cleared,
             ),
+            (
+                "initial-unknown-with-checks",
+                "claude",
+                0,
+                Then::KillFirst,
+                true,
+                Unreadable,
+            ),
             // A zero budget still reads once, so a draft refuses rather than reading as unknown.
             ("zero-budget-draft", "claude", 0, Then::Leave, false, Busy),
             (

@@ -941,11 +941,10 @@ impl Instance {
                     };
                     (line, Some(capture))
                 }
-                // An unreadable pane proves nothing about a dialog, so a caller looking for one
-                // is told nobody saw the screen instead of being told it was clear, unless a
-                // seen draft has already used up the budget.
+                // An unreadable pane can't rule out a dialog. A read the budget cut off after a draft
+                // ends as busy below.
                 Some(Err(_))
-                    if blocked.is_some() && !(drafted && std::time::Instant::now() >= deadline) =>
+                    if blocked.is_some() && (!drafted || std::time::Instant::now() < deadline) =>
                 {
                     return tmux::InputLineWait::Unreadable
                 }
