@@ -129,11 +129,19 @@ fn select_candidates(inventory: &[Instance], offset: usize) -> anyhow::Result<Ca
         match checked_orphaned_session(row, now) {
             Ok(true) => {}
             Ok(false) => continue,
-            Err(_) => {
+            Err(error) => {
                 if candidates.unchecked.len() < MAX_CANDIDATES {
+                    use std::io::ErrorKind;
+                    let reason = match error.kind() {
+                        ErrorKind::InvalidData => "Checkout path is not absolute",
+                        ErrorKind::PermissionDenied => "Permission denied",
+                        ErrorKind::NotADirectory => "A parent path is not a directory",
+                        _ => "Checkout metadata is unavailable",
+                    };
                     candidates.unchecked.push(UncheckedOrphanSession {
                         id: row.id.clone(),
                         title: row.title.clone(),
+                        reason: Some(reason.into()),
                     });
                 } else {
                     candidates.more_unchecked += 1;
@@ -405,6 +413,9 @@ fn retained_resources(
     panes: &crate::tmux::LiveSessionSnapshot,
     row: &Instance,
 ) -> Option<Keep> {
+    if row.sandbox_info.is_some() || row.sandbox_pin.is_some() {
+        return Some(Keep::SandboxUnretired);
+    }
     if !state
         .acp_supervisor
         .capture_retirement(&row.id)
@@ -654,6 +665,24 @@ mod tests {
             crate::process::worker_registry::ScopeOwnership::Unscoped,
         ]);
         assert!(retained_resources(&state, &empty, &row).is_none());
+        let mut sandboxed = row.clone();
+        let sandbox: crate::session::SandboxInfo = serde_json::from_value(serde_json::json!({
+            "enabled": true,
+            "image": "test-image",
+            "container_name": "orphan-sandbox",
+            "container_id": "recorded-container",
+        }))
+        .unwrap();
+        sandboxed.sandbox_info = Some(sandbox);
+        assert!(matches!(
+            retained_resources(&state, &empty, &sandboxed),
+            Some(Keep::SandboxUnretired)
+        ));
+        sandboxed.sandbox_info.as_mut().unwrap().container_id = None;
+        assert!(matches!(
+            retained_resources(&state, &empty, &sandboxed),
+            Some(Keep::SandboxUnretired)
+        ));
         let mut current = row.clone();
         current.tool = "claude".into();
         current.agent_session_id = Some("native-conversation".into());

@@ -115,6 +115,9 @@ async fn cleanup_session_records(profile: &str, force: bool, offset: usize) -> R
                 terminal_text(&row.title),
                 terminal_text(&row.id)
             );
+            if let Some(reason) = &row.reason {
+                println!("    {}", terminal_text(reason));
+            }
         }
         if plan.more_unchecked > 0 {
             println!(
@@ -204,6 +207,9 @@ async fn cleanup_session_records(profile: &str, force: bool, offset: usize) -> R
             OrphanSessionKeepReason::Changed => "no longer matches the preview",
             OrphanSessionKeepReason::WorkerUnretired => "Worker retirement is not proven",
             OrphanSessionKeepReason::TerminalUnretired => "Terminal retirement is not proven",
+            OrphanSessionKeepReason::SandboxUnretired => {
+                "Sandbox container retirement is not proven"
+            }
             OrphanSessionKeepReason::HistoryRetained => {
                 "Conversation binding or history exists or could not be checked; use normal purge"
             }

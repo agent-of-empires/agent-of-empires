@@ -69,6 +69,7 @@ fn orphan_cleanup_cli_previews_declines_and_applies() {
     let preview = h.run_cli_ok(&worktree);
     assert!(preview.contains("orphan") && preview.contains("Dry-run"));
     assert!(preview.contains("could not be verified") && preview.contains("blocked/checkout"));
+    assert!(preview.contains("A parent path is not a directory"));
     let offset = h.run_cli_ok(&[
         "worktree",
         "cleanup",
