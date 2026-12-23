@@ -1,10 +1,16 @@
 import { useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { CARD } from "../../lib/surfaces";
-import { ProfilePageContext, restartForAll, sharedForAll, visibleFields } from "../../lib/settingRow";
+import {
+  SettingsPageContext,
+  TERMINAL_APP_TITLE,
+  restartForAll,
+  sharedForAll,
+  visibleFields,
+} from "../../lib/settingRow";
 import type { SettingsFieldDescriptor, SettingsValidation } from "../../lib/types";
-import { ListField, NumberField, SelectField, SliderField, TextField, ToggleField } from "./FormFields";
-import type { ControlPlacement, RowLabel } from "./rowLabel";
+import { ChoiceField, ListField, NumberField, SliderField, TextField, ToggleField } from "./FormFields";
+import { choiceAsRadios, type ControlPlacement, type RowLabel } from "./rowLabel";
 import { CUSTOM_SETTINGS_WIDGETS } from "./customWidgetRegistry";
 import { SettingRow } from "./SettingRow";
 import { SettingsGroup } from "./SettingsGroup";
@@ -84,7 +90,12 @@ const WIDE_CUSTOM_WIDGETS = new Set([
 /** Composites the row names as a group: they have no single control for the label to focus. */
 function isGroup(d: SettingsFieldDescriptor): boolean {
   const w = d.widget;
-  return w.kind === "list" || w.kind === "object_list" || (w.kind === "custom" && WIDE_CUSTOM_WIDGETS.has(w.id));
+  return (
+    w.kind === "list" ||
+    w.kind === "object_list" ||
+    (w.kind === "select" && choiceAsRadios(w.options)) ||
+    (w.kind === "custom" && WIDE_CUSTOM_WIDGETS.has(w.id))
+  );
 }
 
 function placement(d: SettingsFieldDescriptor): ControlPlacement {
@@ -97,6 +108,8 @@ function placement(d: SettingsFieldDescriptor): ControlPlacement {
     case "list":
     case "object_list":
       return "block";
+    case "select":
+      return choiceAsRadios(w.options) ? "block" : "inline";
     case "text":
       return w.multiline ? "block" : "inline";
     case "custom":
@@ -171,7 +184,7 @@ function renderField(
       );
     case "select":
       return (
-        <SelectField
+        <ChoiceField
           key={d.field}
           {...common}
           value={typeof raw === "string" ? raw : (widget.options[0]?.value ?? "")}
@@ -247,7 +260,7 @@ export function SchemaSection({
   ...own
 }: Props) {
   const { register, host, terminalRows } = useSettingsFolds();
-  const profilePage = useContext(ProfilePageContext);
+  const { profilePage } = useContext(SettingsPageContext);
   const [typed, setTyped] = useState<Record<string, string | null>>({});
   const parts = [own, ...(also ?? [])];
   const rows = parts.flatMap((part) =>
@@ -338,8 +351,10 @@ export function SchemaSection({
       return ok;
     };
 
-  // A row under the heading leaves off the tags the heading carries; a folded row keeps its own.
-  const wrap = (row: Row, underHeading: boolean) => {
+  // A row under the heading leaves off the tags the heading carries; a folded row keeps its own, less what its fold's
+  // heading says.
+  const wrap = (row: Row, fold?: FoldKind) => {
+    const underHeading = !fold;
     const { d } = row;
     const isTarget = d.field === targetField && d.section === targetSection;
     return (
@@ -356,6 +371,7 @@ export function SchemaSection({
           note={noteFor(row)}
           restartAbove={underHeading ? restartAbove : undefined}
           sharedAbove={underHeading ? sharedAbove : undefined}
+          heading={fold === "terminal" ? TERMINAL_APP_TITLE : fold ? undefined : title}
         >
           {(label) => {
             const node = renderField(d, row.part.values, makeSave(row), label, onDraftFor(d));
@@ -378,7 +394,7 @@ export function SchemaSection({
       // One raised card of rows split by hairlines, as a phone groups its settings.
       // overflow-hidden keeps a row's edge-to-edge hover tint inside the card's corners.
       <div className={`${CARD} overflow-hidden`}>
-        <div className="divide-y divide-surface-700/40">{open.map((r) => wrap(r, true))}</div>
+        <div className="divide-y divide-surface-700/40">{open.map((r) => wrap(r))}</div>
       </div>
     ) : null;
 
@@ -401,13 +417,13 @@ export function SchemaSection({
       {showRows &&
         advancedHost &&
         createPortal(
-          advanced.map((r) => wrap(r, false)),
+          advanced.map((r) => wrap(r, "advanced")),
           advancedHost,
         )}
       {showRows &&
         terminalHost &&
         createPortal(
-          terminal.map((r) => wrap(r, false)),
+          terminal.map((r) => wrap(r, "terminal")),
           terminalHost,
         )}
     </>

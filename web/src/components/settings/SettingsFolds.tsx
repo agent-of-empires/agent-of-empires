@@ -1,13 +1,14 @@
 import { useCallback, useContext, useId, useLayoutEffect, useState, type ReactNode } from "react";
 import { ChevronRight } from "lucide-react";
 
+import { TERMINAL_APP_TITLE } from "../../lib/settingRow";
 import { CARD } from "../../lib/surfaces";
 import { FoldsContext, type FoldEntry, type FoldKind, type Folds } from "./foldsContext";
 import { SettingsGroup } from "./SettingsGroup";
 
 const FOLDS: Record<FoldKind, { title: string; description: string }> = {
   advanced: { title: "Advanced", description: "Rarely needed." },
-  terminal: { title: "Terminal app", description: "These don't change this dashboard." },
+  terminal: { title: TERMINAL_APP_TITLE, description: "These don't change this dashboard." },
 };
 
 /** One block's place in an open fold; it reports its element so the block can portal its rows in. */
