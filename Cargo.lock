@@ -87,7 +87,7 @@ dependencies = [
 
 [[package]]
 name = "agent-of-empires"
-version = "1.30.0"
+version = "1.31.0"
 dependencies = [
  "aes-gcm",
  "agent-client-protocol",
@@ -294,7 +294,7 @@ checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "aoe-core"
-version = "1.30.0"
+version = "1.31.0"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
@@ -369,7 +369,7 @@ dependencies = [
 
 [[package]]
 name = "aoe-daemon-client"
-version = "1.30.0"
+version = "1.31.0"
 dependencies = [
  "futures-util",
  "http-body-util",
@@ -389,7 +389,7 @@ dependencies = [
 
 [[package]]
 name = "aoe-featured-pins"
-version = "1.30.0"
+version = "1.31.0"
 dependencies = [
  "anyhow",
  "aoe-plugin-api",
@@ -403,7 +403,7 @@ dependencies = [
 
 [[package]]
 name = "aoe-plugin-api"
-version = "1.30.0"
+version = "1.31.0"
 dependencies = [
  "regex",
  "semver",
@@ -418,7 +418,7 @@ dependencies = [
 
 [[package]]
 name = "aoe-settings-derive"
-version = "1.30.0"
+version = "1.31.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -6617,7 +6617,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "1.30.0"
+version = "1.31.0"
 dependencies = [
  "agent-of-empires",
  "aoe-plugin-api",
