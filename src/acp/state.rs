@@ -446,7 +446,12 @@ pub enum AdapterUnavailable {
 /// The Daemon's repair line, else the one for core's copy of `adapter`.
 fn repair_command(adapter: &str, repair: Option<&str>) -> String {
     repair.map_or_else(
-        || format!("aoe acp doctor --fix --adapter {adapter}"),
+        || {
+            format!(
+                "aoe acp doctor --fix --adapter {}{adapter}",
+                crate::acp::adapters::CORE_SELECTOR_PREFIX
+            )
+        },
         str::to_string,
     )
 }

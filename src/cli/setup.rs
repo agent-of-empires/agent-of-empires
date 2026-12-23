@@ -153,10 +153,9 @@ pub async fn run(args: SetupArgs) -> Result<()> {
     if plan.default_agent && !adapter_ready {
         println!();
         println!(
-            "The bundled {} adapter cannot start yet. Install or repair it with:\n  \
-             aoe acp doctor --fix --adapter {}",
+            "The bundled {} adapter cannot start yet. Install or repair it with:\n  {}",
             quickstart::PI_ADAPTER,
-            quickstart::PI_ADAPTER
+            crate::acp::adapters::AdapterRef::Core(quickstart::PI_ADAPTER).install_command()
         );
     }
     if plan.default_agent && !detection.pi_installed {
@@ -189,10 +188,9 @@ pub async fn run(args: SetupArgs) -> Result<()> {
 
     let install_error = install_failed.then(|| {
         anyhow::anyhow!(
-            "the bundled {} adapter could not be installed; run `aoe acp doctor --fix \
-             --adapter {}` and re-run setup",
+            "the bundled {} adapter could not be installed; run `{}` and re-run setup",
             quickstart::PI_ADAPTER,
-            quickstart::PI_ADAPTER
+            crate::acp::adapters::AdapterRef::Core(quickstart::PI_ADAPTER).install_command()
         )
     });
     match (write_error, install_error) {

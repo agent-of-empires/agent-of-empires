@@ -24,8 +24,9 @@ pub enum AcpCommands {
         /// pick others with --adapter.
         #[arg(long)]
         fix: bool,
-        /// Agent id, adapter binary, or `<plugin_id>:<agent_id>` for one plugin's
-        /// agent (repeatable). Defaults to every declared adapter.
+        /// Agent id, adapter binary, `@aoe:<binary>` for aoe's pinned copy, or
+        /// `<plugin_id>:<agent_id>` for one plugin's agent (repeatable). Defaults to
+        /// every declared adapter.
         #[arg(long, requires = "fix")]
         adapter: Vec<String>,
         /// Install every pinned adapter aoe bundles with --fix, whether or
@@ -479,7 +480,9 @@ fn fix_plan<'a>(
     let find = |n: &str| resolve(n).or_else(|| rows.iter().copied().find(|r| r.spec.command == n));
     let unknown: Vec<String> = requested
         .iter()
-        .filter(|n| !adapters::is_bundled(n) && find(n).is_none())
+        .filter(|n| {
+            !adapters::is_bundled(n) && adapters::core_selector(n).is_none() && find(n).is_none()
+        })
         .cloned()
         .collect();
     if !unknown.is_empty() {
@@ -500,8 +503,8 @@ fn fix_plan<'a>(
     for n in requested.iter().filter(|n| adapters::is_bundled(n)) {
         if let Some(row) = resolve(n).filter(|r| bundled_owner(r).is_none()) {
             return Err(format!(
-                "`{n}` is a bundled adapter and also names agent {}, which runs `{}`. Use the agent id or run without ambiguity.",
-                row.id, row.spec.command
+                "`{n}` is a bundled adapter and also names agent {}, which runs `{}`. Use the agent id, or `{}{n}` for aoe's copy.",
+                row.id, row.spec.command, adapters::CORE_SELECTOR_PREFIX
             ));
         }
     }
@@ -525,7 +528,11 @@ fn fix_plan<'a>(
     } else {
         requested
             .iter()
-            .filter_map(|n| adapters::lookup(n).map(|a| adapters::AdapterRef::Core(a.binary)))
+            .filter_map(|n| {
+                adapters::lookup(n)
+                    .or_else(|| adapters::core_selector(n))
+                    .map(|a| adapters::AdapterRef::Core(a.binary))
+            })
             .collect()
     };
     let mut hints = Vec::new();
@@ -1576,6 +1583,12 @@ mod tests {
         let resolve = |n: &str| Some(&shadow).filter(|r| r.answers_to(n));
         let plan = fix_plan(&[&shadow], resolve, &[selector], false).unwrap();
         assert_eq!(plan.install, [adapter]);
+        // So does the built-in's, past the plugin agent of the same id.
+        let core = crate::acp::adapters::AdapterRef::Core("claude-agent-acp");
+        let command = core.install_command();
+        let selector = command.rsplit(' ').next().unwrap().to_string();
+        let plan = fix_plan(&[&shadow], resolve, &[selector], false).unwrap();
+        assert_eq!(plan.install, [core]);
         assert_eq!(row_problems(&unavailable), ["cannot launch"]);
     }
 }

@@ -702,7 +702,7 @@ export interface InteractionError {
 /**
  * A startup failure the daemon diagnosed; mirrors `StartupCause` in `src/acp/state.rs`. A login-required
  * cause carries the `command` and `profile` the banner hands to the login it starts. An adapter cause's
- * `repair` is the Daemon's `doctor --fix` line, which selects a plugin's adapter by its qualified id.
+ * `repair` is the Daemon's `doctor --fix` line, which selects the adapter by a qualified selector.
  */
 export type StartupCause =
   | { kind: "container_missing" }

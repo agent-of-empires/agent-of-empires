@@ -888,7 +888,7 @@ For a host Session whose adapter is aoe-managed, core-pinned or declared by a
 plugin, `install-agent` never runs npm. It returns `400` with
 `AoE-Error-Code: not_npm_installable`, and `install-info` reports `managed_by`.
 With `acp.auto_install_adapters` off, `doctor_command` is the command that
-installs it: `aoe acp doctor --fix --adapter <adapter>` for a pinned adapter,
+installs it: `aoe acp doctor --fix --adapter @aoe:<adapter>` for a pinned adapter,
 `aoe acp doctor --fix --adapter <plugin>:<agent>` for a plugin's. A prebuilt
 `AOE_ACP_ADAPTERS_DIR` replaces core's adapters only, never a plugin's. Whether
 a plugin's adapter installs is decided when the Session starts or by `doctor --fix`;

@@ -26,7 +26,7 @@ const RETRY = (
 const STOP_FENCE = /\(aoe acp stop\)/;
 
 /** The Daemon's repair line; a cause stored before it carried one names core's copy. */
-const repairCommand = (adapter: string, repair?: string) => repair ?? `aoe acp doctor --fix --adapter ${adapter}`;
+const repairCommand = (adapter: string, repair?: string) => repair ?? `aoe acp doctor --fix --adapter @aoe:${adapter}`;
 
 /** Copy for the failures a reinstall won't fix, keyed off the message text. */
 /** The fix for each `adapter_unavailable` reason; none of them is an npm install. */

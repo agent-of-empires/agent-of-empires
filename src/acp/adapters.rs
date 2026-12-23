@@ -198,6 +198,15 @@ pub fn is_bundled(binary: &str) -> bool {
     lookup(binary).is_some()
 }
 
+/// Prefix of the `--adapter` selector for aoe's own copy of a pinned adapter. No plugin id
+/// starts with `@`, so it never names a plugin's agent.
+pub const CORE_SELECTOR_PREFIX: &str = "@aoe:";
+
+/// The pinned adapter a `@aoe:<binary>` selector names.
+pub fn core_selector(selector: &str) -> Option<&'static BundledAdapter> {
+    selector.strip_prefix(CORE_SELECTOR_PREFIX).and_then(lookup)
+}
+
 impl AdapterRef {
     pub fn binary(&self) -> &str {
         match self {
@@ -260,7 +269,9 @@ impl AdapterRef {
 
     pub fn install_command(&self) -> String {
         match self {
-            Self::Core(binary) => format!("aoe acp doctor --fix --adapter {binary}"),
+            Self::Core(binary) => {
+                format!("aoe acp doctor --fix --adapter {CORE_SELECTOR_PREFIX}{binary}")
+            }
             Self::Plugin(adapter) => {
                 format!(
                     "aoe acp doctor --fix --adapter {}:{}",

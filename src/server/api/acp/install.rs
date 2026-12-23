@@ -535,7 +535,7 @@ mod tests {
         assert_eq!(body["install_blocked"], "auto_install_off");
         assert_eq!(
             body["doctor_command"],
-            "aoe acp doctor --fix --adapter codex-acp"
+            "aoe acp doctor --fix --adapter @aoe:codex-acp"
         );
         let prebuilt = tempfile::tempdir().unwrap();
         let _prebuilt = crate::session::test_support::EnvGuard::set(&[(
