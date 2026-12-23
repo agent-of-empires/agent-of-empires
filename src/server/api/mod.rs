@@ -41,7 +41,7 @@ pub use acp::{
     acp_replay, acp_set_config_option, acp_set_mode, acp_task_output, acp_terminal_check,
     acp_worker_log, agent_install_info, apply_quickstart, get_option_catalog, install_agent,
     list_acp_agents, list_importable_sessions, resolve_approval, resolve_elicitation, restart_acp,
-    shutdown_acp, spawn_acp, switch_acp_agent, switch_acp_provider,
+    shutdown_acp, spawn_acp, stop_acp_worker, switch_acp_agent, switch_acp_provider,
 };
 pub(crate) use acp::{
     publish_startup_error_if_current, publish_startup_error_with_cause_if_current,
@@ -49,7 +49,7 @@ pub(crate) use acp::{
 };
 pub(crate) use acp::{structured_spawn_error_message, MAX_ATTACHMENTS, MAX_TOTAL_ATTACHMENT_BYTES};
 
-pub use queue::{queue_clear, queue_edit, queue_enqueue, queue_list, queue_remove};
+pub use queue::{queue_clear, queue_edit, queue_enqueue, queue_keep, queue_list, queue_remove};
 pub(crate) use scheduled_prompts::{scheduled_prompts_list, scheduled_prompts_update};
 
 pub use agent_extensions::{agent_extension_offer, decide_agent_extension};
@@ -717,6 +717,7 @@ mod tests {
                 "restart_acp",
                 "shutdown_acp",
                 "spawn_acp",
+                "stop_acp_worker",
                 "switch_acp_agent",
                 "switch_acp_provider",
             ],
@@ -840,7 +841,13 @@ mod tests {
         (
             "queue.rs",
             include_str!("queue.rs"),
-            &["queue_clear", "queue_edit", "queue_enqueue", "queue_remove"],
+            &[
+                "queue_clear",
+                "queue_edit",
+                "queue_enqueue",
+                "queue_keep",
+                "queue_remove",
+            ],
         ),
         (
             "scheduled_prompts.rs",
@@ -1904,6 +1911,7 @@ mod tests {
             ("POST", "/api/telemetry/structured-interaction"),
             ("POST", "/api/sessions/missing/acp/spawn"),
             ("POST", "/api/sessions/missing/acp/restart"),
+            ("POST", "/api/sessions/missing/acp/stop-worker"),
             ("POST", "/api/sessions/missing/acp/switch-provider"),
             ("POST", "/api/sessions/missing/acp/prompt"),
             ("POST", "/api/sessions/missing/acp/prompt/diff-comments"),

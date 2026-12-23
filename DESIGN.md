@@ -111,6 +111,9 @@ content. It is denser and quieter than the marketing site.
   against every surface its indicator can sit on. A surface-ramp step alone
   does not reach it, so the row uses the `session-active` token, which the
   projection lifts from the theme accent until it clears that floor.
+- Status hues used as text (counts, status words, plugin pills) use the
+  `-text` tokens, which the projection lifts to 4.5:1 on every surface and
+  tint they sit on; the raw hues are for fills, glyphs and borders.
 - Prefer instant state changes or `transition-colors`. Named motion is limited
   to existing fade, slide, and terminal-cursor behavior, and to the dictation
   waveform, which shows the microphone's level.
@@ -159,8 +162,8 @@ content. It is denser and quieter than the marketing site.
 
 ### Settings pages
 
-Copy rules for Settings labels, options and descriptions. Boards:
-https://claude.ai/artifact/3Kep53fo4FFENNU5kS6VER
+Every Settings page follows these rules, enforced by the shared components
+where they can be. Boards: https://claude.ai/artifact/3Kep53fo4FFENNU5kS6VER
 
 1. Labels are short and positive, and don't repeat the section heading:
    "Prefer Cloudflare", not "Skip Tailscale".
@@ -168,6 +171,46 @@ https://claude.ai/artifact/3Kep53fo4FFENNU5kS6VER
    the description uses.
 3. Descriptions say what the setting does for you. No environment variables,
    CLI flags or `config.toml` quoting; the docs keep them.
+4. Every block is a titled section: heading, a one-line note, then its rows.
+   At 1440px and wider it is two columns, so every card shares one right edge.
+5. One card of rows per section, divided by hairlines.
+6. Every page has one line under its title saying what it is for. A caveat for
+   the whole page goes there once, not on each row.
+7. A tag most of a section's open rows share goes on its heading once: "Needs
+   restart" when most need a restart, the rest then saying "Applies now", and
+   "Same for every Profile" when none can differ per Profile.
+8. On/off is a switch, never a checkbox.
+9. Three or fewer choices that each need words are radio rows, each with its own
+   line.
+10. Scope is a tag, not prose. A row that can't differ per Profile says "Same
+    for every Profile" on its label line; a page where no row can differ shows
+    that chip in place of the Profile picker.
+11. Platform and surface tags ("macOS and Linux", "Linux only", "Terminal app
+    only", "Web dashboard only") sit on the label line. The description doesn't
+    repeat them.
+12. Drop a tag the page or section already says: no "Structured view only"
+    under a Structured view heading, no "Terminal app only" in the Terminal app
+    section, no "Web dashboard only" on an all-dashboard page.
+13. Rarely needed rows from every block gather at the page's end in one
+    Advanced section, note "Rarely needed.", behind a quiet line: "Show 4 more
+    settings", or "Show 1 more setting" and its name. Not a full-width box.
+14. Terminal app rows from every block gather after it in one "Terminal app"
+    section, note "These don't change this dashboard.", behind a quiet "Show
+    terminal app settings" line. A page with only one keeps it open in its
+    block, with its tag.
+15. A duration with a real off or never state (the `zero` contract in
+    `docs/development/adding-settings.md`) is a switch plus a short value with
+    its unit (sec, min, hours), stored as before. "0 means never" leaves the
+    description. Any other duration is a plain value with its unit. Number
+    fields are compact, about 88px, with the unit after.
+16. An empty list says so in a sentence and links onward ("Add one", "Browse the
+    Marketplace"). A list that only matters when it has entries shows only then,
+    as one line.
+17. Secondary actions are quiet: no bright button on every row or card. Per-item
+    extras (copy a command, view on GitHub, remove) go under the ⋯ menu.
+18. Names, not ids. A human name first; a repo, id or path underneath in mono,
+    and mono only for code values.
+19. Reorder controls show only with two or more items.
 
 If a visual change requires an exception, update this document with the new
 rule as part of the change.

@@ -44,6 +44,9 @@ async function expectRepaint(page: Page) {
     .toBe(DRACULA_SURFACE);
 }
 
+const openTerminalFold = (page: Page) => page.getByRole("button", { name: "Show terminal app settings" }).click();
+const openAdvancedFold = (page: Page) => page.getByRole("button", { name: /^Show \d+ more settings?/ }).click();
+
 test("structured view settings persist through PATCH + reload, node_path is stripped", async ({ serve, page }) => {
   // #1689: the section was missing from the allowlist. node_path is a local-only RCE surface.
   const settingsUrl = `${serve.baseUrl}/api/settings`;
@@ -277,11 +280,8 @@ test("global settings migrate from profiles and reject stale profile writes", as
   const { current: temporaryFilter } = await runtimeLog.json();
 
   await page.goto(`${serve.baseUrl}/settings/defaults`);
-  // Sidebar position is TUI-only, so it sits in the session section's Terminal UI fold, Defaults' first.
-  await page
-    .getByRole("button", { name: /Terminal UI/ })
-    .first()
-    .click();
+  // Sidebar position is TUI-only, so it sits in the page's Terminal app fold.
+  await openTerminalFold(page);
   const position = labelledSelect(page, "Sidebar position");
   await expect(position).toHaveValue("left");
   const [saveResponse] = await Promise.all([
@@ -306,7 +306,7 @@ test("global settings migrate from profiles and reject stale profile writes", as
 
   await serve.restart();
   await page.reload();
-  await page.getByRole("button", { name: /Terminal UI/ }).click();
+  await openTerminalFold(page);
   await expect(position).toHaveValue("right");
   const persisted = await fetch(machineUrl).then((r) => r.json());
   expect(persisted.session.sidebar_position).toBe("right");
@@ -322,9 +322,6 @@ test("Session machine-wide and Terminal UI toggles persist across reload and res
   const shortcutBar = toggle("show_shortcut_bar");
   const structuredBadge = toggle("show_structured_badge");
   const strictStaging = toggle("plugin_staging_sandbox");
-  // Defaults has an Advanced fold per schema section; these rows are in the session section's.
-  const openSessionFold = (name: RegExp) =>
-    page.locator('[data-settings-section="session"]').getByRole("button", { name }).click();
   const saveToggle = async (locator: Locator) => {
     const [saved] = await Promise.all([
       page.waitForResponse(
@@ -336,7 +333,7 @@ test("Session machine-wide and Terminal UI toggles persist across reload and res
   };
 
   await page.goto(`${serve.baseUrl}/settings/defaults`);
-  await openSessionFold(/Advanced/);
+  await openAdvancedFold(page);
   await expect(strictStaging).not.toBeChecked();
   await saveToggle(strictStaging);
   expect((await getJson(machineUrl)).session.plugin_staging_sandbox).toBe(true);
@@ -355,7 +352,7 @@ test("Session machine-wide and Terminal UI toggles persist across reload and res
   });
   expect(invalidStaging.status).toBe(400);
   expect((await getJson(machineUrl)).session.plugin_staging_sandbox).toBe(true);
-  await page.getByRole("button", { name: /Terminal UI/ }).click();
+  await openTerminalFold(page);
   await expect(shortcutBar).toBeChecked();
   await expect(structuredBadge).toBeChecked();
 
@@ -378,14 +375,14 @@ test("Session machine-wide and Terminal UI toggles persist across reload and res
 
   await serve.restart();
   await page.reload();
-  await openSessionFold(/Advanced/);
+  await openAdvancedFold(page);
   await expect(strictStaging).toBeChecked();
   await saveToggle(strictStaging);
   expect((await getJson(machineUrl)).session.plugin_staging_sandbox).toBe(false);
   await page.reload();
-  await openSessionFold(/Advanced/);
+  await openAdvancedFold(page);
   await expect(strictStaging).not.toBeChecked();
-  await page.getByRole("button", { name: /Terminal UI/ }).click();
+  await openTerminalFold(page);
   await expect(shortcutBar).not.toBeChecked();
   await expect(structuredBadge).not.toBeChecked();
   await shortcutBar.click();

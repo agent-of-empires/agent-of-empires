@@ -484,7 +484,19 @@ fn poll_snapshot(
         truncated: polled.kind.truncated,
         version: polled.version,
         edit_disabled_reason: disabled.map(String::from),
+        tree_path: tree_path(roots, &confined.canonical),
     })
+}
+
+/// The file's path in the Files tree, which lists the session root: symlinks
+/// resolved, so every spelling of one file gives the same answer.
+fn tree_path(roots: &[PathBuf], canonical: &FsPath) -> Option<String> {
+    let root = roots.first()?.canonicalize().ok()?;
+    canonical
+        .strip_prefix(root)
+        .ok()?
+        .to_str()
+        .map(String::from)
 }
 
 pub(super) fn read_file_snapshot(
@@ -519,6 +531,7 @@ pub(super) fn read_file_snapshot(
         truncated: read.truncated,
         version,
         edit_disabled_reason: disabled.map(String::from),
+        tree_path: tree_path(roots, &confined.canonical),
     })
 }
 
@@ -688,6 +701,9 @@ mod tests {
         fs::set_permissions(&target, fs::Permissions::from_mode(0o6751)).unwrap();
         let original = snapshot(&roots, &instance, "sub/script.sh");
         let before = snapshot(&roots, &instance, "sub/script.sh");
+        std::os::unix::fs::symlink(roots[0].join("sub"), roots[0].join("alias")).unwrap();
+        let aliased = snapshot(&roots, &instance, "alias/script.sh").tree_path;
+        assert_eq!(aliased.as_deref(), Some("sub/script.sh"));
         assert_eq!(
             original.version, before.version,
             "reading must not change the version"

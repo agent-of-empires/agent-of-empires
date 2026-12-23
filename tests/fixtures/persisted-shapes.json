@@ -1,5 +1,5 @@
 {
-  "current_version": 86,
+  "current_version": 87,
   "types": {
     "AppStateConfig": {
       "archived_section_collapsed": "boolean",
@@ -178,6 +178,9 @@
             "env_policy": "string",
             "granted_at": "string",
             "manifest_hash": "string",
+            "run_files": {
+              "bin/worker": "string"
+            },
             "takeover_policy": "string"
           },
           "settings": {
@@ -524,6 +527,7 @@
       "fork_pending": "string",
       "group_path": "string",
       "hidden_at": "string",
+      "host_terminal_takeover_owner": "string",
       "id": "string",
       "idempotency_key": "string",
       "idle_dormant_since": "string",
