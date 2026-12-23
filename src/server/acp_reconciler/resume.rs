@@ -251,6 +251,13 @@ pub(super) async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> Re
                 };
                 // The launch records the fork's roster on disk, which the cache may not hold yet.
                 let fork = if fork_pending {
+                    // A kept clear still off disk would leave a dropped roster there.
+                    let lock = state.instance_lock(&id).await;
+                    let _guard = lock.lock().await;
+                    if !crate::server::acp_events::flush_unstored_session_changes(&state, &id).await
+                    {
+                        return ResumeOutcome::Retry;
+                    }
                     let (profile, wanted) = (target.source_profile.clone(), id.clone());
                     let row =
                         tokio::task::spawn_blocking(move || stored_fork_row(&profile, &wanted))
@@ -518,6 +525,10 @@ async fn build_spawn_request(
         crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &target.id, false)
             .await
             .map_err(refused)?;
+    // A clear still kept off disk would otherwise resume the id it dropped.
+    if !crate::server::acp_events::flush_unstored_session_changes(&state, &target.id).await {
+        return Err(PrepFailure::Raced);
+    }
     let supervisor = &service.acp_supervisor;
 
     // Re-read under the session lock, for two reasons. A worktree rename holds
@@ -527,6 +538,7 @@ async fn build_spawn_request(
     // before ensure_container, which takes the same lock.
     let (
         cwd,
+        stored_acp_session_id,
         seed_history_replay,
         fork_from,
         fork_parent_session_id,
@@ -553,6 +565,7 @@ async fn build_spawn_request(
         }
         (
             PathBuf::from(&inst.project_path),
+            inst.acp_session_id.clone(),
             inst.import_pending == Some(true),
             inst.fork_pending.clone(),
             inst.fork_parent_session_id.clone(),
@@ -564,8 +577,7 @@ async fn build_spawn_request(
             inst.selected_claude_store_pin(),
             inst.clone(),
             // A view switch may have recorded the terminal conversation without seeing it.
-            target
-                .stored_acp_session_id
+            inst.acp_session_id
                 .as_ref()
                 .is_none_or(|stored| inst.agent_session_id.as_ref() == Some(stored))
                 && (inst.agent_session_id.is_some() || inst.pi_session_path.is_some()),
@@ -651,7 +663,7 @@ async fn build_spawn_request(
         effort_explicit: acp_effort.is_some(),
         effort: acp_effort,
         model_config: acp_model_config,
-        stored_acp_session_id: target.stored_acp_session_id.clone(),
+        stored_acp_session_id,
         fork_from,
         fork_parent_session_id,
         sandbox_continuation: crate::acp::supervisor::SandboxContinuation::Persisted,
@@ -945,6 +957,54 @@ mod tests {
             .unwrap();
             assert_eq!(req.prior_conversation, expected, "{case}");
         }
+    }
+
+    /// A target snapshotted before a refused clear lands must not resume the id it dropped.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn build_spawn_request_does_not_resume_an_id_a_retried_clear_dropped() {
+        use crate::server::acp_events::{persist_or_keep, AcpSessionChange};
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let mut row = Instance::new("cleared", "/tmp/aoe-cleared");
+        row.view = crate::session::View::Structured;
+        row.acp_session_id = Some("old".into());
+        let state = crate::server::test_support::build_native_test_app_state(vec![row]).await;
+        let target = ResumeTarget::from_instance(&state.instances.read().await[0]);
+        assert_eq!(target.spawn_kind(), ResumeKind::Spawn);
+
+        *state.canonical_health.write().await = crate::daemon::RuntimeHealth::Degraded {
+            code: crate::daemon::ReloadFailureCode::ProfileData,
+            profiles: vec!["default".into()],
+        };
+        let (owner, id, generation) = (
+            state.clone(),
+            target.id.clone(),
+            target.lifecycle_generation,
+        );
+        let refused = tokio::task::spawn_blocking(move || {
+            persist_or_keep(
+                &owner,
+                "default".into(),
+                &id,
+                generation,
+                Some(AcpSessionChange::Cleared),
+            )
+        })
+        .await
+        .unwrap();
+        assert!(refused.is_err());
+        // The in-memory row still holds the disk id, as a reload would restore it.
+        assert_eq!(
+            state.instances.read().await[0].acp_session_id.as_deref(),
+            Some("old")
+        );
+
+        *state.canonical_health.write().await = crate::daemon::RuntimeHealth::Healthy;
+        crate::server::acp_events::retry_unstored_session_changes(&state).await;
+        let req = build_spawn_request(&state.session_service, &target, LaunchOrigin::Unattended)
+            .await
+            .unwrap();
+        assert_eq!(req.stored_acp_session_id, None);
     }
 
     #[tokio::test]

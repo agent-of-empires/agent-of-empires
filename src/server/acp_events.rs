@@ -996,7 +996,7 @@ pub(crate) struct UnstoredSessionChange {
 
 /// Commit `change` after the changes still kept for the row, keeping them all on a refusal.
 /// The caller holds the session's instance lock.
-fn persist_or_keep(
+pub(super) fn persist_or_keep(
     state: &Arc<AppState>,
     profile: String,
     id: &str,
