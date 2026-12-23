@@ -2771,9 +2771,18 @@ fn retained_tool_lines(
             }
         }
     }
+    let withheld = start
+        .tool
+        .as_ref()
+        .is_some_and(|tool| tool.output_redacted == Some(true));
     if let Some(completion) = completion {
         if completion.async_subagent {
             lines.push(Line::from("runs in background"));
+        } else if withheld && completion.kind != TranscriptRowKind::ToolError {
+            lines.push(Line::styled(
+                "Reply withheld by the agent",
+                Style::default().add_modifier(Modifier::DIM),
+            ));
         } else if completion.output.is_empty() {
             lines.extend(styled_output_lines(&completion.text));
         } else {
@@ -4227,6 +4236,28 @@ mod tests {
             (5, 4),
             "the replaced texts drop their old entry"
         );
+    }
+
+    #[test]
+    fn retained_tool_lines_withhold_a_redacted_reply_unless_the_call_failed() {
+        for (kind, redacted, withheld) in [
+            (TranscriptRowKind::ToolComplete, Some(true), true),
+            (TranscriptRowKind::ToolComplete, Some(false), false),
+            (TranscriptRowKind::ToolError, Some(true), false),
+        ] {
+            let mut rows = edit_call(0, "a\n", "b\n", true);
+            rows[0].tool.as_mut().unwrap().output_redacted = redacted;
+            rows[1].kind = kind;
+            rows[1].text = "placeholder".into();
+            let lines = retained_tool_lines(&rows[0], Some(&rows[1]), &Theme::default(), None);
+            let out = joined(&lines);
+            assert_eq!(
+                out.contains("Reply withheld by the agent"),
+                withheld,
+                "{out}"
+            );
+            assert_eq!(out.contains("placeholder"), !withheld, "{out}");
+        }
     }
 
     #[test]

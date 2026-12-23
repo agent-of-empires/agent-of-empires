@@ -23,7 +23,7 @@ import {
 } from "./ToolCardChrome";
 import { ReadFileResult } from "./ReadFileResult";
 import { ToolErrorBody } from "./ToolErrorBody";
-import { ToolInputBlock, ToolOutputBlock, WithheldReply } from "./ToolPayload";
+import { ToolInputBlock, ToolOutputBlock } from "./ToolPayload";
 import { ToolOutputMedia } from "./ToolOutputMedia";
 
 const ICON = "h-3.5 w-3.5";
@@ -368,8 +368,7 @@ export function ThinkToolCard({ tool }: ToolCardProps) {
 export function GenericToolCard({ tool, result }: ToolCardProps) {
   const status = statusFor(result);
   const [open, setOpen] = useToolCardExpansion(status);
-  const redacted = Boolean(tool.output_redacted && result);
-  const output = redacted ? "" : (result?.text ?? "");
+  const output = result?.text ?? "";
   return (
     <CardChrome
       status={status}
@@ -379,11 +378,10 @@ export function GenericToolCard({ tool, result }: ToolCardProps) {
       label={tool.kind || "tool"}
       primary={tool.name}
       expanded={open}
-      onToggle={status === "err" || tool.args_preview || output || redacted ? () => setOpen((v) => !v) : undefined}
+      onToggle={status === "err" || tool.args_preview || output ? () => setOpen((v) => !v) : undefined}
       body={
         <ToolErrorBody status={status} errorText={result?.text}>
           {tool.args_preview && <ToolInputBlock rawText={tool.args_preview} />}
-          {redacted && status !== "err" && <WithheldReply />}
           {output && status !== "err" && <ToolOutputBlock text={output} />}
         </ToolErrorBody>
       }

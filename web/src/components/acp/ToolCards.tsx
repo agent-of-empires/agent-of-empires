@@ -34,6 +34,7 @@ import { classifyTodoWrite, TodoUpdateCard } from "./TodoCards";
 import { statusFor } from "./ToolCardChrome";
 import { ToolIdProvider } from "./ToolExpansion";
 import { ToolOutputMedia } from "./ToolOutputMedia";
+import { WithheldReply } from "./ToolPayload";
 
 interface Props {
   tool: ToolCall;
@@ -42,8 +43,11 @@ interface Props {
   nested?: boolean;
 }
 
-export function ToolCard({ tool, result, nested }: Props) {
+export function ToolCard({ tool, result: sent, nested }: Props) {
   const profile = useAgentProfile();
+  // A withheld reply is only a placeholder, so no card draws its text or media.
+  const withheld = tool.output_redacted === true && sent !== undefined && statusFor(sent) !== "err";
+  const result = withheld ? { ...sent, text: "", output: undefined } : sent;
   // A child's launch card, however the transcript folded it, shows its roster state.
   const hasRecord = useSubagentFor(tool.id) !== undefined;
   const delegated = hasRecord && !nested && !classifyWorkflow(tool, profile);
@@ -53,11 +57,12 @@ export function ToolCard({ tool, result, nested }: Props) {
     renderToolCard(tool, result, profile)
   );
   // The read card shows its own output media inside its body.
+  const media = result?.output?.length && card.type !== ReadToolCard ? result.output : undefined;
   const content =
-    result?.output?.length && card.type !== ReadToolCard ? (
+    withheld || media ? (
       <>
         {card}
-        <ToolOutputMedia blocks={result.output} />
+        {withheld ? <WithheldReply /> : <ToolOutputMedia blocks={media ?? []} />}
       </>
     ) : (
       card

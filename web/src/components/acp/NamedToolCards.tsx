@@ -55,7 +55,7 @@ import {
   type ToolCardProps,
 } from "./ToolCardChrome";
 import { ToolErrorBody } from "./ToolErrorBody";
-import { ToolInputBlock, ToolOutputBlock, WithheldReply } from "./ToolPayload";
+import { ToolInputBlock, ToolOutputBlock } from "./ToolPayload";
 import { BUTTON_INLINE } from "../../lib/surfaces";
 
 const ICON = "h-3.5 w-3.5";
@@ -452,14 +452,13 @@ export function PresentedToolCard({ tool, result }: ToolCardProps) {
   const status = statusFor(result);
   const [open, setOpen] = useToolCardExpansion(status);
   const args = useToolArgs(tool);
-  const redacted = Boolean(tool.output_redacted && result);
-  const output = redacted ? "" : (result?.text ?? "");
+  const output = result?.text ?? "";
   const { icon, label, primary, chips, omit_args: omit, output_format } = tool.tool_presentation ?? {};
   const Icon = (icon && Object.hasOwn(PRESENTATION_ICONS, icon) ? PRESENTATION_ICONS[icon] : undefined) ?? Wrench;
   const hasRawInput = args
     ? Object.keys(args).some((k) => !isAcpBookkeepingKey(k) && !omit?.includes(k))
     : Boolean(tool.args_preview);
-  const hasBody = hasRawInput || Boolean(output) || redacted || status === "err";
+  const hasBody = hasRawInput || Boolean(output) || status === "err";
 
   return (
     <CardChrome
@@ -479,7 +478,6 @@ export function PresentedToolCard({ tool, result }: ToolCardProps) {
       body={
         <ToolErrorBody status={status} errorText={result?.text}>
           {hasRawInput && <ToolInputBlock rawText={tool.args_preview} omit={omit} />}
-          {redacted && status !== "err" && <WithheldReply />}
           {output && status !== "err" && <ToolOutputBlock text={output} prose={output_format === "markdown"} />}
         </ToolErrorBody>
       }
