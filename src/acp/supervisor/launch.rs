@@ -1,7 +1,6 @@
 //! Bringing a worker up: admission, spawn, attach, and the launch environment.
 
 use std::future::Future;
-use std::ops::AsyncFnOnce;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -323,30 +322,24 @@ impl<S: BroadcastSink> Supervisor<S> {
             self.publish_next(session_id, event);
         };
         let installer = self.adapter_installer.as_ref();
-        let mut setup =
-            set_up_adapter(installer, &mut config, reservation.cancellation(), publish).await;
-        // A launch runs one definition: a change re-prepares it once from the current one.
-        let mut readmitted = false;
-        if let AdapterSetup::Failed(error) = &setup {
-            if matches!(error, AcpError::AdapterDefinitionChanged { .. }) {
-                readmitted = true;
-                resolved = match redefine(
-                    &mut config,
-                    req.source_profile.clone(),
-                    req.proxy.clone(),
-                )
-                .await
-                {
-                    Ok(current) => current,
-                    Err(error) => {
-                        drop(warmup_guard);
-                        return Err(self.refused_readmission(&lease, error).await);
-                    }
-                };
-                setup = set_up_adapter(installer, &mut config, reservation.cancellation(), publish)
-                    .await;
+        // A launch runs one definition: a change re-prepares it from the current one, once
+        // after a start, and once within each setup, which starts nothing.
+        let mut readmission = Readmission::new(req.source_profile.clone(), req.proxy.clone());
+        let setup = set_up_current(
+            installer,
+            &mut config,
+            reservation.cancellation(),
+            publish,
+            &mut readmission,
+        )
+        .await;
+        let setup = match setup {
+            Ok(setup) => setup,
+            Err(error) => {
+                drop(warmup_guard);
+                return Err(self.refused_readmission(&lease, error).await);
             }
-        }
+        };
         match setup {
             AdapterSetup::Ready => {}
             AdapterSetup::Failed(error) => {
@@ -397,69 +390,11 @@ impl<S: BroadcastSink> Supervisor<S> {
         // Retain its result so retirement can still delete adapter-side state.
         let mut launched =
             (self.launcher)(config.clone(), AcpSessionId(session_id.to_string())).await;
-        if !readmitted && definition_changed(&launched) {
-            readmitted = true;
-            resolved =
-                match redefine(&mut config, req.source_profile.clone(), req.proxy.clone()).await {
-                    Ok(current) => current,
-                    Err(error) => {
-                        drop(warmup_guard);
-                        return Err(self.refused_readmission(&lease, error).await);
-                    }
-                };
-            launched = set_up_and_launch(
-                &self.launcher,
-                installer,
-                &mut config,
-                session_id,
-                reservation.cancellation(),
-                publish,
-            )
-            .await;
-        }
-        let mut degraded = None;
-        let retry = !readmitted;
-        let mut refused = None;
-        let replace = async |config: &mut SpawnConfig| -> Result<(), AcpError> {
-            readmitted = true;
-            match redefine(config, req.source_profile.clone(), req.proxy.clone()).await {
-                Ok(current) => resolved = current,
-                Err(error) => {
-                    let failure = AcpError::Spawn(error.to_string());
-                    refused = Some(error);
-                    return Err(failure);
-                }
-            }
-            Ok(())
-        };
-        let fallback = fall_back_after_failure(
-            &self.lifecycle,
-            &*self.process_control,
-            &self.launcher,
-            installer,
-            &mut config,
-            &mut launched,
-            retry.then_some(replace),
-            reservation.cancellation(),
-            publish,
-        )
-        .await;
-        if let Some(error) = refused {
-            drop(warmup_guard);
-            return Err(self.refused_readmission(&lease, error).await);
-        }
-        if let Some(name) = fallback {
-            degraded = Some(name.clone());
-            // The adapter runs without the plugin's proxy, so it runs core's fields.
-            let core = |resolved: &crate::acp::agent_profiles::SessionProfile| {
-                Some(crate::acp::agent_profiles::Execution {
-                    own_command: resolved.execution.own_command,
-                    ..resolved.profile.execution.clone()
-                })
-            };
-            launched = match boot_neutral(&mut config, &name) {
+        let mut restarted = false;
+        if definition_changed(&launched) {
+            restarted = true;
+            let relaunched = match readmission.redefine(&mut config).await {
                 Ok(()) => {
-                    config.execution = core(&resolved);
                     set_up_and_launch(
                         &self.launcher,
                         installer,
@@ -467,28 +402,67 @@ impl<S: BroadcastSink> Supervisor<S> {
                         session_id,
                         reservation.cancellation(),
                         publish,
+                        &mut readmission,
                     )
                     .await
                 }
                 Err(error) => Err(error),
             };
-            if !readmitted && definition_changed(&launched) {
-                resolved = match redefine(
-                    &mut config,
-                    req.source_profile.clone(),
-                    req.proxy.clone(),
-                )
-                .await
-                {
-                    Ok(current) => current,
-                    Err(error) => {
-                        drop(warmup_guard);
-                        return Err(self.refused_readmission(&lease, error).await);
-                    }
-                };
-                launched = match boot_neutral(&mut config, &name) {
+            launched = match relaunched {
+                Ok(launched) => launched,
+                Err(error) => {
+                    drop(warmup_guard);
+                    return Err(self.refused_readmission(&lease, error).await);
+                }
+            };
+        }
+        let mut degraded = None;
+        let (retry, moves) = (!restarted, readmission.moves);
+        let fallback = fall_back_after_failure(
+            &self.lifecycle,
+            &*self.process_control,
+            &self.launcher,
+            installer,
+            &mut config,
+            &mut launched,
+            retry.then_some(&mut readmission),
+            reservation.cancellation(),
+            publish,
+        )
+        .await;
+        let fallback = match fallback {
+            Ok(fallback) => fallback,
+            Err(error) => {
+                drop(warmup_guard);
+                return Err(self.refused_readmission(&lease, error).await);
+            }
+        };
+        restarted |= readmission.moves > moves;
+        if let Some(current) = readmission.current.take() {
+            resolved = current;
+        }
+        if let Some(name) = fallback {
+            degraded = Some(name.clone());
+            readmission.neutral = Some((name.clone(), None));
+            let mut booted = match boot_neutral(&mut config, &name) {
+                Ok(()) => {
+                    config.execution = Some(core_execution_of(&resolved));
+                    set_up_and_launch(
+                        &self.launcher,
+                        installer,
+                        &mut config,
+                        session_id,
+                        reservation.cancellation(),
+                        publish,
+                        &mut readmission,
+                    )
+                    .await
+                }
+                Err(error) => Ok(Err(error)),
+            };
+            if matches!(&booted, Ok(launched) if !restarted && definition_changed(launched)) {
+                booted = match readmission.redefine(&mut config).await {
                     Ok(()) => {
-                        config.execution = core(&resolved);
                         set_up_and_launch(
                             &self.launcher,
                             installer,
@@ -496,11 +470,22 @@ impl<S: BroadcastSink> Supervisor<S> {
                             session_id,
                             reservation.cancellation(),
                             publish,
+                            &mut readmission,
                         )
                         .await
                     }
                     Err(error) => Err(error),
                 };
+            }
+            launched = match booted {
+                Ok(launched) => launched,
+                Err(error) => {
+                    drop(warmup_guard);
+                    return Err(self.refused_readmission(&lease, error).await);
+                }
+            };
+            if let Some(current) = readmission.current.take() {
+                resolved = current;
             }
         }
         let mut client = match launched {
@@ -1421,9 +1406,9 @@ fn neutral_boot_proxy<'a>(
         .then_some(proxy)
 }
 
-/// After `launched` failed, give a newer declaration of its plugin row, which `redefine` moves
-/// `config` to, one start of its own before a neutral boot. `Some` names the proxy to boot
-/// neutral without; `None` leaves `launched` as the outcome.
+/// After `launched` failed, give a newer declaration of its plugin row, which `readmission`
+/// moves `config` to, one start of its own before a neutral boot. `Some` names the proxy to
+/// boot neutral without; `None` leaves `launched` as the outcome. `Err` is a refusal.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn fall_back_after_failure(
     lifecycle: &std::sync::Mutex<LifecycleTable>,
@@ -1432,46 +1417,51 @@ pub(super) async fn fall_back_after_failure(
     installer: Option<&super::AdapterInstaller>,
     config: &mut SpawnConfig,
     launched: &mut Result<AcpClient, AcpError>,
-    redefine: Option<impl AsyncFnOnce(&mut SpawnConfig) -> Result<(), AcpError>>,
+    readmission: Option<&mut Readmission>,
     cancellation: &CancellationToken,
     publish: impl FnMut(&Event),
-) -> Option<String> {
-    let lease = config.launch_lease.clone()?;
+) -> Result<Option<String>, SupervisorError> {
+    let Some(lease) = config.launch_lease.clone() else {
+        return Ok(None);
+    };
     let Err(err) = &*launched else {
-        return None;
+        return Ok(None);
     };
-    let name = neutral_boot_fallback(lifecycle, process_control, &lease, config, err).await?;
+    let Some(name) = neutral_boot_fallback(lifecycle, process_control, &lease, config, err).await
+    else {
+        return Ok(None);
+    };
     let replaced = crate::acp::acp_client::check_admitted_plugin_adapter(config).is_err();
-    let Some(redefine) = redefine.filter(|_| replaced) else {
-        return Some(name);
+    let Some(readmission) = readmission.filter(|_| replaced) else {
+        return Ok(Some(name));
     };
-    if let Err(error) = redefine(config).await {
-        *launched = Err(error);
-        return None;
-    }
-    match set_up_adapter(installer, config, cancellation, publish).await {
+    readmission.redefine(config).await?;
+    match set_up_current(installer, config, cancellation, publish, readmission).await? {
         AdapterSetup::Ready => {}
         AdapterSetup::Failed(error @ AcpError::AdapterDefinitionChanged { .. }) => {
             *launched = Err(error);
-            return None;
+            return Ok(None);
         }
-        // A setup that fails starts nothing, so the earlier proxy failure decides.
+        // A setup that fails starts nothing, so the earlier proxy failure decides. Only a
+        // takeover boots another adapter; any other neutral boot would repeat this setup.
         AdapterSetup::Failed(error) => {
             let proxy = neutral_boot_proxy(lifecycle, &lease, config, err);
-            let name = proxy.map(|proxy| proxy.display_name.clone());
+            let name = proxy
+                .filter(|proxy| proxy.bundled.is_some())
+                .map(|proxy| proxy.display_name.clone());
             *launched = Err(error);
-            return name;
+            return Ok(name);
         }
         AdapterSetup::Cancelled => {
             *launched = Err(AdapterSetup::cancelled());
-            return None;
+            return Ok(None);
         }
     }
     *launched = launcher(config.clone(), AcpSessionId(lease.session_id().to_string())).await;
     let Err(err) = &*launched else {
-        return None;
+        return Ok(None);
     };
-    neutral_boot_fallback(lifecycle, process_control, &lease, config, err).await
+    Ok(neutral_boot_fallback(lifecycle, process_control, &lease, config, err).await)
 }
 
 /// The part of a launch the registry decides, from one snapshot, with the config it read.
@@ -1567,6 +1557,62 @@ pub(super) async fn redefine(
     Ok(current.resolved)
 }
 
+/// How a launch moves to its plugin row's current definition: [`redefine`]'s inputs, and
+/// for a neutral boot the proxy name to drop again and core's execution to run, which `None`
+/// takes from the current definition's profile.
+pub(super) struct Readmission {
+    pub(super) source_profile: Option<String>,
+    pub(super) proxy: Option<crate::acp::acp_client::ProxySpec>,
+    pub(super) neutral: Option<(String, Option<crate::acp::agent_profiles::Execution>)>,
+    /// How many times the launch moved, and the profile it moved to last.
+    pub(super) moves: usize,
+    pub(super) current: Option<crate::acp::agent_profiles::SessionProfile>,
+}
+
+impl Readmission {
+    pub(super) fn new(
+        source_profile: Option<String>,
+        proxy: Option<crate::acp::acp_client::ProxySpec>,
+    ) -> Self {
+        Self {
+            source_profile,
+            proxy,
+            neutral: None,
+            moves: 0,
+            current: None,
+        }
+    }
+
+    /// Move `config` to the current definition; `Err` is a refusal.
+    pub(super) async fn redefine(
+        &mut self,
+        config: &mut SpawnConfig,
+    ) -> Result<(), SupervisorError> {
+        let current = redefine(config, self.source_profile.clone(), self.proxy.clone()).await?;
+        if let Some((name, execution)) = &self.neutral {
+            boot_neutral(config, name)?;
+            config.execution = Some(
+                execution
+                    .clone()
+                    .unwrap_or_else(|| core_execution_of(&current)),
+            );
+        }
+        self.moves += 1;
+        self.current = Some(current);
+        Ok(())
+    }
+}
+
+/// Core's execution for an adapter that runs without the plugin's proxy.
+fn core_execution_of(
+    resolved: &crate::acp::agent_profiles::SessionProfile,
+) -> crate::acp::agent_profiles::Execution {
+    crate::acp::agent_profiles::Execution {
+        own_command: resolved.execution.own_command,
+        ..resolved.profile.execution.clone()
+    }
+}
+
 /// What one registry snapshot decides for a launch.
 struct LaunchDefinition {
     spec: crate::acp::agent_registry::AgentSpec,
@@ -1592,7 +1638,7 @@ impl AdapterSetup {
 
 /// Check that the plugin adapter definition `config` was prepared from still stands, then
 /// install the adapter `config` runs when it is missing or behind its pin and
-/// `acp.auto_install_adapters` is on, posting progress under one notice key.
+/// `acp.auto_install_adapters` is on, posting progress under one notice key, and check again.
 pub(super) async fn set_up_adapter(
     installer: Option<&super::AdapterInstaller>,
     config: &mut SpawnConfig,
@@ -1626,7 +1672,7 @@ pub(super) async fn set_up_adapter(
     publish(&notice("info", format!("Installing {connector}…")));
     // Dropping the install on Stop is safe: the blocking npm run finishes on its own
     // timeout, and the install lock serializes whatever starts next.
-    match await_resume(cancellation, installer(adapter)).await {
+    let setup = match await_resume(cancellation, installer(adapter)).await {
         Ok(Ok(())) => {
             publish(&notice("info", format!("Installed {connector}.")));
             AdapterSetup::Ready
@@ -1637,12 +1683,44 @@ pub(super) async fn set_up_adapter(
         }
         Err(()) => {
             publish(&notice("info", format!("Stopped installing {connector}.")));
-            AdapterSetup::Cancelled
+            return AdapterSetup::Cancelled;
         }
+    };
+    // A plugin update during the install changes what the launch runs.
+    match crate::acp::acp_client::check_admitted_plugin_adapter(config) {
+        Ok(()) => setup,
+        Err(error) => AdapterSetup::Failed(error),
     }
 }
 
-/// Set up the adapter `config` runs, then start it.
+/// How many times one setup moves to a definition that changed during it. A setup starts
+/// nothing, so this spends none of a launch's re-preparations after a start.
+const SETUP_REDEFINITIONS: usize = 1;
+
+/// [`set_up_adapter`], which on a definition change moves `config` to the current definition
+/// and sets that up instead, at most [`SETUP_REDEFINITIONS`] times. `Err` is a refusal.
+pub(super) async fn set_up_current(
+    installer: Option<&super::AdapterInstaller>,
+    config: &mut SpawnConfig,
+    cancellation: &CancellationToken,
+    mut publish: impl FnMut(&Event),
+    readmission: &mut Readmission,
+) -> Result<AdapterSetup, SupervisorError> {
+    let mut setup = set_up_adapter(installer, config, cancellation, &mut publish).await;
+    for _ in 0..SETUP_REDEFINITIONS {
+        if !matches!(
+            setup,
+            AdapterSetup::Failed(AcpError::AdapterDefinitionChanged { .. })
+        ) {
+            break;
+        }
+        readmission.redefine(config).await?;
+        setup = set_up_adapter(installer, config, cancellation, &mut publish).await;
+    }
+    Ok(setup)
+}
+
+/// Set up the adapter `config` runs, as [`set_up_current`], then start it.
 pub(super) async fn set_up_and_launch(
     launcher: &super::Launcher,
     installer: Option<&super::AdapterInstaller>,
@@ -1650,12 +1728,17 @@ pub(super) async fn set_up_and_launch(
     session_id: &str,
     cancellation: &CancellationToken,
     publish: impl FnMut(&Event),
-) -> Result<AcpClient, AcpError> {
-    match set_up_adapter(installer, config, cancellation, publish).await {
-        AdapterSetup::Ready => launcher(config.clone(), AcpSessionId(session_id.to_string())).await,
-        AdapterSetup::Failed(error) => Err(error),
-        AdapterSetup::Cancelled => Err(AdapterSetup::cancelled()),
-    }
+    readmission: &mut Readmission,
+) -> Result<Result<AcpClient, AcpError>, SupervisorError> {
+    Ok(
+        match set_up_current(installer, config, cancellation, publish, readmission).await? {
+            AdapterSetup::Ready => {
+                launcher(config.clone(), AcpSessionId(session_id.to_string())).await
+            }
+            AdapterSetup::Failed(error) => Err(error),
+            AdapterSetup::Cancelled => Err(AdapterSetup::cancelled()),
+        },
+    )
 }
 
 /// A launch refused because its plugin adapter definition changed after preparation.
@@ -6397,6 +6480,68 @@ time.sleep(60)
             let events: Vec<_> = events.into_iter().map(|(_, event)| event).collect();
             assert_eq!(degraded_notices(&events).len(), notices);
             let _ = sup.shutdown("s-replaced").await;
+        }
+    }
+
+    /// A plugin update during the adapter's cold install moves the launch to it before
+    /// anything starts; another update during that setup refuses the launch.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_definition_change_during_setup_starts_the_current_definition() {
+        use crate::session::test_support::install_zeta_acp_plugin;
+        let version = |pin: &str| {
+            format!(
+                "[agent_integrations.acp.adapter]\nupstream_package = \"@acme/zeta\"\n\
+                 upstream_pin = \"{pin}\"\npackage_dir = \"adapter\"\n"
+            )
+        };
+        let _unset = crate::session::test_support::EnvGuard::unset(&["AOE_ACP_ADAPTERS_DIR"]);
+        for (updates, expected) in [
+            (vec!["2.0.0"], vec!["2.0.0"]),
+            (vec!["2.0.0", "3.0.0"], vec![]),
+        ] {
+            let _reload = crate::plugin::ReloadRegistryOnDrop;
+            let (_home, _temp) = isolate_home();
+            install_zeta_acp_plugin(&version("1.0.0"));
+            let updates = std::sync::Mutex::new(std::collections::VecDeque::from(updates));
+            let installer: super::super::AdapterInstaller = Arc::new(move |_| {
+                if let Some(pin) = updates.lock().unwrap().pop_front() {
+                    install_zeta_acp_plugin(&version(pin));
+                }
+                Box::pin(async { Ok(()) })
+            });
+            let launches: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+            let seen = launches.clone();
+            let launcher: super::super::Launcher =
+                Arc::new(move |mut config: SpawnConfig, id: AcpSessionId| {
+                    let adapter = config.spec.plugin_adapter.as_ref().unwrap();
+                    seen.lock().unwrap().push(adapter.upstream_pin.clone());
+                    let launched = crate::acp::acp_client::check_admitted_plugin_adapter(
+                        &mut config,
+                    )
+                    .map(|()| {
+                        save_record(&id.0, 4345, config.generation);
+                        AcpClient::fake_for_test(id).0.with_runner_pid(4345)
+                    });
+                    Box::pin(async move { launched })
+                });
+            let control = Arc::new(FakeProcessControl::default());
+            control.alive(4345);
+            let (sink, store, _rx, _store_tmp) = channel_sink();
+            let sup = Supervisor::new(sink)
+                .with_process_control(control)
+                .with_launcher(launcher)
+                .with_adapter_installer(installer);
+            let mut request = spawn_request("s-setup-change");
+            (request.agent, request.tool) = ("zeta".into(), "zeta".into());
+            let explicit = crate::process::worker_registry::ResumeAuthority::Explicit;
+            let result = sup.spawn(request, explicit).await;
+            assert_eq!(result.is_ok(), !expected.is_empty(), "{result:?}");
+            assert_eq!(*launches.lock().unwrap(), expected);
+            let events: Vec<_> = store.replay_from("s-setup-change", 0);
+            let events: Vec<_> = events.into_iter().map(|(_, event)| event).collect();
+            assert!(degraded_notices(&events).is_empty());
+            let _ = sup.shutdown("s-setup-change").await;
         }
     }
 }

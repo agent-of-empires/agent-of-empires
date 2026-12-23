@@ -14,8 +14,8 @@ use super::launch::{
     admit_stored_row, apply_claude_store_pin, apply_declared_config_dir,
     await_resume_to_completion, before_session_env, discovery_key, fall_back_after_failure,
     overlay_env, proxy_degraded_notice, publish_rejection, refresh_spawn_model_effort,
-    resolve_mcp_servers, set_up_adapter, AdapterSetup, McpAgent, McpHostEnv, McpPaths,
-    McpSandboxScope,
+    resolve_mcp_servers, set_up_current, AdapterSetup, McpAgent, McpHostEnv, McpPaths,
+    McpSandboxScope, Readmission,
 };
 use super::sink::DrainWriteError;
 use super::teardown::{
@@ -1235,28 +1235,16 @@ impl<S: BroadcastSink> Drain<S> {
         config.logged_subagents = self.sink.logged_subagent_ids(session_id);
         // A respawn first catches up with the launch definition in force now; a change during
         // its start prepares it again once more.
-        let mut setup = set_up_adapter(
+        let mut readmission = Readmission::new(config.source_profile.clone(), None);
+        let setup = set_up_current(
             self.adapter_installer.as_ref(),
             &mut config,
             reservation.cancellation(),
             |event| self.publish(event.clone()),
+            &mut readmission,
         )
         .await;
-        if let AdapterSetup::Failed(AcpError::AdapterDefinitionChanged { .. }) = &setup {
-            setup = match Self::redefine(&mut config).await {
-                Ok(()) => {
-                    set_up_adapter(
-                        self.adapter_installer.as_ref(),
-                        &mut config,
-                        reservation.cancellation(),
-                        |event| self.publish(event.clone()),
-                    )
-                    .await
-                }
-                Err(error) => AdapterSetup::Failed(error),
-            };
-        }
-        match setup {
+        match setup.unwrap_or_else(|error| AdapterSetup::Failed(acp_error(error))) {
             AdapterSetup::Ready => {}
             AdapterSetup::Failed(error) => {
                 self.refuse_if_dismissed(&config).await;
@@ -1278,39 +1266,40 @@ impl<S: BroadcastSink> Drain<S> {
         if super::launch::definition_changed(&launched) {
             redefined = true;
             launched = match Self::redefine(&mut config).await {
-                Ok(()) => {
-                    super::launch::set_up_and_launch(
-                        &self.launcher,
-                        self.adapter_installer.as_ref(),
-                        &mut config,
-                        session_id,
-                        reservation.cancellation(),
-                        |event| self.publish(event.clone()),
-                    )
-                    .await
-                }
+                Ok(()) => super::launch::set_up_and_launch(
+                    &self.launcher,
+                    self.adapter_installer.as_ref(),
+                    &mut config,
+                    session_id,
+                    reservation.cancellation(),
+                    |event| self.publish(event.clone()),
+                    &mut readmission,
+                )
+                .await
+                .unwrap_or_else(|error| Err(acp_error(error))),
                 Err(error) => Err(error),
             };
         }
         let mut degraded = None;
-        let retry = !redefined;
-        let replace = async |config: &mut SpawnConfig| -> Result<(), AcpError> {
-            redefined = true;
-            Self::redefine(config).await
-        };
-        if let Some(name) = fall_back_after_failure(
+        let (retry, moves) = (!redefined, readmission.moves);
+        let fallback = fall_back_after_failure(
             &self.lifecycle,
             &*self.process_control,
             &self.launcher,
             self.adapter_installer.as_ref(),
             &mut config,
             &mut launched,
-            retry.then_some(replace),
+            retry.then_some(&mut readmission),
             reservation.cancellation(),
             |event| self.publish(event.clone()),
         )
         .await
-        {
+        .unwrap_or_else(|error| {
+            launched = Err(acp_error(error));
+            None
+        });
+        redefined |= readmission.moves > moves;
+        if let Some(name) = fallback {
             degraded = Some(name.clone());
             launched = self
                 .boot_neutral(&mut config, &name, reservation.cancellation())
@@ -1497,18 +1486,26 @@ impl<S: BroadcastSink> Drain<S> {
             config.source_profile.clone(),
             config.config_path.clone(),
         );
-        if let Ok(mut core) = tokio::task::spawn_blocking(move || {
+        let core = tokio::task::spawn_blocking(move || {
             super::launch::core_execution(&agent, profile.as_deref(), &project)
         })
         .await
-        {
+        .ok()
+        .map(|mut core| {
             // The relaunch runs the same command as before.
             core.own_command = config
                 .execution
                 .as_ref()
                 .is_some_and(|execution| execution.own_command);
-            config.execution = Some(core);
+            core
+        });
+        if let Some(core) = &core {
+            config.execution = Some(core.clone());
         }
+
+        // A change during setup boots the current definition neutral instead.
+        let mut readmission = Readmission::new(config.source_profile.clone(), None);
+        readmission.neutral = Some((name.to_string(), core));
         super::launch::set_up_and_launch(
             &self.launcher,
             self.adapter_installer.as_ref(),
@@ -1516,18 +1513,19 @@ impl<S: BroadcastSink> Drain<S> {
             &self.session_id,
             cancellation,
             |event| self.publish(event.clone()),
+            &mut readmission,
         )
         .await
+        .unwrap_or_else(|error| Err(acp_error(error)))
     }
 
     /// [`super::launch::redefine`] for a respawn, from the inputs its config kept.
     async fn redefine(config: &mut SpawnConfig) -> Result<(), AcpError> {
         let source_profile = config.source_profile.clone();
-        match super::launch::redefine(config, source_profile, None).await {
-            Ok(_) => Ok(()),
-            Err(SupervisorError::Acp(error)) => Err(error),
-            Err(error) => Err(AcpError::Spawn(error.to_string())),
-        }
+        super::launch::redefine(config, source_profile, None)
+            .await
+            .map(drop)
+            .map_err(acp_error)
     }
 
     /// Re-resolve what may have changed since the first launch: model pins,
@@ -1930,6 +1928,14 @@ async fn kill_wedged_runner(
         }
     }
     control.forget(identity);
+}
+
+/// A respawn's view of a launch refusal.
+fn acp_error(error: SupervisorError) -> AcpError {
+    match error {
+        SupervisorError::Acp(error) => error,
+        error => AcpError::Spawn(error.to_string()),
+    }
 }
 
 #[cfg(test)]
@@ -5367,6 +5373,8 @@ exit 0
         StuckRunner,
         /// The first failed launch installs zeta 2.0.0.
         Updated,
+        /// The first adapter install installs zeta 2.0.0.
+        UpdatedAtSetup,
     }
 
     fn zeta_adapter(pin: &str) -> String {
@@ -5424,9 +5432,18 @@ exit 0
             outcomes,
         )));
         let sink = VecSink::new();
-        let base = Supervisor::new(sink.clone())
+        let mut base = Supervisor::new(sink.clone())
             .with_process_control(control.clone())
             .without_adapter_installs();
+        if case == ProxyRespawn::UpdatedAtSetup {
+            let updated = std::sync::Once::new();
+            base = base.with_adapter_installer(Arc::new(move |_| {
+                updated.call_once(|| {
+                    crate::session::test_support::install_zeta_acp_plugin(&zeta_adapter("2.0.0"));
+                });
+                Box::pin(async { Ok(()) })
+            }));
+        }
         let lifecycle = Arc::clone(&base.lifecycle);
         let sup =
             base.with_launcher(Arc::new({
@@ -5592,5 +5609,47 @@ exit 0
             .collect();
         assert_eq!(launches, [("1.0.0", true), ("2.0.0", true)]);
         assert!(run.notices.is_empty(), "{:?}", run.notices);
+    }
+
+    /// A plugin update during the respawn's cold install starts the updated adapter.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_respawn_starts_a_definition_updated_during_setup() {
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _unset = crate::session::test_support::EnvGuard::unset(&["AOE_ACP_ADAPTERS_DIR"]);
+        let run = respawn_runner(
+            "s-setup-change",
+            vec![Ok(())],
+            ProxyRespawn::UpdatedAtSetup,
+            |config| {
+                crate::session::test_support::install_zeta_acp_plugin(&zeta_adapter("1.0.0"));
+                let registry = crate::acp::AgentRegistry::with_defaults();
+                let row = registry.resolved("zeta").cloned().unwrap();
+                (config.agent_key, config.tool) = ("zeta".into(), "zeta".into());
+                (config.spec, config.proxy) = (row.spec.clone(), row.proxy.clone());
+                config.admitted = Some(Box::new(row));
+            },
+        )
+        .await;
+        assert!(run.replacement);
+        let pins: Vec<_> = run
+            .configs
+            .iter()
+            .map(|config| {
+                config
+                    .spec
+                    .plugin_adapter
+                    .as_ref()
+                    .unwrap()
+                    .upstream_pin
+                    .as_str()
+            })
+            .collect();
+        assert_eq!(pins, ["2.0.0"]);
+        let degraded = run
+            .notices
+            .iter()
+            .any(|title| title.ends_with("features unavailable"));
+        assert!(!degraded, "{:?}", run.notices);
     }
 }
