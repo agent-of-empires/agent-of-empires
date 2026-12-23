@@ -658,6 +658,72 @@ pub struct GroupSessionFailure {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+pub struct OrphanSessionPlanBody {
+    pub profile: Option<String>,
+    pub prepare_apply: bool,
+    #[serde(default)]
+    pub offset: usize,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct OrphanSessionPlan {
+    pub profile: String,
+    pub sessions: Vec<OrphanSessionCandidate>,
+    pub plan_id: Option<String>,
+    pub total_candidates: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unchecked: Vec<UncheckedOrphanSession>,
+    #[serde(default)]
+    pub more_unchecked: usize,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct UncheckedOrphanSession {
+    pub id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct OrphanSessionCandidate {
+    pub id: String,
+    pub title: String,
+    pub missing_path: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrphanSessionApplyBody {
+    pub plan_id: String,
+    #[serde(default)]
+    pub discard: bool,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct OrphanSessionOutcome {
+    pub removed: Vec<String>,
+    pub kept: Vec<KeptOrphanSession>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct KeptOrphanSession {
+    pub id: String,
+    pub reason: OrphanSessionKeepReason,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrphanSessionKeepReason {
+    Busy,
+    Changed,
+    WorkerUnretired,
+    TerminalUnretired,
+    SandboxUnretired,
+    HistoryRetained,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
 pub struct EmptyTrashBody {
     pub profile: String,
 }
