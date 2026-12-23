@@ -5332,6 +5332,11 @@ async fn a_forked_session_copies_its_parents_mcp_toggles() -> anyhow::Result<()>
     parent.status = Status::Stopped;
     parent.acp_session_id = Some("11111111-1111-4111-8111-111111111111".into());
     parent.mcp_toggles = [("docs".to_string(), false)].into();
+    parent.mcp_tool_toggles.set(
+        "docs",
+        &crate::session::mcp::tool_policy::McpToolTarget::Tool("search".into()),
+        Some(false),
+    );
     let (launcher, _launches) = crate::server::test_support::counting_failing_launcher();
     let state = crate::server::test_support::build_test_app_state_with_launcher(
         vec![parent.clone()],
@@ -5384,11 +5389,15 @@ async fn a_forked_session_copies_its_parents_mcp_toggles() -> anyhow::Result<()>
     let stored = |title: &str| {
         rows.iter()
             .find(|row| row.title == title)
-            .map(|row| row.mcp_toggles.clone())
+            .map(|row| (row.mcp_toggles.clone(), row.mcp_tool_toggles.clone()))
             .expect("created row is stored")
     };
-    assert_eq!(stored("forked child"), parent.mcp_toggles);
-    assert!(stored("plain child").is_empty());
+    assert_eq!(
+        stored("forked child"),
+        (parent.mcp_toggles.clone(), parent.mcp_tool_toggles.clone())
+    );
+    let (servers, tools) = stored("plain child");
+    assert!(servers.is_empty() && tools.is_empty());
     Ok(())
 }
 

@@ -2,16 +2,9 @@ import type { MouseEvent } from "react";
 import type { McpPluginListStatus, McpToggleLayer, McpToggleList, McpToggleRow } from "../lib/api";
 import { BUTTON_SECONDARY_SM, CARD, ROWS, SECTION_DESCRIPTION, SECTION_HEADING } from "../lib/surfaces";
 import { useMcpToggles, type McpToggleScope, type McpTogglesState } from "../hooks/useMcpToggles";
+import { McpChoiceButtons, McpToolSwitches } from "./McpToolSwitches";
 import { PanelMessage, SectionHeading } from "./panelParts";
 import { SettingsGroup } from "./settings/SettingsGroup";
-
-type Choice = "inherit" | "on" | "off";
-
-const CHOICES: { choice: Choice; label: string; enabled: boolean | null }[] = [
-  { choice: "inherit", label: "Inherit", enabled: null },
-  { choice: "on", label: "On", enabled: true },
-  { choice: "off", label: "Off", enabled: false },
-];
 
 const onOff = (enabled: boolean) => (enabled ? "On" : "Off");
 
@@ -55,9 +48,9 @@ function silentPlugins({ rows, plugins }: McpToggleList): string[] {
   });
 }
 
-const ownChoice = (effective: McpToggleRow, layer: McpToggleLayer): Choice => {
+const ownChoice = (effective: McpToggleRow, layer: McpToggleLayer): boolean | null => {
   const row = stored(effective);
-  return row.decided_by !== layer ? "inherit" : row.enabled ? "on" : "off";
+  return row.decided_by === layer ? row.enabled : null;
 };
 
 export function McpToggleState({ row, layer }: { row: McpToggleRow; layer: McpToggleLayer }) {
@@ -84,46 +77,27 @@ export function McpToggleChoices({
   busy: boolean;
   onPick: (enabled: boolean | null) => void;
 }) {
-  const own = ownChoice(row, layer);
   return (
-    <div
-      role="group"
-      aria-label={`${row.key} at this layer`}
-      className="flex shrink-0 rounded-lg border border-surface-700/60 bg-surface-900 p-0.5"
-    >
-      {CHOICES.map(({ choice, label, enabled }) => (
-        <button
-          key={choice}
-          type="button"
-          disabled={busy}
-          aria-pressed={own === choice}
-          onClick={() => own !== choice && onPick(enabled)}
-          className={`rounded-md px-2.5 py-1 max-md:py-2.5 text-[12px] md:text-meta cursor-pointer transition-colors disabled:cursor-default ${
-            own === choice ? "bg-brand-600/20 text-text-primary" : "text-text-secondary hover:text-text-primary"
-          }`}
-        >
-          {label}
-        </button>
-      ))}
-    </div>
+    <McpChoiceButtons label={`${row.key} at this layer`} own={ownChoice(row, layer)} busy={busy} onPick={onPick} />
   );
 }
 
 function ToggleRow({
   row,
   own = row,
-  layer,
+  scope,
   busy,
   readOnly,
   onPick,
 }: {
   row: McpToggleRow;
   own?: McpToggleRow;
-  layer: McpToggleLayer;
+  scope: McpToggleScope;
   busy: boolean;
   readOnly: boolean;
   onPick: (enabled: boolean | null) => void | Promise<void>;
 }) {
+  const { layer } = scope;
   const remove = async (e: MouseEvent<HTMLButtonElement>) => {
     const rowEl = e.currentTarget.closest<HTMLElement>("[data-mcp-toggle-row]");
     const next = rowEl?.nextElementSibling ?? rowEl?.previousElementSibling ?? rowEl?.parentElement;
@@ -141,7 +115,7 @@ function ToggleRow({
         <span className="break-all font-mono text-[13px] md:text-body text-text-primary">{row.key}</span>
         <McpToggleState row={row} layer={layer} />
       </div>
-      {!readOnly && row.unknown && ownChoice(own, layer) !== "inherit" && (
+      {!readOnly && row.unknown && ownChoice(own, layer) !== null && (
         <button
           type="button"
           disabled={busy}
@@ -153,6 +127,7 @@ function ToggleRow({
         </button>
       )}
       {!readOnly && <McpToggleChoices row={own} layer={layer} busy={busy} onPick={onPick} />}
+      {!readOnly && !row.unknown && <McpToolSwitches serverKey={row.key} scope={scope} />}
     </div>
   );
 }
@@ -160,13 +135,13 @@ function ToggleRow({
 function ToggleRows({
   rows,
   ownRows,
-  layer,
+  scope,
   toggles,
   readOnly,
 }: {
   rows: McpToggleRow[];
   ownRows?: McpToggleRow[];
-  layer: McpToggleLayer;
+  scope: McpToggleScope;
   toggles: McpTogglesState;
   readOnly: boolean;
 }) {
@@ -177,7 +152,7 @@ function ToggleRows({
           key={row.key}
           row={row}
           own={ownRows?.find((candidate) => candidate.key === row.key)}
-          layer={layer}
+          scope={scope}
           busy={toggles.busy}
           readOnly={readOnly}
           onPick={(enabled) => toggles.pick(row.key, enabled)}
@@ -242,7 +217,7 @@ export function McpUnlistedToggles({
       testId="mcp-toggles-unlisted"
     >
       {rows.length > 0 && (
-        <ToggleRows rows={rows} ownRows={own?.rows} layer="global" toggles={toggles} readOnly={readOnly} />
+        <ToggleRows rows={rows} ownRows={own?.rows} scope={{ layer: "global" }} toggles={toggles} readOnly={readOnly} />
       )}
       <SilentPlugins list={list} />
     </SettingsGroup>
@@ -284,6 +259,7 @@ export function McpToggles({
         </PanelMessage>
       )}
       <McpToggleNotices toggles={toggles} />
+      {!readOnly && <McpToolSwitches serverKey="" scope={scope} />}
       {list === null ? (
         failed ? null : (
           <PanelMessage className="px-1">Loading...</PanelMessage>
@@ -291,7 +267,7 @@ export function McpToggles({
       ) : list.rows.length === 0 ? (
         <PanelMessage className="px-1">No servers to toggle.</PanelMessage>
       ) : (
-        <ToggleRows rows={list.rows} layer={scope.layer} toggles={toggles} readOnly={readOnly} />
+        <ToggleRows rows={list.rows} scope={scope} toggles={toggles} readOnly={readOnly} />
       )}
       {list && <SilentPlugins list={list} />}
     </div>

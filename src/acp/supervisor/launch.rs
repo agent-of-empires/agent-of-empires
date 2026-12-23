@@ -2393,7 +2393,12 @@ pub(super) async fn resolve_mcp_servers(
             );
             let logins = oauth_logins(&paths.config_path);
             let login_route = sandboxed && expands_refs && logins.matches_any(&defs);
-            let runtime = if hook_applies || login_route {
+            let switchable = crate::session::mcp::mcp_model::owned_server_names(profile.as_deref());
+            let restricted = sandboxed
+                && switchable
+                    .iter()
+                    .any(|name| !toggles.tool_policy(name).unrestricted());
+            let runtime = if hook_applies || login_route || restricted {
                 scope_runtime
             } else {
                 crate::acp::mcp_rewrite::RuntimeUse::Skip
@@ -2407,11 +2412,11 @@ pub(super) async fn resolve_mcp_servers(
                     runtime,
                 )
             });
-            (defs, sandbox, toggles, unreadable, logins)
+            (defs, sandbox, toggles, unreadable, logins, switchable)
         })
         .await
     };
-    let (resolved, sandbox, toggles, toggles_unreadable, mut logins) = match resolved {
+    let (resolved, sandbox, toggles, toggles_unreadable, mut logins, switchable) = match resolved {
         Ok(resolved) => resolved,
         Err(e) => {
             warn!(
@@ -2576,6 +2581,22 @@ pub(super) async fn resolve_mcp_servers(
     // environment, which other local users cannot read, unlike the command line its entries end
     // up on. Any other agent gets no such entries rather than a literal value on that command
     // line.
+    // The Daemon filters its built-in entry itself. A hook-served entry keeps the configured
+    // key, whose switches the plugin endpoint does not know.
+    let filtered_here: std::collections::HashSet<String> = resolved
+        .iter()
+        .filter(|server| {
+            server.def.name != crate::plugin::mcp_serve::AOE_SERVER_KEY
+                || !matches!(server.provenance, McpProvenance::Plugin { .. })
+        })
+        .map(|server| server.def.name.clone())
+        .filter(|name| switchable.contains(name))
+        .collect();
+    let restrict = ToolRestrictions {
+        servers: filtered_here,
+        layers: toggles,
+        sandbox: sandbox_socket,
+    };
     if !expands_refs {
         let (plugin_served, resolved): (Vec<ResolvedMcpServer>, Vec<ResolvedMcpServer>) = resolved
             .into_iter()
@@ -2610,6 +2631,7 @@ pub(super) async fn resolve_mcp_servers(
             &projection_env,
             PluginCredentials::None,
         );
+        let servers = restrict.apply(servers, &mut login_notices);
         return ResolvedMcp {
             toggles_unreadable,
             login_notices,
@@ -2632,11 +2654,59 @@ pub(super) async fn resolve_mcp_servers(
         .map(|var| (var.name, var.value))
         .collect();
     credentials.dedup_by(|a, b| a.0 == b.0);
+    let servers = restrict.apply(servers, &mut login_notices);
     ResolvedMcp {
         servers,
         credentials: credentials.into(),
         toggles_unreadable,
         login_notices,
+    }
+}
+
+/// The tool switches this launch has to enforce in front of the agent's servers.
+struct ToolRestrictions {
+    servers: std::collections::HashSet<String>,
+    layers: crate::session::mcp::mcp_toggle::OwnedToggleLayers,
+    /// Set for a sandboxed session.
+    sandbox: Option<crate::session::mcp::daemon_endpoint::SandboxSocket>,
+}
+
+impl ToolRestrictions {
+    fn apply(
+        &self,
+        servers: Vec<agent_client_protocol::v1::schema::McpServer>,
+        notices: &mut Vec<Event>,
+    ) -> Vec<agent_client_protocol::v1::schema::McpServer> {
+        use crate::acp::mcp_tool_filter::{filter_entries, host_scripts, sandbox_scripts};
+        let policy = |name: &str| {
+            self.servers
+                .contains(name)
+                .then(|| self.layers.tool_policy(name))
+                .filter(|policy| !policy.unrestricted())
+        };
+        if !self.servers.iter().any(|name| policy(name).is_some()) {
+            return servers;
+        }
+        let scripts = match self.sandbox {
+            None => host_scripts(),
+            Some(crate::session::mcp::daemon_endpoint::SandboxSocket::Reachable) => {
+                Some(sandbox_scripts())
+            }
+            Some(_) => None,
+        };
+        let (servers, dropped) = filter_entries(servers, policy, scripts.as_ref());
+        if !dropped.is_empty() {
+            notices.push(Event::SessionNotice {
+                severity: "warning".into(),
+                title: "MCP servers not forwarded".into(),
+                description: Some(format!(
+                    "These servers have switched-off tools and cannot be filtered here (it takes `node`, and in a sandbox the plugin MCP socket), so the agent did not get them: {}.",
+                    dropped.join(", ")
+                )),
+                key: None,
+            });
+        }
+        servers
     }
 }
 

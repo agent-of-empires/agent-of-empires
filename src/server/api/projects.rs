@@ -359,6 +359,7 @@ pub(super) async fn set_mcp_toggle(
     profile: String,
     path: String,
     key: String,
+    switch: Option<crate::session::mcp::tool_policy::McpToolTarget>,
     enabled: Option<bool>,
 ) -> Response {
     let lookup_profile = crate::session::config::effective_profile(&profile);
@@ -392,7 +393,7 @@ pub(super) async fn set_mcp_toggle(
         Some(crate::session::config::effective_profile(&profile)),
         StatusCode::OK,
         move |profile, scope, _| {
-            projects::set_mcp_toggle(profile, scope, &project.path, key, enabled)
+            projects::set_mcp_toggle(profile, scope, &project.path, key, switch, enabled)
                 .map(|commit| commit.map_result(ProjectChange::Current))
         },
     )
@@ -421,7 +422,10 @@ pub async fn create_project(
         Ok(b) => b,
         Err(rej) => return rej.into_response(),
     };
-    if let Some(response) = invalid_mcp_toggle_keys(body.overrides.mcp_toggles.keys()) {
+    let tool_keys = body.overrides.mcp_tool_toggles.servers.keys();
+    if let Some(response) =
+        invalid_mcp_toggle_keys(body.overrides.mcp_toggles.keys().chain(tool_keys))
+    {
         return response;
     }
     body.overrides.default_tool = projects::normalize_default_tool(body.overrides.default_tool);
@@ -493,7 +497,8 @@ pub async fn create_project(
     .await;
     if !elevated
         && (!plugin_settings.values().all(BTreeMap::is_empty)
-            || !project.overrides.mcp_toggles.is_empty())
+            || !project.overrides.mcp_toggles.is_empty()
+            || !project.overrides.mcp_tool_toggles.is_empty())
     {
         return elevation_required();
     }
@@ -569,6 +574,7 @@ pub async fn delete_project(
                 |entry, effect| {
                     let holds_nothing = entry.overrides.plugin_settings.is_empty()
                         && entry.overrides.mcp_toggles.is_empty()
+                        && entry.overrides.mcp_tool_toggles.is_empty()
                         && entry.overrides.mcp_access.is_inherit();
                     if elevated || (holds_nothing && effect.is_noop()) {
                         Ok(())

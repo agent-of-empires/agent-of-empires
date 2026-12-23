@@ -2897,6 +2897,12 @@ pub struct McpConfig {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     #[setting(skip)]
     pub toggles: crate::session::mcp::mcp_toggle::McpToggles,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::session::mcp::tool_policy::McpToolToggles::is_empty"
+    )]
+    #[setting(skip)]
+    pub tool_toggles: crate::session::mcp::tool_policy::McpToolToggles,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, SettingsSection)]
@@ -4624,6 +4630,15 @@ impl Config {
 
     /// The `[mcp.toggles]` table alone, so an unrelated broken table or `state.toml` does not hide it.
     pub fn load_mcp_toggles() -> Result<crate::session::mcp::mcp_toggle::McpToggles> {
+        Self::load_mcp_table("toggles")
+    }
+
+    /// The `[mcp.tool_toggles]` table alone, like [`Self::load_mcp_toggles`].
+    pub fn load_mcp_tool_toggles() -> Result<crate::session::mcp::tool_policy::McpToolToggles> {
+        Self::load_mcp_table("tool_toggles")
+    }
+
+    fn load_mcp_table<T: serde::de::DeserializeOwned + Default>(name: &str) -> Result<T> {
         let table = Self::load_raw_table()?;
         let Some(mcp) = table.get("mcp") else {
             return Ok(Default::default());
@@ -4631,7 +4646,7 @@ impl Config {
         let Some(mcp) = mcp.as_table() else {
             anyhow::bail!("[mcp] in config.toml is not a table");
         };
-        match mcp.get("toggles") {
+        match mcp.get(name) {
             None => Ok(Default::default()),
             Some(toggles) => toggles
                 .clone()

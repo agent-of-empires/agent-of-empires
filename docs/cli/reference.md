@@ -1786,13 +1786,18 @@ Turn an MCP server on. Sets the global default unless `-p/--profile`, `--project
 
 Only `-p/--profile` on the command line selects the profile layer; `AGENT_OF_EMPIRES_PROFILE` never does. With `--project`, the profile names whose registered project is meant.
 
-**Usage:** `aoe mcp enable [OPTIONS] <KEY>`
+**Usage:** `aoe mcp enable [OPTIONS] [KEY]`
 
 ###### **Arguments:**
 
-* `<KEY>` — Server name as `aoe mcp list` shows it, or `plugin:<plugin id>/<server name>` for a plugin-served server
+* `<KEY>` — Server name as `aoe mcp list` shows it, or `plugin:<plugin id>/<server name>` for a plugin-served server. Leave out with `--group` to switch that group on all servers
 
 ###### **Options:**
+
+* `--tool <NAME>` — Switch this one tool of the server instead of the server
+* `--group <GROUP>` — Switch the server's read-only tools, or all its other tools
+
+  Possible values: `read`, `write`
 
 * `--project <PATH_OR_NAME>` — Write the layer of this registered project, given by path or name
 * `--session <ID>` — Write the layer of this session
@@ -1805,13 +1810,18 @@ Turn an MCP server off. Sets the global default unless `-p/--profile`, `--projec
 
 Only `-p/--profile` on the command line selects the profile layer; `AGENT_OF_EMPIRES_PROFILE` never does. With `--project`, the profile names whose registered project is meant.
 
-**Usage:** `aoe mcp disable [OPTIONS] <KEY>`
+**Usage:** `aoe mcp disable [OPTIONS] [KEY]`
 
 ###### **Arguments:**
 
-* `<KEY>` — Server name as `aoe mcp list` shows it, or `plugin:<plugin id>/<server name>` for a plugin-served server
+* `<KEY>` — Server name as `aoe mcp list` shows it, or `plugin:<plugin id>/<server name>` for a plugin-served server. Leave out with `--group` to switch that group on all servers
 
 ###### **Options:**
+
+* `--tool <NAME>` — Switch this one tool of the server instead of the server
+* `--group <GROUP>` — Switch the server's read-only tools, or all its other tools
+
+  Possible values: `read`, `write`
 
 * `--project <PATH_OR_NAME>` — Write the layer of this registered project, given by path or name
 * `--session <ID>` — Write the layer of this session
@@ -1824,13 +1834,18 @@ Clear a server's toggle in one layer so it inherits from the wider layers. Clear
 
 Only `-p/--profile` on the command line selects the profile layer; `AGENT_OF_EMPIRES_PROFILE` never does. With `--project`, the profile names whose registered project is meant.
 
-**Usage:** `aoe mcp reset [OPTIONS] <KEY>`
+**Usage:** `aoe mcp reset [OPTIONS] [KEY]`
 
 ###### **Arguments:**
 
-* `<KEY>` — Server name as `aoe mcp list` shows it, or `plugin:<plugin id>/<server name>` for a plugin-served server
+* `<KEY>` — Server name as `aoe mcp list` shows it, or `plugin:<plugin id>/<server name>` for a plugin-served server. Leave out with `--group` to switch that group on all servers
 
 ###### **Options:**
+
+* `--tool <NAME>` — Switch this one tool of the server instead of the server
+* `--group <GROUP>` — Switch the server's read-only tools, or all its other tools
+
+  Possible values: `read`, `write`
 
 * `--project <PATH_OR_NAME>` — Write the layer of this registered project, given by path or name
 * `--session <ID>` — Write the layer of this session

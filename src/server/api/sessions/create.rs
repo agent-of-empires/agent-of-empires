@@ -2268,6 +2268,7 @@ pub(crate) async fn create_session_with(
     // structured view and sets the one-shot `fork_pending`/`import_pending`
     // markers; a terminal seed pre-pins the child id and the Fork intent.
     let mut fork_toggles = crate::session::mcp::mcp_toggle::McpToggles::new();
+    let mut fork_tool_toggles = crate::session::mcp::tool_policy::McpToolToggles::default();
     let mut fork_workspace = None;
     let mut fork_seed = match body
         .fork_from
@@ -2319,9 +2320,13 @@ pub(crate) async fn create_session_with(
             match resolve_create_fork_seed(parent_id, structured, &parents) {
                 Ok(seed) => {
                     let inherited = |row: &crate::session::Instance| {
-                        (row.mcp_toggles.clone(), row.workspace_info.clone())
+                        (
+                            row.mcp_toggles.clone(),
+                            row.mcp_tool_toggles.clone(),
+                            row.workspace_info.clone(),
+                        )
                     };
-                    (fork_toggles, fork_workspace) = if structured {
+                    (fork_toggles, fork_tool_toggles, fork_workspace) = if structured {
                         let rows = state.instances.read().await;
                         fork_parent(parent_id, true, &rows).map(inherited)
                     } else {
@@ -2372,13 +2377,19 @@ pub(crate) async fn create_session_with(
                 Err(response) => return response,
             },
         );
-        (fork_toggles, fork_workspace) = state
+        (fork_toggles, fork_tool_toggles, fork_workspace) = state
             .instances
             .read()
             .await
             .iter()
             .find(|row| row.id == source_id)
-            .map(|row| (row.mcp_toggles.clone(), row.workspace_info.clone()))
+            .map(|row| {
+                (
+                    row.mcp_toggles.clone(),
+                    row.mcp_tool_toggles.clone(),
+                    row.workspace_info.clone(),
+                )
+            })
             .unwrap_or_default();
     }
 
@@ -2448,6 +2459,7 @@ pub(crate) async fn create_session_with(
         import_binding,
         fork_seed,
         mcp_toggles: fork_toggles,
+        mcp_tool_toggles: fork_tool_toggles,
         fork_workspace,
         session_id: None,
         progress: Some(Arc::clone(&progress)),

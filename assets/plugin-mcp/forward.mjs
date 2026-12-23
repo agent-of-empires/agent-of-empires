@@ -1,10 +1,12 @@
 // Bridges a stdio MCP client to one AoE MCP endpoint over the daemon's unix socket.
 // Usage: node forward.mjs <socket> <plugin id> <server>
 //        node forward.mjs <socket> --oauth <key id>
+//        node forward.mjs --direct     (AOE_MCP_DIRECT_URL, AOE_MCP_DIRECT_HEADER_<n>="name: value")
 // Env: AOE_PLUGIN_MCP_TOKEN (the derived credential), AOE_PLUGIN_MCP_SESSION (the session id),
 // AOE_PLUGIN_MCP_HEADERS (optional JSON object of the server's own X- headers).
 // Stdout carries only JSON-RPC lines; the credential is never printed.
 import http from "node:http";
+import https from "node:https";
 import { randomUUID } from "node:crypto";
 import readline from "node:readline";
 import { StringDecoder } from "node:string_decoder";
@@ -16,9 +18,23 @@ const EXTRA_NAME = /^x-[a-z0-9_-]+$/;
 const EXTRA_VALUE = /^[\x20-\x7e\t]*$/;
 const extra = extraHeaders(process.env.AOE_PLUGIN_MCP_HEADERS);
 const oauth = first === "--oauth";
+const direct = socketPath === "--direct" ? new URL(process.env.AOE_MCP_DIRECT_URL) : undefined;
+const directHeaders = Object.fromEntries(
+  Object.entries(process.env)
+    .filter(([name]) => direct && name.startsWith("AOE_MCP_DIRECT_HEADER_"))
+    .map(([, line]) => [line.slice(0, line.indexOf(": ")), line.slice(line.indexOf(": ") + 2)]),
+);
 const endpoint = oauth ? `/mcp/oauth/${second}` : `/mcp/plugins/${first}/${second}`;
 // The socket router accepts only this Host.
 const HOST = "aoe-plugin-mcp.invalid";
+
+function post(headers, options, onResponse) {
+  if (direct) {
+    const transport = direct.protocol === "https:" ? https : http;
+    return transport.request(direct, { ...options, method: "POST", headers }, onResponse);
+  }
+  return http.request({ ...options, socketPath, path: endpoint, method: "POST", headers }, onResponse);
+}
 // Idle limit for one forwarded call, above the daemon's 600 s ceiling; any received bytes reset it.
 const TIMEOUT_MS = 610_000;
 // Bound on replaying initialize and notifications/initialized after the upstream lost the session.
@@ -145,10 +161,7 @@ function extraHeaders(raw) {
 
 function headersFor(message, body) {
   const headers = {
-    ...extra,
-    host: HOST,
-    authorization: `Bearer ${token}`,
-    "x-aoe-session": session,
+    ...(direct ? directHeaders : { ...extra, host: HOST, authorization: `Bearer ${token}`, "x-aoe-session": session }),
     accept: "application/json, text/event-stream",
     "content-type": "application/json",
     "content-length": Buffer.byteLength(body),
@@ -237,8 +250,9 @@ function replay(message) {
       return;
     }
     const marker = typeof message.id === "string" ? message.id : undefined;
-    const request = http.request(
-      { socketPath, path: endpoint, method: "POST", headers },
+    const request = post(
+      headers,
+      {},
       (response) => {
         const assigned = response.headers["mcp-session-id"];
         const result = {
@@ -371,8 +385,9 @@ function forward(message, body, counted, retried = false, keepsSlot = false) {
       settle();
     }
   };
-  const request = http.request(
-    { socketPath, path: endpoint, method: "POST", headers, timeout: TIMEOUT_MS },
+  const request = post(
+    headers,
+    { timeout: TIMEOUT_MS },
     (response) => {
       const sent = headers["mcp-session-id"];
       const sessionGone = response.statusCode === 404 && sent !== undefined;

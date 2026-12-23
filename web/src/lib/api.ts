@@ -4291,14 +4291,51 @@ export async function fetchMcpToggles(target: McpToggleTarget): Promise<McpToggl
     : null;
 }
 
+export interface McpSwitchState {
+  enabled: boolean;
+  decided_by: McpToggleLayer | "default";
+  /** What the queried layer itself stores. */
+  own: boolean | null;
+}
+
+export interface McpToolList {
+  read: McpSwitchState;
+  write: McpSwitchState;
+  tools: (McpSwitchState & { name: string; read_only: boolean | null })[];
+  error: string | null;
+}
+
+export type McpToggleSwitch = { tool: string } | { group: "read" | "write" };
+
+export async function fetchMcpTools(
+  key: string,
+  target: McpToggleTarget,
+): Promise<{ ok: true; list: McpToolList } | { ok: false; message: string }> {
+  try {
+    const reply = await fetch("/api/mcp/tools", jsonInit("POST", { key, ...target }));
+    const payload = (await reply.json().catch(() => null)) as Payload | null;
+    if (reply.ok && Array.isArray(payload?.tools)) return { ok: true, list: payload as unknown as McpToolList };
+    return {
+      ok: false,
+      message:
+        reply.headers.get("aoe-error-code") === "elevation_required"
+          ? "Confirm your passphrase, then retry."
+          : (stringField(payload, "message") ?? `Server error (${reply.status})`),
+    };
+  } catch (e) {
+    return { ok: false, message: networkError(e) };
+  }
+}
+
 export async function setMcpToggle(
   layer: McpToggleLayer,
   key: string,
   enabled: boolean | null,
   target: McpToggleTarget,
+  which?: McpToggleSwitch,
 ): Promise<McpToggleWriteResult> {
   try {
-    const reply = await fetch(`/api/mcp/toggles/${layer}`, jsonInit("PUT", { key, enabled, ...target }));
+    const reply = await fetch(`/api/mcp/toggles/${layer}`, jsonInit("PUT", { key, enabled, ...target, ...which }));
     if (reply.ok) return { ok: true };
     const payload = (await reply.json().catch(() => null)) as Payload | null;
     return {

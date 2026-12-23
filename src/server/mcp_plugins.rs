@@ -21,10 +21,13 @@ use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 
 use super::auth::AuthenticatedPluginCaller;
+use super::mcp::{read_only_hint, tool_policy, TOOL_OFF};
 use super::plugin_prompts::PluginPrompts;
 use super::state::AppState;
 use crate::plugin::worker_call::WorkerCall;
 use crate::plugin::worker_requests::{CallTicket, WorkerRef, WorkerRequestError};
+use crate::session::mcp::mcp_toggle::plugin_key;
+use crate::session::mcp::tool_policy::ServerToolPolicy;
 
 /// The route service for `/mcp/plugins/{plugin}/{server}`: the MCP transport answers every
 /// method itself.
@@ -89,6 +92,50 @@ fn serves_mcp<'a>(
                     .any(|c| c.as_str() == MCP_SERVE_CAPABILITY)
         })
         .map(|(_, hash)| hash.to_string())
+}
+
+/// The tools `server` of `plugin` offers `session`, asked from its running worker.
+pub(super) async fn listed_tools(
+    state: &AppState,
+    plugin: &str,
+    server: &str,
+    session: Option<&str>,
+) -> Result<Vec<rmcp::model::Tool>, String> {
+    let unavailable = || LIST_FAILED_TEXT.to_string();
+    let manifest_hash = {
+        let registry = crate::plugin::registry();
+        serves_mcp(
+            registry
+                .active()
+                .map(|p| (&p.manifest, p.manifest_hash.as_str())),
+            plugin,
+        )
+    }
+    .ok_or_else(unavailable)?;
+    let host = state.plugin_host.clone().ok_or_else(unavailable)?;
+    let mut tools = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..LIST_PAGES {
+        let mut params = json!({"server": server, "session_id": session});
+        if let Some(cursor) = cursor {
+            params["cursor"] = cursor.into();
+        }
+        let worker = WorkerRef {
+            plugin_id: plugin,
+            manifest_hash: &manifest_hash,
+        };
+        let page = host
+            .call(worker, "mcp.tools.list", params, MCP_SERVE_START_WAIT)
+            .await
+            .map_err(|_| unavailable())?;
+        let page: ListToolsResult = serde_json::from_value(page).map_err(|_| unavailable())?;
+        tools.extend(page.tools);
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    Ok(tools)
 }
 
 /// `state` records each forwarded tool call so its worker may ask the user during it.
@@ -165,7 +212,48 @@ impl Failure {
     }
 }
 
+/// Pages searched for a tool's read-only hint before giving up and refusing the call.
+const LIST_PAGES: usize = 20;
+
 impl PluginServerHandler {
+    async fn tool_policy(&self) -> Option<ServerToolPolicy> {
+        let state = self.state.as_ref()?;
+        let key = plugin_key(&self.caller.plugin, &self.caller.server);
+        let policy = tool_policy(state, self.caller.session.as_deref(), &key).await;
+        (!policy.unrestricted()).then_some(policy)
+    }
+
+    async fn may_call(&self, tool: &str, context: &RequestContext<RoleServer>) -> bool {
+        let Some(policy) = self.tool_policy().await else {
+            return true;
+        };
+        if let Some(settled) = policy.settled(tool) {
+            return settled;
+        }
+        let mut cursor = None;
+        for _ in 0..LIST_PAGES {
+            let params = match &cursor {
+                Some(cursor) => self.params(json!({"cursor": cursor})),
+                None => self.params(json!({})),
+            };
+            let ticket = self.worker.new_ticket();
+            let Ok(page) = self
+                .request::<ListToolsResult>(&ticket, "mcp.tools.list", params, context)
+                .await
+            else {
+                return false;
+            };
+            if let Some(found) = page.tools.iter().find(|t| t.name == tool) {
+                return policy.allows(tool, read_only_hint(found));
+            }
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        false
+    }
+
     fn params(&self, extra: Value) -> Value {
         let mut params = json!({
             "server": self.caller.server,
@@ -296,9 +384,16 @@ impl ServerHandler for PluginServerHandler {
             None => self.params(json!({})),
         };
         let ticket = self.worker.new_ticket();
-        self.request(&ticket, "mcp.tools.list", params, &context)
+        let mut listed: ListToolsResult = self
+            .request(&ticket, "mcp.tools.list", params, &context)
             .await
-            .map_err(|_| ErrorData::internal_error(LIST_FAILED_TEXT, None))
+            .map_err(|_| ErrorData::internal_error(LIST_FAILED_TEXT, None))?;
+        if let Some(policy) = self.tool_policy().await {
+            listed
+                .tools
+                .retain(|tool| policy.allows(&tool.name, read_only_hint(tool)));
+        }
+        Ok(listed)
     }
 
     async fn call_tool(
@@ -306,6 +401,9 @@ impl ServerHandler for PluginServerHandler {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        if !self.may_call(&request.name, &context).await {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(TOOL_OFF)]).into());
+        }
         let ticket = self.worker.new_ticket();
         let _call = self.state.as_ref().map(|state| {
             PluginPrompts::open_call(

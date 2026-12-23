@@ -4051,3 +4051,51 @@ async fn a_session_asks_for_a_link_or_a_wider_level_and_only_the_user_can_grant_
         "{now_reached}"
     );
 }
+
+#[tokio::test]
+#[serial_test::serial]
+async fn a_switched_off_tool_group_hides_and_refuses_aoe_tools() {
+    use crate::session::mcp::tool_policy::{McpToolGroup, McpToolTarget};
+    let _guard = crate::session::test_support::isolate_app_dir();
+    crate::session::update_config(|config| {
+        config.mcp.tool_toggles.set(
+            "aoe",
+            &McpToolTarget::Group(McpToolGroup::Write),
+            Some(false),
+        )
+    })
+    .unwrap();
+    let parent = session_in("parent", "work", None);
+    let child = session_in("child", "work", Some(&parent.id));
+    let id = child.id.clone();
+    let (app, secret) = app_with_mcp_session_secret(vec![parent, child]);
+    let bearer = secret.scoped_mcp_credential_for(&id);
+    let headers: [(&str, &str); 1] = [("x-aoe-session", &id)];
+
+    let (_, listed) = rpc_with_headers(
+        &app,
+        Some(&bearer),
+        &headers,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+    )
+    .await;
+    let names: Vec<Value> = listed.unwrap()["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].clone())
+        .collect();
+    assert!(names.contains(&json!("whoami")), "{names:?}");
+    assert!(names.contains(&json!("send_to_parent")), "{names:?}");
+    assert!(!names.contains(&json!("send")), "{names:?}");
+
+    let (_, called) = rpc_with_headers(
+        &app,
+        Some(&bearer),
+        &headers,
+        tools_call(2, "send", json!({"session_id": id, "message": "x"})),
+    )
+    .await;
+    let result = called.unwrap()["result"].clone();
+    assert_eq!(error_code(&result), Some("tool_off"), "{result}");
+}

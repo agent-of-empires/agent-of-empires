@@ -90,6 +90,7 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             post(api::drop_mcp_server).layer(read_only.clone()),
         )
         .route("/api/mcp/toggles", get(api::get_mcp_toggles))
+        .route("/api/mcp/tools", post(api::post_mcp_tools))
         .route(
             "/api/mcp/toggles/{layer}",
             put(api::put_mcp_toggle).layer(read_only.clone()),

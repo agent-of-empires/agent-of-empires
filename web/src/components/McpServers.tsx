@@ -32,6 +32,7 @@ import { McpServerForm } from "./McpServerForm";
 import { SettingsGroup } from "./settings/SettingsGroup";
 import { McpToggleChoices, McpToggleNotices, McpToggleState, McpUnlistedToggles } from "./McpToggles";
 import { McpLoginState } from "./McpLogin";
+import { McpToolSwitches } from "./McpToolSwitches";
 import { useMcpToggles } from "../hooks/useMcpToggles";
 import { loginFor, showsLoginState } from "../lib/mcpLogin";
 
@@ -419,6 +420,7 @@ export function McpServers({ readOnly = false }: { readOnly?: boolean } = {}) {
         )}
 
         <McpToggleNotices toggles={toggles} />
+        {!readOnly && <McpToolSwitches serverKey="" scope={GLOBAL_SCOPE} />}
 
         {globalLocked && own.failed && (
           <PanelMessage tone="error" role="alert" testId="mcp-own-toggles-failed" className="px-1 mb-2">
@@ -485,6 +487,7 @@ export function McpServers({ readOnly = false }: { readOnly?: boolean } = {}) {
                   }
                   onDelete={owned ? () => onDelete(s.name) : undefined}
                 >
+                  {toggle && !readOnly && <McpToolSwitches serverKey={toggle.key} scope={GLOBAL_SCOPE} />}
                   {showsLoginState(s) && (
                     <McpLoginState
                       server={s}

@@ -16,7 +16,7 @@ export interface McpTogglesState {
   reload: () => void;
 }
 
-function targetOf(scope: McpToggleScope): McpToggleTarget {
+export function targetOf(scope: McpToggleScope): McpToggleTarget {
   switch (scope.layer) {
     case "global":
       return {};

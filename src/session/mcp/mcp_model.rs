@@ -275,6 +275,33 @@ fn trusted_project_servers(repo_config_path: &Path) -> Result<Vec<ProjectMcpServ
     Ok(Vec::new())
 }
 
+/// The `mcp.json` definition of `name`, with the id of the login stored for it.
+pub fn owned_server(
+    profile: Option<&str>,
+    name: &str,
+) -> Option<(ResolvedMcpServer, Option<super::mcp_auth::McpAuthKeyId>)> {
+    let server = resolve(owned_layers(profile).into())
+        .into_iter()
+        .find(|server| server.def.name == name)?;
+    let login = crate::session::get_app_dir()
+        .and_then(|dir| super::mcp_auth_store::McpAuthStore::open(&dir))
+        .ok()
+        .and_then(|store| {
+            crate::acp::mcp_oauth_inject::OAuthLogins::load(&store, std::path::Path::new(""))
+                .login_for(&server, &server.provenance)
+        });
+    Some((server, login))
+}
+
+/// Names of the `mcp.json` servers, the ones with switches.
+pub fn owned_server_names(profile: Option<&str>) -> std::collections::BTreeSet<String> {
+    resolve(owned_layers(profile).into())
+        .into_iter()
+        .map(|server| server.def.name)
+        .filter(|name| !name.starts_with("plugin:"))
+        .collect()
+}
+
 pub fn resolve_disabled(
     profile: Option<&str>,
     toggles: &OwnedToggleLayers,
@@ -392,7 +419,7 @@ impl ToggleScope {
         self.repo_config.as_deref().or(self.project_path.as_deref())
     }
 
-    fn own_layer(&self) -> ToggleLayer {
+    pub fn own_layer(&self) -> ToggleLayer {
         if self.session_id.is_some() {
             ToggleLayer::Session
         } else if self.project_path.is_some() {
