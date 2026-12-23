@@ -2969,8 +2969,8 @@ pub(crate) fn container_provider_binding(
 }
 
 /// What a container may take from its agent's providers: `none` without any, else a digest
-/// of each provider's declared id, routing flags, forwarded keys and mounts, and the session
-/// pick. A container built with other grants, such as for the agent a switch never handed
+/// of each provider's declared id, routing flags, activation key, forwarded keys and mounts,
+/// and the session pick. A container built with other grants, such as for the agent a switch never handed
 /// over to or before a plugin update changed them, is then not reused. Nothing read from the
 /// host goes in, so a daemon restarted under another environment keeps the container. The
 /// agent's name is left out: an alias reaches the same grants under another name.
@@ -2984,7 +2984,7 @@ fn provider_binding(
     }
     let declared: Vec<_> = providers
         .iter()
-        .map(|p| (&p.id, &p.env, &p.forward, &p.mounts))
+        .map(|p| (&p.id, &p.env, &p.active_when, &p.forward, &p.mounts))
         .collect();
     let declared = serde_json::to_vec(&(declared, pick)).expect("provider fields serialize");
     Sha256::digest(declared)
@@ -8693,13 +8693,19 @@ volume_ignores = ["target", "node_modules"]
             assert_eq!(mount.read_only, read_only_volumes);
         }
 
-        // An update that withdraws a provider's mount changes the binding a reuse compares.
+        // An update that withdraws a provider's mount or changes only its activation key
+        // changes the binding a reuse compares.
         let mut withdrawn = providers.to_vec();
         withdrawn.iter_mut().for_each(|p| p.mounts.clear());
-        assert_ne!(
-            provider_binding(providers, Some("vertex")),
-            provider_binding(&withdrawn, Some("vertex"))
-        );
+        let mut rekeyed = providers.to_vec();
+        let vertex = rekeyed.iter_mut().find(|p| p.id == "vertex").unwrap();
+        vertex.active_when = Some("OTHER_USE_VERTEX".to_string());
+        for updated in [withdrawn, rekeyed] {
+            assert_ne!(
+                provider_binding(providers, None),
+                provider_binding(&updated, None)
+            );
+        }
     }
 
     // --- named_volume_for tests ---
