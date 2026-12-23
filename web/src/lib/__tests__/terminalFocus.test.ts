@@ -22,7 +22,7 @@ function captureDispatch(): () => FocusTerminalDetail[] {
 }
 
 afterEach(() => {
-  consumePendingTerminalFocus("agent");
+  consumePendingTerminalFocus("agent", undefined, "picked");
   consumePendingTerminalFocus("composer");
   consumePendingTerminalFocus("paired");
   vi.restoreAllMocks();
@@ -36,5 +36,18 @@ describe("requestSessionInputFocus", () => {
     expect(events).toEqual([{ target: "agent", sessionId: "picked" }]);
     expect(consumePendingTerminalFocus("agent", undefined, "outgoing")).toBe(false);
     expect(consumePendingTerminalFocus("agent", undefined, "picked")).toBe(true);
+  });
+
+  it("does not revive a Session's focus request after another control takes and loses focus", () => {
+    const editor = document.createElement("textarea");
+    document.body.append(editor);
+    try {
+      requestSessionInputFocus({ id: "picked", view: "terminal" }, false);
+      editor.focus();
+      editor.blur();
+      expect(consumePendingTerminalFocus("agent", undefined, "picked")).toBe(false);
+    } finally {
+      editor.remove();
+    }
   });
 });
