@@ -2,6 +2,8 @@
 
 use super::*;
 use std::path::{Path as FsPath, PathBuf};
+use std::time::Duration;
+use tokio::time::{timeout_at, Instant};
 
 use crate::daemon::{
     ApiErrorCode, AttachProjectBody, AttachProjectOutcome, AttachedProject, AttachedWorkerOutcome,
@@ -614,29 +616,50 @@ async fn edit_session(
     } else {
         Ok(None)
     };
-    // Preserve namespace -> submission -> instance without queuing a global writer
-    // behind another operation on this Session.
     let busy = || {
         api_error_with_code_header(
             ApiErrorCode::LifecycleLocked,
             "Another operation is in progress on this Session; nothing changed",
         )
     };
-    let namespace = state.profile_namespace.clone().write_owned().await;
-    let Some(submission) = state.session_service.try_prompt_submission(id).await else {
-        drop(namespace);
-        state
-            .session_service
-            .admits_turn(&crate::server::session_service::SessionCaller::User, id)
+    let mut deadline = None;
+    let mut contention_deadline =
+        || *deadline.get_or_insert_with(|| Instant::now() + Duration::from_millis(250));
+    let mut namespace = state.profile_namespace.clone().write_owned().await;
+    let (namespace, submission, guard) = loop {
+        // Wait on a contended gate alone, then retry namespace -> submission -> instance.
+        if let Some(submission) = state.session_service.try_prompt_submission(id).await {
+            let instance = state.instance_lock(id).await;
+            if let Ok(guard) = instance.clone().try_lock_owned() {
+                break (namespace, submission, guard);
+            }
+            drop(submission);
+            drop(namespace);
+            drop(
+                timeout_at(contention_deadline(), instance.lock_owned())
+                    .await
+                    .map_err(|_| busy())?,
+            );
+        } else {
+            drop(namespace);
+            drop(
+                timeout_at(
+                    contention_deadline(),
+                    state.session_service.prompt_submission_for_session(id),
+                )
+                .await
+                .map_err(|_| busy())?
+                .ok_or_else(session_not_found)?,
+            );
+        }
+        let deadline = contention_deadline();
+        if Instant::now() >= deadline {
+            return Err(busy());
+        }
+        namespace = timeout_at(deadline, state.profile_namespace.clone().write_owned())
             .await
-            .map_err(|_| session_not_found())?;
-        return Err(busy());
+            .map_err(|_| busy())?;
     };
-    let guard = state
-        .instance_lock(id)
-        .await
-        .try_lock_owned()
-        .map_err(|_| busy())?;
     let live = state
         .instances
         .read()

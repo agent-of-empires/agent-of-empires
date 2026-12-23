@@ -3777,9 +3777,12 @@ mod tests {
                 })),
             )
         };
-        let refused = tokio::time::timeout(Duration::from_secs(3), rename_session())
+        let mut contended_edit = Box::pin(rename_session());
+        assert!(futures_util::poll!(&mut contended_edit).is_pending());
+        assert!(state.profile_namespace.try_write().is_ok());
+        let refused = tokio::time::timeout(Duration::from_secs(1), contended_edit)
             .await
-            .context("Session rename waited for the stopping Worker")?
+            .context("Session rename exceeded its contention budget while the Worker was stopping")?
             .into_response();
         assert_eq!(refused.status(), StatusCode::CONFLICT);
         assert_eq!(
@@ -3788,6 +3791,10 @@ mod tests {
         );
         let storage = crate::session::Storage::open_unwatched("source")?;
         assert_eq!(storage.load()?[0].title, a.title);
+        assert!(
+            !request.is_finished(),
+            "rename must refuse before exact stop returns"
+        );
 
         let bound = state.bind_profile_for_retirement("source".into()).await?;
         let lane = bound.lane.clone();
