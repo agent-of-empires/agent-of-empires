@@ -6129,7 +6129,7 @@ switches = ["--verbose", "--session"]
     fn only_a_reserved_takeover_keeps_provider_forward_and_mounts() {
         let manifest = |id: &str, tool: &str| {
             format!(
-                "id = \"{id}\"\nname = \"P\"\nversion = \"1.0.0\"\napi_version = 74\n\n\
+                "id = \"{id}\"\nname = \"P\"\nversion = \"1.0.0\"\napi_version = 75\n\n\
                  [[agent_integrations]]\ntool = \"{tool}\"\ncommand = \"{tool}-next\"\n\
                  [agent_integrations.launch]\noneshot_flag = \"-p\"\n\
                  [[agent_integrations.providers]]\nid = \"cloud\"\nlabel = \"Cloud\"\n\
@@ -6229,7 +6229,7 @@ switches = ["--verbose", "--session"]
         std::fs::write(temp.path().join("bin/proxy"), "").unwrap();
         let acp = |id: &str, tool: &str, acp_id: &str, command: &str, providers: &str| {
             let manifest = format!(
-                "id = \"{id}\"\nname = \"H\"\nversion = \"1.0.0\"\napi_version = 74\n\
+                "id = \"{id}\"\nname = \"H\"\nversion = \"1.0.0\"\napi_version = 75\n\
                  [[agent_integrations]]\ntool = \"{tool}\"\n{command}\
                  [agent_integrations.acp]\nid = \"{acp_id}\"\naliases = [\"{tool}-alias\"]\n\
                  display_name = \"H\"\nfailure_policy = \"refuse\"\n\
