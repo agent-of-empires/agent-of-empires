@@ -1384,6 +1384,10 @@ fn prompt_refusal(id: &str, error: PromptSubmitError) -> CallToolResult {
             "sandbox_required",
             crate::session::config::SandboxRequired.to_string(),
         ),
+        PromptSubmitError::SandboxConfigUnreadable => tool_error(
+            "sandbox_config_unreadable",
+            crate::server::api::SANDBOX_CONFIG_UNREADABLE,
+        ),
         PromptSubmitError::Ignored => tool_error(
             "ignored",
             "The session is ignored because another session manages it. A person must \

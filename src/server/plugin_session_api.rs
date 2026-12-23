@@ -808,6 +808,12 @@ async fn sessions_turn_send(
                 }
                 return Err(sandbox_required_error(&crate::session::config::SandboxRequired));
             }
+            PromptTouch::SandboxConfigUnreadable => {
+                if marked_pending {
+                    clear_revival_pending(&deps.session_service, &req.session_id).await;
+                }
+                return Err(sandbox_config_unreadable_error());
+            }
             PromptTouch::Ignored => {
                 if marked_pending {
                     clear_revival_pending(&deps.session_service, &req.session_id).await;
@@ -1482,6 +1488,7 @@ async fn deliver_structured(
                 &crate::session::config::SandboxRequired,
             ))
         }
+        PromptTouch::SandboxConfigUnreadable => return Err(sandbox_config_unreadable_error()),
         PromptTouch::Ignored => {
             return Err(DispatchError::with_kind(
                 codes::FAILED_PRECONDITION,
@@ -1756,6 +1763,14 @@ fn sandbox_required_error(required: &crate::session::config::SandboxRequired) ->
         codes::FAILED_PRECONDITION,
         "sandbox_required",
         required.to_string(),
+    )
+}
+
+fn sandbox_config_unreadable_error() -> DispatchError {
+    DispatchError::with_kind(
+        codes::FAILED_PRECONDITION,
+        "sandbox_config_unreadable",
+        crate::server::api::SANDBOX_CONFIG_UNREADABLE,
     )
 }
 

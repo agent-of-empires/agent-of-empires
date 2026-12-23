@@ -260,6 +260,10 @@ pub(crate) fn refuse_host_launch(sandboxed: bool) -> Option<Response> {
     Some(sandbox_policy_response(&error))
 }
 
+/// Why a launch is refused when the global config, which may hold `sandbox.required`, cannot be read.
+pub(crate) const SANDBOX_CONFIG_UNREADABLE: &str =
+    "Failed to read the global config, which may require a sandbox";
+
 /// The response for an `enforce_sandbox` error: the setting's refusal, or a config read failure.
 pub(crate) fn sandbox_policy_response(error: &anyhow::Error) -> Response {
     match error.downcast_ref() {
@@ -269,7 +273,7 @@ pub(crate) fn sandbox_policy_response(error: &anyhow::Error) -> Response {
             api_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "load_failed",
-                "Failed to read the global config, which may require a sandbox",
+                SANDBOX_CONFIG_UNREADABLE,
             )
         }
     }

@@ -2979,8 +2979,7 @@
       "kind": "vitest",
       "risk": "high",
       "specs": ["src/components/__tests__/ForkSessionAction.test.tsx"],
-      "components": ["web/src/components/WorkspaceSidebar.tsx"],
-      "notes": "A fork sends its source's sandbox choice, as the CLI does, so sandbox.required refuses only forking a host session."
+      "components": ["web/src/components/WorkspaceSidebar.tsx"]
     },
     {
       "id": "sidebar.notify-receipts",

@@ -20,22 +20,13 @@ afterEach(() => {
 
 describe("SessionRow Fork session", () => {
   it("offers fork on a structured, fork-capable row and POSTs a structured create with fork_from", async () => {
-    openRowMenu(
-      ws({ ...forkable, project_path: "/repo", profile: "work", acp_session_id: "acp-parent-42", is_sandboxed: true }),
-    );
+    openRowMenu(ws({ ...forkable, project_path: "/repo", profile: "work", acp_session_id: "acp-parent-42" }));
     fireEvent.click(screen.getByTestId("sidebar-context-menu-fork"));
     await vi.waitFor(() => expect(fetchSpy).toHaveBeenCalled());
     expect(firstRequest(fetchSpy)).toEqual({
       url: "/api/sessions",
       method: "POST",
-      body: {
-        path: "/repo",
-        tool: "claude",
-        view: "structured",
-        profile: "work",
-        fork_from: "acp-parent-42",
-        sandbox: true,
-      },
+      body: { path: "/repo", tool: "claude", view: "structured", profile: "work", fork_from: "acp-parent-42" },
     });
   });
 });

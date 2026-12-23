@@ -55,6 +55,9 @@ pub enum ApiErrorCode {
     SandboxLoginUnsupported,
     /// `sandbox.required` is on and the Session would run on the host.
     SandboxRequired,
+    /// The global config, which may hold `sandbox.required`, cannot be read, and the Session
+    /// would run on the host.
+    SandboxConfigUnreadable,
     BeforeStartHookFailed,
     SandboxMigrationDeferred,
     SandboxMigrationFailed,
@@ -220,6 +223,7 @@ impl ApiErrorCode {
             Self::SandboxLoginRequired => "sandbox_login_required",
             Self::SandboxLoginUnsupported => "sandbox_login_unsupported",
             Self::SandboxRequired => "sandbox_required",
+            Self::SandboxConfigUnreadable => "sandbox_config_unreadable",
             Self::BeforeStartHookFailed => "before_start_hook_failed",
             Self::NoRevive => "no_revive",
             Self::CreationTrustChanged => "creation_trust_changed",
@@ -383,6 +387,7 @@ impl ApiErrorCode {
             | Self::SandboxLoginRequired
             | Self::SandboxLoginUnsupported
             | Self::SandboxRequired
+            | Self::SandboxConfigUnreadable
             | Self::AttachBranchExists
             | Self::AttachResumeBound
             | Self::WorktreeRestoreFailed => StatusCode::CONFLICT,
@@ -530,6 +535,7 @@ impl ApiErrorCode {
             b"sandbox_login_required" => Self::SandboxLoginRequired,
             b"sandbox_login_unsupported" => Self::SandboxLoginUnsupported,
             b"sandbox_required" => Self::SandboxRequired,
+            b"sandbox_config_unreadable" => Self::SandboxConfigUnreadable,
             b"before_start_hook_failed" => Self::BeforeStartHookFailed,
             b"sandbox_migration_deferred" => Self::SandboxMigrationDeferred,
             b"sandbox_migration_failed" => Self::SandboxMigrationFailed,
@@ -997,6 +1003,7 @@ mod tests {
             AccountSwapUnavailable,
             ModelPinned,
             SandboxRequired,
+            SandboxConfigUnreadable,
             UnknownAgent,
             AgentUnavailable,
             DefaultAgentUnresolved,
