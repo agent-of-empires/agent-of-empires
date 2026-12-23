@@ -97,7 +97,10 @@ impl CaptureStorage<'_> {
                         && row.active_execution.as_ref() == observation.execution.as_ref()
                         && row.agent_session_binding.as_ref().is_none_or(|binding| {
                             binding.session_id == observation.sid
-                                && binding.execution.as_ref() == observation.source()
+                                && Instance::same_execution(
+                                    binding.execution.as_ref(),
+                                    observation.source(),
+                                )
                         })
                         && !row.is_capture_excluded(&observation.sid, observation.source())
                         && match &row.resume_intent {
@@ -105,7 +108,10 @@ impl CaptureStorage<'_> {
                             ResumeIntent::Use(pinned) => {
                                 pinned == &observation.sid
                                     && row.resume_binding.as_ref().is_none_or(|target| {
-                                        target.execution.as_ref() == observation.source()
+                                        Instance::same_execution(
+                                            target.execution.as_ref(),
+                                            observation.source(),
+                                        )
                                     })
                             }
                             ResumeIntent::Default => true,
@@ -762,7 +768,7 @@ fn observation_matches_conversation(
     ) {
         (Some(source), Some(binding)) => {
             binding.session_id == sid
-                && binding.execution.as_ref() == Some(source)
+                && Instance::same_execution(binding.execution.as_ref(), Some(source))
                 && binding.transcript_path == observation.transcript_path
                 && binding.provenance == crate::session::ConversationProvenance::Observed
         }

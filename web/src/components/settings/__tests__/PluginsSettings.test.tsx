@@ -56,6 +56,7 @@ const STATUS: PluginView = {
   ui_contributions: [],
   granted: true,
   needs_reapproval: false,
+  revision: null,
 } as PluginView;
 const EXAMPLE: PluginView = {
   ...STATUS,
@@ -67,6 +68,7 @@ const EXAMPLE: PluginView = {
   builtin: false,
   validation: "community",
   source: "gh:example/plugin",
+  revision: "abc1234",
   capabilities: ["net"],
   ui_contributions: [
     { slot: "status-bar", id: "s" },
@@ -423,14 +425,14 @@ describe("updates", () => {
     expect(within(builtIn).getByTestId("plugin-aoe.status").textContent).not.toContain(STATUS.version);
     first.unmount();
 
-    // A later visit shows the stored result without checking again, until the plugin's version moves on.
+    // A later visit shows the stored result without checking again, until the plugin is reinstalled, even at the same version.
     api.fetchPluginUpdates.mockClear();
     const second = renderWith();
     expect((await screen.findByTestId("plugin-update-example.plugin")).textContent).toBe("Update to def5678");
     expect(screen.getByText("Checked just now")).toBeTruthy();
     expect(api.fetchPluginUpdates).not.toHaveBeenCalled();
     second.unmount();
-    renderWith([STATUS, { ...EXAMPLE, version: "0.2.0" }]);
+    renderWith([STATUS, { ...EXAMPLE, revision: "def5678" }]);
     await screen.findByTestId("plugin-example.plugin");
     expect(screen.queryByTestId("plugin-update-example.plugin")).toBeNull();
     expect(screen.getByTestId("plugins-yours").textContent).not.toContain("update available");
@@ -445,7 +447,7 @@ describe("updates", () => {
     const later = Number(localStorage.getItem("aoe-plugin-update-checks-started")) + 1;
     localStorage.setItem("aoe-plugin-update-checks-started", String(later));
     const update = { id: "example.plugin", source: "gh:example/plugin", current: "abc1234", available: "def5678" };
-    const saved = { ...update, needs_update: true, error: null, installed: EXAMPLE.version };
+    const saved = { ...update, needs_update: true, error: null, installed: EXAMPLE.revision };
     const check = { at: 0, seq: later, updates: { [update.id]: saved } };
     localStorage.setItem("aoe-plugin-update-check", JSON.stringify(check));
     finish({ kind: "ok", updates: [] });
