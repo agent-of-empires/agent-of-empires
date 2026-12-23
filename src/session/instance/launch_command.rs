@@ -3754,7 +3754,11 @@ command = "prime-fixture --offline"
         let custom_store = prepare_with(store_args).unwrap().execution.unwrap().binding;
         assert_eq!(
             custom_store.stores,
-            [temp.path().join(".prime/agent/native-session-dir")]
+            [temp
+                .path()
+                .canonicalize()
+                .unwrap()
+                .join(".prime/agent/native-session-dir")]
         );
 
         let mut previously_native = make_row("");
