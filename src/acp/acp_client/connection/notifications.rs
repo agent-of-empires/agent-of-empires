@@ -1428,6 +1428,99 @@ mod tests {
         }
     }
 
+    /// A script that exits says so only in the transcript.
+    #[tokio::test]
+    async fn a_monitor_releases_its_wait_by_its_own_end_or_a_stop() {
+        use serde_json::json;
+        use std::time::Duration;
+        let notification = |body: &str| {
+            json!({"type": "queue-operation", "operation": "enqueue", "content": format!(
+                "<task-notification><task-id>task-a</task-id><tool-use-id>call-a</tool-use-id>{body}</task-notification>"
+            )})
+        };
+        let end = notification("<status>completed</status>");
+        let output = notification("<event>a line of the log</event>");
+        // (case, persistent, transcript, ends by itself)
+        for (name, persistent, transcript, ends_itself) in [
+            ("persistent", true, Some(&end), true),
+            ("bounded", false, Some(&end), true),
+            ("only output", true, Some(&output), false),
+            ("no transcript", true, None, false),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let project = tmp.path().join("projects/p");
+            std::fs::create_dir_all(&project).unwrap();
+            if let Some(entry) = transcript {
+                std::fs::write(project.join("native.jsonl"), format!("{entry}\n")).unwrap();
+            }
+            let (mut shared, mut event_rx) = echo_shared(false);
+            shared.claude_home = Some(tmp.path().to_path_buf());
+            shared.aoe.begin_connection(false, Handled::default());
+            let store = crate::acp::event_store::EventStore::open(&tmp.path().join("acp.db"), 1000)
+                .unwrap();
+            let answered = |call: &str, tool: &str, response: serde_json::Value| {
+                json!({"sessionUpdate": "tool_call_update", "toolCallId": call,
+                    "_meta": {"claudeCode": {"toolName": tool, "toolResponse": response}}})
+            };
+            let arm = [
+                json!({"sessionUpdate": "tool_call", "toolCallId": "call-a", "title": "Monitor",
+                    "rawInput": {"command": "tail -f log", "persistent": persistent}}),
+                answered(
+                    "call-a",
+                    "Monitor",
+                    json!({"taskId": "task-a", "timeoutMs": 300_000, "persistent": persistent}),
+                ),
+            ];
+            waits_after(&shared, &mut event_rx, &store, arm).await;
+            if !ends_itself {
+                if transcript.is_some() {
+                    assert!(Arc::strong_count(&shared.bg_tasks) > 1, "{name}: followed");
+                    assert!(shared.bg_tasks.is_empty(), "{name}: a reset is not refused");
+                } else {
+                    tokio::time::timeout(Duration::from_secs(10), async {
+                        while Arc::strong_count(&shared.bg_tasks) > 1 {
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .expect("following was given up");
+                }
+                let waits = store.awaits_background_wake("s", 0);
+                assert_eq!(waits, Some(true), "{name}: before the stop");
+                let message = "Successfully stopped task: task-a";
+                let response = json!({"message": message, "task_id": "task-a"});
+                let stop = answered("call-stop", "TaskStop", response);
+                waits_after(&shared, &mut event_rx, &store, [stop]).await;
+            }
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            let mut waits = store.awaits_background_wake("s", 0);
+            while waits == Some(true) {
+                let Ok(Some(event)) = tokio::time::timeout_at(deadline, event_rx.recv()).await
+                else {
+                    break;
+                };
+                store
+                    .record("s", store.highest_seq("s") + 1, &event)
+                    .unwrap();
+                waits = store.awaits_background_wake("s", 0);
+            }
+            assert_eq!(waits, Some(false), "{name}: released");
+            drop(shared);
+            while let Some(event) = tokio::time::timeout_at(deadline, event_rx.recv())
+                .await
+                .expect("the channel closes")
+            {
+                store
+                    .record("s", store.highest_seq("s") + 1, &event)
+                    .unwrap();
+            }
+            let unknown_end = store.replay_from("s", 0).into_iter().any(|(_, event)| {
+                matches!(event, Event::BackgroundTaskFinished { status: None, .. })
+            });
+            assert!(!unknown_end, "{name}: an unknown end holds for a day");
+        }
+    }
+
     /// Nothing sees the task end, so only its own stop may end it, and no monitor is shown.
     #[tokio::test]
     async fn a_background_task_in_a_sandbox_has_no_seen_end_until_it_is_stopped() {

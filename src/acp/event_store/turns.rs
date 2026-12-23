@@ -1759,6 +1759,34 @@ mod tests {
         assert_eq!(running, ["open", "reused"]);
     }
 
+    #[test]
+    fn an_armed_monitor_is_a_launch_to_resume_but_not_a_busy_session() {
+        let (_tmp, store) = open_store(3);
+        let armed = Event::MonitorArmed {
+            description: None,
+            timeout_ms: None,
+            tool_call_id: Some("call-a".into()),
+        };
+        let started: Event = serde_json::from_value(serde_json::json!({
+            "MonitorTaskStarted": {"tool_call_id": "call-a", "task_id": "task-a"}
+        }))
+        .unwrap();
+        record_from(&store, "s", 1, [armed, started]);
+        let launches = || {
+            assert!(!store.has_unresolved_background_tasks("s"));
+            let launches = store.unresolved_background_task_launches("s").into_iter();
+            launches
+                .map(|l| (l.task_id, l.tool_call_id))
+                .collect::<Vec<_>>()
+        };
+        let monitor = [("task-a".to_string(), Some("call-a".to_string()))];
+        assert_eq!(launches(), monitor, "armed");
+        record_from(&store, "s", 3, (0..150).map(|_| user_prompt("hi")));
+        assert_eq!(launches(), monitor, "after the replay cap");
+        store.record("s", 153, &task_finished("task-a")).unwrap();
+        assert_eq!(launches(), [], "after its end");
+    }
+
     /// Replaying the pruned log rebuilds the live tasks and workflow runs at
     /// every cutoff, over a pseudo-random history of reused ids, both kinds and
     /// stray finishes.
