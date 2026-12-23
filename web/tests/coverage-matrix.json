@@ -5125,14 +5125,6 @@
       "notes": "In jsdom, labelled Preview Allow, Always and Deny toggles (one when Allow and Always share an option) and per-option toggles pin a preview, never submit, keep it under competing focus or hover, and hide it on unpin. Touch behavior and layout on a narrow viewport are not exercised in a browser."
     },
     {
-      "id": "acp.advisor-card",
-      "kind": "vitest",
-      "risk": "low",
-      "specs": ["src/components/acp/ToolCards.render.test.tsx"],
-      "components": ["web/src/components/acp/NamedToolCards.tsx", "web/src/components/acp/ToolCards.tsx"],
-      "notes": "In jsdom, a tool named advisor renders the Advisor card with the reply text as given, plus its input with aoe bookkeeping keys stripped; an explicit workflow role or a declared card alias outranks it. No browser spec."
-    },
-    {
       "id": "acp.approval-hold-browser",
       "kind": "mocked-playwright",
       "risk": "high",

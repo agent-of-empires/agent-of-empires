@@ -12,7 +12,6 @@ import {
   CalendarPlus,
   CalendarX,
   Clock,
-  Lightbulb,
   Plug,
   Search,
   Send,
@@ -203,46 +202,6 @@ export function classifyWorkflow(tool: ToolCall, profile: AgentProfile): boolean
     ""
   ).trim();
   return profile.special_titles.workflow_names.includes(title);
-}
-
-/** The advisor tool is a plain `other` call named `advisor`. */
-export function classifyAdvisor(tool: ToolCall): boolean {
-  if (tool.kind !== "other") return false;
-  const args = parseJsonObject(tool.args_preview);
-  const name = (
-    pickStr(args, "_aoe_raw_tool_name") ??
-    tool.raw_name ??
-    pickStr(args, "_aoe_title") ??
-    tool.name ??
-    ""
-  ).trim();
-  return name === "advisor";
-}
-
-export function AdvisorToolCard({ tool, result }: ToolCardProps) {
-  const status = statusFor(result);
-  const [open, setOpen] = useToolCardExpansion(status);
-  const output = result?.text ?? "";
-  const args = useToolArgs(tool);
-  const hasInput = args ? hasUserArgs(args) : Boolean(tool.args_preview);
-  return (
-    <CardChrome
-      status={status}
-      startedAt={tool.started_at}
-      endedAt={result?.at}
-      icon={<Lightbulb className={ICON} />}
-      label="Advisor"
-      primary=""
-      expanded={open}
-      onToggle={status === "err" || hasInput || output ? () => setOpen((v) => !v) : undefined}
-      body={
-        <ToolErrorBody status={status} errorText={result?.text}>
-          {hasInput && <ToolInputBlock rawText={tool.args_preview} />}
-          {output && status !== "err" && <ToolOutputBlock text={output} prose />}
-        </ToolErrorBody>
-      }
-    />
-  );
 }
 
 function lastEnd(agents: { endedAt: string | null }[]): string | undefined {

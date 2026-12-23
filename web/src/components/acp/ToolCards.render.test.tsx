@@ -28,7 +28,7 @@ import {
 } from "../../lib/acpTypes";
 import { highlightSnippet } from "../../lib/snippetHighlighter";
 import { AgentProfileProvider } from "../../lib/agentProfileContext";
-import { makeAgentProfile, profileFor } from "../../lib/__tests__/agentProfileFixtures";
+import { profileFor } from "../../lib/__tests__/agentProfileFixtures";
 import type { FileRef, FileRefSession } from "../../lib/fileRef";
 import { AcpFileRefContext } from "./AcpFileRefContext";
 import { BackgroundAgentsContext } from "./backgroundAgentsContext";
@@ -309,15 +309,6 @@ describe("ToolCard headers", () => {
       { toolKey: "claude" },
       ["workflow"],
       ["Step one"],
-    ],
-    // The advisor card is a fallback: an explicit role still wins.
-    [
-      "workflow role on a tool named advisor",
-      makeToolCall({ name: "advisor", kind: "other", tool_presentation: { role: "workflow" } }),
-      undefined,
-      {},
-      ["workflow", "Preparing workflow script"],
-      ["Advisor"],
     ],
   ])("%s", (_label, tool, result, opts, contains, excludes) => {
     const { text } = renderCard(tool, result, opts);
@@ -941,42 +932,7 @@ describe("WorkflowToolCard", () => {
   });
 });
 
-describe("AdvisorToolCard", () => {
-  const advisor = makeToolCall({ id: "toolu_adv", name: "advisor", kind: "other", args_preview: "{}" });
-
-  it.each(["Advisor guidance applied server-side.", "Check the migration order first."])(
-    "shows the reply %j as given",
-    (reply) => {
-      const { text, toggle } = renderCard(advisor, makeCompletion({ text: reply }), { toolKey: "claude" });
-      expect(text()).toContain("Advisor");
-      toggle();
-      expect(text()).toContain(reply);
-      expect(text()).not.toContain("hidden");
-    },
-  );
-
-  it("yields to a card the profile declares for a tool named advisor", () => {
-    const profile = makeAgentProfile({ card_aliases: { execute: ["advisor"] } });
-    const { container } = render(
-      <AgentProfileProvider profile={profile}>
-        <ToolCard tool={advisor} result={makeCompletion({ text: "Check the migration order first." })} />
-      </AgentProfileProvider>,
-    );
-    expect(container.textContent).toContain("bash");
-    expect(container.textContent).not.toContain("Advisor");
-  });
-
-  it("shows the advisor's real arguments next to the reply, without aoe bookkeeping keys", () => {
-    const tool = { ...advisor, args_preview: args({ _aoe_title: "advisor", question: "Which order?" }) };
-    const { text, toggle } = renderCard(tool, makeCompletion({ text: "Check the migration order first." }), {
-      toolKey: "claude",
-    });
-    toggle();
-    expect(text()).toContain("Which order?");
-    expect(text()).toContain("Check the migration order first.");
-    expect(text()).not.toContain("_aoe_");
-  });
-
+describe("GenericToolCard", () => {
   it("keeps aoe bookkeeping keys out of a generic tool's input", () => {
     const tool = makeToolCall({
       name: "Frobnicate",
